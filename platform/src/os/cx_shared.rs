@@ -3651,6 +3651,79 @@ mod hosted_demand {
     }
 }
 
+impl Cx {
+    /// Dispatches the Win32 messages of windows the app's own thread created:
+    /// a VST3 or CLAP plugin editor, a window from another toolkit or SDK.
+    ///
+    /// On Windows a window's messages go to the thread that created it.
+    /// Makepad's Win32 message loop runs on the process main thread, which the
+    /// HAL owns, and the app runs on a thread of its own that never reads a
+    /// message queue. So a window the app creates may paint, but it never
+    /// gets its input, timers or posted messages. While such a window is open,
+    /// call this often, for example from a ~16 ms interval timer. It drains
+    /// only the calling thread's queue (Makepad's own windows live on the main
+    /// thread and are untouched), at most 256 messages a call so a window that
+    /// floods its queue cannot hold the app thread. Returns how many messages
+    /// it dispatched. On other platforms it does nothing and returns 0.
+    pub fn pump_foreign_window_messages(&self) -> usize {
+        #[cfg(windows)]
+        {
+            use crate::windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+            let mut msg = MSG::default();
+            let mut dispatched = 0;
+            while dispatched < 256 {
+                // SAFETY: plain Win32 calls on a stack MSG, for this thread's own queue.
+                unsafe {
+                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                dispatched += 1;
+            }
+            dispatched
+        }
+        #[cfg(not(windows))]
+        0
+    }
+}
+
+#[cfg(all(test, windows))]
+mod foreign_window_tests {
+    use crate::{
+        cx::Cx,
+        windows::{
+            core::PCWSTR,
+            Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{CreateWindowExW, PostMessageW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE},
+            },
+        },
+    };
+
+    /// A window this thread made gets a posted message only from the pump:
+    /// WM_CLOSE waits in the queue, then its default handling ends the window.
+    #[test]
+    fn the_pump_delivers_posted_messages_to_a_window_of_this_thread() {
+        let cx = Cx::new(Box::new(|_, _| {}));
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a message-only window of a system class, used on this thread only.
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0), Some(PCWSTR(class.as_ptr())), None, WINDOW_STYLE(0),
+                0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None,
+            );
+            assert!(!window.0.is_null());
+            cx.pump_foreign_window_messages();
+            PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+            assert!(cx.pump_foreign_window_messages() >= 1);
+            assert!(PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err(), "the posted close did not end the window");
+        }
+        assert_eq!(cx.pump_foreign_window_messages(), 0, "an empty queue dispatches nothing");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Cx {
     /// Wake a hosted child on worker signals. Socket-read loops ask the host for a
