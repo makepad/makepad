@@ -7,7 +7,7 @@
 use crate::backend::{
     create_backend, ArtifactData, BackendCtx, CancelToken, ContentBackend, GenerateParams,
 };
-use crate::download::{part_path, DownloadProgress, Downloader};
+use crate::download::{part_bytes_done, part_path, DownloadProgress, Downloader};
 use crate::error::AssetAiError;
 use crate::home::weights_dir;
 pub use crate::license::LicensePrompt;
@@ -512,9 +512,8 @@ fn install_state_for(spec: &ModelSpec, weights_dir: &Path) -> InstallState {
         }
         all_installed = false;
         let dest = file.dest_path(weights_dir);
-        let partial_len = fs::metadata(part_path(&dest))
-            .or_else(|_| fs::metadata(&dest))
-            .map(|metadata| metadata.len())
+        let partial_len = part_bytes_done(&part_path(&dest))
+            .or_else(|| fs::metadata(&dest).ok().map(|metadata| metadata.len()))
             .unwrap_or(0);
         bytes_done = bytes_done.saturating_add(match file.size {
             Some(expected) => partial_len.min(expected),

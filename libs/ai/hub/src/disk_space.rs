@@ -1,7 +1,7 @@
 //! Native worker download admission. Installed models need no download budget;
 //! missing artifacts share one budget per destination volume. Re-evaluate on
 //! every advertisement/admission so cleaning a disk restores eligibility.
-use crate::download::{converted_file_is_verified, part_path, source_file_is_verified};
+use crate::download::{converted_file_is_verified, part_path, segments_path, source_file_is_verified};
 use crate::error::AssetAiError;
 use crate::registry::ModelSpec;
 use std::collections::BTreeMap;
@@ -14,11 +14,25 @@ fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len())
 }
 
+/// Bytes the volume has given a file. A preallocated file is sparse on unix
+/// until it is written; on Windows its length is reserved at once.
+fn allocated(path: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map_or(0, |m| m.len().min(m.blocks().saturating_mul(512)))
+    }
+    #[cfg(not(unix))]
+    file_len(path)
+}
+
 fn remaining(total: Option<u64>, part: &Path) -> u64 {
     match total {
-        // Oversized partials are not valid resume prefixes.
+        // Oversized partials are not valid resume prefixes. A segmented
+        // partial has its full length from the start: what counts is the
+        // space it takes on the disk.
         Some(total) => {
-            let prefix = file_len(part);
+            let prefix = if segments_path(part).is_file() { allocated(part) } else { file_len(part) };
             total.saturating_sub(if prefix <= total { prefix } else { 0 })
         }
         // Legacy manifests learn their actual size from HTTP headers. Admit
@@ -117,6 +131,20 @@ mod tests {
         }
     }
     impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    /// A segmented partial is preallocated to its full length: the bytes
+    /// still missing from the disk count, not the length.
+    #[cfg(unix)]
+    #[test]
+    fn a_preallocated_segmented_partial_still_needs_its_unwritten_bytes() {
+        let temp = Temp::new();
+        let part = temp.0.join("model.gguf.part");
+        let size = 64 * 1024 * 1024;
+        std::fs::File::create(&part).unwrap().set_len(size).unwrap();
+        assert_eq!(remaining(Some(size), &part), 0, "a plain partial of full length is complete");
+        std::fs::write(segments_path(&part), "{}").unwrap();
+        assert!(remaining(Some(size), &part) > size / 2, "{}", remaining(Some(size), &part));
+    }
+
     fn file(path: &str, size: Option<u64>) -> FileSpec {
         FileSpec { role:None, repo:"fixture".into(),path:path.into(),revision:None,cache_as:path.into(),size,
             sha256:None,local:false,optional:false,converts_to:None,conversion:None }
