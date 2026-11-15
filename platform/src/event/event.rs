@@ -306,6 +306,12 @@ pub enum Event {
     /// If they complete it, an `Event::BackPressed` follows; otherwise it ends with a `Cancel`.
     BackGesture(BackGestureEvent),
 
+    /// The system's light/dark appearance changed (`host_dark()` now says the same). Sent when the
+    /// OS reports it, so an app following the system theme needs no timer.
+    HostAppearance {
+        dark: bool,
+    },
+
     /// Permission check or request result
     PermissionResult(PermissionResult),
 
@@ -468,6 +474,7 @@ impl Event {
             91 => "TrayMenu",
             92 => "TrayClick",
             93 => "NativeLayer",
+            95 => "HostAppearance",
             _ => panic!(),
         }
     }
@@ -573,6 +580,7 @@ impl Event {
             Self::TrayMenu(_) => 91,
             Self::TrayClick(_) => 92,
             Self::NativeLayer(_) => 93,
+            Self::HostAppearance { .. } => 95,
 
             #[cfg(target_arch = "wasm32")]
             Self::ToWasmMsg(_) => 55,

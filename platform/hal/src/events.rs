@@ -352,4 +352,7 @@ hal_events! {
     HostedNativeOut = 156, hosted_native_out { bytes: rng };
     /// The answer to `GpuProfQuery`: a recording (`makepad_gpu_trace::Recording::encode`).
     GpuProfRecording = 157, gpu_prof_recording { bytes: rng };
+    /// The system's light/dark appearance changed (`dark`: 1 dark, 0 light): sent when the OS
+    /// says so, so an app that follows the system theme never has to poll it.
+    Appearance = 158, appearance { dark: u32 };
 }

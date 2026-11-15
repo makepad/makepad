@@ -1208,6 +1208,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 let name: Vec<u16> = (0..64).map(|i| *what.add(i)).take_while(|c| *c != 0).collect();
                 if String::from_utf16_lossy(&name) == "ImmersiveColorSet" && !w.popup() {
                     apply_dark(hwnd);
+                    // and the app hears it (`Event::HostAppearance`): no polling
+                    if let Some(dark) = system_dark() {
+                        w.push(|q, _| q.appearance(dark as u32));
+                    }
                 }
             }
         }

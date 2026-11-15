@@ -1158,6 +1158,10 @@ mod main_loop {
 
     pub fn expect() {}
 
+    #[cfg(target_os = "android")]
+    pub use super::backend::android::host_dark;
+
+    #[cfg(not(target_os = "android"))]
     pub fn host_dark() -> Option<bool> {
         None
     }

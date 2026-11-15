@@ -12,7 +12,7 @@ pub mod jni;
 #[cfg(target_os = "android")]
 pub mod inject;
 #[cfg(target_os = "android")]
-pub use shell::{AndroidBackend, AndroidParams};
+pub use shell::{AndroidBackend, AndroidParams, host_dark};
 #[cfg(target_os = "android")]
 pub use surface::AndroidSurfaces;
 #[cfg(target_os = "android")]

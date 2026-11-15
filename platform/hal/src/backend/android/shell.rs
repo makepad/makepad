@@ -39,6 +39,8 @@ pub(super) struct State {
     /// density, whatever the Activity's own surface is.
     pub xr: Option<([u32; 2], f32)>,
 }
+/// Whether the system is in dark mode (the Activity's night mode, `onNightModeChanged`).
+pub fn host_dark() -> Option<bool> { Some(lock(&Shared::global().state).params.night_mode) }
 pub(super) struct Shared {
     pub registry: Mutex<Registry>,
     pub state: Mutex<State>,

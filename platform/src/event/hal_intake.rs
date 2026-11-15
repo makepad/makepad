@@ -330,6 +330,9 @@ impl Cx {
                     self.hal.frames.w.back_unhandled();
                 }
             }
+            HalEvent::Appearance { dark } => {
+                self.call_event_handler(&Event::HostAppearance { dark: dark != 0 });
+            }
             HalEvent::LongPress { window, x, y, pointer } => {
                 let window_id = window_id(window);
                 let mut abs = dvec2(x, y);

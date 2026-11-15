@@ -149,12 +149,22 @@ unsafe extern "system" fn params(env: *mut JNIEnv, _: jclass, cache: jstring, da
     // sent again on every configuration change (a new density after a fold or a display
     // change); the rotation comes on its own (onDisplayRotation), so keep the last one
     let mut state = lock(&Shared::global().state);
-    let params = AndroidParams { rotation: state.params.rotation, ..params };
+    let dark = params.night_mode;
+    let params = AndroidParams { rotation: state.params.rotation, night_mode: state.params.night_mode, ..params };
     state.params = params;
     drop(state);
+    set_night(dark);
     Shared::global().display();
 }
-unsafe extern "system" fn night_mode(_: *mut JNIEnv, _: jclass, night: jboolean) { lock(&Shared::global().state).params.night_mode = night != 0; }
+unsafe extern "system" fn night_mode(_: *mut JNIEnv, _: jclass, night_on: jboolean) { set_night(night_on != 0); }
+/// The system's dark mode (`host_dark`); a change is sent to the app (`appearance`).
+fn set_night(dark: bool) {
+    let mut state = lock(&Shared::global().state);
+    if state.params.night_mode == dark { return; }
+    state.params.night_mode = dark;
+    drop(state);
+    Shared::global().emit(clock_ns(), |q, _| q.appearance(dark as u32));
+}
 unsafe extern "system" fn display_rotation(_: *mut JNIEnv, _: jclass, rotation: jint) { lock(&Shared::global().state).params.rotation = rotation.rem_euclid(4) as u32; }
 unsafe extern "system" fn choreographer(_: *mut JNIEnv, _: jclass, refresh: jfloat, _: jint) {
     CHOREOGRAPHER.store(AChoreographer_getInstance() as usize, Ordering::Release);
