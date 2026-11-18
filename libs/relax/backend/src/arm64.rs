@@ -6762,9 +6762,10 @@ pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
 /// is the slot array itself).
 const AND_SLOT_BASE: u32 = 0x927D_F000 | (IP0 as u32) << 5 | IP0 as u32;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
 const MRS_SLOT_BASE: u32 = 0xD53B_D060;
-#[cfg(target_os = "android")]
+// Linux (glibc) aarch64 as Android: tpidr_el0 is the thread pointer; the slot is a static-TLS cell above it (os/tls.rs)
+#[cfg(any(target_os = "android", target_os = "linux"))]
 const MRS_SLOT_BASE: u32 = 0xD53B_D040;
 
 /// Under Relax on Android a runtime's block pointer is a word of the outermost runtime's block,
