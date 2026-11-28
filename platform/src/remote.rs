@@ -106,6 +106,10 @@ mod activity;
 mod capture;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "remote_audio.rs"]
+mod audio_service;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "remote_input_rec.rs"]
 mod input_rec;
 
@@ -678,6 +682,7 @@ mod imp {
             status.app = app.clone();
             status.pid = pid;
         }
+        super::audio_service::register();
         #[cfg(relax)]
         {
             let _ = driven;

@@ -473,7 +473,7 @@ impl CxMediaApi for Cx {
         self.hal_use_audio(makepad_hal::media::audio_dir::INPUT, bits, devices);
     }
 
-    fn use_audio_outputs(&mut self, devices: &[AudioDeviceId]) {
+    fn use_audio_outputs_os(&mut self, devices: &[AudioDeviceId]) {
         self.hal_use_audio(makepad_hal::media::audio_dir::OUTPUT, 0, devices);
     }
 

@@ -21,6 +21,7 @@
 //! that buffer is done -- right away when no buffer is being fed, otherwise
 //! by the next call into the registry after it. A tap that panics is dropped
 //! from its slot on the spot and leaked, never freed on the realtime thread.
+//! Tap administration shares one mutex. The realtime walk never takes it.
 
 use relax_attr::relax;
 use crate::audio::{AudioBuffer, AudioInfo};
@@ -48,6 +49,7 @@ struct Entry {
 }
 
 static SLOTS: [AtomicPtr<Entry>; MAX_TAPS] = [const { AtomicPtr::new(null_mut()) }; MAX_TAPS];
+static ADMIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Removed taps a feed may still be inside, waiting to be dropped.
 const MAX_RETIRED: usize = 2 * MAX_TAPS;
 static RETIRED: [AtomicPtr<Entry>; MAX_RETIRED] =
@@ -71,6 +73,7 @@ where
 }
 
 pub fn add_audio_output_tap_box(f: AudioOutputTapFn) -> Option<u64> {
+    let _admin = ADMIN.lock().unwrap_or_else(|poison| poison.into_inner());
     reclaim_retired();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let entry = Box::into_raw(Box::new(Entry {
@@ -98,6 +101,7 @@ pub fn add_audio_output_tap_box(f: AudioOutputTapFn) -> Option<u64> {
 /// registry after that buffer is done. An id that is no longer installed is
 /// a no-op, and never reaches a later tap in the same slot.
 pub fn remove_audio_output_tap(id: u64) {
+    let _admin = ADMIN.lock().unwrap_or_else(|poison| poison.into_inner());
     reclaim_retired();
     for slot in SLOTS.iter() {
         let entry = slot.load(Ordering::SeqCst);
@@ -181,6 +185,7 @@ fn reclaim_retired() {
 /// True while at least one tap is installed. Also drops removed taps whose
 /// last buffer has since been fed.
 pub fn audio_output_tap_active() -> bool {
+    let _admin = ADMIN.lock().unwrap_or_else(|poison| poison.into_inner());
     reclaim_retired();
     ACTIVE.load(Ordering::Acquire)
 }

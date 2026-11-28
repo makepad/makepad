@@ -735,18 +735,36 @@ impl Cx {
                 #[cfg(target_os = "android")]
                 CxOsOp::HapticFeedback(kind) => self.hal_haptic(kind),
                 CxOsOp::StopLocationUpdates => self.hal_location(makepad_hal::media::location_op::STOP),
+                // AVPlayer and other native players send sound directly to the OS, outside the output seam.
                 CxOsOp::PrepareVideoPlayback(video_id, source, camera_preview, _gl_handle, texture_id, autoplay, looping) => {
-                    self.hal_prepare_video(video_id, source, Some(texture_id), autoplay, looping, camera_preview)
+                    self.hal_prepare_video(video_id, source, Some(texture_id), autoplay, looping, camera_preview);
+                    if crate::audio_mute::process_muted() {
+                        self.hal_video_control(video_id, makepad_hal::media::video_op::MUTE, 0);
+                    }
                 }
-                CxOsOp::PrepareAudioPlayback(video_id, source, autoplay, looping) => self.hal_prepare_video(video_id, source, None, autoplay, looping, crate::event::video_playback::CameraPreviewMode::Texture),
+                CxOsOp::PrepareAudioPlayback(video_id, source, autoplay, looping) => {
+                    self.hal_prepare_video(video_id, source, None, autoplay, looping, crate::event::video_playback::CameraPreviewMode::Texture);
+                    if crate::audio_mute::process_muted() {
+                        self.hal_video_control(video_id, makepad_hal::media::video_op::MUTE, 0);
+                    }
+                }
                 CxOsOp::BeginVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::PLAY, 0),
                 CxOsOp::PauseVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::PAUSE, 0),
                 CxOsOp::ResumeVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::RESUME, 0),
                 CxOsOp::MuteVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::MUTE, 0),
-                CxOsOp::UnmuteVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::UNMUTE, 0),
+                CxOsOp::UnmuteVideoPlayback(v) => {
+                    if !crate::audio_mute::process_muted() {
+                        self.hal_video_control(v, makepad_hal::media::video_op::UNMUTE, 0);
+                    }
+                }
                 CxOsOp::CleanupVideoPlaybackResources(v) => self.hal_video_control(v, makepad_hal::media::video_op::CLEANUP, 0),
                 CxOsOp::SeekVideoPlayback(v, position_ms) => self.hal_video_control(v, makepad_hal::media::video_op::SEEK, position_ms),
-                CxOsOp::SetVideoVolume(v, volume) => self.hal_video_control(v, makepad_hal::media::video_op::VOLUME, (volume as f32).to_bits() as u64),
+                // Some players (Android's) mute by volume, so a volume change could unmute them.
+                CxOsOp::SetVideoVolume(v, volume) => {
+                    if !crate::audio_mute::process_muted() {
+                        self.hal_video_control(v, makepad_hal::media::video_op::VOLUME, (volume as f32).to_bits() as u64);
+                    }
+                }
                 CxOsOp::SetVideoPlaybackRate(v, rate) => self.hal_video_control(v, makepad_hal::media::video_op::RATE, (rate as f32).to_bits() as u64),
                 CxOsOp::SelectVideoTrack(v, track) => self.hal_video_control(v, makepad_hal::media::video_op::SELECT_VIDEO_TRACK, track as u64),
                 CxOsOp::SelectAudioTrack(v, track) => self.hal_video_control(v, makepad_hal::media::video_op::SELECT_AUDIO_TRACK, track as u64),

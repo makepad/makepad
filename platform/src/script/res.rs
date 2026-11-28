@@ -1065,6 +1065,12 @@ pub fn new_loader(vm: &mut ScriptVm) -> ScriptObject {
 
     // Get the path of the resource
     vm.set_handle_getter(res_type, |vm, pself, prop| {
+        // Where a resource lives and what it holds are local file access. A guest that may not
+        // load local resources still draws a handle it was given, but cannot read its location,
+        // its bytes, or a load error naming its path.
+        if (prop == id!(path) || prop == id!(data) || prop == id!(error)) && !local_resources_allowed(vm) {
+            return script_err_io!(vm.trap(), "reading a resource's path, data or error needs local resource access");
+        }
         if let Some(handle) = pself.as_handle() {
             let heap_key = vm.heap_key();
             let cx = vm.host.cx_mut();

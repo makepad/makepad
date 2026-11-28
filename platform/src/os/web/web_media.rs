@@ -84,7 +84,7 @@ impl CxMediaApi for Cx {
         self.os.web_audio().lock().unwrap_or_else(|e| e.into_inner()).use_audio_inputs(&mut self.os, devices);
     }
 
-    fn use_audio_outputs(&mut self, devices: &[AudioDeviceId]) {
+    fn use_audio_outputs_os(&mut self, devices: &[AudioDeviceId]) {
         self.os.web_audio().lock().unwrap_or_else(|e| e.into_inner()).use_audio_outputs(&mut self.os, devices);
     }
 
