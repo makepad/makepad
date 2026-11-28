@@ -3569,29 +3569,34 @@ struct RunOut {
     app: String,
     r: Arc<Running>,
     scan: Scan,
-    /// the process wrote a line: it started, whatever it said
+    /// the log received output, including pending notices before the run starts
     wrote: bool,
     /// cargo builds the tree's JIT ([`jit_build_line`]): the run is busy, not silent
     building: bool,
-    /// its lease's run started: its JIT was selected, built, or another lease's build of it waited
-    /// for ([`startup_due`])
-    started: bool,
+    /// Wall time in ms when the run started or its follow resumed. Startup quiet counts from here.
+    started_ms: Option<u64>,
 }
 
-/// Whether a run's silence can be its missing startup line ([`no_startup_said`]): it wrote output
-/// and announced no pid, its lease's run started, and no JIT build shows in its output. Until its
+/// The start from which to count quiet for a missing startup line ([`no_startup_said`]), once the
+/// log has output, the run has announced no pid, and no JIT build shows in its output. Until its
 /// run starts the session waits for its JIT, however long that takes, and its caller hears what it
 /// waits for; only a failed build (with its error) or a cancel ends that wait. A lane's Windows
 /// test session was failed at 2 min while its box built the dev JIT for 192 s, whose lines only
 /// come with the run, and its tests then passed (W22551, 11-26).
-fn startup_due(pids: Option<(u32, u32)>, wrote: bool, started: bool, building: bool) -> bool {
-    pids.is_none() && wrote && started && !building
+fn startup_due(pids: Option<(u32, u32)>, wrote: bool, started_ms: Option<u64>, building: bool) -> Option<u64> {
+    started_ms.filter(|_| pids.is_none() && wrote && !building)
+}
+
+/// W29877 (11-28) reported a missing startup line as its run began after a 131 s dev JIT build.
+/// Its last pending notice predated the build. Only quiet since the run started counts.
+fn startup_quiet_ms(log_quiet_ms: Option<u64>, started_ms: u64, now_ms: u64) -> Option<u64> {
+    log_quiet_ms.map(|quiet| quiet.min(now_ms.saturating_sub(started_ms)))
 }
 
 /// What a session says while its process wrote output and none of it was a startup line.
 const NO_STARTUP_LINE: &str = "no startup line read from the JIT; if the lane's tree is older than the master's, merge the tip (`devhub lanes merge rc-";
 
-/// Why a run that wrote output has no pid: the session's reason, when its process has been quiet
+/// Why a run that wrote output has no pid: the session's reason, when quiet since its start lasts
 /// past `bound_ms` (the previous test's measured time plus [`crate::state::STARTUP_MARGIN_MS`], the
 /// margin the client's own phase notice waits) with no startup line read. A process still writing
 /// is compiling or booting: that is not a failure. Nor is a run whose box's cargo still builds its
@@ -3632,10 +3637,12 @@ fn startup_read(s: &mut Live) -> bool {
 /// A run that wrote output and read no startup line, quiet past its bound, is said once: in its
 /// session's note (so every call and the client's phase say it), in the inbox, and, for a test
 /// session, as the failed answer of its call, which otherwise waits on a pid that never comes.
-fn no_startup_said(ctx: &Ctx, id: &str) {
+fn no_startup_said(ctx: &Ctx, id: &str, started_ms: u64) {
     let Some(x) = get(ctx, id).filter(|x| x.state == "running" && !x.note.starts_with(NO_STARTUP_LINE)) else { return };
     let bound = x.patch.as_ref().and_then(|p| p.tests.as_ref()).map_or(0, |t| t.ms.max(0.0) as u64).saturating_add(crate::state::STARTUP_MARGIN_MS);
-    let Some(why) = no_startup_line(x.pid, true, false, quiet_ms(&x, wall_ms()), bound, &x.lane) else { return };
+    let now = wall_ms();
+    let quiet = startup_quiet_ms(quiet_ms(&x, now), started_ms, now);
+    let Some(why) = no_startup_line(x.pid, true, false, quiet, bound, &x.lane) else { return };
     let x = set(ctx, id, |s| s.note = why.clone());
     event(ctx, Sev::Warn, format!("live {id}: {why}"), x.as_ref());
     if let Some(x) = x.filter(|x| x.test) {
@@ -4388,8 +4395,7 @@ fn run_processes(ctx: &Arc<Ctx>, id: &str, r: &Arc<Running>, mut follow: Option<
         let log_start = file.metadata().map_err(|e| e.to_string())?.len();
         let pids = follow.filter(|_| x.pid > 0).map(|_| (x.pid, if x.run_pid > 0 { x.run_pid } else { x.pid }));
         let building = pids.is_none() && building_in_log(&x, follow);
-        // (a run followed again has started)
-        let out = RunOut { file, buf: Vec::new(), pids, app: x.app.clone(), r: r.clone(), scan: Scan::default(), wrote: false, building, started: follow.is_some() };
+        let out = RunOut { file, buf: Vec::new(), pids, app: x.app.clone(), r: r.clone(), scan: Scan::default(), wrote: false, building, started_ms: None };
         let shared = Arc::new(Mutex::new(out));
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (c2, id2, s2, d2, r2) = (ctx.clone(), id.to_string(), shared.clone(), done.clone(), r.clone());
@@ -4399,8 +4405,8 @@ fn run_processes(ctx: &Arc<Ctx>, id: &str, r: &Arc<Running>, mut follow: Option<
         let watcher = std::thread::Builder::new().name("devhub-live-pid".into()).spawn(move || {
             let mut seen = None;
             while !d2.load(std::sync::atomic::Ordering::SeqCst) && running(&id2).is_some() {
-                let (pids, wrote, started, building) = { let o = s2.lock().unwrap(); (o.pids, o.wrote, o.started, o.building) };
-                if startup_due(pids, wrote, started, building) { no_startup_said(&c2, &id2); }
+                let (pids, wrote, started_ms, building) = { let o = s2.lock().unwrap(); (o.pids, o.wrote, o.started_ms, o.building) };
+                if let Some(start) = startup_due(pids, wrote, started_ms, building) { no_startup_said(&c2, &id2, start); }
                 if let Some((pid, run_pid)) = pids.filter(|pair| Some(*pair) != seen) {
                     let first = seen.is_none();
                     let guard = (first && r2.test).then(|| {
@@ -4458,7 +4464,10 @@ fn run_processes(ctx: &Arc<Ctx>, id: &str, r: &Arc<Running>, mut follow: Option<
             fn flush(&mut self) -> std::io::Result<()> { self.0.lock().unwrap().flush() }
         }
         let res = match follow.take() {
-            Some((n, off)) => r.held.follow(n, off, &mut Shared(shared)),
+            Some((n, off)) => {
+                s4.lock().unwrap().started_ms = Some(wall_ms());
+                r.held.follow(n, off, &mut Shared(shared))
+            }
             None => {
                 let ask = asked.take().unwrap_or_else(|| {
                     let ask = crate::proto::request_id();
@@ -4467,7 +4476,7 @@ fn run_processes(ctx: &Arc<Ctx>, id: &str, r: &Arc<Running>, mut follow: Option<
                 });
                 r.held.run_live(&ask, &argv, x.offline, &mut Shared(shared), &mut |n| {
                     set(ctx, id, |s| { s.run_n = n; s.run_log_start = log_start; });
-                    s4.lock().unwrap().started = true;
+                    s4.lock().unwrap().started_ms = Some(wall_ms());
                 })
             }
         };
@@ -4876,9 +4885,19 @@ mod announce_tests {
         // Before its lease's run starts the session waits for its JIT, whatever that takes and
         // whatever its pending lines say: a dev JIT's store build says itself only once the run
         // starts, and W22551 was failed at 2 min of its 192 s build (11-26)
-        assert!(!super::startup_due(None, true, false, false), "its run not started: its JIT is still resolved or built");
-        assert!(super::startup_due(None, true, true, false), "started, with output and no pid: its silence counts");
-        assert!(!super::startup_due(Some((7, 7)), true, true, false) && !super::startup_due(None, false, true, false) && !super::startup_due(None, true, true, true), "a pid read, no output yet, or a JIT build in its output");
+        let start = Some(5_000);
+        assert_eq!(super::startup_due(None, true, None, false), None, "its run not started: its JIT is still resolved or built");
+        assert_eq!(super::startup_due(None, true, start, false), start, "started, with output and no pid: its silence counts");
+        assert!(super::startup_due(Some((7, 7)), true, start, false).is_none() && super::startup_due(None, false, start, false).is_none() && super::startup_due(None, true, start, true).is_none(), "a pid read, no output yet, or a JIT build in its output");
+        let now = 400_000;
+        for (log_quiet, run_age, said, why) in [
+            (131_000, 0, false, "W29877: the run just started after its dev JIT build"),
+            (131_000, 125_000, true, "the run itself has been quiet past the bound"),
+            (10_000, 300_000, false, "a recent log write resets the quiet"),
+        ] {
+            let quiet = super::startup_quiet_ms(Some(log_quiet), now - run_age, now);
+            assert_eq!(super::no_startup_line(0, true, false, quiet, 120_000, "fab").is_some(), said, "{why}");
+        }
         // Its startup line read late withdraws the failure: the verdict it failed is pending again
         // as it was, so its run's verdict answers and a retry waits for that; a verdict failed for
         // anything else stays failed

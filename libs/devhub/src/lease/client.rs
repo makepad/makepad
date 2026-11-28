@@ -66,6 +66,7 @@ pub const HELP: &str = "  lease <kind> [--node N [--series S|--pin-why R]|--need
                                           ci: its own tree and target, beside ordinary work, never timed or user boxes;
                                           --needs gui=1: a run that opens windows (a test, a timed GUI measurement),
                                           on its box's WM display, only nodes that take screen leases;
+                                          lan=1: the run uses the LAN (any MAKEPAD_LAN=1 run asks it by itself): no Mac, as macOS keeps devhub's children off the Local Network;
                                           gpu=1: a box with a GPU, gpu=<name>: one with that in its name;
                                           gpu on a Mac is a GPU timing, which drains its box: pictures and counters
                                           that read no timing take --untimed, a test sharing its box);
@@ -676,6 +677,18 @@ const FLAG_FIELDS: &[(&[&str], &str)] = &[
     (&["--look"], "look"),
 ];
 
+/// Infer placement once, from this request's environment and command (including shell words).
+pub(crate) fn infer_lan_need(needs: &mut Vec<(String, String)>, env: &[(String, String)], argv: &[String]) {
+    if needs.iter().any(|(k, _)| k == "lan") { return; }
+    let boundary = |c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '"' | '\'' | '`');
+    if env.iter().any(|(k, v)| k == "MAKEPAD_LAN" && v == "1")
+        || argv.iter().any(|arg| arg.split(boundary).any(|word| word == "MAKEPAD_LAN=1"))
+    {
+        needs.push(("lan".into(), "1".into()));
+        eprintln!("devhub: MAKEPAD_LAN=1: this run needs the LAN, so it asks lan=1 (macOS keeps devhub's children off the Local Network): it goes to a box that is not a Mac");
+    }
+}
+
 /// The flags shared by `lease` and `run`.
 fn parse(kind: &str, lane: Option<&str>, args: &[&str]) -> Result<Opts, String> {
     let kind = Kind::parse(kind).ok_or_else(|| format!("unknown kind `{kind}`"))?;
@@ -780,6 +793,7 @@ fn parse(kind: &str, lane: Option<&str>, args: &[&str]) -> Result<Opts, String> 
     if req.untimed && kind == Kind::Timed {
         return Err("--untimed with a timed lease: a timed lease times; GPU work that reads no timing is `gpu --untimed`".into());
     }
+    infer_lan_need(&mut req.needs, &[], &cmd);
     Ok(Opts { req, watch, keep, cmd, tree, native, routed: String::new(), patches: Vec::new(), commits_only, inputs, for_node, exit_to, start_within: None, env: Vec::new(), fresh: false })
 }
 
@@ -2421,6 +2435,7 @@ fn test(lane: &str, pkg: &str, rest: &[&str]) -> i32 {
         }
         if live && native { return Err("--native cannot be combined with --live".into()); }
         if !env.is_empty() && !live { return Err("--env sets a live session's environment: add --live".into()); }
+        infer_lan_need(&mut o.req.needs, &env, &[]);
         o.env = env;
         o.fresh = fresh;
         // (--cost and --est-min are the live job's hints, as everywhere: refused, two lanes lost a
@@ -5288,6 +5303,23 @@ mod tests {
         assert_eq!((req.avoid, req.needs, req.node.as_deref()), (vec!["box-a".to_string(), "box-b".to_string()], pairs(&[("os", "linux"), ("gpu", "1")]), Some("box-c")));
         assert_eq!(parse("build", Some("lane-a"), &["--node", "box-a", "--node", "box-b"]).err(), Some("--node box-b after --node box-a: a lease names one box (--avoid keeps it off others)".to_string()));
         assert!(parse("build", Some("lane-a"), &["--needs", "os=linux", "--needs", "os=macos"]).is_err_and(|e| e.contains("--needs os=macos after os=linux")));
+        for (args, expected) in [
+            (&["--", "env", "MAKEPAD_LAN=1", "x"][..], "lan=1"),
+            (&["--", "sh", "-c", "MAKEPAD_LAN=1 python3 x.py"], "lan=1"),
+            (&["--", "sh", "-c", "x && MAKEPAD_LAN=1 y"], "lan=1"),
+            (&["--", "env", "MAKEPAD_LAN=0", "x"], ""),
+            (&["--", "env", "XMAKEPAD_LAN=1", "x"], ""),
+            (&["--", "sh", "-c", "MAKEPAD_LAN=10 x"], ""),
+            (&["--needs", "lan=0", "--", "env", "MAKEPAD_LAN=1", "x"], "lan=0"),
+        ] {
+            assert_eq!(parse("test", Some("lane-a"), args).unwrap().req.needs, super::super::sched::parse_needs(expected), "{args:?}");
+        }
+        let env = pairs(&[("MAKEPAD_LAN", "1")]);
+        for (explicit, expected) in [("os=linux", "os=linux,lan=1"), ("lan=0", "lan=0"), ("lan=1", "lan=1")] {
+            let mut needs = super::super::sched::parse_needs(explicit);
+            infer_lan_need(&mut needs, &env, &[]);
+            assert_eq!(needs, super::super::sched::parse_needs(expected), "--env MAKEPAD_LAN=1 with --needs {explicit}");
+        }
         // a command that reads its script from stdin is refused: its run gets none (11-21)
         for cmd in [&["bash", "/dev/stdin", "a"][..], &["/bin/sh", "-s", "x"], &["bash"], &["sh", "-e"], &["python3", "/dev/fd/0"]] {
             let args: Vec<&str> = ["--"].into_iter().chain(cmd.iter().copied()).collect();

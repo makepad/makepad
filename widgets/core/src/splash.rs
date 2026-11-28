@@ -12,6 +12,7 @@ use crate::{
         SplashThemeScript, SplashVmConfig, SplashVmId, MAIN_SPLASH_VM_ID,
     },
     widget_tree::CxWidgetExt,
+    IsolateWidgets,
 };
 
 script_mod! {
@@ -23,6 +24,14 @@ script_mod! {
     mod.widgets.Splash = set_type_default() do mod.widgets.SplashBase{
         width: Fill height: Fit
     }
+}
+
+/// Where the last body evaluation spent its time, in milliseconds: running the source (tokenize,
+/// parse and the interpreter) and building or reapplying its widget tree from the result.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SplashEvalTimes {
+    pub source_ms: f64,
+    pub instantiate_ms: f64,
 }
 
 #[derive(Script, WidgetRef, WidgetRegister)]
@@ -48,6 +57,9 @@ pub struct Splash {
     /// Host-only grant override, taking precedence over `allow_net`.
     #[rust]
     host_grants: Option<HostGrants>,
+    /// Widget modules the host selects before creating the isolate.
+    #[rust]
+    isolate_widgets: IsolateWidgets,
     /// Effective persistent grants after intersection with the enclosing VM.
     #[rust(HostGrants::NONE)]
     granted: HostGrants,
@@ -109,6 +121,12 @@ pub struct Splash {
     /// of evaluating the body a second time in a throwaway isolate to find out.
     #[rust]
     last_errors: Vec<String>,
+    /// The located errors of the last evaluation of the body, kept when it stopped the isolate,
+    /// each at its line in the body (from 1): a host shows the body's own line and message.
+    #[rust]
+    last_error_records: Vec<makepad_script::ScriptErrorRecord>,
+    #[rust]
+    last_eval_times: SplashEvalTimes,
     /// Whether the view has already been replaced with the host's stop label.
     /// The reason and the decision to allow execution belong to the VM.
     #[rust]
@@ -326,10 +344,38 @@ impl Splash {
             self.styled = self.current_style();
             self.vm_id = cx.alloc_splash_vm_with_config(SplashVmConfig {
                 grants: requested,
+                widgets: self.isolate_widgets,
                 theme: self.theme,
                 ..SplashVmConfig::default()
             });
             self.granted = cx.with_script_vm_id(self.vm_id, |vm| vm.cx().script_data.std.grants());
+        }
+    }
+
+    /// Choose the widget modules this isolate carries, before allocating it.
+    pub fn set_isolate_widgets(&mut self, widgets: IsolateWidgets) {
+        assert!(self.vm_id == MAIN_SPLASH_VM_ID, "set_isolate_widgets must precede isolate allocation");
+        self.isolate_widgets = widgets;
+    }
+
+    /// Allocate the isolate once with its selected grants, widgets and theme. The first
+    /// allocation of a registration shape learns its module keys eagerly. Later allocations
+    /// leave UI registration to [`Self::step_isolate_ui`] or the first use of those modules.
+    pub fn prepare_isolate(&mut self, cx: &mut Cx) {
+        self.ensure_isolate(cx);
+    }
+
+    /// Run one unit of lazy UI registration. Returns true while more units remain.
+    pub fn step_isolate_ui(&mut self, cx: &mut Cx) -> bool {
+        self.vm_id != MAIN_SPLASH_VM_ID && cx.step_isolate_ui(self.vm_id)
+    }
+
+    /// Stop and release the isolate, including one prepared before any body was set.
+    pub fn retire(&mut self, cx: &mut Cx) {
+        if self.vm_id != MAIN_SPLASH_VM_ID || self.showing_stop {
+            self.body.set("");
+            self.stop(cx);
+            self.redraw(cx);
         }
     }
 
@@ -402,6 +448,8 @@ impl Splash {
         let mut new_view = None;
         let mut body_modules_out = Vec::new();
         let mut errors_out = vec!["the script crashed its isolate".to_string()];
+        let mut records_out = Vec::new();
+        let mut times = SplashEvalTimes::default();
         crate::widget_async::contain_isolate_panic("app source eval", || {
             // An isolate whose library is not registered yet takes the sheet into the
             // registration itself: once, styled, instead of the stock library and then this.
@@ -417,13 +465,14 @@ impl Splash {
                     }
                 });
             }
-            let (view, body_modules, errors) = cx.with_script_vm_id(vm_id, |vm| {
+            let (view, body_modules, errors, records) = cx.with_script_vm_id(vm_id, |vm| {
                 // Everything on `mod` that is not the body's own; whatever the run
                 // adds beyond this is the body's.
                 let mut known = module_keys(vm);
                 known.retain(|key| !body_modules.contains(key));
                 let saved = if preserve { snapshot_modules(vm, &body_modules) } else { Vec::new() };
                 vm.capture_errors();
+                let source_start = crate::makepad_platform::monotonic_seconds();
                 let value = vm.with_callback_fuel(|vm| {
                     if preserve {
                         vm.with_reload(|vm| vm.eval_with_append_source(script_mod, &code, NIL.into()))
@@ -431,7 +480,8 @@ impl Splash {
                         vm.eval_with_append_source(script_mod, &code, NIL.into())
                     }
                 });
-                if vm.bx.is_poisoned() { return (None, Vec::new(), Vec::new()); }
+                times.source_ms = (crate::makepad_platform::monotonic_seconds() - source_start) * 1000.;
+                if vm.bx.is_poisoned() { return (None, Vec::new(), Vec::new(), vm.take_error_records()); }
                 if preserve {
                     restore_modules(vm, saved);
                 }
@@ -439,7 +489,8 @@ impl Splash {
                     .into_iter()
                     .filter(|key| !known.contains(key))
                     .collect();
-                let mut errors = vm.take_errors();
+                let records = vm.take_error_records();
+                let mut errors: Vec<String> = records.iter().map(|record| record.text().to_owned()).collect();
                 for e in &errors {
                     log!("splash: {}", e);
                 }
@@ -447,10 +498,13 @@ impl Splash {
                     errors.push("script has no root widget (e.g. View{...}) as its final expression".to_string());
                 }
                 let view = if !value.is_err() && !value.is_nil() {
-                    if preserve {
+                    let instantiate_start = crate::makepad_platform::monotonic_seconds();
+                    let view = if preserve {
                         self.view.script_apply(vm,&Apply::ScriptReapply,&mut Scope::empty(),value);
                         None
-                    } else {Some(View::script_from_value(vm, value))}
+                    } else {Some(View::script_from_value(vm, value))};
+                    times.instantiate_ms = (crate::makepad_platform::monotonic_seconds() - instantiate_start) * 1000.;
+                    view
                 } else {
                     // A body that fails to evaluate leaves the Splash showing
                     // its previous view — or nothing at all. Say so: a silent
@@ -464,12 +518,25 @@ impl Splash {
                     }
                     None
                 };
-                (view, body_modules, errors)
+                (view, body_modules, errors, records)
             });
             new_view = view;
             body_modules_out = body_modules;
             errors_out = errors;
+            records_out = records;
         });
+        self.last_eval_times = times;
+        // Kept through a stop: the stop's reason has no location, these do. Their lines
+        // become the body's own, counted from 1, past the prefix's.
+        let prefix_lines = if self.granted.contains(HostGrants::NETWORK) { SPLASH_NET_PREFIX_LINES } else { SPLASH_PREFIX_LINES };
+        // A record is the provided crate's: it is read through its view and rebuilt, never
+        // reached into.
+        self.last_error_records = records_out.iter().map(|record| {
+            let view = record.view();
+            if !view.has_loc { return record.clone() }
+            let at = makepad_script::vm_api::ScriptLineCol { line: (view.line + 1).saturating_sub(prefix_lines).max(1), col: view.col };
+            makepad_script::ScriptErrorRecord::from_parts(Some(view.file), &at, view.message, view.text)
+        }).collect();
         if self.show_poison(cx) { return; }
         self.last_errors = errors_out;
         self.body_modules = body_modules_out;
@@ -506,6 +573,7 @@ impl Splash {
     fn stop(&mut self, cx: &mut Cx) {
         if self.showing_stop || self.vm_id == MAIN_SPLASH_VM_ID {
             self.last_errors.clear(); // clear the stopped box along with its message
+            self.last_error_records.clear();
         }
         self.showing_stop = false;
         self.view = cx.with_vm(|vm| View::script_from_value(vm, NIL.into()));
@@ -1103,6 +1171,32 @@ impl Splash {
 }
 
 impl SplashRef {
+    /// See [`Splash::set_isolate_widgets`].
+    pub fn set_isolate_widgets(&self, widgets: IsolateWidgets) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_isolate_widgets(widgets);
+        }
+    }
+
+    /// See [`Splash::prepare_isolate`].
+    pub fn prepare_isolate(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.prepare_isolate(cx);
+        }
+    }
+
+    /// See [`Splash::step_isolate_ui`].
+    pub fn step_isolate_ui(&self, cx: &mut Cx) -> bool {
+        self.borrow_mut().is_some_and(|mut inner| inner.step_isolate_ui(cx))
+    }
+
+    /// See [`Splash::retire`].
+    pub fn retire(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.retire(cx);
+        }
+    }
+
     /// See [`Splash::set_grants`].
     pub fn set_grants(&self, grants: HostGrants) {
         if let Some(mut inner) = self.borrow_mut() {
@@ -1119,6 +1213,17 @@ impl SplashRef {
     /// Errors from the last body evaluation, or the reason its widget tree stopped.
     pub fn last_errors(&self) -> Vec<String> {
         self.borrow().map(|inner| inner.last_errors.clone()).unwrap_or_default()
+    }
+
+    /// Where the last body evaluation spent its time.
+    pub fn last_eval_times(&self) -> SplashEvalTimes {
+        self.borrow().map(|inner| inner.last_eval_times).unwrap_or_default()
+    }
+
+    /// The located errors of the last evaluation of the body, kept through a stop, each at its
+    /// line in the body, counted from 1.
+    pub fn last_error_records(&self) -> Vec<makepad_script::ScriptErrorRecord> {
+        self.borrow().map(|inner| inner.last_error_records.clone()).unwrap_or_default()
     }
 
     /// See [`Splash::set_theme`].
@@ -1195,6 +1300,82 @@ impl SplashRef {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_script_global(cx, key, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod prepared_isolate_tests {
+    use super::*;
+    use crate::IsolateWidgets;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_prepared_isolate_registers_in_steps_then_runs_a_base_body() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let surface = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(makepad_script::script! {use mod.widgets.* Splash{}});
+            WidgetRef::script_from_value(vm, value)
+        });
+        let splash = surface.as_splash();
+        splash.set_isolate_widgets(IsolateWidgets::Base);
+        splash.set_grants(HostGrants::NONE);
+        assert!(!splash.step_isolate_ui(&mut cx), "no isolate to register yet");
+
+        let retire = |cx: &mut Cx, heap| {
+            let id = splash.borrow().unwrap().vm_id;
+            splash.retire(cx);
+            splash.retire(cx);
+            assert!(splash.isolate_heap_key(cx).is_none(), "the Splash released its heap");
+            assert!(crate::widget_async::splash_vm_base(cx, id).is_none(), "the VM was reclaimed");
+            assert!(!cx.with_vm_of_heap(heap, &mut |_| panic!("a retired heap ran a callback")));
+            assert!(!splash.step_isolate_ui(cx), "a retired Splash has no more units");
+        };
+
+        let start = Instant::now();
+        splash.prepare_isolate(&mut cx);
+        let cold = start.elapsed();
+        assert!(!splash.step_isolate_ui(&mut cx), "the first allocation registered Base eagerly");
+        let heap = splash.isolate_heap_key(&mut cx).unwrap();
+        retire(&mut cx, heap);
+
+        let start = Instant::now();
+        splash.prepare_isolate(&mut cx);
+        let warm = start.elapsed();
+        let heap = splash.isolate_heap_key(&mut cx).unwrap();
+        splash.prepare_isolate(&mut cx);
+        assert_eq!(splash.isolate_heap_key(&mut cx), Some(heap), "preparing twice keeps one isolate");
+        let mut steps = 0;
+        let mut slowest = (Duration::ZERO, 0);
+        loop {
+            let start = Instant::now();
+            let more = splash.step_isolate_ui(&mut cx);
+            let elapsed = start.elapsed();
+            steps += 1;
+            if elapsed > slowest.0 {
+                slowest = (elapsed, steps);
+            }
+            if !more {
+                break;
+            }
+        }
+        eprintln!("Base isolate cold allocation {cold:?}, warm allocation {warm:?}, slowest warm step {} of {steps} took {:?}", slowest.1, slowest.0);
+        assert!(steps > 1, "warm registration yielded between units");
+        assert!(!splash.step_isolate_ui(&mut cx), "finished registration stays finished");
+
+        splash.borrow_mut().unwrap().set_vm_policy(&mut cx, makepad_script::ScriptVmPolicy::untrusted()).unwrap();
+        splash.set_text(&mut cx, r#"SolidView{ H1{text: "x"} }"#);
+        let errors = splash.last_errors();
+        assert!(errors.is_empty(), "the Base body must build: {errors:?}");
+        {
+            let inner = splash.borrow().unwrap();
+            assert_eq!(inner.granted, HostGrants::NONE);
+            let solid = inner.view.children[0].1.borrow::<View>().expect("the SolidView child");
+            assert_eq!(solid.children[0].1.text(), "x", "the heading was built");
+        }
+        splash.set_text(&mut cx, "Markdown{}");
+        assert!(!splash.last_errors().is_empty(), "Markdown is outside Base");
+        retire(&mut cx, heap);
     }
 }
 
@@ -2064,7 +2245,22 @@ mod g1_guard_tests {
             let errors = vm.take_errors();
             assert!(result.is_err() && errors.iter().any(|e| e.contains("host request")),
                 "guest HTTP calls must be denied by the grant: {errors:?}");
+            for read in [
+                makepad_script::script! { mod.theme.font_label.font_family[0].res.path },
+                makepad_script::script! { mod.theme.font_label.font_family[0].res.data },
+            ] {
+                vm.capture_errors();
+                let result = vm.eval(read);
+                let errors = vm.take_errors();
+                assert!(result.is_err() && errors.iter().any(|e| e.contains("local resource access")),
+                    "an offline guest cannot read a theme resource's path or bytes: {result:?} {errors:?}");
+            }
         });
+        let path = cx.with_vm(|vm| {
+            let path = vm.eval(makepad_script::script! { mod.theme.font_label.font_family[0].res.path });
+            vm.string_with(path, |_, s| s.to_owned()).unwrap_or_default()
+        });
+        assert!(path.ends_with("IBMPlexSans-Text.ttf"), "the host still reads its own resource's path: {path:?}");
         splash.stop(&mut cx);
     }
 }

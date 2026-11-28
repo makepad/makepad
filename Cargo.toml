@@ -3,7 +3,6 @@ workspace.members = [
     "tools/checks_probe",
     "tools/ci_merge",
     "tools/private_check",
-    "tools/uv_unwrap_corpus",
     # === app ===
     "apps/browser",
     "apps/browser_host",
@@ -115,8 +114,6 @@ workspace.members = [
     "libs/ai/livepipe",
     # Constructive solid geometry.
     "libs/csg/csg",
-    "libs/csg/csg_brep",
-    "libs/csg/csg_brep_model",
     "libs/csg/csg_cad",
     "libs/csg/csg_graph",
     "libs/csg/csg_boolean",

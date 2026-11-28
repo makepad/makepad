@@ -15,14 +15,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d "${TMPDIR:-/tmp}/merge_break.XXXXXX") || exit 2
 trap 'rm -rf -- "$dir"' EXIT
 export CARGO_TARGET_DIR=$dir/target
+export JIT_SUITES=makepad-render
 g() { git -C "$dir/repo" -c user.name=merge-break -c user.email= -c commit.gpgsign=false "$@" > /dev/null; }
 put() { mkdir -p "$dir/repo/$(dirname "$1")"; printf '%s\n' "$2" > "$dir/repo/$1"; }
-# the gate's packages affected.py looks up (the smoke apps, the other JIT checks, the guards): stubs no diff here reaches
+# Stub the gate packages affected.py looks up. The suite uses shape, just as plan and tool do.
 stubs="apps/stage:makepad-stage apps/scope:makepad-scope apps/sandbox:makepad-sandbox apps/fab:makepad-fab
   apps/synth:makepad-app-synth apps/calculator:makepad-app-calculator platform:makepad-platform draw:makepad-draw
   examples/counter:makepad-example-counter story/web_export:makepad-story-web-export widgets/core:makepad-widgets-core
   libs/render:makepad-render"
-members='"shape", "plan", "tool"'
+members='"shape", "plan*", "tool"'
 for p in $stubs; do
   put "${p%%:*}/Cargo.toml" "[package]
 name = \"${p#*:}\"
@@ -31,6 +32,10 @@ edition = \"2021\""
   put "${p%%:*}/src/lib.rs" 'pub fn f() {}'
   members="$members, \"${p%%:*}\""
 done
+cat >> "$dir/repo/libs/render/Cargo.toml" <<'TOML'
+[dependencies]
+merge-break-shape = { path = "../../shape" }
+TOML
 put Cargo.toml "[workspace]
 members = [$members]
 resolver = \"2\""
@@ -117,6 +122,34 @@ deps() { # deps <label> <expect ok|fail> <rev>: land_gate.sh deps from the base 
 gate sig-alone ok sig
 deps sig-leaves-a-user fail sig
 deps test-alone ok test
+affected() { (cd "$dir/repo" && GATE_RETRY= python3 -I "$here/affected.py" "$base" -); }
+# sig changes the suite's dependency; test changes only another caller of that dependency.
+g checkout -q sig
+out=$(affected) && grep -qxF "suite $JIT_SUITES" <<< "$out" || fail="$fail suite-not-reached-via-shape"
+g checkout -q test
+out=$(affected) && ! grep -q '^suite ' <<< "$out" || fail="$fail suite-reached-via-unrelated-caller"
+if out=$(JIT_SUITES=missing-suite affected 2>&1) || ! grep -qw 'missing-suite' <<< "$out"; then
+  fail="$fail missing-suite-not-reported"
+fi
+# A new workspace member has no manifest at the base. Select it without a git diagnostic.
+g checkout -q -b new-crate "$base"
+put plan-extra/Cargo.toml '[package]
+name = "merge-break-plan-extra"
+version = "0.1.0"
+edition = "2021"'
+put plan-extra/src/lib.rs 'pub fn f() {}'
+g add plan-extra && g commit -q -m new-crate
+affected > "$dir/affected" 2> "$dir/affected.err" || fail="$fail new-crate-selection"
+if [ -s "$dir/affected.err" ]; then cat "$dir/affected.err"; fail="$fail new-crate-stderr"; fi
+diff -u - "$dir/affected" <<'EXPECTED' || fail="$fail new-crate-output"
+why files 2; changed: merge-break-plan-extra; affected gate packages: makepad-app-calculator; feature flips: -
+jit no
+devhub no
+check makepad-app-calculator apps/calculator
+check merge-break-plan-extra plan-extra
+tests merge-break-plan-extra plan-extra
+present makepad-app-calculator apps/calculator --no-default-features --features standalone
+EXPECTED
 gate test-alone ok test
 gate unused-helper warned unused
 g checkout -q -b merged sig

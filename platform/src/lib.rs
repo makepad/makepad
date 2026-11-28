@@ -173,6 +173,7 @@ pub mod screen_capture;
 pub mod system_info;
 pub mod clipboard_read;
 pub mod window_snapshot;
+pub mod audio_mute;
 pub mod audio_output_tap;
 pub mod log_ring;
 

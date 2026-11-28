@@ -2930,6 +2930,7 @@ fn has(c: &Caps, k: &str) -> Option<String> {
     match k {
         "arch" => Some(c.arch.clone()),
         "os" => Some(c.os.clone()),
+        "lan" => Some(if is_mac(c) { "no (macOS keeps devhub's children off the Local Network)" } else { "yes" }.into()),
         "role" => Some(c.role().as_str().to_string()),
         "cores" => Some(c.cores.to_string()),
         "ram" => Some(format!("{:.0}", c.ram_gb)),
@@ -2971,6 +2972,7 @@ fn meets(c: &Caps, k: &str, v: &str) -> bool {
             a == lv || (lv == "x64" && a == "x86_64") || (lv == "arm64" && a == "aarch64") || (lv == "aarch64" && a == "arm64")
         }
         "os" => c.os.eq_ignore_ascii_case(v),
+        "lan" => matches!(lv.as_str(), "0" | "no" | "off" | "false") || !is_mac(c),
         "gpu" => match lv.as_str() {
             "yes" | "on" | "true" => gpu_count(c) > 0,
             "0" | "no" | "off" | "false" => gpu_count(c) == 0,
@@ -4897,7 +4899,6 @@ impl Sched {
     /// [`Self::request`] under a given id (a queued request a previous master persisted).
     fn request_as(&mut self, id: String, req: Req, now: u64) -> String {
         self.seq += 1;
-        let over = self.lane_over(&req, None).map(|(units, _)| units);
         let mut l = self.proposed(id.clone(), req, now);
         // a box's prebuild asked again at a re-plan (a newer tip) keeps the age of the box's first
         // unserved one: re-plans faster than its run started it over each time, and it never
@@ -4911,7 +4912,7 @@ impl Sched {
             self.end_at(i, "denied", Sev::Warn, &format!("evicted by the user ({who} is blocked until `devhub unblock {who}`)"), now);
             return id;
         }
-        if let Some(running) = over {
+        if let Some((running, _)) = self.lane_over(&l.req, Some(&l)) {
             l.lane_note = self.lane_note(&l, now);
             self.event(Sev::Info, format!("{} for {}: past the lane cap ({running}/{} running or asked before it): it runs after other lanes' leases, where none waits", l.tag(), l.req.cap_lane(), self.lane_cap), Some(&l));
         }
@@ -8878,7 +8879,9 @@ impl Sched {
     /// asks waited 342-424 lease-min an hour at the cap (11-16).
     fn lane_note(&self, l: &Lease, now: u64) -> String {
         let mine = |r: &&Lease| r.id != l.id && r.req.kind == l.req.kind && r.req.cap_lane() == l.req.cap_lane();
-        let running: Vec<String> = self.leases.iter().filter(mine).filter(|r| r.state.live()).map(|r| format!("{} for {}", r.id, dur(now.saturating_sub(r.granted_ms.unwrap_or(now))))).collect();
+        let running: Vec<String> = self.leases.iter().filter(mine)
+            .filter(|r| r.state.live() && !r.req.live_app() && !self.between_calls_for_cap(r))
+            .map(|r| format!("{} for {}", r.id, dur(now.saturating_sub(r.granted_ms.unwrap_or(now))))).collect();
         let queued: Vec<&Lease> = self.leases.iter().filter(mine).filter(|r| r.state == State::Queued).collect();
         let same: Vec<String> = queued.iter().filter(|r| r.req.class() == l.req.class()).map(|r| format!("`devhub cancel {}`", r.id)).collect();
         let cancel = if same.is_empty() { "cancel any ask it supersedes (`devhub cancel <id>`)".to_string() } else { format!("cancel the asks of the same command it supersedes: {}", same.join(", ")) };
@@ -8889,6 +8892,16 @@ impl Sched {
     fn lane_block(&self, l: &Lease) -> Option<Block> {
         let (units, ahead) = self.lane_over(&l.req, Some(l))?;
         Some(Block { reason: format!("lane cap {units}/{}", self.lane_cap), blockers: ahead, disk: false })
+    }
+
+    /// Whether live test session `r` sits between calls: it holds its lease with no call in
+    /// flight, none waiting for room and no session joined to it. Such a session is no unit of its
+    /// lane's cap ([`Self::lane_over`]); its box still charges it, and parks still reclaim it. A
+    /// gate that ran its steps one at a time in different warm sessions met the cap at its third
+    /// step with nothing of its lane running (L2056072 still held 5m47s after its run, 11-28).
+    fn between_calls_for_cap(&self, r: &Lease) -> bool {
+        self.is_live_job(r) && self.live_idle.contains(&r.id)
+            && !self.live_waiting.contains(&r.id) && !self.live_joined.contains(&r.id)
     }
 
     /// A request past its lane's cap: the running units of its lane and kind ([`LANE_CAP`]), and
@@ -8918,7 +8931,7 @@ impl Sched {
         let ahead_of_me = |r: &Lease| me.is_none_or(|m| r.id != m.id && (r.asked_ms, r.seq) < (m.asked_ms, m.seq));
         // (an ask denied this look is no unit of its lane: it ends without running, and counted, it
         // kept the lane's next ask past the cap for a look beside a free box)
-        let mut ahead: Vec<&Lease> = self.leases.iter().filter(|r| r.req.kind == req.kind && r.req.cap_lane() == req.cap_lane() && me.is_none_or(|m| r.id != m.id) && (r.state.live() || r.state == State::Queued && ahead_of_me(r) && !self.denying.contains(&r.id)) && !self.short_run(r) && !r.req.look && !r.req.live_app()).collect();
+        let mut ahead: Vec<&Lease> = self.leases.iter().filter(|r| r.req.kind == req.kind && r.req.cap_lane() == req.cap_lane() && me.is_none_or(|m| r.id != m.id) && (r.state.live() || r.state == State::Queued && ahead_of_me(r) && !self.denying.contains(&r.id)) && !self.short_run(r) && !r.req.look && !r.req.live_app() && !self.between_calls_for_cap(r)).collect();
         ahead.sort_by_key(|r| (!r.state.live(), r.asked_ms, r.seq));
         // one lease per unit, the running ones first
         let mut units: Vec<&Lease> = Vec::new();
@@ -12524,7 +12537,10 @@ impl Sched {
             // newer ask went ahead of it by its lane's last grant (its sibling's), and took the box
             // that freed before the one the shard held (11-07)
             // a box's hub build heads its box's queue with the hot bucket's work (it asks for its box only)
-            (!(l.req.top() || l.req.hub_build() && !behind_timed.contains(&i)), over, later, l.req.ci() && !owed_ci(l), true, l.req.kind != Kind::Gate && !landing, !landing, l.priority != Priority::Interactive && !owed_leg(l) && !l.req.tests_shard() && !self.long_overdue(l) && !self.cpu_aged.contains(&l.id), aged, self.last_grant.get(&l.req.lane).map_or(0, |t| t + 1), l.asked_ms, l.seq)
+            // Fair share belongs to the lane running the test: each fresh live-W<n> key read as
+            // a lane with no grant and went ahead of another lane's older ask (11-28 hand-back).
+            let last_grant = self.last_grant.get(l.req.cap_lane()).map_or(0, |t| t + 1);
+            (!(l.req.top() || l.req.hub_build() && !behind_timed.contains(&i)), over, later, l.req.ci() && !owed_ci(l), true, l.req.kind != Kind::Gate && !landing, !landing, l.priority != Priority::Interactive && !owed_leg(l) && !l.req.tests_shard() && !self.long_overdue(l) && !self.cpu_aged.contains(&l.id), aged, last_grant, l.asked_ms, l.seq)
         });
         // a set's queued members go together, from its first member's place, those that join
         // another after it: one look places the set whole, and nothing takes the room it was placed
@@ -12983,7 +12999,7 @@ impl Sched {
                             self.launch_quotas.insert(id.clone(), short);
                         }
                         if let Some(o) = passed.and_then(|o| self.leases.iter_mut().find(|r| r.id == o)) { o.passed(passer, now); }
-                        self.last_grant.insert(lane.clone(), now);
+                        self.last_grant.insert(self.leases[i].req.cap_lane().to_owned(), now);
                         if buildish(kind) {
                             self.sticky.insert(lane.clone(), node.clone());
                             self.warm.insert((lane, node.clone()));
@@ -17527,6 +17543,49 @@ mod tests {
         assert_eq!(state(&s, &over).0, "queued");
         release_clean(&mut s, &mine[1], 3);
         assert_eq!(grants(&s.tick(3)), vec![over]);
+
+        let later = s.request(small("gapx"), 20);
+        let earlier = s.request(Req { since_ms: Some(10), ..small("gapx") }, 30);
+        let l = s.get(&earlier).unwrap();
+        assert!(s.lane_block(l).is_none(), "only the running test is ahead of the ask stamped 10");
+        assert!(s.lane_block(s.get(&later).unwrap()).is_some(), "the ask stamped 20 is now third");
+        assert!(l.lane_note.is_empty(), "the earlier ask got a cap note: {}", l.lane_note);
+        assert!(!s.out.iter().any(|a| matches!(a, Action::Event(r) if r.line.contains("past the lane cap"))), "the earlier ask raised a cap event");
+
+        let mut s = sched(&[("a", caps(64, 256.0, Role::Pool))]);
+        let session = |lane| Req { live: true, for_lane: Some("alpha".into()), class: "live:test:pkg".into(), ..small(lane) };
+        let prior = s.request(small("beta"), 0);
+        assert_eq!(grants(&s.tick(0)), vec![prior]);
+        let [one, two] = ["live-W1", "live-W2"].map(|w| s.request(session(w), 1));
+        assert_eq!(grants(&s.tick(1)), vec![one.clone(), two.clone()]);
+        assert!(s.started(&one, "{}") && s.started(&two, "{}"));
+        s.live_idle.extend([one.clone(), two.clone()]);
+
+        let older = s.request(small("beta"), 2);
+        let overflow = s.request(small("beta"), 2);
+        let third = s.request(session("live-W3"), 3);
+        let capped = |s: &Sched, id: &str| s.lane_block(s.get(id).unwrap()).is_some();
+        assert!(!capped(&s, &older) && capped(&s, &overflow), "beta has one grant and two asks in order");
+        assert!(!capped(&s, &third) && s.get(&third).unwrap().lane_note.is_empty(), "two idle sessions leave alpha within cap");
+        s.live_idle.remove(&one);
+        assert!(!capped(&s, &third), "one call and one idle session leave room for another run");
+        let fourth = s.request(small("alpha"), 3);
+        let note = &s.get(&fourth).unwrap().lane_note;
+        assert!(note.contains(&format!("{one} for")) && !note.contains(&format!("{two} for")), "the cap note names only the session in a call: {note}");
+        s.cancel(&fourth, 3);
+        s.live_idle.remove(&two);
+        assert!(capped(&s, &third), "two calls occupy both units");
+        s.live_idle.insert(two.clone());
+        s.live_waiting.insert(two.clone());
+        assert!(capped(&s, &third), "a call waiting for room occupies its unit");
+        s.live_waiting.remove(&two);
+        s.live_joined.insert(two.clone());
+        assert!(capped(&s, &third), "a joined session occupies its unit");
+        s.live_joined.remove(&two);
+        s.live_idle.insert(one);
+
+        assert_eq!(grants(&s.tick(3)), vec![older, third, overflow], "beta had the earlier grant, then alpha's new session goes before overflow");
+        invariants(&s);
     }
 
     /// A short run is never past its lane's cap, nor counts toward it (Fable's lane share: S is
@@ -17548,7 +17607,11 @@ mod tests {
         assert_eq!(grants(&s.tick(0)).len(), 2);
         let other = s.request(overlay("other", None, 46.0), 1);
         let short = quick(&mut s, 1);
+        let note = &s.get(&short).unwrap().lane_note;
+        assert!(note.is_empty(), "the short run got a cap note: {note}");
+        assert!(!s.out.iter().any(|a| matches!(a, Action::Event(r) if r.line.contains("past the lane cap"))), "the short run raised a cap event");
         let over = s.request(overlay("gapx", None, 8.0), 1);
+        assert!(s.get(&over).unwrap().lane_note.starts_with("past your lane's cap"), "the ordinary ask gets the cap note");
         assert!(s.lane_block(s.get(&short).unwrap()).is_none(), "a short run is within its lane's cap: {:?}", state(&s, &short));
         assert!(s.lane_block(s.get(&over).unwrap()).is_some(), "the lane's third 8-core ask is past it");
         let granted = grants(&s.tick(1));
@@ -17615,6 +17678,8 @@ mod tests {
         (call.live, call.for_lane) = (true, Some("gapx".into()));
         let call = s.request(call, 2);
         assert_eq!(s.lane_block(s.get(&call).unwrap()).map(|b| b.reason).as_deref(), Some("lane cap 2/2"), "a test session's call counts for its lane: {:?}", state(&s, &call));
+        let note = &s.get(&call).unwrap().lane_note;
+        assert!(note.contains(&format!("it runs {} for 0 s, {} for 0 s, with", runs[0], runs[1])), "only the two test runs belong in the cap note: {note}");
         invariants(&s);
     }
 
@@ -21580,12 +21645,35 @@ mod tests {
         (mac.os, mac.audio_out) = ("macos".into(), Some(false));
         let mut linux = caps(16, 64.0, Role::Pool);
         linux.audio_out = Some(true);
+        for off in ["0", "no", "OFF", "false"] {
+            assert!(meets(&mac, "lan", off) && meets(&linux, "lan", off), "lan={off} allows both boxes");
+        }
+        assert_eq!(has(&linux, "lan").as_deref(), Some("yes"));
         let mut s = sched(&[("mac", mac), ("linux", linux)]);
         let mut tune = req("x", Kind::Test, None);
         tune.needs = vec![("audio".into(), "1".into())];
         let tune = s.request(tune, 0);
         assert_eq!(grants(&s.tick(0)), vec![tune.clone()]);
         assert_eq!(node_of(&s, &tune).as_deref(), Some("linux"));
+        release_clean(&mut s, &tune, 0);
+        for (needs, pin, expected) in [
+            ("lan=1", None, Some("linux")),
+            ("lan=1", Some("mac"), None),
+            ("os=macos,lan=1", None, None),
+            ("lan=0", Some("mac"), Some("mac")),
+        ] {
+            let id = s.request(Req { needs: parse_needs(needs), ..req("x", Kind::Test, pin) }, 0);
+            let granted = grants(&s.tick(0));
+            if let Some(node) = expected {
+                assert_eq!(granted, vec![id.clone()], "{needs} on {pin:?}: {:?}", state(&s, &id));
+                assert_eq!(node_of(&s, &id).as_deref(), Some(node), "{needs} on {pin:?}");
+                release_clean(&mut s, &id, 0);
+            } else {
+                let (status, why) = state(&s, &id);
+                assert_eq!(status, "ended denied", "{needs} on {pin:?}: {why}");
+                assert!(why.contains("needs lan=1, it has lan=no (macOS keeps devhub's children off the Local Network)"), "{needs} on {pin:?}: {why}");
+            }
+        }
     }
 
     /// `gpu=1` asks for a GPU: read as part of a name, it denied most and passed any with a 1 in it.

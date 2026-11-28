@@ -4,6 +4,7 @@
 //! Exit codes: 0 ok, 1 the command failed (or a push was refused), 2 usage or no master.
 
 use crate::cli::{ask, control, has, jit_reads, link_cut, retry_master, RAN_NOTHING};
+use crate::lease::client::infer_lan_need;
 use crate::proto::{Record, Sev};
 use makepad_remote::json_str;
 use makepad_remote::link::Client;
@@ -46,6 +47,7 @@ pub const HELP: &str = "  job submit [--kind test] [--needs k=v,..] [--node N [-
                                           the app under the JIT on a box (headless, or visible on a screen box), held
                                           for this lane: every file saved in this worktree ships to it as it comes and
                                           hot-patches in; overlay by default (--tree opts out), small cost on a hot box. Returns its id at once.
+                                          --env MAKEPAD_LAN=1 asks lan=1 by itself: a box that is not a Mac (macOS keeps devhub's children off the Local Network)
                                           THE app edit loop: live start <app> --visible, then after each save
                                           live look <id>: the edit patched, a frame drawn, a grab in
                                           local/screencap/<lane>/<id>-<n>.png (a look, not a playtest)
@@ -556,6 +558,12 @@ fn job_req(words: &[String], base: &[(String, String)]) -> Result<String, String
     let loader = get("loader").unwrap_or_default();
     // only when given: a master from before it refuses a field it does not know
     let series = get("series").map_or(String::new(), |name| format!("\"series\":{},", json_str(&name)));
+    let mut needs = Vec::new();
+    for (_, value) in f.iter().filter(|(k, _)| k == "needs") {
+        crate::lease::sched::add_needs(&mut needs, value)?;
+    }
+    infer_lan_need(&mut needs, &[], &cmd);
+    let needs = needs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
     Ok(format!(
         "{{\"loader\":{},\"priority\":{},\"cost\":{},\"est_min\":{est_min},\"cores\":{cores},\"ram_gb\":{ram_gb},\"whole\":{whole},\"class\":{},\"tree\":{tree},\"kind\":{},\"needs\":{},\"node\":{},{series}\"prio\":{prio},\"lane\":{},\"lane_from\":{},\"agent\":{},\"native\":{},\"cmd\":[{}],\"after\":[{}]}}",
         json_str(&loader),
@@ -563,7 +571,7 @@ fn job_req(words: &[String], base: &[(String, String)]) -> Result<String, String
         json_str(&cost),
         json_str(&get("class").unwrap_or_default()),
         json_str(&get("kind").unwrap_or_else(|| "test".into())),
-        json_str(&get("needs").unwrap_or_default()),
+        json_str(&needs),
         json_str(&get("node").unwrap_or_default()),
         json_str(&lane),
         json_str(&lane_from),
@@ -1100,7 +1108,7 @@ fn live_as(c: &Client, words: &[&str], json: bool, me: Option<String>) -> i32 {
     let render = |v: &Value| super::live::render(&crate::state::live_from(v));
     match words {
         ["start", app, rest @ ..] => {
-            let (mut needs, mut visible, mut lane, mut node) = (String::new(), false, None::<String>, String::new());
+            let (mut needs, mut visible, mut lane, mut node) = (Vec::new(), false, None::<String>, String::new());
             let (mut use_tree, mut cost, mut est_min, mut class) = (false, String::new(), "null".to_string(), String::new());
             let mut timed = false;
             let (mut cores, mut ram_gb) = ("null".to_string(), "null".to_string());
@@ -1128,9 +1136,7 @@ fn live_as(c: &Client, words: &[&str], json: bool, me: Option<String>) -> i32 {
                     // (repeated, as a lease's: the needs and boxes add up, a second box is refused,
                     // crate::lease::sched::add_needs)
                     ("--needs", Some(n)) => {
-                        let mut had = crate::lease::sched::parse_needs(&needs);
-                        if let Err(e) = crate::lease::sched::add_needs(&mut had, n) { eprintln!("makepad devhub live start: {e}"); return 2; }
-                        needs = had.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+                        if let Err(e) = crate::lease::sched::add_needs(&mut needs, n) { eprintln!("makepad devhub live start: {e}"); return 2; }
                         i += 1;
                     }
                     // like a lease's: that box or a wait for it, never another
@@ -1166,7 +1172,7 @@ fn live_as(c: &Client, words: &[&str], json: bool, me: Option<String>) -> i32 {
                     ("--env", pair) => {
                         let Some((k, v)) = pair.and_then(|p| p.split_once('=')) else { eprintln!("makepad devhub live start: --env needs K=V"); return 2 };
                         if let Err(e) = super::live::validate_env(k, v) { eprintln!("makepad devhub {e}"); return 2; }
-                        env.push(format!("[{},{}]", json_str(k), json_str(v)));
+                        env.push((k.to_string(), v.to_string()));
                         i += 1;
                     }
                     ("--jit", Some(key)) if !key.is_empty() && !key.starts_with('-') => { loader = Some(key.to_string()); i += 1; }
@@ -1221,6 +1227,9 @@ fn live_as(c: &Client, words: &[&str], json: bool, me: Option<String>) -> i32 {
             };
             let lane = lane.or_else(|| std::env::var("DEVHUB_LANE").ok().filter(|l| !l.is_empty())).unwrap_or_else(|| tree.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
             let loader = loader.unwrap_or_default();
+            infer_lan_need(&mut needs, &env, &[]);
+            let needs = needs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+            let env = env.iter().map(|(k, v)| format!("[{},{}]", json_str(k), json_str(v))).collect::<Vec<_>>();
             let req = format!("{{\"loader\":{},\"priority\":{},\"cost\":{},\"class\":{},\"est_min\":{est_min},\"cores\":{cores},\"ram_gb\":{ram_gb},\"tree\":{use_tree},\"timed\":{timed},\"app\":{},\"repo_dir\":{},\"lane\":{},\"agent\":{},\"needs\":{},\"node\":{},\"avoid\":{},\"visible\":{visible},\"test\":{test},\"test_args\":[{}],\"env\":[{}],\"also\":[{}],\"home\":{},\"joins\":{},\"set\":{}}}", json_str(&loader), json_str(priority), json_str(&cost), json_str(&class), json_str(app), json_str(&tree.to_string_lossy()), json_str(&lane), json_str(&std::env::var("DEVHUB_AGENT").unwrap_or_default()), json_str(&needs), json_str(&node), json_str(&avoid), test_args.iter().map(|a| json_str(a)).collect::<Vec<_>>().join(","), env.join(","), std::env::var("DEVHUB_ALSO").unwrap_or_default().split_whitespace().map(json_str).collect::<Vec<_>>().join(","), json_str(&home), json_str(&joins), json_str(&set));
             done(retry_master(|| one(c, "live", &format!("live start {req}"))), json, &flat)
         }
@@ -2155,6 +2164,20 @@ mod tests {
         // last alone (11-21); a base's value still gives way to the line's
         let r = job_req(&words_of("--needs os=linux --needs gpu=1 -- x"), &base).unwrap();
         assert!(r.contains("\"needs\":\"os=linux,gpu=1\""), "{r}");
+        for (line, expected) in [
+            ("--needs gpu=1 -- env MAKEPAD_LAN=1 x", "gpu=1,lan=1"),
+            ("--needs lan=0 -- env MAKEPAD_LAN=1 x", "lan=0"),
+            ("--needs lan=0 --needs gpu=1 -- env MAKEPAD_LAN=1 x", "lan=0,gpu=1"),
+        ] {
+            let words = words_of(line);
+            let r = job_req(&words, &base).unwrap();
+            let v = makepad_strict_json::parse(r.as_bytes()).unwrap();
+            assert_eq!(v.get("needs").and_then(Value::as_str), Some(expected), "batch line: {line}");
+            let (common, _, _, i, _) = submit_flags(&words);
+            let r = job_req(&words[i..], &common).unwrap();
+            let v = makepad_strict_json::parse(r.as_bytes()).unwrap();
+            assert_eq!(v.get("needs").and_then(Value::as_str), Some(expected), "job submit {line}");
+        }
         assert_eq!(job_req(&words_of("--node n1 --node n2 -- x"), &base), Err("--node n2 after --node n1: a lease names one box (--avoid keeps it off others)".to_string()));
         assert!(job_req(&words_of("--needs os=linux --needs os=macos -- x"), &base).is_err_and(|e| e.contains("os=macos after os=linux")));
         let with_node = vec![("node".to_string(), "n1".to_string())];

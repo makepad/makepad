@@ -15,7 +15,7 @@ is built from; `devhub yes|no`: whether it touches devhub's own binary. A `check
 `--also=<libs>`: libs checked as that build compiles them (feature flips, below).
 GATE_RETRY (units joined by `;`, from the hub's ledger) names what failed earlier and has not passed
 since: selected whatever the diff reaches, as a diff that never reaches it says nothing about it. A
-`gone <unit>` line: its package left the tree. A `suite <package>` line: a JIT suite failing since.
+`gone <unit>` line: its package left the tree. A `suite <package>` line: a JIT suite the diff reaches or one failing since.
 A `tests <package> <dir>` line: a package whose test targets the diff reaches, the changed packages
 and every package that uses one (a dev-dependency too), in both repos: the gate type-checks them in
 one `cargo check --tests` ([`tested`]). It ends in `--features=<package>/<feature>,..` when its users
@@ -114,6 +114,8 @@ def old_dep_features(repo, ref, rel, directory):
     every target): {dependency dir: features}; empty when the manifest is new."""
     import tomllib  # Python 3.11; the hot Mac's python3 is 3.9 and its mode never reads old manifests
     try:
+        if not git(repo, "ls-tree", "--name-only", ref, "--", rel):
+            return {}
         text = git(repo, "show", f"{ref}:{rel}")
     except subprocess.CalledProcessError:
         return {}
@@ -500,9 +502,10 @@ def main():
     compiled, touched = owners(root, packages, files)
     affected = closure(touched, reverse)
     by_name = {p["name"]: d for d, p in packages.items()}
-    missing = [name for name in SMOKE + JIT_CHECKS + tuple(name for name, _, _ in GUARDS) if name not in by_name]
+    jit_suites = tuple(os.environ.get("JIT_SUITES", "").split())
+    missing = [name for name in SMOKE + JIT_CHECKS + tuple(name for name, _, _ in GUARDS) + jit_suites if name not in by_name]
     if missing:
-        raise RuntimeError("smoke or JIT check packages missing from metadata: " + " ".join(missing))
+        raise RuntimeError("gate packages missing from metadata: " + " ".join(missing))
 
     # What the JIT binary and devhub's are built from.
     jit_code = built_from(packages, JIT_PACKAGE)
@@ -520,12 +523,13 @@ def main():
     retry_devhub = any(words[0] == "devhub" for words in live)
     retry_why = "; retry: " + ", ".join(" ".join(words) for words in retry) if retry else ""
 
-    def print_retried():
+    def print_suites_and_retries():
         for words in gone:
             print("gone " + " ".join(words))
-        for words in live:
-            if words[0] == "suite":
-                print("suite " + words[1])
+        suites = {name for name in jit_suites if by_name[name] in affected}
+        suites.update(words[1] for words in live if words[0] == "suite")
+        for name in sorted(suites):
+            print("suite " + name)
     if os.environ.get("HOT") == "1":
         # every land boots one small drawing app under the JIT to its first present: a broken draw
         # path (a shader IR change) fails every app, whichever crate the landing touched
@@ -541,7 +545,7 @@ def main():
         print(f"why files {len(files)}; changed: {' '.join(sorted(packages[d]['name'] for d in touched)) or '-'}; affected gate packages: {' '.join(sorted(selected)) or '-'}; feature flips: -{retry_why}")
         print("jit " + ("yes" if workspace or touched & jit_code else "no"))
         print("devhub " + ("yes" if workspace or touched & devhub_code else "no"))
-        print_retried()
+        print_suites_and_retries()
         for name in SMOKE:
             if name in selected:
                 print(" ".join(["present", name, str(by_name[name].relative_to(root)), *PRESENT_ARGS[name]]))
@@ -677,7 +681,7 @@ def main():
     print(f"why files {len(files)}; changed: {' '.join(sorted(packages[d]['name'] for d in touched)) or '-'}; affected gate packages: {' '.join(sorted(selected)) or '-'}; feature flips: {' '.join(flipped) or '-'}{retry_why}")
     print("jit " + ("yes" if workspace or touched & jit_code else "no"))
     print("devhub " + ("yes" if workspace or touched & devhub_code or retry_devhub else "no"))
-    print_retried()
+    print_suites_and_retries()
     for name in GATE_PACKAGES + tuple(n for n in JIT_CHECKS if n not in GATE_PACKAGES):
         if name in selected:
             print(check_line(name))

@@ -10795,6 +10795,11 @@ mod tests {
     #[test]
     fn stop_role_app() {
         let Some(file) = std::env::var_os("DEVHUB_TEST_STOP_APP").map(PathBuf::from) else { return };
+        // The test holds the writer through stop_runs. A cut test closes it even mid-flush.
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            std::process::exit(1);
+        });
         static ASKED: AtomicBool = AtomicBool::new(false);
         fn dispatch(req: &makepad_remote::Req, out: &mut makepad_remote::Out) {
             if req.cmd == "quit" {
@@ -10843,7 +10848,7 @@ mod tests {
         if idle {
             c.env("DEVHUB_TEST_STOP_IDLE", "1");
         }
-        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         let exit = exit_file(base, "L1", 1);
         let (child, hold) = os::lease_spawn(&mut c, Some(&exit)).unwrap();
         let pid = child.id();
@@ -10864,6 +10869,7 @@ mod tests {
     fn a_stop_lets_the_run_finish_its_exit_write() {
         let base = std::env::temp_dir().join(format!("devhub-exec-stop-write-{}", std::process::id()));
         let (mut child, run, file) = stop_role(&base, false);
+        let _lifetime = child.stdin.take();
         let t = Instant::now();
         let (stopped, leak) = stop_runs(std::slice::from_ref(&run), &base.join("registry"), false);
         let _ = child.wait();
@@ -10878,6 +10884,7 @@ mod tests {
     fn a_stop_kills_a_run_that_took_the_ask_and_sits() {
         let base = std::env::temp_dir().join(format!("devhub-exec-stop-idle-{}", std::process::id()));
         let (mut child, run, file) = stop_role(&base, true);
+        let _lifetime = child.stdin.take();
         let (stopped, leak) = stop_runs(std::slice::from_ref(&run), &base.join("registry"), false);
         let _ = child.wait();
         assert_eq!((stopped, leak), (vec![run.pid], Vec::new()));
@@ -10889,8 +10896,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn lease_end_role_stray() {
-        if std::env::var_os("DEVHUB_TEST_STRAY").is_some() {
-            std::thread::sleep(Duration::from_secs(300));
+        let Ok(owner) = std::env::var("DEVHUB_TEST_STRAY_OWNER") else { return };
+        let owner = owner.parse().unwrap();
+        while os::pid_alive(owner) {
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -11001,7 +11010,7 @@ mod tests {
         let spawn = |keep: bool| {
             use std::os::unix::process::CommandExt;
             let mut c = crate::testenv::role("lease::exec::tests::lease_end_role_stray", &base);
-            c.env("DEVHUB_TEST_STRAY", "1").process_group(0);
+            c.env("DEVHUB_TEST_STRAY_OWNER", std::process::id().to_string()).process_group(0);
             c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
             if keep {
                 c.env(LEASE_ENV, lease_mark(&base.join("leases"), "S1"));
@@ -11055,7 +11064,7 @@ mod tests {
         let Some(file) = std::env::var_os("DEVHUB_TEST_DETACHER") else { return };
         let stray = |session: bool| {
             let mut c = crate::testenv::role("lease::exec::tests::lease_end_role_stray", Path::new(&file).parent().unwrap());
-            c.env("DEVHUB_TEST_STRAY", "1").env_remove("DEVHUB_TEST_DETACHER");
+            c.env_remove("DEVHUB_TEST_DETACHER");
             c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
             if session {
                 extern "C" {
@@ -11070,6 +11079,71 @@ mod tests {
         let (group, session) = (stray(false), stray(true));
         std::fs::write(&file, format!("{group} {session}")).unwrap();
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+    }
+
+    #[cfg(unix)]
+    fn spinner_script() -> String {
+        format!("while kill -0 {} 2>/dev/null; do :; done", std::process::id())
+    }
+
+    /// A cut test cannot run lease-end. Its spinner must exit when the owner process is killed.
+    #[cfg(unix)]
+    #[test]
+    fn a_spinner_exits_when_its_owner_is_killed() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        const ROLE: &str = "DEVHUB_TEST_SPINNER_PID_FILE";
+        if let Some(file) = std::env::var_os(ROLE) {
+            let mut spinner = Command::new("sh").args(["-c", &spinner_script()]).stdin(Stdio::null()).spawn().unwrap();
+            let ready = std::fs::write(file, format!("{}\n", spinner.id()));
+            if ready.is_ok() {
+                let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+            }
+            // The test closed its pipe before killing us (e.g. a readiness timeout).
+            let _ = spinner.kill();
+            spinner.wait().unwrap();
+            ready.unwrap();
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!("devhub-spin-owner-{}-{}", std::process::id(), crate::proto::wall_ms()));
+        std::fs::create_dir(&base).unwrap();
+        let file = base.join("spinner.pid");
+        let mut owner = crate::testenv::role("lease::exec::tests::a_spinner_exits_when_its_owner_is_killed", &base)
+            .env(ROLE, &file).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let t = Instant::now();
+        let (pid, start) = loop {
+            if let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|s| s.strip_suffix('\n')?.parse().ok()) {
+                if let Some(start) = os::proc_start(pid).filter(|s| os::same(pid, *s)) { break (pid, start); }
+            }
+            if t.elapsed() >= Duration::from_secs(30) || owner.try_wait().unwrap().is_some() {
+                let status = owner.wait(); // closes stdin so the owner cleans up its spinner
+                let _ = std::fs::remove_dir_all(&base);
+                panic!("owner named no live spinner: {status:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let killed = owner.kill();
+        let status = owner.wait();
+        let t = Instant::now();
+        while os::same(pid, start) && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = os::same(pid, start);
+        if survived {
+            os::signal_one(pid, true);
+            let t = Instant::now();
+            while os::same(pid, start) {
+                assert!(t.elapsed() < Duration::from_secs(10), "spinner {pid} survived cleanup");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
+        killed.unwrap();
+        assert_eq!(status.unwrap().signal(), Some(9), "the owner died by SIGKILL");
+        assert!(!survived, "spinner {pid} survived its owner and required SIGKILL");
     }
 
     /// A released session ends what its runs started in groups of their own and stripped of the
@@ -11097,7 +11171,7 @@ mod tests {
         // each run's child forks a spinner into a job group of its own, without the lease's mark
         let spin = |name: &str, then: &str| {
             let file = tmp.join(format!("{name}.pid"));
-            let script = format!("set -m; env -u {LEASE_ENV} -u {LEASE_OUTER_ENV} sh -c 'while :; do :; done' & echo $! > '{}'; {then}", file.display());
+            let script = format!("set -m; env -u {LEASE_ENV} -u {LEASE_OUTER_ENV} sh -c '{}' & echo $! > '{}'; {then}", spinner_script(), file.display());
             let r = x.handle("lease-run", &format!("B1 . {}", b64(&["sh", "-c", &script])));
             let n = field(&r[0], "n").and_then(|v| super::super::num(&v)).expect(&r[0]) as u32;
             let pid = read_pids(&file, name)[0];
@@ -11105,7 +11179,7 @@ mod tests {
         };
         let go = tmp.join("go");
         let (_, held, held_start) = spin("held", "wait");
-        let (left_n, left, left_start) = spin("left", &format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display()));
+        let (left_n, left, left_start) = spin("left", &format!("while kill -0 {} 2>/dev/null && [ ! -e '{}' ]; do sleep 0.05; done", std::process::id(), go.display()));
         let mark = format!("{LEASE_ENV}={}", lease_mark(&base.join("leases"), "B1"));
         let t = Instant::now();
         while os::with_env(&mark).iter().any(|p| *p == held || *p == left) {
@@ -11124,7 +11198,7 @@ mod tests {
         // in a session of its own is not
         let file = base.join("detacher.pids");
         let mut c = crate::testenv::role("lease::exec::tests::lease_end_role_detacher", &base);
-        c.env("DEVHUB_TEST_DETACHER", &file).process_group(0);
+        c.env("DEVHUB_TEST_DETACHER", &file).env("DEVHUB_TEST_STRAY_OWNER", std::process::id().to_string()).process_group(0);
         c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         let mut stand_in = c.spawn().unwrap();
         let pids = read_pids(&file, "the stand-in");
@@ -11159,7 +11233,7 @@ mod tests {
         let spawn = |mark: Option<&str>| {
             use std::os::unix::process::CommandExt;
             let mut c = crate::testenv::role("lease::exec::tests::lease_end_role_stray", &base);
-            c.env("DEVHUB_TEST_STRAY", "1").process_group(0);
+            c.env("DEVHUB_TEST_STRAY_OWNER", std::process::id().to_string()).process_group(0);
             c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
             match mark {
                 Some(id) => c.env(LEASE_ENV, lease_mark(&base.join("leases"), id)),
@@ -11220,7 +11294,7 @@ mod tests {
     fn group_role_leader() {
         let Some(file) = std::env::var_os("DEVHUB_TEST_GROUP_LEADER") else { return };
         let mut c = crate::testenv::role("lease::exec::tests::lease_end_role_stray", Path::new(&file).parent().unwrap());
-        c.env("DEVHUB_TEST_STRAY", "1").env_remove("DEVHUB_TEST_GROUP_LEADER");
+        c.env_remove("DEVHUB_TEST_GROUP_LEADER");
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         std::fs::write(&file, c.spawn().unwrap().id().to_string()).unwrap();
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
@@ -11237,7 +11311,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let file = base.join("member");
         let mut c = crate::testenv::role("lease::exec::tests::group_role_leader", &base);
-        c.env("DEVHUB_TEST_GROUP_LEADER", &file).process_group(0);
+        c.env("DEVHUB_TEST_GROUP_LEADER", &file).env("DEVHUB_TEST_STRAY_OWNER", std::process::id().to_string()).process_group(0);
         c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         let mut leader = c.spawn().unwrap();
         let pid = leader.id();
@@ -11471,7 +11545,8 @@ mod tests {
         // what its app's children used is its lease's, though the stop ends the app before it reaps
         // them: the beats' looks at its process tree count it (a Dock build's Runner read 0.02 CPU
         // seconds for its builds at 9-15 cores, 11-23)
-        let stopped = launch(&y, "T3", "sh -c 'i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done; echo burnt; sleep 300' & wait");
+        let script = format!("sh -c 'i=0; while [ $i -lt 50000 ]; do i=$((i+1)); done; echo burnt; while kill -0 {} 2>/dev/null; do sleep 0.2; done' & wait", std::process::id());
+        let stopped = launch(&y, "T3", &script);
         let burnt = || std::fs::read_to_string(base.join("T3.log")).unwrap_or_default().contains("burnt");
         assert!((0..1500).any(|_| burnt() || { std::thread::sleep(Duration::from_millis(20)); false }), "its app never burnt its CPU");
         y.handle("lease-beat", "T3");

@@ -2185,7 +2185,7 @@ impl ScriptParser {
                 } else {
                     error!(
                         self,
-                        tokenizer, "Expected => after match pattern, got {:?}", tok
+                        tokenizer, "Expected => after match pattern, got {}", tok.describe()
                     );
                 }
             }
@@ -2259,7 +2259,7 @@ impl ScriptParser {
                 } else {
                     error!(
                         self,
-                        tokenizer, "Expected => after _ wildcard pattern, got {:?}", tok
+                        tokenizer, "Expected => after _ wildcard pattern, got {}", tok.describe()
                     );
                 }
             }
@@ -4922,7 +4922,7 @@ impl ScriptParser {
                 if required {
                     error!(
                         self,
-                        tokenizer, "Expected expression after {:?} found {:?}", self.state, tok
+                        tokenizer, "Expected expression, found {}", tok.describe()
                     );
                     self.push_code_none(NIL);
                 }

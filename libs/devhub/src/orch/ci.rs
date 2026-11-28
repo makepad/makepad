@@ -37,11 +37,11 @@ use super::verify::Verdict;
 use super::{stamp, Ctx};
 use crate::lease::Kind;
 use crate::proto::{wall_ms, Sev};
-use crate::state::{Ci, CiRun, CiShard, CiSpan, Pair, Store};
+use crate::state::{Ci, CiRun, CiShard, CiSpan, Pair, Store, NO_VERDICT};
 use makepad_strict_json::{obj, s, Value};
 use makepad_toml_parser::{parse_toml, Toml};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -1122,8 +1122,8 @@ fn replay_landings_jsonl(entries: &[crate::land::Entry], pair: &Pair, limit: usi
 /// What a finished replay's log measures: its app's timing key and its seconds per landing (the
 /// run's `secs` over the landings it judged, each a line that starts with the landing's short
 /// hash and its result). None for another shard or a replay that judged none.
-fn replay_measure(shard: &Shard, log: &str, secs: f64) -> Option<(String, f64)> {
-    if shard.id != REPLAY { return None; }
+fn replay_measure(shard: &Shard, state: &str, log: &str, secs: f64) -> Option<(String, f64)> {
+    if shard.id != REPLAY || matches!(state, "incomplete" | NO_VERDICT) { return None; }
     let step = shard.steps.last()?;
     let app = step.iter().position(|a| a == "--app").and_then(|k| step.get(k + 1))?;
     let judged = log.lines().filter(|l| {
@@ -2493,20 +2493,19 @@ struct Pool {
 
 impl Pool {
     fn finished(&self, i: usize) -> bool {
-        matches!(self.state[i].state.as_str(), "ok" | "fail" | "incomplete" | crate::state::NOT_RUN)
+        matches!(self.state[i].state.as_str(), "ok" | "fail" | "incomplete" | crate::state::NOT_RUN | NO_VERDICT)
     }
 
     fn all_done(&self) -> bool {
         (0..self.state.len()).all(|i| self.finished(i))
     }
 
-    /// Shards no box can take do not void the others' verdict, but a run none of whose shards ran
-    /// proves nothing: it has no verdict.
+    /// A neutral shard leaves the others' verdict standing. A run of only neutral shards proves nothing.
     fn verdict(&self) -> Verdict {
-        let not_run = |s: &CiShard| s.state == crate::state::NOT_RUN;
+        let neutral = |s: &CiShard| matches!(s.state.as_str(), crate::state::NOT_RUN | NO_VERDICT);
         if self.state.iter().any(|s| s.state == "fail") {
             Verdict::Fail
-        } else if self.stopped || self.state.iter().any(|s| s.state != "ok" && !not_run(s)) || (!self.state.is_empty() && self.state.iter().all(not_run)) {
+        } else if self.stopped || self.state.iter().any(|s| s.state != "ok" && !neutral(s)) || (!self.state.is_empty() && self.state.iter().all(neutral)) {
             Verdict::Incomplete
         } else {
             Verdict::Ok
@@ -2679,7 +2678,7 @@ fn lane_queued_for(leases: &[crate::lease::sched::Lease], hold: Option<&str>, no
 /// running (a stopped run, an overdue step) writes its own end.
 fn did_not_run(st: &CiShard, stopped: bool) -> Result<(), String> {
     let line = match st.state.as_str() {
-        "ok" | "fail" | "run" => return Ok(()),
+        "ok" | "fail" | "run" | NO_VERDICT => return Ok(()),
         "wait" if stopped => format!("did not run: the run stopped while it waited ({})", st.summary),
         _ if !st.spans.iter().any(|s| s.granted_ms > 0) => format!("did not run: {}", st.summary),
         _ => format!("did not finish: {}", st.summary),
@@ -3190,8 +3189,8 @@ pub fn bucket_progress() -> Option<String> {
     }
     let count = |st: &str| run.shards.iter().filter(|s| s.state == st).count();
     let ended = run.shards.len() - count("run") - count("wait");
-    Some(format!("its log is written as it ends; {ended} of {} shards ended ({} ok, {} failed), {} running, {} waiting; their logs in {}",
-        run.shards.len(), count("ok"), count("fail"), count("run"), count("wait"), ctx.logs("ci").join(&run.id).display()))
+    Some(format!("its log is written as it ends; {ended} of {} shards ended ({} ok, {} failed, {} no verdict), {} running, {} waiting; their logs in {}",
+        run.shards.len(), count("ok"), count("fail"), count(NO_VERDICT), count("run"), count("wait"), ctx.logs("ci").join(&run.id).display()))
 }
 
 /// The CI bucket's run: [`ci`], then the tests of the crates that changed ([`own_tests_after`]),
@@ -3212,11 +3211,12 @@ pub fn regression(repo: PathBuf) -> crate::bucket::Run {
 /// CI runs read FAILED with their unrun legs as the failures: a regression hunt for nothing, 11-04).
 fn bucket_outcome(verdict: Verdict, legs: &[crate::state::Leg], log: &Path) -> crate::bucket::Outcome {
     let count = |st: &str| legs.iter().filter(|l| l.state == st).count();
-    let (ok, fail, not_run) = (count("ok"), count("fail"), count(crate::state::NOT_RUN));
+    let (ok, fail, not_run, neutral) = (count("ok"), count("fail"), count(crate::state::NOT_RUN), count(NO_VERDICT));
     let word = match verdict { Verdict::Ok => "ok", Verdict::Fail => "fail", Verdict::Incomplete => "incomplete" };
-    let summary = format!("{} shards: {ok} ok, {fail} fail, {} incomplete, {not_run} not run; {word}", legs.len(), legs.len() - ok - fail - not_run);
+    let summary = format!("{} shards: {ok} ok, {fail} fail, {} incomplete, {not_run} not run, {neutral} no verdict; {word}", legs.len(), legs.len() - ok - fail - not_run - neutral);
     let failing: Vec<String> = legs.iter().filter(|l| l.state == "fail").map(|l| l.name.clone()).collect();
-    let no_verdict = (verdict != Verdict::Ok && failing.is_empty()).then(|| match legs.iter().find(|l| l.state != "ok") {
+    let no_verdict = (verdict != Verdict::Ok && failing.is_empty()).then(|| match legs.iter().find(|l| l.state != "ok" && l.state != NO_VERDICT)
+        .or_else(|| legs.iter().find(|l| l.state == NO_VERDICT)) {
         Some(l) => format!("{} of {} shards have no verdict, {}: {}", legs.len() - ok, legs.len(), l.name, l.summary),
         None => "the run ended before its shards: see ci events".to_string(),
     });
@@ -3323,7 +3323,7 @@ fn append_recovery(log: &str, marker: &str, lines: &str) {
 }
 
 fn recover_going_shard(s: &mut CiShard, p: &CiShard, held: bool, stopped_in_store: &dyn Fn(&str) -> Result<Option<String>, String>) -> ShardRecovery {
-    if matches!(p.state.as_str(), "ok" | "fail") {
+    if matches!(p.state.as_str(), "ok" | "fail" | NO_VERDICT) {
         *s = p.clone();
         return ShardRecovery::Done;
     }
@@ -3614,24 +3614,28 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
     let mut leg_dg = LegDigests::new();
     let mut workers = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut box_failures = BTreeMap::new();
+    let event = |sev, line| ctx.store.event("ci", sev, line, None);
     // the steps a previous master left on their boxes go on
-    for i in back {
+    let mut back_pending = {
+        let mut g = pool.0.lock().unwrap();
+        back.into_iter().map(|i| PendingFollower::reserve(&mut g, i)).collect()
+    };
+    let spawn_follower = |i: usize| {
         let (ctx, pool) = (ctx.clone(), pool.clone());
-        {
-            let mut g = pool.0.lock().unwrap();
-            g.reserved[i] = Some(g.state[i].node.clone());
-        }
-        workers.push(std::thread::Builder::new().name("devhub-ci-back".into()).spawn(move || {
+        std::thread::Builder::new().name("devhub-ci-back".into()).spawn(move || {
             let (lease, node) = {
                 let g = pool.0.lock().unwrap();
                 (g.state[i].lease.clone(), g.state[i].node.clone())
             };
             let _ = run_shard(&ctx, &pool, i, Held::attach(&lease, &node));
-        }).ok());
-    }
+        })
+    };
+    launch_followers(&mut back_pending, &mut workers, spawn_follower, event);
     // boxes join while the run goes (a box that comes up or gets free takes shards too)
     loop {
-        {
+        let mut failed = Vec::new();
+        let waited = {
             let (p, cv) = &*pool;
             let mut g = p.lock().unwrap();
             if run_stop(sweep).load(std::sync::atomic::Ordering::SeqCst) {
@@ -3718,17 +3722,19 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
                     }
                 }
             }
-            drop(g);
-            for b in bs {
-                if seen.insert(b.node.clone()) {
+            let launch_workers = || {
+                failed = launch_box_workers(bs, &mut seen, &mut workers, |b| {
                     let (ctx, pool, pair, dir) = (ctx.clone(), pool.clone(), pair.clone(), dir.clone());
-                    workers.push(std::thread::Builder::new().name(format!("devhub-ci-{}", b.node)).spawn(move || worker(&ctx, &pool, &pair, &dir, b)).ok());
-                }
-            }
+                    std::thread::Builder::new().name(format!("devhub-ci-{}", b.node)).spawn(move || worker(&ctx, &pool, &pair, &dir, b))
+                });
+            };
+            launch_workers_and_wait(cv, g, launch_workers, #[cfg(test)] || {})
+        };
+        report_box_launches(failed, &seen, &mut box_failures, event);
+        launch_followers(&mut back_pending, &mut workers, spawn_follower, event);
+        if waited.is_none() {
+            continue;
         }
-        let (p, cv) = &*pool;
-        let g = p.lock().unwrap();
-        let _ = cv.wait_timeout(g, Duration::from_secs(5));
         let g = pool.0.lock().unwrap();
         publish_changed(ctx, &g);
         if last_batch.elapsed() >= PROOF_BATCH {
@@ -3746,7 +3752,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
         }
     }
     // (a worker whose shard is overdue is not waited for: it records its result when it ends)
-    for w in workers.into_iter().flatten() {
+    for w in workers {
         loop {
             if w.is_finished() {
                 let _ = w.join();
@@ -3821,7 +3827,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
     }
     for (id, why) in &why_lines {
         // (one that waited has it as its summary since the start)
-        if let Some(st) = state.iter_mut().find(|st| &st.id == id && st.kept.is_empty() && !st.summary.starts_with(why.as_str())) {
+        if let Some(st) = state.iter_mut().find(|st| &st.id == id && st.state != NO_VERDICT && st.kept.is_empty() && !st.summary.starts_with(why.as_str())) {
             st.summary = format!("{why}; {}", st.summary);
         }
     }
@@ -3831,6 +3837,7 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
         if !stop_why.is_empty() { st.summary = format!("{stop_why}; {}", st.summary); }
     }
     let not_run = state.iter().filter(|s| s.state == crate::state::NOT_RUN).count();
+    let no_verdict = state.iter().filter(|s| s.state == NO_VERDICT).count();
     let one_box = one_box_failures(&state);
     let legs = state.iter().map(CiShard::leg).collect();
     // a sweep's legs follow the rolling runs ([`sweep_leg`]): the newest pair one ran
@@ -3864,11 +3871,12 @@ fn gate_held(_one: std::sync::MutexGuard<'static, ()>, ctx: &Arc<Ctx>, pair: &Pa
         }
     }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     let line = format!(
-        "ci {}{}{upto} {word}: {n} shards, {fleet}{}{}{}; critical path {crit}; slowest {}; {}",
+        "ci {}{}{upto} {word}: {n} shards, {fleet}{}{}{}{}; critical path {crit}; slowest {}; {}",
         if only.is_some() { "probe " } else { "" },
         pair.short(),
         if failed.is_empty() { String::new() } else { format!("; failed {}", failed.join(" ")) },
         if not_run == 0 { String::new() } else { format!("; {not_run} did not run") },
+        if no_verdict == 0 { String::new() } else { format!("; {no_verdict} no verdict") },
         if one_box.is_empty() { String::new() } else { format!("; FAILED ON ONE BOX ONLY: {}", one_box.join("; ")) },
         slow.iter().map(|l| l.split(':').next().unwrap_or(l)).collect::<Vec<_>>().join(", "),
         arm.summary
@@ -3892,6 +3900,102 @@ fn safe(id: &str) -> String {
 /// output lights and darkens while a run goes.
 fn ci_shows(ctx: &Ctx, node: &str) -> bool {
     ctx.leases.screen_refusal(node).is_none()
+}
+
+fn launch_box_workers<W>(
+    bs: Vec<BoxInfo>, seen: &mut BTreeSet<String>, workers: &mut Vec<W>,
+    mut spawn: impl FnMut(BoxInfo) -> io::Result<W>,
+) -> Vec<(String, io::Error)> {
+    let mut failed = Vec::new();
+    for b in bs {
+        if seen.contains(&b.node) { continue; }
+        let node = b.node.clone();
+        match spawn(b) {
+            Ok(w) => {
+                seen.insert(node);
+                workers.push(w);
+            }
+            Err(e) => failed.push((node, e)),
+        }
+    }
+    failed
+}
+
+fn report_box_launches(
+    failed: Vec<(String, io::Error)>, seen: &BTreeSet<String>, failures: &mut BTreeMap<String, u32>,
+    mut event: impl FnMut(Sev, String),
+) {
+    for (node, e) in failed {
+        let n = failures.entry(node.clone()).or_default();
+        if *n == 0 {
+            event(Sev::Warn, format!("ci: no worker thread for {node} ({e}); tries again on the next pass"));
+        }
+        *n = n.saturating_add(1);
+    }
+    failures.retain(|node, n| {
+        if seen.contains(node) {
+            event(Sev::Info, format!("ci: {node}'s worker started after {n} failed tries"));
+            return false;
+        }
+        true
+    });
+}
+
+struct PendingFollower {
+    i: usize,
+    id: String,
+    node: String,
+    failures: u32,
+}
+
+impl PendingFollower {
+    fn reserve(g: &mut Pool, i: usize) -> Self {
+        let s = &g.state[i];
+        // Its leased step may still be running, even while no thread can follow it.
+        g.reserved[i] = Some(s.node.clone());
+        Self { i, id: s.id.clone(), node: s.node.clone(), failures: 0 }
+    }
+}
+
+fn launch_followers<W>(
+    pending: &mut Vec<PendingFollower>, workers: &mut Vec<W>,
+    mut spawn: impl FnMut(usize) -> io::Result<W>, mut event: impl FnMut(Sev, String),
+) {
+    pending.retain_mut(|f| {
+        match spawn(f.i) {
+            Ok(w) => {
+                workers.push(w);
+                if f.failures > 0 {
+                    event(Sev::Info, format!("ci: following {} on {} after {} failed tries", f.id, f.node, f.failures));
+                }
+                false
+            }
+            Err(e) => {
+                if f.failures == 0 {
+                    event(Sev::Err, format!("ci: no thread to follow {} on {} ({e}); tries again on the next pass", f.id, f.node));
+                }
+                f.failures = f.failures.saturating_add(1);
+                true
+            }
+        }
+    });
+}
+
+/// The coordinator may have just finished the last shard. Otherwise keep its guard until the
+/// wait releases it, so a worker finishing a shard cannot notify between the check and the wait.
+fn launch_workers_and_wait(
+    cv: &Condvar,
+    g: std::sync::MutexGuard<'_, Pool>,
+    launch_workers: impl FnOnce(),
+    #[cfg(test)] before_wait: impl FnOnce(),
+) -> Option<std::sync::WaitTimeoutResult> {
+    if g.all_done() {
+        return None;
+    }
+    launch_workers();
+    #[cfg(test)]
+    before_wait();
+    Some(cv.wait_timeout(g, Duration::from_secs(5)).unwrap().1)
 }
 
 /// One box: pull the longest shard it can run, take a lease on it, run its steps, again.
@@ -4014,6 +4118,17 @@ fn worker(ctx: &Arc<Ctx>, pool: &Arc<(Mutex<Pool>, Condvar)>, pair: &Pair, dir: 
     }
 }
 
+/// Whether box `b` builds its JIT before its first shard ([`tool_first`]): some unfinished shard
+/// it fits, still in "wait", runs `makepad-run`. A reserved one counts: another box's lease ask
+/// may give up, and the shard moves here. A shard a restarted master follows is "run" on its own
+/// lease and asks none: each box built a JIT nobody waited for after every restart (11-28).
+fn preflight_wanted(g: &Pool, b: &BoxInfo) -> bool {
+    (0..g.shards.len()).any(|i| {
+        !g.finished(i) && g.state[i].state == "wait" && g.can(b, i)
+            && g.shards[i].steps.iter().flatten().any(|w| w == "makepad-run")
+    })
+}
+
 /// Builds the JIT the box's shards run through (`cargo run` of makepad-run at the run's pair, kept
 /// by content on the box) before its first shard, a stage of its own: a box's first shard paid
 /// for that build and was blamed for it (run 153's route smoke on Windows: 800 s, 31 s of it the
@@ -4022,7 +4137,7 @@ fn tool_first(ctx: &Arc<Ctx>, pool: &Arc<(Mutex<Pool>, Condvar)>, pair: &Pair, d
     let (p, _) = &**pool;
     let (prio, sweep) = {
         let g = p.lock().unwrap();
-        if !(0..g.shards.len()).any(|i| !g.finished(i) && g.can(b, i) && g.shards[i].steps.iter().flatten().any(|w| w == "makepad-run")) {
+        if !preflight_wanted(&g, b) {
             return;
         }
         (g.prio, g.sweep)
@@ -4241,7 +4356,7 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
         Vec::new()
     };
     let lease = held.id.clone();
-    held.release(Some(if state == "ok" { 0 } else { 1 }));
+    held.release(Some(if matches!(state, "ok" | NO_VERDICT) { 0 } else { 1 }));
     let (mut secs, is_overdue) = {
         let mut g = p.lock().unwrap();
         let s = &mut g.state[i];
@@ -4308,7 +4423,7 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
         return true;
     }
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-    if let Some((key, per)) = (post_stop == PostReleaseStop::None && state != "incomplete").then(|| replay_measure(&shard, &log, secs)).flatten() {
+    if let Some((key, per)) = (post_stop == PostReleaseStop::None).then(|| replay_measure(&shard, state, &log, secs)).flatten() {
         ctx.store.update(|d| d.ci.measured(&key, per)).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     }
     let mut errors = if state == "fail" { super::ci_status::error_lines(&log) } else { Vec::new() };
@@ -4318,10 +4433,15 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
     let bs = boxes(ctx);
     let mut g = p.lock().unwrap();
     g.reserved[i] = None;
+    // Resolve the two attempts before storing either a normal or an overdue completion.
+    let second_no_verdict = state == NO_VERDICT && !g.state[i].failed_on.is_empty();
+    if second_no_verdict {
+        (state, summary, errors) = no_verdict_on_second_box(&g.state[i], &node, &summary);
+    }
     // overdue: its real end, as it came (the run went on without it)
     if g.overdue[i] {
+        g.state[i].secs = secs;
         if matches!(post_stop, PostReleaseStop::Corrupt(_)) {
-            g.state[i].secs = secs;
             publish_changed(ctx, &g);
             cv.notify_all();
             return false;
@@ -4385,7 +4505,7 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
         let first = g.state[i].failed_on.clone();
         g.state[i].state = state.into();
         g.state[i].secs = secs;
-        if first.is_empty() {
+        if first.is_empty() || second_no_verdict {
             g.state[i].summary = summary;
             g.state[i].errors = errors;
         } else if state == "ok" {
@@ -4413,6 +4533,16 @@ fn run_shard(ctx: &Ctx, pool: &(Mutex<Pool>, Condvar), i: usize, held: Held) -> 
     publish_changed(ctx, &g);
     cv.notify_all();
     false
+}
+
+fn no_verdict_on_second_box(first: &CiShard, node: &str, why: &str) -> (&'static str, String, Vec<String>) {
+    let on = &first.failed_on;
+    let reason = &first.failed_why;
+    if reason.starts_with(ENDED_BY_DEVHUB) {
+        (NO_VERDICT, format!("{why}; on {on}: {reason}"), Vec::new())
+    } else {
+        ("fail", format!("failed on {on}: {reason}; on {node}: no verdict: {why}"), first.errors.clone())
+    }
 }
 
 /// A smoke's zero exit covers its script's flow; the acceptances it saved still need the judge, in
@@ -4647,6 +4777,25 @@ fn grabs_judged(grabs: &[DeferredGrab], verdicts: Vec<JudgeLine>, log: &Path) ->
     }
 }
 
+/// Judge one completed step. A final neutral report ends the shard without a pass checkpoint.
+fn step_exit(shard: &Shard, k: usize, code: i32, text: &str, failed: &[String]) -> (&'static str, String) {
+    if code == 0 && k + 1 == shard.steps.len() && failed.is_empty() {
+        if let Some(why) = text.lines().rev().filter_map(|l| l.strip_prefix("CI-NO-VERDICT ")).map(str::trim).find(|s| !s.is_empty()) {
+            return (NO_VERDICT, why.to_string());
+        }
+    }
+    let (ok, why) = judge(shard.judge, &step_name(&shard.steps[k]), code, text);
+    (if ok { "ok" } else { "fail" }, why)
+}
+
+fn finished_steps(count: usize, failed: &[String]) -> (&'static str, String) {
+    if failed.is_empty() {
+        ("ok", format!("{count} step{} ok", if count == 1 { "" } else { "s" }))
+    } else {
+        ("fail", failed.join("; "))
+    }
+}
+
 /// The steps of a shard in its lease, from the one `at` names (a run in flight there is followed
 /// from the start of its output: a step's output reaches the log when it ends), their output
 /// appended to its log: (state, summary). `note` hears the step, its run and the results so far.
@@ -4694,7 +4843,12 @@ fn run_steps(held: &Held, shard: &Shard, log: &Path, at: &CiShard, note: &mut dy
                 return ("incomplete", format!("unfit: {}: {why}", step_name(step)));
             }
             Ok(code) => {
-                let (ok, why) = judge(shard.judge, &step_name(step), code, &text);
+                let (state, why) = step_exit(shard, k, code, &text, &failed);
+                if state == NO_VERDICT {
+                    let _ = writeln!(f, "== exit {code}");
+                    return (state, why);
+                }
+                let ok = state == "ok";
                 let _ = writeln!(f, "== exit {code}{}", if ok { String::new() } else { format!(": {why}") });
                 // (a run followed from its middle has no whole time)
                 took.push((k, if started.is_none() { t0.elapsed().as_secs_f64() } else { 0.0 }, ok));
@@ -4737,11 +4891,7 @@ fn run_steps(held: &Held, shard: &Shard, log: &Path, at: &CiShard, note: &mut dy
             }
         }
     }
-    if failed.is_empty() {
-        ("ok", format!("{} step{} ok", shard.steps.len(), if shard.steps.len() == 1 { "" } else { "s" }))
-    } else {
-        ("fail", failed.join("; "))
-    }
+    finished_steps(shard.steps.len(), &failed)
 }
 
 // ---------------------------------------------------------------- proof publication
@@ -5301,12 +5451,13 @@ pub fn render(v: &Value) -> String {
     }
     // (only a run that ended has any)
     let not_run = match count(crate::state::NOT_RUN) { 0 => String::new(), n => format!(", {n} not run") };
+    let no_verdict = match count(NO_VERDICT) { 0 => String::new(), n => format!(", {n} no verdict") };
     let mut out = if v.get("sweep").and_then(Value::as_bool) == Some(true) {
         let word = if v.get("own_tests").and_then(Value::as_bool) == Some(true) { "own tests" } else { "sweep" };
-        format!("{word} {} {pair}: {} of {} shards ok, {} fail, {} running, {} waiting, {} incomplete{not_run}, wall {wall}\n", t("id"), count("ok"), shards.len(), count("fail"), count("run"), count("wait"), count("incomplete"))
+        format!("{word} {} {pair}: {} of {} shards ok, {} fail, {} running, {} waiting, {} incomplete{not_run}{no_verdict}, wall {wall}\n", t("id"), count("ok"), shards.len(), count("fail"), count("run"), count("wait"), count("incomplete"))
     } else {
         format!(
-            "ci {} {pair}: {} ({} shards: {} ok, {} fail, {} running, {} waiting, {} incomplete{not_run}), wall {wall}\n",
+            "ci {} {pair}: {} ({} shards: {} ok, {} fail, {} running, {} waiting, {} incomplete{not_run}{no_verdict}), wall {wall}\n",
             t("id"),
             t("verdict"),
             shards.len(),
@@ -5989,9 +6140,10 @@ shared = { workspace = true }
                    0f9e8d7c6b fail      restart   panic      {} app: panicked\n\
                    \x20 the relaunch with no edit moved (skipped as state): x\n\
                    live_replay: makepad-app-storybook pass rate 50% (1/2 judged; 1 fail)\n";
-        assert_eq!(replay_measure(&measured, log, 300.0), Some((key.clone(), 150.0)), "300 s over the 2 landings it judged");
-        assert_eq!(replay_measure(&measured, "live_replay: makepad-app-storybook, 40 landings\nerror: no build\n", 300.0), None, "a replay that judged none measures nothing");
-        assert_eq!(replay_measure(&kinds, log, 300.0), None, "another shard's log is no replay's");
+        assert_eq!(replay_measure(&measured, "ok", log, 300.0), Some((key.clone(), 150.0)), "300 s over the 2 landings it judged");
+        assert_eq!(replay_measure(&measured, "fail", "live_replay: makepad-app-storybook, 40 landings\nerror: no build\n", 300.0), None, "a replay that judged none measures nothing");
+        assert_eq!(replay_measure(&measured, NO_VERDICT, "0123456789 skip - tree\n", 300.0), None, "a neutral replay cannot change its app's estimate");
+        assert_eq!(replay_measure(&kinds, "ok", log, 300.0), None, "another shard's log is no replay's");
         assert_eq!([120.0, 400.0, 1000.0, 7200.0].map(overdue_secs), [1800.0, 4000.0, 7200.0, 14400.0], "overdue: 10x within 30 min to 2 h, or twice an estimate past that");
     }
 
@@ -6139,6 +6291,36 @@ shared = { workspace = true }
         assert_ne!(digest_lines(a, &[], Os::Linux), digest_lines(a, &["external@1 checksum".into()], Os::Linux));
     }
 
+    #[test]
+    fn a_box_whose_worker_thread_fails_to_start_gets_one_on_the_next_pass() {
+        let mut seen = BTreeSet::new();
+        let mut failures = BTreeMap::new();
+        let mut workers = Vec::new();
+        let mut events = Vec::new();
+        let mut pass = |nodes: &[&str], a_fails: bool| {
+            let bs = nodes.iter().map(|&node| BoxInfo {
+                node: node.into(), os: Os::Linux, arch: "x86_64".into(), gui: false, gpu: true, ci: true, work: BoxWork::All,
+            }).collect();
+            let mut attempts = Vec::new();
+            let failed = launch_box_workers(bs, &mut seen, &mut workers, |b| {
+                attempts.push(b.node.clone());
+                if b.node == "A" && a_fails { return Err(io::Error::other("no threads")); }
+                Ok(b.node)
+            });
+            report_box_launches(failed, &seen, &mut failures, |sev, line| events.push((sev, line)));
+            attempts
+        };
+        assert_eq!(pass(&["A", "B"], true), ["A", "B"]);
+        assert_eq!(pass(&["A", "B"], true), ["A"]);
+        assert!(pass(&["B"], true).is_empty(), "A is absent and B already has a worker");
+        assert_eq!(pass(&["A", "B"], false), ["A"]);
+        assert_eq!(workers, ["B", "A"]);
+        assert_eq!(events, [
+            (Sev::Warn, "ci: no worker thread for A (no threads); tries again on the next pass".into()),
+            (Sev::Info, "ci: A's worker started after 2 failed tries".into()),
+        ]);
+    }
+
     /// A sweep on the two CI boxes (one Linux, one Windows): a Windows shard waiting in its box's
     /// queue holds no slot of the Linux box, a box takes one shard at a time (an ask counts), and a
     /// crate whose own files changed goes before longer ones whose dependencies alone changed.
@@ -6152,19 +6334,43 @@ shared = { workspace = true }
         let state = shards.iter().map(|s| CiShard { id: s.id.clone(), state: "wait".into(), ..Default::default() }).collect();
         let mut p = Pool { rests: Vec::new(), tools: Vec::new(), proofs_collected: false, shards, state, reserved: vec![None; n], waits_turn: Vec::new(), stopped: false, prio: 0, urgency: vec![Urgency::Deps, Urgency::Deps, Urgency::Own, Urgency::New], overdue: vec![false; n], run_id: "S".into(), sweep: true, leg: None };
         assert!(!p.getting_on(), "nothing runs or asks yet");
+        p.shards[0].steps.push(argv(&["cargo", "check"]));
+        assert!(!preflight_wanted(&p, &win), "a cargo check needs no JIT preflight");
+        p.shards[0].steps.push(jit(&["test", "a"]));
+        assert!(preflight_wanted(&p, &win), "the waiting Windows shard uses the JIT");
+        assert!(!preflight_wanted(&p, &lin), "the only JIT shard needs Windows");
         // the Windows shard is stuck in its box's queue
         assert_eq!(p.next_for(&win, false), Some(0));
         p.reserved[0] = Some("w".into());
+        assert!(preflight_wanted(&p, &bx("w2", Os::Windows)), "another box can take the shard if the pending lease ask ends");
         p.state[0].summary = format!("{QUEUED}w: held back: lane work waits for a box this could take");
         assert!(p.getting_on(), "a shard queued behind lane work waits its turn: no stall");
         p.reserved[0] = None;
         p.waits_turn.push("w".into());
         assert!(p.getting_on(), "a sweep's box that holds back for lane work waits its turn: no stall");
         p.waits_turn.clear();
-        p.reserved[0] = Some("w".into());
         p.state[0].state = "run".into();
         p.state[0].node = "w".into();
         p.state[0].summary = format!("{QUEUED}w: L1 queued");
+        let mut pending = vec![PendingFollower::reserve(&mut p, 0)];
+        assert!(!preflight_wanted(&p, &win), "the resumed shard already runs on its lease");
+        let mut followers = Vec::new();
+        let mut events = Vec::new();
+        let mut event = |sev, line| events.push((sev, line));
+        for _ in 0..2 {
+            launch_followers(&mut pending, &mut followers, |i| {
+                assert_eq!(i, 0);
+                Err(io::Error::other("no threads"))
+            }, &mut event);
+            assert_eq!(p.reserved[0].as_deref(), Some("w"), "a failed spawn keeps the running shard reserved");
+        }
+        launch_followers(&mut pending, &mut followers, Ok, &mut event);
+        assert!(pending.is_empty(), "the running follower needs no further launch");
+        assert_eq!(followers, [0]);
+        assert_eq!(events, [
+            (Sev::Err, "ci: no thread to follow wtest:a on w (no threads); tries again on the next pass".into()),
+            (Sev::Info, "ci: following wtest:a on w after 2 failed tries".into()),
+        ]);
         assert_eq!(p.next_for(&win, false), None, "one shard per box");
         assert_eq!(p.next_for(&lin, false), Some(2), "the Linux box works on, the crate whose own files changed first");
         p.reserved[2] = Some("l".into());
@@ -6177,12 +6383,61 @@ shared = { workspace = true }
         assert!(!p.all_done());
         assert_eq!(p.verdict(), Verdict::Incomplete, "waiting shards still prevent a verdict");
         p.state[0].state = crate::state::NOT_RUN.into();
-        p.state[1].state = "ok".into();
+        assert!(!preflight_wanted(&p, &win), "the finished JIT shard needs no preflight");
+        // A worker tries to finish the last shard just before the coordinator waits.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ack { CompletedBeforeWait, Blocked }
+        let pool = (Mutex::new(p), Condvar::new());
+        let (start, started) = std::sync::mpsc::channel();
+        let (report, reported) = std::sync::mpsc::channel();
+        let mut ack = None;
+        let timed_out = std::thread::scope(|scope| {
+            let (p, cv) = &pool;
+            let launch_worker = || {
+                scope.spawn(move || {
+                    started.recv().unwrap();
+                    let (mut g, before_wait) = match p.try_lock() {
+                        Ok(g) => (g, true),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            report.send(Ack::Blocked).unwrap();
+                            (p.lock().unwrap(), false)
+                        }
+                        Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
+                    };
+                    g.state[1].state = "ok".into();
+                    cv.notify_all();
+                    drop(g);
+                    if before_wait {
+                        report.send(Ack::CompletedBeforeWait).unwrap();
+                    }
+                });
+            };
+            launch_workers_and_wait(cv, p.lock().unwrap(), launch_worker, || {
+                start.send(()).unwrap();
+                ack = Some(reported.recv().unwrap());
+            }).map(|result| result.timed_out())
+        });
+        assert_eq!(ack, Some(Ack::Blocked), "worker must find the pool locked before the wait (timed_out = {timed_out:?})");
+        assert!(timed_out.is_some(), "an unfinished shard needs a wait");
+        let g = pool.0.lock().unwrap();
+        let timed_out = launch_workers_and_wait(&pool.1, g, || {}, || {}).map(|result| result.timed_out());
+        assert_eq!(timed_out, None, "a coordinator that finished the last shard skips the wait");
+        let mut p = pool.0.into_inner().unwrap();
         assert!(p.all_done(), "an impossible shard is finished");
         assert_eq!(p.verdict(), Verdict::Ok, "impossible shards do not void passing work");
+        p.state[0].state = NO_VERDICT.into();
+        assert!(p.all_done(), "a completed shard with nothing to judge is terminal");
+        assert_eq!(p.verdict(), Verdict::Ok, "a neutral replay leaves the passing verdict");
+        p.state[0].state = crate::state::NOT_RUN.into();
         let none: Vec<CiShard> = p.state.iter().map(|s| CiShard { state: crate::state::NOT_RUN.into(), ..s.clone() }).collect();
         let ran = std::mem::replace(&mut p.state, none);
         assert_eq!(p.verdict(), Verdict::Incomplete, "a run none of whose shards ran proves nothing");
+        p.state[0].state = NO_VERDICT.into();
+        assert_eq!(p.verdict(), Verdict::Incomplete, "a mixture of neutral states proves nothing");
+        for s in &mut p.state { s.state = NO_VERDICT.into(); }
+        assert_eq!(p.verdict(), Verdict::Incomplete, "a run in which every shard judged nothing");
+        p.state[1].state = "fail".into();
+        assert_eq!(p.verdict(), Verdict::Fail, "a failure beside a neutral replay stays red");
         p.state.clear();
         assert_eq!(p.verdict(), Verdict::Ok, "a run with nothing left to prove passes");
         p.state = ran;
@@ -6198,14 +6453,19 @@ shared = { workspace = true }
         let leg = |name: &str, state: &str, summary: &str| crate::state::Leg { name: name.into(), state: state.into(), summary: summary.into(), ..Default::default() };
         let log = Path::new("x.log");
         let unrun = leg("smoke:a", crate::state::NOT_RUN, "the run stalled, no shard got a box in 30 min; runs: proof stale");
-        let mixed = bucket_outcome(Verdict::Fail, &[leg("t", "ok", ""), leg("smoke:b", "fail", "exit 1"), unrun.clone()], log);
+        let replay = leg(REPLAY, NO_VERDICT, "nothing replayable");
+        let mixed = bucket_outcome(Verdict::Fail, &[leg("t", "ok", ""), leg("smoke:b", "fail", "exit 1"), unrun.clone(), replay.clone()], log);
         assert_eq!(mixed.failing, vec!["smoke:b".to_string()]);
         assert!(!mixed.ok && mixed.no_verdict.is_none(), "a real failure stands");
-        assert_eq!(mixed.summary, "3 shards: 1 ok, 1 fail, 0 incomplete, 1 not run; fail");
-        let stopped = bucket_outcome(Verdict::Incomplete, &[leg("t", "ok", ""), unrun], log);
+        assert_eq!(mixed.summary, "4 shards: 1 ok, 1 fail, 0 incomplete, 1 not run, 1 no verdict; fail");
+        let stopped = bucket_outcome(Verdict::Incomplete, &[replay.clone(), leg("t", "ok", ""), unrun], log);
         assert!(stopped.failing.is_empty() && !stopped.ok);
         let why = stopped.no_verdict.expect("nothing failed: no verdict");
-        assert!(why.starts_with("1 of 2 shards have no verdict, smoke:a: the run stalled"), "{why}");
+        assert!(why.starts_with("2 of 3 shards have no verdict, smoke:a: the run stalled"), "{why}");
+        let incomplete = bucket_outcome(Verdict::Incomplete, &[replay.clone(), leg("build", "incomplete", "lost lease")], log);
+        assert_eq!(incomplete.no_verdict.as_deref(), Some("2 of 2 shards have no verdict, build: lost lease"));
+        let alone = bucket_outcome(Verdict::Incomplete, &[replay], log);
+        assert_eq!(alone.no_verdict.as_deref(), Some("1 of 1 shards have no verdict, live:replay: nothing replayable"));
         assert!(bucket_outcome(Verdict::Ok, &[leg("t", "ok", "")], log).no_verdict.is_none());
         assert!(bucket_outcome(Verdict::Incomplete, &[], log).no_verdict.is_some(), "no legs at all");
         // a failed leg's log is kept beside the bucket's: the run's own directory goes with the
@@ -6330,12 +6590,15 @@ shared = { workspace = true }
         std::fs::write(&waits.log, "waits: runs: no proof\n").unwrap();
         let mut lost = lost;
         lost.spans.push(CiSpan { node: "l".into(), asked_ms: 1, granted_ms: 2, ended_ms: 3 });
-        for st in [&waits, &lost, &ok] {
+        let neutral = at("neutral", NO_VERDICT, "nothing replayable");
+        std::fs::write(&neutral.log, "== exit 0\n").unwrap();
+        for st in [&waits, &lost, &ok, &neutral] {
             did_not_run(st, true).unwrap();
         }
         assert_eq!(std::fs::read_to_string(&waits.log).unwrap(), "waits: runs: no proof\ndid not run: the run stopped while it waited (runs: no proof)\n");
         assert_eq!(std::fs::read_to_string(&lost.log).unwrap(), "did not finish: lost twice\n");
         assert!(!Path::new(&ok.log).exists());
+        assert_eq!(std::fs::read_to_string(&neutral.log).unwrap(), "== exit 0\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6480,6 +6743,9 @@ shared = { workspace = true }
             assert_eq!(recover_going_shard(&mut s, &p, false, &record), ShardRecovery::Done);
             assert!(s.state == "wait" && s.lease.is_empty() && s.failed.is_empty());
         }
+        let neutral = CiShard { state: NO_VERDICT.into(), summary: "nothing replayable".into(), log: "replay.log".into(), ..prior("L12") };
+        assert_eq!(recover_going_shard(&mut s, &neutral, false, &record), ShardRecovery::Done);
+        assert_eq!((s.state.as_str(), s.summary.as_str(), s.log.as_str()), (NO_VERDICT, "nothing replayable", "replay.log"));
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -6497,6 +6763,9 @@ shared = { workspace = true }
         assert!(!p.can(&boxes[0], 0) && p.can(&boxes[1], 0) && !p.can(&boxes[2], 0));
         // a second failure stands
         assert!(!p.second_box(0, "b", &boxes, "exit 1", Vec::new()));
+        let (state, why, errors) = no_verdict_on_second_box(&p.state[0], "b", "nothing replayable");
+        assert_eq!((state, why.as_str()), ("fail", "failed on a: exit 1; on b: no verdict: nothing replayable"));
+        assert_eq!(errors, ["error: x"]);
         // with no second box of that OS the first failure stands, and nothing was changed
         assert!(!p.second_box(1, "m", &boxes, "exit 1", Vec::new()));
         assert!(p.state[1].failed_on.is_empty() && p.state[1].state == "wait");
@@ -6528,6 +6797,9 @@ shared = { workspace = true }
         let (state, line) = p.ended_by_devhub(i, "b", "fail", &hung).unwrap();
         assert!(state == "incomplete" && line.contains("no second box of its OS could run it: no verdict"), "{state}: {line}");
         (p.state[i].failed_on, p.state[i].failed_why) = ("a".into(), hung.clone());
+        let (state, why, _) = no_verdict_on_second_box(&p.state[i], "b", "nothing replayable");
+        assert_eq!(state, NO_VERDICT);
+        assert_eq!(why, format!("nothing replayable; on a: {hung}"));
         let (state, line) = p.ended_by_devhub(i, "b", "fail", &hung).unwrap();
         assert!(state == "fail" && line.starts_with("ended by devhub on a and on b; both boxes were past their cores then") && line.contains("; on a: build: hung"), "{state}: {line}");
         let within = format!("{ENDED_BY_DEVHUB}: build: hung, every process idle for 8m37s");
@@ -6697,6 +6969,21 @@ shared = { workspace = true }
         assert!(!judge(Judge::Tests, "cargo test --release -p x", 101, "test result: ok. 3 passed; 0 failed\nerror: could not compile `x`\n").0);
         assert_eq!(judge(Judge::Report, "x", 3, "a\nlive_replay: app pass rate 90.0%\n"), (true, "live_replay: app pass rate 90.0%".to_string()));
         assert_eq!(judge(Judge::Report, "x", 1, "").0, false);
+        let tree = Tree::mem(vec![("tools/run/fixture/live_replay.py", "")]);
+        let replay = live_replays(&tree, &|_| None, 0).into_iter().find(|s| s.id == REPLAY).unwrap();
+        let marked = "CI-NO-VERDICT earlier reason\nCI-NO-VERDICT nothing replayable\nCI-NO-VERDICT   \n";
+        let final_step = |code, text: &str, failed: &[String]| {
+            let result = step_exit(&replay, 1, code, text, failed);
+            if result.0 == "ok" { finished_steps(replay.steps.len(), failed) } else { result }
+        };
+        assert_eq!(final_step(0, marked, &[]), (NO_VERDICT, "nothing replayable".into()));
+        let (state, build_error) = step_exit(&replay, 0, 1, "", &[]);
+        assert_eq!(state, "fail");
+        assert_eq!(final_step(0, marked, std::slice::from_ref(&build_error)), ("fail", build_error));
+        assert_eq!(step_exit(&replay, 0, 0, marked, &[]).0, "ok", "only the last step may declare no verdict");
+        for (code, text) in [(0, ""), (0, "CI-NO-VERDICT   "), (3, marked)] {
+            assert_eq!(final_step(code, text, &[]), ("ok", "2 steps ok".into()));
+        }
         assert!(judge(Judge::Cargo, "x", 0, "warning: unused manifest key\n    Finished").0);
         assert!(!judge(Judge::Cargo, "x", 0, "src/a.rs:3:9: warning: unused variable: `x`\n").0);
         assert!(!judge(Judge::Check, "x", 0, "relax check: 1193 body owners of the checked crates, 9 compiled in all, 2 errors\n").0);

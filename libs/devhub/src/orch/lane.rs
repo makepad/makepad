@@ -1168,15 +1168,24 @@ fn clean_node_dirs(ctx: &Ctx, l: &LaneRec) -> String {
     let c = makepad_remote::link::Client::new(makepad_remote::link::Target::Unix(crate::proto::control_socket()), "devhub-lanes");
     let mut answers = Vec::new();
     for n in ctx.leases.nodes() {
+        if !clean_node_heard(n.caps.is_some(), || ctx.leases.heard(&n.name).is_some()) { continue; }
         let answer = if n.up { crate::cli::ask(&c, Some(&n.name), "disk", &format!("disk clean {}", l.name)).map(|lines| lines.into_iter().next().unwrap_or_default()) } else { Err("down".to_string()) };
-        answers.push((n.name.clone(), answer));
+        answers.push((n.name, answer));
     }
-    node_dirs_said(&answers)
+    let (note, warn) = node_dirs_said(&l.name, &answers);
+    if let Some(line) = warn {
+        event(ctx, Sev::Warn, line, Some(l));
+    }
+    note
 }
 
-/// [`clean_node_dirs`]'s line from each node's answer to `disk clean <lane>` (its JSON line, or
-/// why there was none).
-fn node_dirs_said(answers: &[(String, Result<String, String>)]) -> String {
+/// A down box may still hold lane dirs from before the master restarted.
+fn clean_node_heard(has_caps: bool, saved_caps: impl FnOnce() -> bool) -> bool {
+    has_caps || saved_caps()
+}
+
+/// The clean summary and, if any nodes kept the lane's dirs, a single warning naming them.
+fn node_dirs_said(lane: &str, answers: &[(String, Result<String, String>)]) -> (String, Option<String>) {
     let mut freed: Vec<(&str, f64)> = Vec::new();
     let mut stayed: Vec<String> = Vec::new();
     for (node, answer) in answers {
@@ -1190,8 +1199,13 @@ fn node_dirs_said(answers: &[(String, Result<String, String>)]) -> String {
     // (from +0: an empty f64 sum is -0, which printed as "-0 MB")
     let total = freed.iter().fold(0.0, |a, f| a + f.1);
     let each = if freed.is_empty() { String::new() } else { format!(": {}", freed.iter().map(|(n, mb)| format!("{n} {mb:.0}")).collect::<Vec<_>>().join(", ")) };
-    let kept = if stayed.is_empty() { String::new() } else { format!("; not cleaned: {}", stayed.join(", ")) };
-    format!("node dirs ({total:.0} MB{each}{kept})")
+    let (kept, warn) = if stayed.is_empty() {
+        (String::new(), None)
+    } else {
+        let nodes = stayed.join(", ");
+        (format!("; not cleaned: {nodes}"), Some(format!("lane {lane}: its node dirs stayed on {nodes}: the disk guard reclaims them as each box nears its disk floor")))
+    };
+    (format!("node dirs ({total:.0} MB{each}{kept})"), warn)
 }
 
 /// Each `--with` half: a nested repository the user's checkout holds, on a branch to land on:
@@ -2638,8 +2652,18 @@ mod tests {
             ("c".to_string(), Err("down".to_string())),
             ("d".to_string(), ok(r#"{"cleaned":"x","removed":[],"freed_mb":0}"#)),
         ];
-        assert_eq!(super::node_dirs_said(&answers), "node dirs (120 MB: a 120; not cleaned: b (lane x has a lease here), c (down))", "a node that kept them says why; one with nothing left says nothing");
-        assert_eq!(super::node_dirs_said(&answers[3..]), "node dirs (0 MB)", "nothing left anywhere reads as before");
+        let (note, warn) = node_dirs_said("x", &answers);
+        assert_eq!(note, "node dirs (120 MB: a 120; not cleaned: b (lane x has a lease here), c (down))", "a node that kept them says why; one with nothing left says nothing");
+        assert_eq!(warn.as_deref(), Some("lane x: its node dirs stayed on b (lane x has a lease here), c (down): the disk guard reclaims them as each box nears its disk floor"), "one warning lists every box that kept the dirs");
+        assert_eq!(node_dirs_said("x", &answers[3..]), ("node dirs (0 MB)".into(), None), "nothing left anywhere reads as before");
+        let (_, warn) = node_dirs_said("x", &[answers[0].clone(), answers[3].clone()]);
+        assert_eq!(warn, None, "every box returned a freed size, including zero");
+        let cut = ("cut".to_string(), Err("connection closed by the peer".to_string()));
+        let (_, warn) = node_dirs_said("x", &[answers[0].clone(), cut]);
+        assert_eq!(warn.as_deref(), Some("lane x: its node dirs stayed on cut (connection closed by the peer): the disk guard reclaims them as each box nears its disk floor"), "a cut clean names the lane, box and reason");
+        assert!(clean_node_heard(true, || false), "a box heard by this master takes part");
+        assert!(clean_node_heard(false, || true), "a down box last heard before restart is still listed");
+        assert!(!clean_node_heard(false, || false), "a never-heard box is skipped before collecting clean answers");
     }
 
     /// A lane with ten or more asks queued is listed, the most first, with its oldest's wait; one

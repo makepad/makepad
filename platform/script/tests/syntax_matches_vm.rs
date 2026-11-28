@@ -322,7 +322,7 @@ fn operator_chains_group_as_the_vm_evaluates() {
     // The VM's tokenizer places an operator token at its end, so the column is that of the byte
     // after the glued `>`: within `>>>` and its end, on the first line, naming the `>`.
     assert!(
-        located.line == 0 && (2..=5).contains(&located.column) && located.message.contains("Operator(>)"),
+        located.line == 0 && (2..=5).contains(&located.column) && located.message.contains("found `>`"),
         "{code}: the refusal points at the glued `>`: line {} column {}: {}", located.line, located.column, located.message
     );
 }

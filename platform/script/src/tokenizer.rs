@@ -74,6 +74,29 @@ impl ScriptToken {
 }
 
 impl ScriptToken {
+    /// How the token reads in the source, for an error its author sees.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::End | Self::StreamEnd => "the end of the source".to_owned(),
+            Self::Identifier(id) | Self::Operator(id) | Self::Separator(id) => format!("`{id}`"),
+            Self::OpenCurly => "`{`".to_owned(),
+            Self::CloseCurly => "`}`".to_owned(),
+            Self::OpenRound => "`(`".to_owned(),
+            Self::CloseRound => "`)`".to_owned(),
+            Self::OpenSquare => "`[`".to_owned(),
+            Self::CloseSquare => "`]`".to_owned(),
+            Self::StringUnfinished => "an unfinished string".to_owned(),
+            Self::String(_) => "a string".to_owned(),
+            Self::F32(v) | Self::F16(v) => format!("`{v}`"),
+            Self::F64(v) => format!("`{v}`"),
+            Self::U32(v) => format!("`{v}`"),
+            Self::I32(v) => format!("`{v}`"),
+            Self::U40(v) => format!("`{v}`"),
+            Self::Color(c) => format!("`#{c:08x}`"),
+            Self::RustValue(_) => "a Rust value".to_owned(),
+        }
+    }
+
     pub fn identifier(&self) -> LiveId {
         match self {
             ScriptToken::Identifier(id) => *id,

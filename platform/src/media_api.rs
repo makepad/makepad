@@ -23,7 +23,10 @@ pub trait CxMediaApi {
     ) {
         self.use_audio_inputs(devices);
     }
-    fn use_audio_outputs(&mut self, devices: &[AudioDeviceId]);
+    fn use_audio_outputs(&mut self, devices: &[AudioDeviceId]) {
+        select_outputs(self, devices, crate::audio_mute::process_muted());
+    }
+    fn use_audio_outputs_os(&mut self, devices: &[AudioDeviceId]);
 
     fn audio_output<F>(&mut self, index: usize, f: F)
     where
@@ -47,20 +50,10 @@ pub trait CxMediaApi {
     /// in the app's closure costs that closure and its buffer, not the
     /// device thread it was called from. The taps are fed either way, so a
     /// recording keeps its place through a fault rather than ending at it.
+    /// With `MAKEPAD_MUTE`, a paced thread runs the callback and feeds the taps.
     #[relax(O3, always)]
     fn audio_output_box(&mut self, index: usize, f: AudioOutputFn) {
-        let mut fenced = crate::audio_output_fence::FencedOutput::new(index, f);
-        let mut meter = crate::audio_deadline::DeadlineMeter::new("output");
-        let seam = move |info: AudioInfo, buffer: &mut AudioBuffer| {
-            let t0 = crate::monotonic_seconds();
-            fenced.call(info, buffer);
-            crate::audio_output_tap::feed_audio_output_tap(index, info, buffer);
-            if crate::audio_output_tap::program_output_silenced(index) {
-                buffer.zero();
-            }
-            meter.block(buffer.frame_count(), info.sample_rate, t0, crate::monotonic_seconds() - t0);
-        };
-        self.audio_output_box_os(index, Box::new(seam))
+        install_output(self, index, f, crate::audio_mute::process_muted());
     }
 
     /// Backend-implemented half of [`Self::audio_output_box`]. Apps call the
@@ -198,34 +191,61 @@ pub trait CxMediaApi {
     }
 }
 
-/// The seam where an app's output closure is wrapped: the fence, then the
-/// taps. Every test takes an index of its own so nothing here can be read
-/// as another test's fault, and only the tap test uses index 0, which is
-/// the one the taps listen to.
-///
-/// Under `panic = "abort"` there is nothing to catch and these cannot run.
-#[cfg(all(test, panic = "unwind"))]
-mod tests {
-    use super::*;
-    use crate::audio::{AudioDeviceId, MAX_AUDIO_DEVICE_INDEX};
-    use crate::audio_output_fence::{
-        audio_output_panics, take_audio_output_panic_note,
-    };
-    use crate::live_id::LiveId;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+pub(crate) fn install_output<C: CxMediaApi + ?Sized>(cx: &mut C, index: usize, f: AudioOutputFn, muted: bool) {
+    let seam = output_seam(index, f);
+    #[cfg(not(target_arch = "wasm32"))]
+    if muted {
+        crate::audio_mute::install(index, seam);
+        // Registering an entry creates the backend's audio access and announces the real
+        // devices. Muted selection opens no device, so the silent placeholder stays idle.
+        cx.audio_output_box_os(index, Box::new(|_, buffer: &mut AudioBuffer| buffer.zero()));
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = muted;
+    cx.audio_output_box_os(index, seam);
+}
 
-    /// A backend that keeps the wrapped closure instead of handing it to a
-    /// device, so the seam can be called by hand. Nothing else on the trait
-    /// is reachable from these tests.
+pub(crate) fn select_outputs<C: CxMediaApi + ?Sized>(cx: &mut C, devices: &[AudioDeviceId], muted: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if muted {
+        crate::audio_mute::select(devices);
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = muted;
+    cx.use_audio_outputs_os(devices);
+}
+
+#[relax(O3, always)]
+fn output_seam(index: usize, f: AudioOutputFn) -> AudioOutputFn {
+    let mut fenced = crate::audio_output_fence::FencedOutput::new(index, f);
+    let mut meter = crate::audio_deadline::DeadlineMeter::new("output");
+    Box::new(move |info: AudioInfo, buffer: &mut AudioBuffer| {
+        let t0 = crate::monotonic_seconds();
+        fenced.call(info, buffer);
+        crate::audio_output_tap::feed_audio_output_tap(index, info, buffer);
+        if crate::audio_output_tap::program_output_silenced(index) {
+            buffer.zero();
+        }
+        meter.block(buffer.frame_count(), info.sample_rate, t0, crate::monotonic_seconds() - t0);
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod test_backend {
+    use super::*;
+
+    /// Records the entries and device selections that would reach the OS.
     #[derive(Default)]
-    struct Bench {
-        installed: Option<AudioOutputFn>,
+    pub(crate) struct Bench {
+        pub(crate) installed: Vec<(usize, AudioOutputFn)>,
+        pub(crate) selections: Vec<Vec<AudioDeviceId>>,
     }
 
     impl CxMediaApi for Bench {
-        fn audio_output_box_os(&mut self, _index: usize, f: AudioOutputFn) {
-            self.installed = Some(f);
+        fn audio_output_box_os(&mut self, index: usize, f: AudioOutputFn) {
+            self.installed.push((index, f));
         }
         fn midi_input(&mut self) -> MidiInput {
             unimplemented!()
@@ -245,8 +265,8 @@ mod tests {
         fn use_audio_inputs(&mut self, _devices: &[AudioDeviceId]) {
             unimplemented!()
         }
-        fn use_audio_outputs(&mut self, _devices: &[AudioDeviceId]) {
-            unimplemented!()
+        fn use_audio_outputs_os(&mut self, devices: &[AudioDeviceId]) {
+            self.selections.push(devices.to_vec());
         }
         fn audio_input_box(&mut self, _index: usize, _f: AudioInputFn) {
             unimplemented!()
@@ -258,6 +278,55 @@ mod tests {
             unimplemented!()
         }
     }
+
+    #[test]
+    fn silencing_the_program_output_preserves_its_taps_and_the_monitor() {
+        use crate::audio_output_tap::{add_audio_output_tap, remove_audio_output_tap, serial, set_program_output_silenced};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _turn = serial();
+        let mut bench = Bench::default();
+        for index in 0..2 {
+            install_output(&mut bench, index, Box::new(|_, buffer| buffer.data.fill(0.75)), false);
+        }
+        let samples = Arc::new(AtomicUsize::new(0));
+        let heard = samples.clone();
+        let tap = add_audio_output_tap(move |_, buffer| {
+            heard.fetch_add(buffer.data.iter().filter(|&&s| s == 0.75).count(), Ordering::Relaxed);
+        }).expect("one program tap");
+        let info = AudioInfo { device_id: AudioDeviceId::default(), time: None, sample_rate: 48_000.0 };
+        let mut program = AudioBuffer::new_with_size(4, 2);
+        let mut monitor = AudioBuffer::new_like(&program);
+        set_program_output_silenced(true);
+        (bench.installed[0].1)(info, &mut program);
+        (bench.installed[1].1)(info, &mut monitor);
+        set_program_output_silenced(false);
+        remove_audio_output_tap(tap);
+
+        assert_eq!(samples.load(Ordering::Relaxed), program.data.len(), "the tap heard the whole program block once");
+        assert!(program.data.iter().all(|&s| s == 0.0), "the program device received silence");
+        assert!(monitor.data.iter().all(|&s| s == 0.75), "the monitor device received its app samples");
+    }
+}
+
+/// The seam where an app's output closure is wrapped: the fence, then the
+/// taps. Every test takes an index of its own so nothing here can be read
+/// as another test's fault, and only the tap test uses index 0, which is
+/// the one the taps listen to.
+///
+/// Under `panic = "abort"` there is nothing to catch and these cannot run.
+#[cfg(all(test, panic = "unwind"))]
+mod tests {
+    use super::*;
+    use super::test_backend::Bench;
+    use crate::audio::{AudioDeviceId, MAX_AUDIO_DEVICE_INDEX};
+    use crate::audio_output_fence::{
+        audio_output_panics, take_audio_output_panic_note,
+    };
+    use crate::live_id::LiveId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     fn info() -> AudioInfo {
         AudioInfo { device_id: AudioDeviceId(LiveId(11)), time: None, sample_rate: 48_000.0 }
@@ -276,8 +345,8 @@ mod tests {
         F: FnMut(AudioInfo, &mut AudioBuffer) + Send + 'static,
     {
         let mut bench = Bench::default();
-        bench.audio_output(index, f);
-        bench.installed.expect("the seam installs what it wrapped")
+        install_output(&mut bench, index, Box::new(f), false);
+        bench.installed.pop().expect("the seam installs what it wrapped").1
     }
 
     #[test]

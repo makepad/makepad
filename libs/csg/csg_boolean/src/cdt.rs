@@ -66,6 +66,7 @@ impl Predicates for FloatPredicates {
 pub struct CDT<P: Predicates = FloatPredicates> {
     points: Vec<Point2>,
     predicates: P,
+    cancel_with_pool: bool,
     tri: Vec<u32>,          // tri[3*t+i] = vertex index for corner i
     adj: Vec<u32>,          // adj[3*t+e] = twin half-edge (3*t2+e2) or NONE
     constrained: Vec<bool>, // constrained[3*t+e] = edge is a constraint
@@ -81,6 +82,14 @@ pub struct CDT<P: Predicates = FloatPredicates> {
 impl CDT {
     pub fn new(bounds_min: Point2, bounds_max: Point2) -> CDT {
         CDT::with_predicates(bounds_min, bounds_max, FloatPredicates)
+    }
+
+    /// Insert every point and enforce every constraint even if the current pool job is cancelled.
+    pub fn new_without_pool_cancellation(bounds_min: Point2, bounds_max: Point2) -> Self {
+        Self {
+            cancel_with_pool: false,
+            ..Self::new(bounds_min, bounds_max)
+        }
     }
 }
 
@@ -108,6 +117,7 @@ impl<P: Predicates> CDT<P> {
                 },
             ],
             predicates,
+            cancel_with_pool: true,
             tri: vec![0, 1, 2],
             adj: vec![NONE, NONE, NONE],
             constrained: vec![false, false, false],
@@ -137,7 +147,7 @@ impl<P: Predicates> CDT<P> {
         self.points.push(Point2 { x, y });
         // (cancellation is looked at once per point and once per constraint: each is bounded
         // work, and the thread-local read per walk or flood step was the inner loop's cost)
-        if !thread_pool::cancelled() {
+        if !self.cancel_with_pool || !thread_pool::cancelled() {
             self.insert(idx);
         }
         idx
@@ -236,7 +246,7 @@ impl<P: Predicates> CDT<P> {
             }
         }
         for i in 0..self.constraints.len() {
-            if thread_pool::cancelled() {
+            if self.cancel_with_pool && thread_pool::cancelled() {
                 return;
             }
             let (a, b) = self.constraints[i];

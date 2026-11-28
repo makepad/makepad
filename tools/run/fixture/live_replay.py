@@ -29,8 +29,9 @@ The verdict is the user's rule, "restart yes, update yes, crash no":
   pass: applied, or a restart that comes up working (the edit's rung is only recorded);
   fail: a crash, ICE, panic or parked thread, a dead UI, or an error view over the app;
   silent: the watcher took the edit up and gave no verdict: a bug, though the app runs on;
-  skip: the tree itself does not build: rustc rejects it too (old crates against this tree's provided
-        crates), so it says nothing about the JIT. rustc accepting what the JIT rejects is a fail;
+  skip: when rustc also rejects the parent or landing built with this JIT's own crates, the record
+        names the app's kept dirs that changed since that commit (a JIT-only rejection is a fail).
+        After a tree skip, rustc checks the next landing's parent before the JIT starts;
   unreached: the app loads nothing the landing changed, no verdict to judge: not a pass.
 --history takes the landings from those commits' first parents instead of this tree's (a history cut
 down to one commit has none to replay): makepad's, then any nested repository's as apps/<name>=<commit>
@@ -43,13 +44,13 @@ resets them). Each case edits a provided crate or makepad run's own sources: the
 `session relaunch` is the click, makepad rebuilds in the background, and the app must come back working
 in the same process id with its state handed over. --wm: the app is a hosted window of a WM.
 
-Ends with one number per app: `live_replay: <app> pass rate P% (pass/judged, ...)`; exit 3 on a miss, 1
-when the run could judge nothing.
+Ends with one number per app: `live_replay: <app> pass rate P% (pass/judged, ...)`; exit 3 on a miss.
+When replay judges nothing, a tree skip gives a CI-NO-VERDICT reason and exit 0; otherwise exit 1.
 """
 from __future__ import annotations
 
 import bisect
-import json, os, re, shutil, subprocess, sys, tempfile, time, zlib
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, zlib
 from typing import NamedTuple
 
 ROOT = os.getcwd()
@@ -290,6 +291,29 @@ def kept_dirs(meta):
     return outermost(closure(meta, PROVIDERS) | {"libs/relax", "tools/run", ".cargo"})
 
 
+def kept_moved_entries(commit, tip, dirs) -> list[str]:
+    """The mixed tree's changed kept dirs, most changed files first."""
+    if not commit or not dirs:
+        return []
+    paths = git("diff", "--name-only", "--no-renames", "-z", commit, tip, "--", *dirs).split("\0")
+    moved = []
+    for d in dirs:
+        count = sum(path == d or path.startswith(d + "/") for path in paths)
+        if count:
+            latest = git("log", "-1", "--no-merges", "--format=%h %s", commit + ".." + tip, "--", d)
+            sha, space, subject = latest.partition(" ")
+            newest = f", newest {sha}{space}{subject[:80]}" if sha else ""
+            moved.append((count, f"{d} ({count} {'file' if count == 1 else 'files'}{newest})"))
+    moved.sort(key=lambda entry: entry[0], reverse=True)
+    return [note for _, note in moved]
+
+
+def kept_moved(commit, tip, dirs, *, entries=None) -> str:
+    if entries is None:
+        entries = kept_moved_entries(commit, tip, dirs)
+    return f"kept at this JIT's tip and changed since {commit[:10]}: " + ", ".join(entries) if entries else ""
+
+
 def git_commits(repo, *args):
     log = repo_git(repo, "log", "--first-parent", "--format=%ct\t%H\t%s", *args)
     for line in log.splitlines():
@@ -354,13 +378,13 @@ def group_git_landings(
 
 
 def landings(
-    meta: dict, package: str, kept: list[str], tip: str, tips: dict[str, str], count: int,
+    app_dirs: set[str], kept: list[str], tip: str, tips: dict[str, str], count: int,
     land_index: LandIndex | None = None,
 ) -> list[Landing]:
     """Up to count atomic landings changing a crate the app builds, oldest first."""
     if count <= 0:
         return []
-    dirs = outermost(closure(meta, [package]))
+    dirs = outermost(app_dirs)
     candidates = []
     excl = [":(exclude)%s" % d for d in kept]
     ours = [d for d in dirs if under(d) is None and d != "."]
@@ -424,8 +448,8 @@ def resolve_only(only: list[str], all_tips: dict[str, str], land_index: LandInde
 def resolve_states(
     landing: Landing, all_tips: dict[str, str], tree_at, land_index: LandIndex | None = None,
     parent_cache: dict[tuple[str, str], str] | None = None,
-) -> tuple[tuple[str, tuple[tuple[str, str], ...]], tuple[str, tuple[tuple[str, str], ...]]]:
-    """Resolve both sides of a land, including all moved repos and the bounds on unchanged repos."""
+) -> tuple[tuple[str, tuple[tuple[str, str], ...]], tuple[str, tuple[tuple[str, str], ...]], dict[str, str]]:
+    """Resolve both tree states and the makepad commit used for each side of the landing."""
     moved, pre, post = dict(landing.commits), dict(landing.pre), dict(landing.post)
     before, after = {}, {}
     for repo in ["makepad", *NESTED]:
@@ -451,7 +475,18 @@ def resolve_states(
                 commit = repo_at_before(repo, landing.t, upper) or prev_sha or ("" if repo == "makepad" else EMPTY)
         before[repo] = after[repo] = commit
     return ((tree_at(before["makepad"]), tuple((r, before[r]) for r in NESTED)),
-            (tree_at(after["makepad"]), tuple((r, after[r]) for r in NESTED)))
+            (tree_at(after["makepad"]), tuple((r, after[r]) for r in NESTED)),
+            {"parent": before["makepad"], "landing": after["makepad"]})
+
+
+def replay_step_line(rec, states) -> str:
+    """Identify the edit by its historical revisions on each side, across JIT versions."""
+    (_, parent_nested), (_, landing_nested), makepad = states
+    pins = [dict(parent_nested, makepad=makepad["parent"]), dict(landing_nested, makepad=makepad["landing"])]
+    fingerprint = hashlib.sha256(json.dumps(pins, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    step = {key: rec[key] for key in ("app", "sha", "result", "kind", "rung")}
+    step.update(id=fingerprint, v=1)
+    return "CI-REPLAY-STEP " + json.dumps(step, sort_keys=True, separators=(",", ":"))
 
 
 def hybrid(commit, tip, kept):
@@ -986,13 +1021,19 @@ def done(rec, **fields):
     return rec
 
 
+def tree_skip(rec, side, why, *, precheck=False):
+    when = ", checked before the JIT starts (the landing before was a tree skip too)" if precheck else ""
+    return done(rec, result="skip", kind="tree", tree=side,
+                why=f"rustc rejects the {side}'s tree with this JIT's own crates{when}: {why}")
+
+
 def relaunch(app, package, what, check_tree=True):
     """The restart button and the app back healthy: None, or a (result, kind, why) to end on."""
     if app.check_held(0):
         if check_tree:
             ok, said = rustc_accepts(package)
             if not ok:
-                return "skip", "tree", "rustc rejects the tree here: %s; the JIT: %s" % (said[:300], app.held[:300])
+                return "skip", "tree", "%s; the JIT: %s" % (said[:300], app.held[:300])
         return "fail", "restart", "%s: already held: %s" % (what, app.held)
     frames = app.first_frames()
     since = len(app.text())
@@ -1007,7 +1048,7 @@ def relaunch(app, package, what, check_tree=True):
         if check_tree:
             ok, said = rustc_accepts(package)
             if not ok:
-                return "skip", "tree", "rustc rejects the tree here: %s; the JIT: %s" % (said[:300], why[:300])
+                return "skip", "tree", "%s; the JIT: %s" % (said[:300], why[:300])
         return "fail", "restart", "%s: %s" % (what, why)
     settle(app)
     found = healthy(app, since)
@@ -1015,7 +1056,7 @@ def relaunch(app, package, what, check_tree=True):
         if found[0] in ("held", "parked") and check_tree:
             ok, said = rustc_accepts(package)
             if not ok:
-                return "skip", "tree", "rustc rejects the tree here: %s; the JIT: %s" % (said[:300], found[1][:300])
+                return "skip", "tree", "%s; the JIT: %s" % (said[:300], found[1][:300])
         return "fail", found[0], "after %s: %s" % (what, found[1])
     return None
 
@@ -1034,22 +1075,30 @@ def utc_stamp(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
-def _replay_once(sha, parent_tree, tree, package, seq):
+def _replay_once(sha, parent_tree, tree, package, seq, *, precheck=False):
     """One landing. The verdict record: result pass|fail|skip, rung, kind, why, seconds per step."""
     rec = {"sha": sha, "app": package, "result": "pass", "rung": "-", "kind": "", "why": "", "s": {}}
-    t0 = time.time()
+    boot_start = t0 = time.time()
     move_tree(parent_tree)
+    if precheck:
+        start = time.time()
+        ok, said = rustc_accepts(package)
+        boot_start = time.time()
+        rec["s"]["rustc"] = round(boot_start - start, 1)
+        if not ok:
+            rec["s"]["total"] = round(boot_start - t0, 1)
+            return tree_skip(rec, "parent", said[:300], precheck=True)
     log = os.path.join(WORK, "app-%d.log" % seq)
     app = App(package, log)
     try:
         why = app.wait_frame(0, COLD)
-        rec["s"]["boot"] = round(time.time() - t0, 1)
+        rec["s"]["boot"] = round(time.time() - boot_start, 1)
         if why or COMPILE.search(app.text()):
             bad = bad_lines(app.text())
             ok, said = rustc_accepts(package)
             if not ok:
                 # (what the JIT said about a tree rustc rejects too is recorded, not judged)
-                return done(rec, result="skip", kind="tree", why="rustc rejects the parent here: %s; the JIT: %s" % (said[:300], (" | ".join(bad) or why or "")[:300]))
+                return tree_skip(rec, "parent", "%s; the JIT: %s" % (said[:300], (" | ".join(bad) or why or "")[:300]))
             if bad:
                 return done(rec, result="fail", kind="ice" if "internal compiler error" in bad[0] else "panic", why="at the parent: " + " | ".join(bad))
             tail = [l for l in app.text().splitlines() if COMPILE.search(l)][:6]
@@ -1059,7 +1108,7 @@ def _replay_once(sha, parent_tree, tree, package, seq):
         if found:
             ok, said = rustc_accepts(package)
             if not ok:
-                return done(rec, result="skip", kind="tree", why="rustc rejects the parent here: %s; the JIT: %s: %s" % (said[:300], found[0], found[1][:300]))
+                return tree_skip(rec, "parent", "%s; the JIT: %s: %s" % (said[:300], found[0], found[1][:300]))
             return done(rec, result="fail", kind="agreement" if found[0] == "held" else found[0], why="at the parent: " + found[1])
         noise = None
         if RESIZE:
@@ -1071,6 +1120,8 @@ def _replay_once(sha, parent_tree, tree, package, seq):
             failed = relaunch(app, package, "the relaunch with no edit")
             rec["s"]["baseline"] = round(time.time() - t1, 1)
             if failed:
+                if failed[1] == "tree":
+                    return tree_skip(rec, "parent", failed[2])
                 return done(rec, result=failed[0], kind=failed[1], why="at the parent: " + failed[2])
             relaunched = layout(app)
             noise = differing(fresh, relaunched)
@@ -1081,7 +1132,7 @@ def _replay_once(sha, parent_tree, tree, package, seq):
         if app.check_held(0):
             ok, said = rustc_accepts(package)
             if not ok:
-                return done(rec, result="skip", kind="tree", why="rustc rejects the parent here: %s; the JIT: %s" % (said[:300], app.held[:300]))
+                return tree_skip(rec, "parent", "%s; the JIT: %s" % (said[:300], app.held[:300]))
             return done(rec, result="fail", kind="agreement", why="at the parent, rustc accepts: " + app.held)
         code, ev = app.ask("events")
         seen = max([int(m) for m in re.findall(r'"seq":\s*(\d+)', ev)] or [0])
@@ -1097,7 +1148,7 @@ def _replay_once(sha, parent_tree, tree, package, seq):
             if found[0] in ("parked", "held"):
                 ok, said = rustc_accepts(package)
                 if not ok:
-                    return done(rec, result="skip", kind="tree", why="rustc rejects the tree here: %s; the JIT: %s" % (said[:300], found[1][:300]))
+                    return tree_skip(rec, "landing", "%s; the JIT: %s" % (said[:300], found[1][:300]))
             return done(rec, result="fail", kind=found[0], why="after the edit (%s): %s" % (rec["rung"], found[1]))
         patched = layout(app) if rec["rung"] == "applied" and RESIZE else None
         # the restart button, on the parent's warm cache
@@ -1105,6 +1156,8 @@ def _replay_once(sha, parent_tree, tree, package, seq):
         failed = relaunch(app, package, "the restart")
         rec["s"]["restart"] = round(time.time() - t2, 1)
         if failed:
+            if failed[1] == "tree":
+                return tree_skip(rec, "landing", failed[2])
             return done(rec, result=failed[0], kind=failed[1], why=failed[2])
         if RESIZE:
             restarted = layout(app)
@@ -1125,7 +1178,7 @@ def _replay_once(sha, parent_tree, tree, package, seq):
                 if (app.held or app.parked) and not bad:
                     ok, said = rustc_accepts(package)
                     if not ok:
-                        return done(rec, result="skip", kind="tree", why="rustc rejects the tree here: %s; the JIT: %s" % (said[:300], why[:300]))
+                        return tree_skip(rec, "landing", "%s; the JIT: %s" % (said[:300], why[:300]))
                 return done(rec, result="fail", kind="restart", why="a new process at the landing: %s: %s" % (why, " | ".join(bad)))
             settle(app)
             found = healthy(app, 0)
@@ -1157,14 +1210,14 @@ def _replay_once(sha, parent_tree, tree, package, seq):
                 rec["kept"] = kept
 
 
-def replay(sha, parent_tree, tree, package, seq):
+def replay(sha, parent_tree, tree, package, seq, *, precheck=False):
     """Replay a landing from scratch once if a layout mismatch spans a clock boundary."""
     t_start = time.time()
-    rec = _replay_once(sha, parent_tree, tree, package, seq)
+    rec = _replay_once(sha, parent_tree, tree, package, seq, precheck=precheck)
     t_end = time.time()
     if rec["result"] == "fail" and rec["kind"] in LAYOUT_KINDS and clock_crossed(t_start, t_end):
         first = rec
-        rec = _replay_once(sha, parent_tree, tree, package, seq)
+        rec = _replay_once(sha, parent_tree, tree, package, seq, precheck=precheck)
         rec["clock_retry"] = "%s across %s -> %s: %s" % (
             first["kind"], utc_stamp(t_start), utc_stamp(t_end), first["why"])
         if "total" in first["s"]:
@@ -1385,7 +1438,7 @@ def chain(package, steps):
             settle(app)
             found = healthy(app, since)
             if found and found[0] in ("parked", "held") and not rustc_accepts(package)[0]:
-                done(rec, result="skip", kind="tree", why="rustc rejects the tree here; the JIT: " + found[1][:300])
+                tree_skip(rec, "landing", "the JIT: " + found[1][:300])
             elif found:
                 done(rec, result="fail", kind=found[0], why=found[1])
             elif rec["rung"] == "refuse":
@@ -1403,12 +1456,19 @@ def chain(package, steps):
     return rate(package + " chain", tally, rungs)
 
 
-def rate(name, tally, rungs):
+def rate(name, tally, rungs, nothing=None):
     """The run's one number."""
     judged = tally.get("pass", 0) + tally.get("fail", 0) + tally.get("silent", 0)
     pct = "%.1f%%" % (100.0 * tally.get("pass", 0) / judged) if judged else "n/a"
     print("live_replay: %s pass rate %s (%d/%d judged; %d fail, %d silent, %d skip, %d unreached; rungs %s)" % (name, pct, tally.get("pass", 0), judged, tally.get("fail", 0), tally.get("silent", 0), tally.get("skip", 0), tally.get("unreached", 0), rungs), flush=True)
     if not judged:
+        if nothing is not None:
+            sha, top, side = nothing
+            cause = top or f"its {side}'s tree does not build with this JIT's own crates"
+            why = f"nothing replayable past {sha[:10]} ({cause})"
+            print(f"live_replay: {name}: {why}", flush=True)
+            print(f"CI-NO-VERDICT {why}", flush=True)
+            return 0
         return 1
     return 3 if tally.get("fail") or tally.get("silent") else 0
 
@@ -1440,15 +1500,19 @@ def main():
     only = [x for x in opt("--only", "").split(",") if x]
     meta = metadata()
     kept = kept_dirs(meta)
+    app_dirs = closure(meta, [package])
+    kept_app = [d for d in kept if d == ".cargo" or any(a == d or a.startswith(d + "/") for a in app_dirs)]
     all_tips = {"makepad": base, **tips}
     if only:
         items = resolve_only(only, all_tips, land_index)
     else:
-        items = landings(meta, package, kept, base, tips, count, land_index)[::-1]
+        items = landings(app_dirs, kept, base, tips, count, land_index)[::-1]
     print("live_replay: %s, %d landings, kept at this tree: %s" % (package, len(items), " ".join(kept)), flush=True)
     print("live_replay: the second tree holds makepad and %s" % (" ".join(NESTED) or "no nested repository"), flush=True)
     results = os.path.join(WORK, "results-%s.jsonl" % package)
     drifted = 0
+    tree_skips = 0
+    nothing = None
     tally = {}
     rungs = {}
     trees = {}
@@ -1461,7 +1525,7 @@ def main():
     parent_cache = {}
 
     if "--chain" in sys.argv:
-        steps = [(item, *resolve_states(item, all_tips, tree_at, land_index, parent_cache))
+        steps = [(item, *resolve_states(item, all_tips, tree_at, land_index, parent_cache)[:2])
                  for item in sorted(items, key=landing_sort_key)]
         os.makedirs(TREE, exist_ok=True)
         shutil.copy2(os.path.join(ROOT, "Cargo.lock"), os.path.join(TREE, "Cargo.lock"))
@@ -1474,11 +1538,12 @@ def main():
     with open(results, "w") as out:
         for seq, landing in enumerate(items):
             sha = primary_sha(landing)
-            a, b = resolve_states(landing, all_tips, tree_at, land_index, parent_cache)
+            states = resolve_states(landing, all_tips, tree_at, land_index, parent_cache)
+            a, b, makepad_commits = states
             if a == b:
                 rec = {"sha": sha, "app": package, "result": "skip", "rung": "-", "kind": "kept", "why": "only the JIT's and the providers' files changed", "s": {}}
             else:
-                rec = replay(sha, a, b, package, seq)
+                rec = replay(sha, a, b, package, seq, precheck=(drifted > 0))
                 if rec["result"] in ("fail", "silent"):
                     with open(os.path.join(WORK, "app-%d.log" % seq), errors="replace") as f:
                         # what the JIT said (a draw error repeated each frame buries it otherwise)
@@ -1486,6 +1551,17 @@ def main():
                         said = [l[:300] for l in lines if re.search(r"relax|relaunch|error|panic", l)]
                         rec["log"] = "\n".join(said[-40:]) + "\n(%d lines, %d draw errors)" % (len(lines), sum(bool(DRAW.match(l)) for l in lines))
             rec["commits"] = dict(landing.commits)
+            if rec["kind"] == "tree":
+                side = rec["tree"]
+                commit = makepad_commits[side]
+                entries = kept_moved_entries(commit, tip, kept_app)
+                tree_skips += 1
+                # The first tree skip is the newest in CI, or the first in request order with --only.
+                if tree_skips == 1:
+                    nothing = (sha, entries[0] if entries else "", side)
+                note = kept_moved(commit, tip, kept_app, entries=entries)
+                if note:
+                    rec["why"] += "; " + note
             if landing.land_id is not None:
                 rec["land_id"] = landing.land_id
             tally[rec["result"]] = tally.get(rec["result"], 0) + 1
@@ -1493,6 +1569,7 @@ def main():
             drifted = drifted + 1 if rec["kind"] == "tree" else 0
             out.write(json.dumps(rec) + "\n")
             out.flush()
+            print(replay_step_line(rec, states), flush=True)
             if rec.get("quit"):
                 print("%s quit hangs: %s" % (sha[:10], rec["quit"]), flush=True)
             print("%s %-9s %-9s %-10s %s %s %s" % (sha[:10], rec["result"], rec["rung"], rec["kind"], rec["s"], rec["why"], rec.get("reasons", "") if rec["rung"] not in ("applied", "none") or rec["result"] == "silent" else ""), flush=True)
@@ -1508,7 +1585,7 @@ def main():
             if drifted >= DRIFTED:
                 print("live_replay: the tree no longer builds against this JIT from %s back: %d of %d landings not run" % (sha[:10], len(items) - seq - 1, len(items)), flush=True)
                 break
-    sys.exit(rate(package, tally, rungs))
+    sys.exit(rate(package, tally, rungs, nothing))
 
 
 if __name__ == "__main__":
