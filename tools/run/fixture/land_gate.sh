@@ -51,6 +51,7 @@
 # A failed unit names its output files in the run's kept logs (GATEOUT <unit> :: <file>..): the bucket keeps them
 # under the lease's id, where `devhub job result L<id>` reads them.
 mode=${1:-full}
+export JIT_SUITES=${JIT_SUITES:-makepad-csg-brep}
 proven() { case ";${GATE_PROVEN:-};" in *";$1;"*) return 0;; *) return 1;; esac; }
 unit_line() { echo "GATEUNIT $1 $2"; }
 # a failed step no unit stands for: its fail word (its key, or a word with its details) and a line of its own,
@@ -205,6 +206,7 @@ step_checks() {
   ct=$(bash tools/run/fixture/check_targets.sh 2>&1); echo "$ct"; case "$ct" in *"check_targets: ok"*) ;; *) step_fail check-targets;; esac
   tr=$(bash tools/run/fixture/test_run.sh 2>&1); echo "$tr"; case "$tr" in *"test_run: ok"*) ;; *) step_fail test-run;; esac
   gu=$(bash tools/run/fixture/guard_units.sh 2>&1); echo "$gu"; case "$gu" in *"guard_units: ok"*) ;; *) step_fail guard-units;; esac
+  js=$(bash tools/run/fixture/jit_suites.sh 2>&1); echo "$js"; case "$js" in *"jit_suites: ok"*) ;; *) step_fail jit-suites;; esac
   cu=$(bash tools/run/fixture/cargo_units.sh 2>&1); echo "$cu"; case "$cu" in *"cargo_units: ok"*) ;; *) step_fail cargo-units;; esac
   tf=$(bash tools/run/fixture/tests_features.sh 2>&1); echo "$tf"; case "$tf" in *"tests_features: ok"*) ;; *) step_fail tests-features;; esac
   # (the checks above built this tree's JIT)
@@ -356,11 +358,12 @@ step_diff() { # the package programs build into the lease's warm target ($T), no
 step_jit_suites() { # library test suites under the JIT, which pass under rustc: a JIT disagreement shows as a failing
   # test (csg_brep 2026-11-01: a pattern let without an initializer and an x64 imm32 truncation broke its fillets,
   # silently, with every other leg green). JIT_SUITES="<package> ..." overrides the list.
-  local suite_status
-  for p in $( { printf '%s\n' ${JIT_SUITES:-makepad-csg-brep}; sed -n 's/^suite //p' "$log/affected" 2>/dev/null; } | sort -u ); do
+  local suite_status started verdict
+  for p in $( { printf '%s\n' $JIT_SUITES; sed -n 's/^suite //p' "$log/affected" 2>/dev/null; } | sort -u ); do
     if [ "$mode" = fast ] && proven "suite $p"; then
       echo "jit suite $p: proven"; unit_line proven "suite $p"; continue
     fi
+    started=$SECONDS
     if [ "$mode" = fast ]; then
       gate_mark "GATESTART suite $p $(date +%s)"
       busy_unit="suite $p" watched "$log/suite-$p" $B test "$p" $TP; suite_status=$?
@@ -369,14 +372,24 @@ step_jit_suites() { # library test suites under the JIT, which pass under rustc:
     else
       $B test "$p" $TP > "$log/suite-$p" 2>&1; suite_status=$?
     fi
-    r=$(grep -E '^test result:' "$log/suite-$p" | tail -1)
-    echo "jit suite $p: ${r:-no result}"
-    case "$r" in
-      "test result: ok."*)
-        if [ "$mode" = fast ]; then
-          if [ "$suite_status" = 0 ]; then unit_line ok "suite $p"
-          else fail="$fail jit-suite:$p"; unit_line fail "suite $p"; fi
-        fi;;
+    verdict=$(awk -v status="$suite_status" -v seconds="$((SECONDS - started))" '
+      !err && (/^error(:|\[)/ || /:[0-9]+:[0-9]+: (error|E[0-9]+)/) { err = $0 }
+      /^test result:/ {
+        binaries++
+        if ($3 == "ok." && $4 ~ /^[0-9]+$/ && $5 ~ /^passed;?$/) passed += $4
+        else if (!bad) bad = $0
+      }
+      END {
+        noun = binaries == 1 ? "binary" : "binaries"
+        if (!binaries) printf "no result (%s)", (err ? err : "exit " status)
+        else if (bad) print bad
+        else if (status != 0) printf "exit %d after %d ok %s", status, binaries, noun
+        else if (!passed) print "ran no tests"
+        else printf "ok. %d passed in %d %s (%ds)", passed, binaries, noun, seconds
+      }' "$log/suite-$p") || verdict="could not read suite results"
+    echo "jit suite $p: $verdict"
+    case "$verdict" in
+      "ok. "*) if [ "$mode" = fast ]; then unit_line ok "suite $p"; fi;;
       *) test_failures "$log/suite-$p"
          if [ "$mode" = fast ]; then fail="$fail jit-suite:$p"; unit_line fail "suite $p"; else step_fail "jit-suite:$p"; fi;;
     esac
@@ -1685,7 +1698,7 @@ if [ "$mode" = fast ]; then
     depcheck=""
     start_depcheck() { rm -f "$log/depcheck.fail"; ( fail=""; timed step_depcheck; timed step_testcheck; timed step_wasmcheck; printf '%s' "$fail" > "$log/depcheck.fail" ) 4>&1 > "$log/depcheck.out" 2>&1 & depcheck=$!; }
     # a JIT or kernel change runs the library suites under the JIT too (the full gate always does)
-    suites=0; git diff --quiet "$QBASE" HEAD -- libs/relax libs/csg 2>/dev/null || suites=1
+    suites=0; git diff --quiet "$QBASE" HEAD -- libs/relax 2>/dev/null || suites=1
     ! grep -q '^suite ' "$log/affected" || suites=1
     # the warm-strict gate: a JIT change, or a failure of it not passed since
     warm_strict=0; git diff --quiet "$QBASE" HEAD -- libs/relax 2>/dev/null || warm_strict=1
@@ -1694,7 +1707,7 @@ if [ "$mode" = fast ]; then
     [ ! -s "$log/checks" ] && [ ! -s "$log/boundaries" ] && [ ! -s "$log/presents" ] && [ -z "${GATE_RETRY:-}" ] || need_jit=1
     if grep -qx 'devhub yes' "$log/affected" && ! proven "devhub makepad-devhub"; then need_jit=1; fi
     if [ "$suites" = 1 ]; then
-      for p in ${JIT_SUITES:-makepad-csg-brep}; do proven "suite $p" || need_jit=1; done
+      for p in $JIT_SUITES; do proven "suite $p" || need_jit=1; done
     fi
     [ "$warm_strict" = 0 ] || proven "$WARM_STRICT_UNIT" || need_jit=1
     if [ "$need_jit" = 0 ]; then echo "jit: skipped (every unit proven)"; fi

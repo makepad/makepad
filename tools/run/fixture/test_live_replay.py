@@ -85,12 +85,11 @@ class LandingTests(unittest.TestCase):
         self.answers[repo, ("log", "--first-parent", "-1", "--format=%H", "--before=%d" % t, upper)] = answer
 
     def touching(self, by_repo, index=None):
-        dirs = []
+        dirs = set()
         for repo, rows in by_repo.items():
-            dirs.append("crate" if repo == "makepad" else repo + "/crate")
+            dirs.add("crate" if repo == "makepad" else repo + "/crate")
             self.log(repo, rows, "-10", "HEAD", "--", "crate")
-        with patch.object(live, "closure", return_value=dirs):
-            return live.landings({}, "app", [], "HEAD", dict.fromkeys(self.nested, "HEAD"), 10, index)
+        return live.landings(dirs, [], "HEAD", dict.fromkeys(self.nested, "HEAD"), 10, index)
 
     def index(self, *rows):
         path = self.root / "landings.jsonl"
@@ -107,7 +106,31 @@ class LandingTests(unittest.TestCase):
         return "Merge branch '%s' into %s (devhub land)" % (branch, target)
 
     def states(self, item, index=None):
-        return live.resolve_states(item, self.tips, lambda sha: "hybrid-" + sha, index)
+        a, b, commits = live.resolve_states(item, self.tips, lambda sha: "hybrid-" + sha, index)
+        self.assertEqual((a[0], b[0]), ("hybrid-" + commits["parent"], "hybrid-" + commits["landing"]),
+                         "each side must report the makepad commit used for its hybrid tree")
+        return a, b
+
+    def test_kept_moved_names_the_changed_kept_dirs(self):
+        commit = self.makepad_pre
+        dirs = ["tools/run", ".cargo", "platform/hal", "platform/hal-extra"]
+        diff = ("makepad", ("diff", "--name-only", "--no-renames", "-z", commit, "HEAD", "--", *dirs))
+        self.answers[diff] = ".cargo/config.toml\0platform/hal/a.rs\0platform/hal/src/b.rs\0tools/run/src/lib.rs\0"
+        log = ("log", "-1", "--no-merges", "--format=%h %s", commit + "..HEAD", "--")
+        self.answers["makepad", (*log, "tools/run")] = "2345678901 update runner"
+        self.answers["makepad", (*log, ".cargo")] = "1234567890 update config"
+        subject = "platform, hal: " + "x" * 90
+        self.answers["makepad", (*log, "platform/hal")] = "8fd79469bc " + subject
+        self.assertEqual(live.kept_moved(commit, "HEAD", dirs),
+                         f"kept at this JIT's tip and changed since {commit[:10]}: "
+                         f"platform/hal (2 files, newest 8fd79469bc {subject[:80]}), "
+                         "tools/run (1 file, newest 2345678901 update runner), "
+                         ".cargo (1 file, newest 1234567890 update config)")
+        self.answers[diff] = ""
+        self.assertEqual(live.kept_moved(commit, "HEAD", dirs), "")
+        with patch.object(live, "git") as git:
+            self.assertEqual(live.kept_moved("", "HEAD", dirs), "")
+            git.assert_not_called()
 
     def test_load_landings_and_group_cross_repo_record(self):
         self.nested.append(self.commercial)
@@ -217,6 +240,61 @@ class LandingTests(unittest.TestCase):
             ("hybrid-m1", ((self.apps, "a1"), (self.library, "s1")))),
             "both inferred halves must move from their own first parents")
 
+    def test_step_line_identifies_resolved_landing(self):
+        self.nested.append(self.commercial)
+        land = live.Landing(self.timestamp, 0, (("makepad", self.makepad),),
+                            pre=(("makepad", self.makepad_pre), (self.apps, self.fab)))
+        rec = record("fail", "stale_layout", "applied", app="makepad-fab", sha=self.makepad)
+
+        def step(tip, companion):
+            tips = dict.fromkeys(self.tips, tip)
+            self.at(self.commercial, land.t, tip, companion)
+            states = live.resolve_states(land, tips, lambda sha: tip + "-" + sha)
+            line = live.replay_step_line(rec, states)
+            self.assertEqual(line.splitlines(), [line])
+            marker, payload = line.split(" ", 1)
+            self.assertEqual(marker, "CI-REPLAY-STEP")
+            data = json.loads(payload)
+            self.assertEqual(list(data), sorted(data))
+            return data
+
+        first = step("tip1", self.commercial_pre)
+        self.assertTrue(first["id"])
+        self.assertEqual(first, dict(app="makepad-fab", sha=self.makepad, id=first["id"],
+                                     result="fail", kind="stale_layout", rung="applied", v=1))
+        self.nested.reverse()
+        self.assertEqual(step("tip2", self.commercial_pre), first,
+                         "a new JIT tip, hybrid trees and repository order must preserve identity")
+        self.assertNotEqual(step("tip2", "f" * 40)["id"], first["id"],
+                            "an inferred companion revision must distinguish the step")
+
+    def test_step_line_uses_final_clock_retry(self):
+        package = "makepad-fab"
+        land = live.Landing(self.timestamp, 0, (("makepad", self.makepad),),
+                            pre=(("makepad", self.makepad_pre), (self.apps, self.fab)))
+        self.answers["makepad", ("rev-parse", "HEAD")] = "tip"
+        attempts = [record("fail", "stale_layout", app=package, sha=self.makepad),
+                    record("pass", rung="applied", app=package, sha=self.makepad)]
+        with patch.multiple(live, WORK=str(self.root), TREE=str(self.root), heads=lambda: [(self.apps, "tip")],
+                            metadata=lambda: {}, closure=Mock(return_value=set()), kept_dirs=lambda meta: [],
+                            hybrid=lambda sha, tip, kept: sha, landings=Mock(return_value=[land]), control=Mock()), \
+                patch.object(live.sys, "argv", ["live_replay", "--app", package]), \
+                patch.object(live.subprocess, "run"), patch.object(live.shutil, "copy2"), \
+                patch.object(live, "_replay_once", side_effect=attempts) as attempt, \
+                patch.object(live.time, "time", side_effect=MIDNIGHT), redirect_stdout(io.StringIO()) as output, \
+                self.assertRaises(SystemExit) as exit:
+            live.main()
+        self.assertEqual(exit.exception.code, 0)
+        self.assertEqual(attempt.call_count, 2)
+        saved = json.loads((self.root / ("results-%s.jsonl" % package)).read_text())
+        self.assertEqual(saved["result"], "pass")
+        self.assertIn("stale_layout across ", saved["clock_retry"])
+        lines = [line for line in output.getvalue().splitlines() if line.startswith("CI-REPLAY-STEP ")]
+        self.assertEqual(len(lines), 1, "only the final record should reach the master")
+        step = json.loads(lines[0].split(" ", 1)[1])
+        for field in ("app", "sha", "result", "kind", "rung"):
+            self.assertEqual(step[field], saved[field], field)
+
     def test_resolve_only_groups_and_deduplicates_halves(self):
         row = self.fab_record()
         index = self.index(row)
@@ -270,7 +348,8 @@ class LandingTests(unittest.TestCase):
         self.answers["makepad", ("rev-parse", "HEAD")] = "HEAD"
         chain = Mock(return_value=0)
         with patch.multiple(live, WORK=str(self.root), TREE=str(self.root), heads=lambda: [(self.apps, "HEAD")],
-                            metadata=lambda: {}, kept_dirs=lambda meta: [], hybrid=lambda sha, tip, kept: sha,
+                            metadata=lambda: {}, closure=Mock(return_value=set()), kept_dirs=lambda meta: [],
+                            hybrid=lambda sha, tip, kept: sha,
                             resolve_only=Mock(return_value=[new, old]), chain=chain), \
                 patch.object(live.sys, "argv", ["live_replay", "--chain", "--only", "m2,m1"]), \
                 patch.object(live.subprocess, "run"), patch.object(live.shutil, "copy2"), redirect_stdout(io.StringIO()), \
@@ -435,6 +514,36 @@ class HeldReplayTests(unittest.TestCase):
                 if not accepts:
                     self.assertIn(rustc, rec["why"], "the skip must also quote rustc's diagnostic")
 
+    def test_replay_once_precheck_skips_without_starting_the_jit(self):
+        package = "makepad-fab"
+        diagnostic = "error[E0599]: no method named 'inline'"
+        for precheck, accepts in ((True, False), (True, True), (False, True)):
+            with self.subTest(precheck=precheck, accepts=accepts):
+                calls = Mock()
+                app = FakeApp(self.ended)
+                calls.wait_frame.side_effect = app.wait_frame
+                app.wait_frame = calls.wait_frame
+                calls.App.return_value = app
+                calls.rustc_accepts.return_value = (accepts, "" if accepts else diagnostic)
+                with patch.multiple(live, App=calls.App, move_tree=calls.move_tree, rustc_accepts=calls.rustc_accepts):
+                    rec = live._replay_once("8b6ce4e23b", "parent", "landing", package, 0, precheck=precheck)
+
+                expected = [call.move_tree("parent")]
+                if precheck:
+                    expected.append(call.rustc_accepts(package))
+                if accepts:
+                    expected.extend([call.App(package, str(Path(live.WORK) / "app-0.log")),
+                                     call.wait_frame(0, live.COLD), call.rustc_accepts(package)])
+                    self.assertEqual((rec["result"], rec["kind"]), ("fail", "agreement"))
+                    self.assertIn(self.ended, rec["why"])
+                else:
+                    calls.App.assert_not_called()
+                    self.assertEqual((rec["result"], rec["kind"], rec["tree"]), ("skip", "tree", "parent"))
+                    self.assertIn("before the JIT starts", rec["why"])
+                    self.assertIn(diagnostic, rec["why"])
+                self.assertEqual(calls.mock_calls, expected, "rustc must check the tree at the requested stage")
+                self.assertEqual("rustc" in rec["s"], precheck)
+
     def test_relaunch_held_classifies_skip_vs_fail_and_host_never_skips(self):
         for check_tree, accepts, result, kind in (
             (True, False, "skip", "tree"), (True, True, "fail", "restart"), (False, False, "fail", "restart"),
@@ -486,6 +595,24 @@ class HeldReplayTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_rate_with_tree_skips(self):
+        cause = "platform/hal (2 files, newest 12345678 change provider)"
+        sha = "0123456789abcdef"
+        nothing = (sha, cause, "parent")
+        why = f"nothing replayable past 0123456789 ({cause})"
+        for tally, first, expected, reason in (
+            ({"skip": 2}, nothing, 0, why),
+            ({"skip": 2, "unreached": 1}, (sha, "", "landing"), 0,
+             "nothing replayable past 0123456789 (its landing's tree does not build with this JIT's own crates)"),
+            ({"skip": 2, "fail": 1}, nothing, 3, None),
+            ({"skip": 1, "unreached": 1}, None, 1, None),
+        ):
+            with self.subTest(tally=tally), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(live.rate("app", tally, {}, first), expected)
+                rate, *lines = output.getvalue().splitlines()
+                self.assertTrue(rate.startswith("live_replay: app pass rate "))
+                self.assertEqual(lines, [f"live_replay: app: {reason}", f"CI-NO-VERDICT {reason}"] if reason else [])
+
     def test_clock_crossed_boundaries(self):
         # Choose the local clock independently of the machine running the suite.
         utc_hour = (utc(28, 13, 59, 55), utc(28, 14, 0, 5))
@@ -516,7 +643,7 @@ class ReplayTests(unittest.TestCase):
         with patch.object(live, "_replay_once", side_effect=records) as attempt, \
                 patch.object(live.time, "time", side_effect=times):
             result = live.replay(*args)
-        self.assertEqual(attempt.call_args_list, [call(*args)] * len(records))
+        self.assertEqual(attempt.call_args_list, [call(*args, precheck=False)] * len(records))
         return result
 
     def test_replay_stale_restart_across_midnight_retries_and_passes(self):

@@ -14,6 +14,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d "${TMPDIR:-/tmp}/jit_break.XXXXXX") || exit 2
 trap 'rm -rf -- "$dir"' EXIT
 export CARGO_TARGET_DIR=$dir/target
+export JIT_SUITES=makepad-widgets-core
 unset MAKEPAD_LOADER GATE_PROVEN GATE_RETRY
 g() { git -C "$dir/repo" -c user.name=jit-break -c user.email= -c commit.gpgsign=false "$@" > /dev/null; }
 put() { mkdir -p "$dir/repo/$(dirname "$1")"; printf '%s\n' "$2" > "$dir/repo/$1"; }
