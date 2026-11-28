@@ -198,11 +198,13 @@ pub struct Run {
 
 /// The state of a leg its run ended without: it never ran, so it passed nothing and failed nothing.
 pub const NOT_RUN: &str = "not run";
+/// The shard ran to completion and reported that it had nothing to judge.
+pub const NO_VERDICT: &str = "no verdict";
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Leg {
     pub name: String,
-    /// `wait` (queued), `run`, `ok`, `fail`, `incomplete`, [`NOT_RUN`]
+    /// `wait` (queued), `run`, `ok`, `fail`, `incomplete`, [`NOT_RUN`], [`NO_VERDICT`]
     pub state: String,
     pub lease: String,
     pub node: String,
@@ -455,7 +457,7 @@ pub struct CiRun {
 pub struct CiShard {
     /// `check:<target>`, `jit:<group>`, `test:<pkg>:<target>`, `slice:<app>`, `smoke:<script dir>`
     pub id: String,
-    /// `wait`, `run`, `ok`, `fail`, `incomplete`
+    /// `wait`, `run`, `ok`, `fail`, `incomplete`, [`NOT_RUN`], [`NO_VERDICT`]
     pub state: String,
     pub node: String,
     pub lease: String,

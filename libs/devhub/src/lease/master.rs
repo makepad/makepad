@@ -373,6 +373,26 @@ fn kept_lanes() -> Vec<String> {
 #[cfg(not(feature = "checkout"))]
 fn kept_lanes() -> Vec<String> { Vec::new() }
 
+/// The lanes the scheduler ranks as interactive (live lanes that waited) and first (live lanes the
+/// user put first), each with its active live test sessions' own lease lanes (`live-<id>`): a test
+/// session leases under a lane of its own ([`super::sched::Req::for_lane`]), and read by name alone
+/// a waited lane's sessions ranked as background work (11-28).
+#[cfg(feature = "checkout")]
+fn priority_lanes(d: &crate::state::Doc) -> (HashSet<String>, HashSet<String>) {
+    fn with_live_tests(mut lanes: HashSet<String>, lives: &[crate::state::Live]) -> HashSet<String> {
+        // Match against the original lane names before adding the sessions' lease lanes.
+        let tests: Vec<_> = lives.iter().filter(|x| x.active() && x.test && lanes.contains(&x.lane))
+            .map(|x| format!("live-{}", x.id)).collect();
+        lanes.extend(tests);
+        lanes
+    }
+
+    let live = d.lanes.iter().filter(|l| l.state == "live");
+    let waited = live.clone().filter(|l| l.waited).map(|l| l.name.clone()).collect();
+    let first = live.filter(|l| l.first).map(|l| l.name.clone()).collect();
+    (with_live_tests(waited, &d.lives), with_live_tests(first, &d.lives))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeepOutcome {
     Done(String),
@@ -1088,6 +1108,35 @@ fn call_stats(path: &Path, now: u64) -> Result<String, String> {
     Ok(out)
 }
 
+/// A lane's grant ends, including predecessors outside the reporting hour.
+#[derive(Default)]
+struct QueueGrantEnds {
+    ends: Vec<(u64, u64, Box<str>)>, // (chain's asked_ms, ended_ms, lease id)
+    sorted: bool,
+}
+
+impl QueueGrantEnds {
+    fn predecessor(&mut self, id: &str, asked: u64, queued: u64) -> Option<u64> {
+        if !self.sorted {
+            self.ends.sort_unstable_by_key(|(a, e, _)| (*a, *e));
+            self.sorted = true;
+        }
+        let after = self.ends.partition_point(|(a, e, _)| (*a, *e) <= (asked, queued));
+        self.ends[..after].iter().rev().take_while(|(a, _, _)| *a == asked)
+            .find(|(_, _, other)| other.as_ref() != id).map(|(_, end, _)| *end)
+    }
+}
+
+/// The request fields used by sched::owed_ci are recorded even in rows whose other
+/// request fields the current Req parser cannot read.
+fn queue_ledger_owed_ci(row: &makepad_strict_json::Value) -> bool {
+    let Some(req) = row.get("req") else { return false };
+    let field = |k| req.get(k).or_else(|| row.get(k)).and_then(|v| v.as_str());
+    field("agent") == Some("devhub-ci")
+        && req.get("prio").and_then(|p| p.as_u64()) == Some((super::sched::DEFAULT_PRIO - 1) as u64)
+        && (field("kind") == Some(Kind::Ci.as_str()) || field("lane") == Some(super::sched::CI_LANE))
+}
+
 /// Waits completed by grants in the last hour; live grants supplement the ended ledger.
 fn queue_stats(path: &Path, leases: &[Lease], now: u64) -> Result<String, String> {
     #[derive(Default)]
@@ -1102,6 +1151,12 @@ fn queue_stats(path: &Path, leases: &[Lease], now: u64) -> Result<String, String
     }
     let since = now.saturating_sub(3_600_000);
     let mut waits = HashMap::new();
+    let mut by_lane = HashMap::<String, QueueGrantEnds>::new();
+    let mut record_end = |lane: &str, id: &str, asked: u64, granted: u64, ended: u64| {
+        if asked <= granted && granted <= ended && asked < ended && ended <= now {
+            by_lane.entry(lane.to_owned()).or_default().ends.push((asked, ended, id.into()));
+        }
+    };
     let file = match std::fs::File::open(path) {
         Ok(f) => Some(f),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1113,14 +1168,25 @@ fn queue_stats(path: &Path, leases: &[Lease], now: u64) -> Result<String, String
             let Ok(v) = makepad_strict_json::parse(line.as_bytes()) else { continue };
             let n = |k| v.get(k).and_then(|v| v.as_u64());
             let (Some(id), Some(asked), Some(granted)) = (v.get("id").and_then(|v| v.as_str()), n("asked_ms"), n("granted_ms")) else { continue };
+            let lane = v.get("lane").and_then(|v| v.as_str());
+            if let (Some(lane), Some(ended)) = (lane, n("ended_ms")) {
+                record_end(lane, id, asked, granted, ended);
+            }
             if granted < since || granted > now || asked > granted { continue; }
             let req = v.get("req").and_then(|r| Req::parse(&r.to_json()).ok());
             let class = v.get("cost").and_then(|v| v.as_str()).and_then(CostClass::parse)
                 .or_else(|| req.as_ref().map(|r| r.asked_cost()))
                 .or_else(|| v.get("kind").and_then(|v| v.as_str()).and_then(Kind::parse).map(CostClass::default_for));
-            // a leg devhub runs itself asks at its run's place: its wait is its time in the queue
-            let wait = match n("queued_ms") { Some(q) if req.as_ref().is_some_and(super::sched::runs_place) => q, _ => granted - asked };
-            if let Some(class) = class { waits.insert(id.to_string(), (class, wait)); }
+            let Some(class) = class else { continue };
+            let runs_place = req.as_ref().is_some_and(super::sched::runs_place);
+            let wait = if runs_place { n("queued_ms").unwrap_or(granted - asked) } else { granted - asked };
+            let chain = if runs_place || queue_ledger_owed_ci(&v) { None } else {
+                let queued = v.get("phases").and_then(|p| p.as_arr()).and_then(|p| p.iter()
+                    .find(|s| s.get("phase").and_then(|s| s.as_str()) == Some("queued")))
+                    .and_then(|s| s.get("start_ms")).and_then(|t| t.as_u64());
+                lane.zip(queued.filter(|q| asked < *q && *q <= granted)).map(|(lane, q)| (lane.to_owned(), asked, q))
+            };
+            waits.insert(id.to_owned(), (class, wait, chain));
         }
     }
     let mut counts: BTreeMap<_, Counts> = [CostClass::Small, CostClass::Medium, CostClass::Large].into_iter().map(|c| (c, Counts::default())).collect();
@@ -1131,11 +1197,23 @@ fn queue_stats(path: &Path, leases: &[Lease], now: u64) -> Result<String, String
             State::Queued => c.queued += 1,
             State::Ended(_) => {}
         }
+        if let (Some(granted), Some(ended)) = (l.granted_ms, l.ended_ms) {
+            record_end(&l.req.lane, &l.id, l.asked_ms, granted, ended);
+        }
         if let Some(granted) = l.granted_ms.filter(|g| *g >= since && *g <= now && l.asked_ms <= *g) {
-            waits.insert(l.id.clone(), (l.cost_class, l.waited_ms(granted)));
+            let chain = if super::sched::runs_place(&l.req) || super::sched::owed_ci(l) { None } else {
+                l.phases.0.iter().find(|s| s.phase == "queued").map(|s| s.start)
+                    .filter(|q| l.asked_ms < *q && *q <= granted).map(|q| (l.req.lane.clone(), l.asked_ms, q))
+            };
+            waits.insert(l.id.clone(), (l.cost_class, l.waited_ms(granted), chain));
         }
     }
-    for (class, wait) in waits.into_values() {
+    for (id, (class, mut wait, chain)) in waits {
+        if let Some((lane, asked, queued)) = chain {
+            if let Some(end) = by_lane.get_mut(&lane).and_then(|ends| ends.predecessor(&id, asked, queued)) {
+                wait -= end - asked;
+            }
+        }
         let c = counts.get_mut(&class).unwrap();
         c.waits += 1;
         c.sum += wait as u128;
@@ -1830,17 +1908,13 @@ impl LeaseMaster {
         let now = self.now();
         #[cfg(feature = "checkout")]
         let (interactive_lanes, live_session_ids, job_ids, live_used, first_lanes, held_branches) = crate::orch::ctx().map(|ctx| ctx.store.read(|d| {
-            let interactive_lanes = d.lanes.iter().filter(|l| l.state == "live" && l.waited).map(|l| l.name.clone()).collect();
+            let (interactive_lanes, first_lanes) = priority_lanes(d);
             let live_session_ids: HashMap<_, _> = d.lives.iter().filter(|x| x.active() && !x.lease.is_empty()).map(|x| (x.lease.clone(), x.id.clone())).collect();
             let job_ids = d.jobs.iter().filter(|j| !j.done() && !j.lease.is_empty()).map(|j| (j.lease.clone(), j.id.clone())).collect();
             // when the live subsystem last saw each session used (its touch; a visible one's box's
             // input is added under the scheduler's lock): a use counts as a call does, so a session
             // kept alive is never parked for RAM (WORKBOARD's walk, 11-26)
             let live_used: Vec<_> = d.lives.iter().filter(|x| x.active() && !x.lease.is_empty()).map(|x| (x.lease.clone(), x.touched_ms, x.visible.then(|| x.node.clone()))).collect();
-            // the lanes the user put first, and their live test sessions' leases (lane `live-W<n>`)
-            let first: HashSet<_> = d.lanes.iter().filter(|l| l.state == "live" && l.first).map(|l| l.name.clone()).collect();
-            let tests: Vec<_> = d.lives.iter().filter(|x| x.active() && x.test && first.contains(&x.lane)).map(|x| format!("live-{}", x.id)).collect();
-            let first_lanes = first.into_iter().chain(tests).collect();
             // the branches the merge bot holds: a held series keeps its bench box unlent
             let held_branches = d.held.iter().map(|(b, _)| b.clone()).collect();
             (interactive_lanes, live_session_ids, job_ids, live_used, first_lanes, held_branches)
@@ -4160,6 +4234,72 @@ mod tests {
         pub(super) static FAIL_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    #[test]
+    fn queue_stats_counts_each_chain_steps_own_wait() {
+        let dir = std::env::temp_dir().join(format!("devhub-queue-stats-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("leases.jsonl");
+        let now = 7_200_000;
+        let asked = now - 1_200_000;
+        let mut sched = Sched::new("", 1);
+        let mut step = |lane, class, queued, grant: Option<u64>, end: u64| {
+            let mut req = Req::new(lane, Kind::Test);
+            req.since_ms = Some(asked);
+            let id = sched.request(req, asked + queued);
+            let mut lease = sched.get(&id).unwrap().clone();
+            lease.cost_class = class;
+            lease.granted_ms = grant.map(|ms| asked + ms);
+            lease.ended_ms = Some(asked + end);
+            lease.state = State::Ended(if grant.is_some() { "released" } else { "stopped" }.into());
+            lease.phases.push("queued", asked + queued, asked + grant.unwrap_or(end));
+            lease
+        };
+        let small = CostClass::Small;
+        let medium = CostClass::Medium;
+        let mut ledger = vec![
+            step("prebuild", small, 1_000, None, 46_000),
+            step("prebuild", small, 46_000, None, 683_000),
+            step("prebuild", small, 1_109_000, Some(1_116_000), 1_136_900),
+            step("prebuild", small, 684_000, Some(922_000), 1_109_000),
+            step("batch", medium, 0, Some(1_000), 31_000),
+            step("batch", medium, 0, Some(400_000), 401_000),
+            step("prebuild", small, 1_136_900, Some(1_137_600), 1_162_000),
+        ];
+        let stats = |ledger: &[Lease], live: &[Lease]| {
+            let lines: Vec<_> = ledger.iter().map(Lease::ledger_line).collect();
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            queue_stats(&path, live, now).unwrap()
+        };
+        fn row<'a>(text: &'a str, class: &str) -> Vec<&'a str> {
+            text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|r| r.first() == Some(&class)).unwrap()
+        }
+        let text = stats(&ledger, &[]);
+        assert_eq!(row(&text, "small")[4], "922.0s", "the first grant waited through both restarts");
+        assert_eq!(row(&text, "small"), ["small", "0", "0", "309.9s", "922.0s", "3"], "waits of 922, 7 and 0.7 seconds");
+        assert_eq!(row(&text, "medium")[4], "400.0s", "the batch sibling was already queued when the first lease ended");
+        let later = queue_stats(&path, &[], asked + 1_137_000 + 3_600_000).unwrap();
+        assert_eq!(row(&later, "small")[4], "0.7s", "the predecessor ended before the reporting hour");
+
+        let mut live = ledger.pop().unwrap();
+        live.ended_ms = None;
+        live.state = State::Granted;
+        live.cost_class = CostClass::Large;
+        live.phases.0[0].start += 100; // the gap before re-queue also counts
+        assert_eq!(row(&stats(&ledger, &[live]), "large"), ["large", "1", "0", "0.7s", "0.7s", "1"], "live grant after a ledger predecessor");
+
+        let mut ci = step("ci-shards", CostClass::Large, 1_140_000, Some(1_150_000), 1_170_000);
+        ci.req.kind = Kind::Ci;
+        ci.req.agent = Some("devhub-ci".into());
+        ci.req.prio = super::super::sched::DEFAULT_PRIO - 1;
+        ledger.push(step("ci-shards", small, 0, Some(1_000), 30_000));
+        ledger.push(ci.clone());
+        assert_eq!(row(&stats(&ledger, &[]), "large")[4], "1150.0s", "an owed CI shard in the ledger counts from its run's place");
+        ci.state = State::Granted;
+        ci.ended_ms = None;
+        assert_eq!(row(&stats(&ledger, &[ci]), "large"), ["large", "1", "0", "10.0s", "10.0s", "1"], "the in-memory owed shard counts its queue phases once");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// `lane quiet` lists a lease past 5x its measure whose agent made no devhub call for 15 min
     /// ([`LeaseMaster::silent_overdue`]): its own ask counts as a call, an `agent-seen` (any devhub
     /// call of its agent's) quiets it, a lease that names no agent has none to be silent.
@@ -6114,6 +6254,35 @@ mod tests {
         m.sched.lock().unwrap().set_info("L1", r#"{"idle_s":0}"#, 1_000);
         assert!(!serve(&m, "beat", "L1").contains("\"idle\""), "it works again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "checkout")]
+    #[test]
+    fn priority_lanes_include_their_active_live_tests() {
+        use crate::state::{Doc, LaneRec, Live};
+
+        let session = |id: &str, lane: &str, state: &str, test| Live {
+            id: id.into(), lane: lane.into(), state: state.into(), test, ..Default::default()
+        };
+        let mut d = Doc {
+            lanes: vec![
+                LaneRec { name: "alpha".into(), state: "live".into(), waited: true, ..Default::default() },
+                LaneRec { name: "beta".into(), state: "live".into(), ..Default::default() },
+            ],
+            lives: vec![
+                session("W7", "alpha", "running", true),
+                session("W8", "beta", "running", true),
+                session("W9", "alpha", "running", false),
+                session("W10", "alpha", "ended", true),
+            ],
+            ..Default::default()
+        };
+        let expected = HashSet::from([String::from("alpha"), String::from("live-W7")]);
+        let (interactive, first) = priority_lanes(&d);
+        assert_eq!(interactive, expected, "a waited lane and its active live test");
+        assert!(first.is_empty(), "waiting does not put the lane first");
+        d.lanes[0].first = true;
+        assert_eq!(priority_lanes(&d).1, expected, "a lane put first and its active live test");
     }
 
     /// A live session's box hears each change of its state: a call weighs its runs as interactive

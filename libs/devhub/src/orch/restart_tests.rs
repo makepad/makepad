@@ -352,7 +352,7 @@ fn job_terminal(state: &str) -> bool {
 }
 
 fn shard_terminal(state: &str) -> bool {
-    matches!(state, "ok" | "fail" | "incomplete" | crate::state::NOT_RUN)
+    matches!(state, "ok" | "fail" | "incomplete" | crate::state::NOT_RUN | crate::state::NO_VERDICT)
 }
 
 fn job0(s: &Value) -> Option<Value> {
@@ -478,7 +478,7 @@ fn pre_kill_and_verdict_waits_fail_loudly_when_events_cannot_come() {
             assert!(why.contains(*detail), "missing {detail:?} in {why:?} for {snapshot}");
         }
     };
-    for state in ["not run", "incomplete", "fail", "ok"] {
+    for state in ["not run", "no verdict", "incomplete", "fail", "ok"] {
         let shard = format!(r#"{{"id":"smoke:a","state":"{state}","summary":"display check"}}"#);
         rejects(&format!(r#"{{"ci":{{"run":{{"shards":[{shard}]}}}}}}"#), &["smoke:a", state, "display check"]);
     }
