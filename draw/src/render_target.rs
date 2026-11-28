@@ -312,9 +312,17 @@ impl PicturePasses {
     /// Begin drawing a new picture of `size` pixels (dpi 1), cleared to transparent black; its
     /// texture is returned. Draw it, then [`PicturePasses::end`].
     pub fn begin(&mut self, cx: &mut Cx2d, size: (u32, u32), name: &'static str) -> Texture {
-        let (width, height) = (size.0.max(1) as usize, size.1.max(1) as usize);
+        self.begin_scaled(cx, dvec2(size.0 as f64, size.1 as f64), 1.0, name)
+    }
+
+    /// Begin a picture laid out in logical points at `dpi` pixels per point.
+    /// Each side is at least one point. Its texture uses the pass's pixel rounding,
+    /// with at least one pixel per side.
+    pub fn begin_scaled(&mut self, cx: &mut Cx2d, logical: DVec2, dpi: f64, name: &'static str) -> Texture {
+        let logical = dvec2(logical.x.max(1.0), logical.y.max(1.0));
+        let (width, height) = Cx::pass_pixel_size(logical, dpi);
         let picture = Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
-            size: TextureSize::Fixed { width, height },
+            size: TextureSize::Fixed { width: width.max(1), height: height.max(1) },
             initial: true,
         })
         .label(cx, name);
@@ -330,13 +338,12 @@ impl PicturePasses {
         let slot = &mut self.slots[index];
         slot.used = true;
         slot.picture = Some((picture.texture_id(), 0));
-        let size = dvec2(width as f64, height as f64);
-        slot.pass.set_size(cx, size);
+        slot.pass.set_size(cx, logical);
         slot.pass.set_color_texture(cx, &picture, DrawPassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 0.0)));
         cx.make_child_pass(&slot.pass);
-        cx.begin_pass(&slot.pass, Some(1.0));
+        cx.begin_pass(&slot.pass, Some(dpi));
         slot.list.begin_always(cx);
-        cx.begin_root_turtle(size, Layout::flow_overlay());
+        cx.begin_root_turtle(logical, Layout::flow_overlay());
         self.open = Some(index);
         picture
     }
@@ -521,6 +528,37 @@ mod tests {
                 "each picture is attached to one pass"
             );
         }
+    }
+
+    #[test]
+    fn begin_scaled_sizes_the_texture_in_pixels_and_the_pass_in_points() {
+        use crate::cx_draw::CxDraw;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let parent = DrawPass::new(&mut cx);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(&mut cx, &event);
+        draw.begin_pass(&parent, Some(1.0));
+        {
+            let mut cx = Cx2d::new(&mut draw);
+            let mut pictures = PicturePasses::default();
+            cx.begin_root_turtle(dvec2(64.0, 64.0), Layout::default());
+            for (requested, dpi, logical, pixels) in [
+                (dvec2(390.0, 844.0), 2.0, dvec2(390.0, 844.0), (780, 1688)),
+                (dvec2(390.25, 844.005), 1.5, dvec2(390.25, 844.005), (586, 1266)),
+                (dvec2(0.2, 6.0), 2.0, dvec2(1.0, 6.0), (2, 12)),
+                (dvec2(6.0, 0.2), 0.005, dvec2(6.0, 1.0), (1, 1)),
+            ] {
+                let picture = pictures.begin_scaled(&mut cx, requested, dpi, "scaled picture");
+                let pass = &pictures.slots[pictures.open.unwrap()].pass;
+                assert_eq!(pass.size(&mut cx), Some(logical), "pass size in points");
+                assert_eq!(cx.turtle().size(), logical, "layout size in points");
+                assert_eq!(cx.current_dpi_factor(), dpi, "picture pass density");
+                assert_eq!(picture.get_format(&mut cx).render_fixed_width_height(), Some(pixels), "texture size in pixels");
+                pictures.end(&mut cx);
+            }
+            cx.end_turtle();
+        }
+        draw.end_pass(&parent);
     }
 
     /// A window's content drawn into a pass nested under a pixel-addressed target keeps the

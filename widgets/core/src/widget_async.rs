@@ -93,7 +93,8 @@ pub(crate) fn splash_theme_script() -> Option<std::rc::Rc<SplashThemeScript>> {
     SPLASH_THEME_SCRIPT.with(|script| script.borrow().clone())
 }
 
-pub(crate) fn splash_theme_generation() -> u64 {
+/// Changes when this thread's Splash theme or host theme script changes.
+pub fn splash_theme_generation() -> u64 {
     SPLASH_THEME_GENERATION.with(|generation| generation.get())
 }
 
@@ -2587,6 +2588,59 @@ mod isolate_tests {
         }
         fn script_result(&mut self, _vm: &mut ScriptVm, _id: ScriptAsyncId, _value: ScriptValue) {
             self.results += 1;
+        }
+    }
+
+    #[test]
+    fn a_guest_root_never_replaces_the_hosts_ui_root() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let root = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(makepad_script::script! {
+                use mod.prelude.widgets.*
+                View{ box_ := Splash{} }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        set_ui_root(&mut cx, &root);
+        let host_uid = root.widget_uid();
+        let guest = root.widget(&cx, &[id!(box_)]);
+        guest.set_text(&mut cx, "child := View{}");
+        let key = guest.borrow_mut::<Splash>().expect("the host's Splash")
+            .isolate_heap_key(&mut cx).expect("the installed guest heap");
+        let vm_id = vm_for_heap(&mut cx, key).expect("the guest VM");
+        assert_ne!(vm_id, MAIN_SPLASH_VM_ID);
+        let candidate = root.widget(&cx, &[id!(box_), id!(child)]);
+        assert!(!candidate.is_empty());
+        assert_eq!(cx.global::<CxWidgetAsync>().global_ui_root_uid, host_uid);
+
+        for script_error in [false, true] {
+            let result = cx.with_script_vm_id(vm_id, |vm| {
+                set_ui_root(vm.cx_mut(), &candidate);
+                if script_error {
+                    vm.eval(makepad_script::script! { mod.missing_guest_module })
+                } else {
+                    NIL
+                }
+            });
+            assert_eq!(result.is_err(), script_error, "guest evaluation outcome");
+            assert_eq!(crate::widget_tree::ui_root_uid_for_test(&cx), Some(host_uid),
+                "UiRoot must still upgrade to the host root");
+            assert_eq!(cx.widget_tree().root_uid(), host_uid, "widget tree root");
+            assert_eq!(cx.global::<CxWidgetAsync>().global_ui_root_uid, host_uid, "async UI root");
+            assert_eq!(root.widget(&cx, &[id!(box_)]).widget_uid(), guest.widget_uid(),
+                "the host path must still resolve to its original Splash");
+        }
+
+        // End to end: a guest body that builds a Root, alone and followed by a script error.
+        for body in ["Root{ View{} }", "Root{ View{} }\nmod.missing_guest_module"] {
+            guest.set_text(&mut cx, body);
+            assert_eq!(crate::widget_tree::ui_root_uid_for_test(&cx), Some(host_uid),
+                "a guest Root must leave UiRoot on the host root ({body:?})");
+            assert_eq!(cx.widget_tree().root_uid(), host_uid, "widget tree root ({body:?})");
+            assert_eq!(cx.global::<CxWidgetAsync>().global_ui_root_uid, host_uid, "async UI root ({body:?})");
+            assert_eq!(root.widget(&cx, &[id!(box_)]).widget_uid(), guest.widget_uid(),
+                "the host path still resolves to its Splash ({body:?})");
         }
     }
 

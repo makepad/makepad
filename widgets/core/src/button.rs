@@ -1521,6 +1521,9 @@ pub struct Button {
 
     #[live(true)]
     grab_key_focus: bool,
+    /// A pointer requested the next key-focus notification.
+    #[rust]
+    pointer_focus_pending: bool,
 
     /// Whether a tap on this button hides the soft keyboard (the focused text input loses its focus),
     /// even while it's disabled. Turn it off for, e.g., a chat's send button.
@@ -1619,6 +1622,9 @@ impl Widget for Button {
         _scope: &mut Scope,
     ) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions as A};
+        if action.action == A::FOCUS {
+            self.show_key_focus(cx);
+        }
         if action.action != A::PRESS {
             return ActionResult::Unhandled;
         }
@@ -1627,6 +1633,7 @@ impl Widget for Button {
         }
         let uid = self.widget_uid();
         if self.grab_key_focus && self.hide_keyboard_on_tap {
+            self.show_key_focus(cx);
             cx.set_key_focus_from_user(self.draw_bg.area());
         }
         cx.widget_to_script_call(uid, NIL, self.source.clone(), self.on_press.clone(), &[]);
@@ -1849,9 +1856,12 @@ impl Widget for Button {
         let takes_input = self.enabled && !self.loading;
         match hit {
             Hit::KeyFocus(_) => {
-                self.animator_play(cx, ids!(focus.on));
+                if !std::mem::take(&mut self.pointer_focus_pending) {
+                    self.animator_play(cx, ids!(focus.on));
+                }
             }
             Hit::KeyFocusLost(_) => {
+                self.pointer_focus_pending = false;
                 if self.pressed_key.take().is_some() && self.pressed_pointer.is_none() {
                     self.animator_play(cx, ids!(hover.off));
                 }
@@ -1862,12 +1872,11 @@ impl Widget for Button {
             // desktop toolkits use. Holding the key repeats the press, so repeats are ignored.
             // One keyboard press runs at a time; a second activation key pressed while one is
             // held is ignored so overlapping keys cannot overwrite the snapshot or double-click.
-            Hit::KeyDown(ke)
-                if takes_input
-                    && is_activation_key(ke.key_code)
-                    && !ke.is_repeat
-                    && self.pressed_key.is_none() =>
-            {
+            Hit::KeyDown(ke) if takes_input => {
+                self.show_key_focus(cx);
+                if !is_activation_key(ke.key_code) || ke.is_repeat || self.pressed_key.is_some() {
+                    return;
+                }
                 let data = self.snapshot_action_data();
                 cx.widget_action_with_data(
                     &data,
@@ -1919,7 +1928,9 @@ impl Widget for Button {
             Hit::FingerDown(fe) if takes_input && fe.is_primary_hit() => {
                 // A touch waits until it clicks us, so a drag that scrolls from here keeps the keyboard up.
                 if self.grab_key_focus && !fe.device.is_touch() {
-                    cx.set_key_focus_from_user(self.draw_bg.area());
+                    self.take_pointer_focus(cx);
+                } else if cx.has_key_focus(self.draw_bg.area()) {
+                    self.animator_cut(cx, ids!(focus.off));
                 }
                 // Only the digit that actually captured this button snapshots action_data; a
                 // second finger landing elsewhere while we hold one must not clobber it.
@@ -1977,7 +1988,7 @@ impl Widget for Button {
                     };
                 if was_clicked {
                     if self.grab_key_focus && self.hide_keyboard_on_tap && fe.device.is_touch() {
-                        cx.set_key_focus_from_user(self.draw_bg.area());
+                        self.take_pointer_focus(cx);
                     }
                     crate::makepad_platform::makepad_error_log::flight_mark!("ui.click", uid.0, 0, "button `{}`", self.text.as_ref());
                     cx.widget_action_with_data(
@@ -2055,6 +2066,22 @@ fn is_activation_key(key_code: KeyCode) -> bool {
 }
 
 impl Button {
+    fn take_pointer_focus(&mut self, cx: &mut Cx) {
+        let area = self.draw_bg.area();
+        self.pointer_focus_pending = !cx.has_key_focus(area);
+        self.animator_cut(cx, ids!(focus.off));
+        cx.set_key_focus_from_user(area);
+    }
+
+    fn show_key_focus(&mut self, cx: &mut Cx) {
+        self.pointer_focus_pending = false;
+        // Focusing the current owner again sends no KeyFocus notification.
+        let area = self.draw_bg.area();
+        if !area.is_empty() && cx.has_key_focus(area) {
+            self.animator_play(cx, ids!(focus.on));
+        }
+    }
+
     /// The pointer's field: its frame steps, the pointer read against the
     /// face (points from the face's centre; the distance to the face's
     /// edge goes to the arbiter, so faces of every size compete alike),
@@ -2738,10 +2765,16 @@ mod action_data_tests {
         actions
     }
 
-    fn focus(cx: &mut Cx, area: Area) {
-        cx.set_key_focus(area);
+    // The pooled Cx settles focus changes with an empty handler. Forward the
+    // resulting notification to the widget as an app's handler would.
+    fn settle_focus(cx: &mut Cx, button: &WidgetRef) {
+        let prev = cx.keyboard.key_focus();
         cx.action(());
         cx.handle_actions();
+        let focus = cx.keyboard.key_focus();
+        if prev != focus {
+            send(cx, button, &Event::KeyFocus(KeyFocusEvent { prev, focus }));
+        }
     }
 
     #[test]
@@ -2769,10 +2802,32 @@ mod action_data_tests {
 
         button.set_action_data(1u32);
         expect_action!(mouse_down(&mut cx, &button, center, 1.0), Pressed(_), Some(1));
+        settle_focus(&mut cx, &button);
         button.set_action_data(2u32);
         expect_action!(mouse_up(&mut cx, &button, center, 1.1), Clicked(_), Some(1));
+        send(&mut cx, &button, &Event::MouseMove(MouseMoveEvent {
+            abs: outside, window_id: WINDOW, time: 1.2, lock_delta: Default::default(),
+            modifiers: Default::default(), handled: Default::default(),
+        }));
+        assert!(cx.has_key_focus(button.area()), "the clicked button keeps keyboard focus");
+        let in_state = |cx: &Cx, state| button.borrow::<Button>().unwrap().animator_in_state(cx, state);
+        assert!(in_state(&cx, ids!(hover.off)), "leaving the clicked button clears hover");
+        assert!(in_state(&cx, ids!(focus.off)), "a mouse click leaves the focus ring off");
+
+        cx.set_key_focus(Area::Empty);
+        settle_focus(&mut cx, &button);
+        cx.set_key_focus_from_user(button.area());
+        settle_focus(&mut cx, &button);
+        assert!(in_state(&cx, ids!(focus.on)), "returning by keyboard shows the focus ring");
         expect_action!(mouse_down(&mut cx, &button, center, 2.0), Pressed(_), Some(2));
+        assert!(in_state(&cx, ids!(focus.off)), "pressing a keyboard-focused button hides its ring");
         expect_action!(mouse_up(&mut cx, &button, center, 2.1), Clicked(_), Some(2));
+        let focus_request = Event::A11yAction(a11y_tree::ActionRequest {
+            req: 0, node: a11y_tree::NodeId::widget(button.widget_uid().0),
+            action: a11y_tree::Actions::FOCUS, arg: a11y_tree::ActionArg::None,
+        });
+        send(&mut cx, &button, &focus_request);
+        assert!(in_state(&cx, ids!(focus.on)), "accessibility focus on the same button shows its ring");
 
         button.set_action_data(3u32);
         expect_action!(mouse_down(&mut cx, &button, center, 3.0), Pressed(_), Some(3));
@@ -2804,15 +2859,16 @@ mod action_data_tests {
         let key_up = |cx: &mut Cx, key_code| {
             send(cx, &button, &Event::KeyUp(KeyEvent { key_code, ..Default::default() }))
         };
-        focus(&mut cx, button.area());
+        assert!(cx.has_key_focus(button.area()), "the mouse-focused button accepts activation keys");
         button.set_action_data(8u32);
         expect_action!(key_down(&mut cx, Space), Pressed(_), Some(8));
         button.set_action_data(9u32);
         expect_action!(key_up(&mut cx, Space), Clicked(_), Some(8));
         expect_action!(key_down(&mut cx, Space), Pressed(_), Some(9));
-        focus(&mut cx, Area::Empty);
-        send(&mut cx, &button, &Event::KeyFocus(KeyFocusEvent { prev: button.area(), focus: Area::Empty }));
-        focus(&mut cx, button.area());
+        cx.set_key_focus(Area::Empty);
+        settle_focus(&mut cx, &button);
+        cx.set_key_focus(button.area());
+        settle_focus(&mut cx, &button);
         button.set_action_data(10u32);
         assert!(key_up(&mut cx, Space).is_empty(), "focus loss cancels the held key");
         expect_action!(key_down(&mut cx, Space), Pressed(_), Some(10));
@@ -2845,5 +2901,11 @@ mod action_data_tests {
         expect_action!(key_up(&mut cx, Space), Clicked(_), Some(14));
         expect_action!(key_down(&mut cx, ReturnKey), Pressed(_), Some(15));
         expect_action!(key_up(&mut cx, ReturnKey), Clicked(_), Some(15));
+
+        expect_action!(touch(&mut cx, &button, 1, TouchState::Start, center, 7.0), Pressed(_), Some(15));
+        assert!(button.borrow::<Button>().unwrap().animator_in_state(&cx, ids!(focus.off)),
+            "touching a keyboard-focused button hides its ring immediately");
+        expect_action!(touch(&mut cx, &button, 1, TouchState::Stop, center, 7.1), Clicked(_), Some(15));
+        assert!(cx.has_key_focus(button.area()), "a tap keeps the button's key focus");
     }
 }

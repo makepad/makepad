@@ -1,7 +1,7 @@
 use {
     crate::makepad_draw::{cx_2d::Cx2d, cx_3d::Cx3d, *},
     crate::widget::{WidgetRef, WidgetRegistry, WidgetUid, WidgetWeakRef},
-    crate::widget_async::update_global_ui_handle,
+    crate::widget_async::{current_splash_vm_id, update_global_ui_handle, MAIN_SPLASH_VM_ID},
     crate::window::Window,
     std::cell::RefCell,
     std::collections::{HashMap, HashSet},
@@ -2980,6 +2980,11 @@ struct UiRoot {
     active_path: RefCell<Vec<WidgetWeakRef>>,
 }
 
+#[cfg(test)]
+pub(crate) fn ui_root_uid_for_test(cx: &Cx) -> Option<WidgetUid> {
+    Some(cx.get_global_ref::<UiRoot>()?.widget.upgrade()?.widget_uid())
+}
+
 /// Forget the root a previous case on a pooled test context drew
 /// (`test_cx`, which the family crates' tests use too).
 pub(crate) fn reset_for_test(cx: &mut Cx) {
@@ -2992,6 +2997,11 @@ fn cancel_scope_resolver(cx: &Cx, swipe_window: Option<WindowId>, candidate: &dy
 }
 
 pub fn set_ui_root(cx: &mut Cx, ui: &WidgetRef) {
+    let vm_id = current_splash_vm_id(cx);
+    if vm_id != MAIN_SPLASH_VM_ID {
+        error!("set_ui_root refused while isolate {:?} is installed", vm_id);
+        return;
+    }
     let state = get_or_init_state(cx);
     state.tree.set_root_widget(ui.clone());
     *cx.global::<UiRoot>() = UiRoot { widget: ui.downgrade(), ..Default::default() };
