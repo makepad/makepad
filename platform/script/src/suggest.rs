@@ -671,8 +671,22 @@ fn key_to_string_opt(heap: &ScriptHeap, key: ScriptValue) -> Option<String> {
 }
 
 /// Format suggestions for scope variable lookup
+/// Names only: the values in scope are the host's and the libraries', and their heap ids
+/// (`fn336`, `obj1442`) mean nothing to the script's author.
 pub fn suggest_scope_var(heap: &ScriptHeap, obj_ptr: ScriptObject, key: LiveId) -> String {
-    suggest_property(heap, obj_ptr, key.into())
+    let mut names: Vec<String> = Vec::new();
+    let mut ptr = obj_ptr;
+    for _ in 0..100 {
+        let object = &heap.objects[ptr];
+        let keys = object.map.iter().map(|(key, _)| *key).chain(object.vec.iter().map(|kv| kv.key));
+        for name in keys.filter_map(|key| key_to_string_opt(heap, key)) {
+            if !names.contains(&name) { names.push(name); }
+        }
+        let Some(next) = object.proto.as_object() else { break };
+        ptr = next;
+    }
+    let key_str = key.as_string(|s| s.unwrap_or("").to_string());
+    suggest_from_iter(&key_str, names.iter().map(String::as_str))
 }
 
 /// Format an enum variant error with a descriptive message about the received value.
