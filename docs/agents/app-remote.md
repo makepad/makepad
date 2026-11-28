@@ -222,6 +222,10 @@ MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 ./target/release/APP --remote \
   --virtual-clock --window 360x640@3 --seed 1
 ```
 
+- With `MAKEPAD_MUTE` enabled, the platform opens no audio output device.
+  Each output's callback runs on a paced clock at 48 kHz in 512-frame blocks.
+  Its taps still hear the app, so `audio=1` captures and Town shares carry
+  its sound. Video players start muted. Hiding windows alone leaves sound on.
 - `--virtual-clock` (or `MAKEPAD_VIRTUAL_CLOCK=1`): the app's time
   (`seconds_since_app_start`, `Cx::time_now`, NextFrame and Draw stamps,
   pass uniforms, `start_timeout`/`start_interval` timers, and with them
