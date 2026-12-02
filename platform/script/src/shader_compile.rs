@@ -1,5 +1,5 @@
 //! Complete shader operations. Compiler state never leaves this module's result.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::{
     heap::ScriptHeap,
     shader_backend::ShaderBackend,
@@ -8,7 +8,7 @@ use crate::{
         ScopeUniformSource, ShaderIo, ShaderOutput, ShaderSampler, ShaderTableConst,
         UniformBufferBindings,
     },
-    value::ScriptObject,
+    value::{ScriptObject, ScriptValue},
     vm::ScriptVm,
 };
 use makepad_live_id::*;
@@ -26,18 +26,24 @@ pub trait ShaderIrFn {
 }
 
 /// Platform policy; all compiler work executes on the owning side.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ShaderCompileOptions {
     pub backend: ShaderBackend,
+    /// Maximum anisotropy allowed for draw-shader texture samples.
+    pub max_sampler_anisotropy: u8,
     pub const_table: bool,
     pub use_vulkan: bool,
     pub glsl_webgl2: bool,
     pub gles_complete: bool,
     pub live_literals: bool,
     pub pick: bool,
+    /// Also builds the XR variant: WGSL's multiview source, or SPIR-V's multiview stages.
     pub xr: bool,
+    /// Vulkan: leaves the SPIR-V for [`CompiledShader::build_spirv`], once the GLSL (the dedup key)
+    /// shows the shader is new.
+    pub defer_spirv: bool,
     pub emit_source: bool,
     pub uniform_packing: makepad_shader::uniform_packing::UniformPacking,
 }
@@ -52,6 +58,7 @@ impl ShaderCompileOptions {
     ) -> Self {
         Self {
             backend,
+            max_sampler_anisotropy: 16,
             const_table,
             use_vulkan,
             glsl_webgl2,
@@ -59,6 +66,7 @@ impl ShaderCompileOptions {
             live_literals,
             pick: false,
             xr: false,
+            defer_spirv: false,
             emit_source: true,
             uniform_packing: makepad_shader::uniform_packing::UniformPacking::Std140,
         }
@@ -67,7 +75,7 @@ impl ShaderCompileOptions {
 
 /// Finished code and reflection, with no public path back to AST/IR state.
 /// References returned by accessors borrow this owner.
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 pub struct CompiledShader {
     state: ShaderOutput,
     diagnostics: String,
@@ -83,11 +91,14 @@ pub struct CompiledShader {
 }
 
 /// [`CompiledShader::view`]: a finished compile as plain data (borrowed from the owner).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CompiledShaderView<'a> {
+    pub storage_buffers: &'a [makepad_shader::shader_ir_compute::ComputeBufferBinding],
+    pub storage_push_size: u32,
     pub has_errors: bool,
+    pub requests_anisotropy: bool,
     pub error_report: &'a str,
     pub combined: &'a str,
     pub pick_code: Option<&'a str>,
@@ -104,19 +115,20 @@ pub struct CompiledShaderView<'a> {
 }
 
 #[inline]
-#[relax_api]
+#[relax_api(run)]
 pub fn compile_shader(
     vm: &mut ScriptVm,
     shader: ScriptObject,
     options: &ShaderCompileOptions,
 ) -> CompiledShader {
-    let opts = IrCompileOptions::new(
+    let mut opts = IrCompileOptions::new(
         options.backend,
         options.const_table,
         options.use_vulkan,
         options.glsl_webgl2,
         options.live_literals,
     );
+    opts.max_sampler_anisotropy = options.max_sampler_anisotropy;
     let mut state = compile_draw_shader_ir_with(vm, shader, &opts);
     state.set_pick(options.pick);
     let mut combined = String::new();
@@ -143,9 +155,9 @@ pub fn compile_shader(
                 }
             }
             ShaderBackend::Glsl => {
-                if options.use_vulkan {
+                if options.use_vulkan && !options.defer_spirv {
                     spirv = Some(makepad_shader::shader_ir_draw::draw_spirv_result(
-                        &state, vm,
+                        &state, vm, options.xr,
                     ));
                     if options.pick {
                         pick_spirv = Some(makepad_shader::shader_ir_draw::draw_pick_spirv_result(&state, vm));
@@ -174,6 +186,15 @@ pub fn compile_shader(
             }
         }
     }
+    if !state.has_errors() {
+        let ir = &state.ir;
+        state.compiled.return_facts = ir
+            .functions
+            .iter()
+            .filter(|func| func.entry.is_none())
+            .filter_map(|func| makepad_shader::return_facts(func, ir))
+            .collect();
+    }
     let bindings = state.get_uniform_buffer_bindings(vm.heap());
     let diagnostics = if state.has_errors() {
         state.error_report()
@@ -196,7 +217,7 @@ pub fn compile_shader(
     result
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl CompiledShader {
     /// Say when a shader inlines to more source than a D3D compile handles
     /// quickly. ANGLE on D3D (Windows browsers) and native D3D inline every
@@ -206,7 +227,7 @@ impl CompiledShader {
     /// first draws it. The fix is in the shader: one call site in a loop over
     /// its arguments instead of several (a normal from 4 offsets, two rays a
     /// pixel), so the heaviest functions are named with their copy counts.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn warn_inline_size(&self, vm: &ScriptVm, io_self: ScriptObject) {
         const WARN_INLINED_BYTES: usize = 128 * 1024;
         let Some(src) = self.glsl() else {
@@ -240,14 +261,29 @@ impl CompiledShader {
         );
     }
 
+    /// The SPIR-V a `defer_spirv` compile left out, with the XR stages when `xr`.
+    #[relax_api(run)]
+    pub fn build_spirv(&mut self, vm: &ScriptVm, xr: bool) {
+        if self.state.has_errors() {
+            return;
+        }
+        self.spirv = Some(makepad_shader::shader_ir_draw::draw_spirv_result(&self.state, vm, xr));
+        if self.state.pick() {
+            self.pick_spirv = Some(makepad_shader::shader_ir_draw::draw_pick_spirv_result(&self.state, vm));
+        }
+    }
+
     /// The finished compile as plain data, in one call: the code, diagnostics and table
     /// constants a platform needs (the accessors below read it; under Relax they are compiled on
     /// the caller's side, so this is the only crossing).
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self) -> CompiledShaderView<'_> {
         CompiledShaderView {
+            storage_buffers: &self.state.storage_buffers,
+            storage_push_size: self.state.storage_push_size,
             has_errors: self.state.has_errors(),
+            requests_anisotropy: self.state.requests_anisotropy,
             error_report: &self.diagnostics,
             combined: &self.combined,
             pick_code: self.pick_code.as_deref(),
@@ -322,13 +358,16 @@ impl CompiledShader {
     pub(crate) fn backend(&self) -> ShaderBackend {
         self.state.backend()
     }
-    pub(crate) fn texture_sampler_index(&self, name: &str) -> usize {
-        self.state.texture_sampler_index(name)
+    pub(crate) fn glsl_texture_bindings(&self) -> &[makepad_shader::shader_output::GlslTextureBinding] {
+        &self.state.glsl_texture_bindings
     }
     pub(crate) fn uses_time(&self) -> bool {
         self.state.uses_time()
     }
-    #[relax_api]
+    pub(crate) fn return_facts(&self) -> &[makepad_shader::FnReturnFacts] {
+        self.state.return_facts()
+    }
+    #[relax_api(run)]
     pub fn find_vertex_buffer_object(
         &self,
         vm: &ScriptVm,
@@ -344,9 +383,36 @@ impl CompiledShader {
             .iter()
             .filter_map(|f| self.state.function_object(f.fnobj))
     }
+    /// The script bodies whose functions this compile reached, one of those functions' ips per
+    /// body, appended to `out`: with `shader_reached_key`, what a shader cached by its draw
+    /// object's own functions (`shader_functions_hash`) also depends on (a helper fn in another
+    /// module is reached, but not in that hash).
+    #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
+    #[relax_api(run)]
+    pub fn reached_bodies_into(&self, heap: &ScriptHeap, out: &mut crate::object_heap::ScriptIpsOut) {
+        let mut bodies = Vec::new();
+        for ip in self.reached_functions().filter_map(|f| heap.as_fn(f)?.script_ip()) {
+            if !bodies.contains(&ip.body) {
+                bodies.push(ip.body);
+                out.push(&ip);
+            }
+        }
+    }
 }
 
-#[relax_api]
+/// What the code at `ips` is now (`ScriptCode::fn_content_key` of each, folded): equal to the
+/// key taken at a compile while none of their bodies got new text since
+/// (`CompiledShader::reached_bodies_into`).
+#[relax_api(run)]
+pub fn shader_reached_key(code: &crate::vm::ScriptCode, ips: &[crate::value::ScriptIp]) -> u64 {
+    let mut key = LiveId(LiveId::SEED);
+    for &ip in ips {
+        key = key.bytes_append(&code.fn_content_key(ip).to_le_bytes());
+    }
+    key.0
+}
+
+#[relax_api(run)]
 pub fn shader_functions_hash(
     heap: &ScriptHeap,
     code: &crate::vm::ScriptCode,
@@ -362,6 +428,19 @@ pub fn shader_functions_hash(
     if heap.value(obj, id!(precise_math).into(), crate::trap::NoTrap).as_bool() == Some(true) {
         hash = hash.id_append(id!(precise_math));
     }
+    // The shader inputs the object declares (`instance(..)`, `uniform(..)`, ..), each by its
+    // nearest declaration: the kind and type of each are code too (`color: instance(..)` made
+    // `uniform(..)` in a module that defines none of these functions is another shader). A plain
+    // value is not: objects that only set values share their base's shader.
+    let mut declared: Vec<(LiveId, u64, u64)> = Vec::new();
+    let pods = &code.builtins.pod;
+    // the pod type the shader gives a value (`get_scope_value_pod_type`)
+    let type_of = |v: ScriptValue| -> u64 {
+        let ty = pods.value_to_exact_type(v)
+            .or_else(|| v.is_color().then_some(pods.pod_vec4f))
+            .or_else(|| v.as_pod().map(|p| heap.pods[p].ty));
+        ty.map_or(0, |ty| 1 + ty.index as u64)
+    };
     let mut current = Some(obj);
     while let Some(obj) = current {
         for entry in heap.map_entries(obj) {
@@ -376,10 +455,21 @@ pub fn shader_functions_hash(
                     if let Some(ext) = code.shader_ir_fns.borrow().get(&fn_obj) {
                         hash = hash.bytes_append(&ext.key().to_le_bytes());
                     }
+                    continue;
                 }
+            }
+            let Some(key) = entry.key.as_id() else { continue };
+            let Some((io, proto)) = entry.value.as_object().and_then(|o| Some((heap.as_shader_io(o)?, heap.proto(o)))) else { continue };
+            if !declared.iter().any(|d| d.0 == key) {
+                declared.push((key, io.0 as u64, type_of(proto)));
             }
         }
         current = heap.proto(obj).as_object();
+    }
+    // by name: where in the chain a declaration sits is not code
+    declared.sort_unstable_by_key(|d| d.0 .0);
+    for (key, io, ty) in declared {
+        hash = hash.id_append(key).bytes_append(&io.to_le_bytes()).bytes_append(&ty.to_le_bytes());
     }
     hash
 }

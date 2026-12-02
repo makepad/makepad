@@ -142,6 +142,61 @@ fn out_of_range_literal_indices_are_compile_errors() {
 }
 
 #[test]
+fn shifts_fold_at_64_bits_and_emit_plain_32_bit_operators() {
+    // Only i64::MIN divided by 2^62 gives -2. Observe the high bit before
+    // the local's abstract result is narrowed to i32.
+    let body = "let low = 1 << 3
+                let high = (1 << 63) / (1 << 62)
+                let x = u32(self.u_n)
+                let n = u32(self.u_n)
+                let y = i32(self.u_n)
+                let m = i32(self.u_n)
+                let a = x << 3u
+                let b = x >> 31u
+                let c = x << n
+                let d = x >> n
+                let e = y >> m
+                self.pixel = vec4(float(low + high), float(a + b), float(c + d), float(e))";
+    for backend in BACKENDS {
+        let src = ok(backend, "", body);
+        for expr in ["= 8;", "= -2;", "= (l_x << 3u);", "= (l_x >> 31u);", "= (l_x << l_n);", "= (l_x >> l_n);", "= (l_y >> l_m);"] {
+            assert!(src.contains(expr), "{backend}: missing {expr:?} in\n{src}");
+        }
+    }
+}
+
+#[test]
+fn out_of_range_constant_shift_counts_are_compile_errors() {
+    let mut failures = Vec::new();
+    for (statement, count, max) in [
+        ("let v = 1 << 64", 64, 63),
+        ("let v = 1 << 1000", 1000, 63),
+        ("let v = 8 >> 64", 64, 63),
+        ("let v = 1 << -1", -1, 63),
+        ("let v = x << 32u", 32, 31),
+        ("let v = x >> 40u", 40, 31),
+        ("let v = y >> 40", 40, 31),
+        ("let v = y >> 40i", 40, 31),
+        ("let v = x << 40.0", 40, 31),
+        ("let v = y >> -1", -1, 31),
+        ("let v = x << (1 << 32)", 1i64 << 32, 31),
+        ("x <<= 40u", 40, 31),
+        ("var v = vec2u(x)\nv.x >>= 40u", 40, 31),
+        ("var v = array(x, x)\nv[0] <<= 40u", 40, 31),
+    ] {
+        let body = format!("var x = u32(self.u_n)\nlet y = i32(self.u_n)\n{statement}\nself.pixel = vec4(float(x))");
+        let src = compile("metal", "", &body);
+        let message = format!("shift count {count} is outside 0..={max}");
+        if !src.starts_with("ERRORS") {
+            failures.push(format!("{statement}: compiled, expected {message}"));
+        } else if !src.contains(&message) {
+            failures.push(format!("{statement}: expected {message}, got {src}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn loop_variables_cannot_be_reassigned() {
     fails("metal", "", "var s = 0f\nfor i in 0..4 { i = 0\n s += 1f }\nself.pixel = vec4(s)", "cannot assign");
     fails("metal", "", "var s = 0f\nfor i in 0..4 { i += 1\n s += 1f }\nself.pixel = vec4(s)", "");
@@ -270,4 +325,33 @@ fn int_literals_become_floats_where_a_float_is_expected() {
             assert!(src.contains(needle), "{backend}: `{}` should emit {needle:?}:\n{src}", st.replace('\n', "; "));
         }
     }
+}
+
+/// `array(f)` names a type with no size: it was a division by zero in the array's stride.
+/// (The campaign's input `\0array(f)`: the first byte picks the backend, the rest is the body.)
+#[test]
+fn an_array_of_a_sizeless_type_is_a_compile_error() {
+    let extra = "inner: fn() { var s = 0f\n for j in 0..64 { s += 1f }\n return s }";
+    fails("metal", extra, "array(f)", "array element type has no size");
+    for backend in BACKENDS {
+        fails(backend, "", "var a = array(f)\nself.pixel = vec4(0.0)", "array element type has no size");
+    }
+}
+
+/// Nested `if`/`else` blocks where a branch gives no value: a none expression reached
+/// the phi's type settling. The campaign's 91-byte input, then a plain shape.
+#[test]
+fn a_branch_without_a_value_is_a_compile_error() {
+    let extra = "inner: fn() { var s = 0f\n for j in 0..64 { s += 1f }\n return s }";
+    let body = String::from_utf8_lossy(b"{if\x000{(0)}else{{{{{0(){{{{{([(0)]((((0))))){{{(((0())))}(){(0){{(0)}}}}}}if\x000{b}}}}}}}}}}}").into_owned();
+    assert_eq!(body.len(), 90, "the campaign's input is one backend byte and this body");
+    let src = compile("metal", extra, &body);
+    assert!(src.starts_with("ERRORS") && src.len() > "ERRORS".len(), "the body is refused with a message, got:\n{src}");
+}
+
+/// `>>#` in shader source: a shift by a non-number (a NaN count) reached the VM's shift.
+#[test]
+fn a_shift_with_a_bad_count_in_shader_source_is_refused_not_a_panic() {
+    let src = compile("metal", "inner: fn() { var s = 0f\n for j in 0..64 { s += 1f }\n return s }", "}0>>#");
+    assert!(src.starts_with("ERRORS"), "refused with a message, got:\n{src}");
 }

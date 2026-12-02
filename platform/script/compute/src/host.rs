@@ -36,7 +36,7 @@
 //! The registry is append-only: built-in functions first, then any the host
 //! registers at start-up (a text crate registering `text.outline`), before
 //! kernels that call them compile.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::ir::{RawBuf, Ty};
 use std::sync::RwLock;
@@ -74,7 +74,7 @@ pub struct HostSlice {
 }
 
 impl HostSlice {
-    const EMPTY: HostSlice = HostSlice { buf: RawBuf { ptr: std::ptr::null_mut(), len: 0, writable: false }, start: 0, len: 0 };
+    const EMPTY: HostSlice = HostSlice { buf: RawBuf { elem: crate::ir::Elem::Word, ptr: std::ptr::null_mut(), len: 0, writable: false }, start: 0, len: 0 };
 
     pub fn len(&self) -> usize {
         self.len
@@ -263,6 +263,12 @@ impl HostFn {
 
 static REGISTRY: RwLock<Vec<HostFn>> = RwLock::new(Vec::new());
 
+/// (`crate::end_run`) The host fns the ended run registered: their callbacks are its code. The
+/// next look starts from the built-in ones.
+pub(crate) fn end_run() {
+    drop(std::mem::take(&mut *REGISTRY.write().unwrap_or_else(|e| e.into_inner())));
+}
+
 fn registry() -> std::sync::RwLockReadGuard<'static, Vec<HostFn>> {
     {
         let r = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
@@ -304,7 +310,10 @@ pub fn get(index: u16) -> Option<HostFn> {
     registry().get(index as usize).copied()
 }
 
-/// The index of a host function by name.
+/// The index of a host function by name. An op of the crate, as every reader of the registry is
+/// ([`register`], [`get`]): under the JIT one registry, the loader's, takes every registration and
+/// answers every look.
+#[relax_api]
 pub fn find(name: &str) -> Option<u16> {
     registry().iter().position(|h| h.name == name).map(|k| k as u16)
 }
@@ -354,6 +363,9 @@ pub fn invoke_counted(f: u16, args: &[u32], slices: &[SliceRaw], rets: &mut [u32
     let mut views = [HostSlice::EMPTY; 8];
     for (k, (s, sig)) in slices.iter().zip(h.slices).enumerate() {
         let Some(b) = bufs.get(s.buf as usize) else { return (false, 0) };
+        if b.elem != crate::ir::Elem::Word {
+            return (false, 0);
+        }
         let start = (s.off as usize).min(b.len);
         let mut len = (s.len as usize).min(b.len - start);
         if len > sig.max_words as usize {
@@ -364,7 +376,7 @@ pub fn invoke_counted(f: u16, args: &[u32], slices: &[SliceRaw], rets: &mut [u32
             // Clamped: the function runs on what fits, and it is reported.
             ok = false;
         }
-        let buf = RawBuf { ptr: b.ptr, len: b.len, writable: b.writable && sig.writable };
+        let buf = RawBuf { elem: b.elem, ptr: b.ptr, len: b.len, writable: b.writable && sig.writable };
         views[k] = HostSlice { buf, start, len };
     }
     let views = &views[..slices.len()];
@@ -398,29 +410,25 @@ pub fn invoke_counted(f: u16, args: &[u32], slices: &[SliceRaw], rets: &mut [u32
 /// `[f, nargs, nslices, nrets, args..., (buf, off, len) per slice, rets...]`.
 pub const REC_HEADER: usize = 4;
 
-/// Native code's entry into the registry: `rec` is the call record (see
-/// [`REC_HEADER`]), `table` the kernel's buffer table ((ptr, len) pairs,
-/// `nbufs` of them, writability in `writable`), `ctx` the kernel ctx
-/// (`K_HOST_ERR` is set when the call fails). Never unwinds. On x86-64 it takes the System V
-/// ABI the code generator emits for host calls on every OS (Windows' C ABI passes in rcx/rdx).
-///
-/// # Safety
-/// `rec` points at a record of the size its header states, `table` at
-/// `nbufs` live (ptr, len) pairs, `ctx` at a kernel ctx.
-#[cfg(target_arch = "x86_64")]
-pub unsafe extern "sysv64" fn trampoline(rec: *mut u32, table: *const u64, ctx: *mut u32, writable: u64) {
-    trampoline_body(rec, table, ctx, writable)
+// Native code calls in here; a wasm build runs kernels as generated wasm and has no entry.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+relax_backend::host_fn! {
+    /// Native code's entry into the registry: `rec` is the call record (see
+    /// [`REC_HEADER`]), `table` the kernel's buffer table ((ptr, len) pairs,
+    /// `nbufs` of them, writability in `writable`), `ctx` the kernel ctx
+    /// (`K_HOST_ERR` is set when the call fails). Never unwinds. It takes the ABI the shared
+    /// emitter uses for host calls: System V on x86-64 on every OS, the platform C ABI on arm64.
+    ///
+    /// # Safety
+    /// `rec` points at a record of the size its header states, `table` at
+    /// `nbufs` live (ptr, len) pairs of Word buffers, `ctx` at a kernel ctx.
+    /// Native compilation refuses narrow-buffer programs before making this table ABI usable.
+    pub unsafe fn trampoline(rec: *mut u32, table: *const u64, ctx: *mut u32, writable: u64) {
+        trampoline_body(rec, table, ctx, writable)
+    }
 }
 
-/// [`trampoline`] with the platform C ABI (arm64: AAPCS64, what compute's arm64 back end calls).
-///
-/// # Safety
-/// As [`trampoline`].
-#[cfg(not(target_arch = "x86_64"))]
-pub unsafe extern "C" fn trampoline(rec: *mut u32, table: *const u64, ctx: *mut u32, writable: u64) {
-    trampoline_body(rec, table, ctx, writable)
-}
-
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 unsafe fn trampoline_body(rec: *mut u32, table: *const u64, ctx: *mut u32, writable: u64) {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let head = std::slice::from_raw_parts(rec, REC_HEADER);
@@ -432,14 +440,14 @@ unsafe fn trampoline_body(rec: *mut u32, table: *const u64, ctx: *mut u32, writa
         let sl = std::slice::from_raw_parts(rec.add(REC_HEADER + na), 3 * ns);
         let rets = std::slice::from_raw_parts_mut(rec.add(REC_HEADER + na + 3 * ns), nr);
         let mut slices = [SliceRaw { buf: 0, off: 0, len: 0 }; 8];
-        let mut bufs = [RawBuf { ptr: std::ptr::null_mut(), len: 0, writable: false }; 64];
+        let mut bufs = [RawBuf { elem: crate::ir::Elem::Word, ptr: std::ptr::null_mut(), len: 0, writable: false }; 64];
         let mut nb = 0;
         for k in 0..ns {
             slices[k] = SliceRaw { buf: sl[3 * k], off: sl[3 * k + 1], len: sl[3 * k + 2] };
             nb = nb.max(sl[3 * k] as usize + 1);
         }
         for (k, b) in bufs.iter_mut().enumerate().take(nb.min(64)) {
-            *b = RawBuf { ptr: *table.add(2 * k) as *mut u32, len: *table.add(2 * k + 1) as usize, writable: writable >> k & 1 != 0 };
+            *b = RawBuf { elem: crate::ir::Elem::Word, ptr: *table.add(2 * k) as *mut u32, len: *table.add(2 * k + 1) as usize, writable: writable >> k & 1 != 0 };
         }
         let limit = *ctx.add(crate::lower::kernel::K_HOST_LIMIT as usize) as u64;
         let (ok, cost) = invoke_counted(f as u16, args, &slices[..ns], rets, &bufs[..nb.min(64)], limit);

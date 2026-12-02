@@ -23,10 +23,60 @@
 //! bit-identical to the interpreter: AIR's ops are total and exactly
 //! specified (a fused multiply-add is one rounding everywhere) and math
 //! functions are polynomials of those ops (no libm).
-use makepad_relax_api::relax_api;
+//!
+//! A kernel runs on every worker only when each access to a buffer it writes
+//! is `buf[i]`, the element's own record (or a field of it); any other index
+//! (`buf[i * 3 + k]`) runs the whole kernel on one thread
+//! (`KernelLowered::parallel_safe`). Keep a vector's components in separate
+//! buffers, make the record the element type, or write its values through
+//! views of one buffer at the record's stride (`output(ty, stride, offset,
+//! buffer)`, every view the same stride).
+
+// thread-locals take no pthread key each on Android (libs/thread_local)
+#[macro_use(thread_local)]
+extern crate makepad_thread_local;
+
+use relax_api::relax_api;
+
+// Options JIT code reaches in this crate's unmarked items; the binding refuses a tagged Option with no entry.
+relax_api::option_layouts! {
+    (),
+    (f32, f32),
+    (ir::Val, ir::Val),
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    (ir::Val, relax_backend::rir::VReg),
+    (ir::Var, i32),
+    #[cfg(feature = "vm")]
+    (makepad_script::shader_ir::GlobalId, makepad_script::shader_ir::TyId, makepad_script::shader_ir::LocalId, makepad_script::shader_ir::LocalId),
+    (u32, u32),
+    (u8, usize),
+    (usize, ir::Var, u32),
+    f64,
+    i32,
+    i64,
+    ir::Val,
+    parse::Span,
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    relax_backend::rir::VReg,
+    u128,
+    u16,
+    u32,
+    u64,
+    u8,
+    usize,
+}
 
 pub mod cost;
 pub mod boundary;
+
+/// A run of this process's app ended in place (`makepad run`): what this crate holds of it goes, as a
+/// fresh process has it.
+#[relax_api]
+pub fn end_run() {
+    boundary::end_run();
+    host::end_run();
+    kernel::end_run();
+}
 pub mod host;
 /// The store of native kernel code between runs (the native back ends only).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -44,6 +94,10 @@ pub mod rand;
 pub mod work;
 mod spmd;
 #[cfg(feature = "vm")]
+mod air_shader;
+#[cfg(feature = "vm")]
+pub mod element_route;
+#[cfg(feature = "vm")]
 pub mod shader_route;
 #[cfg(feature = "vm")]
 pub mod vm_kernel;
@@ -56,9 +110,16 @@ pub mod native;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub mod native_vec;
 
-/// A compile error with a byte span into the source it came from.
+/// Classification preserved by the compiler's diagnostic views.
+#[relax_api(plain)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderErrorKind { Problem, Cancelled, PollLimit }
+
+/// A compilation failure. Diagnostics carry a source span and message.
 #[derive(Debug)]
 pub struct ShaderError {
+    pub kind: ShaderErrorKind,
     pub start: usize,
     pub end: usize,
     pub message: String,
@@ -67,7 +128,19 @@ pub struct ShaderError {
 impl ShaderError {
     #[inline(always)]
     pub fn new(start: usize, end: usize, message: String) -> Self {
-        ShaderError { start, end, message }
+        Self { kind: ShaderErrorKind::Problem, start, end, message }
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self { kind: ShaderErrorKind::Cancelled, start: 0, end: 0, message: String::new() }
+    }
+
+    #[inline(always)]
+    pub fn is_cancelled(&self) -> bool { self.kind == ShaderErrorKind::Cancelled }
+
+    pub fn poll_limit(span: parse::Span, what: &str, limit: ir::PollLimitReached) -> Self {
+        Self { kind: ShaderErrorKind::PollLimit, start: span.start, end: span.end,
+            message: format!("{what} stopped after {} loop steps on a page without worker threads", limit.0) }
     }
 
     /// 1-based line and column of the error start in `src`.
@@ -86,19 +159,20 @@ impl ShaderError {
 impl Clone for ShaderError {
     #[inline(always)]
     fn clone(&self) -> Self {
-        Self { start: self.start, end: self.end, message: self.message.clone() }
+        Self { kind: self.kind, start: self.start, end: self.end, message: self.message.clone() }
     }
 }
 
 impl PartialEq for ShaderError {
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        self.start == other.start && self.end == other.end && self.message == other.message
+        self.kind == other.kind && self.start == other.start && self.end == other.end && self.message == other.message
     }
 }
 
 impl std::fmt::Display for ShaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_cancelled() { return f.write_str("cancelled"); }
         write!(f, "{} (at {}..{})", self.message, self.start, self.end)
     }
 }

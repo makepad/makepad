@@ -1,6 +1,5 @@
 //! AIR, the audio IR: a small typed **structured** IR between the audio
-//! shader front end and the backends (see
-//! local/agent_state/edits/design/AUDIO-SHADERS.md).
+//! shader front end and the backends.
 //!
 //! - Values: SSA temporaries ([`Val`], defined once by [`Stmt::Def`]) and
 //!   typed mutable locals ([`Var`], like wasm locals) for everything that
@@ -21,7 +20,7 @@
 //! - Every op is total and has one exact meaning (IEEE f32 without
 //!   fusion except the explicit [`Op::Fma`], wrapping i32, division by zero gives 0, min/max are selects),
 //!   so backends are held BIT-IDENTICAL to [`run`], the reference.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u8)]
@@ -30,6 +29,26 @@ pub enum Ty {
     I32,
     Bool,
     F64,
+}
+
+/// A host buffer's element representation; indices count elements.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[repr(u8)]
+pub enum Elem {
+    Word,
+    U8,
+    U16,
+    I16,
+}
+
+impl Elem {
+    pub fn bytes(self) -> usize {
+        match self {
+            Elem::Word => 4,
+            Elem::U8 => 1,
+            Elem::U16 | Elem::I16 => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -191,7 +210,7 @@ pub enum Op {
         off: Option<Val>,
     },
     /// Input channel `ch` at frame `clamp(idx, 0, n - 1)`.
-    In { ch: u8, idx: Val },
+    In { ch: u16, idx: Val },
     /// The frame count of this call (i32); for kernels, the element count.
     FrameCount,
     /// Length in words of host buffer k (i32).
@@ -210,7 +229,7 @@ pub enum Stmt {
         val: Val,
     },
     /// Output channel `ch` at frame `clamp(idx, 0, n - 1)` += val.
-    Out { ch: u8, idx: Val, val: Val },
+    Out { ch: u16, idx: Val, val: Val },
     If(Val, Block, Block),
     Loop { cap: u32, body: Block },
     Break(u32),
@@ -223,6 +242,58 @@ pub enum Stmt {
     /// frame: functions are not recursive, so each has frame words of its
     /// own), then `rets` are defined as its results.
     Call { f: u16, args: Vec<Val>, rets: Vec<Val> },
+    /// An impure call of port `port` of the front end's port table
+    /// ([`PortSig`]), bound per run to its host's [`Ports`]: 32-bit
+    /// arguments, results defined here (like `Def`s). `site` names the
+    /// source place of the call in the front end's site table. Ports may
+    /// read or write any host buffer, but no other region. Only a front end
+    /// that gives a port table to [`validate_ports`] has them; the native and
+    /// wasm back ends decline a program with ports ([`has_ports`]): it runs
+    /// in the interpreter.
+    Port { port: u16, args: Vec<Val>, rets: Vec<Val>, site: u32 },
+    /// A source mark: statements after it, up to the next mark in program
+    /// order, come from source statement `n` in the lowering's mark table
+    /// (or, for a condition's mark, the `If` right after it tests that
+    /// condition). It reads and writes nothing, costs nothing, is valid
+    /// anywhere, and every back end emits nothing for it.
+    Mark(u32),
+}
+
+/// A port's signature: its parameters and results, each a 32-bit type
+/// (`F32`, `I32` or `Bool`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortSig {
+    pub name: &'static str,
+    pub params: &'static [Ty],
+    pub rets: &'static [Ty],
+    pub bufs: &'static [PortBuf],
+}
+
+/// A buffer parameter, represented by its constant buffer number (`Ty::I32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortBuf {
+    pub param: u8,
+    /// None accepts any element representation.
+    pub elem: Option<Elem>,
+    pub writes: bool,
+}
+
+/// Whether the entry program declares any narrow host buffers.
+pub fn has_narrow(p: &Program) -> bool {
+    p.bufs.iter().any(|e| *e != Elem::Word)
+}
+
+/// Any port statement in `p` or its functions.
+pub fn has_ports(p: &Program) -> bool {
+    fn walk(b: &Block) -> bool {
+        b.iter().any(|s| match s {
+            Stmt::Port { .. } => true,
+            Stmt::If(_, t, e) => walk(t) || walk(e),
+            Stmt::Loop { body, .. } => walk(body),
+            _ => false,
+        })
+    }
+    walk(&p.body) || p.funcs.iter().any(|g| walk(&g.body))
 }
 
 /// A host call's buffer slice: host buffer `buf`, `len` words from word
@@ -292,6 +363,11 @@ fn call_cost(f: u16, slices: &[SliceArg], consts: &std::collections::HashMap<u32
 
 pub type Block = Vec<Stmt>;
 
+/// The executable statements of a block; debug marks do not affect its shape.
+pub fn unmarked(b: &[Stmt]) -> impl DoubleEndedIterator<Item = &Stmt> + Clone {
+    b.iter().filter(|s| !matches!(s, Stmt::Mark(_)))
+}
+
 /// One compiled entry (the render program or the table `init`).
 #[derive(Clone, Debug, Default)]
 pub struct Program {
@@ -307,9 +383,82 @@ pub struct Program {
     /// The functions [`Stmt::Call`] names (an entry program's; a function's
     /// own list is empty: calls in it name the entry program's functions).
     pub funcs: Vec<Program>,
+    /// Host buffer k's element representation at index k; missing entries are Word.
+    /// Only the entry program's list counts; its functions leave their lists empty.
+    pub bufs: Vec<Elem>,
+    /// Audio table layout, shared with callees: inputs first, then outputs.
+    pub input_channels: u16,
+    pub output_channels: u16,
 }
 
 impl Program {
+    /// Add cancellation to a compile-time program whose calls are already
+    /// inlined. Buffer zero is one read-only word. Poll at loop heads so a
+    /// continue takes the same poll as a fall-through back-edge.
+    pub fn poll_cancel_at_loops(&mut self) {
+        fn visit(block: &mut Block, depth: u32, vals: &mut Vec<Ty>, zero: Val) {
+            for stmt in block {
+                match stmt {
+                    Stmt::Loop { body, .. } => {
+                        visit(body, depth + 1, vals, zero);
+                        poll(body, depth + 1, vals, zero);
+                    }
+                    Stmt::If(_, yes, no) => {
+                        visit(yes, depth, vals, zero);
+                        visit(no, depth, vals, zero);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn poll(block: &mut Block, depth: u32, vals: &mut Vec<Ty>, zero: Val) {
+            let word = Val(vals.len() as u32);
+            vals.push(Ty::I32);
+            let cancelled = Val(vals.len() as u32);
+            vals.push(Ty::Bool);
+            block.splice(..0, [
+                Stmt::Def(word, Op::Load { region: Region::Buf(0), base: 0, extent: 1, off: None }),
+                Stmt::Def(cancelled, Op::CmpI(Cmp::Ne, word, zero)),
+                Stmt::If(cancelled, vec![Stmt::Break(depth)], Vec::new()),
+            ]);
+        }
+        debug_assert!(self.funcs.is_empty());
+        let zero = Val(self.vals.len() as u32);
+        self.vals.push(Ty::I32);
+        let mut body = std::mem::take(&mut self.body);
+        visit(&mut body, 0, &mut self.vals, zero);
+        poll(&mut body, 0, &mut self.vals, zero);
+        self.body = vec![Stmt::Def(zero, Op::ConstI(0)), Stmt::Loop { cap: 1, body }];
+    }
+
+    /// Number of pointers in this entry's audio table.
+    pub fn channel_count(&self) -> usize {
+        usize::from(self.input_channels) + usize::from(self.output_channels)
+    }
+
+    /// Slots used by one body in this entry's channel table, in ABI order.
+    pub(crate) fn used_channels(&self, body: &Block) -> Option<Vec<bool>> {
+        fn mark(b: &Block, ins: &mut [bool], outs: &mut [bool]) -> Option<()> {
+            for s in b {
+                match s {
+                    Stmt::Def(_, Op::In { ch, .. }) => *ins.get_mut(usize::from(*ch))? = true,
+                    Stmt::Out { ch, .. } => *outs.get_mut(usize::from(*ch))? = true,
+                    Stmt::If(_, t, e) => {
+                        mark(t, ins, outs)?;
+                        mark(e, ins, outs)?;
+                    }
+                    Stmt::Loop { body, .. } => mark(body, ins, outs)?,
+                    _ => {}
+                }
+            }
+            Some(())
+        }
+        let mut used = vec![false; self.channel_count()];
+        let (ins, outs) = used.split_at_mut(usize::from(self.input_channels));
+        mark(body, ins, outs)?;
+        Some(used)
+    }
+
     /// Registers the interpreter needs (vals + vars + frame, then the
     /// high words of every register when the program uses f64).
     pub fn scratch_words(&self) -> usize {
@@ -328,8 +477,9 @@ impl Program {
             let mut sum = 0u64;
             for s in b {
                 sum = sum.saturating_add(match s {
-                    Stmt::If(_, t, e) => 1 + walk(t, c, funcs).max(walk(e, c, funcs)),
-                    Stmt::Loop { cap, body } => (*cap as u64).saturating_mul(walk(body, c, funcs) + 2),
+                    Stmt::Mark(_) => 0,
+                    Stmt::If(_, t, e) => walk(t, c, funcs).max(walk(e, c, funcs)).saturating_add(1),
+                    Stmt::Loop { cap, body } => (*cap as u64).saturating_mul(walk(body, c, funcs).saturating_add(2)),
                     Stmt::CallHost { f, slices, .. } => call_cost(*f, slices, c),
                     Stmt::Call { f, args, .. } => funcs.get(*f as usize).map_or(u64::MAX / 4, |g| walk(&g.body, &const_ints(g), funcs).saturating_add(4 + args.len() as u64)),
                     _ => 1,
@@ -344,7 +494,7 @@ impl Program {
     /// only: the generated code's own work (what the per-element cap
     /// bounds; host components are bounded per call at run time).
     pub fn air_cost(&self) -> u64 {
-        let mut p = Program { funcs: self.funcs.clone(), ..Default::default() };
+        let mut p = Program { funcs: self.funcs.clone(), bufs: self.bufs.clone(), ..Default::default() };
         std::mem::swap(&mut p.body, &mut strip_calls(&self.body));
         p.cost()
     }
@@ -356,11 +506,13 @@ impl Program {
             let mut sum = 0u64;
             for s in b {
                 sum = sum.saturating_add(match s {
-                    Stmt::If(_, t, e) => 1 + walk(t, depth, c, funcs).max(walk(e, depth, c, funcs)),
+                    Stmt::Mark(_) => 0,
+                    // saturating from the true sums: a branch or body already at u64::MAX stays there
+                    Stmt::If(_, t, e) => walk(t, depth, c, funcs).max(walk(e, depth, c, funcs)).saturating_add(1),
                     Stmt::Loop { cap, body } => {
                         // The outermost loop is the per-frame loop: count one frame.
                         let reps = if depth == 0 { 1 } else { *cap as u64 };
-                        reps.saturating_mul(walk(body, depth + 1, c, funcs) + 2)
+                        reps.saturating_mul(walk(body, depth + 1, c, funcs).saturating_add(2))
                     }
                     Stmt::CallHost { f, slices, .. } => call_cost(*f, slices, c),
                     // A call costs its function's body (its loops at their
@@ -595,7 +747,8 @@ pub fn eval_wrap(x: u32, len: u32) -> u32 {
         x & (len - 1)
     } else {
         let r = (x as i32).wrapping_rem(len as i32);
-        (if r < 0 { r + len as i32 } else { r }) as u32
+        // the 32-bit add the backends emit (native.rs, wasm.rs wrap_rem): a len past i32::MAX wraps
+        (if r < 0 { r.wrapping_add(len as i32) } else { r }) as u32
     }
 }
 
@@ -737,57 +890,81 @@ pub fn bounds(p: &Program) -> Vec<Option<u32>> {
 /// The memory and I/O a call runs against. Every I/O slice holds at least
 /// `n` frames.
 #[relax_api(plain)]
-pub struct Io<'a> {
-    pub ins: [&'a [f32]; 2],
-    pub outs: [&'a mut [f32]; 2],
+#[derive(Default)]
+pub struct Io<'table, 'samples> {
+    pub ins: &'table [&'table [f32]],
+    pub outs: &'table mut [&'samples mut [f32]],
 }
 
 /// A host buffer as a run sees it. Several workers may use one buffer at
 /// once (each writing only its own elements), so the interpreter never makes
-/// a Rust reference over this memory: it reads and writes single words
+/// a Rust reference over this memory: it reads and writes single elements
 /// through relaxed atomics.
 #[relax_api(plain)]
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct RawBuf {
+    /// Points at the first element in an allocation of a whole number of words.
+    /// Element i starts at byte `i * elem.bytes()`, in native byte order.
     pub ptr: *mut u32,
-    /// Length in words.
+    /// Length in elements.
     pub len: usize,
     pub writable: bool,
+    pub elem: Elem,
 }
 
-// SAFETY: a RawBuf is only dereferenced word by word through atomics, at
+// SAFETY: a RawBuf is only dereferenced element by element through atomics, at
 // clamped indices below `len`, by the runs its owner hands it to.
 unsafe impl Send for RawBuf {}
 unsafe impl Sync for RawBuf {}
 
 impl RawBuf {
-    /// Word `at` (0 past the end).
+    /// Element `at`, zero-extended (U8/U16) or sign-extended (I16) to a word
+    /// (0 past the end).
     pub fn load_word(&self, at: usize) -> u32 {
         self.load(at)
     }
 
-    /// Writes word `at` (ignored past the end or when read-only).
+    /// Writes element `at`, keeping its low 8 or 16 bits for narrow elements
+    /// (ignored past the end or when read-only).
     pub fn store_word(&self, at: usize, x: u32) {
         self.store(at, x)
     }
 
     #[inline(always)]
     fn load(&self, at: usize) -> u32 {
+        use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering};
         if at >= self.len {
             return 0;
         }
-        // SAFETY: at < len, and the owner keeps ptr..ptr+len alive for the run.
-        unsafe { (*(self.ptr.add(at) as *const std::sync::atomic::AtomicU32)).load(std::sync::atomic::Ordering::Relaxed) }
+        // SAFETY: at < len; the owner keeps the word-aligned allocation alive.
+        // Only an atomic element access borrows the memory, never a word slice.
+        unsafe {
+            let ptr = self.ptr.cast::<u8>().add(at * self.elem.bytes());
+            match self.elem {
+                Elem::Word => (*ptr.cast::<AtomicU32>()).load(Ordering::Relaxed),
+                Elem::U8 => (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) as u32,
+                Elem::U16 => (*ptr.cast::<AtomicU16>()).load(Ordering::Relaxed) as u32,
+                Elem::I16 => (*ptr.cast::<AtomicU16>()).load(Ordering::Relaxed) as i16 as i32 as u32,
+            }
+        }
     }
 
     #[inline(always)]
     fn store(&self, at: usize, x: u32) {
+        use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering};
         if at >= self.len || !self.writable {
             return;
         }
         // SAFETY: as in `load`; the buffer was bound writable.
-        unsafe { (*(self.ptr.add(at) as *const std::sync::atomic::AtomicU32)).store(x, std::sync::atomic::Ordering::Relaxed) }
+        unsafe {
+            let ptr = self.ptr.cast::<u8>().add(at * self.elem.bytes());
+            match self.elem {
+                Elem::Word => (*ptr.cast::<AtomicU32>()).store(x, Ordering::Relaxed),
+                Elem::U8 => (*ptr.cast::<AtomicU8>()).store(x as u8, Ordering::Relaxed),
+                Elem::U16 | Elem::I16 => (*ptr.cast::<AtomicU16>()).store(x as u16, Ordering::Relaxed),
+            }
+        }
     }
 }
 
@@ -811,39 +988,64 @@ pub struct Mem<'a> {
     pub ctx: &'a mut [u32],
     pub state: &'a mut [u32],
     pub shared: Shared<'a>,
-    /// Host buffers (each at least one word long).
+    /// Host buffers (word allocations, with lengths in elements).
     pub bufs: &'a [RawBuf],
 }
 
 /// A buffer access: `base + off` computed without wrapping (64-bit), then
-/// clamped to the last word. The same in every backend.
+/// clamped to the last element. The same in every backend.
 #[inline(always)]
 pub fn buf_index(base: u32, off: Option<u32>, len: usize) -> usize {
     ((base as u64 + off.unwrap_or(0) as u64) as usize).min(len.saturating_sub(1))
 }
 
+/// The host side of a run's [`Stmt::Port`]s.
+pub trait Ports {
+    /// Port `port` called at `site` with `args` (32-bit words); writes its
+    /// results (32-bit words) into `rets`, which arrive zeroed.
+    fn call(&mut self, port: u16, site: u32, args: &[u32], rets: &mut [u32]);
+}
+
+/// The ports of a program that has none (every result 0).
+pub struct NoPorts;
+
+impl Ports for NoPorts {
+    fn call(&mut self, _port: u16, _site: u32, _args: &[u32], _rets: &mut [u32]) {}
+}
+
+/// The interpreter admitted this many loop heads; the next one would exceed the budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollLimitReached(pub u64);
+
+struct LoopPolls {
+    count: u64,
+    limit: Option<u64>,
+}
+
 enum Flow {
+    PollLimit,
     Next,
     Break(u32),
     Continue(u32),
 }
 
-struct Interp<'a, 'm, 'i> {
+struct Interp<'a, 'm, 'i, 's, 'p> {
     regs: &'a mut [u32],
     /// High words of the registers (empty unless the program uses f64).
     hi: &'a mut [u32],
     nvals: usize,
     frame: &'a mut [u32],
     mem: &'a mut Mem<'m>,
-    io: &'a mut Io<'i>,
+    io: &'a mut Io<'i, 's>,
     n: u32,
     /// The entry program's functions, and a register file for each (calls
     /// do not recurse: one at a time per function), taken while it runs.
     funcs: &'a [Program],
     func_regs: &'a mut Vec<(Vec<u32>, Vec<u32>)>,
+    ports: &'a mut (dyn Ports + 'p),
 }
 
-impl<'a, 'm, 'i> Interp<'a, 'm, 'i> {
+impl<'a, 'm, 'i, 's, 'p> Interp<'a, 'm, 'i, 's, 'p> {
     #[inline(always)]
     fn r(&self, v: Val) -> u64 {
         self.reg(v.0 as usize)
@@ -943,9 +1145,10 @@ impl<'a, 'm, 'i> Interp<'a, 'm, 'i> {
         }
     }
 
-    fn block(&mut self, b: &Block) -> Flow {
+    fn block<const COUNT: bool>(&mut self, b: &[Stmt], heads: &mut LoopPolls) -> Flow {
         for s in b {
             match s {
+                Stmt::Mark(_) => {}
                 Stmt::Def(v, op) => {
                     let x = self.eval(op);
                     self.set_reg(v.0 as usize, x);
@@ -978,7 +1181,7 @@ impl<'a, 'm, 'i> Interp<'a, 'm, 'i> {
                     *out += x;
                 }
                 Stmt::If(c, t, e) => {
-                    let flow = if self.r(*c) != 0 { self.block(t) } else { self.block(e) };
+                    let flow = if self.r(*c) != 0 { self.block::<COUNT>(t, heads) } else { self.block::<COUNT>(e, heads) };
                     if !matches!(flow, Flow::Next) {
                         return flow;
                     }
@@ -987,7 +1190,12 @@ impl<'a, 'm, 'i> Interp<'a, 'm, 'i> {
                     let mut k = 0;
                     while k < *cap {
                         k += 1;
-                        match self.block(body) {
+                        if COUNT {
+                            if heads.limit == Some(heads.count) { return Flow::PollLimit; }
+                            heads.count = heads.count.saturating_add(1);
+                        }
+                        match self.block::<COUNT>(body, heads) {
+                            Flow::PollLimit => return Flow::PollLimit,
                             Flow::Next | Flow::Continue(0) => {}
                             Flow::Break(0) => break,
                             Flow::Break(d) => return Flow::Break(d - 1),
@@ -996,7 +1204,11 @@ impl<'a, 'm, 'i> Interp<'a, 'm, 'i> {
                     }
                 }
                 Stmt::Break(d) => return Flow::Break(*d),
-                Stmt::Continue(d) => return Flow::Continue(*d),
+                Stmt::Continue(d) => {
+                    #[cfg(test)]
+                    tests::at_continue();
+                    return Flow::Continue(*d);
+                }
                 Stmt::Call { f, args, rets } => {
                     let Some(g) = self.funcs.get(*f as usize) else { continue };
                     let nregs = g.vals.len() + g.vars.len();
@@ -1015,8 +1227,8 @@ impl<'a, 'm, 'i> Interp<'a, 'm, 'i> {
                         }
                     }
                     let out: Vec<u64> = {
-                        let mut callee = Interp { regs: &mut regs, hi: &mut hi, nvals: g.vals.len(), frame: &mut *self.frame, mem: &mut *self.mem, io: &mut *self.io, n: self.n, funcs: self.funcs, func_regs: &mut *self.func_regs };
-                        callee.block(&g.body);
+                        let mut callee = Interp { regs: &mut regs, hi: &mut hi, nvals: g.vals.len(), frame: &mut *self.frame, mem: &mut *self.mem, io: &mut *self.io, n: self.n, funcs: self.funcs, func_regs: &mut *self.func_regs, ports: &mut *self.ports };
+                        if matches!(callee.block::<COUNT>(&g.body, heads), Flow::PollLimit) { return Flow::PollLimit; }
                         g.results.iter().map(|r| callee.r(*r)).collect()
                     };
                     self.func_regs[*f as usize] = (regs, hi);
@@ -1049,26 +1261,75 @@ impl<'a, 'm, 'i> Interp<'a, 'm, 'i> {
                         self.set_reg(v.0 as usize, out[k] as u64);
                     }
                 }
+                Stmt::Port { port, args, rets, site } => {
+                    let mut a = [0u32; PORT_MAX_ARGS];
+                    for (k, v) in args.iter().enumerate().take(PORT_MAX_ARGS) {
+                        a[k] = self.r(*v) as u32;
+                    }
+                    let mut out = [0u32; PORT_MAX_RETS];
+                    let nr = rets.len().min(PORT_MAX_RETS);
+                    self.ports.call(*port, *site, &a[..args.len().min(PORT_MAX_ARGS)], &mut out[..nr]);
+                    for (k, v) in rets.iter().enumerate().take(nr) {
+                        self.set_reg(v.0 as usize, out[k] as u64);
+                    }
+                }
             }
         }
         Flow::Next
     }
 }
 
+/// Most arguments and results of one port (a signature with more is
+/// refused by [`validate_ports`]).
+pub const PORT_MAX_ARGS: usize = 8;
+pub const PORT_MAX_RETS: usize = 4;
+
 /// Runs `p` for `n` frames. `scratch` holds `p.scratch_words()` words (the
 /// frame region is zeroed by the program's own initializers, never read
 /// before written).
 pub fn run(p: &Program, scratch: &mut [u32], mem: &mut Mem, io: &mut Io, n: u32) {
+    run_ports(p, scratch, mem, io, n, &mut NoPorts)
+}
+
+/// [`run`] with the program's [`Stmt::Port`]s bound to `ports`.
+pub fn run_ports(p: &Program, scratch: &mut [u32], mem: &mut Mem, io: &mut Io, n: u32, ports: &mut dyn Ports) {
+    let _ = run_inner::<false>(p, scratch, mem, io, n, ports, false, None);
+}
+
+/// Run a fold or init and return its executed loop heads. A controlled program
+/// has the outer escape loop installed by `poll_cancel_at_loops`.
+pub fn run_compile_time(p: &Program, scratch: &mut [u32], mem: &mut Mem, io: &mut Io, wrapped: bool, limit: Option<u64>) -> Result<u64, PollLimitReached> {
+    run_inner::<true>(p, scratch, mem, io, 1, &mut NoPorts, wrapped, limit)
+}
+
+fn run_inner<const COUNT: bool>(p: &Program, scratch: &mut [u32], mem: &mut Mem, io: &mut Io, n: u32, ports: &mut dyn Ports, wrapped: bool, limit: Option<u64>) -> Result<u64, PollLimitReached> {
     if n == 0 {
-        return;
+        return Ok(0);
     }
+    assert_eq!(io.ins.len(), usize::from(p.input_channels));
+    assert_eq!(io.outs.len(), usize::from(p.output_channels));
+    assert!(io.ins.iter().all(|s| s.len() >= n as usize) && io.outs.iter().all(|s| s.len() >= n as usize));
     let nregs = p.vals.len() + p.vars.len();
     let (regs, rest) = scratch.split_at_mut(nregs);
     let (frame, hi) = rest.split_at_mut(p.frame_words as usize);
     let hi = if p.uses_f64() { hi } else { &mut [] };
     let mut func_regs = vec![(Vec::new(), Vec::new()); p.funcs.len()];
-    let mut interp = Interp { regs, hi, nvals: p.vals.len(), frame, mem, io, n, funcs: &p.funcs, func_regs: &mut func_regs };
-    interp.block(&p.body);
+    let mut interp = Interp { regs, hi, nvals: p.vals.len(), frame, mem, io, n, funcs: &p.funcs, func_regs: &mut func_regs, ports };
+    let mut heads = LoopPolls { count: 0, limit };
+    let flow = if COUNT && wrapped {
+        // Enter the generated escape scope directly. Its entry check still runs.
+        // Only loop heads inside it (including the target of continue) are counted.
+        let Some((Stmt::Loop { cap: 1, body }, prefix)) = p.body.split_last() else {
+            unreachable!("controlled compile-time program has an escape loop")
+        };
+        match interp.block::<COUNT>(prefix, &mut heads) {
+            Flow::Next => interp.block::<COUNT>(body, &mut heads),
+            other => other,
+        }
+    } else {
+        interp.block::<COUNT>(&p.body, &mut heads)
+    };
+    if matches!(flow, Flow::PollLimit) { Err(PollLimitReached(heads.count)) } else { Ok(heads.count) }
 }
 
 // =========================================================================
@@ -1112,15 +1373,44 @@ impl Regions {
 /// always produces valid programs; this is the independent barrier in
 /// front of native code generation.
 pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
+    validate_ports(p, regions, &[])
+}
+
+/// [`validate`] for a front end whose programs may call `ports` (by index):
+/// every port statement names one, with its arity and 32-bit types.
+pub fn validate_ports(p: &Program, regions: &Regions, ports: &[PortSig]) -> Result<(), String> {
+    if p.bufs.len() > regions.bufs.len() {
+        return Err("element table names more host buffers than the regions have".into());
+    }
+    for sig in ports {
+        let wide = |t: &Ty| *t == Ty::F64;
+        if sig.params.len() > PORT_MAX_ARGS || sig.rets.len() > PORT_MAX_RETS || sig.params.iter().any(wide) || sig.rets.iter().any(wide) {
+            return Err(format!("port `{}`: at most {} 32-bit arguments and {} results", sig.name, PORT_MAX_ARGS, PORT_MAX_RETS));
+        }
+        let mut marked = std::collections::HashSet::new();
+        for b in sig.bufs {
+            if sig.params.get(b.param as usize) != Some(&Ty::I32) || !marked.insert(b.param) {
+                return Err(format!("port `{}`: buffer parameters must name distinct I32 parameters", sig.name));
+            }
+        }
+    }
     struct V<'a> {
         p: &'a Program,
         r: &'a Regions,
+        ports: &'a [PortSig],
         visible: Vec<bool>,
         ever: Vec<bool>,
         scope: Vec<u32>,
-        funcs: &'a [Program],
+        entry: &'a Program,
+        consts: Vec<Option<i32>>,
     }
     impl<'a> V<'a> {
+        fn elem(&self, k: u8) -> Elem {
+            self.entry.bufs.get(k as usize).copied().unwrap_or(Elem::Word)
+        }
+        fn narrow(&self, region: Region) -> bool {
+            matches!(region, Region::Buf(k) if self.elem(k) != Elem::Word)
+        }
         fn ty(&self, v: Val) -> Result<Ty, String> {
             self.p.vals.get(v.0 as usize).copied().ok_or_else(|| format!("{:?} out of range", v))
         }
@@ -1225,14 +1515,20 @@ pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
                 }
                 Op::Load { region, base, extent, off } => {
                     self.access(region, base, extent, off, false)?;
+                    if self.narrow(region) && t != I32 {
+                        return Err("a narrow buffer load must define an I32 value".into());
+                    }
                     if t == F64 {
                         return Err("memory words are 32-bit: an f64 is loaded as two words".into());
                     }
                     t
                 }
-                Op::In { idx, .. } => {
+                Op::In { ch, idx } => {
                     if !self.r.io {
                         return Err("audio input in a program without audio I/O".into());
+                    }
+                    if ch >= self.entry.input_channels {
+                        return Err(format!("input channel {ch} outside the program's {} inputs", self.entry.input_channels));
                     }
                     self.used(idx, Some(I32))?;
                     F32
@@ -1254,12 +1550,16 @@ pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
             let mark = self.scope.len();
             for s in b {
                 match s {
+                    Stmt::Mark(_) => {}
                     Stmt::Def(v, op) => {
                         self.ty(*v)?;
                         if self.ever[v.0 as usize] {
                             return Err(format!("{:?} defined twice", v));
                         }
                         self.op(*v, op)?;
+                        if let Op::ConstI(k) = op {
+                            self.consts[v.0 as usize] = Some(*k);
+                        }
                         self.ever[v.0 as usize] = true;
                         self.visible[v.0 as usize] = true;
                         self.scope.push(v.0);
@@ -1269,14 +1569,20 @@ pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
                         self.used(*v, Some(want))?;
                     }
                     Stmt::Store { region, base, extent, off, val } => {
+                        if self.narrow(*region) && self.used(*val, None)? != Ty::I32 {
+                            return Err("a narrow buffer store must use an I32 value".into());
+                        }
                         if self.used(*val, None)? == Ty::F64 {
                             return Err("memory words are 32-bit: an f64 is stored as two words".into());
                         }
                         self.access(*region, *base, *extent, *off, true)?;
                     }
-                    Stmt::Out { idx, val, .. } => {
+                    Stmt::Out { ch, idx, val } => {
                         if !self.r.io {
                             return Err("audio output in a program without audio I/O".into());
+                        }
+                        if *ch >= self.entry.output_channels {
+                            return Err(format!("output channel {ch} outside the program's {} outputs", self.entry.output_channels));
                         }
                         self.used(*idx, Some(Ty::I32))?;
                         self.used(*val, Some(Ty::F32))?;
@@ -1306,6 +1612,9 @@ pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
                             let Some(w) = self.r.bufs.get(x.buf as usize) else {
                                 return Err(format!("host call `{}`: no host buffer {}", h.name, x.buf));
                             };
+                            if self.elem(x.buf) != Elem::Word {
+                                return Err(format!("host call `{}`: narrow buffer {} is not word memory", h.name, x.buf));
+                            }
                             if sig.writable && !*w {
                                 return Err(format!("host call `{}` writes read-only buffer {}", h.name, x.buf));
                             }
@@ -1327,8 +1636,42 @@ pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
                             return Err("break/continue outside its loop".into());
                         }
                     }
+                    Stmt::Port { port, args, rets, .. } => {
+                        let Some(sig) = self.ports.get(*port as usize) else {
+                            return Err(format!("no port {}", port));
+                        };
+                        if args.len() != sig.params.len() || rets.len() != sig.rets.len() {
+                            return Err(format!("port `{}`: wrong arity", sig.name));
+                        }
+                        for (v, t) in args.iter().zip(sig.params) {
+                            self.used(*v, Some(*t))?;
+                        }
+                        for b in sig.bufs {
+                            let v = args[b.param as usize];
+                            let Some(k) = self.consts[v.0 as usize].filter(|k| *k >= 0 && (*k as usize) < self.r.bufs.len() && *k <= u8::MAX as i32) else {
+                                return Err(format!("port `{}`: buffer argument must be a ConstI naming an existing host buffer", sig.name));
+                            };
+                            if b.writes && !self.r.bufs[k as usize] {
+                                return Err(format!("port `{}` writes read-only buffer {}", sig.name, k));
+                            }
+                            if b.elem.is_some_and(|e| e != self.elem(k as u8)) {
+                                return Err(format!("port `{}`: buffer {} has the wrong element kind", sig.name, k));
+                            }
+                        }
+                        for (v, t) in rets.iter().zip(sig.rets) {
+                            if self.ty(*v)? != *t {
+                                return Err(format!("port `{}`: result {:?} is not {:?}", sig.name, v, t));
+                            }
+                            if self.ever[v.0 as usize] {
+                                return Err(format!("{:?} defined twice", v));
+                            }
+                            self.ever[v.0 as usize] = true;
+                            self.visible[v.0 as usize] = true;
+                            self.scope.push(v.0);
+                        }
+                    }
                     Stmt::Call { f, args, rets } => {
-                        let Some(g) = self.funcs.get(*f as usize) else {
+                        let Some(g) = self.entry.funcs.get(*f as usize) else {
                             return Err(format!("no function {}", f));
                         };
                         if args.len() != g.params.len() || rets.len() != g.results.len() {
@@ -1404,10 +1747,16 @@ pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
         return Err("functions call each other in a cycle".into());
     }
     for (k, g) in p.funcs.iter().enumerate() {
+        if g.channel_count() != 0 {
+            return Err(format!("function {} has its own audio channel table", k));
+        }
+        if !g.bufs.is_empty() {
+            return Err(format!("function {} has its own buffer element table", k));
+        }
         if !g.funcs.is_empty() {
             return Err(format!("function {} has functions of its own", k));
         }
-        let mut v = V { p: g, r: regions, visible: vec![false; g.vals.len()], ever: vec![false; g.vals.len()], scope: Vec::new(), funcs: &p.funcs };
+        let mut v = V { p: g, r: regions, ports, visible: vec![false; g.vals.len()], ever: vec![false; g.vals.len()], scope: Vec::new(), entry: p, consts: vec![None; g.vals.len()] };
         for pv in &g.params {
             if pv.0 as usize >= g.vals.len() || v.ever[pv.0 as usize] {
                 return Err(format!("function {}: bad parameter {:?}", k, pv));
@@ -1422,7 +1771,7 @@ pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
             .iter()
             .flat_map(|s| match s {
                 Stmt::Def(d, _) => vec![d.0],
-                Stmt::Call { rets, .. } | Stmt::CallHost { rets, .. } => rets.iter().map(|r| r.0).collect(),
+                Stmt::Call { rets, .. } | Stmt::CallHost { rets, .. } | Stmt::Port { rets, .. } => rets.iter().map(|r| r.0).collect(),
                 _ => vec![],
             })
             .chain(g.params.iter().map(|x| x.0))
@@ -1431,7 +1780,7 @@ pub fn validate(p: &Program, regions: &Regions) -> Result<(), String> {
             return Err(format!("function {}: result {:?} is not defined at its top level", k, r));
         }
     }
-    let mut v = V { p, r: regions, visible: vec![false; p.vals.len()], ever: vec![false; p.vals.len()], scope: Vec::new(), funcs: &p.funcs };
+    let mut v = V { p, r: regions, ports, visible: vec![false; p.vals.len()], ever: vec![false; p.vals.len()], scope: Vec::new(), entry: p, consts: vec![None; p.vals.len()] };
     // The top block's values stay visible to the end; nothing follows it.
     v.block(&p.body, 0)
 }
@@ -1496,6 +1845,91 @@ pub fn op_ty(p: &Program, op: &Op) -> Option<Ty> {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, sync::mpsc, time::Duration};
+
+    // An interlock on the compiling thread only, at an executed source continue.
+    thread_local! {
+        static CONTINUE: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn at_continue() {
+        CONTINUE.with(|gate| {
+            if let Some((started, resume)) = &*gate.borrow() {
+                started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).expect("constant ran past its cancellation poll");
+            }
+        });
+    }
+
+    #[test]
+    fn compile_time_counts_executed_loop_heads() {
+        use super::{run_compile_time, Elem, Io, Mem, Program, RawBuf, Shared, Stmt};
+        let inner = Stmt::Loop { cap: 2, body: vec![Stmt::Continue(0), Stmt::Break(0)] };
+        let mut program = Program { body: vec![Stmt::Loop { cap: 3, body: vec![inner] }], ..Default::default() };
+        let word = std::sync::atomic::AtomicU32::new(0);
+        let buf = RawBuf { ptr: word.as_ptr(), len: 1, writable: false, elem: Elem::Word };
+        let run = |p: &Program, wrapped| {
+            let mut mem = Mem { ctx: &mut [], state: &mut [], shared: Shared::Write(&mut []), bufs: std::slice::from_ref(&buf) };
+            run_compile_time(p, &mut vec![0; p.scratch_words()], &mut mem, &mut Io::default(), wrapped, None).unwrap()
+        };
+        assert_eq!(run(&program, false), 9, "three outer heads and two inner heads per outer iteration");
+        program.poll_cancel_at_loops();
+        assert_eq!(run(&program, true), 9, "the wrapper and entry poll add no heads");
+        word.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(run(&program, true), 0, "entry cancellation reaches no loop head");
+    }
+
+    #[test]
+    fn cancellation_discards_a_running_constant() {
+        use crate::{lower, parse};
+        use std::sync::{Arc, atomic::{AtomicU32, AtomicUsize, Ordering}};
+
+        let helper = "fn slow() {
+            var x = 0.0
+            for i in 0..1000000000 {
+                for j in 0..1024 {
+                    if i > 0 && j % 2 == 1 { continue }
+                    x += 0.25
+                }
+            }
+            x
+        }";
+        for caller in [
+            "let value = slow() fn voice() { value }",
+            "fn voice() { let obj = {value: slow()} obj.value }",
+            "rate(slow()) fn voice() { 0 }",
+        ] {
+            let src = format!("{helper} {caller}");
+            let tokens = parse::lex(&src).unwrap();
+            let items = parse::Parser::new(&tokens).items().unwrap();
+            let control = Arc::new(AtomicU32::new(0));
+            let worker_control = control.clone();
+            let executions = Arc::new(AtomicUsize::new(0));
+            let worker_count = executions.clone();
+            let (entered, started) = mpsc::channel();
+            let (resume, released) = mpsc::channel();
+            let (done, result) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                CONTINUE.with(|gate| *gate.borrow_mut() = Some((entered, released)));
+                let compiled = lower::lower_with_rate(&items, src.len() + 1, &|_| None,
+                    lower::RateOverride::default(), lower::CompileTime { word: Some(&worker_control), executions: Some(&worker_count), ..Default::default() });
+                done.send(compiled.err()).unwrap();
+            });
+            // The first continue is in the second outer iteration, after the inner loop has run in full.
+            started.recv_timeout(Duration::from_secs(5)).expect("constant never entered its inner loop");
+            let inside = executions.load(Ordering::Relaxed);
+            control.store(1, Ordering::Relaxed);
+            resume.send(()).unwrap();
+            drop(resume);
+            let error = result.recv_timeout(Duration::from_secs(2)).expect("constant did not stop after cancellation")
+                .expect("a partially folded value escaped into a compiled program");
+            assert!(error.is_cancelled(), "{caller}: expected cancellation, got {error}");
+            worker.join().unwrap();
+            assert_eq!(inside, 1, "{caller}: the running fold held the prepare counter");
+            assert_eq!(executions.load(Ordering::Relaxed), 0, "{caller}: the cancelled fold released it");
+        }
+    }
+
     #[test]
     fn magic_division_is_exact() {
         let mut r = 0x9E37_79B9_7F4A_7C15u64;
@@ -1547,7 +1981,7 @@ pub fn inline_calls(p: &Program) -> Program {
     if p.funcs.is_empty() {
         return p.clone();
     }
-    let mut out = Program { vals: p.vals.clone(), vars: p.vars.clone(), frame_words: p.frame_words, ..Default::default() };
+    let mut out = Program { vals: p.vals.clone(), vars: p.vars.clone(), frame_words: p.frame_words, bufs: p.bufs.clone(), input_channels: p.input_channels, output_channels: p.output_channels, ..Default::default() };
     let mut vmap: Vec<Val> = (0..p.vals.len() as u32).map(Val).collect();
     let rmap: Vec<Var> = (0..p.vars.len() as u32).map(Var).collect();
     out.body = inline_block(&p.body, &mut out, &p.funcs, &mut vmap, &rmap);
@@ -1595,6 +2029,7 @@ fn inline_block(b: &Block, out: &mut Program, funcs: &[Program], vmap: &mut Vec<
 fn map_stmt(s: &Stmt, out: &mut Program, funcs: &[Program], vmap: &mut Vec<Val>, rmap: &[Var]) -> Stmt {
     let v = |x: &Val, vmap: &Vec<Val>| vmap[x.0 as usize];
     match s {
+        Stmt::Mark(n) => Stmt::Mark(*n),
         Stmt::Def(d, op) => Stmt::Def(v(d, vmap), map_op(op, vmap, rmap)),
         Stmt::Set(r, x) => Stmt::Set(rmap[r.0 as usize], v(x, vmap)),
         Stmt::Store { region, base, extent, off, val } => Stmt::Store { region: *region, base: *base, extent: *extent, off: off.map(|o| v(&o, vmap)), val: v(val, vmap) },
@@ -1612,6 +2047,7 @@ fn map_stmt(s: &Stmt, out: &mut Program, funcs: &[Program], vmap: &mut Vec<Val>,
             slices: slices.iter().map(|x| SliceArg { buf: x.buf, off: v(&x.off, vmap), len: v(&x.len, vmap) }).collect(),
             rets: rets.iter().map(|r| v(r, vmap)).collect(),
         },
+        Stmt::Port { port, args, rets, site } => Stmt::Port { port: *port, args: args.iter().map(|a| v(a, vmap)).collect(), rets: rets.iter().map(|r| v(r, vmap)).collect(), site: *site },
         Stmt::Call { .. } => unreachable!("inlined by inline_block"),
     }
 }
@@ -1641,14 +2077,23 @@ pub fn map_op(op: &Op, vmap: &[Val], rmap: &[Var]) -> Op {
 // words are the same on both.
 // ---------------------------------------------------------------------------
 
-/// `p` as words ([`from_words`] reads them back).
+/// `p` as words ([`from_words`] reads them back), without debug marks.
 pub fn to_words(p: &Program) -> Vec<u32> {
     let mut w = Vec::new();
     put_program(&mut w, p);
+    // Only the entry owns this optional extension; old encodings stay identical.
+    if !p.bufs.is_empty() {
+        w.push(p.bufs.len() as u32);
+        w.extend(p.bufs.iter().map(|e| *e as u32));
+    }
     w
 }
 
 fn put_program(w: &mut Vec<u32>, p: &Program) {
+    // A tagged prefix distinguishes counted audio from the original kernel word format.
+    if p.input_channels != 0 || p.output_channels != 0 {
+        w.extend([u32::MAX, u32::from(p.input_channels), u32::from(p.output_channels)]);
+    }
     w.push(p.vals.len() as u32);
     w.extend(p.vals.iter().map(|t| *t as u32));
     w.push(p.vars.len() as u32);
@@ -1688,9 +2133,11 @@ fn region_word(r: Region) -> u32 {
 }
 
 fn put_block(w: &mut Vec<u32>, b: &Block) {
+    let count = w.len();
     w.push(b.len() as u32);
     for s in b {
         match s {
+            Stmt::Mark(_) => w[count] -= 1,
             Stmt::Def(v, op) => {
                 w.extend([0, v.0]);
                 put_op(w, op);
@@ -1727,6 +2174,11 @@ fn put_block(w: &mut Vec<u32>, b: &Block) {
                 put_vals(w, args);
                 put_vals(w, rets);
             }
+            Stmt::Port { port, args, rets, site } => {
+                w.extend([10, *port as u32, *site]);
+                put_vals(w, args);
+                put_vals(w, rets);
+            }
         }
     }
 }
@@ -1759,7 +2211,19 @@ fn put_op(w: &mut Vec<u32>, op: &Op) {
 /// The program [`to_words`] wrote; None when the words are not one.
 pub fn from_words(words: &[u32]) -> Option<Program> {
     let mut r = Words { w: words, at: 0 };
-    let p = r.program(0)?;
+    let mut p = r.program(0)?;
+    if r.at < words.len() {
+        let n = r.len()?;
+        for _ in 0..n {
+            p.bufs.push(match r.next()? {
+                0 => Elem::Word,
+                1 => Elem::U8,
+                2 => Elem::U16,
+                3 => Elem::I16,
+                _ => return None,
+            });
+        }
+    }
     (r.at == words.len()).then_some(p)
 }
 
@@ -1836,6 +2300,12 @@ impl Words<'_> {
         if depth > 2 {
             return None;
         }
+        let (input_channels, output_channels) = if self.w.get(self.at) == Some(&u32::MAX) {
+            self.at += 1;
+            (u16::try_from(self.next()?).ok()?, u16::try_from(self.next()?).ok()?)
+        } else {
+            (0, 0)
+        };
         let vals = self.tys()?;
         let vars = self.tys()?;
         let frame_words = self.next()?;
@@ -1844,7 +2314,7 @@ impl Words<'_> {
         let n = self.len()?;
         let funcs = (0..n).map(|_| self.program(depth + 1)).collect::<Option<Vec<_>>>()?;
         let body = self.block(0)?;
-        Some(Program { vals, vars, body, frame_words, params, results, funcs })
+        Some(Program { vals, vars, body, frame_words, params, results, funcs, bufs: Vec::new(), input_channels, output_channels })
     }
     fn block(&mut self, depth: u32) -> Option<Block> {
         if depth > 256 {
@@ -1864,7 +2334,7 @@ impl Words<'_> {
                     let off = self.opt()?;
                     Stmt::Store { region, base, extent, off, val: self.val()? }
                 }
-                3 => Stmt::Out { ch: self.small(255)?, idx: self.val()?, val: self.val()? },
+                3 => Stmt::Out { ch: u16::try_from(self.next()?).ok()?, idx: self.val()?, val: self.val()? },
                 4 => {
                     let c = self.val()?;
                     let t = self.block(depth + 1)?;
@@ -1887,6 +2357,12 @@ impl Words<'_> {
                     let f = self.next()? as u16;
                     let args = self.vals()?;
                     Stmt::Call { f, args, rets: self.vals()? }
+                }
+                10 => {
+                    let port = u16::try_from(self.next()?).ok()?;
+                    let site = self.next()?;
+                    let args = self.vals()?;
+                    Stmt::Port { port, args, rets: self.vals()?, site }
                 }
                 _ => return None,
             });
@@ -1915,7 +2391,7 @@ impl Words<'_> {
                 let (region, base, extent) = (self.region()?, self.next()?, self.next()?);
                 Op::Load { region, base, extent, off: self.opt()? }
             }
-            14 => Op::In { ch: self.small(255)?, idx: self.val()? },
+            14 => Op::In { ch: u16::try_from(self.next()?).ok()?, idx: self.val()? },
             15 => Op::FrameCount,
             16 => Op::BufLen(self.small(255)?),
             _ => return None,

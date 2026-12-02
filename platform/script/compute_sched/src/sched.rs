@@ -10,9 +10,9 @@
 //! let pool = cx.task_pool();
 //! let (p1, p2) = (pool.clone(), pool.clone());
 //! let exec = FnExecutor::new(
-//!     pool.heavy_workers(),
-//!     move |task| p1.submit_internal(Lane::Heavy, move || task()).is_ok(),
-//!     move |n, f| p2.fan_out(Lane::Heavy, n, |w| f(w)),
+//!     pool.worker_count(),
+//!     move |task| p1.submit_internal(Class::Background, move || task()).is_ok(),
+//!     move |n, f| p2.fan_out(n, |w| f(w)),
 //! );
 //! let sched = Scheduler::new(Arc::new(exec), SchedulerConfig::default());
 //! ```
@@ -168,6 +168,11 @@ pub struct ThreadExecutor {
 
 impl ThreadExecutor {
     pub fn new(workers: usize) -> ThreadExecutor {
+        ThreadExecutor::with_thread_start(workers, || {})
+    }
+
+    /// [`Self::new`], each worker calling `start` first (a background pool lowers its class).
+    pub fn with_thread_start(workers: usize, start: fn()) -> ThreadExecutor {
         let inner = Arc::new(TeInner {
             state: Mutex::new(TeState { tasks: VecDeque::with_capacity(256), open: [None; BATCHES], used: [false; BATCHES], helpers: [0; BATCHES], shutdown: false }),
             work: Condvar::new(),
@@ -177,15 +182,26 @@ impl ThreadExecutor {
         });
         for k in 0..workers {
             let inner = inner.clone();
-            let _ = std::thread::Builder::new().name(format!("kernel-worker-{}", k)).spawn(move || worker(&inner));
+            let _ = std::thread::Builder::new().name(format!("kernel-worker-{}", k)).spawn(move || {
+                start();
+                worker(&inner)
+            });
         }
         ThreadExecutor { inner }
     }
 
-    /// The process-wide pool for [`crate::kernel::Call::run_parallel`]:
-    /// the machine's parallelism less one (the caller works too).
+    /// The process-wide pool for [`crate::kernel::Call::run_parallel`]: a long-lived pool's cores
+    /// less one (the caller works too), the machine's unless its run was given fewer
+    /// ([`makepad_cpu_budget::pool_cores`]), as the platform's app pool sizes.
     pub fn shared() -> &'static ThreadExecutor {
-        SHARED.get_or_init(|| ThreadExecutor::new(std::thread::available_parallelism().map_or(3, |n| n.get()).saturating_sub(1).max(1)))
+        SHARED.get_or_init(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            let cores = makepad_cpu_budget::pool_cores() as usize;
+            // (a page's workers: its parallelism unknown to std, as before)
+            #[cfg(target_arch = "wasm32")]
+            let cores = std::thread::available_parallelism().map_or(3, |n| n.get());
+            ThreadExecutor::new(cores.saturating_sub(1).max(1))
+        })
     }
 
     /// The app that used the process-wide pool ends while its process goes on (an app domain
@@ -878,7 +894,11 @@ impl Drop for Scheduler {
             for slot in q.drain(..) {
                 *lock(&slot.ticket) = None;
                 *lock(&slot.result) = Some(Err(JobError::Closed));
+                // under the job lock `wait` checks the state under, as a finished job's: else
+                // the wakeup can fall between a waiter's check and its wait
+                let job = lock(&slot.job);
                 slot.state.store(DONE, Ordering::Release);
+                drop(job);
                 slot.done.notify_all();
             }
         }

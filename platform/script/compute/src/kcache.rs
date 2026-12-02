@@ -24,15 +24,16 @@ pub struct Hook {
 static HOOK: OnceLock<Hook> = OnceLock::new();
 
 /// Installs the store (once per process); false when one is installed already.
+#[relax_api::relax_api(loader = "the loader installs the kernel cache: JIT code has no use for it")]
 pub fn install(hook: Hook) -> bool {
     HOOK.set(hook).is_ok()
 }
 
-/// `MAKEPAD_RUN_KERNEL_CACHE=verify`: every kernel found in the store is also compiled and the two
+/// `RELAX_KERNEL_CACHE=verify`: every kernel found in the store is also compiled and the two
 /// machine codes compared (they must be the same bytes; the process ends on a difference).
 pub(crate) fn verify() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("MAKEPAD_RUN_KERNEL_CACHE").is_ok_and(|v| v == "verify"))
+    *V.get_or_init(|| std::env::var("RELAX_KERNEL_CACHE").is_ok_and(|v| v == "verify"))
 }
 
 pub(crate) fn same(back_end: &str, stored: &[u8], fresh: &[u8]) {
@@ -107,7 +108,7 @@ pub(crate) fn key(back_end: &str, p: &Program, writable: u64) -> Option<u128> {
         h.bytes(t.as_bytes());
         h.bytes(&[0]);
     }
-    h.bytes(&[o.no_avx as u8, o.no_bmi2 as u8, o.no_bitops as u8, o.memconst as u8]);
+    h.bytes(&[o.no_avx as u8, o.no_bmi2 as u8, o.no_bitops as u8]);
     h.bytes(&cpu_features().to_le_bytes());
     // (Debug of the program is a plain tree of vectors: deterministic)
     let _ = write!(h, "{:?}", p);
@@ -176,6 +177,7 @@ static HOST_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// Tests: stored code is re-targeted at `addr` (0: the real trampoline), as when the loader
 /// is mapped elsewhere in the next run.
 #[doc(hidden)]
+#[relax_api::relax_api(loader = "a test hook of the loader's kernel cache: JIT code has no use for it")]
 pub fn override_host_addr(addr: u64) {
     HOST_OVERRIDE.store(addr, std::sync::atomic::Ordering::Relaxed);
 }

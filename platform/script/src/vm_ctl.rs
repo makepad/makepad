@@ -12,8 +12,8 @@
 //!
 //! Natively each is `#[inline]` and the mode is a constant at every call, so a call costs what
 //! the method it replaces did.
-use makepad_relax_api::relax_api;
-use makepad_relax::relax;
+use relax_api::relax_api;
+use relax_attr::relax;
 
 use crate::function::NativeId;
 use crate::heap::*;
@@ -31,7 +31,7 @@ use crate::vm_api::ScriptTextOut;
 use std::rc::Rc;
 
 /// The VM's parts as borrows (see [`ScriptVmBase::parts`]).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptVmParts<'a> {
     pub heap: &'a ScriptHeap,
@@ -43,7 +43,7 @@ pub struct ScriptVmParts<'a> {
 
 /// [`ScriptVmParts`] with the heap mutable: a heap call that reports at the thread's trap
 /// borrows both at once.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptVmPartsMut<'a> {
     pub heap: &'a mut ScriptHeap,
@@ -75,6 +75,14 @@ pub const STAT_HAS_CAPTURED_ERRORS: u32 = 12;
 pub const STAT_HAS_LET_HOOK: u32 = 13;
 /// Whether a capture is on (`take_errors` has a list to take).
 pub const STAT_CAPTURING: u32 = 14;
+/// Whether the current thread's sliced run yielded ([`crate::vm::ScriptRunBudget::slice`]).
+pub const STAT_RUN_YIELDED: u32 = 15;
+/// Whether a native running now may pause its thread: it was called by the outermost run.
+pub const STAT_CAN_PAUSE: u32 = 16;
+/// Number of native callback records on the selected thread.
+pub const STAT_NATIVE_CONTINUATIONS: u32 = 17;
+/// Script runs entered under a waiting native with a slice budget, over this VM's lifetime.
+pub const STAT_NESTED_SCRIPT_RUNS: u32 = 18;
 
 // ---- vm_ctl
 
@@ -86,9 +94,9 @@ pub const CTL_GC_IF_NEEDED: u32 = 3;
 pub const CTL_SET_RELOAD: u32 = 4;
 pub const CTL_SET_KEEP_NUMBERS: u32 = 5;
 pub const CTL_SET_SILENCE_ERRORS: u32 = 6;
-/// `a`: the limit to run under (already narrowed by the caller).
+/// `a`: the requested limit, then the applied limit. `b`: previous allowance if `value` is true.
 pub const CTL_LIMIT_SET: u32 = 7;
-/// `a`: the remaining allowance before (`u64::MAX`: none), `b`: the limit that was applied.
+/// `a`: previous allowance (`u64::MAX`: none unless `value` is true), `b`: applied limit.
 pub const CTL_LIMIT_END: u32 = 8;
 pub const CTL_SET_CURRENT_THREAD: u32 = 9;
 pub const CTL_SELECT_FIRST_UNPAUSED_THREAD: u32 = 10;
@@ -122,8 +130,12 @@ pub const CTL_STRING_UNPIN: u32 = 22;
 pub const CTL_NATIVE_STRING_PREFLIGHT: u32 = 23;
 /// `text`: a host native's text, stored (charged on its real length under a budget) into `value`.
 pub const CTL_STORE_NATIVE_STRING: u32 = 24;
+/// Install an interrupt counter if absent. Returns 1 if installed, with its thread in `a`.
+pub(crate) const CTL_INTERRUPT_SAMPLING_BEGIN: u32 = 25;
+/// Remove the counter installed by [`CTL_INTERRUPT_SAMPLING_BEGIN`] on thread `a`.
+pub(crate) const CTL_INTERRUPT_SAMPLING_END: u32 = 26;
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptCtlReq<'a> {
     pub op: u32,
@@ -187,10 +199,12 @@ pub const ERR_PUSH_DIAGNOSTIC: u32 = 10;
 /// `size: [1, 2, 3]` for a vec3): into the active capture (once), where a host refuses the
 /// evaluation on it; logged once per site when nothing captures; counted like ERR_PUSH_DIAGNOSTIC.
 pub const ERR_PUSH_DIAGNOSTIC_ERROR: u32 = 11;
+/// Drains the parser's warnings captured since [`ERR_CAPTURE`] into `push`.
+pub const ERR_TAKE_WARNINGS: u32 = 12;
 
 pub type ScriptErrorPush = unsafe extern "C-unwind" fn(*mut u8, *const ScriptErrorRecord);
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptErrorsReq<'a> {
     pub op: u32,
@@ -212,7 +226,8 @@ impl<'a> ScriptErrorsReq<'a> {
 
 // ---- vm_body
 
-/// `body`, `text`: the file the body's messages name.
+/// `body`, `text`: the file the body's messages name; `value` (a number): the column of
+/// that file its first line starts at (0: a line of its own).
 pub const BODY_SET_SHOWN: u32 = 0;
 /// `body`, `scope`: brings every name of the object into the body's scope.
 pub const BODY_USE_ALL: u32 = 1;
@@ -224,7 +239,7 @@ pub const BODY_VALIDATE: u32 = 3;
 /// `body`, `scope`, `rooted`: the body's initial scope becomes `scope`, a GC root or not.
 pub const BODY_SET_SCOPE: u32 = 4;
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptBodyReq<'a> {
     pub op: u32,
@@ -234,7 +249,7 @@ pub struct ScriptBodyReq<'a> {
     pub text: &'a str,
     pub module: ScriptModView<'a>,
     pub rooted: bool,
-    /// out
+    /// out; in for BODY_SET_SHOWN (its first line's column)
     pub value: ScriptValue,
 }
 
@@ -276,7 +291,7 @@ pub const REG_SHADER_FN_NAMESPACE: u32 = 12;
 
 /// A native as `{data, call, drop}`: what the four native kinds share. Made by
 /// `into_raw`, which gives up the native's ownership; the op rebuilds the kind it registers.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ScriptNativeRaw {
@@ -294,7 +309,7 @@ impl ScriptNativeRaw {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptRegReq<'a> {
     pub kind: u32,
@@ -335,11 +350,53 @@ impl<'a> ScriptRegReq<'a> {
     }
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptVmBase {
+    #[inline]
+    pub(crate) fn enter_instruction_limit(&mut self, limit: u64, real: bool) -> (Option<u64>, u64) {
+        let thread = self.threads.cur();
+        let previous = thread.instruction_limit_remaining;
+        // Only real limits narrow each other. A sampling-only resume keeps its saved phase
+        // unless it resumes inside a real allowance.
+        let applied = match thread.real_instruction_remaining() {
+            Some(outer) if real => outer.min(limit),
+            Some(outer) => outer,
+            None => limit,
+        };
+        thread.instruction_limit_remaining = Some(applied);
+        if real {
+            thread.instruction_limit_depth += 1;
+            self.last_limit_exit_remaining = applied;
+        }
+        (previous, applied)
+    }
+
+    #[inline]
+    pub(crate) fn leave_instruction_limit(&mut self, previous: Option<u64>, applied: u64, real: bool) -> u64 {
+        let thread = self.threads.cur();
+        let remaining = thread.instruction_limit_remaining.unwrap_or(applied);
+        // A sampling counter is a phase and can wrap; real allowances only count down to zero.
+        let consumed = if thread.instruction_limit_depth == 0 {
+            applied.wrapping_sub(remaining)
+        } else {
+            applied.saturating_sub(remaining)
+        };
+        if real {
+            thread.instruction_limit_depth -= 1;
+        }
+        thread.instruction_limit_remaining = previous.map(|outer| {
+            if thread.instruction_limit_depth == 0 {
+                outer.wrapping_sub(consumed)
+            } else {
+                outer.saturating_sub(consumed)
+            }
+        });
+        consumed
+    }
+
     /// The heap, the code, the current thread and its trap.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn parts(&self) -> ScriptVmParts<'_> {
         let thread = self.threads.cur_ref();
         ScriptVmParts { heap: &self.heap, code: &self.code, thread, trap: &thread.trap, pod: &self.code.builtins.pod }
@@ -347,7 +404,7 @@ impl ScriptVmBase {
 
     /// [`Self::parts`] with the heap mutable.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn parts_mut(&mut self) -> ScriptVmPartsMut<'_> {
         let thread = self.threads.cur_ref();
         ScriptVmPartsMut { heap: &mut self.heap, code: &self.code, thread, trap: &thread.trap, pod: &self.code.builtins.pod }
@@ -355,12 +412,12 @@ impl ScriptVmBase {
 
     /// Reads a number of the VM by `req.op` (STAT_*).
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn vm_stat(&self, req: &mut ScriptCtlReq) -> u64 {
         match req.op {
             STAT_RELOAD => self.is_reload as u64,
             STAT_KEEP_NUMBERS => self.keep_numbers as u64,
-            STAT_LAST_LIMIT_CONSUMED => self.last_limit_consumed as u64,
+            STAT_LAST_LIMIT_CONSUMED => self.last_limit_consumed,
             STAT_CURRENT_THREAD => self.threads.current() as u64,
             STAT_THREAD_COUNT => self.threads.len() as u64,
             STAT_THREAD_ID => self.threads.cur_ref().thread_id().0 as u64,
@@ -369,7 +426,11 @@ impl ScriptVmBase {
                 let ip = self.threads.cur_ref().trap.ip;
                 ((ip.body as u64) << 32) | ip.index as u64
             }
-            STAT_LIMIT_REMAINING => self.threads.cur_ref().instruction_limit_remaining.map_or(u64::MAX, |n| n as u64),
+            STAT_LIMIT_REMAINING => {
+                let thread = self.threads.cur_ref();
+                let paused = thread.paused_instruction_limit.and_then(|(remaining, real)| real.then_some(remaining));
+                thread.real_instruction_remaining().unwrap_or(u64::MAX).min(paused.unwrap_or(u64::MAX))
+            }
             STAT_HANDLE_TYPE => self.code.native.borrow().handle_type.get(&LiveId(req.a)).unwrap().0 as u64,
             STAT_BODY_COUNT => self.code.bodies.borrow().len() as u64,
             STAT_RUN_BUDGET => match self.run_budget {
@@ -382,13 +443,17 @@ impl ScriptVmBase {
             STAT_HAS_CAPTURED_ERRORS => self.captured_errors.as_ref().is_some_and(|e| !e.is_empty()) as u64,
             STAT_HAS_LET_HOOK => self.let_hook.is_some() as u64,
             STAT_CAPTURING => self.captured_errors.is_some() as u64,
+            STAT_RUN_YIELDED => self.threads.cur_ref().yielded as u64,
+            STAT_CAN_PAUSE => (self.run_depth == 1 && self.native_invocation != Some(crate::vm::NativeInvocation::Synchronous)) as u64,
+            STAT_NESTED_SCRIPT_RUNS => self.nested_script_runs,
+            STAT_NATIVE_CONTINUATIONS => self.threads.cur_ref().native_conts.len() as u64,
             op => panic!("vm_stat: unknown op {op}"),
         }
     }
 
     /// Sets a number of the VM or acts on it by `req.op` (CTL_*).
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn vm_ctl(&mut self, req: &mut ScriptCtlReq) -> u64 {
         match req.op {
             CTL_GC => {
@@ -418,23 +483,29 @@ impl ScriptVmBase {
             }
             CTL_SET_SILENCE_ERRORS => std::mem::replace(&mut self.silence_errors, req.a != 0) as u64,
             CTL_LIMIT_SET => {
-                self.threads.cur().instruction_limit_remaining = Some(req.a as usize);
-                // If the limited code runs no script at all, exit_remaining is never written:
-                // seed it so consumed reads 0 in that case.
-                self.last_limit_exit_remaining = req.a as usize;
+                let (previous, applied) = self.enter_instruction_limit(req.a, true);
+                req.a = applied;
+                req.b = previous.unwrap_or(u64::MAX);
+                req.value = previous.is_some().into();
                 0
             }
             CTL_LIMIT_END => {
-                let (previous, applied) = (if req.a == u64::MAX { None } else { Some(req.a as usize) }, req.b as usize);
-                // Record what the call actually charged: hosts running several calls against ONE
-                // cumulative budget (a game tick where on_tick + timers + touch events share a
-                // pool) read it back via last_limit_consumed and shrink the next call's limit
-                // accordingly. A completed run wipes the thread's remaining to None (Return/Bail
-                // in handle_trap_on), which stashes it in last_limit_exit_remaining.
-                let remaining_now = self.threads.cur_ref().instruction_limit_remaining.unwrap_or(self.last_limit_exit_remaining);
-                self.last_limit_consumed = applied.saturating_sub(remaining_now);
-                if !self.threads.cur_ref().is_paused() {
-                    self.threads.cur().instruction_limit_remaining = previous;
+                let previous = (req.a != u64::MAX || req.value == TRUE).then_some(req.a);
+                self.last_limit_consumed = self.leave_instruction_limit(previous, req.b, true);
+                0
+            }
+            CTL_INTERRUPT_SAMPLING_BEGIN => {
+                req.a = self.threads.current() as u64;
+                let counter = &mut self.threads.cur().instruction_limit_remaining;
+                if counter.is_some() { return 0; }
+                // At a billion instructions per second u64::MAX lasts over 580 years.
+                // The counter can wrap in sampling mode. Only a real limit can exhaust it.
+                *counter = Some(u64::MAX);
+                1
+            }
+            CTL_INTERRUPT_SAMPLING_END => {
+                if let Some(thread) = self.threads.get_mut(req.a as usize) {
+                    thread.instruction_limit_remaining = None;
                 }
                 0
             }
@@ -463,9 +534,13 @@ impl ScriptVmBase {
             CTL_ALLOC_END => {
                 // Parser/native work can be the last action in the limited code, with no
                 // following opcode for run_core's poll. Surface that pending refusal here too.
-                if let Some(message) = self.heap.take_allocation_error() {
-                    let _ = script_err_limit!(self.threads.cur_ref().trap, "{}", message);
-                    self.drain_errors();
+                match self.heap.take_allocation_error() {
+                    Some(AllocationError::Memory) => {} // Only an active interpreter can have a pending memory bail.
+                    Some(AllocationError::Limit(message)) => {
+                        let _ = script_err_limit!(self.threads.cur_ref().trap, "{}", message);
+                        self.drain_errors();
+                    }
+                    None => {}
                 }
                 let previous = self.alloc_budgets.pop().flatten();
                 let report = self.heap.end_allocation_budget(previous);
@@ -551,7 +626,7 @@ impl ScriptVmBase {
     }
 
     /// Captures, takes, drains and formats errors by `req.op` (ERR_*).
-    #[relax_api]
+    #[relax_api(run)]
     pub fn vm_errors(&mut self, req: &mut ScriptErrorsReq) {
         match req.op {
             ERR_PUSH_CAPTURED => {
@@ -571,7 +646,15 @@ impl ScriptVmBase {
                     trap.push_err(ScriptValue::script_err_type_mismatch(trap.ip), req.text, file!(), line!());
                 }
             }
-            ERR_CAPTURE => self.captured_errors = Some(Vec::new()),
+            ERR_CAPTURE => {
+                self.captured_errors = Some(Vec::new());
+                self.captured_warnings.clear();
+            }
+            ERR_TAKE_WARNINGS => {
+                for record in std::mem::take(&mut self.captured_warnings) {
+                    unsafe { (req.push)(req.ctx, &record) };
+                }
+            }
             ERR_CAPTURE_NESTED => {
                 let prev = self.captured_errors.replace(Vec::new());
                 self.captured_stash.push(prev);
@@ -637,11 +720,11 @@ impl ScriptVmBase {
     }
 
     /// Acts on the body table by `req.op` (BODY_*).
-    #[relax_api]
+    #[relax_api(run)]
     pub fn vm_body(&mut self, req: &mut ScriptBodyReq) -> bool {
         match req.op {
             BODY_SET_SHOWN => {
-                self.set_body_shown(req.body, req.text);
+                self.set_body_shown(req.body, req.text, req.value.as_number().unwrap_or(0.0) as u32);
                 true
             }
             BODY_USE_ALL => {
@@ -675,7 +758,7 @@ impl ScriptVmBase {
 
     /// Registers natives, handle types, globals and hooks by `req.kind` (REG_*). The answer is
     /// the kind's: a number for the kinds that make one, else 0.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn vm_register(&mut self, req: &ScriptRegReq) -> u64 {
         // SAFETY (all `from_raw`): the request's native was made by `into_raw` of the kind
         // registered and its ownership passes to the table.

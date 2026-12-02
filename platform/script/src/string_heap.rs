@@ -1,10 +1,31 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::array::*;
 use crate::heap::*;
+use crate::pod::ScriptPodVec;
 use crate::string::*;
 use crate::value::*;
 use crate::vm_api::ScriptTextOut;
 use std::fmt::{self, Write};
+
+const MAX_ARRAY_TEXT_DEPTH: usize = 8;
+const ARRAY_SEPARATOR: &str = ", ";
+const ELIDED_ARRAY: &str = "[...]";
+
+#[derive(Default)]
+struct TextLength(usize);
+
+impl Write for TextLength {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = self.0.saturating_add(text.len());
+        Ok(())
+    }
+}
+
+impl ScriptStringSink for TextLength {
+    fn is_full(&self) -> bool {
+        self.0 == usize::MAX
+    }
+}
 
 /// A sink used while the VM converts values into strings.
 ///
@@ -47,8 +68,10 @@ impl ScriptStringSink for crate::vm_api::ScriptTextOut<'_> {
 enum ScriptStringLimitHit {
     /// The per-string ceiling (`ScriptHeap::set_max_string_bytes`).
     String,
-    /// The remaining allocation budget, or the allocator itself.
+    /// The remaining logical allocation budget.
     Heap,
+    /// The requested backing storage cannot be reserved.
+    Memory,
 }
 
 /// A string builder that records a limit hit without allocating beyond its
@@ -91,7 +114,7 @@ impl ScriptStringBuffer {
             return Err(fmt::Error);
         }
         let Some(next_len) = self.value.len().checked_add(additional_bytes) else {
-            self.hit = Some(ScriptStringLimitHit::Heap);
+            self.hit = Some(ScriptStringLimitHit::Memory);
             return Err(fmt::Error);
         };
         if self
@@ -109,7 +132,7 @@ impl ScriptStringBuffer {
             return Err(fmt::Error);
         }
         if self.value.try_reserve(additional_bytes).is_err() {
-            self.hit = Some(ScriptStringLimitHit::Heap);
+            self.hit = Some(ScriptStringLimitHit::Memory);
             return Err(fmt::Error);
         }
         Ok(())
@@ -142,7 +165,7 @@ pub const STR_CAST: u32 = 2;
 pub const STR_LEN: u32 = 3;
 
 /// What str_read answers (by its mode).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct StrRead {
@@ -152,7 +175,7 @@ pub struct StrRead {
     pub found: bool,
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptHeap {
     // Strings
 
@@ -209,6 +232,10 @@ impl ScriptHeap {
         cb(self, &mut out);
         let (out, hit) = out.into_parts();
         match hit {
+            Some(ScriptStringLimitHit::Memory) => {
+                self.refuse_memory("out of memory while building a bounded string", crate::trap::NoTrap);
+                NIL
+            }
             Some(ScriptStringLimitHit::String) => {
                 self.note_string_limit_exceeded(out.len(), OPERATION);
                 NIL
@@ -233,6 +260,9 @@ impl ScriptHeap {
         let r = cb(self, &mut out);
         let (out, hit) = out.into_parts();
         match hit {
+            Some(ScriptStringLimitHit::Memory) => {
+                self.refuse_memory("out of memory while building a temporary bounded string", crate::trap::NoTrap);
+            }
             Some(ScriptStringLimitHit::String) => {
                 self.note_string_limit_exceeded(out.len(), OPERATION);
             }
@@ -255,9 +285,15 @@ impl ScriptHeap {
         ScriptStringBuffer::new(out, self.max_string_bytes, max_heap_bytes)
     }
 
-    fn recycle_string(&mut self, mut out: String) {
+    /// Keep a spent buffer for reuse. The pool is only a cache: when it
+    /// cannot grow, the buffer is dropped instead.
+    pub(crate) fn recycle_string(&mut self, mut out: String) {
         out.clear();
-        self.strings_reuse.push(out);
+        if self.strings_reuse.len() < self.strings_reuse.capacity()
+            || (!self.memory_refusal_pending() && self.strings_reuse.try_reserve(1).is_ok())
+        {
+            self.strings_reuse.push(out);
+        }
     }
 
     pub fn string_mut_self_with<R, F: FnOnce(&mut Self, &str) -> R>(
@@ -311,7 +347,7 @@ impl ScriptHeap {
     /// false when it is no heap string); STR_INTERN the value an existing string `text` has
     /// (`value`, `found` false when none); STR_CAST writes `value` as text into `out`; STR_LEN the
     /// length of `value` as text (`len`).
-    #[relax_api]
+    #[relax_api(run)]
     pub fn str_read(&self, mode: u32, value: ScriptValue, text: &str, out: &mut ScriptTextOut) -> StrRead {
         let mut r = StrRead { value: NIL, ptr: std::ptr::null(), len: 0, found: false };
         match mode {
@@ -343,11 +379,9 @@ impl ScriptHeap {
                 } else if let Some(value) = value.as_string() {
                     self.string(value).len()
                 } else {
-                    // Non-string casts are all small, fixed-shape values. Formatting one
-                    // here cannot scale with script-controlled container contents.
-                    let mut out = String::new();
+                    let mut out = TextLength::default();
                     self.cast_to_string(value, &mut out);
-                    out.len()
+                    out.0
                 };
             }
         }
@@ -361,7 +395,7 @@ impl ScriptHeap {
         self.charge_allocation(len, operation)
     }
 
-    #[relax_api]
+    #[relax_api(run)]
     pub fn new_string_from_str(&mut self, value: &str) -> ScriptValue {
         if self.exceeds_string_limit(value.len()) {
             self.note_string_limit_exceeded(value.len(), "creating a string");
@@ -376,7 +410,12 @@ impl ScriptHeap {
         if !self.charge_string_payload(value.len(), "creating a string") {
             return NIL;
         }
-        self.store_unique_string(value.to_owned()).into()
+        let mut owned = String::new();
+        if !self.reserve_for("out of memory while creating a string", crate::trap::NoTrap, |_| owned.try_reserve_exact(value.len())) {
+            return NIL;
+        }
+        owned.push_str(value);
+        self.store_unique_string(owned)
     }
 
     pub fn temp_string_with<R, F: FnOnce(&mut Self, &mut String) -> R>(&mut self, cb: F) -> R {
@@ -386,8 +425,7 @@ impl ScriptHeap {
             String::new()
         };
         let r = cb(self, &mut out);
-        out.clear();
-        self.strings_reuse.push(out);
+        self.recycle_string(out);
         r
     }
 
@@ -467,8 +505,7 @@ impl ScriptHeap {
         }
         let result = cb(self, &mut out);
         debug_assert!(out.len() <= max_len);
-        out.clear();
-        self.strings_reuse.push(out);
+        self.recycle_string(out);
         Some(result)
     }
 
@@ -493,10 +530,10 @@ impl ScriptHeap {
             String::new()
         };
         out.clear();
-        // The budget check bounds `len`, making this reserve safe even for a
-        // hostile sparse/overflow-derived input length.
-        if out.capacity() < len {
-            out.reserve_exact(len);
+        if !self.reserve_for("out of memory while concatenating strings", crate::trap::NoTrap,
+            |_| out.try_reserve_exact(len))
+        {
+            return NIL;
         }
         self.cast_to_string(a, &mut out);
         self.cast_to_string(b, &mut out);
@@ -505,22 +542,20 @@ impl ScriptHeap {
 
     /// Takes an owned String and either interns it, reuses an existing interned value, or stores it as a new string.
     /// The String is consumed and may be returned to the reuse pool.
-    pub fn intern_or_store_string(&mut self, mut out: String) -> ScriptValue {
+    pub fn intern_or_store_string(&mut self, out: String) -> ScriptValue {
         if self.exceeds_string_limit(out.len()) {
             self.note_string_limit_exceeded(out.len(), "storing a string");
             return NIL;
         }
         if let Some(v) = ScriptValue::from_inline_string(&out) {
-            out.clear();
-            self.strings_reuse.push(out);
+            self.recycle_string(out);
             return v;
         }
 
         // check intern table
-        if let Some(index) = self.string_intern.get(&out) {
-            out.clear();
-            self.strings_reuse.push(out);
-            return (*index).into();
+        if let Some(index) = self.string_intern.get(&out).copied() {
+            self.recycle_string(out);
+            return index.into();
         }
 
         if !self.charge_string_payload(out.len(), "interning a string") {
@@ -528,7 +563,7 @@ impl ScriptHeap {
             // untrusted execution must release its transient allocation.
             return NIL;
         }
-        self.store_unique_string(out).into()
+        self.store_unique_string(out)
     }
 
     #[inline]
@@ -547,25 +582,33 @@ impl ScriptHeap {
     /// intern hits are still handled because concat preflights before it has
     /// materialized the bytes. The per-string ceiling is checked on the exact
     /// length here because preflights only know an upper bound.
-    fn intern_or_store_string_charged(&mut self, mut out: String) -> ScriptValue {
+    fn intern_or_store_string_charged(&mut self, out: String) -> ScriptValue {
         if self.exceeds_string_limit(out.len()) {
             self.note_string_limit_exceeded(out.len(), "storing a string");
             return NIL;
         }
         if let Some(v) = ScriptValue::from_inline_string(&out) {
-            out.clear();
-            self.strings_reuse.push(out);
+            self.recycle_string(out);
             return v;
         }
-        if let Some(index) = self.string_intern.get(&out) {
-            out.clear();
-            self.strings_reuse.push(out);
-            return (*index).into();
+        if let Some(index) = self.string_intern.get(&out).copied() {
+            self.recycle_string(out);
+            return index.into();
         }
-        self.store_unique_string(out).into()
+        self.store_unique_string(out)
     }
 
-    fn store_unique_string(&mut self, out: String) -> ScriptString {
+    /// NIL when the table or its intern entry cannot be reserved (the
+    /// refusal is recorded); the buffer is then released.
+    fn store_unique_string(&mut self, out: String) -> ScriptValue {
+        let reserved = if self.strings_free.is_empty() {
+            self.reserve_string_slot()
+        } else {
+            self.reserve_string_intern()
+        };
+        if !reserved {
+            return NIL;
+        }
         // fetch a free string
         if let Some(str) = self.strings_free.pop() {
             // str already has the correct generation from gc.rs sweep
@@ -575,7 +618,7 @@ impl ScriptHeap {
                 string: out.clone(),
             });
             self.string_intern.insert(out, str);
-            str
+            str.into()
         } else {
             let out = ScriptRcString::new(out);
             let (index, generation) = self.strings.push(Some(ScriptStringData {
@@ -584,7 +627,7 @@ impl ScriptHeap {
             }));
             let ret = ScriptString::new(index, generation);
             self.string_intern.insert(out, ret);
-            ret
+            ret.into()
         }
     }
 
@@ -703,7 +746,20 @@ impl ScriptHeap {
         return arr;
     }
 
+    /// Writes `v` as text. An array writes its elements in brackets; one that
+    /// contains itself, or sits deeper than `MAX_ARRAY_TEXT_DEPTH`, writes `[...]`.
     pub fn cast_to_string<S: ScriptStringSink>(&self, v: ScriptValue, out: &mut S) {
+        self.write_value_text(v, out, &mut [ScriptArray::default(); MAX_ARRAY_TEXT_DEPTH], 0);
+    }
+
+    // `path[..depth]` holds the arrays being written around `v`.
+    fn write_value_text<S: ScriptStringSink>(
+        &self,
+        v: ScriptValue,
+        out: &mut S,
+        path: &mut [ScriptArray; MAX_ARRAY_TEXT_DEPTH],
+        depth: usize,
+    ) {
         if v.as_inline_string(|s| out.append_str(s)).is_some() {
             return;
         }
@@ -763,6 +819,46 @@ impl ScriptHeap {
             write!(out, "[Error:{}]", v).ok();
             return;
         }
+        // Heap data is read through the heap's ops (pod_data, arr_view), never
+        // its fields: a JIT-compiled caller monomorphises this writer.
+        if let Some(pod) = v.as_pod() {
+            let (ty, words) = self.pod_data(pod);
+            if let Some(
+                vec @ (ScriptPodVec::Vec2f | ScriptPodVec::Vec3f | ScriptPodVec::Vec4f),
+            ) = ty.ty().as_vec()
+            {
+                let dims = vec.dims();
+                write!(out, "vec{dims}(").ok();
+                for (i, word) in words[..dims].iter().enumerate() {
+                    if i != 0 {
+                        out.append_str(", ");
+                    }
+                    write!(out, "{}", f32::from_bits(*word)).ok();
+                }
+                out.append_char(')');
+                return;
+            }
+        }
+        if let Some(array) = v.as_array() {
+            if depth == MAX_ARRAY_TEXT_DEPTH || path[..depth].contains(&array) {
+                out.append_str(ELIDED_ARRAY);
+                return;
+            }
+            path[depth] = array;
+            out.append_char('[');
+            let view = self.arr_view(array);
+            for i in 0..view.len_all() {
+                if out.is_full() {
+                    return;
+                }
+                if i != 0 {
+                    out.append_str(ARRAY_SEPARATOR);
+                }
+                self.write_value_text(view.index(i).unwrap_or(NIL), out, path, depth + 1);
+            }
+            out.append_char(']');
+            return;
+        }
         write!(out, "[Unknown]").ok();
     }
 }
@@ -785,9 +881,8 @@ mod tests {
             assert!(out.len() <= 5);
         });
         assert!(value.is_nil());
-        assert!(heap
-            .take_allocation_error()
-            .is_some_and(|error| error.contains("script string allocation limit exceeded")));
+        assert!(matches!(heap.take_allocation_error(),
+            Some(AllocationError::Limit(error)) if error.contains("script string allocation limit exceeded")));
         assert!(heap.take_string_limit_exceeded());
         assert!(heap.take_allocation_error().is_none());
 
@@ -811,9 +906,8 @@ mod tests {
         });
         assert!(value.is_nil());
         assert!(!heap.take_string_limit_exceeded());
-        assert!(heap
-            .take_allocation_error()
-            .is_some_and(|error| error.contains("script heap allocation limit exceeded")));
+        assert!(matches!(heap.take_allocation_error(),
+            Some(AllocationError::Limit(error)) if error.contains("script heap allocation limit exceeded")));
         assert!(heap.take_heap_limit_exceeded());
         assert!(heap.take_allocation_error().is_none());
     }

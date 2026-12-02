@@ -23,7 +23,7 @@ impl<'a> ScriptVm<'a> {
             .new_with_proto_checked(proto, self.bx.threads.cur().trap.pass());
         // the construction site: cascade view / doc lookup key
         self.bx.heap.set_made_at(me, ip);
-        self.bx.threads.cur().mes.push(ScriptMe::Object(me));
+        self.bx.threads.cur().push_me(ScriptMe::Object(me));
         self.bx.threads.cur().trap.goto_next();
     }
 
@@ -35,6 +35,7 @@ impl<'a> ScriptVm<'a> {
             self.bx
                 .heap
                 .proto_field_from_value(object, field, self.bx.threads.cur().trap.pass());
+        if self.bx.heap.allocation_error_pending { return NIL; }
         if value.is_nil() || value.is_err() {
             self.bx.threads.cur().trap.err_take();
             if let Some(field_id) = field.as_id() {
@@ -64,6 +65,7 @@ impl<'a> ScriptVm<'a> {
         } else {
             NIL
         };
+        if self.bx.heap.allocation_error_pending { return; }
         self.bx.threads.cur().push_stack_unchecked(proto);
         self.bx.threads.cur().trap.goto_next();
     }
@@ -82,6 +84,7 @@ impl<'a> ScriptVm<'a> {
                 object.value_type()
             )
         };
+        if self.bx.heap.allocation_error_pending { return; }
         self.bx.threads.cur().push_stack_unchecked(proto);
         self.bx.threads.cur().trap.goto_next();
     }
@@ -93,12 +96,9 @@ impl<'a> ScriptVm<'a> {
         if let Some(me) = self.bx.threads.cur_ref().mes.last() {
             if let ScriptMe::Object(me_obj) = me {
                 let me_obj = *me_obj;
-                if field.is_string_like() {
-                    self.bx.heap.set_string_keys(me_obj);
-                }
                 self.bx
                     .heap
-                    .set_value_slot(me_obj, field, object, self.bx.threads.cur().trap.pass());
+                    .set_inherit_slot(me_obj, field, object, self.bx.threads.cur().trap.pass());
             }
         }
         self.bx.threads.cur().push_stack_unchecked(NIL);
@@ -167,12 +167,9 @@ impl<'a> ScriptVm<'a> {
         let field = self.bx.threads.cur().pop_stack_value();
         let object = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
         if let Some(obj) = object.as_object() {
-            if field.is_string_like() {
-                self.bx.heap.set_string_keys(obj);
-            }
             self.bx
                 .heap
-                .set_value_slot(obj, field, built_object, self.bx.threads.cur().trap.pass());
+                .set_inherit_slot(obj, field, built_object, self.bx.threads.cur().trap.pass());
         }
         self.bx.threads.cur().push_stack_unchecked(NIL);
         self.bx.threads.cur().trap.goto_next();
@@ -259,7 +256,7 @@ impl<'a> ScriptVm<'a> {
         let ip = self.bx.threads.cur_ref().trap.ip;
         let me = self.bx.heap.new_object();
         self.bx.heap.set_made_at(me, ip);
-        self.bx.threads.cur().mes.push(ScriptMe::Object(me));
+        self.bx.threads.cur().push_me(ScriptMe::Object(me));
         self.bx.threads.cur().trap.goto_next();
     }
 
@@ -274,7 +271,7 @@ impl<'a> ScriptVm<'a> {
 
     pub(crate) fn handle_begin_array(&mut self) {
         let me = self.bx.heap.new_array();
-        self.bx.threads.cur().mes.push(ScriptMe::Array(me));
+        self.bx.threads.cur().push_me(ScriptMe::Array(me));
         self.bx.threads.cur().trap.goto_next();
     }
 
@@ -298,26 +295,20 @@ impl<'a> ScriptVm<'a> {
                 if obj == self.bx.heap.modules {
                     self.expand_all_lazy();
                 }
-                let mut items = Vec::new();
                 let obj_data = &self.bx.heap.objects[obj];
-                for (k, v) in obj_data.map.iter() {
-                    items.push((*k, v.value));
-                }
-                for item in &obj_data.vec {
-                    items.push((item.key, item.value));
-                }
-                for (k, v) in items {
-                    if let Some(id) = k.as_id() {
-                        // A module's private keys (`__forms`, `__tag`) are its own:
-                        // a glob never brings them into a file's scope.
-                        let mut head = [0u8; 2];
-                        if LiveId::lut_name_copy(id, &mut head) == 2 && head == *b"__" {
-                            continue;
-                        }
-                        self.bx
-                            .threads
-                            .cur()
-                            .def_scope_value(&mut self.bx.heap, id, v);
+                let mut items: Vec<(LiveId, ScriptValue)> = Vec::with_capacity(obj_data.map.len() + obj_data.vec.len());
+                let named = obj_data.map.iter().map(|(k, v)| (*k, v.value)).chain(obj_data.vec.iter().map(|item| (item.key, item.value)));
+                items.extend(named.filter_map(|(k, v)| Some((k.as_id()?, v))));
+                // A module's private keys (`__forms`, `__tag`) are its own: a glob never brings
+                // them into a file's scope.
+                items.retain(|(id, _)| !self.bx.heap.is_private_name(*id));
+                self.bx.threads.cur().def_scope_values(&mut self.bx.heap, &items);
+                if obj != self.bx.heap.modules && !self.bx.heap.allocation_error_pending {
+                    let scope = *self.bx.threads.cur().scopes.last().unwrap();
+                    self.bx.heap.objects[scope].tag.set_globs();
+                    let sources = self.bx.heap.glob_sources.entry(scope).or_default();
+                    if !sources.contains(&obj) {
+                        sources.push(obj);
                     }
                 }
             } else {
@@ -346,6 +337,11 @@ impl<'a> ScriptVm<'a> {
     pub(crate) fn handle_field(&mut self, opargs: OpcodeArgs) {
         let field = self.bx.threads.cur().pop_stack_value();
         let object = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        if object.is_reported_err() {
+            self.bx.threads.cur().push_stack_unchecked(object);
+            self.bx.threads.cur().trap.goto_next();
+            return;
+        }
         if opargs.without_flags() == OpcodeArgs::OPTIONAL_FIELD {
             // `a.b ?? d`: absent reads as nil, quietly.
             let value = if let Some(obj) = object.as_object() {
@@ -364,7 +360,9 @@ impl<'a> ScriptVm<'a> {
                 let type_index = object.value_type().to_redux();
                 let getter = self.bx.code.native.borrow().getters[type_index.to_index()].view();
                 // SAFETY: as in the plain read below
-                unsafe { getter.call(self, object, field) }
+                let value = self.drive_native(object, move |vm| unsafe { getter.call(vm, object, field) });
+                self.sample_budget_now();
+                value
             };
             let value = if value.is_err() { NIL } else { value };
             self.bx.threads.cur().push_stack_unchecked(value);
@@ -403,7 +401,8 @@ impl<'a> ScriptVm<'a> {
             // Get the getter pointer and drop the borrow before calling
             let getter = self.bx.code.native.borrow().getters[type_index.to_index()].view();
             // SAFETY: The getter pointer is valid as long as native getters aren't removed during execution
-            let ret = unsafe { getter.call(self, object, field) };
+            let ret = self.drive_native(object, move |vm| unsafe { getter.call(vm, object, field) });
+            self.sample_budget_now();
             self.bx.threads.cur().push_stack_unchecked(ret);
         }
         self.bx.threads.cur().trap.goto_next();
@@ -412,7 +411,9 @@ impl<'a> ScriptVm<'a> {
     pub(crate) fn handle_field_nil(&mut self) {
         let field = self.bx.threads.cur().pop_stack_value();
         let object = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-        if let Some(obj) = object.as_object() {
+        if object.is_reported_err() {
+            self.bx.threads.cur().push_stack_unchecked(object);
+        } else if let Some(obj) = object.as_object() {
             let mut value = self
                 .bx
                 .heap
@@ -470,11 +471,14 @@ impl<'a> ScriptVm<'a> {
     pub(crate) fn handle_proto_field(&mut self) {
         let field = self.bx.threads.cur().pop_stack_value();
         let object = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
-        if let Some(obj) = object.as_object() {
+        if object.is_reported_err() {
+            self.bx.threads.cur().push_stack_unchecked(object);
+        } else if let Some(obj) = object.as_object() {
             let value =
                 self.bx
                     .heap
                     .proto_field_from_value(obj, field, self.bx.threads.cur().trap.pass());
+            if self.bx.heap.allocation_error_pending { return; }
             if value.is_nil() || value.is_err() {
                 self.bx.threads.cur().trap.err_take();
                 if let Some(field_id) = field.as_id() {
@@ -483,6 +487,7 @@ impl<'a> ScriptVm<'a> {
                         field_id,
                         self.bx.threads.cur().trap.pass(),
                     );
+                    if self.bx.heap.allocation_error_pending { return; }
                     self.bx.threads.cur().push_stack_unchecked(value);
                 } else {
                     let value = script_err_not_found!(
@@ -541,6 +546,7 @@ impl<'a> ScriptVm<'a> {
                         self.bx
                             .heap
                             .vec_push(obj, NIL, v, self.bx.threads.cur().trap.pass());
+                        if self.bx.heap.allocation_error_pending { return; }
                     }
                 }
             }
@@ -571,6 +577,7 @@ impl<'a> ScriptVm<'a> {
                             kv.value,
                             self.bx.threads.cur().trap.pass(),
                         );
+                        if self.bx.heap.allocation_error_pending { return; }
                     }
                 } else if let Some(source_arr) = source.as_array() {
                     let len = self.bx.heap.array_len(source_arr);
@@ -583,6 +590,7 @@ impl<'a> ScriptVm<'a> {
                         self.bx
                             .heap
                             .unnamed_fn_arg(args, v, self.bx.threads.cur().trap.pass());
+                        if self.bx.heap.allocation_error_pending { return; }
                     }
                 }
             }
@@ -593,7 +601,7 @@ impl<'a> ScriptVm<'a> {
                 );
             }
         }
-        self.bx.threads.cur().trap.goto_next();
+        if !self.bx.heap.allocation_error_pending { self.bx.threads.cur().trap.goto_next(); }
     }
 
     /// Validate an array/pod index before touching storage, so rejected reads
@@ -628,6 +636,11 @@ impl<'a> ScriptVm<'a> {
     pub(crate) fn handle_array_index(&mut self, opargs: OpcodeArgs) {
         let index = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
         let object = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
+        if object.is_reported_err() {
+            self.bx.threads.cur().push_stack_unchecked(object);
+            self.bx.threads.cur().trap.goto_next();
+            return;
+        }
         if opargs.without_flags() == OpcodeArgs::OPTIONAL_FIELD {
             // `a[i] ?? d`: out of range, not an index, or nothing to index
             // reads as nil, quietly.
@@ -933,7 +946,9 @@ impl<'a> ScriptVm<'a> {
         let index = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
         let source = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
 
-        let value = if let Some(arr) = source.as_array() {
+        let value = if source.is_reported_err() {
+            source
+        } else if let Some(arr) = source.as_array() {
             let Some(idx) = self.checked_array_index(index) else {
                 return;
             };
@@ -976,7 +991,9 @@ impl<'a> ScriptVm<'a> {
         let source = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
 
         // Extract value from source array at index (nil-safe)
-        let value = if let Some(arr) = source.as_array() {
+        let value = if source.is_reported_err() {
+            source
+        } else if let Some(arr) = source.as_array() {
             let result = self
                 .bx
                 .heap
@@ -1024,7 +1041,9 @@ impl<'a> ScriptVm<'a> {
         let source = self.bx.threads.cur().pop_stack_resolved(&self.bx.heap);
 
         // Extract value from source object using id as key (nil-safe)
-        let value = if let Some(obj) = source.as_object() {
+        let value = if source.is_reported_err() {
+            source
+        } else if let Some(obj) = source.as_object() {
             let result = self.bx.heap.value(obj, id, NoTrap);
             if result.is_err() {
                 self.bx.threads.cur().trap.err_take();

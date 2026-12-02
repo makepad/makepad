@@ -2,7 +2,7 @@
 //!
 //! Collections stay with the compiler that allocated them. A view borrows
 //! only for the call; an owned reference retains and releases in this crate.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::kernel::{Kernel, KernelBody, Layout, LayoutField};
 use crate::{Backend, ShaderError};
@@ -41,6 +41,7 @@ pub struct LayoutView<'a> {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ErrorView<'a> {
+    pub kind: crate::ShaderErrorKind,
     pub start: usize,
     pub end: usize,
     pub message: &'a str,
@@ -74,6 +75,30 @@ impl KernelRef {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         std::ptr::eq(&**self, &**other)
+    }
+}
+
+#[relax_api]
+impl KernelRef {
+    /// How many words [`KernelRef::air_words`] writes.
+    pub fn air_word_count(&self) -> usize {
+        crate::ir::to_words(&crate::ir::flat(self.0.program())).len()
+    }
+
+    /// The kernel's program with its calls inlined, as [`crate::ir::from_words`] reads it: a host
+    /// that compiles this kernel into a program of its own takes it from here.
+    pub fn air_words(&self, out: &mut [u32]) {
+        out.copy_from_slice(&crate::ir::to_words(&crate::ir::flat(self.0.program())));
+    }
+
+    /// How many words of read-only tables the kernel keeps.
+    pub fn shared_word_count(&self) -> usize {
+        self.0.shared_words()
+    }
+
+    /// The kernel's read-only tables (its `Region::Shared`).
+    pub fn shared_copy(&self, out: &mut [u32]) {
+        out.copy_from_slice(self.0.shared_table());
     }
 }
 
@@ -176,6 +201,7 @@ pub struct LiftedView<'a> {
 #[derive(Clone, Copy)]
 pub struct CompilationView<'a> {
     pub kernel: Option<&'a KernelRef>,
+    pub trace: Option<&'a crate::lower::trace::KernelTrace>,
     pub errors: &'a [ErrorView<'a>],
     /// Per error, its document place (kernels compiled from Splash values).
     pub places: &'a [ErrorPlaceView<'a>],
@@ -215,6 +241,8 @@ pub(crate) struct CompileData {
     constants: Vec<String>,
     /// A lifted compile's parameters made from document numbers.
     lifted: Vec<(String, f32)>,
+    /// A traced lowering's result.
+    trace: Option<crate::lower::trace::KernelTrace>,
     #[cfg(feature = "vm")]
     object: Option<crate::object::ObjectData>,
     views: std::sync::OnceLock<Views>,
@@ -246,6 +274,7 @@ impl CompileData {
             fn_places: Vec::new(),
             constants: Vec::new(),
             lifted: Vec::new(),
+            trace: None,
             #[cfg(feature = "vm")]
             object: None,
             views: std::sync::OnceLock::new(),
@@ -262,7 +291,7 @@ impl CompileData {
                 #[cfg(feature = "vm")]
                 let count_records: Vec<Vec<&'static str>> = self.object.iter().flat_map(|o| o.counts.iter()).map(|c| c.records.iter().map(|r| forever(r.as_str())).collect()).collect();
                 Views {
-                    errors: self.errors.iter().map(|e| ErrorView { start: e.start, end: e.end, message: forever(e.message.as_str()) }).collect(),
+                    errors: self.errors.iter().map(|e| ErrorView { kind: e.kind, start: e.start, end: e.end, message: forever(e.message.as_str()) }).collect(),
                     places: (0..self.errors.len())
                         .map(|k| match self.places.get(k) {
                             Some(Some((message, file, line, col))) => ErrorPlaceView { file: forever(file.as_str()), line: *line, col: *col, message: forever(message.as_str()) },
@@ -297,6 +326,7 @@ impl KernelCompilation {
         let views = data.views();
         CompilationView {
             kernel: data.kernel.as_ref(),
+            trace: data.trace.as_ref(),
             errors: &views.errors,
             places: &views.places,
             fn_places: &views.fn_places,
@@ -318,6 +348,11 @@ impl KernelCompilation {
     /// its own until dropped).
     pub fn take_kernel(&mut self) -> Option<KernelRef> {
         self.view().kernel.cloned()
+    }
+
+    /// A traced lowering's result (another reference to it).
+    pub fn take_trace(&mut self) -> Option<crate::lower::trace::KernelTrace> {
+        self.view().trace.cloned()
     }
 
     pub fn error_count(&self) -> usize {
@@ -427,6 +462,7 @@ pub struct VmKernelView<'a> {
     pub entry: crate::vm_kernel::Entry,
     pub entry_fn: makepad_script::ScriptObject,
     pub math: crate::kernel::MathMode,
+    pub whole_ranges: bool,
     pub uses: &'a [&'a str],
     pub bind_names: &'a [&'a str],
     pub bind_fns: &'a [makepad_script::ScriptObject],
@@ -444,6 +480,12 @@ pub enum CompileReq<'a> {
     /// returns, and only the originating compiler's callback dereferences it
     /// (it must accept every source byte offset).
     Source { src: &'a str, layouts: &'a [LayoutView<'a>], backend: Backend, modules: &'a [crate::module::Module<'a>], live: LiveFilter },
+    /// Splash text lowered for a host to read and not compiled (`kernel::trace`): the
+    /// compilation's trace.
+    Traced { src: &'a str },
+    /// A program built as AIR objects by the host ([`crate::ir::to_words`]): an element loop
+    /// over `buffers` (buffer 0 the control word), `shared` its tables.
+    Air { words: &'a [u32], shared: &'a [u32], buffers: &'a [AirBufferView<'a>], math: crate::kernel::MathMode, backend: Backend },
     /// A kernel made from Splash values: its syntax tree comes from the
     /// declarations and the fns the entry reaches through the VM. The errors
     /// name the document place.
@@ -454,6 +496,10 @@ pub enum CompileReq<'a> {
     /// the compilation's `lifted` names them with the document's values.
     #[cfg(feature = "vm")]
     VmLifted { vm: &'a makepad_script::ScriptVm<'a>, kernel: &'a VmKernelView<'a>, backend: Backend, max: u32 },
+    /// The same kernel lowered for a host to read and not compiled (`vm_kernel::trace_lifted`):
+    /// the compilation's trace.
+    #[cfg(feature = "vm")]
+    VmTraced { vm: &'a makepad_script::ScriptVm<'a>, kernel: &'a VmKernelView<'a>, max: u32 },
     /// A VM Kernel object: its complete lexical closure, with the host's
     /// implicit parameters, and every scalar helper program prepared in one
     /// operation (compile the programs with `Prepared`).
@@ -475,11 +521,19 @@ pub enum CompileReq<'a> {
 
 /// The kernel compiles running now, as `kind [name] on thread` (the host's quit trace names
 /// what an app's stop waited for: a compile that has begun runs to its end).
+#[relax_api::relax_api(loader = "the loader waits at an app's stop for the compiles that began: JIT code has no use for it")]
 pub fn kernels_compiling() -> Vec<String> {
     COMPILING.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, what)| what.clone()).collect()
 }
 
-static COMPILING: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
+static COMPILING: relax_api::sync::Mutex<Vec<(u64, String)>> = relax_api::sync::Mutex::new(Vec::new());
+
+/// A run of this process's app ended in place (`makepad run`): a compile that ended with its thread
+/// never removed its row.
+pub(crate) fn end_run() {
+    drop(std::mem::take(&mut *COMPILING.lock().unwrap_or_else(|e| e.into_inner())));
+    drop(std::mem::take(&mut *registry().lock().unwrap_or_else(|e| e.into_inner())));
+}
 
 /// One running compile in [`COMPILING`], removed when it ends.
 struct Compiling(u64);
@@ -488,9 +542,10 @@ impl Compiling {
     fn begin(req: &CompileReq<'_>) -> Compiling {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let kind = match req {
-            CompileReq::Source { .. } => "source kernel".to_string(),
+            CompileReq::Source { .. } | CompileReq::Traced { .. } => "source kernel".to_string(),
+            CompileReq::Air { .. } => "air kernel".to_string(),
             #[cfg(feature = "vm")]
-            CompileReq::Vm { .. } | CompileReq::VmLifted { .. } => "splash kernel".to_string(),
+            CompileReq::Vm { .. } | CompileReq::VmLifted { .. } | CompileReq::VmTraced { .. } => "splash kernel".to_string(),
             #[cfg(feature = "vm")]
             CompileReq::Object { name, .. } => format!("kernel object {name}"),
             #[cfg(feature = "vm")]
@@ -516,6 +571,11 @@ pub fn kernel_compile(req: &CompileReq<'_>) -> KernelCompilation {
     let _compiling = Compiling::begin(req);
     let data = match req {
         CompileReq::Source { src, layouts, backend, modules, live } => compile_source(src, layouts, *backend, modules, *live),
+        CompileReq::Traced { src } => traced_data(crate::kernel::trace_source_impl(src)),
+        CompileReq::Air { words, shared, buffers, math, backend } => match crate::kernel::compile_air_impl(words, shared, buffers, *math, *backend) {
+            Ok(kernel) => CompileData::new(Some(KernelRef(kernel)), Vec::new()),
+            Err(errors) => CompileData::new(None, errors),
+        },
         #[cfg(feature = "vm")]
         CompileReq::Vm { vm, kernel, layouts, backend, modules } => compile_vm(vm, kernel, layouts, *backend, modules),
         #[cfg(feature = "vm")]
@@ -527,6 +587,8 @@ pub fn kernel_compile(req: &CompileReq<'_>) -> KernelCompilation {
             }
             Err(errors) => CompileData::new(None, errors),
         },
+        #[cfg(feature = "vm")]
+        CompileReq::VmTraced { vm, kernel, max } => traced_data(crate::vm_kernel::trace_lifted_impl(vm, &from_view(kernel), *max as usize)),
         #[cfg(feature = "vm")]
         CompileReq::Object { vm, object, name, host_fields, implicit, dynamic_names, counts, math } => match crate::object::prepare(vm, *object, name, host_fields, implicit, dynamic_names, *counts, *math) {
             Ok(object) => {
@@ -545,6 +607,13 @@ pub fn kernel_compile(req: &CompileReq<'_>) -> KernelCompilation {
     KernelCompilation(Box::new(data))
 }
 
+/// Lowers a kernel made from Splash values for a host to read, wholly inside the provided crate.
+#[cfg(feature = "vm")]
+#[inline(always)]
+pub fn trace_vm_kernel_lifted(vm: &makepad_script::ScriptVm<'_>, kernel: &VmKernelView<'_>, max: u32) -> KernelCompilation {
+    kernel_compile(&CompileReq::VmTraced { vm, kernel, max })
+}
+
 /// Compiles Splash text.
 ///
 /// # Safety
@@ -553,6 +622,23 @@ pub fn kernel_compile(req: &CompileReq<'_>) -> KernelCompilation {
 #[inline(always)]
 pub unsafe fn compile_kernel(src: &str, layouts: &[LayoutView<'_>], backend: Backend, modules: &[crate::module::Module<'_>], live: LiveFilter) -> KernelCompilation {
     kernel_compile(&CompileReq::Source { src, layouts, backend, modules, live })
+}
+
+/// A host buffer of an AIR kernel ([`CompileReq::Air`]). `stride`: words per element of a
+/// buffer written per element.
+#[relax_api(plain)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AirBufferView<'a> {
+    pub name: &'a str,
+    pub write: bool,
+    pub stride: u32,
+}
+
+/// Compiles a program a host built as AIR objects (see [`CompileReq::Air`]).
+#[inline(always)]
+pub fn compile_air(words: &[u32], shared: &[u32], buffers: &[AirBufferView<'_>], math: crate::kernel::MathMode, backend: Backend) -> KernelCompilation {
+    kernel_compile(&CompileReq::Air { words, shared, buffers, math, backend })
 }
 
 /// Builds and compiles a kernel made from Splash values wholly inside the
@@ -569,6 +655,18 @@ pub fn compile_vm_kernel(vm: &makepad_script::ScriptVm<'_>, kernel: &VmKernelVie
 #[inline(always)]
 pub fn compile_vm_kernel_lifted(vm: &makepad_script::ScriptVm<'_>, kernel: &VmKernelView<'_>, backend: Backend, max: u32) -> KernelCompilation {
     kernel_compile(&CompileReq::VmLifted { vm, kernel, backend, max })
+}
+
+/// A traced lowering's result as a compilation's.
+fn traced_data(result: Result<crate::lower::trace::KernelTrace, Vec<ShaderError>>) -> CompileData {
+    match result {
+        Ok(trace) => {
+            let mut data = CompileData::new(None, Vec::new());
+            data.trace = Some(trace);
+            data
+        }
+        Err(errors) => CompileData::new(None, errors),
+    }
 }
 
 fn compile_source(src: &str, layouts: &[LayoutView<'_>], backend: Backend, modules: &[crate::module::Module<'_>], live: LiveFilter) -> CompileData {
@@ -655,6 +753,7 @@ fn from_view(k: &VmKernelView<'_>) -> crate::vm_kernel::VmKernel {
         entry: k.entry,
         entry_fn: k.entry_fn,
         math: k.math,
+        whole_ranges: k.whole_ranges,
         uses: k.uses.iter().map(|u| u.to_string()).collect(),
         bind: k.bind_names.iter().zip(k.bind_fns).map(|(n, f)| (n.to_string(), *f)).collect(),
     }
@@ -700,9 +799,9 @@ impl<'a> BorrowedBuffer<'a> {
 }
 
 /// The record layouts apps registered as their own tables, by name.
-fn registry() -> &'static std::sync::Mutex<Vec<Layout>> {
-    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<Vec<Layout>>> = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+fn registry() -> &'static relax_api::sync::Mutex<Vec<Layout>> {
+    static REGISTRY: std::sync::OnceLock<relax_api::sync::Mutex<Vec<Layout>>> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| relax_api::sync::Mutex::new(Vec::new()))
 }
 
 fn owned(layout: &LayoutView<'_>) -> Layout {

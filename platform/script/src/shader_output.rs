@@ -1,10 +1,10 @@
 //! Splash compilation state: VM provenance around the shared backend output.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::object::ScriptMapEntry;
 use crate::{heap::*, value::*, vm::*, shader_backend::*};
 use makepad_live_id::*;
 pub use makepad_shader::shader_output::{SamplerFilter, SamplerAddress, SamplerCoord, ShaderSampler, ShaderSamplerOptions, ShaderStorageFlags, TextureType, ShaderIoKind, ShaderIo, ShaderMode, ShaderIoKindTag, UniformBufferBindings};
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Debug, Clone)]
 pub struct ScopeUniformSource {
     /// The source object to read the value from
@@ -27,7 +27,7 @@ pub struct ScopeUniformSource {
 /// into the code, so its value can be hot-patched with zero recompiles. The
 /// source is never rewritten by a patch — the span is context for whoever
 /// eventually edits it (the ledger hands it to the AI).
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 #[derive(Debug, Clone)]
 pub struct ShaderTableConst {
     /// The scope-uniform io name this constant occupies (`ct0`, `ct1`, …).
@@ -52,7 +52,7 @@ pub struct ShaderTableConst {
 
 /// Tracks a uniform buffer defined in the script scope (e.g., `let buf = shader.uniform_buffer(...)`)
 /// This is distinct from uniform buffers on io_self - these come from the surrounding scope.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Debug, Clone)]
 pub struct ScopeUniformBufferSource {
     /// The uniform buffer ScriptObject itself (needed for runtime buffer binding)
@@ -65,7 +65,7 @@ pub struct ScopeUniformBufferSource {
 
 /// Tracks a texture defined in the script scope (e.g., `let tex = shader.texture_2d(float)`)
 /// This is distinct from textures on io_self - these come from the surrounding scope.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Debug, Clone)]
 pub struct ScopeTextureSource {
     /// The texture ScriptObject itself (needed for runtime texture binding)
@@ -76,7 +76,7 @@ pub struct ScopeTextureSource {
     pub shader_name: LiveId,
 }
 
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 #[derive(Default, Debug)]
 pub struct ShaderOutput {
     function_ids: std::collections::HashMap<ScriptObject, makepad_shader::shader_ids::ShaderFnId>,
@@ -89,6 +89,10 @@ pub struct ShaderOutput {
     pub scope_uniforms: Vec<ScopeUniformSource>,
     pub scope_uniform_buffers: Vec<ScopeUniformBufferSource>,
     pub scope_textures: Vec<ScopeTextureSource>,
+    /// The draw compiler's sampler clamp. Other compiles use the full sampler request.
+    pub(crate) max_sampler_anisotropy: Option<u8>,
+    /// A reached texture operation requested more than one sample before capping.
+    pub(crate) requests_anisotropy: bool,
     pub const_table: bool,
     pub table_consts: Vec<ShaderTableConst>,
     pub live_literals: Option<std::sync::Arc<crate::literal::LiveLiterals>>,
@@ -103,7 +107,13 @@ impl std::ops::DerefMut for ShaderOutput {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.compiled }
 }
 pub const MAX_EMITTED_BYTES: usize = 1 << 20;
+#[relax_api::relax_api(marked)]
 impl ShaderOutput {
+    pub(crate) fn request_anisotropy(&mut self, requested: u8) -> u8 {
+        self.requests_anisotropy |= requested > 1;
+        requested.min(self.max_sampler_anisotropy.unwrap_or(16))
+    }
+
     pub(crate) fn register_function(&mut self, object: ScriptObject) -> makepad_shader::shader_ids::ShaderFnId {
         *self.function_ids.entry(object).or_insert_with(|| {
             self.function_objects.push(object);
@@ -116,6 +126,7 @@ impl ShaderOutput {
         id.0.checked_sub(1).and_then(|index| self.function_objects.get(index as usize)).copied()
     }
 
+    #[relax_api::relax_api(loader = "the shader compiler makes its output: JIT code gets one from the `compile_shader` op")]
     pub fn new_for(backend: ShaderBackend, use_vulkan: bool, const_table: bool, pick: bool) -> Self {
         Self { compiled: makepad_shader::shader_output::ShaderOutput { backend, use_vulkan, pick, ..Default::default() }, const_table, live_literals: crate::literal::live(), ..Default::default() }
     }
@@ -129,6 +140,60 @@ impl ShaderOutput {
     pub fn scope_uniforms(&self) -> &[ScopeUniformSource] { &self.scope_uniforms }
     pub fn table_consts(&self) -> &[ShaderTableConst] { &self.table_consts }
     pub fn folded_sites(&self) -> &[crate::literal::LiteralSite] { &self.folded_sites }
+    /// Check source names after lowering the reachable shader functions, before backend
+    /// entry points, temporaries and uniform blocks introduce their own identifiers.
+    pub(crate) fn validate_shader_identifiers(&self, heap: &ScriptHeap) -> Result<(), String> {
+        use crate::pod::{ScriptPodTy, ScriptPodTypeData};
+        use crate::shader_ir::{IrGlobalKind, LocalKind};
+
+        fn check_type(data: &ScriptPodTypeData, check: &mut impl FnMut(LiveId) -> Result<(), String>) -> Result<(), String> {
+            match &data.ty {
+                ScriptPodTy::Struct { fields, .. } => {
+                    if let Some(name) = data.name { check(name)?; }
+                    for field in fields {
+                        check(field.name)?;
+                        check_type(&field.ty.data, check)?;
+                    }
+                }
+                ScriptPodTy::FixedArray { ty, .. } | ScriptPodTy::VariableArray { ty, .. } => check_type(&ty.data, check)?,
+                _ => {}
+            }
+            Ok(())
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut check = |id: LiveId| {
+            if !seen.insert(id) { return Ok(()); }
+            id.as_string(|name| match name {
+                Some(name) if name.contains("__") => Err(format!("shader identifier `{name}` contains reserved sequence `__`")),
+                Some(name) if name.starts_with("_mp_") => Err(format!("shader identifier `{name}` starts with reserved prefix `_mp_`")),
+                _ => Ok(()),
+            })
+        };
+        for f in &self.ir.functions {
+            check(f.key_name)?;
+            for p in &f.params { check(p.name)?; }
+            for l in &f.locals {
+                if l.kind == LocalKind::User { check(l.name)?; }
+            }
+        }
+        for io in &self.io {
+            check(io.name)?;
+            // A declared I/O struct can enter the IR only when the backend builds its interface.
+            check_type(heap.pod_type_ref(io.ty.into()), &mut check)?;
+        }
+        for g in &self.ir.globals {
+            if matches!(g.kind, IrGlobalKind::Io(_) | IrGlobalKind::StorageTexture(_)) { check(g.name)?; }
+        }
+        for st in &self.ir.structs {
+            if st.synth.is_none() {
+                check(st.name)?;
+                for field in &st.fields { check(field.name)?; }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_collected_vertex_fetch_io(&mut self, heap: &ScriptHeap) {
         let io: Vec<_> = self
             .io
@@ -364,7 +429,7 @@ impl ScopeUniformSource {
     pub fn table_const(&self) -> Option<usize> { self.table_const }
 }
 /// What a table constant reads as (ShaderTableConst::view); the colour is meaningful when `has_color`.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ShaderTableConstView<'a> {
     pub shader_name: LiveId,
@@ -377,9 +442,9 @@ pub struct ShaderTableConstView<'a> {
     pub site: *const crate::literal::LiteralSite,
     pub _view: std::marker::PhantomData<&'a ()>,
 }
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ShaderTableConst {
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self) -> ShaderTableConstView<'_> {
         ShaderTableConstView {
             shader_name: self.shader_name,

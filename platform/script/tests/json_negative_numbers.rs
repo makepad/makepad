@@ -54,3 +54,35 @@ fn arrays_and_nested_values_keep_the_sign() {
     assert!(nested.contains("\"lo\":-7"), "nested object negative lost: {nested}");
     assert!(nested.contains("[-14400]"), "nested array negative lost: {nested}");
 }
+
+/// A control character is written as `\u00XX`: 6 bytes, where the declared bound counted 1 (or,
+/// for a tab, 1 instead of 2), so a sandboxed VM's `to_json` wrote past its preflighted bound.
+#[test]
+fn control_characters_serialize_within_the_declared_bound() {
+    let mut host = ScriptVmHost::new((), ());
+    let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+    let mut policy = ScriptVmPolicy::untrusted();
+    policy.contain_panics = false; // A failed bound must show as a panic here.
+    vm.bx.set_policy(policy).expect("install the untrusted policy");
+    let eval = |vm: &mut ScriptVm, code: &str| {
+        let v = vm.eval(ScriptMod::new("", "", "json_escape", 0, 0, code, &[]));
+        let mut out = String::new();
+        vm.string_with(v, |_vm, s| out = s.to_string());
+        out
+    };
+    assert_eq!(eval(&mut vm, "\"\\0\".to_json()"), "\"\\u0000\"", "NUL is six bytes");
+    // Every byte 0..=0x1f, as a `\u{..}` escape in the source, is written as JSON requires.
+    let all = (0u32..0x20).map(|c| format!("\\u{{{c:x}}}")).collect::<String>();
+    let expected: String = (0u8..0x20)
+        .map(|c| match c {
+            8 => "\\b".to_string(),
+            9 => "\\t".to_string(),
+            10 => "\\n".to_string(),
+            12 => "\\f".to_string(),
+            13 => "\\r".to_string(),
+            c => format!("\\u{c:04x}"),
+        })
+        .collect();
+    assert_eq!(eval(&mut vm, &format!("\"{all}\".to_json()")), format!("\"{expected}\""), "0x00..=0x1f are escaped");
+    assert!(vm.bx.poisoned().is_none(), "the VM is not poisoned: {:?}", vm.bx.poisoned());
+}

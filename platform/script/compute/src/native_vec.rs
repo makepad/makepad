@@ -34,6 +34,10 @@ use crate::spmd::{analyse, id, shape, steps, supported, Info};
 use relax_backend::rir::{self, Cls, Cond, Conv, Func, IOp, Inst, IntTy, Mem, NanBits, RoundTo, Term, VReg, VW, VX};
 use std::cell::Cell;
 
+relax_api::option_layouts! {
+    V,
+}
+
 const I32: IntTy = IntTy { bits: 32, signed: true };
 const U32: IntTy = IntTy { bits: 32, signed: false };
 const I64: IntTy = rir::I64;
@@ -58,6 +62,7 @@ fn cpu_ok() -> bool {
 /// AVX2 + FMA (the CPUs `cpu_ok` admits) runs eight (the back end's `pair256` makes each pair of
 /// 128-bit halves one ymm instruction); AArch64 runs four. `MAKEPAD_KERNEL_LANES=4|8` overrides
 /// it for the process (A/B measurement); [`with_lanes`] for one thread's compiles (tests).
+#[relax_api::relax_api(loader = "the loader's back end picks its lanes: JIT code has no use for it")]
 pub fn host_lanes() -> u32 {
     host().0
 }
@@ -65,7 +70,7 @@ pub fn host_lanes() -> u32 {
 /// (this host's lanes, whether MAKEPAD_KERNEL_LANES set them)
 fn host() -> (u32, bool) {
     static L: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
-    *L.get_or_init(|| match std::env::var("MAKEPAD_KERNEL_LANES").ok().as_deref() {
+    *L.get_or_init(|| match relax_api::env::var("MAKEPAD_KERNEL_LANES").ok().as_deref() {
         Some("4") => (4, true),
         Some("8") => (8, true),
         _ => (if cfg!(target_arch = "x86_64") { 8 } else { 4 }, false),
@@ -79,7 +84,7 @@ fn host() -> (u32, bool) {
 /// start pays nothing for the width. A thread override ([`with_lanes`]) or MAKEPAD_KERNEL_LANES
 /// compiles that width at once, with no upgrade (tests, A/Bs). The results are the same bits
 /// at either width, so the switch is invisible to them.
-pub fn install_lanes() -> (u32, bool) {
+pub(crate) fn install_lanes() -> (u32, bool) {
     match LANES.with(|c| c.get()) {
         0 => match host() {
             (l, true) => (l, false),
@@ -109,7 +114,7 @@ pub fn with_lanes<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
 }
 
 /// The lanes a compile on this thread makes now.
-pub fn lanes() -> u32 {
+pub(crate) fn lanes() -> u32 {
     match LANES.with(|c| c.get()) {
         0 => host_lanes(),
         l => l,
@@ -118,13 +123,20 @@ pub fn lanes() -> u32 {
 
 /// Compiles a kernel's element loop to vector code of [`lanes`] lanes, or declines: (code,
 /// lanes). An eight-lane compile whose frame is too large makes four-lane code.
+#[relax_api::relax_api(loader = "JIT code compiles with `makepad_script_compute::native::compile_words`")]
 pub fn compile(p: &Program) -> Option<(Code, u32)> {
     compile_at(p, lanes())
 }
 
 /// [`compile`] at `lanes` (4 or 8).
-pub fn compile_at(p: &Program, lanes: u32) -> Option<(Code, u32)> {
-    if !cpu_ok() {
+pub(crate) fn compile_at(p: &Program, lanes: u32) -> Option<(Code, u32)> {
+    compile_with_offset_limit(p, lanes, i32::MAX)
+}
+
+#[doc(hidden)]
+#[relax_api::relax_api(loader = "a test hook of the loader's back end: JIT code compiles with `makepad_script_compute::native::compile_words`")]
+pub fn compile_with_offset_limit(p: &Program, lanes: u32, offset_limit: i32) -> Option<(Code, u32)> {
+    if !cpu_ok() || crate::ir::has_narrow(p) {
         return None;
     }
     let mut lanes = lanes;
@@ -133,19 +145,19 @@ pub fn compile_at(p: &Program, lanes: u32) -> Option<(Code, u32)> {
     }
     let flat = crate::ir::flat(p);
     let tag = if lanes == 8 { "x8" } else { "x4" };
-    let key = crate::kcache::key(tag, &flat, 0);
+    let key = (offset_limit == i32::MAX).then(|| crate::kcache::key(tag, &flat, 0)).flatten();
     if let Some(code) = key.and_then(crate::native::load) {
         if crate::kcache::verify() {
-            let fresh = compile_fresh(p, lanes, None).expect("a stored kernel compiles");
+            let fresh = compile_fresh(p, lanes, None, offset_limit).expect("a stored kernel compiles");
             crate::kcache::same(tag, code.bytes(), fresh.bytes());
         }
         return Some((code, lanes));
     }
-    compile_fresh(p, lanes, key).map(|c| (c, lanes))
+    compile_fresh(p, lanes, key, offset_limit).map(|c| (c, lanes))
 }
 
-fn compile_fresh(p: &Program, lanes: u32, key: Option<u128>) -> Option<Code> {
-    let mut f = rir_of(p, lanes)?;
+fn compile_fresh(p: &Program, lanes: u32, key: Option<u128>, offset_limit: i32) -> Option<Code> {
+    let mut f = rir_with_offset_limit(p, lanes, offset_limit)?;
     crate::native::optimise_for_codegen(&mut f);
     if f.verify().is_err() {
         return None;
@@ -161,6 +173,10 @@ type V = [VReg; 2];
 /// The vector RIR of a kernel at `lanes` (4 or 8) lanes (None when declined), before
 /// optimisation; at eight lanes `halves` names every value's (low, high) parts.
 pub fn rir_of(p: &Program, lanes: u32) -> Option<Func> {
+    rir_with_offset_limit(p, lanes, i32::MAX)
+}
+
+fn rir_with_offset_limit(p: &Program, lanes: u32, offset_limit: i32) -> Option<Func> {
     assert!(lanes == 4 || lanes == 8, "kernel lanes are 4 or 8");
     let np = (lanes / 4) as usize;
     let flat = crate::ir::flat(p);
@@ -201,6 +217,7 @@ pub fn rir_of(p: &Program, lanes: u32) -> Option<Func> {
         vals,
         vars,
         regions,
+        offset_limit,
         n_i32: VReg(0),
         frame,
         loops: Vec::new(),
@@ -266,16 +283,19 @@ pub fn rir_of(p: &Program, lanes: u32) -> Option<Func> {
         lx.stmt(s);
     }
     lx.stmt(sh.element);
-    if let Some((var, word)) = sh.post {
-        // the run's counted work: the lanes' counts summed into its ctx word (a wrapping sum:
-        // the same in any order, so at any width)
-        let v = lx.vars[var.0 as usize];
-        let mut sum = lx.extract_i(v, 0);
-        for l in 1..lanes as u8 {
-            let x = lx.extract_i(v, l);
-            sum = lx.ibin(IOp::Add, I32, sum, x);
+    if let Some((lo, hi, word)) = sh.post {
+        let mut sum = lx.iconst(0);
+        for lane in 0..lanes as u8 {
+            let low = lx.extract_i(lx.vars[lo.0 as usize], lane);
+            let low = lx.conv(Conv::IntToInt(U32), low);
+            let value = if let Some(hi) = hi {
+                let high = lx.extract_i(lx.vars[hi.0 as usize], lane);
+                let high = lx.ibini(IOp::Shl, I64, high, 32);
+                lx.ibin(IOp::Or, I64, low, high)
+            } else { low };
+            sum = lx.ibin(IOp::Add, I64, sum, value);
         }
-        lx.emit(Inst::Store(W32, lx.regions[0], 4 * word as i32, sum));
+        lx.emit(Inst::Store(if hi.is_some() { Mem::Int(8, false) } else { W32 }, lx.regions[0], 4 * word as i32, sum));
     }
     lx.term(Term::Ret(Vec::new()));
     lx.f.halves = lx.halves;
@@ -300,6 +320,7 @@ struct Vx<'a> {
     vals: Vec<V>,
     vars: Vec<V>,
     regions: [VReg; 4],
+    offset_limit: i32,
     n_i32: VReg,
     frame: Option<u32>,
     loops: Vec<Loop>,
@@ -519,6 +540,15 @@ impl<'a> Vx<'a> {
 
     // -- memory --------------------------------------------------------------
 
+    fn displacement(&mut self, ptr: VReg, word: u32) -> (VReg, i32) {
+        let bytes = i64::from(word) * 4;
+        if bytes > i64::from(self.offset_limit) {
+            (self.ibini(IOp::Add, I64, ptr, bytes), 0)
+        } else {
+            (ptr, bytes as i32)
+        }
+    }
+
     /// Scalar address of word `base + clamp(o)` of a non-buffer, non-frame region (o: a
     /// scalar i32 offset or None).
     fn region_addr(&mut self, region: Region, base: u32, extent: u32, o: Option<(Val, VReg)>) -> (VReg, i32) {
@@ -527,13 +557,15 @@ impl<'a> Vx<'a> {
             Region::State => self.regions[1],
             _ => self.regions[2],
         };
+        let (rb, disp) = self.displacement(rb, base);
         match o {
-            None => (rb, (base * 4) as i32),
+            None => (rb, disp),
             Some((ov, so)) => {
+                let so = if extent > 1 << 31 { self.conv(Conv::IntToInt(U32), so) } else { so };
                 let idx = self.clamp(ov, so, extent);
                 let sc = self.ibini(IOp::Shl, I64, idx, 2);
                 let a = self.ibin(IOp::Add, I64, rb, sc);
-                (a, (base * 4) as i32)
+                (a, disp)
             }
         }
     }
@@ -979,13 +1011,16 @@ impl<'a> Vx<'a> {
         }
         // (word, value, statement id, last word of its table) of the loads of root r
         let mut ls: Vec<(u32, Val, usize, u32)> = Vec::new();
-        for st in b.iter().take(64) {
+        for st in crate::ir::unmarked(b).take(64) {
             match st {
                 // (a small table is one TBL per read on NEON: cheaper than the rows)
                 Stmt::Def(v, Op::Load { region: r2, base, extent, off: Some(o) }) if *r2 == region && !self.uniform(*o) && !(region == Region::Shared && cfg!(target_arch = "aarch64") && *extent <= 16) => {
                     let (root, c) = self.root_of(*o);
                     if root == r && (*base as u64 + c as u64) < 1 << 30 && (region != Region::Shared || c < *extent) {
-                        ls.push((base + c, *v, id(st), (base + extent).saturating_sub(1)));
+                        // the table's last word from the true end: an extent near u32::MAX (an unbounded
+                        // table) wrapped base + extent to a small word before the saturation
+                        let last = (*base as u64 + *extent as u64).saturating_sub(1).min(u32::MAX as u64) as u32;
+                        ls.push((base + c, *v, id(st), last));
                     }
                 }
                 Stmt::Def(..) => {}
@@ -1065,7 +1100,8 @@ impl<'a> Vx<'a> {
             let mut rows = [VReg(0); 8];
             for l in 0..lanes {
                 rows[l] = self.f.vreg(Cls::V128);
-                self.emit(Inst::VLoad(rows[l], addr[l], 4 * c as i32));
+                let (ptr, disp) = self.displacement(addr[l], c);
+                self.emit(Inst::VLoad(rows[l], ptr, disp));
             }
             let mut cols = [[VReg(0); 4]; 2];
             for q in 0..self.np {
@@ -1130,11 +1166,14 @@ impl<'a> Vx<'a> {
             return 0;
         }
         let mut n = 1;
-        while n < b.len() {
-            match &b[n] {
+        let mut span_end = 1;
+        while span_end < b.len() {
+            match &b[span_end] {
+                Stmt::Mark(_) => {}
                 Stmt::Store { region: Region::Buf(r), base: bn, off: Some(on), .. } if *r == kb && *on == o && *bn == base + n as u32 => n += 1,
                 _ => break,
             }
+            span_end += 1;
         }
         let last = base as u64 + n as u64 - 1;
         if n < 2 || last >= 1 << 31 {
@@ -1149,7 +1188,7 @@ impl<'a> Vx<'a> {
         let (fast, slow, join) = (self.block_new(), self.block_new(), self.block_new());
         self.term(Term::Branch(inside, fast, slow));
         self.cur = fast;
-        let vals: Vec<Val> = b[..n].iter().map(|st| if let Stmt::Store { val, .. } = st { *val } else { unreachable!() }).collect();
+        let vals: Vec<Val> = crate::ir::unmarked(&b[..span_end]).map(|st| if let Stmt::Store { val, .. } = st { *val } else { unreachable!() }).collect();
         // each lane's record address, and (not every lane running) whether it runs
         let lanes = self.lanes() as usize;
         let mut addr = [VReg(0); 8];
@@ -1199,12 +1238,12 @@ impl<'a> Vx<'a> {
         }
         self.term(Term::Jump(join));
         self.cur = slow;
-        for st in &b[..n] {
+        for st in &b[..span_end] {
             self.stmt(st);
         }
         self.term(Term::Jump(join));
         self.cur = join;
-        n
+        span_end
     }
 
     /// `f` in a block of its own that runs when `run` (a lane's 0/1 running flag) is set; `f`
@@ -1267,6 +1306,7 @@ impl<'a> Vx<'a> {
 
     fn stmt(&mut self, s: &Stmt) {
         match s {
+            Stmt::Mark(_) => {}
             Stmt::Def(v, op) => self.def(*v, op),
             Stmt::Set(var, x) => {
                 let d = self.vars[var.0 as usize];
@@ -1406,7 +1446,7 @@ impl<'a> Vx<'a> {
                     self.full = false;
                 }
             }
-            Stmt::Out { .. } | Stmt::CallHost { .. } => unreachable!("declined"),
+            Stmt::Out { .. } | Stmt::CallHost { .. } | Stmt::Port { .. } => unreachable!("declined"),
             Stmt::Call { .. } => unreachable!("flattened"),
         }
     }
@@ -1593,7 +1633,7 @@ impl<'a> Vx<'a> {
                 };
                 let (av, bv, cv) = (self.v(a), self.v(b), self.v(c));
                 for q in 0..self.np {
-                    self.emit(Inst::VFma(np, na, d[q], av[q], bv[q], cv[q]));
+                    self.emit(Inst::VFma(np, na, false, false, d[q], av[q], bv[q], cv[q]));
                 }
             }
             Op::Wrap(x, len) => {

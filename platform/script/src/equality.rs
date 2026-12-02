@@ -8,9 +8,8 @@
 //! values are equal exactly when their bits are equal. String pairs therefore
 //! cost one work unit instead of a metered byte compare.
 
-use crate::makepad_live_id::LiveId;
 use crate::{array::ScriptArrayStorage, heap::ScriptHeap, value::ScriptValue};
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use std::collections::HashSet;
 
 /// Independent ceiling on native comparison work and its temporary storage.
@@ -18,11 +17,11 @@ use std::collections::HashSet;
 /// so the worklist and the visited set can never hold more entries than this.
 pub const MAX_EQUALITY_WORK: usize = 65_536;
 
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ScriptHeap {
     /// Trusted host comparison without VM fuel. Still iterative and cycle-safe. An op: the walk
     /// reads the heap's containers, which rustc lays out.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn deep_eq(&self, a: ScriptValue, b: ScriptValue) -> bool {
         self.deep_eq_bounded(a, b, usize::MAX, || true)
             .unwrap_or(false)
@@ -97,9 +96,8 @@ impl ScriptHeap {
                                 s.and_then(|s| self.check_intern_string(s))
                                     .and_then(|key| ob.map_get(&key))
                             })
-                        } else if key.is_string_like() && !ob.tag.is_string_keys() {
-                            self.string_with(key, |_, s| ob.map_get(&LiveId::from_str(s).into()))
-                                .flatten()
+                        } else if !ob.tag.is_string_keys() {
+                            self.string_key_id(key, false).and_then(|id| ob.map_get(&id))
                         } else {
                             None
                         }

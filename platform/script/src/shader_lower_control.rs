@@ -193,7 +193,11 @@ impl IrFnCompiler {
         }
         for e in assigned {
             if let Some(s) = scalar {
-                let et = self.f.exprs[e as usize].ty;
+                let Some(et) = self.f.exprs.get(e as usize).map(|x| x.ty) else {
+                    output.push_error("this branch gives no value".to_string());
+                    script_err_shader!(self.trap, "this branch gives no value");
+                    continue;
+                };
                 if et == TY_AINT || et == TY_AFLOAT {
                     self.concretize(e, s);
                     if output.compiled.ir.lanes(ty) > 1 {
@@ -264,6 +268,12 @@ impl IrFnCompiler {
                     }
                 } else if phi.is_none() {
                     match self.find_and_mark_outer_phi() {
+                        Some(_) if val == NO_EXPR => {
+                            // The branch gave no value (its expression failed or is no value
+                            // at all): it cannot feed the outer if's result.
+                            output.push_error("this branch gives no value".to_string());
+                            script_err_shader!(self.trap, "this branch gives no value");
+                        }
                         Some(outer) => self.assign_phi(outer, val),
                         None => self.discard_value(val),
                     }

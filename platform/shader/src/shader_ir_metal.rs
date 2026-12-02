@@ -52,7 +52,7 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
                     if let Some(g) = ir.find_global(IrGlobalKind::Io(IrIo::Texture(tt)), io.name) {
                         cx.pick_twins.push((g, k));
                     }
-                    twins.push((k, io.name));
+                    twins.push((k, pick_twin_name(&format!("tex_{}", io.name))));
                 }
                 k += 1;
             }
@@ -111,6 +111,10 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
 
     // The invocation's state.
     out.push_str("struct Mp {\n    uint _mp_iter;\n");
+    for b in &info.storage_buffers {
+        let IrTy::Array(elem, _) = ir.get(ir.globals[b.global as usize].ty) else { unreachable!() };
+        writeln!(out, "    const device {} *{};", cx.ty_name(*elem), cx.plain_global_name(b.global)).ok();
+    }
     if has[0] {
         out.push_str("    constant MpUniforms *u;\n");
     }
@@ -134,7 +138,7 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
         }
         let name = cx.plain_global_name(g as GlobalId);
         match glob.kind {
-            IrGlobalKind::Io(IrIo::Geometry | IrIo::DynInstance | IrIo::RustInstance | IrIo::Varying | IrIo::FragmentOutput(_) | IrIo::FragmentDepth)
+            IrGlobalKind::Io(IrIo::Geometry | IrIo::DynInstance | IrIo::RustInstance | IrIo::Varying | IrIo::FragmentOutput(_) | IrIo::FragmentDepth | IrIo::FragmentPosition)
             | IrGlobalKind::VertexPosition
             | IrGlobalKind::InstanceIndex => {
                 writeln!(out, "    {};", cx.decl(glob.ty, &name)).ok();
@@ -146,7 +150,7 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
         }
     }
     for (_, name) in &twins {
-        writeln!(out, "    texture2d<float> tex_{}__pick;", name).ok();
+        writeln!(out, "    texture2d<float> {};", name).ok();
     }
     if pick {
         out.push_str("    uint _pick_mask;\n    uint _pick_id;\n    float _pick_w;\n");
@@ -160,6 +164,10 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
 
     // Entry points: the resources both take, and how they fill `_mp`.
     let mut resources = String::new();
+    for b in &info.storage_buffers {
+        let IrTy::Array(elem, _) = ir.get(ir.globals[b.global as usize].ty) else { unreachable!() };
+        write!(resources, ",\n    const device {} *{} [[buffer({})]]", cx.ty_name(*elem), cx.plain_global_name(b.global), b.index).ok();
+    }
     if has[0] {
         resources.push_str(",\n    constant MpUniforms *u [[buffer(2)]]");
     }
@@ -179,6 +187,10 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
         }
     }
     let mut fill = String::from("    Mp _mp;\n    _mp._mp_iter = 0u;\n");
+    for b in &info.storage_buffers {
+        let name = cx.plain_global_name(b.global);
+        writeln!(fill, "    _mp.{name} = {name};").ok();
+    }
     if has[0] {
         fill.push_str("    _mp.u = u;\n");
     }
@@ -206,7 +218,7 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
             }
             // The invocation's state starts zeroed: a varying a vertex
             // function writes on some paths only passes 0 on the others.
-            IrGlobalKind::Io(IrIo::Geometry | IrIo::DynInstance | IrIo::RustInstance | IrIo::Varying | IrIo::FragmentOutput(_) | IrIo::FragmentDepth)
+            IrGlobalKind::Io(IrIo::Geometry | IrIo::DynInstance | IrIo::RustInstance | IrIo::Varying | IrIo::FragmentOutput(_) | IrIo::FragmentDepth | IrIo::FragmentPosition)
             | IrGlobalKind::VertexPosition
             | IrGlobalKind::InstanceIndex => {
                 writeln!(fill, "    _mp.{} = {{}};", cx.plain_global_name(g as GlobalId)).ok();
@@ -276,7 +288,7 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
     let ntex = output.io.iter().filter(|io| matches!(io.kind, ShaderIoKind::Texture(_))).count();
     if pick {
         for (k, name) in &twins {
-            write!(out, ",\n    texture2d<float> tex_{}__pick [[texture({})]]", name, ntex + *k as usize).ok();
+            write!(out, ",\n    texture2d<float> {} [[texture({})]]", name, ntex + *k as usize).ok();
         }
         out.push_str(",\n    constant uint4 *_pk [[buffer(30)]]");
     }
@@ -285,7 +297,7 @@ pub fn metal_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shade
     if pick {
         out.push_str("    _mp._pick_mask = _pk->y;\n    _mp._pick_id = 0u;\n    _mp._pick_w = 0.0;\n");
         for (_, name) in &twins {
-            writeln!(out, "    _mp.tex_{0}__pick = tex_{0}__pick;", name).ok();
+            writeln!(out, "    _mp.{0} = {0};", name).ok();
         }
     }
     out.push_str("    FragmentOut out_data = {};\n");
@@ -383,18 +395,51 @@ fn sampler_decls(output: &ShaderOutput, out: &mut String) {
         };
         writeln!(
             out,
-            "constexpr sampler _s{}(filter::{}, mip_filter::linear, address::{}, coord::{}{});",
+            "constexpr sampler _s{}(filter::{}, mip_filter::linear, address::{}, coord::{}{}{});",
             idx,
             filter,
             address,
             coord,
-            if sampler.compare { ", compare_func::less_equal" } else { "" }
+            if sampler.compare { ", compare_func::less_equal" } else { "" },
+            if sampler.anisotropy > 1 { format!(", max_anisotropy({})", sampler.anisotropy.min(16)) } else { String::new() }
         )
         .ok();
     }
 }
 
-const METAL_HELPERS: &str = "inline float2 _mp_unpack2f16(float x) { half2 h = as_type<half2>(as_type<uint>(x)); return float2(h.x, h.y); }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader_output::{SamplerAddress, ShaderSampler};
+
+    #[test]
+    fn sampler_anisotropy_is_emitted_only_when_requested() {
+        let repeat = ShaderSampler { address: SamplerAddress::Repeat, ..Default::default() };
+        let mut output = ShaderOutput::default();
+        output.samplers = vec![ShaderSampler::default(), repeat, ShaderSampler { anisotropy: 16, ..repeat }];
+        let mut source = String::new();
+        sampler_decls(&output, &mut source);
+        assert_eq!(source, concat!(
+            "constexpr sampler _s0(filter::linear, mip_filter::linear, address::clamp_to_edge, coord::normalized);\n",
+            "constexpr sampler _s1(filter::linear, mip_filter::linear, address::repeat, coord::normalized);\n",
+            "constexpr sampler _s2(filter::linear, mip_filter::linear, address::repeat, coord::normalized, max_anisotropy(16));\n",
+        ));
+    }
+}
+
+/// MSL every shader and kernel starts with. `_mp_rem` is integer `%` spelled `a - (a / b) * b`
+/// (the same quotient, truncated toward zero, so the same bits for every operand), and
+/// `_mp_remv` the same lane by lane: Metal's compiler (M-series GPUs, 2026-11) took the remainder
+/// of a word's high half by a constant, `(x >> 16u) % 10u`, with the quotient of the word's low
+/// half, so packed coordinates (`gx | gy << 16`) landed in other cells. Both inline before the
+/// compiler simplifies them: a helper simplified on its own, its divisor still a parameter, folds
+/// back into `%` and takes the constant after; and a vector's `%` spelled out folds back too
+/// (`platform/tests/compute_int_remainder.rs`).
+pub(crate) const METAL_HELPERS: &str = "template <typename T> __attribute__((always_inline)) inline T _mp_rem(T a, T b) { return a - (a / b) * b; }
+template <typename T> __attribute__((always_inline)) inline vec<T, 2> _mp_remv(vec<T, 2> a, vec<T, 2> b) { return vec<T, 2>(_mp_rem<T>(a.x, b.x), _mp_rem<T>(a.y, b.y)); }
+template <typename T> __attribute__((always_inline)) inline vec<T, 3> _mp_remv(vec<T, 3> a, vec<T, 3> b) { return vec<T, 3>(_mp_rem<T>(a.x, b.x), _mp_rem<T>(a.y, b.y), _mp_rem<T>(a.z, b.z)); }
+template <typename T> __attribute__((always_inline)) inline vec<T, 4> _mp_remv(vec<T, 4> a, vec<T, 4> b) { return vec<T, 4>(_mp_rem<T>(a.x, b.x), _mp_rem<T>(a.y, b.y), _mp_rem<T>(a.z, b.z), _mp_rem<T>(a.w, b.w)); }
+inline float2 _mp_unpack2f16(float x) { half2 h = as_type<half2>(as_type<uint>(x)); return float2(h.x, h.y); }
 inline float4 _mp_unpack4u8(float x) { uint u = as_type<uint>(x); return float4(float(u & 0xffu), float((u >> 8) & 0xffu), float((u >> 16) & 0xffu), float((u >> 24) & 0xffu)) * (1.0 / 255.0); }
 inline float4x4 _mp_inverse(float4x4 m) {
     float a00 = m[0][0]; float a01 = m[0][1]; float a02 = m[0][2]; float a03 = m[0][3];

@@ -1,4 +1,4 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::shader_ids::*;
 use crate::shader_types::ShaderTypes;
 
@@ -39,6 +39,8 @@ pub struct ShaderSampler {
     pub is_video: bool,
     /// Compare reference <= stored depth, then linearly filter visibility.
     pub compare: bool,
+    /// The requested anisotropy; 1 leaves anisotropic filtering off.
+    pub anisotropy: u8,
 }
 
 impl Default for ShaderSampler {
@@ -49,6 +51,7 @@ impl Default for ShaderSampler {
             coord: SamplerCoord::Normalized,
             is_video: false,
             compare: false,
+            anisotropy: 1,
         }
     }
 }
@@ -125,6 +128,11 @@ pub enum ShaderIoKind {
     /// written depth only moves that way from the rasterised depth
     /// (conservative depth), so early depth testing stays on.
     FragmentDepth(u8),
+    /// The fragment's own position (`fragment_position()`, read in the fragment stage): x and y
+    /// in pixels of the render target from its top-left corner (a pixel's centre at .5), z its
+    /// window-space depth (0..1, what `depth_of` gives) and w the reciprocal of its clip w, on
+    /// every backend.
+    FragmentPosition,
 }
 
 pub const FRAG_DEPTH_ANY: u8 = 0;
@@ -169,21 +177,46 @@ pub enum ShaderMode {
     Compute,
 }
 
+pub const GLSL_STAGE_VERTEX: u8 = 1;
+pub const GLSL_STAGE_FRAGMENT: u8 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlslTextureBinding {
+    pub uniform_name: String,
+    /// Index among the declared texture IO entries.
+    pub texture_slot: u32,
+    /// Index in the shader's sampler table.
+    pub sampler_index: u32,
+    /// Bitmask of the GLSL stages that use this binding.
+    pub stages: u8,
+}
+
+pub fn glsl_texture_uniform_name(name: LiveId, pair: usize) -> String {
+    if pair == 0 { format!("tex_{name}") } else { format!("mp_s{pair}_{name}") }
+}
+
+pub fn pick_twin_name(plain_global_name: &str) -> String {
+    format!("mp_pick_{plain_global_name}")
+}
+
 /// Backend input and reflection, independent of frontend provenance.
 #[derive(Default, Debug)]
 pub struct ShaderOutput {
+    pub storage_buffers: Vec<crate::shader_ir_compute::ComputeBufferBinding>,
+    pub storage_push_size: u32,
     pub backend: ShaderBackend,
     pub use_vulkan: bool,
     pub glsl_webgl2: bool,
     pub io: Vec<ShaderIo>,
     pub samplers: Vec<ShaderSampler>,
     pub pick: bool,
-    pub texture_sampler_bindings: Vec<(String, usize)>,
+    pub glsl_texture_bindings: Vec<GlslTextureBinding>,
     pub has_errors: bool,
     pub errors: Vec<String>,
     pub uses_derivatives: bool,
     /// The shader reads `draw_pass.time`, so its pass repaints every frame.
     pub uses_time: bool,
+    pub return_facts: Box<[crate::FnReturnFacts]>,
     pub last_call_cost: u64,
     pub emitted_bytes: usize,
     pub size_exceeded: bool,
@@ -387,6 +420,9 @@ impl ShaderOutput {
 impl ShaderOutput {
     pub fn uses_derivatives(&self) -> bool { self.uses_derivatives }
     pub fn uses_time(&self) -> bool { self.uses_time }
+    pub fn return_facts(&self) -> &[crate::FnReturnFacts] {
+        &self.return_facts
+    }
     pub fn backend(&self) -> ShaderBackend { self.backend }
     pub fn set_backend(&mut self, backend: ShaderBackend) { self.backend = backend; }
     pub fn has_errors(&self) -> bool { self.has_errors }
@@ -394,9 +430,6 @@ impl ShaderOutput {
     pub fn set_pick(&mut self, pick: bool) { self.pick = pick; }
     pub fn io(&self) -> &[ShaderIo] { &self.io }
     pub fn samplers(&self) -> &[ShaderSampler] { &self.samplers }
-    pub fn texture_sampler_index(&self, name: &str) -> usize {
-        self.texture_sampler_bindings.iter().find(|(bound, _)| bound == name).map(|(_, index)| *index).unwrap_or(0)
-    }
     pub fn push_error(&mut self, msg: String) {
         self.has_errors = true;
         self.errors.push(msg);
@@ -413,7 +446,7 @@ impl ShaderOutput {
 }
 #[relax_api(plain)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShaderIoKindTag { StorageBuffer, UniformBuffer, Sampler, Texture, Varying, VertexBuffer, VertexPosition, FragmentOutput, RustInstance, Uniform, DynInstance, ScopeUniform, Workgroup, FragmentDepth }
+pub enum ShaderIoKindTag { StorageBuffer, UniformBuffer, Sampler, Texture, Varying, VertexBuffer, VertexPosition, FragmentOutput, RustInstance, Uniform, DynInstance, ScopeUniform, Workgroup, FragmentDepth, FragmentPosition }
 impl ShaderIoKind {
     pub fn kind(&self) -> ShaderIoKindTag {
         match self {
@@ -431,6 +464,7 @@ impl ShaderIoKind {
             Self::ScopeUniform => ShaderIoKindTag::ScopeUniform,
             Self::Workgroup => ShaderIoKindTag::Workgroup,
             Self::FragmentDepth(_) => ShaderIoKindTag::FragmentDepth,
+            Self::FragmentPosition => ShaderIoKindTag::FragmentPosition,
         }
     }
 }
@@ -487,6 +521,7 @@ impl std::fmt::Debug for ShaderIoKind {
             DynInstance => f.write_str("DynInstance"), ScopeUniform => f.write_str("ScopeUniform"),
             Workgroup => f.write_str("Workgroup"),
             FragmentDepth => f.debug_tuple("FragmentDepth").field(&self.fragment_depth().unwrap()).finish(),
+            FragmentPosition => f.write_str("FragmentPosition"),
         }
     }
 }
@@ -509,6 +544,7 @@ pub fn global_kind_of(kind: &ShaderIoKind) -> Option<IrGlobalKind> {
         ShaderIoKind::Varying => IrGlobalKind::Io(IrIo::Varying),
         ShaderIoKind::FragmentOutput(i) => IrGlobalKind::Io(IrIo::FragmentOutput(*i)),
         ShaderIoKind::FragmentDepth(_) => IrGlobalKind::Io(IrIo::FragmentDepth),
+        ShaderIoKind::FragmentPosition => IrGlobalKind::Io(IrIo::FragmentPosition),
         ShaderIoKind::Texture(t) => IrGlobalKind::Io(IrIo::Texture(*t)),
         ShaderIoKind::VertexPosition => IrGlobalKind::VertexPosition,
         ShaderIoKind::StorageBuffer(flags) => IrGlobalKind::Io(IrIo::Storage(flags.is_write())),

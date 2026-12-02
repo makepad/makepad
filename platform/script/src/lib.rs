@@ -2,6 +2,64 @@
 // spellings rather than depending on Rust's host-side constants.
 #![allow(clippy::approx_constant)]
 
+// thread-locals take no pthread key each on Android (libs/thread_local)
+#[macro_use(thread_local)]
+extern crate makepad_thread_local;
+
+use relax_api::relax_api;
+
+// Options JIT code reaches in this crate's unmarked items; the binding refuses a tagged Option with no entry.
+relax_api::option_layouts! {
+    (),
+    ([u8; 4], u8),
+    (mod_shader::ShaderIoType, value::ScriptPodType),
+    (opcode::Opcode, opcode::OpcodeArgs),
+    (u16, makepad_live_id::LiveId),
+    (u32, u32),
+    (usize, usize),
+    (value::ScriptObject, mod_shader::ShaderIoType),
+    [f32; 16],
+    f32,
+    function::NativeId,
+    i32,
+    makepad_math::Vec2f,
+    makepad_math::Vec3f,
+    makepad_math::Vec4f,
+    mod_shader::ShaderIoType,
+    object::ScriptVecValue,
+    opcode::Opcode,
+    tokenizer::ScriptLoc,
+    traits::ScriptTypeIndex,
+    u16,
+    value::ScriptArray,
+    value::ScriptPod,
+    value::ScriptRegex,
+    value::ScriptString,
+    value::ValueError,
+    vm::ScriptStrPin,
+    vm::ShaderFnInput,
+}
+
+/// A run of this process's app ended in place (`makepad run`): what this crate holds of it goes, as
+/// a fresh process has it. Its VMs went with the run's heap without dropping.
+#[relax_api]
+pub fn end_run() {
+    inspect_query::end_run();
+    inspect_registry::end_run();
+    literal::end_run();
+    heap_tag::end_run();
+    gc::end_run();
+    touch::end_run();
+}
+
+/// Before a domain's heap at `start..end` goes away, clear what the crate's statics hold of
+/// that program's VMs. The rest of those statics stays in the process's heap.
+#[relax_api]
+pub fn end_domain(start: usize, end: usize) {
+    inspect_registry::end_domain(start..end);
+    literal::end_domain(start..end);
+}
+
 pub use makepad_error_log;
 pub use makepad_live_id;
 pub use makepad_live_id::makepad_live_id_macros;
@@ -26,6 +84,7 @@ pub mod colorhex;
 mod clock;
 pub mod docs;
 pub mod inspect_registry;
+pub mod interrupt;
 pub mod inspect_query;
 pub mod equality;
 pub mod gen_index;
@@ -41,12 +100,14 @@ pub mod mod_std;
 pub mod object;
 pub mod object_heap;
 pub mod parser;
+pub mod policy;
 pub mod regex;
 pub mod regex_heap;
 pub mod string;
 pub mod string_heap;
 pub mod syntax;
 pub mod tokenizer;
+pub mod units;
 #[macro_use]
 pub mod native;
 pub mod apply;
@@ -103,6 +164,7 @@ pub mod test;
 pub mod thread;
 pub mod traits;
 pub mod trap;
+pub mod typed_value;
 pub mod value;
 pub mod value_map;
 pub mod vec_prims;
@@ -119,6 +181,7 @@ pub use function::*;
 pub use gc::*;
 pub use handle::*;
 pub use heap::*;
+pub use interrupt::ScriptInterrupt;
 pub use makepad_live_id::*;
 pub use makepad_script_derive::*;
 pub use object::*;
@@ -127,7 +190,9 @@ pub use string::*;
 pub use string_heap::*;
 pub use thread::*;
 pub use traits::*;
+pub use units::*;
 pub use trap::*;
+pub use typed_value::TypedRefusal;
 pub use value::*;
 pub use vm::*;
 pub use vm_api::{ScriptCrateManifests, ScriptModOverrides};

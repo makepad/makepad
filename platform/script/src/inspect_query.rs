@@ -9,14 +9,15 @@
 use crate::heap::ScriptHeap;
 use crate::inspect_registry::{json_str, vm_of};
 use crate::value::*;
+use crate::pod::{ScriptPodTy, ScriptPodVec};
 use crate::vm::{ScriptSource, ScriptVmBase};
 use crate::makepad_live_id::*;
 use crate::trap::*;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use relax_api::sync::Mutex;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Mutex;
 
 // ------------------------------------------------------------------ safe points
 
@@ -25,6 +26,21 @@ type Job = Box<dyn FnOnce(&ScriptVmBase) -> Vec<String> + Send>;
 static PENDING: Mutex<Vec<(u32, u64, Job, Sender<Vec<String>>)>> = Mutex::new(Vec::new());
 static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static ANY_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// (`crate::end_run`) The queries wait for VMs that are gone: their askers hear nothing. The
+/// wakers, trace and line probes were the ended run's.
+pub(crate) fn end_run() {
+    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(pending);
+    ANY_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    WAKERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    TRACE_ON.store(false, std::sync::atomic::Ordering::Release);
+    *TRACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SITES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    LINE_PROBES_ON.store(false, std::sync::atomic::Ordering::Release);
+    LINE_PROBES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 
 /// The VM `base` is about to run script on its own thread: answer the queries waiting for it.
 #[inline(always)]
@@ -47,14 +63,15 @@ fn serve(base: &ScriptVmBase) {
     };
     for (_, _, job, tx) in mine {
         let lines = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(base))).unwrap_or_else(|_| vec![err("the query panicked while reading the VM")]);
-        let _ = tx.send(lines);
+        // (the asker reads the answer past this program's end)
+        let _ = tx.send(relax_api::process_heap(|| lines.clone()));
     }
 }
 
 /// The app's event loop is between events (makepad-platform calls this every loop turn): the
 /// queries waiting for a VM this thread owns and is not evaluating are answered now, so an idle
 /// VM (a game between ticks, a paused UI) answers too. One relaxed load when nothing waits.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn serve_idle() {
     if !ANY_PENDING.load(Relaxed) {
         return;
@@ -69,6 +86,30 @@ pub fn serve_idle() {
     }
 }
 
+/// What wakes the app event loops of this process: `(wake, arg)`, called as `wake(arg)` from the
+/// asking thread, so a query for a VM whose thread waits for events is answered at once by
+/// `serve_idle`, not at its next event (an app at rest has none). The wake must touch no
+/// statics of the app: under relax they are per domain, and the asking thread is not the app's.
+static WAKERS: Mutex<Vec<(extern "C" fn(u32), u32)>> = Mutex::new(Vec::new());
+
+/// An event loop that calls `serve_idle` is open: `wake(arg)` wakes it.
+#[relax_api::relax_api]
+pub fn add_idle_waker(wake: extern "C" fn(u32), arg: u32) {
+    if let Ok(mut w) = WAKERS.lock() {
+        if !w.contains(&(wake, arg)) {
+            relax_api::process_heap(|| w.push((wake, arg)));
+        }
+    }
+}
+
+/// The loop `add_idle_waker` named has ended.
+#[relax_api::relax_api]
+pub fn remove_idle_waker(wake: extern "C" fn(u32), arg: u32) {
+    if let Ok(mut w) = WAKERS.lock() {
+        w.retain(|x| *x != (wake, arg));
+    }
+}
+
 /// Runs `job` on VM `id`'s thread at its next safe point, waiting up to `wait_ms`.
 fn run_on(id: u32, wait_ms: u64, job: Job) -> Vec<String> {
     let (tx, rx) = channel();
@@ -76,6 +117,15 @@ fn run_on(id: u32, wait_ms: u64, job: Job) -> Vec<String> {
     if let Ok(mut p) = PENDING.lock() {
         p.push((id, me, job, tx));
         ANY_PENDING.store(true, Relaxed);
+    }
+    let wakers: Vec<(extern "C" fn(u32), u32)> = WAKERS.lock().map(|w| w.clone()).unwrap_or_default();
+    for (wake, arg) in wakers {
+        if !relax_api::app_call(|| wake(arg)) {
+            // its code's run has ended
+            if let Ok(mut w) = WAKERS.lock() {
+                w.retain(|x| *x != (wake, arg));
+            }
+        }
     }
     match rx.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
         Ok(lines) => lines,
@@ -182,6 +232,17 @@ fn write_value(heap: &ScriptHeap, v: ScriptValue, depth: usize, left: &mut usize
                 seen.pop();
             }
         }
+    } else if let Some((vt, data)) = v.as_pod().and_then(|p| vec_pod(heap, p)) {
+        let _ = write!(out, "{}(", vt.name());
+        for i in 0..vt.dims() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_value(heap, heap.pod_swizzle_vec1(vt, data, i, NoTrap), 0, left, out, seen);
+        }
+        out.push(')');
+    } else if v.is_pod() {
+        out.push_str("<pod>");
     } else if v.is_handle() {
         out.push_str("<handle>");
     } else if v.is_err() {
@@ -196,7 +257,8 @@ fn write_value(heap: &ScriptHeap, v: ScriptValue, depth: usize, left: &mut usize
 
 /// A path `companions[0].near` as its root name and steps.
 enum Step {
-    Field(LiveId),
+    /// the field as an id, and as written (an id alone prints as its hash)
+    Field(LiveId, String),
     Index(usize),
 }
 
@@ -212,7 +274,7 @@ fn parse_path(p: &str) -> Result<(LiveId, Vec<Step>), String> {
     while !rest.is_empty() {
         if let Some(r) = rest.strip_prefix('.') {
             let end = r.find(|c: char| c == '.' || c == '[').unwrap_or(r.len());
-            steps.push(Step::Field(LiveId::from_str(&r[..end])));
+            steps.push(Step::Field(LiveId::from_str(&r[..end]), r[..end].to_string()));
             rest = &r[end..];
         } else if let Some(r) = rest.strip_prefix('[') {
             let end = r.find(']').ok_or_else(|| format!("`{}`: unclosed [", p))?;
@@ -268,7 +330,33 @@ fn lookup(base: &ScriptVmBase, name: LiveId, file: Option<&str>) -> Option<(Scri
     (!v.is_err() && !v.is_nil()).then(|| (v, "module".into()))
 }
 
-fn walk(heap: &ScriptHeap, mut v: ScriptValue, steps: &[Step]) -> Result<ScriptValue, String> {
+/// What a path reached: a value, or (a swizzle of several lanes, which would need a new pod)
+/// its text.
+enum Reached {
+    Value(ScriptValue),
+    Text(String),
+}
+
+/// A vector pod's kind and lanes, read without allocating.
+fn vec_pod(heap: &ScriptHeap, p: ScriptPod) -> Option<(ScriptPodVec, [u32; 4])> {
+    let pod = &heap.pods[p];
+    let ScriptPodTy::Vec(vt) = &heap.pod_types[pod.ty.index as usize].ty else { return None };
+    let mut data = [0u32; 4];
+    for (d, s) in data.iter_mut().zip(pod.data.iter()) {
+        *d = *s;
+    }
+    Some((*vt, data))
+}
+
+/// The lanes a swizzle name picks (`x`, `zy`, `rgb`: one set of letters, 1 to 4 of them).
+fn swizzle_of(n: &str) -> Option<Vec<usize>> {
+    let set = if n.chars().all(|c| "xyzw".contains(c)) { "xyzw" } else { "rgba" };
+    let lanes: Vec<usize> = n.chars().map(|c| set.find(c)).collect::<Option<_>>()?;
+    (1..=4).contains(&lanes.len()).then_some(lanes)
+}
+
+fn walk(base: &ScriptVmBase, mut v: ScriptValue, steps: &[Step]) -> Result<Reached, String> {
+    let heap = &base.heap;
     for (k, s) in steps.iter().enumerate() {
         v = match s {
             Step::Index(i) => match (v.as_array(), v.as_object()) {
@@ -282,16 +370,34 @@ fn walk(heap: &ScriptHeap, mut v: ScriptValue, steps: &[Step]) -> Result<ScriptV
                 (_, Some(o)) => heap.vec_value(o, *i, NoTrap),
                 _ => return Err(format!("step {}: not a list ({})", k + 1, short_value(heap, v, 0, 40))),
             },
-            Step::Field(f) => match v.as_object() {
-                Some(o) => heap.value(o, (*f).into(), NoTrap),
-                None => return Err(format!("step {}: `{}` of a non-object ({})", k + 1, f, short_value(heap, v, 0, 40))),
+            Step::Field(f, name) => match (v.as_object(), v.as_pod()) {
+                (Some(o), _) => heap.value(o, (*f).into(), NoTrap),
+                // a vector's lanes and swizzles, as `v.x` / `v.xy` read them (read-only: a
+                // swizzle of several lanes is shown as text, it would take a new pod)
+                (_, Some(p)) => {
+                    let Some((vt, data)) = vec_pod(heap, p) else {
+                        return Err(format!("step {}: `{}` of a pod that is not a vector (only vectors are probed)", k + 1, name));
+                    };
+                    let Some(lanes) = swizzle_of(name).filter(|l| l.iter().all(|&i| i < vt.dims())) else {
+                        return Err(format!("step {}: `{}` is not a lane of a {} (x y z w / r g b a, up to {})", k + 1, name, vt.name(), vt.dims()));
+                    };
+                    if lanes.len() == 1 {
+                        heap.pod_swizzle_vec1(vt, data, lanes[0], NoTrap)
+                    } else if k + 1 == steps.len() {
+                        let parts: Vec<String> = lanes.iter().map(|&i| short_value(heap, heap.pod_swizzle_vec1(vt, data, i, NoTrap), 0, 40)).collect();
+                        return Ok(Reached::Text(format!("({})", parts.join(", "))));
+                    } else {
+                        return Err(format!("step {}: a swizzle of several lanes ends a path", k + 1));
+                    }
+                }
+                _ => return Err(format!("step {}: `{}` of a non-object ({})", k + 1, name, short_value(heap, v, 0, 40))),
             },
         };
         if v.is_err() {
             return Err(format!("step {}: no such field / item", k + 1));
         }
     }
-    Ok(v)
+    Ok(Reached::Value(v))
 }
 
 /// The top-level names of one scope (its own map, not its protos).
@@ -404,6 +510,11 @@ pub(crate) fn trace_wants(type_name: &str, method: LiveId) -> Option<String> {
 /// A traced call returned: its arguments and result, formatted on the VM's thread.
 #[cold]
 pub(crate) fn trace_record(base: &ScriptVmBase, verb: String, ip: ScriptIp, args: ScriptObject, ret: ScriptValue) {
+    // (what the trace keeps is read past this program's end)
+    relax_api::process_heap(|| trace_record_here(base, verb.clone(), ip, args, ret))
+}
+
+fn trace_record_here(base: &ScriptVmBase, verb: String, ip: ScriptIp, args: ScriptObject, ret: ScriptValue) {
     let heap = &base.heap;
     // positional arguments, the `self` key left out
     let mut a = String::new();
@@ -522,8 +633,9 @@ fn get_job(path: String, file: Option<String>, depth: usize) -> Job {
         let near: Vec<String> = scopes(base, file.as_deref()).into_iter().take(3).flat_map(|(_, _, o)| names_of(&base.heap, o, 64).into_iter().map(|x| x.0)).take(24).collect();
         return vec![err(&format!("no name `{}` in V{}'s scripts; some names: {}", root, vm_of(base).unwrap_or(0), near.join(", ")))];
     };
-    match walk(&base.heap, v, &steps) {
-        Ok(v) => {
+    match walk(base, v, &steps) {
+        Ok(Reached::Text(t)) => vec![format!("{{\"path\":{},\"from\":{},\"value\":{}}}", json_str(&path), json_str(&from), json_str(&t))],
+        Ok(Reached::Value(v)) => {
             let mut rows = vec![format!("{{\"path\":{},\"from\":{},\"value\":{}}}", json_str(&path), json_str(&from), json_str(&short_value(&base.heap, v, depth, 4000)))];
             // a list of objects: one row per item, so a table can show them
             if let Some(a) = v.as_array() {
@@ -539,6 +651,118 @@ fn get_job(path: String, file: Option<String>, depth: usize) -> Job {
 })
 }
 
+/// What roots the heap, a leak hunt's reading: each kind of root the marker starts from, with
+/// what it reaches beyond the kinds before it; the Rust-held object refs last, each with its own
+/// reach beyond everything else, the `top` largest with their type and where they were made. Two
+/// readings around an edit: the root whose reach grew keeps the old objects.
+fn roots_job(top: usize) -> Job {
+    Box::new(move |base: &ScriptVmBase| {
+        use crate::thread::ScriptMe;
+        let heap = &base.heap;
+        let (mut objects, mut arrays) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        let mut rows = Vec::new();
+        let mut kind = |name: &str, seeds: Vec<ScriptValue>, objects: &mut std::collections::HashSet<ScriptObject>, arrays: &mut std::collections::HashSet<ScriptArray>| {
+            let n = heap.reach_values(seeds, objects, arrays);
+            rows.push(format!("{{\"root\":{},\"reaches\":{}}}", json_str(name), n));
+        };
+        kind("type protos", heap.type_check.iter().filter_map(|t| t.object.as_ref().map(|o| o.proto)).collect(), &mut objects, &mut arrays);
+        kind("type defaults", heap.type_defaults.values().map(|&o| o.into()).collect(), &mut objects, &mut arrays);
+        let mut stacks = Vec::new();
+        let mut labels = std::collections::HashMap::new();
+        for i in 0..base.threads.len() {
+            let Some(t) = base.threads.get(i) else { continue };
+            if let Some(end) = &t.root_end_scope {
+                labels.insert(end.as_object(), format!("T{i} root end scope"));
+            }
+            stacks.extend(t.stack.iter().copied());
+            stacks.extend(t.slots.iter().copied());
+            stacks.extend(t.continuation_roots());
+            stacks.extend(t.scopes.iter().map(|&o| ScriptValue::from(o)));
+            for me in t.mes.iter() {
+                match me {
+                    ScriptMe::Object(o) => stacks.push((*o).into()),
+                    ScriptMe::Call { sself, args, .. } => {
+                        stacks.extend(*sself);
+                        stacks.push((*args).into());
+                    }
+                    ScriptMe::Array(a) => stacks.push((*a).into()),
+                    ScriptMe::Pod { .. } => {}
+                }
+            }
+            stacks.extend(t.loops.iter().filter_map(|l| l.values.as_ref().map(|v| v.source)));
+            stacks.extend(t.trap.err_borrow().iter().map(|e| e.value));
+            match t.trap.get_on() {
+                Some(ScriptTrapOn::Return(v) | ScriptTrapOn::Uncaught(v) | ScriptTrapOn::Bail(v)) => stacks.push(v),
+                Some(ScriptTrapOn::CallBack { scope, .. }) => stacks.push(scope.into()),
+                _ => {}
+            }
+        }
+        kind("thread stacks", stacks, &mut objects, &mut arrays);
+        {
+            let bodies = base.code.bodies.borrow();
+            let mut values = Vec::new();
+            for (i, b) in bodies.iter().enumerate() {
+                if b.transient {
+                    continue;
+                }
+                if let ScriptSource::Mod(m) = &b.source {
+                    values.extend(m.values.iter().copied());
+                }
+                labels.insert(b.scope.as_object(), format!("B{i} scope {}", body_file(b)));
+                labels.insert(b.me.as_object(), format!("B{i} me {}", body_file(b)));
+                if let Some(end) = &b.end_scope {
+                    labels.insert(end.as_object(), format!("B{i} end scope {}", body_file(b)));
+                }
+            }
+            kind("script_mod values", values, &mut objects, &mut arrays);
+        }
+        kind("native type tables", base.code.native.borrow().type_table.iter().flat_map(|m| m.iter().map(|(_, &o)| ScriptValue::from(o))).collect(), &mut objects, &mut arrays);
+        let roots = heap.roots.get();
+        kind("Rust array refs", roots.rooted_slots(crate::roots::ROOT_ARRAY).map(|i| ScriptArray::new(i, heap.arrays.generation(i as usize)).into()).collect(), &mut objects, &mut arrays);
+        let refs: Vec<ScriptObject> = roots.rooted_slots(crate::roots::ROOT_OBJECT).map(|i| ScriptObject::new(i, heap.objects.generation(i as usize))).collect();
+        let mut each: Vec<(usize, ScriptObject)> = refs.iter().map(|&o| (heap.reach_values(vec![o.into()], &mut objects, &mut arrays), o)).collect();
+        rows.push(format!("{{\"root\":\"Rust object refs\",\"refs\":{},\"reaches\":{}}}", refs.len(), each.iter().map(|e| e.0).sum::<usize>()));
+        // the allocated objects none of these reach: garbage the next collection takes, or kept
+        // by what the marker adds (live transient bodies), by where they were made
+        let mut unreached: std::collections::HashMap<ScriptIp, usize> = std::collections::HashMap::new();
+        let alloced = heap.alloced_object_ids();
+        for o in &alloced {
+            if !objects.contains(o) {
+                *unreached.entry(heap.made_at(*o)).or_default() += 1;
+            }
+        }
+        rows.push(format!("{{\"reachable\":{},\"arrays\":{},\"alloced\":{},\"unreached\":{},\"threads\":{}}}", objects.len(), arrays.len(), alloced.len(), alloced.len() - alloced.iter().filter(|o| objects.contains(o)).count(), base.threads.len()));
+        let mut sites: Vec<(ScriptIp, usize)> = unreached.into_iter().collect();
+        sites.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        for (ip, n) in sites.into_iter().take(top) {
+            let at = if ip.is_unknown() { "native".to_string() } else { base.code.ip_to_loc_plain(ip).map_or_else(|| "?".to_string(), |l| l.to_string()) };
+            rows.push(format!("{{\"unreached_made\":{},\"objects\":{}}}", json_str(&at), n));
+        }
+        // the refs by what they hold (type, where made): a group that grows by one per design
+        // re-run is a holder that keeps each run's object
+        let mut groups: std::collections::HashMap<(String, ScriptIp), usize> = std::collections::HashMap::new();
+        for &o in &refs {
+            let ty = heap.object_type_name_in_chain(o).map_or_else(|| "-".to_string(), |t| t.to_string());
+            *groups.entry((ty, heap.made_at(o))).or_default() += 1;
+        }
+        let mut groups: Vec<((String, ScriptIp), usize)> = groups.into_iter().filter(|g| g.1 > 1).collect();
+        groups.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        for ((ty, made), n) in groups.into_iter().take(top * 4) {
+            let made = if made.is_unknown() { "native".to_string() } else { base.code.ip_to_loc_plain(made).map_or_else(|| "?".to_string(), |l| l.to_string()) };
+            rows.push(format!("{{\"refs_to\":{},\"made\":{},\"refs\":{}}}", json_str(&ty), json_str(&made), n));
+        }
+        each.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (n, o) in each.into_iter().take(top) {
+            let ty = heap.object_type_name_in_chain(o).map_or_else(|| "-".to_string(), |t| t.to_string());
+            let made = heap.made_at(o);
+            let made = if made.is_unknown() { "native".to_string() } else { base.code.ip_to_loc_plain(made).map_or_else(|| "?".to_string(), |l| l.to_string()) };
+            let label = labels.get(&o).cloned().unwrap_or_default();
+            rows.push(format!("{{\"ref\":{},\"reaches\":{},\"type\":{},\"made\":{},\"is\":{}}}", o.index(), n, json_str(&ty), json_str(&made), json_str(&label)));
+        }
+        rows
+    })
+}
+
 // ------------------------------------------------------------------ the commands
 
 /// The commands this module answers (first word), for the host's command table.
@@ -546,7 +770,7 @@ fn get_job(path: String, file: Option<String>, depth: usize) -> Job {
 
 /// `probe add game.splash:76 [dist,config.near]`: every time a VM starts running line 76 of a
 /// file ending in game.splash, the values of the names (or, without names, the frame's locals and
-/// the innermost scope's own names) are recorded, newest kept; `probe read SP<n>` shows them as
+/// the call's dynamic names) are recorded, newest kept; `probe read SP<n>` shows them as
 /// the Rust probes' table. The VM loop pays one relaxed load per instruction while no line probe
 /// exists; while one does, each instruction checks the (thread-cached, sorted) target ips.
 struct LineProbe {
@@ -653,25 +877,35 @@ fn targets_of(base: &ScriptVmBase) -> Targets {
     t
 }
 
-/// The frame's names at a probe hit: the slot-compiled locals (their names from the body's slot
-/// table: the nearest SLOTS_FRAME before `ip`, when the slab's top frame has its size), then the
-/// innermost scope's own names.
+/// The frame's names at a probe hit: the slot-compiled locals in scope at `ip` (their names and
+/// spans from the slot table of the frame holding `ip`, when the slab's top frame has its size),
+/// then the dynamic names of the call's scopes.
 fn frame_names(base: &ScriptVmBase, body: usize, ip: usize, cap: usize) -> Vec<(String, ScriptValue)> {
     let mut out = Vec::new();
     let th = base.threads.cur_ref();
     if let Some(bodies) = base.code.bodies.try_borrow() {
         if let Some(b) = bodies.get(body) {
-            let frame = b.parser.slot_frames.iter().filter(|f| f.0 as usize <= ip).max_by_key(|f| f.0);
-            if let Some((_, names)) = frame {
+            // the frame whose code holds `ip` (a fn body's slots: its code is the frame's own),
+            // and in it the lets bound at `ip`: after their let, until the loop holding them
+            // exits. A let not yet run on this pass, or whose loop has ended, is not in scope.
+            let frame = b.parser.slot_frames.iter().find(|f| f.0 as usize <= ip && ip < f.3 as usize);
+            if let Some((_, names, spans, _)) = frame {
                 if th.slot_base + names.len() == th.slots.len() {
                     for (i, n) in names.iter().enumerate() {
-                        out.push((n.to_string(), th.slots[th.slot_base + i]));
+                        let (from, to) = spans[i];
+                        if (from as usize..to as usize).contains(&ip) {
+                            out.push((n.to_string(), th.slots[th.slot_base + i]));
+                        }
                     }
                 }
             }
         }
     }
-    if let Some(&scope) = th.scopes.last() {
+    // the dynamic names of this call: its scope and the loop and shadow scopes above it (a
+    // `let` of a name already in a scope, or a loop's iteration, pushes one), newest first so a
+    // shadowed name reads its latest value; never the caller's scopes below the call's own
+    let first = th.calls.last().map_or(0, |c| c.bases.scope).min(th.scopes.len());
+    for &scope in th.scopes[first..].iter().rev() {
         for (k, v) in names_of(&base.heap, scope, cap) {
             if !out.iter().any(|x| x.0 == k) {
                 out.push((k, v));
@@ -706,8 +940,9 @@ fn record_line_probe(base: &ScriptVmBase, id: u32, body: usize, ip: usize) {
                             th.scopes.last().map(|&s| heap.value(s, root.into(), NoTrap)).filter(|v| !v.is_err() && !v.is_nil())
                         }).or_else(|| lookup(base, root, None).map(|x| x.0));
                         match v0 {
-                            Some(v) => match walk(heap, v, &steps) {
-                                Ok(v) => short_value(heap, v, 1, 80),
+                            Some(v) => match walk(base, v, &steps) {
+                                Ok(Reached::Value(v)) => short_value(heap, v, 1, 80),
+                                Ok(Reached::Text(t)) => t,
                                 Err(e) => format!("({})", e),
                             },
                             None => "(not in scope)".to_string(),
@@ -753,7 +988,7 @@ fn line_probe_cmd(words: &[String], kv: &[(String, String)]) -> Vec<String> {
                 "{{\"probe\":\"SP{}\",\"at\":{},\"records\":{},\"note\":\"records each time a VM starts running the line (before it runs); no hit yet means the line has not run since\",\"more\":[\"probe read SP{}\",\"probe rm SP{}\",\"src {} line={}\"]}}",
                 id,
                 json_str(&format!("{}:{}", file, line)),
-                json_str(&if names.is_empty() { "the frame's locals and the innermost scope's names".to_string() } else { names.join(", ") }),
+                json_str(&if names.is_empty() { "the frame's locals and the call's scope names".to_string() } else { names.join(", ") }),
                 id,
                 id,
                 json_str(&file),
@@ -806,6 +1041,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
 ];
 
 /// Answers `words` (the command first) with `kv`; None when the command is not one of ours.
+#[relax_api::relax_api(loader = "the loader answers inspect queries: JIT code has no use for it")]
 pub fn query(words: &[String], kv: &[(String, String)]) -> Option<Vec<String>> {
     let get = |k: &str| kv.iter().rev().find(|x| x.0 == k).map(|x| x.1.clone());
     let vm_arg = get("vm").and_then(|v| v.trim_start_matches('V').parse::<u32>().ok());
@@ -880,6 +1116,12 @@ pub fn query(words: &[String], kv: &[(String, String)]) -> Option<Vec<String>> {
             // (a search asks every VM; `id` is the default for the rest)
             let file = get("in");
             match words.get(1).map(String::as_str) {
+                Some("roots") => {
+                    let top = get("top").and_then(|v| v.parse::<usize>().ok()).unwrap_or(12).clamp(1, 200);
+                    let mut out = vec![format!("{{\"vm\":\"V{}\"}}", id)];
+                    out.extend(run_on(id, wait, roots_job(top)));
+                    out
+                }
                 Some("get") => {
                     let Some(path) = words.get(2).cloned() else { return Some(vec![err("usage: vm get <path> (`companions`, `companions[0].near`)")]) };
                     let depth = get("depth").and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).clamp(0, 8);
@@ -908,9 +1150,47 @@ pub fn query(words: &[String], kv: &[(String, String)]) -> Option<Vec<String>> {
                     })));
                     out
                 }
-                _ => vec![err("usage: vm globals [in=<file>] | vm get <path> [in=<file>] [depth=3]")],
+                _ => vec![err("usage: vm globals [in=<file>] | vm get <path> [in=<file>] [depth=3] | vm roots [top=12]")],
             }
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::roots_job;
+    use crate::*;
+
+    #[test]
+    fn vm_roots_reaches_an_object_held_only_by_a_suspended_native() {
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        let probe = vm.new_module(id!(probe));
+        vm.add_method(probe, id_lut!(hold), script_args_def!(cb = NIL), |vm, args| {
+            if let Some((keep, _)) = vm.take_call_back() { return keep[0]; }
+            let cb = vm.value(args, id!(cb));
+            let only_root = vm.heap_mut().new_object().into();
+            vm.call_back(cb, &[], [only_root, NIL, NIL, NIL]).unwrap_or(NIL)
+        });
+        vm.set_run_budget(Some(ScriptRunBudget::slice(std::time::Duration::ZERO, 1)));
+        let _ = vm.eval(ScriptMod::new("", "", "continuation_roots.splash", 0, 0, "mod.probe.hold(fn(){ return 1 })\n;", &[]));
+        while vm.thread().native_conts.is_empty() {
+            assert!(vm.run_yielded(), "the probe must enter its callback");
+            vm.resume();
+        }
+        fn reached(vm: &ScriptVm) -> usize {
+            let rows = roots_job(1)(&vm.bx);
+            rows.iter().find_map(|r| r.strip_prefix("{\"root\":\"thread stacks\",\"reaches\":"))
+                .unwrap().trim_end_matches('}').parse().unwrap()
+        }
+        let with = reached(&vm);
+        let record = vm.thread_mut().native_conts.pop().unwrap();
+        assert_eq!(with, reached(&vm) + 1, "vm roots counts the object reachable only from the continuation");
+        vm.thread_mut().native_conts.push(record);
+        vm.gc();
+        vm.set_run_budget(None);
+        let object = vm.resume().as_object().expect("the probe returned its kept object");
+        assert!(vm.heap().object_alive(object), "the kept object survived GC between slices");
+    }
 }

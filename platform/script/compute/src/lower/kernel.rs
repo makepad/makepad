@@ -18,7 +18,7 @@
 //! Inputs `time` (f32), `seed` and `count` (i32) are always available.
 //! Buffer accesses clamp to the host buffer's real length, so a kernel
 //! cannot read or write outside what the host bound.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use super::*;
 
@@ -42,10 +42,9 @@ pub const K_HOST_ERR: u32 = 22;
 /// The op-equivalents one host call may cost for its actual input (0: no
 /// limit); set from admission.
 pub const K_HOST_LIMIT: u32 = 23;
-/// What a run's loops counted (see `crate::work`), stored after its
-/// element loop (four-wide code: its lanes summed).
+/// Low and high words of the work counted in this run, summed across SIMD lanes.
 pub const K_WORK: u32 = 24;
-pub const K_PARAMS: u32 = 25;
+pub const K_PARAMS: u32 = K_WORK + 2;
 /// Most elements one call may run.
 pub const ELEMENT_CAP: u32 = 1 << 30;
 pub const MAX_BUFFERS: usize = 64;
@@ -161,8 +160,8 @@ pub enum MathMode {
     Portable,
     /// The f32 polynomials of `Fast`, unfused: only IEEE f32 operations,
     /// each rounded once (no f64, no fused multiply-add), so a GPU shader
-    /// with precise math computes the same bits (the SDF engine bakes a
-    /// distance kernel on the GPU and checks it against this one); NaN
+    /// with precise math computes the same bits (a host can bake a
+    /// distance kernel on the GPU and check it against this one); NaN
     /// results are stored as one canonical quiet NaN.
     Exact32,
 }
@@ -194,6 +193,8 @@ pub struct KernelLowered {
     /// ones that stayed constants (source offsets).
     pub live: Vec<crate::lower::LiveParam>,
     pub folded: Vec<usize>,
+    /// A traced lowering's result (`trace.rs`).
+    pub trace: Option<crate::lower::trace::TraceParts>,
 }
 
 /// A host-defined record layout (a GPU vertex or instance struct from the
@@ -284,7 +285,7 @@ fn type_words(name: &str) -> Option<(T, u32)> {
     })
 }
 
-impl Lowerer {
+impl Lowerer<'_> {
     /// Registers host layouts as structs (fields at their given offsets).
     fn add_layouts(&mut self, layouts: &[Layout]) -> LResult<()> {
         for lay in layouts {
@@ -570,7 +571,7 @@ impl Lowerer {
 }
 
 /// Lowers a kernel.
-pub fn lower_kernel(items: &[Item], prelude_base: usize, layouts: &[Layout], live: Option<crate::lower::LiveLift>) -> Result<KernelLowered, ShaderError> {
+pub fn lower_kernel(items: &[Item], prelude_base: usize, layouts: &[Layout], live: Option<crate::lower::LiveLift>, trace: bool) -> Result<KernelLowered, ShaderError> {
     let mut l = new_lowerer(prelude_base, Domain::Kernel);
     l.live = live;
     l.add_layouts(layouts)?;
@@ -588,12 +589,21 @@ pub fn lower_kernel(items: &[Item], prelude_base: usize, layouts: &[Layout], liv
                 };
                 continue;
             }
+            // `let ranges = whole`: run-time `for` ranges run to their end.
+            if name == "ranges" {
+                if !matches!(&value.kind, ExprKind::Ident(m) if m == "whole") {
+                    return err(*span, "`let ranges = whole` (run-time `for` ranges run to their end, past the loop cap)");
+                }
+                l.whole_ranges = true;
+                continue;
+            }
         }
         rest.push(item.clone());
     }
     let items = &rest[..];
     l.portable = math == MathMode::Portable;
     l.top(items)?;
+    l.trace = trace.then(Default::default);
     let entries: Vec<&str> = ENTRIES.iter().copied().filter(|e| l.fns.contains_key(*e)).collect();
     let entry_name = match entries[..] {
         [e] => e.to_string(),
@@ -614,7 +624,11 @@ pub fn lower_kernel(items: &[Item], prelude_base: usize, layouts: &[Layout], liv
         return err(entry.span, format!("`fn {}(i)` takes the element index", entry_name));
     }
     let init = match l.fns.get("init").cloned() {
-        Some(f) => Some(l.init_program(&f)?),
+        Some(f) => {
+            let program = l.init_program(&f)?;
+            check_init_cost(&program, f.span)?;
+            Some(program)
+        }
         None => None,
     };
     // The element loop.
@@ -700,6 +714,7 @@ pub fn lower_kernel(items: &[Item], prelude_base: usize, layouts: &[Layout], liv
     program.body = l.b.blocks.into_iter().next().unwrap();
     program.frame_words = l.frame_words;
     program.funcs = l.funcs_out.into_iter().map(|(g, _)| g).collect();
+    let trace = l.trace.take().map(|scope| scope.finish(&program));
     if math != MathMode::Fast {
         canonical_nan_stores(&mut program.body, &mut program.vals);
         for g in &mut program.funcs {
@@ -712,7 +727,8 @@ pub fn lower_kernel(items: &[Item], prelude_base: usize, layouts: &[Layout], liv
         crate::opt::fuse_fma(&mut program);
     }
     let cost = program.cost();
-    if program.air_cost() > MAX_COST_PER_ELEMENT {
+    // A whole range has no worst case to weigh: its host took the cost.
+    if !l.whole_ranges && program.air_cost() > MAX_COST_PER_ELEMENT {
         return Err(ShaderError::new(0, 1, format!("too much work per element (worst case {} ops); reduce loop sizes", cost)));
     }
     // Every kernel counts the ops it runs (its budget is counted work): its
@@ -742,7 +758,42 @@ pub fn lower_kernel(items: &[Item], prelude_base: usize, layouts: &[Layout], liv
         }
         None => (Vec::new(), Vec::new()),
     };
-    Ok(KernelLowered { kind, math, entry: entry_name, program, flat, init, params: l.params, buffers: l.kernel.buffers, shared_init: l.shared_init, cost, element_work, parallel_safe, live, folded })
+    Ok(KernelLowered { kind, math, entry: entry_name, program, flat, init, params: l.params, buffers: l.kernel.buffers, shared_init: l.shared_init, cost, element_work, parallel_safe, live, folded, trace })
+}
+
+/// A host's AIR program ([`crate::kernel::compile_air_impl`]) made ready for the backends, as
+/// [`lower_kernel`]'s tail makes its own: optimized, its work counted, in an element loop.
+pub fn lowered_from_air(mut program: Program, shared: Vec<u32>, buffers: Vec<BufferDecl>, math: MathMode) -> Result<KernelLowered, ShaderError> {
+    if math != MathMode::Fast {
+        canonical_nan_stores(&mut program.body, &mut program.vals);
+    }
+    crate::opt::dce(&mut program);
+    crate::opt::optimize(&mut program);
+    if math == MathMode::Fast {
+        crate::opt::fuse_fma(&mut program);
+    }
+    let cost = program.cost();
+    let Some(element_work) = crate::work::count(&mut program) else {
+        return Err(ShaderError::new(0, 1, "the host's program has no element loop".to_string()));
+    };
+    let flat = program.clone();
+    Ok(KernelLowered {
+        kind: KernelKind::Map,
+        math,
+        entry: "element".to_string(),
+        program,
+        flat,
+        init: None,
+        params: Vec::new(),
+        buffers,
+        shared_init: shared,
+        cost,
+        element_work,
+        parallel_safe: true,
+        live: Vec::new(),
+        folded: Vec::new(),
+        trace: None,
+    })
 }
 
 /// Every f32 stored to a host buffer goes through `x != x ? NaN : x`, so

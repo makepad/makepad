@@ -1,10 +1,13 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::gen_index::GenRef;
 use crate::makepad_live_id::*;
 use crate::opcode::*;
 use std::fmt;
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
+// Equality, order and hash stay on the raw bits (hot paths). A reported error differs in bits
+// from its unreported copy; that loses nothing: two reports differ by ip anyway, and sentinels
+// (`NOT_FOUND`) are never reported.
 #[derive(PartialEq, Eq, Clone, Copy, Hash, Ord, PartialOrd)]
 #[repr(transparent)]
 pub struct ScriptValue(u64);
@@ -19,7 +22,7 @@ impl Default for ScriptValue {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(C)]
 pub struct ScriptIp {
@@ -80,7 +83,7 @@ pub const HEAP_INDEX_BITS: u32 = 24;
 /// Default generation value for new allocations
 pub const GENERATION_ZERO: Generation = 0;
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(C)]
 pub struct ScriptPod {
@@ -110,7 +113,7 @@ impl From<ScriptPod> for ScriptValue {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(C)]
 pub struct ScriptPodType {
@@ -121,7 +124,7 @@ impl ScriptPodType {
     pub const VOID: ScriptPodType = ScriptPodType { index: 0 };
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(C)]
 pub struct ScriptObject {
@@ -129,7 +132,7 @@ pub struct ScriptObject {
     pub(crate) generation: Generation,
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(C)]
 pub struct ScriptArray {
@@ -217,7 +220,7 @@ impl GenRef for ScriptPod {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct ScriptHandleType(pub(crate) u8);
@@ -229,7 +232,7 @@ impl ScriptHandleType {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct ScriptTypeRedux(u8);
@@ -281,7 +284,7 @@ impl fmt::Display for ScriptTypeRedux {
 
 /// repr(C) with `index` first (8 bytes, one register at the C boundary); ordering, hashing and
 /// Debug keep the logical order (ty, index, generation).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Default, Copy, Clone, Eq, PartialEq)]
 #[repr(C)]
 pub struct ScriptHandle {
@@ -421,7 +424,7 @@ impl From<ScriptValue> for ScriptHandle {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ScriptRegex {
     pub(crate) index: u32,
@@ -465,7 +468,7 @@ impl From<ScriptRegex> for ScriptValue {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(C)]
 pub struct ScriptString {
@@ -633,14 +636,14 @@ impl From<Opcode> for ScriptValue {
 }
 // NaN box value
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ValueError {
     pub ty: ScriptValueType,
     pub ip: ScriptIp,
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(transparent)]
 pub struct ScriptValueType(u8);
@@ -843,6 +846,14 @@ macro_rules! err_fn {
 impl ScriptValue {
     pub const TYPE_MASK: u64 = 0xFFFF_FF00_0000_0000;
 
+    // Parallel error tags in the unused range 0x30..=0x43, below handles
+    // (0x50). The upper 16 tag bits belong to the NaN box and bit 7 of the
+    // low tag byte belongs to ids, so neither is a spare reported flag.
+    // Include ERR_LAST to preserve the existing inclusive is_err range.
+    const REPORTED_ERR_OFFSET: u64 = (0x30 - ScriptValueType::ERR_FIRST.0 as u64) << 40;
+    const TYPE_REPORTED_ERR_FIRST: u64 = ScriptValueType::ERR_FIRST.to_u64() + Self::REPORTED_ERR_OFFSET;
+    const TYPE_REPORTED_ERR_LAST: u64 = ScriptValueType::ERR_LAST.to_u64() + Self::REPORTED_ERR_OFFSET;
+
     pub const TYPE_TRACED_NAN_MAX: u64 = ScriptValueType::NAN.to_u64() | 0xFF_FFFF_FFFF;
     pub const NAN: ScriptValue = ScriptValue(Self::TYPE_NAN);
 
@@ -890,7 +901,7 @@ impl ScriptValue {
         if self.is_non_nan_number() {
             return ScriptValueType::F64;
         }
-        ScriptValueType::from_u64(self.0 & Self::TYPE_MASK)
+        ScriptValueType::from_u64(self.unreported_bits() & Self::TYPE_MASK)
     }
 
     // Errors
@@ -927,8 +938,36 @@ impl ScriptValue {
 
     #[inline]
     pub const fn is_err(&self) -> bool {
-        (self.0 & Self::TYPE_MASK) >= ScriptValueType::ERR_FIRST.to_u64()
-            && (self.0 & Self::TYPE_MASK) <= ScriptValueType::ERR_LAST.to_u64()
+        // One range: the tags between ERR_LAST and the reported range are unused, so this costs
+        // what the unreported check alone did.
+        let ty = self.0 & Self::TYPE_MASK;
+        ty >= ScriptValueType::ERR_FIRST.to_u64() && ty <= Self::TYPE_REPORTED_ERR_LAST
+    }
+
+    /// Whether this error has already been queued by a real trap.
+    #[inline]
+    pub const fn is_reported_err(&self) -> bool {
+        let ty = self.0 & Self::TYPE_MASK;
+        ty >= Self::TYPE_REPORTED_ERR_FIRST && ty <= Self::TYPE_REPORTED_ERR_LAST
+    }
+
+    #[inline]
+    const fn unreported_bits(&self) -> u64 {
+        if self.is_reported_err() {
+            self.0 - Self::REPORTED_ERR_OFFSET
+        } else {
+            self.0
+        }
+    }
+
+    /// Only ScriptTrapInner::push_err may mark an error, when queuing its report.
+    #[inline]
+    pub(crate) const fn reported_err(self) -> Self {
+        if self.is_err() && !self.is_reported_err() {
+            Self(self.0 + Self::REPORTED_ERR_OFFSET)
+        } else {
+            self
+        }
     }
 
     #[inline]
@@ -1148,7 +1187,7 @@ impl ScriptValue {
 
     #[inline]
     pub const fn from_i32(v: i32) -> Self {
-        Self(v as u64 | Self::TYPE_I32)
+        Self(v as u32 as u64 | Self::TYPE_I32)
     }
 
     #[inline]

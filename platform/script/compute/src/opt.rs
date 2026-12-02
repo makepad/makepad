@@ -20,6 +20,72 @@
 use crate::ir::{self, Block, Op, Program, Region, Stmt, Val};
 use std::collections::{HashMap, HashSet};
 
+/// Follow marks in program order, including nested blocks.
+fn end_mark(s: &Stmt, mark: &mut Option<u32>) {
+    match s {
+        Stmt::Mark(n) => *mark = Some(*n),
+        Stmt::If(_, t, e) => {
+            for s in t.iter().chain(e) {
+                end_mark(s, mark);
+            }
+        }
+        Stmt::Loop { body, .. } => {
+            for s in body {
+                end_mark(s, mark);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Reorder statements while preserving source effect boundaries. Each
+/// mark is placed once, before the first effect tagged with it or a later
+/// mark, or at the block's end when no such effect remains. Definitions
+/// may cross marks freely; the pass must preserve effect order. Unmarked
+/// blocks need no side table or rebuilding.
+fn reorder(b: &mut Block, inherited: Option<u32>, pass: impl FnOnce(&mut Block, &mut dyn FnMut(usize, usize))) {
+    let mut active = inherited;
+    for s in b.iter() {
+        end_mark(s, &mut active);
+    }
+    if active.is_none() {
+        pass(b, &mut |_, _| {});
+        return;
+    }
+    let mut tags = Vec::new();
+    let mut marks = Vec::new();
+    active = inherited;
+    let mut plain = Vec::with_capacity(b.len());
+    for s in std::mem::take(b) {
+        if let Stmt::Mark(n) = s {
+            active = Some(n);
+            marks.push(n);
+        } else {
+            tags.push(active);
+            end_mark(&s, &mut active);
+            plain.push(s);
+        }
+    }
+    pass(&mut plain, &mut |from, to| {
+        let tag = tags.remove(from);
+        tags.insert(to, tag);
+    });
+    let mut marks = marks.into_iter().peekable();
+    let mut previous = inherited;
+    for (s, tag) in plain.into_iter().zip(tags) {
+        if !matches!(s, Stmt::Def(..)) {
+            debug_assert!(tag >= previous, "reorder must preserve source effect order");
+            while marks.peek().is_some_and(|n| Some(*n) <= tag) {
+                b.push(Stmt::Mark(marks.next().unwrap()));
+            }
+            previous = tag;
+            end_mark(&s, &mut previous);
+        }
+        b.push(s);
+    }
+    b.extend(marks.map(Stmt::Mark));
+}
+
 thread_local! {
     /// What the functions of the program being optimized may write, all
     /// together: a call's effect (each function's passes see only its
@@ -226,37 +292,45 @@ pub fn peel_offsets(p: &mut Program) {
 /// offset in its block (its offset is defined by then; tables never
 /// change), so the reads of one row sit together.
 pub fn cluster_loads(p: &mut Program) {
-    fn block(b: &mut Block) {
+    fn block(b: &mut Block, inherited: Option<u32>) {
+        let mut mark = inherited;
         for s in b.iter_mut() {
             match s {
                 Stmt::If(_, t, e) => {
-                    block(t);
-                    block(e);
+                    block(t, mark);
+                    for s in t.iter() {
+                        end_mark(s, &mut mark);
+                    }
+                    block(e, mark);
                 }
-                Stmt::Loop { body, .. } => block(body),
+                Stmt::Loop { body, .. } => block(body, mark),
                 _ => {}
             }
+            end_mark(s, &mut mark);
         }
-        let mut k = 0;
-        while k < b.len() {
-            if let Stmt::Def(_, Op::Load { region: Region::Shared, off: Some(o), .. }) = b[k] {
-                // The last read at this offset before k, and the run of
-                // reads at it that follows.
-                if let Some(j) = (0..k).rev().find(|&j| matches!(b[j], Stmt::Def(_, Op::Load { region: Region::Shared, off: Some(oo), .. }) if oo == o)) {
-                    let mut at = j + 1;
-                    while at < k && matches!(b[at], Stmt::Def(_, Op::Load { region: Region::Shared, off: Some(oo), .. }) if oo == o) {
-                        at += 1;
-                    }
-                    if at < k {
-                        let s = b.remove(k);
-                        b.insert(at, s);
+        reorder(b, inherited, |b, moved| {
+            let mut k = 0;
+            while k < b.len() {
+                if let Stmt::Def(_, Op::Load { region: Region::Shared, off: Some(o), .. }) = b[k] {
+                    // The last read at this offset before k, and the run of
+                    // reads at it that follows.
+                    if let Some(j) = (0..k).rev().find(|&j| matches!(b[j], Stmt::Def(_, Op::Load { region: Region::Shared, off: Some(oo), .. }) if oo == o)) {
+                        let mut at = j + 1;
+                        while at < k && matches!(b[at], Stmt::Def(_, Op::Load { region: Region::Shared, off: Some(oo), .. }) if oo == o) {
+                            at += 1;
+                        }
+                        if at < k {
+                            let s = b.remove(k);
+                            b.insert(at, s);
+                            moved(k, at);
+                        }
                     }
                 }
+                k += 1;
             }
-            k += 1;
-        }
+        });
     }
-    block(&mut p.body);
+    block(&mut p.body, None);
 }
 
 /// `Wrap(x, n)` of an x proven in `0..n` ([`ir::bounds`]) is x.
@@ -574,7 +648,7 @@ pub fn dead_frame_stores(p: &mut Program) {
 pub fn dead_loops(p: &mut Program) {
     fn effects(b: &Block, depth: u32) -> bool {
         b.iter().any(|s| match s {
-            Stmt::Store { .. } | Stmt::Out { .. } | Stmt::CallHost { .. } | Stmt::Call { .. } => true,
+            Stmt::Store { .. } | Stmt::Out { .. } | Stmt::CallHost { .. } | Stmt::Call { .. } | Stmt::Port { .. } => true,
             Stmt::Break(d) | Stmt::Continue(d) => *d >= depth,
             Stmt::If(_, t, e) => effects(t, depth) || effects(e, depth),
             Stmt::Loop { body, .. } => effects(body, depth + 1),
@@ -635,21 +709,26 @@ pub fn dead_loops(p: &mut Program) {
 /// other store to it and no control flow is crossed, so every word gets
 /// the same value in the same order.
 pub fn cluster_stores(p: &mut Program) {
-    fn block(b: &mut Block) {
+    fn block(b: &mut Block, inherited: Option<u32>) {
+        let mut mark = inherited;
         for s in b.iter_mut() {
             match s {
                 Stmt::If(_, t, e) => {
-                    block(t);
-                    block(e);
+                    block(t, mark);
+                    for s in t.iter() {
+                        end_mark(s, &mut mark);
+                    }
+                    block(e, mark);
                 }
-                Stmt::Loop { body, .. } => block(body),
+                Stmt::Loop { body, .. } => block(body, mark),
                 _ => {}
             }
+            end_mark(s, &mut mark);
         }
         // Stores only move down, so this ends.
-        while cluster_pass(b) {}
+        reorder(b, inherited, |b, moved| while cluster_pass(b, moved) {});
     }
-    fn cluster_pass(b: &mut Block) -> bool {
+    fn cluster_pass(b: &mut Block, move_marks: &mut dyn FnMut(usize, usize)) -> bool {
         let mut moved = false;
         let mut i = 0;
         while i < b.len() {
@@ -670,6 +749,7 @@ pub fn cluster_stores(p: &mut Program) {
             if joins {
                 let st = b.remove(i);
                 b.insert(j - 1, st);
+                move_marks(i, j - 1);
                 moved = true;
                 // The statement that moved into position i is a definition.
                 continue;
@@ -678,7 +758,7 @@ pub fn cluster_stores(p: &mut Program) {
         }
         moved
     }
-    block(&mut p.body);
+    block(&mut p.body, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -750,12 +830,12 @@ fn rename_stmt(s: &mut Stmt, map: &HashMap<u32, Val>) {
                 subst(&mut x.len, map);
             }
         }
-        Stmt::Call { args, .. } => {
+        Stmt::Call { args, .. } | Stmt::Port { args, .. } => {
             for a in args {
                 subst(a, map);
             }
         }
-        Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::Mark(_) | Stmt::Break(_) | Stmt::Continue(_) => {}
     }
 }
 
@@ -882,6 +962,8 @@ impl Writes {
                         self.bufs.insert(x.buf);
                     }
                 }
+                // A port may touch every host buffer, regardless of its arguments.
+                Stmt::Port { .. } => self.bufs.extend(0..=u8::MAX),
                 // What the functions write (not the caller's variables).
                 Stmt::Call { .. } => CALLEE_WRITES.with(|w| {
                     let w = w.borrow();
@@ -968,9 +1050,7 @@ pub fn licm(p: &mut Program) {
                         // Values defined inside the loop (not yet hoisted).
                         let mut inside = HashSet::new();
                         defs_in(body, &mut inside);
-                        let mut hoisted = Vec::new();
-                        hoist(body, &w, ro, &mut inside, &mut hoisted);
-                        out.extend(hoisted);
+                        hoist(body, &w, ro, &mut inside, &mut out);
                     }
                 }
                 _ => {}
@@ -988,7 +1068,7 @@ fn defs_in(b: &Block, out: &mut HashSet<u32>) {
             Stmt::Def(v, _) => {
                 out.insert(v.0);
             }
-            Stmt::CallHost { rets, .. } | Stmt::Call { rets, .. } => {
+            Stmt::CallHost { rets, .. } | Stmt::Call { rets, .. } | Stmt::Port { rets, .. } => {
                 for r in rets {
                     out.insert(r.0);
                 }
@@ -1004,7 +1084,7 @@ fn defs_in(b: &Block, out: &mut HashSet<u32>) {
 }
 
 /// Moves the invariant definitions of `b` (in order, recursively through
-/// branches and inner loops) into `out`.
+/// branches and inner loops) into `out`, leaving source marks in place.
 fn hoist(b: &mut Block, w: &Writes, ro: &HashSet<u8>, inside: &mut HashSet<u32>, out: &mut Vec<Stmt>) {
     let mut keep = Vec::with_capacity(b.len());
     for mut s in std::mem::take(b) {
@@ -1190,6 +1270,7 @@ pub fn if_convert(p: &mut Program) {
         let mut set = HashSet::new();
         for s in b {
             match s {
+                Stmt::Mark(_) => {}
                 Stmt::Def(_, op) => {
                     // A get after a set of the same variable on this side
                     // would read the new value once flattened.
@@ -1242,8 +1323,10 @@ pub fn if_convert(p: &mut Program) {
                             let mut vars: Vec<u32> = st.iter().chain(&se).map(|(v, _)| *v).collect();
                             vars.sort();
                             vars.dedup();
+                            // Flattened effects belong to the enclosing If's
+                            // mark; the branches' marks no longer apply.
                             for x in t.drain(..).chain(e.drain(..)) {
-                                if let Stmt::Def(..) = x {
+                                if matches!(x, Stmt::Def(..)) {
                                     out.push(x);
                                 }
                             }
@@ -1362,7 +1445,9 @@ fn negate_constant_addends(p: &mut Program) {
 }
 
 /// i32 `a * b + c` whose product has no other use becomes one multiply-add
-/// (`Fma::MulAddI`): exact, so every kernel gets it.
+/// (`Fma::MulAddI`): exact, so every kernel gets it. Only within one loop
+/// body: a product `licm` hoisted out of a loop stays out of it, instead of
+/// being fused back into the loop's add and recomputed every iteration.
 pub fn fuse_mla(p: &mut Program) {
     fuse(p, false);
 }
@@ -1370,14 +1455,16 @@ pub fn fuse_mla(p: &mut Program) {
 fn fuse(p: &mut Program, float: bool) {
     let mul = if float { ir::Bin::MulF } else { ir::Bin::MulI };
     let mut uses = vec![0u32; p.vals.len()];
-    let mut muls: HashMap<u32, (Val, Val)> = HashMap::new();
-    fn count(b: &Block, uses: &mut [u32], muls: &mut HashMap<u32, (Val, Val)>, mul: ir::Bin) {
+    // Each product with the loop body that defines it: loops are numbered in
+    // walk order, 0 is the program's own body.
+    let mut muls: HashMap<u32, (Val, Val, u32)> = HashMap::new();
+    fn count(b: &Block, uses: &mut [u32], muls: &mut HashMap<u32, (Val, Val, u32)>, mul: ir::Bin, body: u32, next: &mut u32) {
         for s in b {
             let us: Vec<Val> = match s {
                 Stmt::Def(v, op) => {
                     if let Op::Bin(m, a, b) = op {
                         if *m == mul {
-                            muls.insert(v.0, (*a, *b));
+                            muls.insert(v.0, (*a, *b, body));
                         }
                     }
                     ir::op_uses(op)
@@ -1386,16 +1473,18 @@ fn fuse(p: &mut Program, float: bool) {
                 Stmt::Store { off, val, .. } => off.iter().copied().chain([*val]).collect(),
                 Stmt::Out { idx, val, .. } => vec![*idx, *val],
                 Stmt::If(c, t, e) => {
-                    count(t, uses, muls, mul);
-                    count(e, uses, muls, mul);
+                    count(t, uses, muls, mul, body, next);
+                    count(e, uses, muls, mul, body, next);
                     vec![*c]
                 }
-                Stmt::Loop { body, .. } => {
-                    count(body, uses, muls, mul);
+                Stmt::Loop { body: inner, .. } => {
+                    *next += 1;
+                    let id = *next;
+                    count(inner, uses, muls, mul, id, next);
                     vec![]
                 }
                 Stmt::CallHost { args, slices, .. } => args.iter().copied().chain(slices.iter().flat_map(|x| [x.off, x.len])).collect(),
-                Stmt::Call { args, .. } => args.clone(),
+                Stmt::Call { args, .. } | Stmt::Port { args, .. } => args.clone(),
                 _ => vec![],
             };
             for u in us {
@@ -1403,12 +1492,16 @@ fn fuse(p: &mut Program, float: bool) {
             }
         }
     }
-    count(&p.body, &mut uses, &mut muls, mul);
+    count(&p.body, &mut uses, &mut muls, mul, 0, &mut 0);
     for r in &p.results {
         uses[r.0 as usize] += 1;
     }
     let single = |v: Val| if uses[v.0 as usize] == 1 { muls.get(&v.0).copied() } else { None };
-    fn walk(b: &mut Block, f: &dyn Fn(Val) -> Option<(Val, Val)>, float: bool) {
+    // Integer fusion stays within the product's own loop body. Float fusion
+    // (`fuse_fma`) keeps its earlier reach: it changes rounding, so moving it
+    // would change which results a fast kernel produces.
+    fn walk(b: &mut Block, single: &dyn Fn(Val) -> Option<(Val, Val, u32)>, float: bool, body: u32, next: &mut u32) {
+        let f = |v: Val| single(v).filter(|&(_, _, at)| float || at == body).map(|(a, b, _)| (a, b));
         for s in b {
             match s {
                 Stmt::Def(_, op) => {
@@ -1424,15 +1517,19 @@ fn fuse(p: &mut Program, float: bool) {
                     }
                 }
                 Stmt::If(_, t, e) => {
-                    walk(t, f, float);
-                    walk(e, f, float);
+                    walk(t, single, float, body, next);
+                    walk(e, single, float, body, next);
                 }
-                Stmt::Loop { body, .. } => walk(body, f, float),
+                Stmt::Loop { body: inner, .. } => {
+                    *next += 1;
+                    let id = *next;
+                    walk(inner, single, float, id, next);
+                }
                 _ => {}
             }
         }
     }
-    walk(&mut p.body, &single, float);
+    walk(&mut p.body, &single, float, 0, &mut 0);
     dce(p);
 }
 
@@ -1492,7 +1589,7 @@ pub fn dce(p: &mut Program) {
                         vec![]
                     }
                     Stmt::CallHost { args, slices, .. } => args.iter().copied().chain(slices.iter().flat_map(|x| [x.off, x.len])).collect(),
-                    Stmt::Call { args, .. } => args.clone(),
+                    Stmt::Call { args, .. } | Stmt::Port { args, .. } => args.clone(),
                     _ => vec![],
                 };
                 for u in us {

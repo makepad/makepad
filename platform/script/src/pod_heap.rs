@@ -1,4 +1,4 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::heap::*;
 use crate::mod_pod::*;
 use crate::pod::*;
@@ -17,7 +17,7 @@ pub const POD_EDIT_DATA_MUT: u32 = 1;
 pub const POD_EDIT_NAME_SET: u32 = 2;
 
 /// What pod_view answers: the type and the data words (borrowed from the heap).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct PodView<'a> {
     /// the pod's type (POD_VIEW_DATA), or the type asked for
@@ -28,7 +28,7 @@ pub struct PodView<'a> {
 }
 
 /// What pod_edit answers (by its mode).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct PodEdit {
     pub pod: ScriptPod,
@@ -36,7 +36,7 @@ pub struct PodEdit {
     pub len: usize,
 }
 
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ScriptHeap {
     // POD TYPES
 
@@ -66,6 +66,7 @@ impl ScriptHeap {
             let ptr = ScriptPodType {
                 index: self.pod_types.len() as u32,
             };
+            reserve_free_list(&mut self.pod_types_free, self.pod_types.len() + 1);
             self.shader_types.push(Default::default());
             self.pod_types.push(ScriptPodTypeData {
                 name,
@@ -110,7 +111,7 @@ impl ScriptHeap {
 
     /// Reads a pod by `mode`: POD_VIEW_DATA the pod's type and data words; POD_VIEW_TYPE the type
     /// `ty` (no words).
-    #[relax_api]
+    #[relax_api(run)]
     pub fn pod_view(&self, mode: u32, pod: ScriptPod, ty: ScriptPodType) -> PodView<'_> {
         match mode {
             POD_VIEW_DATA => {
@@ -134,7 +135,7 @@ impl ScriptHeap {
 
     /// Changes pods by `mode`: POD_EDIT_NEW a new pod of type `ty` (`pod`); POD_EDIT_DATA_MUT
     /// the words of `pod` (`ptr`/`len`); POD_EDIT_NAME_SET names type `ty` `name`.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn pod_edit(&mut self, mode: u32, pod: ScriptPod, ty: ScriptPodType, name: LiveId) -> PodEdit {
         match mode {
             POD_EDIT_NEW => PodEdit { pod: self.new_pod_impl(ty), ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0 },
@@ -547,6 +548,7 @@ impl ScriptHeap {
             pod.data.fill(0);
             ptr
         } else {
+            reserve_free_list(&mut self.pods_free, self.pods.len() + 1);
             let (index, generation) = self.pods.push(ScriptPodData {
                 ty,
                 ..Default::default()
@@ -876,6 +878,23 @@ impl ScriptHeap {
         value: ScriptValue,
         trap: ScriptTrap,
     ) -> usize {
+        // A scalar pod (`i32(x)`, `f32(x)`, ...) is one component, as in shader source:
+        // `vec3i(i32(a), i32(b), i32(c))`.
+        if let Some(scalar) = value.as_pod() {
+            let pod = &self.pods[scalar];
+            let word = pod.data.first().copied().unwrap_or(0);
+            let plain = match self.pod_types[pod.ty.index as usize].ty {
+                ScriptPodTy::F32 => Some(ScriptValue::from_f64(f32::from_bits(word) as f64)),
+                ScriptPodTy::F16 => Some(ScriptValue::from_f64(f16_to_f32(word as u16) as f64)),
+                ScriptPodTy::U32 => Some(ScriptValue::from_f64(word as f64)),
+                ScriptPodTy::I32 => Some(ScriptValue::from_f64(word as i32 as f64)),
+                ScriptPodTy::Bool => Some(ScriptValue::from_bool(word != 0)),
+                _ => None,
+            };
+            if let Some(plain) = plain {
+                return self.pod_write_vec(ot, offset_of, out_data, plain, trap);
+            }
+        }
         if let Some(value) = value.as_number() {
             if offset_of >= ot.elem_size() * ot.dims() {
                 script_err_pod!(

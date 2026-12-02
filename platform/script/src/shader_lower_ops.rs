@@ -17,7 +17,7 @@ fn is_uint_pod(b: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool 
     t == b.pod_u32 || t == b.pod_vec2u || t == b.pod_vec3u || t == b.pod_vec4u
 }
 
-fn is_float_pod(b: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool {
+pub(crate) fn is_float_pod(b: &crate::mod_pod::ScriptPodBuiltins, t: ScriptPodType) -> bool {
     t == b.pod_f32
         || t == b.pod_f16
         || t == b.pod_vec2f
@@ -91,7 +91,7 @@ impl IrFnCompiler {
         }
     }
 
-    fn lit_of(&self, e: ExprId) -> Option<IrLit> {
+    pub(crate) fn lit_of(&self, e: ExprId) -> Option<IrLit> {
         if e == NO_EXPR {
             return None;
         }
@@ -128,8 +128,12 @@ impl IrFnCompiler {
                             x % y
                         }
                     }
-                    BinOp::Shl => x.wrapping_shl(y as u32),
-                    BinOp::Shr => x.wrapping_shr(y as u32),
+                    BinOp::Shl | BinOp::Shr if !(0..=63).contains(&y) => {
+                        let err = script_err_shader!(self.trap, "shift count {y} is outside 0..=63");
+                        return Some((ShaderType::Error(err), self.err_expr()));
+                    }
+                    BinOp::Shl => x << y,
+                    BinOp::Shr => x >> y,
                     BinOp::BitAnd => x & y,
                     BinOp::BitOr => x | y,
                     BinOp::BitXor => x ^ y,
@@ -192,6 +196,23 @@ impl IrFnCompiler {
                 Some((ShaderType::AbstractFloat, e))
             }
             _ => None,
+        }
+    }
+
+    /// Check the RHS before settling an abstract count narrows it to u32.
+    fn check_shift_count(&self, op: BinOp, rhs: ExprId) {
+        if !matches!(op, BinOp::Shl | BinOp::Shr) {
+            return;
+        }
+        let count = match self.lit_of(rhs) {
+            Some(IrLit::AbstractInt(v)) => v,
+            Some(IrLit::I32(v)) => i64::from(v),
+            Some(IrLit::U32(v)) => i64::from(v),
+            Some(IrLit::AbstractFloat(v)) => v as i64,
+            _ => return,
+        };
+        if !(0..=31).contains(&count) {
+            script_err_shader!(self.trap, "shift count {count} is outside 0..=31");
         }
     }
 
@@ -324,7 +345,10 @@ impl IrFnCompiler {
     pub(crate) fn handle_logic_test(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, opargs: OpcodeArgs, op: BinOp) {
         let (first_type, first) = self.pop_resolved(vm, output);
         let target_ip = self.trap.ip.index + opargs.to_u32();
-        self.mes.push(IrMe::LogicOp { target_ip, op, first, first_type });
+        // Receiver temporaries and statement-valued RHS expressions belong to
+        // the guarded operand, not to the surrounding statement block.
+        self.blocks.push(Vec::new());
+        self.mes.push(IrMe::LogicOp { target_ip, block_depth: self.blocks.len(), op, first, first_type });
     }
 
     pub(crate) fn handle_logic_phi(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput) {
@@ -335,7 +359,7 @@ impl IrFnCompiler {
                 i -= 1;
                 match &self.mes[i] {
                     IrMe::FnBody { .. } | IrMe::ForLoop { .. } | IrMe::LoopBody { .. } | IrMe::IfBody { .. } => continue,
-                    IrMe::LogicOp { target_ip, .. } if self.trap.ip.index >= *target_ip => {
+                    IrMe::LogicOp { target_ip, block_depth, .. } if self.trap.ip.index >= *target_ip && self.blocks.len() == *block_depth => {
                         ready = Some(i);
                         break;
                     }
@@ -348,6 +372,18 @@ impl IrFnCompiler {
             if let IrMe::LogicOp { op, first, first_type, .. } = self.mes.remove(index) {
                 let (second_type, second) = self.pop_resolved(vm, output);
                 let ty = type_table_logic(&first_type, &second_type, self.trap.pass(), &vm.bx.code.builtins.pod);
+                let mut rhs = self.blocks.pop().unwrap_or_default();
+                if !rhs.is_empty() && first != NO_EXPR && self.f.ty_of(first) == TY_BOOL {
+                    let local = self.f.local(id!(_mp_logic), 0, TY_BOOL, true, LocalKind::Temp);
+                    self.emit(Stmt::Local(local, first));
+                    let result = self.expr(ExprKind::Local(local), TY_BOOL);
+                    rhs.push(Stmt::Assign(result, second));
+                    let (yes, no) = if op == BinOp::LogicAnd { (rhs, Vec::new()) } else { (Vec::new(), rhs) };
+                    self.emit(Stmt::If(result, yes, no));
+                    self.push(ty, result);
+                    continue;
+                }
+                for stmt in rhs { self.emit(stmt); }
                 let e = self.expr(ExprKind::Binary(op, first, second), TY_BOOL);
                 self.push(ty, e);
             }
@@ -361,11 +397,18 @@ impl IrFnCompiler {
             self.pop_resolved(vm, output)
         };
         let (t1, e1) = self.pop_resolved(vm, output);
+        let (ty, e) = self.arithmetic(vm, output, op, is_int, (t1, e1), (t2, e2));
+        self.push(ty, e);
+    }
+
+    /// `a op b`, typed and folded as the operator is.
+    pub(crate) fn arithmetic(&mut self, vm: &ScriptVm, output: &mut ShaderOutput, op: BinOp, is_int: bool, a: (ShaderType, ExprId), b: (ShaderType, ExprId)) -> (ShaderType, ExprId) {
+        let ((t1, e1), (t2, e2)) = (a, b);
         let (t1, e1) = self.adapt_lifted(vm, output, t1, e1, &t2);
         let (t2, e2) = self.adapt_lifted(vm, output, t2, e2, &t1);
         if let (Some(a), Some(b)) = (self.lit_of(e1), self.lit_of(e2)) {
-            if let Some((ty, e)) = self.fold(op, a, b) {
-                return self.push(ty, e);
+            if let Some(folded) = self.fold(op, a, b) {
+                return folded;
             }
         }
         let pods = vm.bx.code.builtins.pod.clone();
@@ -376,18 +419,22 @@ impl IrFnCompiler {
         } else {
             type_table_float_arithmetic(&a1, &a2, self.trap.pass(), &pods)
         };
+        self.check_shift_count(op, e2);
         self.settle_operand(vm, output, e1, &t2, op);
         self.settle_operand(vm, output, e2, &t1, op);
         let it = match ty.make_concrete(&pods) {
             Some(p) => Self::ir_ty(vm, output, p),
             None => TY_VOID,
         };
+        // Computed shift counts use the GPU's plain shift. A negative count
+        // or one at least as large as the operand width is backend-defined.
         let e = self.expr(ExprKind::Binary(op, e1, e2), it);
-        self.push(ty, e);
+        (ty, e)
     }
 
     /// `place op= value`, checked as `place = place op value`.
     fn compound_assign(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, place: ExprId, target: ScriptPodType, t2: ShaderType, e2: ExprId, op: BinOp, is_int: bool, what: &str) {
+        self.check_writable(output, place);
         let t1 = ShaderType::Pod(target);
         let (t2, e2) = self.adapt_lifted(vm, output, t2, e2, &t1);
         let pods = vm.bx.code.builtins.pod.clone();
@@ -407,6 +454,7 @@ impl IrFnCompiler {
                 format_pod_type_name(&vm.bx.heap, val_ty)
             );
         }
+        self.check_shift_count(op, e2);
         self.settle_operand(vm, output, e2, &t1, op);
         self.emit(Stmt::CompoundAssign(place, op, e2));
         let n = self.nop();
@@ -431,8 +479,11 @@ impl IrFnCompiler {
             let n = self.nop();
             return self.push(ShaderType::Pod(pods.pod_void), n);
         };
+        // As in a plain assign: no statement for a target that is no var.
         if !matches!(var, IrVar::Local(_, _, true)) {
-            script_err_immutable!(self.trap, "shader: cannot assign to let-bound variable {:?}", id);
+            script_err_immutable!(self.trap, "shader: {}", var.not_assignable(id));
+            let n = self.nop();
+            return self.push(ShaderType::Pod(pods.pod_void), n);
         }
         let place = self.var_expr(vm, output, var);
         self.compound_assign(vm, output, place, var.pod(), t2, e2, op, is_int, "variable");

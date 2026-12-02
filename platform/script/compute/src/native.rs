@@ -15,19 +15,15 @@
 //! - memory offsets clamp as unsigned compares + selects (skipped where [`crate::ir::bounds`]
 //!   proves the offset in range); host buffers clamp `base + off` (64-bit) to their length.
 //!
-//! Entry ABI (the same as compute's arm64 backend): `extern "C" fn(ctx, state, shared,
-//! io, n)` (`extern "sysv64"` on x86-64, on every OS), io = [in_l, in_r, out_l, out_r] for audio programs and the (pointer, length)
+//! Entry ABI (`relax_backend::host_fn_ptr!`): `extern "C" fn(ctx, state, shared,
+//! io, n)` (`extern "sysv64"` on x86-64, on every OS), io holds input pointers followed by output pointers for audio programs, and the (pointer, length)
 //! buffer table for kernels.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::ir::{Bin, Block, Cmp, Fma, Op, Program, Region, SliceArg, Stmt, Ty, Un, Val};
 use relax_backend::exec;
 use relax_backend::rir::{self, Cls, Cond, Conv, FOp, FUn, Func, IOp, Inst, IntTy, Mem, Term, VReg};
-
-#[cfg(target_arch = "x86_64")]
-use relax_backend::x64 as target;
-#[cfg(target_arch = "aarch64")]
-use relax_backend::arm64 as target;
+use relax_backend::standalone::{self, Alloc, Passes};
 
 const I32: IntTy = IntTy { bits: 32, signed: true };
 const U32: IntTy = IntTy { bits: 32, signed: false };
@@ -37,13 +33,8 @@ const U64: IntTy = rir::U64;
 const W32: Mem = Mem::Int(4, false);
 const PTR: Mem = Mem::Int(8, false);
 
-/// The emitted code's entry: the System V ABI on x86-64 on every OS (relax_backend::x64
-/// emits it; Windows' "C" ABI passes in rcx/rdx/r8/r9 and the kernel read garbage), the
-/// platform C ABI on arm64.
-#[cfg(target_arch = "x86_64")]
-type Entry = unsafe extern "sysv64" fn(*mut u32, *mut u32, *mut u32, *const *mut f32, u32);
-#[cfg(not(target_arch = "x86_64"))]
-type Entry = unsafe extern "C" fn(*mut u32, *mut u32, *mut u32, *const *mut f32, u32);
+/// The emitted code's entry, with the shared back end's standalone ABI.
+type Entry = relax_backend::host_fn_ptr!(fn(*mut u32, *mut u32, *mut u32, *const *mut f32, u32));
 
 /// Native code for one AIR program (shared back end).
 #[relax_api(plain)]
@@ -72,16 +63,25 @@ impl Code {
         unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u32, b.len() / 4) }
     }
 
-    /// Runs an audio program (see `arm64::Code::run`).
+    /// Convenience entry for existing stereo callers.
     ///
     /// # Safety
-    /// As `arm64::Code::run`: slice sizes as compiled for, n >= 1, `shared` alive.
+    /// As for `run_audio`. The program uses stereo inputs and outputs, or no audio I/O.
     pub unsafe fn run(&self, ctx: &mut [u32], state: &mut [u32], shared: *mut u32, ins: [&[f32]; 2], outs: [&mut [f32]; 2], n: u32) {
-        let [o0, o1] = outs;
-        let io = [ins[0].as_ptr() as *mut f32, ins[1].as_ptr() as *mut f32, o0.as_mut_ptr(), o1.as_mut_ptr()];
+        let [left, right] = outs;
+        let table = [ins[0].as_ptr() as usize, ins[1].as_ptr() as usize, left.as_mut_ptr() as usize, right.as_mut_ptr() as usize];
+        unsafe { self.run_audio(ctx, state, shared, &table, n) }
+    }
+
+    /// Runs an audio program with its prepared input and output pointer table.
+    ///
+    /// # Safety
+    /// The regions and table must match the compiled program. Each channel
+    /// holds at least `n` frames, outputs are uniquely writable, and n >= 1.
+    pub unsafe fn run_audio(&self, ctx: &mut [u32], state: &mut [u32], shared: *mut u32, table: &[usize], n: u32) {
         unsafe {
             let f: Entry = std::mem::transmute(self.code.ptr());
-            f(ctx.as_mut_ptr(), state.as_mut_ptr(), shared, io.as_ptr(), n);
+            f(ctx.as_mut_ptr(), state.as_mut_ptr(), shared, table.as_ptr().cast(), n);
         }
     }
 
@@ -154,26 +154,35 @@ pub fn compile_words(words: &[u32], writable: u64) -> Option<Code> {
 
 /// Compiles a kernel whose host buffers have write permission `writable` (bit k: buffer
 /// k), passed on to host calls.
+#[relax_api::relax_api(loader = "JIT code compiles with `makepad_script_compute::native::compile_words`")]
 pub fn compile_with(p: &Program, writable: u64) -> Option<Code> {
+    compile_with_offset_limit(p, writable, i32::MAX)
+}
+
+/// Compile with a smaller immediate range to exercise wide table addresses.
+#[doc(hidden)]
+#[relax_api::relax_api(loader = "a test hook of the loader's back end: JIT code compiles with `makepad_script_compute::native::compile_words`")]
+pub fn compile_with_offset_limit(p: &Program, writable: u64, offset_limit: i32) -> Option<Code> {
     let flat = crate::ir::flat(p);
     let p = &*flat;
-    if !cpu_ok(p) {
+    // A program with ports runs in the interpreter (`ir::run_ports`).
+    if !cpu_ok(p) || crate::ir::has_ports(p) || crate::ir::has_narrow(p) {
         return None;
     }
-    let key = crate::kcache::key("scalar", p, writable);
+    let key = (offset_limit == i32::MAX).then(|| crate::kcache::key("scalar", p, writable)).flatten();
     if let Some(code) = key.and_then(load) {
         if crate::kcache::verify() {
             // verify mode: the stored code must be what a compile makes now
-            let fresh = compile_fresh(p, writable, None).expect("a stored kernel compiles");
+            let fresh = compile_fresh(p, writable, None, offset_limit).expect("a stored kernel compiles");
             crate::kcache::same("scalar", code.bytes(), fresh.bytes());
         }
         return Some(code);
     }
-    compile_fresh(p, writable, key)
+    compile_fresh(p, writable, key, offset_limit)
 }
 
-fn compile_fresh(p: &Program, writable: u64, key: Option<u128>) -> Option<Code> {
-    let mut f = lower(p, writable);
+fn compile_fresh(p: &Program, writable: u64, key: Option<u128>, offset_limit: i32) -> Option<Code> {
+    let mut f = lower(p, writable, offset_limit)?;
     if f.verify().is_err() {
         return None;
     }
@@ -200,26 +209,22 @@ pub(crate) fn load(key: u128) -> Option<Code> {
 
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The back end's options, read once per process from the environment (`MAKEPAD_RUN_OPT`,
-/// `MAKEPAD_RUN_NO_AVX`, ...), with the host CPU's features. Kernels allocate registers by
-/// weighted references over the square root of the live range's length (unless
-/// MAKEPAD_RUN_RA_PRIO says otherwise): by references alone (Relax's default) a kernel's
+/// The back end's options, read once per process from the environment (`RELAX_OPT`,
+/// `RELAX_NO_AVX`, ...), with the host CPU's features. (Registers go by weighted references
+/// over the square root of the live range's length, regalloc prio: by references alone a kernel's
 /// long-lived values took every register and its short temporaries -- a noise hash, x64's 12
-/// vector registers -- went through spill slots (x64 cycles per element: one-pass heightfield
-/// x4 -23%, instances scalar -12%, x4 -13%; no kernel slower). On AArch64 the quick round
-/// (four-wide kernels) coalesces copies too (`MAKEPAD_RUN_NO_COALESCE` turns it off): a loop
+/// vector registers -- went through spill slots; x64 cycles per element: one-pass heightfield
+/// x4 -23%, instances scalar -12%, x4 -13%; no kernel slower.) On AArch64 the quick round
+/// (four-wide kernels) coalesces copies too (`RELAX_NO_COALESCE` turns it off): a loop
 /// variable's update `x' = x * k; x = x'` and the fbm accumulator kept two registers and a copy
 /// per iteration (instructions per element, x4 heights 211 -> 199, one pass 612 -> 580). Not on
 /// x86-64: there it removed register moves the core eliminates anyway (heights x4 -3%
-/// instructions) and measured +1.3% cycles on heights x4 (165, two tq tickets). Float identities
+/// instructions) and measured +1.3% cycles on heights x4 (a node, two tq tickets). Float identities
 /// that would drop a signaling NaN's quieting stay ops (`Options::nan_exact`).
 pub(crate) fn options() -> &'static relax_session::Options {
     static O: std::sync::OnceLock<relax_session::Options> = std::sync::OnceLock::new();
     O.get_or_init(|| {
         let mut o = relax_session::Options::from_env();
-        if std::env::var_os("MAKEPAD_RUN_RA_PRIO").is_none() {
-            o.ra_prio = relax_session::options::Priority::Sqrt;
-        }
         o.ra_quick_coalesce = cfg!(target_arch = "aarch64");
         // results are the interpreter's bits: `x * 1.0` quiets a signaling NaN there
         o.nan_exact = true;
@@ -234,15 +239,6 @@ pub(crate) fn options() -> &'static relax_session::Options {
 /// The symbol table host calls are linked through: `Callee::Host(Sym(HOST_TRAMPOLINE))`.
 const HOST_TRAMPOLINE: u32 = 0;
 
-/// The value of a relocated field of kernel code: only the host trampoline's address.
-pub(crate) fn reloc_value(r: rir::Reloc) -> u64 {
-    match r {
-        rir::Reloc::Sym(s) if s.id == HOST_TRAMPOLINE => (crate::host::trampoline as *const () as usize as u64).wrapping_add(s.off as u64),
-        rir::Reloc::Value(v) => v,
-        _ => 0,
-    }
-}
-
 /// Machine code for optimised RIR, in its own executable mapping, kept in the store under `key`
 /// when there is one. `thorough`: the back end's thorough register allocation (coalescing, spill
 /// windows, live-range splitting at loops: three allocation rounds); off, one quick round.
@@ -251,21 +247,15 @@ pub(crate) fn reloc_value(r: rir::Reloc) -> u64 {
 /// Stage's cold-start instructions (x64: 732 -> 536 G, CPU at present -6%), and their throughput
 /// is the same with the quick round (bench_kernels, arm64 mini and x64).
 pub(crate) fn emit_keyed(f: &Func, key: Option<u128>, thorough: bool) -> Option<Code> {
-    if options().no_codegen {
-        // MAKEPAD_RUN_NO_CODEGEN: no executable memory; the interpreter runs the program
-        return None;
-    }
-    let env = target::Env { slots: rir::SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: thorough, syms: 0, sym_class: 0, near: false };
-    let mut c = target::compile(options(), f, &env).ok()?;
-    if c.relocs.iter().any(|r| !matches!(r.target, rir::Reloc::Sym(rir::Sym { id: HOST_TRAMPOLINE, .. }) | rir::Reloc::Value(_))) {
-        return None;
-    }
-    // the code is linked before it is mapped: a pool word (Far symbol) needs no base address,
-    // and the kernel code has no other relocations
-    rir::link(&mut c.code, 0, &c.relocs, &reloc_value).ok()?;
+    let resolve = |r| match r {
+        rir::Reloc::Sym(s) if s.id == HOST_TRAMPOLINE => Some((crate::host::trampoline as *const () as usize as u64).wrapping_add(s.off as u64)),
+        rir::Reloc::Value(v) => Some(v),
+        _ => None,
+    };
+    let e = standalone::emit(options(), f, if thorough { Alloc::Thorough } else { Alloc::Quick }, &resolve)?;
     // the store keeps code whose only relocations are the trampoline's pool words (the code is
     // otherwise position independent): `load` writes this process's address into them
-    let host_refs: Option<Vec<u32>> = c
+    let host_refs: Option<Vec<u32>> = e
         .relocs
         .iter()
         .map(|r| matches!((r.kind, r.target), (rir::RelocKind::Pool64, rir::Reloc::Sym(rir::Sym { id: HOST_TRAMPOLINE, off: 0 }))).then_some(r.at))
@@ -274,16 +264,15 @@ pub(crate) fn emit_keyed(f: &Func, key: Option<u128>, thorough: bool) -> Option<
         // RIR and machine code of every compiled program (bring-up and perf work)
         let k = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::write(format!("{}/kernel{}.rir", dir, k), f.dump());
-        let _ = std::fs::write(format!("{}/kernel{}.bin", dir, k), &c.code[..c.text_len as usize]);
+        let _ = std::fs::write(format!("{}/kernel{}.bin", dir, k), &e.code.bytes()[..e.text_len as usize]);
     }
-    let code = exec::Code::new(&c.code)?;
     if let (Some(key), Some(hook), Some(refs)) = (key, crate::kcache::hook(), host_refs) {
-        (hook.put)(key, crate::kcache::encode(&c.code, &refs));
+        (hook.put)(key, crate::kcache::encode(e.code.bytes(), &refs));
     }
     if let Ok(dir) = std::env::var("COMPUTE_NATIVE_DUMP") {
-        let _ = std::fs::write(format!("{}/kernel{}.addr", dir, SEQ.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(1)), format!("{:#x}\n", code.ptr() as usize));
+        let _ = std::fs::write(format!("{}/kernel{}.addr", dir, SEQ.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(1)), format!("{:#x}\n", e.code.ptr() as usize));
     }
-    Some(Code { code })
+    Some(Code { code: e.code })
 }
 
 /// Eight-lane kernels on x86-64: each pair of 128-bit halves (a value's two parts, `f.halves`,
@@ -304,48 +293,18 @@ pub(crate) fn pair_halves(f: &mut Func) {
 }
 
 /// The lowered and optimised RIR of a program (tests, dumps).
+#[relax_api::relax_api(loader = "the loader's back end: JIT code compiles with `makepad_script_compute::native::compile_words`")]
 pub fn rir_of(p: &Program, writable: u64) -> Func {
+    assert!(!crate::ir::has_narrow(p), "native RIR requires Word buffers");
     let flat = crate::ir::flat(p);
-    let mut f = lower(&flat, writable);
+    let mut f = lower(&flat, writable, i32::MAX).expect("channel index outside the program table");
     optimise_for_codegen(&mut f);
     f
 }
 
-/// The tier-0 passes as Relax's baseline runs them: folding, copy propagation, CSE, DCE, SROA
-/// of the frame, LICM, block layout, address modes, loop rotation; after LICM, value numbering
-/// of pure values (passes::gvn_pure). No fusion, no float reassociation. `MAKEPAD_RUN_OPT=none` (or `-fold`, `-cse`, `-sroa`, `-licm`, `-imm`,
-/// `-layout`) turns passes off.
+/// The shared back end's tier-0 passes with Splash's options.
 pub(crate) fn optimise_for_codegen(f: &mut Func) {
-    use relax_backend::passes;
-    let o = options();
-    let none = o.opt.len() == 1 && o.opt[0] == "none";
-    let on = |tok: &str| !none && !relax_backend::stats::opt_off(o, tok);
-    let (fold, cse, sroa, licm, imm, layout, gvn) = (on("-fold"), on("-cse"), on("-sroa"), on("-licm"), on("-imm"), on("-layout"), on("-gvn"));
-    if fold {
-        passes::simplify(o, f, None, imm, cse);
-        if sroa && passes::sroa(f) {
-            // the cells' entry zeros that a write always precedes are dead by liveness only
-            passes::live_dce(f);
-            passes::simplify(o, f, None, imm, cse);
-        }
-        // LICM gathers the loop's invariant lane extracts in its preheader; local CSE's bounded
-        // table leaves most repeats there (kernels have thousands), value numbering merges them
-        let hoisted = licm && passes::licm(o, f);
-        let numbered = cse && gvn && passes::gvn_pure(f);
-        if hoisted || numbered {
-            passes::simplify(o, f, None, imm, cse);
-        }
-        passes::sink_consts(f);
-    }
-    if layout {
-        passes::relayout(f);
-    }
-    if fold {
-        passes::addr_modes(f);
-    }
-    if layout {
-        passes::rotate_loops(f);
-    }
+    standalone::optimise(options(), f, Passes::Kernel);
 }
 
 // =========================================================================
@@ -446,6 +405,7 @@ struct Lx<'a> {
     loops: Vec<(u32, u32)>,
     bounds: Vec<Option<u32>>,
     writable: u64,
+    offset_limit: i32,
     /// call record slot (host calls)
     rec: Option<u32>,
     /// constant values: materialised at each use (rematerialised, never kept live across
@@ -457,6 +417,7 @@ struct Lx<'a> {
     /// per host buffer: (base pointer, last word index), loaded once at entry (the table
     /// does not change during a call)
     bufs: Vec<(VReg, VReg)>,
+    io: Vec<VReg>,
 }
 
 fn cls_of(t: Ty) -> Cls {
@@ -478,7 +439,8 @@ fn cond(c: Cmp) -> Cond {
     }
 }
 
-fn lower(p: &Program, writable: u64) -> Func {
+fn lower(p: &Program, writable: u64, offset_limit: i32) -> Option<Func> {
+    let used = p.used_channels(&p.body)?;
     let mut f = Func::new("splash_kernel".to_string(), 0);
     let entry = f.block();
     let mut regions = [VReg(0); 4];
@@ -493,7 +455,7 @@ fn lower(p: &Program, writable: u64) -> Func {
     let frame = if p.frame_words > 0 { Some(f.slot(p.frame_words * 4, 16)) } else { None };
     let n_u32 = VReg(0);
     let n_m1 = VReg(0);
-    let mut lx = Lx { p, f, cur: entry, vals, vars, regions, n_u32, n_m1, frame, loops: Vec::new(), bounds: crate::ir::bounds(p), writable, rec: None, consts: vec![None; p.vals.len()], cmps: vec![None; p.vals.len()], bufs: Vec::new() };
+    let mut lx = Lx { p, f, cur: entry, vals, vars, regions, n_u32, n_m1, frame, loops: Vec::new(), bounds: crate::ir::bounds(p), writable, offset_limit, rec: None, consts: vec![None; p.vals.len()], cmps: vec![None; p.vals.len()], bufs: Vec::new(), io: vec![VReg(0); used.len()] };
     // n arrives as a C u32 (upper bits undefined)
     let nu = lx.conv(Conv::IntToInt(U32), n_raw, Cls::I);
     lx.n_u32 = nu;
@@ -507,9 +469,16 @@ fn lower(p: &Program, writable: u64) -> Func {
         let last = lx.ibini(IOp::Sub, I64, len, 1);
         lx.bufs.push((ptr, last));
     }
+    for (slot, used) in used.into_iter().enumerate() {
+        if used {
+            let ptr = lx.f.vreg(Cls::I);
+            lx.emit(Inst::Load(PTR, ptr, lx.regions[3], slot as i32 * 8));
+            lx.io[slot] = ptr;
+        }
+    }
     lx.block(&p.body);
     lx.term(Term::Ret(Vec::new()));
-    lx.f
+    Some(lx.f)
 }
 
 impl<'a> Lx<'a> {
@@ -611,11 +580,18 @@ impl<'a> Lx<'a> {
             }
             Region::Buf(_) => unreachable!(),
         };
+        let bytes = i64::from(base) * 4;
+        let (rb, disp) = if bytes > i64::from(self.offset_limit) {
+            (self.ibini(IOp::Add, I64, rb, bytes), 0)
+        } else {
+            (rb, bytes as i32)
+        };
         let o = match off {
-            None => return (rb, (base * 4) as i32),
+            None => return (rb, disp),
             Some(o) => o,
         };
         let ov = self.v(o);
+        let ov = if extent > 1 << 31 { self.conv(Conv::IntToInt(U32), ov, Cls::I) } else { ov };
         let proven = self.bounds[o.0 as usize].is_some_and(|b| b < extent && b < 1 << 31);
         let idx = if proven {
             ov
@@ -627,13 +603,12 @@ impl<'a> Lx<'a> {
         };
         let sc = self.ibini(IOp::Shl, I64, idx, 2);
         let a = self.ibin(IOp::Add, I64, rb, sc);
-        (a, (base * 4) as i32)
+        (a, disp)
     }
 
     /// Clamped audio frame index `idx` into 0..n, scaled to bytes, plus channel pointer.
-    fn io_addr(&mut self, slot: u32, idx: Val) -> VReg {
-        let ptr = self.f.vreg(Cls::I);
-        self.emit(Inst::Load(PTR, ptr, self.regions[3], slot as i32 * 8));
+    fn io_addr(&mut self, slot: usize, idx: Val) -> VReg {
+        let ptr = self.io[slot];
         let iv = self.v(idx);
         let c = self.f.vreg(Cls::I);
         self.emit(Inst::ICmp(Cond::Le, false, c, iv, self.n_m1));
@@ -652,6 +627,7 @@ impl<'a> Lx<'a> {
 
     fn stmt(&mut self, s: &Stmt) {
         match s {
+            Stmt::Mark(_) => {}
             Stmt::Def(v, op) => self.def(*v, op),
             Stmt::Set(var, v) => {
                 let (d, x) = (self.vars[var.0 as usize], self.v(*v));
@@ -667,7 +643,7 @@ impl<'a> Lx<'a> {
                 self.emit(Inst::Store(m, a, o, x));
             }
             Stmt::Out { ch, idx, val } => {
-                let a = self.io_addr(2 + *ch as u32, *idx);
+                let a = self.io_addr(usize::from(self.p.input_channels) + usize::from(*ch), *idx);
                 let old = self.f.vreg(Cls::F32);
                 self.emit(Inst::Load(Mem::F32, old, a, 0));
                 let sum = self.f.vreg(Cls::F32);
@@ -731,6 +707,7 @@ impl<'a> Lx<'a> {
             }
             Stmt::CallHost { f, args, slices, rets } => self.call_host(*f, args, slices, rets),
             Stmt::Call { .. } => unreachable!("flattened"),
+            Stmt::Port { .. } => unreachable!("declined"),
         }
     }
 
@@ -886,7 +863,7 @@ impl<'a> Lx<'a> {
                 self.emit(Inst::Load(m, d, a, o));
             }
             Op::In { ch, idx } => {
-                let a = self.io_addr(ch as u32, idx);
+                let a = self.io_addr(usize::from(ch), idx);
                 self.emit(Inst::Load(Mem::F32, d, a, 0));
             }
             Op::FrameCount => self.emit(Inst::Mov(d, self.n_u32)),

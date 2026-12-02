@@ -265,14 +265,12 @@ fn validator_fuzz_never_panics_and_valid_programs_run() {
             let mut b0 = [0u32; 2];
             let mut b1 = [0u32; 3];
             let bufs = [
-                ir::RawBuf { ptr: b0.as_mut_ptr(), len: 2, writable: false },
-                ir::RawBuf { ptr: b1.as_mut_ptr(), len: 3, writable: true },
+                ir::RawBuf { elem: ir::Elem::Word, ptr: b0.as_mut_ptr(), len: 2, writable: false },
+                ir::RawBuf { elem: ir::Elem::Word, ptr: b1.as_mut_ptr(), len: 3, writable: true },
             ];
             let mut scratch = vec![0u32; p.scratch_words()];
-            let zeros = [0f32; 1];
-            let (mut o0, mut o1) = ([0f32; 1], [0f32; 1]);
             let mut mem = ir::Mem { ctx: &mut ctx, state: &mut state, shared: ir::Shared::Read(&shared), bufs: &bufs };
-            let mut io = ir::Io { ins: [&zeros, &zeros], outs: [&mut o0, &mut o1] };
+            let mut io = ir::Io::default();
             ir::run(&p, &mut scratch, &mut mem, &mut io, 1);
             assert_eq!(b0, [0, 0], "a read-only buffer was written");
             // Native code on the same program: same memory, bit for bit, and

@@ -51,10 +51,10 @@ fn a_miss_in_property_position_is_an_evaluation_error_with_its_place() {
     install(&mut vm);
     // Bare, in an object literal property value, in a call argument.
     for (name, code, line_col) in [
-        ("direct", "mod.race.lpa", "direct.splash:0:9:"),
-        ("lit", "let w = {bind: mod.race.lpa}\nw", "lit.splash:0:24:"),
-        ("multi", "let a = 1\nlet w = {\n  a: a\n  bind: mod.race.lpa\n}\nw", "multi.splash:3:17:"),
-        ("arg", "fn f(x) { x }\nf(mod.race.lpa)", "arg.splash:1:11:"),
+        ("direct", "mod.race.lpa", "direct.splash:0:8:"),
+        ("lit", "let w = {bind: mod.race.lpa}\nw", "lit.splash:0:23:"),
+        ("multi", "let a = 1\nlet w = {\n  a: a\n  bind: mod.race.lpa\n}\nw", "multi.splash:3:16:"),
+        ("arg", "fn f(x) { x }\nf(mod.race.lpa)", "arg.splash:1:10:"),
     ] {
         let errors = errors_of(&mut vm, name, code);
         assert_eq!(errors.len(), 1, "{name}: {errors:?}");

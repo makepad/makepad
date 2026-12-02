@@ -1,4 +1,4 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::heap::*;
 use crate::trap::*;
 use crate::value::*;
@@ -29,7 +29,7 @@ pub const ARR_EDIT_FREEZE: u32 = 3;
 /// (the storage is a ring buffer: `ptr`/`len` then `ptr2`/`len2`, of `ScriptValue`); a typed array
 /// is the one run (`ptr`/`len`, of f32, u32, u16 or u8 by `kind`). Borrowed from the heap: valid
 /// until the next change to the array.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ArrView {
@@ -75,13 +75,13 @@ impl ArrView {
     }
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptHeap {
     // Arrays
 
     /// The array as a view into the heap.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn arr_view(&self, array: ScriptArray) -> ArrView {
         let data = &self.arrays[array];
         let tag = data.tag;
@@ -99,7 +99,7 @@ impl ScriptHeap {
 
     /// Changes an array by `op` (ARR_EDIT_*): the result is the op's (an error value or NIL).
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn arr_edit(&mut self, op: u32, array: ScriptArray, index: usize, value: ScriptValue, trap: ScriptTrap) -> ScriptValue {
         match op {
             ARR_EDIT_PUSH => {
@@ -126,7 +126,7 @@ impl ScriptHeap {
     /// `len` and `cap` satisfy Vec::from_raw_parts with the global allocator, and the caller
     /// relinquishes the allocation even when the VM rejects the charge.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub unsafe fn arr_new(&mut self, kind: u32, ptr: *mut u8, len: usize, cap: usize) -> ScriptArray {
         match kind {
             ARR_NEW_EMPTY => self.new_array_impl(),
@@ -174,6 +174,9 @@ impl ScriptHeap {
             ) {
                 return self.allocation_poison_array;
             }
+            if !self.reserve_array_slot() {
+                return self.allocation_poison_array;
+            }
             let mut array = ScriptArrayData::default();
             array.tag.set_alloced();
             let (index, generation) = self.arrays.push(array);
@@ -192,12 +195,17 @@ impl ScriptHeap {
     }
 
     fn array_push_impl(&mut self, array: ScriptArray, value: ScriptValue, trap: ScriptTrap) {
-        if self.is_allocation_poison_array(array) || self.arrays[array].tag.is_immutable() {
+        if self.is_allocation_poison_array(array) { return; }
+        if self.arrays[array].tag.is_immutable() {
             script_err_immutable!(trap, "array is immutable");
             return;
         }
         let bytes = self.arrays[array].storage.allocation_element_bytes();
-        if !self.charge_allocation(bytes, "pushing an array element") {
+        if !self.charge_allocation(bytes, "pushing an array element")
+            || !self.reserve_for("out of memory while pushing an array element", trap, |heap| {
+                heap.arrays[array].storage.try_reserve(1)
+            })
+        {
             return;
         }
         self.escape_value(value);
@@ -217,7 +225,8 @@ impl ScriptHeap {
     }
 
     pub fn array_push_vec(&mut self, array: ScriptArray, object: ScriptObject, trap: ScriptTrap) {
-        if self.is_allocation_poison_array(array) || self.arrays[array].tag.is_immutable() {
+        if self.is_allocation_poison_array(array) { return; }
+        if self.arrays[array].tag.is_immutable() {
             script_err_immutable!(trap, "array is immutable");
             return;
         }
@@ -225,7 +234,11 @@ impl ScriptHeap {
         let bytes = vec_len
             .checked_mul(self.arrays[array].storage.allocation_element_bytes())
             .unwrap_or(usize::MAX);
-        if !self.charge_allocation(bytes, "extending an array") {
+        if !self.charge_allocation(bytes, "extending an array")
+            || !self.reserve_for("out of memory while extending an array", trap, |heap| {
+                heap.arrays[array].storage.try_reserve(vec_len)
+            })
+        {
             return;
         }
         // escape barrier: the object's vec values become reachable from the array
@@ -244,7 +257,8 @@ impl ScriptHeap {
     /// Merges all elements from source array into target array.
     /// Used by the splat operator (..) to spread one array into another.
     pub fn merge_array(&mut self, target: ScriptArray, source: ScriptArray, trap: ScriptTrap) {
-        if self.is_allocation_poison_array(target) || self.arrays[target].tag.is_immutable() {
+        if self.is_allocation_poison_array(target) { return; }
+        if self.arrays[target].tag.is_immutable() {
             script_err_immutable!(trap, "array is immutable");
             return;
         }
@@ -257,23 +271,13 @@ impl ScriptHeap {
         if !self.charge_allocation(bytes, "merging arrays") {
             return;
         }
-        // Get the storage from source first
-        let source_storage = &self.arrays[source].storage;
-        let values: Vec<ScriptValue> = match source_storage {
-            ScriptArrayStorage::ScriptValue(v) => v.iter().copied().collect(),
-            ScriptArrayStorage::U8(v) => {
-                v.iter().map(|x| ScriptValue::from_f64(*x as f64)).collect()
-            }
-            ScriptArrayStorage::U16(v) => {
-                v.iter().map(|x| ScriptValue::from_f64(*x as f64)).collect()
-            }
-            ScriptArrayStorage::U32(v) => {
-                v.iter().map(|x| ScriptValue::from_f64(*x as f64)).collect()
-            }
-            ScriptArrayStorage::F32(v) => {
-                v.iter().map(|x| ScriptValue::from_f64(*x as f64)).collect()
-            }
-        };
+        let mut values = Vec::new();
+        if !self.reserve_for("out of memory while merging arrays", trap, |heap| {
+            values.try_reserve_exact(source_len)?;
+            heap.arrays[target].storage.try_reserve(source_len)
+        }) { return; }
+        let source_view = self.arr_view(source);
+        values.extend((0..source_len).map(|i| source_view.index(i).unwrap()));
 
         // escape barrier: source values become reachable from target
         for v in &values {
@@ -296,7 +300,11 @@ impl ScriptHeap {
             return;
         }
         let bytes = self.arrays[array].storage.allocation_element_bytes();
-        if !self.charge_allocation(bytes, "pushing an array element") {
+        if !self.charge_allocation(bytes, "pushing an array element")
+            || !self.reserve_for("out of memory while pushing an array element", NoTrap, |heap| {
+                heap.arrays[array].storage.try_reserve(1)
+            })
+        {
             return;
         }
         let array = &mut self.arrays[array];
@@ -577,19 +585,27 @@ impl ScriptHeap {
         value: ScriptValue,
         trap: ScriptTrap,
     ) -> ScriptValue {
-        if self.is_allocation_poison_array(array) || self.arrays[array].tag.is_immutable() {
+        if self.is_allocation_poison_array(array) { return NIL; }
+        if self.arrays[array].tag.is_immutable() {
             return script_err_immutable!(trap, "array is immutable");
         }
         let len = self.arrays[array].storage.len();
         if index >= len {
-            let additional = index
-                .checked_add(1)
-                .and_then(|target| target.checked_sub(len))
-                .and_then(|elements| {
-                    elements.checked_mul(self.arrays[array].storage.allocation_element_bytes())
-                })
+            let target = index.checked_add(1);
+            let width = self.arrays[array].storage.allocation_element_bytes();
+            let additional = target.and_then(|n| (n - len).checked_mul(width))
                 .unwrap_or(usize::MAX);
             if !self.charge_allocation(additional, "growing a sparse array index") {
+                return NIL;
+            }
+            const REASON: &str = "out of memory while growing a sparse array index";
+            let Some(target) = target.filter(|n| *n <= isize::MAX as usize / width) else {
+                self.refuse_memory(REASON, trap);
+                return NIL;
+            };
+            if !self.reserve_for(REASON, trap, |heap| {
+                heap.arrays[array].storage.try_reserve(target - len)
+            }) {
                 return NIL;
             }
         }

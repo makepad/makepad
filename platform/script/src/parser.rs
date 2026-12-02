@@ -1,10 +1,11 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::makepad_error_log::*;
 use crate::makepad_live_id::live_id::*;
 use crate::makepad_live_id::makepad_live_id_macros::*;
 use crate::opcode::*;
 use crate::tokenizer::*;
 use crate::value::*;
+use std::ops::Range;
 
 macro_rules! error {
     ($self:expr, $tokenizer:expr, $($arg:tt)*) => {
@@ -28,8 +29,28 @@ pub struct ScriptParserDiagnostic {
 /// a malformed source as valid just because feedback was bounded.
 pub const MAX_PARSER_DIAGNOSTICS: usize = 64;
 
+/// Whether the caller has supplied the whole text at the end of this parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextEnd {
+    Final,
+    MoreMayCome,
+}
+
+/// The warnings the parser gives `source` parsed alone, nothing run (see
+/// [`ScriptParser::warnings`]): what a tool can check in text before it is evaluated.
+pub fn parse_warnings(source: &str) -> Vec<ScriptParserDiagnostic> {
+    let mut heap = crate::heap::ScriptHeap::default();
+    let mut tokenizer = ScriptTokenizer::default();
+    tokenizer.tokenize(source, &mut heap);
+    tokenizer.finish(&mut heap);
+    let mut parser = ScriptParser::default();
+    parser.set_emit_errors(false);
+    parser.parse(&tokenizer, "", (0, 0), &[]);
+    parser.warnings
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum State {
+pub(crate) enum State {
     BeginStmt {
         last_was_sep: bool,
     },
@@ -46,6 +67,8 @@ enum State {
     ForIdent {
         idents: u32,
         index: u32,
+        /// The `(` of `for (x, y) in z` is open: its `)` comes before `in`.
+        round: bool,
     },
     ForBody {
         idents: u32,
@@ -385,40 +408,6 @@ enum State {
         ids_start: u32,
         defaults_start: u32,
     }, // after RHS, emit opcodes
-
-    // Nested array pattern inside object: let {a: [x]} = ...
-    LetObjectDestructNestedArray {
-        index: u32,
-        outer_count: u32,
-        outer_ids_start: u32,
-        key: LiveId,
-        nested_count: u32,
-    },
-    LetObjectDestructNestedArrayEl {
-        index: u32,
-        outer_count: u32,
-        outer_ids_start: u32,
-        key: LiveId,
-        nested_count: u32,
-        binding_id: LiveId,
-    },
-
-    // Nested object pattern inside object: let {a: {x}} = ...
-    LetObjectDestructNestedObject {
-        index: u32,
-        outer_count: u32,
-        outer_ids_start: u32,
-        key: LiveId,
-        nested_count: u32,
-    },
-    LetObjectDestructNestedObjectEl {
-        index: u32,
-        outer_count: u32,
-        outer_ids_start: u32,
-        key: LiveId,
-        nested_count: u32,
-        binding_id: LiveId,
-    },
     Var {
         index: u32,
     },
@@ -543,7 +532,7 @@ impl State {
         )
     }
 
-    fn is_short_circuit_op(op: LiveId) -> bool {
+    pub(crate) fn is_short_circuit_op(op: LiveId) -> bool {
         op == id!(&&) || op == id!(||) || op == id!(|?) || op == id!(??)
     }
 
@@ -583,7 +572,7 @@ Order list from highest prio to lowest
 */
 
 impl State {
-    fn operator_order(op: LiveId) -> usize {
+    pub(crate) fn operator_order(op: LiveId) -> usize {
         match op {
             id!(.) => 3,
             id!(.?) => 3,
@@ -626,7 +615,6 @@ impl State {
             | id!(+=)
             | id!(<:)
             | id!(+:)
-            | id!(+=)
             | id!(-=)
             | id!(*=)
             | id!(/=)
@@ -800,6 +788,49 @@ pub enum NestedPattern {
     Array(Vec<LiveId>),
 }
 
+/// An open pattern owns the suffix of each pending list starting at its base.
+#[derive(Clone, Copy, Debug)]
+struct PatternFrame {
+    depth: u32,
+    defaults_base: u32,
+    nested_base: u32,
+}
+
+#[derive(Clone)]
+struct DestructDefault {
+    binding: LiveId,
+    code: Vec<ScriptValue>,
+    map: Vec<Option<u32>>,
+    records: CodeRecords,
+}
+
+type SlotFrame = (u32, Vec<LiveId>, Vec<(u32, u32)>, u32);
+
+/// Recorded opcode positions and boundaries, relative to the start of moved code.
+#[derive(Clone, Default)]
+struct CodeRecords {
+    reads: Vec<(u32, LiveId, u32)>,
+    keyed_reads: Vec<(u32, LiveId)>,
+    lets: Vec<(u32, LiveId, u32)>,
+    vars: Vec<u32>,
+    assigns: Vec<(u32, LiveId, u32, Opcode)>,
+    ends: Vec<(u32, u32)>,
+    slot_frames: Vec<SlotFrame>,
+    valueless_end: Option<u32>,
+    last_jump_target: Option<u32>,
+}
+
+/// Shift a whole finished body, preserving the sentinel for slots never bound.
+fn shift_slot_frame(frame: &mut SlotFrame, from: u32, to: u32) {
+    frame.0 = frame.0 - from + to;
+    frame.3 = frame.3 - from + to;
+    for span in &mut frame.2 {
+        if *span != (0, 0) {
+            *span = (span.0 - from + to, span.1 - from + to);
+        }
+    }
+}
+
 /// Per-fn-body slot resolver context (see SLOTS_PLAN.md). The parser logs
 /// candidate positions while emitting the fully dynamic opcode stream, and
 /// only at body close — if the body stayed eligible — rewrites the logged
@@ -841,9 +872,12 @@ pub(crate) struct SlotCtx {
     loop_kinds: Vec<bool>,
     /// `seen.len()` when each enclosing loop opened, parallel to loop_kinds
     loop_marks: Vec<usize>,
+    /// (slot, code position) where a loop's exit sealed the slot's name: the end of its scope
+    ends: Vec<(u32, u32)>,
 }
 
-#[relax_api(handle)]
+#[relax_api(handle, run)]
+#[derive(Clone)]
 pub struct ScriptParser {
     /// Keep every number literal a pushed value of its own (no folding into
     /// an operator's argument): a host can then set one in place while the
@@ -869,16 +903,30 @@ pub struct ScriptParser {
     /// Set once `diagnostics` hit `MAX_PARSER_DIAGNOSTICS` and further errors
     /// were dropped; `had_error` still reports the failure.
     pub diagnostics_truncated: bool,
+    /// Warnings: source that parses, but likely not as its writer meant (`[0 0 -30]` is two
+    /// items, the second `0 - 30`). Formatted like `parse_errors`, bounded the same way; they
+    /// never set `had_error`.
+    pub parse_warnings: Vec<String>,
+    /// Structured form of the same warnings, like `diagnostics`.
+    pub warnings: Vec<ScriptParserDiagnostic>,
+    /// Reports cut off by the last restore. Replaying them at the same place
+    /// updates the live lists without logging them again.
+    logged_ahead: Vec<ScriptParserDiagnostic>,
 
     state: Vec<State>,
+    pub(crate) admission: Option<crate::AdmissionLimits>,
+    pub(crate) admission_error: Option<ScriptParserDiagnostic>,
     /// Whether `report_error` also forwards to Makepad's global log.
     emit_errors: bool,
     pub file: String,
     pub line_offset: usize,
     pub col_offset: usize,
+    /// The column of its file the text's first row starts at (a chunk that continues a
+    /// line), added to that row's columns only; `col_offset` adds to every row's.
+    pub first_col: u32,
 
-    // Temporary storage for destructuring defaults (binding_id, value_code, value_map)
-    pub(crate) destruct_defaults: Vec<(LiveId, Vec<ScriptValue>, Vec<Option<u32>>)>,
+    destruct_defaults: Vec<DestructDefault>,
+    pattern_frames: Vec<PatternFrame>,
 
     /// Code position most recently patched as a forward-jump target — a
     /// short-circuit (&&, ||, |?) landing site or a branch join (the position
@@ -905,18 +953,32 @@ pub struct ScriptParser {
     /// Open fn-body slot contexts, innermost last. Root script code never
     /// has a context (root statements are always dynamic).
     slot_ctxs: Vec<SlotCtx>,
+    /// Opcode and frame prefix lengths at the last closed top-level statement.
+    /// Its last opcode can still have its pop-to-me flag changed.
+    stable: (u32, u32),
     /// Slot-index -> name tables of finalized slot bodies, keyed by the
     /// body's SLOTS_FRAME opcode index. Consumers that walk the bytecode
     /// symbolically (the shader compiler) use this to translate PUSH_SLOT
     /// back to the variable name. Eligible bodies cannot nest (a nested fn
     /// disqualifies its parent), so nearest-preceding lookup is sound.
-    pub(crate) slot_frames: Vec<(u32, Vec<LiveId>)>,
+    ///
+    /// Also, per slot, the code positions `(from, to)` where its name is bound (after its let, up
+    /// to the exit of the loop that holds it, else the body's end), and the body's end: what a
+    /// line probe needs to list the locals in scope at an ip, not every slot of the frame.
+    pub(crate) slot_frames: Vec<SlotFrame>,
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl Default for ScriptParser {
-    #[relax_api]
+    #[relax_api(run)]
     fn default() -> Self {
+        Self { state: vec![State::BeginStmt { last_was_sep: false }], ..Self::vacant() }
+    }
+}
+
+impl ScriptParser {
+    /// A vacant body's placeholder, never used for parsing; `place_body` overwrites the slot before reuse.
+    pub(crate) fn vacant() -> Self {
         Self {
             keep_numbers: false,
             index: 0,
@@ -926,16 +988,22 @@ impl Default for ScriptParser {
             parse_errors: Default::default(),
             diagnostics: Default::default(),
             diagnostics_truncated: false,
+            parse_warnings: Default::default(),
+            warnings: Default::default(),
+            logged_ahead: Default::default(),
             emit_errors: true,
-            state: vec![State::BeginStmt {
-                last_was_sep: false,
-            }],
+            admission: None,
+            admission_error: None,
+            state: Vec::new(),
             file: String::new(),
             line_offset: 0,
             col_offset: 0,
+            first_col: 0,
             destruct_defaults: Default::default(),
+            pattern_frames: Vec::new(),
             nested_patterns: Default::default(),
             slot_ctxs: Default::default(),
+            stable: (0, 0),
             slot_frames: Default::default(),
             last_jump_target: u32::MAX,
             valueless_end: u32::MAX,
@@ -946,33 +1014,40 @@ impl Default for ScriptParser {
 /// Snapshot of parser state that can be restored for incremental parsing.
 /// Captures the state before auto-close so we can undo those synthetic closings
 /// when more source arrives.
+#[relax_api(handle, run)]
+#[derive(Default)]
 pub struct ParserCheckpoint {
-    pub opcodes_len: usize,
-    pub source_map_len: usize,
-    pub token_index: u32,
-    state: Vec<State>,
-    destruct_defaults_len: usize,
-    nested_patterns_len: usize,
-    /// The last opcode before the checkpoint, saved because auto-close's
-    /// set_pop_to_me() mutates it in place. Must be restored on continuation.
-    last_opcode: Option<ScriptValue>,
-    /// Auto-close patches pending jumps in place (logical TESTs, and the
-    /// IF_TEST/IF_ELSE of an if still open), not just the tail; the
-    /// original opcodes are restored on continuation.
-    patched_opcodes: Vec<(u32, ScriptValue)>,
-    /// Open slot contexts at checkpoint time; restored wholesale so slot
-    /// candidates logged after the checkpoint die with the restore.
-    slot_ctxs: Vec<SlotCtx>,
-    slot_frames_len: usize,
+    floor: (u32, u32),
+    code: Vec<ScriptValue>,
+    map: Vec<Option<u32>>,
+    frames: Vec<SlotFrame>,
+    parse_errors_len: usize,
+    diagnostics_len: usize,
+    diagnostics_truncated: bool,
+    parse_warnings_len: usize,
+    warnings_len: usize,
+    rest: Option<Box<ScriptParser>>,
 }
 
-#[relax_api]
+#[cfg(test)]
+impl ParserCheckpoint {
+    fn saved_states(&self) -> &[State] {
+        &self.rest.as_ref().expect("a saved parser").state
+    }
+}
+
+#[relax_api(run)]
 impl ScriptParser {
     /// A parser that keeps number literals as values of their own, or not
     /// ([`Self::keep_numbers`]).
     pub fn keeping_numbers(keep: bool) -> Self {
         Self { keep_numbers: keep, ..Self::default() }
     }
+    /// Finalized slot names, binding ranges and body ends in opcode order.
+    pub fn slot_frames(&self) -> &[SlotFrame] {
+        &self.slot_frames
+    }
+
     /// Controls whether parser errors are forwarded to Makepad's global log.
     /// Diagnostics remain available through [`Self::diagnostics`] and
     /// `parse_errors` either way.
@@ -991,13 +1066,19 @@ impl ScriptParser {
         self.diagnostics_truncated
     }
 
+    /// A token's zero-based (row, col) in the text as its (line, column) in the file: the
+    /// offsets, and on the first row the column the text starts at ([`Self::first_col`]).
+    fn site(&self, row: u32, col: u32) -> (u32, u32) {
+        let first = if row == 0 { self.first_col } else { 0 };
+        (row + self.line_offset as u32, col + self.col_offset as u32 + first)
+    }
+
     pub fn report_error(&mut self, tokenizer: &ScriptTokenizer, msg: String) {
         self.had_error = true;
-        let (line, col) = tokenizer
-            .token_index_to_row_col(self.index)
-            .unwrap_or((0, 0));
-        let line = line as u32 + self.line_offset as u32;
-        let column = col as u32 + self.col_offset as u32;
+        // Where the token is written, as warnings and the VM's errors place theirs.
+        let (row, col) = tokenizer.token_start_row_col(self.index).unwrap_or((0, 0));
+        let (line, column) = self.site(row, col);
+        let message = msg.split_once(" (from: ").map_or(msg.as_str(), |(text, _)| text);
         if self.parse_errors.len() < 16 {
             self.parse_errors.push(format!(
                 "{}:{}:{}: {}",
@@ -1008,19 +1089,171 @@ impl ScriptParser {
             ));
         }
         if self.diagnostics.len() < MAX_PARSER_DIAGNOSTICS {
-            let message = msg
-                .split_once(" (from: ")
-                .map_or_else(|| msg.clone(), |(message, _)| message.to_owned());
             self.diagnostics.push(ScriptParserDiagnostic {
                 line,
                 column,
-                message,
+                message: message.to_owned(),
             });
         } else {
             self.diagnostics_truncated = true;
         }
-        if self.emit_errors {
+        if self.should_log(line, column, message) {
             log_with_level(&self.file, line, column, line, column, msg, LogLevel::Error);
+        }
+    }
+
+    fn should_log(&self, line: u32, column: u32, message: &str) -> bool {
+        self.emit_errors && !self.logged_ahead.iter().any(|d| d.line == line && d.column == column && d.message == message)
+    }
+
+    /// A warning at the current token (see [`Self::warnings`]): logged as a warning with the
+    /// errors (when they are), once per place.
+    pub fn report_warning(&mut self, tokenizer: &ScriptTokenizer, msg: String) {
+        self.report_warning_at(tokenizer, self.index, msg);
+    }
+
+    fn report_warning_at(&mut self, tokenizer: &ScriptTokenizer, index: u32, msg: String) {
+        let (row, col) = tokenizer.token_start_row_col(index).unwrap_or((0, 0));
+        let (line, column) = self.site(row, col);
+        // Warn once per place.
+        if self.warnings.len() >= MAX_PARSER_DIAGNOSTICS || self.warnings.iter().any(|w| w.line == line && w.column == column) {
+            return;
+        }
+        self.parse_warnings.push(format!("{}:{}:{}: {}", self.file, line as usize + 1, column as usize + 1, msg));
+        self.warnings.push(ScriptParserDiagnostic { line, column, message: msg.clone() });
+        if self.should_log(line, column, &msg) {
+            log_with_level(&self.file, line, column, line, column, msg, LogLevel::Warning);
+        }
+    }
+
+    /// The source text of tokens `from..=to`.
+    fn tokens_text(&mut self, tokenizer: &ScriptTokenizer, from: usize, to: usize) -> Option<String> {
+        let (Some(a), Some(b)) = (tokenizer.tokens.get(from), tokenizer.tokens.get(to)) else { return Some(String::new()) };
+        // Token offsets count characters. Walking from the start of the source
+        // to this slice and copying the slice are both real diagnostic work.
+        let len = b.end().saturating_sub(a.start());
+        if !self.charge_work(tokenizer, b.end().saturating_add(len)) { return None; }
+        Some(tokenizer.original.chars().skip(a.start()).take(len)
+            .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }).collect())
+    }
+
+    fn warn_spread_range(&mut self, tokenizer: &ScriptTokenizer, index: u32) {
+        // At reduction, a splat directly below the range owns the whole
+        // expression. A range inside parentheses has the group below it.
+        let Some(State::EmitSplat { index: prefix }) = self.state.last() else { return };
+        let at = index as usize;
+        let end = self.index as usize; // first token after the right operand
+        if at + 1 >= end || !tokenizer.token_preceded_by_space(index) || tokenizer.tokens[at + 1].preceded_by_space {
+            return;
+        }
+        let prefix = *prefix as usize;
+        let Some(written) = self.tokens_text(tokenizer, prefix, end - 1) else { return };
+        let Some(left) = self.tokens_text(tokenizer, prefix + 1, at - 1) else { return };
+        let Some(right) = self.tokens_text(tokenizer, at + 1, end - 1) else { return };
+        self.report_warning_at(tokenizer, index, format!("`{written}` reads as one spread of the range {left}..{right}: add a comma: `..{left}, ..{right}`"));
+    }
+
+    /// The first token past the right operand at an EmitOp reduction.
+    fn operand_after(&self, index: u32) -> u32 {
+        // A precedence insert consumes its operator, leaving its required BeginExpr
+        // and the shifted operators above it on the stack.
+        let mut states = self.state.iter().rev().skip_while(|state| matches!(state, State::EmitOp { .. }));
+        match (states.next(), states.next()) {
+            (Some(State::BeginExpr { required: true }), Some(State::EmitOp { index: later, .. }))
+                if *later > index => *later,
+            _ => self.index,
+        }
+    }
+
+    /// Emits a binary operator. The EmitOp arm resolves its operand end only for a spaced minus.
+    fn emit_binary(&mut self, tokenizer: &ScriptTokenizer, what_op: LiveId, inline: Option<u32>, index: u32, after: Option<u32>) {
+        let at = index as usize;
+        if what_op == id!(-) && at > 0 && tokenizer.token_preceded_by_space(index) {
+            let after = after.unwrap_or_else(|| self.operand_after(index));
+            if at + 1 < after as usize && !tokenizer.tokens[at + 1].preceded_by_space
+                && self.inside_array_literal()
+            {
+                self.warn_array_minus(tokenizer, index, after);
+            }
+        }
+        let mut value = State::operator_to_opcode(what_op);
+        if let Some(num) = inline {
+            value.set_opcode_args(OpcodeArgs::from_u32(num));
+        }
+        self.push_code(value, index);
+    }
+
+    fn warn_array_minus(&mut self, tokenizer: &ScriptTokenizer, index: u32, after: u32) {
+        let at = index as usize;
+        let Some(from) = self.operand_start(tokenizer, at - 1) else { return };
+        let Some(to) = self.operand_end(tokenizer, at + 1) else { return };
+        let Some(left) = self.tokens_text(tokenizer, from, at - 1) else { return };
+        let Some(right) = self.tokens_text(tokenizer, at + 1, to.min(after as usize - 1)) else { return };
+        self.report_warning_at(tokenizer, index, format!("`{left} -{right}` inside [ ] reads as one value, {left} - {right}: write `{left} - {right}`, or `{left}, -{right}` for two items (the comma makes `-{right}` its own item)"));
+    }
+
+    /// The first token of the operand that ends at token `end`, as written: the tokens glued to
+    /// it (`a.b`, `2*3`), a bracketed group whole (`f(1, 2)`).
+    fn operand_start(&mut self, tokenizer: &ScriptTokenizer, end: usize) -> Option<usize> {
+        let t = &tokenizer.tokens;
+        let mut i = end;
+        loop {
+            if !self.charge_work(tokenizer, 1) { return None; }
+            let closes = |k: &ScriptToken| k.is_close_round() || k.is_close_square() || k.is_close_curly();
+            let opens = |k: &ScriptToken| k.is_open_round() || k.is_open_square() || k.is_open_curly();
+            if closes(&t[i].token) {
+                let mut depth = 0usize;
+                loop {
+                    if !self.charge_work(tokenizer, 1) { return None; }
+                    if closes(&t[i].token) {
+                        depth += 1;
+                    } else if opens(&t[i].token) {
+                        depth -= 1;
+                    }
+                    if depth == 0 || i == 0 {
+                        break;
+                    }
+                    i -= 1;
+                }
+            }
+            if i == 0 || t[i].preceded_by_space {
+                return Some(i);
+            }
+            let before = &t[i - 1].token;
+            if opens(before) || before.separator().not_empty() {
+                return Some(i);
+            }
+            i -= 1;
+        }
+    }
+
+    /// The last token of the operand that starts at token `start` (see [`Self::operand_start`]).
+    fn operand_end(&mut self, tokenizer: &ScriptTokenizer, start: usize) -> Option<usize> {
+        let t = &tokenizer.tokens;
+        let mut i = start;
+        loop {
+            if !self.charge_work(tokenizer, 1) { return None; }
+            let opens = |k: &ScriptToken| k.is_open_round() || k.is_open_square() || k.is_open_curly();
+            let closes = |k: &ScriptToken| k.is_close_round() || k.is_close_square() || k.is_close_curly();
+            if opens(&t[i].token) {
+                let mut depth = 0usize;
+                while i < t.len() {
+                    if !self.charge_work(tokenizer, 1) { return None; }
+                    if opens(&t[i].token) {
+                        depth += 1;
+                    } else if closes(&t[i].token) {
+                        depth -= 1;
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            match t.get(i + 1) {
+                Some(next) if !next.preceded_by_space && !closes(&next.token) && !next.token.separator().not_empty() => i += 1,
+                _ => return Some(i.min(t.len().saturating_sub(1))),
+            }
         }
     }
 
@@ -1063,13 +1296,443 @@ impl ScriptParser {
 
     // ===== slot resolver helpers (see SLOTS_PLAN.md) =====
 
-    /// Open a slot context for a fn body and emit its SLOTS_FRAME
-    /// placeholder. Any enclosing open body now contains a closure that may
-    /// capture its scope — disqualify all of them.
-    fn slot_body_open(&mut self, eligible: bool) {
-        for ctx in self.slot_ctxs.iter_mut() {
-            ctx.eligible = false;
+    fn record_cut<T>(list: &[T], before: impl Fn(&T) -> bool) -> usize {
+        let cut = list.partition_point(&before);
+        // On short lists compare membership entry by entry with the linear filter.
+        debug_assert!(list.len() > 64
+            || list.iter().enumerate().all(|(i, item)| (i < cut) == before(item)));
+        cut
+    }
+
+    fn take_records(&mut self, from: u32) -> Result<CodeRecords, &'static str> {
+        // Open frames nest in stream order. A finished expression cannot
+        // contain the start of a body that is still open.
+        if self.slot_ctxs.last().is_some_and(|ctx| ctx.slots_frame_at >= from) {
+            return Err("unfinished function inside a destructuring");
         }
+        fn take<T>(list: &mut Vec<T>, first: usize, from: u32, position: fn(&mut T) -> &mut u32) -> Vec<T> {
+            let mut taken = list.split_off(first);
+            for item in &mut taken { *position(item) -= from; }
+            taken
+        }
+        fn take_marker(marker: &mut u32, from: u32) -> Option<u32> {
+            if *marker == u32::MAX || *marker < from { return None; }
+            Some(std::mem::replace(marker, u32::MAX) - from)
+        }
+        let mut records = CodeRecords::default();
+        let frames = Self::record_cut(&self.slot_frames, |r| r.0 < from);
+        if let Some(ctx) = self.slot_ctxs.last_mut() {
+            let reads = Self::record_cut(&ctx.reads, |r| r.0 < from);
+            let keyed = Self::record_cut(&ctx.keyed_reads, |r| r.0 < from);
+            let lets = Self::record_cut(&ctx.lets, |r| r.0 < from);
+            let vars = Self::record_cut(&ctx.vars, |at| *at < from);
+            let assigns = Self::record_cut(&ctx.assigns, |r| r.0 < from);
+            let ends = Self::record_cut(&ctx.ends, |r| r.1 < from);
+            records.reads = take(&mut ctx.reads, reads, from, |r| &mut r.0);
+            records.keyed_reads = take(&mut ctx.keyed_reads, keyed, from, |r| &mut r.0);
+            records.lets = take(&mut ctx.lets, lets, from, |r| &mut r.0);
+            records.vars = take(&mut ctx.vars, vars, from, |at| at);
+            records.assigns = take(&mut ctx.assigns, assigns, from, |r| &mut r.0);
+            records.ends = take(&mut ctx.ends, ends, from, |r| &mut r.1);
+        }
+        records.slot_frames = self.slot_frames.split_off(frames);
+        for frame in &mut records.slot_frames {
+            shift_slot_frame(frame, from, 0);
+        }
+        records.valueless_end = take_marker(&mut self.valueless_end, from);
+        records.last_jump_target = take_marker(&mut self.last_jump_target, from);
+        Ok(records)
+    }
+
+    fn put_records(&mut self, mut records: CodeRecords, base: u32) {
+        fn put<T>(list: &mut Vec<T>, mut taken: Vec<T>, base: u32, position: fn(&mut T) -> &mut u32) {
+            for item in &mut taken { *position(item) += base; }
+            // Both halves are already ordered. Only their join is new.
+            debug_assert!(list.last_mut().zip(taken.first_mut())
+                .is_none_or(|(a, b)| *position(a) <= *position(b)));
+            list.append(&mut taken);
+        }
+        if let Some(ctx) = self.slot_ctxs.last_mut() {
+            put(&mut ctx.reads, records.reads, base, |r| &mut r.0);
+            put(&mut ctx.keyed_reads, records.keyed_reads, base, |r| &mut r.0);
+            put(&mut ctx.lets, records.lets, base, |r| &mut r.0);
+            put(&mut ctx.vars, records.vars, base, |at| at);
+            put(&mut ctx.assigns, records.assigns, base, |r| &mut r.0);
+            put(&mut ctx.ends, records.ends, base, |r| &mut r.1);
+        }
+        for frame in &mut records.slot_frames {
+            shift_slot_frame(frame, 0, base);
+        }
+        debug_assert!(self.slot_frames.last().zip(records.slot_frames.first())
+            .is_none_or(|(a, b)| a.0 < b.0));
+        self.slot_frames.append(&mut records.slot_frames);
+        if let Some(at) = records.valueless_end { self.valueless_end = at + base; }
+        if let Some(at) = records.last_jump_target { self.last_jump_target = at + base; }
+    }
+
+    fn drop_records(&mut self, range: Range<u32>) {
+        // A boundary at the first id can belong to the preceding statement.
+        let inside = |at: u32| range.start < at && at < range.end;
+        // The caller has already taken the suffix at range.end. Restrict the
+        // second search to the prefix so an empty range is also a no-op.
+        fn drop_range<T>(list: &mut Vec<T>, range: &Range<u32>, keep_start: bool, position: fn(&T) -> u32) {
+            let end = ScriptParser::record_cut(list, |r| position(r) < range.end);
+            let start = ScriptParser::record_cut(&list[..end], |r| {
+                let at = position(r);
+                at < range.start || (keep_start && at == range.start)
+            });
+            list.drain(start..end);
+        }
+        if let Some(ctx) = self.slot_ctxs.last_mut() {
+            drop_range(&mut ctx.reads, &range, false, |r| r.0);
+            drop_range(&mut ctx.keyed_reads, &range, false, |r| r.0);
+            drop_range(&mut ctx.lets, &range, false, |r| r.0);
+            drop_range(&mut ctx.vars, &range, false, |at| *at);
+            drop_range(&mut ctx.assigns, &range, false, |r| r.0);
+            drop_range(&mut ctx.ends, &range, true, |r| r.1);
+        }
+        drop_range(&mut self.slot_frames, &range, false, |r| r.0);
+        if inside(self.valueless_end) { self.valueless_end = u32::MAX; }
+        if inside(self.last_jump_target) { self.last_jump_target = u32::MAX; }
+    }
+
+    fn pattern_frame(&self) -> PatternFrame {
+        PatternFrame {
+            depth: self.state.len() as u32,
+            defaults_base: self.destruct_defaults.len() as u32,
+            nested_base: self.nested_patterns.len() as u32,
+        }
+    }
+
+    fn discard_patterns_from(&mut self, depth: usize) {
+        while self.pattern_frames.last().is_some_and(|frame| frame.depth as usize >= depth) {
+            let frame = self.pattern_frames.pop().unwrap();
+            self.destruct_defaults.truncate(frame.defaults_base as usize);
+            self.nested_patterns.truncate(frame.nested_base as usize);
+        }
+    }
+
+    fn pattern_open(&mut self) {
+        self.discard_patterns_from(self.state.len());
+        self.pattern_frames.push(self.pattern_frame());
+    }
+
+    fn pattern_take(&mut self, tokenizer: &ScriptTokenizer) -> PatternFrame {
+        self.discard_patterns_from(self.state.len() + 1);
+        if self.pattern_frames.last().is_some_and(|frame| frame.depth as usize == self.state.len()) {
+            return self.pattern_frames.pop().unwrap();
+        }
+        error!(self, tokenizer, "destructuring pattern state lost");
+        self.pattern_frame()
+    }
+
+    fn emit_let_array_destruct(
+        &mut self,
+        tokenizer: &ScriptTokenizer,
+        index: u32,
+        count: u32,
+        ids_start: u32,
+        defaults_start: u32,
+    ) -> bool {
+        // Layout: [ids..., rhs_code], defaults stored in destruct_defaults
+        // Generate: [rhs, id_0, EXTRACT(0), ..., DROP, defaults_code...]
+        // For nested patterns: [rhs, DUP, idx, ARRAY_INDEX_NIL, nested_bindings..., DROP, ...]
+
+        let frame = self.pattern_take(tokenizer);
+        let ids_start = ids_start as usize;
+        let defaults_start = defaults_start as usize;
+        let count = count as usize;
+
+        // Copy and re-emit the IDs, RHS and their source maps.
+        let entries = count + (self.opcodes.len() - defaults_start);
+        if !self.charge_work(tokenizer, entries.saturating_mul(4)) { return false; }
+        let ids: Vec<_> = self.opcodes[ids_start..ids_start + count].to_vec();
+        let ids_map: Vec<_> = self.source_map[ids_start..ids_start + count].to_vec();
+        let rhs: Vec<_> = self.opcodes[defaults_start..].to_vec();
+        let rhs_map: Vec<_> = self.source_map[defaults_start..].to_vec();
+
+        for id_code in &ids {
+            if let Some(bid) = id_code.as_id() {
+                if Self::is_reserved_binding(bid) {
+                    error!(
+                        self,
+                        tokenizer,
+                        "'{}' is reserved and cannot be bound in a destructuring pattern",
+                        bid
+                    );
+                }
+            }
+        }
+        let mut reserved_nested: Vec<LiveId> = Vec::new();
+        for at in frame.nested_base as usize..self.nested_patterns.len() {
+            let (NestedPattern::Object(b) | NestedPattern::Array(b)) = &self.nested_patterns[at];
+            if !self.charge_work(tokenizer, 1 + b.len()) { return false; }
+            let bindings = match &self.nested_patterns[at] {
+                NestedPattern::Object(b) | NestedPattern::Array(b) => b,
+            };
+            for bid in bindings {
+                if Self::is_reserved_binding(*bid) {
+                    reserved_nested.push(*bid);
+                }
+            }
+        }
+        for bid in reserved_nested {
+            error!(
+                self,
+                tokenizer,
+                "'{}' is reserved and cannot be bound in a destructuring pattern",
+                bid
+            );
+        }
+
+        let records = match self.take_records(defaults_start as u32) {
+            Ok(records) => records,
+            Err(message) => {
+                error!(self, tokenizer, "{}", message);
+                return false;
+            }
+        };
+        self.drop_records(ids_start as u32..defaults_start as u32);
+        self.opcodes.truncate(ids_start);
+        self.source_map.truncate(ids_start);
+
+        let base = self.code_len();
+        self.opcodes.extend(rhs);
+        self.source_map.extend(rhs_map);
+        self.put_records(records, base);
+
+        // Process each element - check for nested patterns
+        for (i, (id_code, id_map)) in ids.into_iter().zip(ids_map).enumerate() {
+            if !id_code.is_id() {
+                let Some((Opcode::NOP, args)) = id_code.as_opcode() else {
+                    error!(self, tokenizer, "destructuring pattern state lost");
+                    debug_assert!(false, "expected a binding id or a nested pattern marker");
+                    continue;
+                };
+                let k = args.to_u32();
+                if k == 0 { continue; } // An empty nested pattern binds nothing.
+                let Some(pattern) = self.nested_patterns.get((k - 1) as usize)
+                    .filter(|_| k > frame.nested_base) else {
+                    error!(self, tokenizer, "destructuring pattern state lost");
+                    debug_assert!(false, "nested pattern marker outside its frame");
+                    continue;
+                };
+                let (NestedPattern::Object(b) | NestedPattern::Array(b)) = pattern;
+                let work = b.len();
+                if !self.charge_work(tokenizer, work) { return false; }
+                let pattern = self.nested_patterns[(k - 1) as usize].clone();
+                // Emit: DUP, index, ARRAY_INDEX_NIL, nested extraction, DROP
+                self.push_code(Opcode::DUP.into(), index);
+                self.push_code(i.into(), index);
+                self.push_code(Opcode::ARRAY_INDEX_NIL.into(), index);
+
+                match pattern {
+                    NestedPattern::Object(bindings) => {
+                        // For nested object: id, LET_DESTRUCT_OBJECT_EL for each binding
+                        for binding_id in bindings {
+                            self.slot_poison(tokenizer, binding_id);
+                            self.push_code(binding_id.into(), index);
+                            self.push_code(
+                                Opcode::LET_DESTRUCT_OBJECT_EL.into(),
+                                index,
+                            );
+                        }
+                    }
+                    NestedPattern::Array(bindings) => {
+                        // For nested array: id, LET_DESTRUCT_ARRAY_EL(j) for each binding
+                        for (j, binding_id) in bindings.into_iter().enumerate() {
+                            self.slot_poison(tokenizer, binding_id);
+                            self.push_code(binding_id.into(), index);
+                            self.push_code(
+                                ScriptValue::from_opcode_args(
+                                    Opcode::LET_DESTRUCT_ARRAY_EL,
+                                    OpcodeArgs::from_u32(j as u32),
+                                ),
+                                index,
+                            );
+                        }
+                    }
+                }
+
+                // DROP the nested source
+                self.push_code(Opcode::DROP.into(), index);
+                continue;
+            }
+
+            // Simple identifier - emit normally
+            if let Some(bound) = id_code.as_id() {
+                self.slot_poison(tokenizer, bound);
+            }
+            self.opcodes.push(id_code);
+            self.source_map.push(id_map);
+            self.push_code(
+                ScriptValue::from_opcode_args(
+                    Opcode::LET_DESTRUCT_ARRAY_EL,
+                    OpcodeArgs::from_u32(i as u32),
+                ),
+                index,
+            );
+        }
+
+        // DROP outer source
+        self.push_code(Opcode::DROP.into(), index);
+
+        // Emit stored defaults with lazy evaluation: [id, ASSIGN_IFNIL(jump), value, ASSIGN]
+        // jump_dist = value_code.len() + 2 to skip past value_code AND the ASSIGN opcode
+        let defaults = self.destruct_defaults.split_off(frame.defaults_base as usize);
+        for DestructDefault { binding: binding_id, code: value_code, map: value_map, records } in defaults {
+            if !self.charge_work(tokenizer, 1 + value_code.len() + value_map.len()) { return false; }
+            let jump_dist = (value_code.len() + 2) as u32;
+            self.push_code(binding_id.into(), index);
+            self.push_code(
+                ScriptValue::from_opcode_args(
+                    Opcode::ASSIGN_IFNIL,
+                    OpcodeArgs::from_u32(jump_dist),
+                ),
+                index,
+            );
+            let base = self.code_len();
+            self.opcodes.extend(value_code);
+            self.source_map.extend(value_map);
+            self.put_records(records, base);
+            self.push_code(Opcode::ASSIGN.into(), index);
+        }
+
+        self.nested_patterns.truncate(frame.nested_base as usize);
+
+        self.valueless_end = self.code_len();
+        true
+    }
+
+    fn emit_let_object_destruct(
+        &mut self,
+        tokenizer: &ScriptTokenizer,
+        index: u32,
+        count: u32,
+        ids_start: u32,
+        defaults_start: u32,
+    ) -> bool {
+        // Layout: [ids..., rhs_code], defaults stored in destruct_defaults
+        // Generate: [rhs, id_0, EXTRACT, ..., DROP, defaults_code...]
+
+        let frame = self.pattern_take(tokenizer);
+        let ids_start = ids_start as usize;
+        let defaults_start = defaults_start as usize;
+        let count = count as usize;
+
+        // Copy and re-emit the IDs, RHS and their source maps.
+        let entries = count + (self.opcodes.len() - defaults_start);
+        if !self.charge_work(tokenizer, entries.saturating_mul(4)) { return false; }
+        let ids: Vec<_> = self.opcodes[ids_start..ids_start + count].to_vec();
+        let ids_map: Vec<_> = self.source_map[ids_start..ids_start + count].to_vec();
+        let rhs: Vec<_> = self.opcodes[defaults_start..].to_vec();
+        let rhs_map: Vec<_> = self.source_map[defaults_start..].to_vec();
+
+        for id_code in &ids {
+            if let Some(bid) = id_code.as_id() {
+                if Self::is_reserved_binding(bid) {
+                    error!(
+                        self,
+                        tokenizer,
+                        "'{}' is reserved and cannot be bound in a destructuring pattern",
+                        bid
+                    );
+                }
+            }
+        }
+
+        let records = match self.take_records(defaults_start as u32) {
+            Ok(records) => records,
+            Err(message) => {
+                error!(self, tokenizer, "{}", message);
+                return false;
+            }
+        };
+        self.drop_records(ids_start as u32..defaults_start as u32);
+        self.opcodes.truncate(ids_start);
+        self.source_map.truncate(ids_start);
+
+        let base = self.code_len();
+        self.opcodes.extend(rhs);
+        self.source_map.extend(rhs_map);
+        self.put_records(records, base);
+
+        // id, EXTRACT for each
+        for (id_code, id_map) in ids.into_iter().zip(ids_map) {
+            debug_assert!(id_code.is_id());
+            if let Some(bound) = id_code.as_id() {
+                self.slot_poison(tokenizer, bound);
+            }
+            self.opcodes.push(id_code);
+            self.source_map.push(id_map);
+            self.push_code(Opcode::LET_DESTRUCT_OBJECT_EL.into(), index);
+        }
+
+        // DROP source
+        self.push_code(Opcode::DROP.into(), index);
+
+        // Emit stored defaults with lazy evaluation: [id, ASSIGN_IFNIL(jump), value, ASSIGN]
+        // jump_dist = value_code.len() + 2 to skip past value_code AND the ASSIGN opcode
+        let defaults = self.destruct_defaults.split_off(frame.defaults_base as usize);
+        for DestructDefault { binding: binding_id, code: value_code, map: value_map, records } in defaults {
+            if !self.charge_work(tokenizer, 1 + value_code.len() + value_map.len()) { return false; }
+            let jump_dist = (value_code.len() + 2) as u32;
+            self.push_code(binding_id.into(), index);
+            self.push_code(
+                ScriptValue::from_opcode_args(
+                    Opcode::ASSIGN_IFNIL,
+                    OpcodeArgs::from_u32(jump_dist),
+                ),
+                index,
+            );
+            let base = self.code_len();
+            self.opcodes.extend(value_code);
+            self.source_map.extend(value_map);
+            self.put_records(records, base);
+            self.push_code(Opcode::ASSIGN.into(), index);
+        }
+
+        self.nested_patterns.truncate(frame.nested_base as usize);
+
+        self.valueless_end = self.code_len();
+        true
+    }
+
+    /// An unfinished pattern at the end of input: its frame is released, and its ids and
+    /// anything parsed after them leave the stream.
+    fn abandon_pattern(&mut self, ids_start: u32) {
+        self.discard_patterns_from(self.state.len());
+        if self.take_records(ids_start).is_ok() {
+            self.opcodes.truncate(ids_start as usize);
+            self.source_map.truncate(ids_start as usize);
+        }
+    }
+
+    fn finish_patterns(&mut self) {
+        // EOF can legitimately auto-close an unfinished pattern. A frame whose
+        // pattern handler is already gone requires a reported parse error.
+        debug_assert!(self.had_error || self.pattern_frames.iter().all(|frame| matches!(
+            self.state.get(frame.depth as usize),
+            Some(State::LetArrayDestruct { .. } | State::LetArrayDestructEl { .. }
+                | State::LetArrayDestructDefault { .. } | State::LetArrayDestructRhs { .. }
+                | State::EmitLetArrayDestruct { .. } | State::LetArrayDestructNestedArray { .. }
+                | State::LetArrayDestructNestedArrayEl { .. } | State::LetArrayDestructNestedObject { .. }
+                | State::LetArrayDestructNestedObjectEl { .. } | State::LetObjectDestruct { .. }
+                | State::LetObjectDestructEl { .. } | State::LetObjectDestructDefault { .. }
+                | State::LetObjectDestructRhs { .. } | State::EmitLetObjectDestruct { .. })
+        )));
+        self.pattern_frames.clear();
+        self.destruct_defaults.clear();
+        self.nested_patterns.clear();
+    }
+
+    /// Open a slot context for a fn body and emit its SLOTS_FRAME
+    /// placeholder. The closure can capture its parent's scope. Each outer
+    /// body was already disqualified when its own child opened.
+    fn slot_body_open(&mut self, eligible: bool) {
+        let depth = self.slot_ctxs.len();
+        debug_assert!(depth < 2 || !self.slot_ctxs[depth - 2].eligible);
+        self.slot_disqualify_body();
         let slots_frame_at = self.code_len();
         self.push_code_none(ScriptValue::from_opcode_args(
             Opcode::SLOTS_FRAME,
@@ -1088,50 +1751,51 @@ impl ScriptParser {
             assigns: Vec::new(),
             loop_kinds: Vec::new(),
             loop_marks: Vec::new(),
+            ends: Vec::new(),
         });
     }
 
     /// Close the innermost body: rewrite logged candidates with slot ops if
     /// the body stayed eligible. All rewrites are 1:1 in stream shape.
-    fn slot_body_close(&mut self) {
+    fn slot_body_close(&mut self, tokenizer: &ScriptTokenizer) {
         let Some(mut ctx) = self.slot_ctxs.pop() else {
             return;
         };
+        // Each recorded key inspects its next opcode. A key popped into the
+        // object can also search the list of already poisoned names.
+        if !self.charge_work(tokenizer, ctx.keyed_reads.len()) { return; }
         // `{x}` pops the bare id to the object as its key AND its value: a
         // slot read would push the value alone and lose the key (the
         // object got an unkeyed entry, or the read failed), so such a name
         // stays dynamic.
         for (at, name) in &ctx.keyed_reads {
             let next = self.opcodes.get(*at as usize + 1).and_then(|v| v.as_opcode());
-            if matches!(next, Some((Opcode::POP_TO_ME, _))) && !ctx.poisoned.contains(name) {
-                ctx.poisoned.push(*name);
+            if matches!(next, Some((Opcode::POP_TO_ME, _))) {
+                if !self.charge_work(tokenizer, ctx.poisoned.len()) { return; }
+                if !ctx.poisoned.contains(name) { ctx.poisoned.push(*name); }
             }
         }
         if !ctx.eligible || ctx.names.is_empty() {
-            // Nothing will be rewritten: remove the SLOTS_FRAME placeholder
-            // so dynamic bodies pay zero dispatch. Safe: every intra-body
-            // jump is a relative distance between two points that shift
-            // uniformly, and every enclosing patch position lies before the
-            // placeholder and is resolved against post-removal lengths.
-            self.opcodes.remove(ctx.slots_frame_at as usize);
-            self.source_map.remove(ctx.slots_frame_at as usize);
-            // The position markers past the placeholder shift with the code.
-            // Left as they were, a marker for the body's end (a statement if
-            // closing the body) lands on the code that follows the body: the
-            // fn literal after it then reads as "leaves no value" and a call
-            // argument `g(|a| { if c { for … {} } })` loses its function.
-            for marker in [&mut self.valueless_end, &mut self.last_jump_target] {
-                if *marker != u32::MAX && *marker > ctx.slots_frame_at {
-                    *marker -= 1;
-                }
+            // Keep the positions of jumps and already finished inner bodies.
+            if let Some(code) = self.recorded_opcode_mut(tokenizer, ctx.slots_frame_at) {
+                *code = Opcode::NOP.into();
             }
             return;
+        }
+        if self.admission.is_some() {
+            // Slot reads and assigns search poisoned names. Each let also
+            // searches vars on rewrite and loop ends when building live spans.
+            let candidates = ctx.reads.len() + ctx.assigns.len() + 2 * ctx.lets.len();
+            let rewrite = candidates.saturating_mul(1 + ctx.poisoned.len());
+            let tables = ctx.lets.len().saturating_mul(5 + ctx.vars.len() + ctx.ends.len());
+            if !self.charge_work(tokenizer, rewrite.saturating_add(tables).saturating_add(ctx.names.len())) { return; }
         }
         let ok = |name: &LiveId| !ctx.poisoned.contains(name);
         for (at, name, slot) in &ctx.reads {
             if ok(name) {
                 let slot = *slot;
-                self.opcodes[*at as usize] =
+                let Some(code) = self.recorded_opcode_mut(tokenizer, *at) else { return };
+                *code =
                     ScriptValue::from_opcode_args(Opcode::PUSH_SLOT, OpcodeArgs::from_u32(slot));
             }
         }
@@ -1139,14 +1803,15 @@ impl ScriptParser {
             if ok(name) {
                 let slot = *slot;
                 // preserve flag bits (pop_to_me/need_nil set post-emission)
-                let flags = self.opcodes[*at as usize].raw() as u32
+                let Some(code) = self.recorded_opcode_mut(tokenizer, *at) else { return };
+                let flags = code.raw() as u32
                     & (OpcodeArgs::POP_TO_ME_FLAG | OpcodeArgs::NEED_NIL_FLAG);
                 let op = if ctx.vars.contains(at) {
                     Opcode::VAR_SLOT
                 } else {
                     Opcode::LET_SLOT
                 };
-                self.opcodes[*at as usize] = ScriptValue::from_opcode_args(
+                *code = ScriptValue::from_opcode_args(
                     op,
                     OpcodeArgs(OpcodeArgs::from_u32(slot).raw() | flags),
                 );
@@ -1165,9 +1830,10 @@ impl ScriptParser {
                     _ => continue,
                 };
                 // preserve flag bits (pop_to_me) from the dynamic opcode
-                let flags = self.opcodes[*at as usize].raw() as u32
+                let Some(code) = self.recorded_opcode_mut(tokenizer, *at) else { return };
+                let flags = code.raw() as u32
                     & (OpcodeArgs::POP_TO_ME_FLAG | OpcodeArgs::NEED_NIL_FLAG);
-                self.opcodes[*at as usize] = ScriptValue::from_opcode_args(
+                *code = ScriptValue::from_opcode_args(
                     slot_op,
                     OpcodeArgs(OpcodeArgs::from_u32(slot).raw() | flags),
                 );
@@ -1182,18 +1848,31 @@ impl ScriptParser {
             .max()
             .unwrap_or(0)
             .max(ctx.names.iter().map(|(_, s, _)| *s + 1).max().unwrap_or(0));
-        self.set_opcode_args(ctx.slots_frame_at, OpcodeArgs::from_u32(frame));
+        self.set_opcode_args(tokenizer, ctx.slots_frame_at, OpcodeArgs::from_u32(frame));
         // name table for symbolic bytecode consumers (shader compiler)
         let mut names = vec![LiveId(0); frame as usize];
         for (at_, name, slot) in &ctx.lets {
             let _ = at_;
             names[*slot as usize] = *name;
         }
-        self.slot_frames.push((ctx.slots_frame_at, names));
+        let end = self.code_len();
+        let mut spans = vec![(0, 0); frame as usize];
+        for (at_, name, slot) in &ctx.lets {
+            // a name that stayed dynamic never binds its slot: it lives in the scope map
+            if ok(name) {
+                let to = ctx.ends.iter().find(|e| e.0 == *slot).map_or(end, |e| e.1);
+                spans[*slot as usize] = (*at_ + 1, to);
+            }
+        }
+        debug_assert!(self.slot_frames.last().is_none_or(|f| f.0 < ctx.slots_frame_at));
+        self.slot_frames.push((ctx.slots_frame_at, names, spans, end));
     }
 
     /// A name that must stay dynamic in the innermost body.
-    fn slot_poison(&mut self, name: LiveId) {
+    fn slot_poison(&mut self, tokenizer: &ScriptTokenizer, name: LiveId) {
+        if let Some(ctx) = self.slot_ctxs.last() {
+            if !self.charge_work(tokenizer, ctx.poisoned.len()) { return; }
+        }
         if let Some(ctx) = self.slot_ctxs.last_mut() {
             if !ctx.poisoned.contains(&name) {
                 ctx.poisoned.push(name);
@@ -1225,7 +1904,7 @@ impl ScriptParser {
     /// unary (`-a.b - c`, `!a.b && c`): it binds tighter still, so it is
     /// drained first — otherwise the unary would only be emitted after the
     /// whole binary expression and `-a.b - c` would compile as `-(a.b - c)`.
-    fn flush_pending_unary(&mut self) {
+    fn flush_pending_unary(&mut self, tokenizer: &ScriptTokenizer) {
         loop {
             match self.state.last() {
                 Some(State::EmitUnary { what_op, index }) => {
@@ -1240,11 +1919,13 @@ impl ScriptParser {
                     ..
                 }) if self.unary_pending_under_tight_ops() => {
                     let (what_op, index, slot_assign) = (*what_op, *index, *slot_assign);
+                    // The guard just searched through the remaining tight operators.
+                    if !self.charge_work(tokenizer, self.state.len()) { return; }
                     self.state.pop();
                     if let Some(name) = slot_assign {
-                        self.slot_poison(name);
+                        self.slot_poison(tokenizer, name);
                     }
-                    self.push_code(State::operator_to_opcode(what_op), index);
+                    self.emit_binary(tokenizer, what_op, None, index, Some(self.index));
                 }
                 _ => break,
             }
@@ -1263,7 +1944,7 @@ impl ScriptParser {
     /// reads before the `let` stay dynamic, which is correct: the fn scope
     /// map never contains a slotted name, so those reads resolve to outer
     /// scopes exactly like the dynamic form.
-    fn slot_note_read(&mut self, name: LiveId) {
+    fn slot_note_read(&mut self, tokenizer: &ScriptTokenizer, name: LiveId) {
         // never in field-name position: `a.x` parses x with EmitOp{.} below
         if matches!(
             self.state.last(),
@@ -1275,15 +1956,19 @@ impl ScriptParser {
             return;
         }
         let at = self.code_len();
-        let in_object = !self.slot_ctxs.is_empty() && self.in_object_literal();
+        let Some(ctx) = self.slot_ctxs.last() else { return };
+        if !self.charge_work(tokenizer, ctx.names.len()) { return; }
+        let in_object = self.in_object_literal();
         if let Some(ctx) = self.slot_ctxs.last_mut() {
             if !ctx.loop_kinds.is_empty() {
                 ctx.seen.push(name);
             }
             if let Some((_, slot, _)) = ctx.names.iter().find(|(n, _, _)| *n == name) {
                 let slot = *slot;
+                debug_assert!(ctx.reads.last().is_none_or(|r| r.0 <= at));
                 ctx.reads.push((at, name, slot));
                 if in_object {
+                    debug_assert!(ctx.keyed_reads.last().is_none_or(|r| r.0 <= at));
                     ctx.keyed_reads.push((at, name));
                 }
             }
@@ -1313,20 +1998,27 @@ impl ScriptParser {
     }
 
     /// `let name = expr` about to emit LET_DYN at code_len.
-    fn slot_note_let(&mut self, name: LiveId) {
-        self.slot_note_binding(name, false);
+    fn slot_note_let(&mut self, tokenizer: &ScriptTokenizer, name: LiveId) {
+        self.slot_note_binding(tokenizer, name, false);
     }
 
     /// `var name = expr` about to emit VAR_DYN at code_len: binds like a let.
-    fn slot_note_var(&mut self, name: LiveId) {
-        self.slot_note_binding(name, true);
+    fn slot_note_var(&mut self, tokenizer: &ScriptTokenizer, name: LiveId) {
+        self.slot_note_binding(tokenizer, name, true);
     }
 
-    fn slot_note_binding(&mut self, name: LiveId, is_var: bool) {
+    fn slot_note_binding(&mut self, tokenizer: &ScriptTokenizer, name: LiveId, is_var: bool) {
         if Self::is_reserved_binding(name) || name == id!(_) {
             return;
         }
         let at = self.code_len();
+        if let Some(ctx) = self.slot_ctxs.last() {
+            let seen = if ctx.loop_kinds.last() == Some(&false) {
+                ctx.seen.len().saturating_sub(*ctx.loop_marks.last().unwrap_or(&0))
+            } else { 0 };
+            let work = 2 * ctx.names.len() + ctx.lets.len() + ctx.poisoned.len() + seen;
+            if !self.charge_work(tokenizer, work) { return; }
+        }
         if let Some(ctx) = self.slot_ctxs.last_mut() {
             let known = ctx.names.iter().any(|(n, _, _)| *n == name);
             if known {
@@ -1356,8 +2048,10 @@ impl ScriptParser {
                 .max(ctx.names.iter().map(|(_, s, _)| *s + 1).max().unwrap_or(0));
             let depth = ctx.loop_kinds.len() as u32;
             ctx.names.push((name, slot, depth));
+            debug_assert!(ctx.lets.last().is_none_or(|r| r.0 <= at));
             ctx.lets.push((at, name, slot));
             if is_var {
+                debug_assert!(ctx.vars.last().is_none_or(|prev| *prev <= at));
                 ctx.vars.push(at);
             }
         }
@@ -1366,7 +2060,7 @@ impl ScriptParser {
     /// EndExpr saw an assign-family operator right after a bare id we logged.
     /// Returns Some(name) when the id was un-logged and the caller should
     /// route the assignment to a slot op at reduce time.
-    fn slot_take_assign_target(&mut self, op: LiveId) -> Option<LiveId> {
+    fn slot_take_assign_target(&mut self, tokenizer: &ScriptTokenizer, op: LiveId) -> Option<LiveId> {
         let last_at = self.code_len().checked_sub(1)?;
         let ctx = self.slot_ctxs.last_mut()?;
         let (at, name, _) = *ctx.reads.last()?;
@@ -1400,20 +2094,22 @@ impl ScriptParser {
             }
             // unsupported scope assigns: the name must stay fully dynamic
             _ => {
-                if !ctx.poisoned.contains(&name) {
-                    ctx.poisoned.push(name);
-                }
+                self.slot_poison(tokenizer, name);
                 None
             }
         }
     }
 
     /// An assign-family EmitOp with a slot target reduced at code_len.
-    fn slot_note_assign(&mut self, name: LiveId, opcode: Opcode) {
+    fn slot_note_assign(&mut self, tokenizer: &ScriptTokenizer, name: LiveId, opcode: Opcode) {
+        if let Some(ctx) = self.slot_ctxs.last() {
+            if !self.charge_work(tokenizer, ctx.names.len()) { return; }
+        }
         let at = self.code_len();
         if let Some(ctx) = self.slot_ctxs.last_mut() {
             if let Some((_, slot, _)) = ctx.names.iter().find(|(n, _, _)| *n == name) {
                 let slot = *slot;
+                debug_assert!(ctx.assigns.last().is_none_or(|r| r.0 <= at));
                 ctx.assigns.push((at, name, slot, opcode));
             }
         }
@@ -1426,7 +2122,10 @@ impl ScriptParser {
         }
     }
 
-    fn slot_loop_exit(&mut self) {
+    fn slot_loop_exit(&mut self, tokenizer: &ScriptTokenizer) {
+        if let Some(ctx) = self.slot_ctxs.last() {
+            if !self.charge_work(tokenizer, 2 * ctx.names.len()) { return; }
+        }
         if let Some(ctx) = self.slot_ctxs.last_mut() {
             ctx.loop_kinds.pop();
             ctx.loop_marks.pop();
@@ -1435,6 +2134,13 @@ impl ScriptParser {
             // not to the leftover slot value. Their in-loop candidates
             // stay logged and still rewrite.
             let depth = ctx.loop_kinds.len() as u32;
+            let at = self.opcodes.len() as u32;
+            for (_, slot, d) in ctx.names.iter() {
+                if *d > depth {
+                    debug_assert!(ctx.ends.last().is_none_or(|r| r.1 <= at));
+                    ctx.ends.push((*slot, at));
+                }
+            }
             ctx.names.retain(|(_, _, d)| *d <= depth);
         }
     }
@@ -1451,16 +2157,18 @@ impl ScriptParser {
     /// trailing field reads (`a.b.c` is `a b FIELD c FIELD`) and the index
     /// read before them (`a[1].c`), FIELD and ARRAY_INDEX with the argument
     /// [`OpcodeArgs::OPTIONAL_FIELD`].
-    fn quiet_trailing_field_reads(&mut self) {
+    fn quiet_trailing_field_reads(&mut self, tokenizer: &ScriptTokenizer) {
         let mut i = self.opcodes.len();
         while i >= 2
             && self.opcodes[i - 1] == Opcode::FIELD.into()
             && self.opcodes[i - 2].is_id()
         {
+            if !self.charge_work(tokenizer, 2) { return; }
             self.opcodes[i - 1].set_opcode_args(OpcodeArgs::OPTIONAL_FIELD);
             i -= 2;
         }
         if i >= 1 && self.opcodes[i - 1] == Opcode::ARRAY_INDEX.into() {
+            if !self.charge_work(tokenizer, 1) { return; }
             self.opcodes[i - 1].set_opcode_args(OpcodeArgs::OPTIONAL_FIELD);
         }
     }
@@ -1514,12 +2222,16 @@ impl ScriptParser {
     /// lockstep. A malformed field chain can reach a rewrite with the
     /// source-map sidecar shorter than the opcode stream; missing entries are
     /// restored as synthetic metadata before either vector is mutated.
-    fn insert_code_with_source(&mut self, index: usize, code: ScriptValue, source: Option<u32>) {
+    fn insert_code_with_source(&mut self, tokenizer: &ScriptTokenizer, index: usize, code: ScriptValue, source: Option<u32>) -> bool {
         debug_assert!(index <= self.opcodes.len());
+        let shifted = (self.opcodes.len() - index).saturating_mul(2);
+        let repair = self.opcodes.len().abs_diff(self.source_map.len());
+        if !self.charge_work(tokenizer, shifted.saturating_add(repair)) { return false; }
         self.source_map.truncate(self.opcodes.len());
         self.source_map.resize(self.opcodes.len(), None);
         self.opcodes.insert(index, code);
         self.source_map.insert(index, source);
+        true
     }
 
     fn set_pop_to_me(&mut self) {
@@ -1545,8 +2257,10 @@ impl ScriptParser {
 
     /// Whether the statement that just ended leaves no value on the stack:
     /// a loop (FOR_END), a `me` assignment, `break`/`continue`, a splat into
-    /// `me` or a `let`. Such a statement is not popped to `me`, both while
-    /// parsing and when the source ends on it (auto-close).
+    /// `me`, a `let` or a `use`. Such a statement is not popped to `me`, both
+    /// while parsing and when the source ends on it (auto-close), and a block
+    /// that ends on it (the source, a fn body, an if arm) has no value: a
+    /// `use` ending one before a `;` or `}` made its end pop an empty stack.
     fn last_stmt_leaves_no_value(&self) -> bool {
         let Some(code) = self.opcodes.last() else {
             return false;
@@ -1560,6 +2274,7 @@ impl ScriptParser {
             || opcode == Opcode::BREAK
             || opcode == Opcode::CONTINUE
             || opcode == Opcode::ME_SPLAT
+            || opcode == Opcode::USE
             || code.is_let_opcode()
             || self.code_len() == self.valueless_end
     }
@@ -1585,6 +2300,7 @@ impl ScriptParser {
     /// Both are invisible to the shader compiler, whose ifs are statements.
     fn close_if_else(
         &mut self,
+        tokenizer: &ScriptTokenizer,
         else_start: u32,
         stmt: bool,
         true_valued: bool,
@@ -1597,13 +2313,54 @@ impl ScriptParser {
         self.last_jump_target = self.code_len();
         let args = OpcodeArgs::from_u32(self.code_len() as u32 - else_start);
         if !valueless && !true_valued {
-            self.set_opcode_args(else_start, args.set_need_nil());
+            self.set_opcode_args(tokenizer, else_start, args.set_need_nil());
         } else {
-            self.set_opcode_args(else_start, args);
+            self.set_opcode_args(tokenizer, else_start, args);
         }
         if valueless {
             self.valueless_end = self.code_len();
         }
+    }
+
+    /// The RETURN that closes a `{ }` fn body: its last statement's value, or nil when it
+    /// leaves none. A body that ends on a `for` statement returns nil as well (a `for`
+    /// statement is a loop, not the list of its values); its RETURN says so, with the
+    /// distance back to the loop, so that a caller using the result as a value is told why
+    /// it got nothing (`ScriptVm::after_for_result`).
+    fn push_fn_block_return(&mut self, tokenizer: &ScriptTokenizer, last_was_sep: bool, index: u32) {
+        if !last_was_sep && self.has_pop_to_me() {
+            self.clear_pop_to_me();
+            self.push_code(Opcode::RETURN.into(), index);
+            return;
+        }
+        let args = match self.tail_for_statement(tokenizer) {
+            Some(for_at) => OpcodeArgs::nil_after_for(self.code_len() - for_at),
+            None => OpcodeArgs::NIL,
+        };
+        self.push_code(ScriptValue::from_opcode_args(Opcode::RETURN, args), index);
+    }
+
+    /// Where the `for` statement the code ends on starts (its FOR_1/2/3), when the last
+    /// statement is one: the code ends on that loop's FOR_END, and no branch joins there (a
+    /// loop that ends an if arm is the arm's last statement, not the body's).
+    fn tail_for_statement(&mut self, tokenizer: &ScriptTokenizer) -> Option<u32> {
+        let end = self.code_len().checked_sub(1)?;
+        if !matches!(self.code_last().and_then(|c| c.as_opcode()), Some((Opcode::FOR_END, _)))
+            || self.code_len() == self.last_jump_target
+            || self.code_len() == self.valueless_end
+        {
+            return None;
+        }
+        // The loop's FOR jumps to just past its FOR_END; a `while` or `loop` starts with LOOP.
+        for at in (0..end).rev() {
+            if !self.charge_work(tokenizer, 1) { return None; }
+            if matches!(self.opcodes[at as usize].as_opcode(),
+                Some((Opcode::FOR_1 | Opcode::FOR_2 | Opcode::FOR_3, args)) if at + args.to_u32() == end + 1)
+            {
+                return Some(at);
+            }
+        }
+        None
     }
 
     fn has_pop_to_me(&self) -> bool {
@@ -1639,14 +2396,15 @@ impl ScriptParser {
     /// code ends in RANGE and no branch in it can jump past that RANGE to the
     /// `for` with another value. Mark the RANGE, so the loop knows it holds
     /// the only reference to the range object.
-    fn mark_range_for_source(&mut self, expr_start: u32) {
+    fn mark_range_for_source(&mut self, tokenizer: &ScriptTokenizer, expr_start: u32) {
         let end = self.opcodes.len();
         if end == 0 || (expr_start as usize) >= end || self.opcodes[end - 1] != Opcode::RANGE.into() {
             return;
         }
-        let branches = self.opcodes[expr_start as usize..end - 1].iter().any(|code| {
-            matches!(
-                code.as_opcode(),
+        for at in expr_start as usize..end - 1 {
+            if !self.charge_work(tokenizer, 1) { return; }
+            if matches!(
+                self.opcodes[at].as_opcode(),
                 Some((
                     Opcode::LOGIC_AND_TEST
                         | Opcode::LOGIC_OR_TEST
@@ -1672,15 +2430,68 @@ impl ScriptParser {
                         | Opcode::FN_BODY_TYPED,
                     _
                 ))
-            )
-        });
-        if !branches {
-            self.set_opcode_args(end as u32 - 1, OpcodeArgs::RANGE_FOR_SOURCE);
+            ) { return; }
+        }
+        self.set_opcode_args(tokenizer, end as u32 - 1, OpcodeArgs::RANGE_FOR_SOURCE);
+    }
+
+    fn recorded_opcode_mut(&mut self, tokenizer: &ScriptTokenizer, at: u32) -> Option<&mut ScriptValue> {
+        if at as usize >= self.opcodes.len() {
+            error!(self, tokenizer, "stale code position");
+            debug_assert!(false, "stale code position {at}");
+            return None;
+        }
+        self.opcodes.get_mut(at as usize)
+    }
+
+    fn set_opcode_args(&mut self, tokenizer: &ScriptTokenizer, index: u32, args: OpcodeArgs) {
+        if let Some(code) = self.recorded_opcode_mut(tokenizer, index) {
+            code.set_opcode_args(args);
         }
     }
 
-    fn set_opcode_args(&mut self, index: u32, args: OpcodeArgs) {
-        self.opcodes[index as usize].set_opcode_args(args);
+    /// The main loop and EOF reductions may inspect the current state stack.
+    /// Work on emitted code and slot tables is charged where those ranges are used.
+    fn admit_transition(&mut self, tokenizer: &ScriptTokenizer) -> bool {
+        let Some(limits) = self.admission else { return true };
+        if self.admission_error.is_some() {
+            self.state.clear();
+            return false;
+        }
+        if self.state.len() > limits.parser_states {
+            self.state.clear();
+            return self.refuse_admission(tokenizer, format!("nesting deeper than {} parser states", limits.parser_states));
+        }
+        self.charge_work(tokenizer, 1 + self.state.len())
+    }
+
+    #[inline]
+    fn charge_work(&mut self, tokenizer: &ScriptTokenizer, work: usize) -> bool {
+        let Some(limits) = &mut self.admission else { return true };
+        if self.admission_error.is_some() { return false; }
+        if limits.parse_work == usize::MAX { return true; }
+        if let Some(left) = limits.parse_work.checked_sub(work) {
+            limits.parse_work = left;
+            return true;
+        }
+        self.refuse_admission(tokenizer, "total parse work exceeded".into())
+    }
+
+    #[cold]
+    fn refuse_admission(&mut self, tokenizer: &ScriptTokenizer, message: String) -> bool {
+        let index = (self.index as usize).min(tokenizer.tokens.len().saturating_sub(1));
+        let (row, col) = tokenizer.token_start_row_col(index as u32).unwrap_or_default();
+        let (line, column) = self.site(row, col);
+        self.admission_error = Some(ScriptParserDiagnostic { line, column, message });
+        self.had_error = true;
+        false
+    }
+
+    /// A settled streaming step must have a complete token of lookahead.
+    fn next_token<'t>(&self, tokenizer: &'t ScriptTokenizer, complete: Option<usize>) -> Option<&'t ScriptTokenPos> {
+        let next = self.index as usize + 1;
+        debug_assert!(complete.is_none_or(|end| next < end));
+        tokenizer.tokens.get(next)
     }
 
     fn parse_step(
@@ -1688,20 +2499,42 @@ impl ScriptParser {
         tokenizer: &ScriptTokenizer,
         tok: ScriptToken,
         values: &[ScriptValue],
+        complete: Option<usize>,
     ) -> u32 {
+        if !self.admit_transition(tokenizer) { return 0; }
         let op = tok.operator();
         let sep = tok.separator();
         let id = tok.identifier();
+        let starts_field = id.not_empty()
+            && self.next_token(tokenizer, complete)
+                .is_some_and(|next| matches!(
+                    next.token.operator(),
+                    id!(:) | id!(:=) | id!(+:) | id!(<:) | id!(>:) | id!(^:)
+                ));
         match self.state.pop().unwrap() {
-            State::ForIdent { idents, index } => {
+            State::ForIdent { idents, index, round } => {
                 // we push k and v
-                // allow optional parens: `for (x, y) in z` is identical to `for x, y in z`
-                if tok.is_open_round() || tok.is_close_round() {
-                    self.state.push(State::ForIdent { idents, index });
+                // allow optional parens: `for (x, y) in z` is identical to `for x, y in z`.
+                // One pair, around all the names: an unmatched one is an error, as it is anywhere.
+                if tok.is_open_round() {
+                    if round || idents > 0 {
+                        error!(self, tokenizer, "Unexpected `(` in for");
+                    }
+                    self.state.push(State::ForIdent { idents, index, round: idents == 0 });
+                    return 1;
+                }
+                if tok.is_close_round() {
+                    if !round {
+                        error!(self, tokenizer, "Unexpected `)` in for");
+                    }
+                    self.state.push(State::ForIdent { idents, index, round: false });
                     return 1;
                 }
                 if id.not_empty() {
                     if id == id!(in) {
+                        if round {
+                            error!(self, tokenizer, "Unclosed `(` before `in` in for");
+                        }
                         // alright we move on to parsing the range expr
                         let expr_start = self.code_len();
                         self.state.push(State::ForBody { idents, index, expr_start });
@@ -1717,11 +2550,12 @@ impl ScriptParser {
                             );
                         }
                         // loop variables shadow per iteration — never a slot
-                        self.slot_poison(id);
+                        self.slot_poison(tokenizer, id);
                         self.push_code(id.into(), self.index);
                         self.state.push(State::ForIdent {
                             idents: idents + 1,
                             index,
+                            round,
                         });
                         return 1;
                     } else {
@@ -1731,14 +2565,14 @@ impl ScriptParser {
                 }
                 if sep == id!(,) {
                     // eat the commas
-                    self.state.push(State::ForIdent { idents, index });
+                    self.state.push(State::ForIdent { idents, index, round });
                     return 1;
                 }
                 error!(self, tokenizer, "Unexpected state in parsing for");
             }
             State::ForBody { idents, index, expr_start } => {
                 // alright lets emit a for instruction
-                self.mark_range_for_source(expr_start);
+                self.mark_range_for_source(tokenizer, expr_start);
                 let code_start = self.code_len();
                 if idents == 1 {
                     self.slot_loop_enter(true);
@@ -1833,14 +2667,7 @@ impl ScriptParser {
                 index,
             } => {
                 if tok.is_close_curly() {
-                    // Empty match - patch any pending IF_ELSE and push nil
-                    if prev_else_start > 0 {
-                        self.set_opcode_args(
-                            prev_else_start,
-                            OpcodeArgs::from_u32(self.code_len() as u32 - prev_else_start),
-                        );
-                    }
-                    self.push_code(NIL, index);
+                    self.close_empty_match(tokenizer, prev_else_start, index);
                     self.state.push(State::EndExpr);
                     return 1;
                 }
@@ -1885,7 +2712,7 @@ impl ScriptParser {
                 } else {
                     error!(
                         self,
-                        tokenizer, "Expected => after match pattern, got {:?}", tok
+                        tokenizer, "Expected => after match pattern, got {}", tok.describe()
                     );
                 }
             }
@@ -1928,11 +2755,7 @@ impl ScriptParser {
             } => {
                 // Block body done, expect }
                 if tok.is_close_curly() {
-                    // A match is an expression: a valueless arm yields nil
-                    // like a missing `_` arm does.
-                    if !self.close_arm_block(last_was_sep) {
-                        self.push_code(Opcode::NIL_ARM.into(), self.index);
-                    }
+                    self.close_match_arm_block(last_was_sep);
                     self.state.push(State::MatchMaybeArm {
                         temp_id,
                         if_start,
@@ -1959,7 +2782,7 @@ impl ScriptParser {
                 } else {
                     error!(
                         self,
-                        tokenizer, "Expected => after _ wildcard pattern, got {:?}", tok
+                        tokenizer, "Expected => after _ wildcard pattern, got {}", tok.describe()
                     );
                 }
             }
@@ -1994,9 +2817,7 @@ impl ScriptParser {
             } => {
                 // Wildcard block body done, expect }
                 if tok.is_close_curly() {
-                    if !self.close_arm_block(last_was_sep) {
-                        self.push_code(Opcode::NIL_ARM.into(), self.index);
-                    }
+                    self.close_match_arm_block(last_was_sep);
                     self.state.push(State::MatchWildcardEnd {
                         prev_else_start,
                         index,
@@ -2011,13 +2832,7 @@ impl ScriptParser {
                 index: _,
             } => {
                 // Wildcard body done - patch any pending IF_ELSE to jump here
-                if prev_else_start > 0 {
-                    self.last_jump_target = self.code_len();
-                    self.set_opcode_args(
-                        prev_else_start,
-                        OpcodeArgs::from_u32(self.code_len() as u32 - prev_else_start),
-                    );
-                }
+                self.patch_previous_else(tokenizer, prev_else_start);
                 // Expect }
                 if tok.is_close_curly() {
                     self.state.push(State::EndExpr);
@@ -2038,21 +2853,11 @@ impl ScriptParser {
                 // Arm body parsed. Now emit IF_ELSE and patch IF_TEST.
 
                 // First, patch any previous arm's IF_ELSE to jump here (to current position)
-                if prev_else_start > 0 {
-                    self.last_jump_target = self.code_len();
-                    self.set_opcode_args(
-                        prev_else_start,
-                        OpcodeArgs::from_u32(self.code_len() as u32 - prev_else_start),
-                    );
-                }
+                self.patch_previous_else(tokenizer, prev_else_start);
 
                 if tok.is_close_curly() {
                     // End of match - no more arms, patch IF_TEST with need_nil flag
-                    self.last_jump_target = self.code_len();
-                    self.set_opcode_args(
-                        if_start,
-                        OpcodeArgs::from_u32(self.code_len() as u32 - if_start).set_need_nil(),
-                    );
+                    self.close_last_match_arm(tokenizer, if_start);
                     self.state.push(State::EndExpr);
                     return 1;
                 }
@@ -2063,6 +2868,7 @@ impl ScriptParser {
 
                 // Patch IF_TEST to jump here (after arm body and IF_ELSE) to next arm
                 self.set_opcode_args(
+                    tokenizer,
                     if_start,
                     OpcodeArgs::from_u32(self.code_len() as u32 - if_start),
                 );
@@ -2086,20 +2892,12 @@ impl ScriptParser {
                 });
             }
             State::ForExpr { code_start } => {
-                self.set_pop_to_me();
-                //self.push_code_none(Opcode::POP_TO_ME.into());
-                self.slot_loop_exit();
-                self.push_code_none(Opcode::FOR_END.into());
-                let jump_to = (self.code_len() - code_start) as _;
-                self.set_opcode_args(code_start, OpcodeArgs::from_u32(jump_to));
+                self.close_for_expr(tokenizer, code_start);
                 return 0;
             }
             State::ForBlock { code_start } => {
                 if tok.is_close_curly() {
-                    self.slot_loop_exit();
-                self.push_code_none(Opcode::FOR_END.into());
-                    let jump_to = (self.code_len() - code_start) as _;
-                    self.set_opcode_args(code_start, OpcodeArgs::from_u32(jump_to));
+                    self.close_for(tokenizer, code_start);
                     return 1;
                 } else {
                     error!(self, tokenizer, "Expected }} not found in for");
@@ -2122,6 +2920,7 @@ impl ScriptParser {
                     self.state.push(State::Var { index });
                     return 1;
                 } else if tok.is_open_square() {
+                    self.pattern_open();
                     // Array destructuring: let [x, y] = ...
                     let ids_start = self.code_len();
                     self.state.push(State::LetArrayDestruct {
@@ -2131,6 +2930,7 @@ impl ScriptParser {
                     });
                     return 1;
                 } else if tok.is_open_curly() {
+                    self.pattern_open();
                     // Object destructuring: let {x, y} = ...
                     let ids_start = self.code_len();
                     self.state.push(State::LetObjectDestruct {
@@ -2166,16 +2966,11 @@ impl ScriptParser {
                     return 1;
                 } else if op == id!(:) {
                     // typed let: stays dynamic; the name must too
-                    self.slot_poison(name);
+                    self.slot_poison(tokenizer, name);
                     self.state.push(State::LetType { index });
                     return 1;
                 } else {
-                    // `let x` without value: stays dynamic; the name must too
-                    self.slot_poison(name);
-                    self.push_code(
-                        ScriptValue::from_opcode_args(Opcode::LET_DYN, OpcodeArgs::NIL),
-                        index,
-                    );
+                    self.let_without_value(tokenizer, index, name);
                 }
             }
             State::LetType { index } => {
@@ -2197,14 +2992,11 @@ impl ScriptParser {
                     self.state.push(State::BeginExpr { required: true });
                     return 1;
                 } else {
-                    self.push_code(
-                        ScriptValue::from_opcode_args(Opcode::LET_TYPED, OpcodeArgs::NIL),
-                        index,
-                    );
+                    self.let_typed_without_value(index);
                 }
             }
             State::EmitLetDyn { index, name } => {
-                self.slot_note_let(name);
+                self.slot_note_let(tokenizer, name);
                 self.push_code(Opcode::LET_DYN.into(), index);
             }
             State::EmitLetTyped { index } => {
@@ -2333,15 +3125,25 @@ impl ScriptParser {
             } => {
                 // Default was parsed (value is in code stream at default_start..current)
                 // Store it for later emission, don't emit inline
+                debug_assert!(default_start > ids_start);
+                let records = match self.take_records(default_start) {
+                    Ok(records) => records,
+                    Err(message) => {
+                        error!(self, tokenizer, "{}", message);
+                        return 0;
+                    }
+                };
                 let default_start = default_start as usize;
+                if !self.charge_work(tokenizer, (self.opcodes.len() - default_start).saturating_mul(2)) { return 0; }
                 let value_code: Vec<_> = self.opcodes[default_start..].to_vec();
                 let value_map: Vec<_> = self.source_map[default_start..].to_vec();
                 self.opcodes.truncate(default_start);
                 self.source_map.truncate(default_start);
 
                 // Store the default for later
-                self.destruct_defaults
-                    .push((binding_id, value_code, value_map));
+                self.destruct_defaults.push(DestructDefault {
+                    binding: binding_id, code: value_code, map: value_map, records,
+                });
 
                 if sep == id!(,) || sep == id!(;) {
                     self.state.push(State::LetArrayDestruct {
@@ -2629,150 +3431,9 @@ impl ScriptParser {
                 ids_start,
                 defaults_start,
             } => {
-                // Layout: [ids..., rhs_code], defaults stored in destruct_defaults
-                // Generate: [rhs, id_0, EXTRACT(0), ..., DROP, defaults_code...]
-                // For nested patterns: [rhs, DUP, idx, ARRAY_INDEX_NIL, nested_bindings..., DROP, ...]
-
-                let ids_start = ids_start as usize;
-                let defaults_start = defaults_start as usize;
-                let count = count as usize;
-
-                let ids: Vec<_> = self.opcodes[ids_start..ids_start + count].to_vec();
-                let ids_map: Vec<_> = self.source_map[ids_start..ids_start + count].to_vec();
-                let rhs: Vec<_> = self.opcodes[defaults_start..].to_vec();
-                let rhs_map: Vec<_> = self.source_map[defaults_start..].to_vec();
-
-                for id_code in &ids {
-                    if let Some(bid) = id_code.as_id() {
-                        if Self::is_reserved_binding(bid) {
-                            error!(
-                                self,
-                                tokenizer,
-                                "'{}' is reserved and cannot be bound in a destructuring pattern",
-                                bid
-                            );
-                        }
-                    }
+                if !self.emit_let_array_destruct(tokenizer, index, count, ids_start, defaults_start) {
+                    return 0;
                 }
-                let mut reserved_nested: Vec<LiveId> = Vec::new();
-                for pattern in &self.nested_patterns {
-                    let bindings = match pattern {
-                        NestedPattern::Object(b) | NestedPattern::Array(b) => b,
-                    };
-                    for bid in bindings {
-                        if Self::is_reserved_binding(*bid) {
-                            reserved_nested.push(*bid);
-                        }
-                    }
-                }
-                for bid in reserved_nested {
-                    error!(
-                        self,
-                        tokenizer,
-                        "'{}' is reserved and cannot be bound in a destructuring pattern",
-                        bid
-                    );
-                }
-
-                self.opcodes.truncate(ids_start);
-                self.source_map.truncate(ids_start);
-
-                // RHS first
-                self.opcodes.extend(rhs);
-                self.source_map.extend(rhs_map);
-
-                // Process each element - check for nested patterns
-                for (i, (id_code, id_map)) in ids.into_iter().zip(ids_map).enumerate() {
-                    // Check if this is a nested pattern marker (NOP with non-zero args)
-                    if let Some((opcode, args)) = id_code.as_opcode() {
-                        if opcode == Opcode::NOP && args.to_u32() > 0 {
-                            // This is a nested pattern
-                            let pattern_idx = (args.to_u32() - 1) as usize;
-                            if let Some(pattern) = self.nested_patterns.get(pattern_idx).cloned() {
-                                // Emit: DUP, index, ARRAY_INDEX_NIL, nested extraction, DROP
-                                self.push_code(Opcode::DUP.into(), index);
-                                self.push_code(i.into(), index);
-                                self.push_code(Opcode::ARRAY_INDEX_NIL.into(), index);
-
-                                match pattern {
-                                    NestedPattern::Object(bindings) => {
-                                        // For nested object: id, LET_DESTRUCT_OBJECT_EL for each binding
-                                        for binding_id in bindings {
-                                            self.slot_poison(binding_id);
-                                            self.push_code(binding_id.into(), index);
-                                            self.push_code(
-                                                Opcode::LET_DESTRUCT_OBJECT_EL.into(),
-                                                index,
-                                            );
-                                        }
-                                    }
-                                    NestedPattern::Array(bindings) => {
-                                        // For nested array: id, LET_DESTRUCT_ARRAY_EL(j) for each binding
-                                        for (j, binding_id) in bindings.into_iter().enumerate() {
-                                            self.slot_poison(binding_id);
-                                            self.push_code(binding_id.into(), index);
-                                            self.push_code(
-                                                ScriptValue::from_opcode_args(
-                                                    Opcode::LET_DESTRUCT_ARRAY_EL,
-                                                    OpcodeArgs::from_u32(j as u32),
-                                                ),
-                                                index,
-                                            );
-                                        }
-                                    }
-                                }
-
-                                // DROP the nested source
-                                self.push_code(Opcode::DROP.into(), index);
-                                continue;
-                            }
-                        }
-                    }
-
-                    // Simple identifier - emit normally
-                    if let Some(bound) = id_code.as_id() {
-                        self.slot_poison(bound);
-                    }
-                    self.opcodes.push(id_code);
-                    self.source_map.push(id_map);
-                    self.push_code(
-                        ScriptValue::from_opcode_args(
-                            Opcode::LET_DESTRUCT_ARRAY_EL,
-                            OpcodeArgs::from_u32(i as u32),
-                        ),
-                        index,
-                    );
-                }
-
-                // DROP outer source
-                self.push_code(Opcode::DROP.into(), index);
-
-                // Emit stored defaults with lazy evaluation: [id, ASSIGN_IFNIL(jump), value, ASSIGN]
-                // jump_dist = value_code.len() + 2 to skip past value_code AND the ASSIGN opcode
-                let defaults = std::mem::take(&mut self.destruct_defaults);
-                for (binding_id, value_code, value_map) in defaults {
-                    let jump_dist = (value_code.len() + 2) as u32;
-                    self.push_code(binding_id.into(), index);
-                    self.push_code(
-                        ScriptValue::from_opcode_args(
-                            Opcode::ASSIGN_IFNIL,
-                            OpcodeArgs::from_u32(jump_dist),
-                        ),
-                        index,
-                    );
-                    self.opcodes.extend(value_code);
-                    self.source_map.extend(value_map);
-                    self.push_code(Opcode::ASSIGN.into(), index);
-                }
-
-                // Clear nested patterns for next destructuring
-                self.nested_patterns.clear();
-
-                // This is a let statement, go directly to BeginStmt to avoid pop_to_me being set on DROP
-                self.state.push(State::BeginStmt {
-                    last_was_sep: false,
-                });
-                return 0;
             }
 
             // ====== Object Destructuring: let {x, y = default, ...} = expr ======
@@ -2872,15 +3533,25 @@ impl ScriptParser {
                 default_start,
             } => {
                 // Default was parsed - store it for later emission, don't emit inline
+                debug_assert!(default_start > ids_start);
+                let records = match self.take_records(default_start) {
+                    Ok(records) => records,
+                    Err(message) => {
+                        error!(self, tokenizer, "{}", message);
+                        return 0;
+                    }
+                };
                 let default_start = default_start as usize;
+                if !self.charge_work(tokenizer, (self.opcodes.len() - default_start).saturating_mul(2)) { return 0; }
                 let value_code: Vec<_> = self.opcodes[default_start..].to_vec();
                 let value_map: Vec<_> = self.source_map[default_start..].to_vec();
                 self.opcodes.truncate(default_start);
                 self.source_map.truncate(default_start);
 
                 // Store the default for later
-                self.destruct_defaults
-                    .push((binding_id, value_code, value_map));
+                self.destruct_defaults.push(DestructDefault {
+                    binding: binding_id, code: value_code, map: value_map, records,
+                });
 
                 if sep == id!(,) || sep == id!(;) {
                     self.state.push(State::LetObjectDestruct {
@@ -2916,240 +3587,6 @@ impl ScriptParser {
                     return 0;
                 }
             }
-            // Nested array pattern inside object: let {a: [x, y]} = ...
-            State::LetObjectDestructNestedArray {
-                index,
-                outer_count,
-                outer_ids_start,
-                key,
-                nested_count,
-            } => {
-                if sep == id!(,) || sep == id!(;) {
-                    self.state.push(State::LetObjectDestructNestedArray {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key,
-                        nested_count,
-                    });
-                    return 1;
-                }
-                if id.not_empty() {
-                    self.state.push(State::LetObjectDestructNestedArrayEl {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key,
-                        nested_count: nested_count + 1,
-                        binding_id: id,
-                    });
-                    return 1;
-                } else if tok.is_close_square() {
-                    // Pattern complete
-                    if let Some(NestedPattern::Array(ref bindings)) = self.nested_patterns.last() {
-                        if bindings.len() == nested_count as usize {
-                            let pattern_idx = self.nested_patterns.len() - 1;
-                            let placeholder_pos =
-                                outer_ids_start as usize + outer_count as usize - 1;
-                            self.opcodes[placeholder_pos] = ScriptValue::from_opcode_args(
-                                Opcode::NOP,
-                                OpcodeArgs::from_u32((pattern_idx + 1) as u32),
-                            );
-                        }
-                    }
-                    self.state.push(State::LetObjectDestruct {
-                        index,
-                        count: outer_count,
-                        ids_start: outer_ids_start,
-                    });
-                    return 1;
-                } else {
-                    error!(
-                        self,
-                        tokenizer, "Expected identifier in nested array pattern"
-                    );
-                }
-            }
-            State::LetObjectDestructNestedArrayEl {
-                index,
-                outer_count,
-                outer_ids_start,
-                key: _,
-                nested_count,
-                binding_id,
-            } => {
-                if nested_count == 1 {
-                    self.nested_patterns
-                        .push(NestedPattern::Array(vec![binding_id]));
-                } else {
-                    if let Some(NestedPattern::Array(ref mut bindings)) =
-                        self.nested_patterns.last_mut()
-                    {
-                        bindings.push(binding_id);
-                    }
-                }
-
-                if sep == id!(,) || sep == id!(;) {
-                    self.state.push(State::LetObjectDestructNestedArray {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key: LiveId::empty(),
-                        nested_count,
-                    });
-                    return 1;
-                } else if id.not_empty() {
-                    self.state.push(State::LetObjectDestructNestedArrayEl {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key: LiveId::empty(),
-                        nested_count: nested_count + 1,
-                        binding_id: id,
-                    });
-                    return 1;
-                } else if tok.is_close_square() {
-                    let pattern_idx = self.nested_patterns.len() - 1;
-                    let placeholder_pos = outer_ids_start as usize + outer_count as usize - 1;
-                    self.opcodes[placeholder_pos] = ScriptValue::from_opcode_args(
-                        Opcode::NOP,
-                        OpcodeArgs::from_u32((pattern_idx + 1) as u32),
-                    );
-                    self.state.push(State::LetObjectDestruct {
-                        index,
-                        count: outer_count,
-                        ids_start: outer_ids_start,
-                    });
-                    return 1;
-                } else {
-                    self.state.push(State::LetObjectDestructNestedArray {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key: LiveId::empty(),
-                        nested_count,
-                    });
-                    return 0;
-                }
-            }
-
-            // Nested object pattern inside object: let {a: {x, y}} = ...
-            State::LetObjectDestructNestedObject {
-                index,
-                outer_count,
-                outer_ids_start,
-                key,
-                nested_count,
-            } => {
-                if sep == id!(,) || sep == id!(;) {
-                    self.state.push(State::LetObjectDestructNestedObject {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key,
-                        nested_count,
-                    });
-                    return 1;
-                }
-                if id.not_empty() {
-                    self.state.push(State::LetObjectDestructNestedObjectEl {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key,
-                        nested_count: nested_count + 1,
-                        binding_id: id,
-                    });
-                    return 1;
-                } else if tok.is_close_curly() {
-                    // Pattern complete
-                    if let Some(NestedPattern::Object(ref bindings)) = self.nested_patterns.last() {
-                        if bindings.len() == nested_count as usize {
-                            let pattern_idx = self.nested_patterns.len() - 1;
-                            let placeholder_pos =
-                                outer_ids_start as usize + outer_count as usize - 1;
-                            self.opcodes[placeholder_pos] = ScriptValue::from_opcode_args(
-                                Opcode::NOP,
-                                OpcodeArgs::from_u32((pattern_idx + 1) as u32),
-                            );
-                        }
-                    }
-                    self.state.push(State::LetObjectDestruct {
-                        index,
-                        count: outer_count,
-                        ids_start: outer_ids_start,
-                    });
-                    return 1;
-                } else {
-                    error!(
-                        self,
-                        tokenizer, "Expected identifier in nested object pattern"
-                    );
-                }
-            }
-            State::LetObjectDestructNestedObjectEl {
-                index,
-                outer_count,
-                outer_ids_start,
-                key: _,
-                nested_count,
-                binding_id,
-            } => {
-                if nested_count == 1 {
-                    self.nested_patterns
-                        .push(NestedPattern::Object(vec![binding_id]));
-                } else {
-                    if let Some(NestedPattern::Object(ref mut bindings)) =
-                        self.nested_patterns.last_mut()
-                    {
-                        bindings.push(binding_id);
-                    }
-                }
-
-                if sep == id!(,) || sep == id!(;) {
-                    self.state.push(State::LetObjectDestructNestedObject {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key: LiveId::empty(),
-                        nested_count,
-                    });
-                    return 1;
-                } else if id.not_empty() {
-                    self.state.push(State::LetObjectDestructNestedObjectEl {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key: LiveId::empty(),
-                        nested_count: nested_count + 1,
-                        binding_id: id,
-                    });
-                    return 1;
-                } else if tok.is_close_curly() {
-                    let pattern_idx = self.nested_patterns.len() - 1;
-                    let placeholder_pos = outer_ids_start as usize + outer_count as usize - 1;
-                    self.opcodes[placeholder_pos] = ScriptValue::from_opcode_args(
-                        Opcode::NOP,
-                        OpcodeArgs::from_u32((pattern_idx + 1) as u32),
-                    );
-                    self.state.push(State::LetObjectDestruct {
-                        index,
-                        count: outer_count,
-                        ids_start: outer_ids_start,
-                    });
-                    return 1;
-                } else {
-                    self.state.push(State::LetObjectDestructNestedObject {
-                        index,
-                        outer_count,
-                        outer_ids_start,
-                        key: LiveId::empty(),
-                        nested_count,
-                    });
-                    return 0;
-                }
-            }
-
             State::LetObjectDestructRhs {
                 index,
                 count,
@@ -3175,74 +3612,9 @@ impl ScriptParser {
                 ids_start,
                 defaults_start,
             } => {
-                // Layout: [ids..., rhs_code], defaults stored in destruct_defaults
-                // Generate: [rhs, id_0, EXTRACT, ..., DROP, defaults_code...]
-
-                let ids_start = ids_start as usize;
-                let defaults_start = defaults_start as usize;
-                let count = count as usize;
-
-                let ids: Vec<_> = self.opcodes[ids_start..ids_start + count].to_vec();
-                let ids_map: Vec<_> = self.source_map[ids_start..ids_start + count].to_vec();
-                let rhs: Vec<_> = self.opcodes[defaults_start..].to_vec();
-                let rhs_map: Vec<_> = self.source_map[defaults_start..].to_vec();
-
-                for id_code in &ids {
-                    if let Some(bid) = id_code.as_id() {
-                        if Self::is_reserved_binding(bid) {
-                            error!(
-                                self,
-                                tokenizer,
-                                "'{}' is reserved and cannot be bound in a destructuring pattern",
-                                bid
-                            );
-                        }
-                    }
+                if !self.emit_let_object_destruct(tokenizer, index, count, ids_start, defaults_start) {
+                    return 0;
                 }
-
-                self.opcodes.truncate(ids_start);
-                self.source_map.truncate(ids_start);
-
-                // RHS first
-                self.opcodes.extend(rhs);
-                self.source_map.extend(rhs_map);
-
-                // id, EXTRACT for each
-                for (id_code, id_map) in ids.into_iter().zip(ids_map) {
-                    if let Some(bound) = id_code.as_id() {
-                        self.slot_poison(bound);
-                    }
-                    self.opcodes.push(id_code);
-                    self.source_map.push(id_map);
-                    self.push_code(Opcode::LET_DESTRUCT_OBJECT_EL.into(), index);
-                }
-
-                // DROP source
-                self.push_code(Opcode::DROP.into(), index);
-
-                // Emit stored defaults with lazy evaluation: [id, ASSIGN_IFNIL(jump), value, ASSIGN]
-                // jump_dist = value_code.len() + 2 to skip past value_code AND the ASSIGN opcode
-                let defaults = std::mem::take(&mut self.destruct_defaults);
-                for (binding_id, value_code, value_map) in defaults {
-                    let jump_dist = (value_code.len() + 2) as u32;
-                    self.push_code(binding_id.into(), index);
-                    self.push_code(
-                        ScriptValue::from_opcode_args(
-                            Opcode::ASSIGN_IFNIL,
-                            OpcodeArgs::from_u32(jump_dist),
-                        ),
-                        index,
-                    );
-                    self.opcodes.extend(value_code);
-                    self.source_map.extend(value_map);
-                    self.push_code(Opcode::ASSIGN.into(), index);
-                }
-
-                // This is a let statement, go directly to BeginStmt to avoid pop_to_me being set on DROP
-                self.state.push(State::BeginStmt {
-                    last_was_sep: false,
-                });
-                return 0;
             }
 
             State::Var { index } => {
@@ -3273,16 +3645,11 @@ impl ScriptParser {
                     return 1;
                 } else if op == id!(:) {
                     // typed var: stays dynamic; the name must too
-                    self.slot_poison(name);
+                    self.slot_poison(tokenizer, name);
                     self.state.push(State::VarType { index });
                     return 1;
                 } else {
-                    // `var x` without value: stays dynamic; the name must too
-                    self.slot_poison(name);
-                    self.push_code(
-                        ScriptValue::from_opcode_args(Opcode::VAR_DYN, OpcodeArgs::NIL),
-                        index,
-                    );
+                    self.var_without_value(tokenizer, index, name);
                 }
             }
             State::VarType { index } => {
@@ -3304,20 +3671,14 @@ impl ScriptParser {
                     self.state.push(State::BeginExpr { required: true });
                     return 1;
                 } else {
-                    self.push_code(
-                        ScriptValue::from_opcode_args(Opcode::VAR_TYPED, OpcodeArgs::NIL),
-                        index,
-                    );
+                    self.var_typed_without_value(index);
                 }
             }
             State::EmitVarDyn { index, name } => {
-                // VAR_DYN binds exactly like LET_DYN; it slots like a let
-                // (VAR_SLOT keeps the var-ness for the shader compiler)
-                self.slot_note_var(name);
-                self.push_code(Opcode::VAR_DYN.into(), index);
+                self.emit_var_dyn(tokenizer, index, name);
             }
             State::EmitVarTyped { index } => {
-                self.push_code(Opcode::VAR_TYPED.into(), index);
+                self.emit_var_typed(index);
             }
             State::EndRound => {
                 // we expect a ) here
@@ -3330,15 +3691,15 @@ impl ScriptParser {
                 }
             }
             State::EmitFnArgTyped { index } => {
-                self.push_code(Opcode::FN_ARG_TYPED.into(), index);
+                self.emit_fn_arg(index, true, true);
             }
             State::EmitFnArgDyn { index } => {
-                self.push_code(Opcode::FN_ARG_DYN.into(), index);
+                self.emit_fn_arg(index, false, true);
             }
             State::FnMaybeLet { index } => {
                 if id.not_empty() {
                     // ok we did fn id — binds the name dynamically
-                    self.slot_poison(id);
+                    self.slot_poison(tokenizer, id);
                     self.push_code(id.into(), self.index);
                     self.push_code(Opcode::FN_LET_ARGS.into(), self.index);
                     self.state.push(State::FnLetMaybeArgs);
@@ -3411,10 +3772,7 @@ impl ScriptParser {
                     self.state.push(State::BeginExpr { required: true });
                     return 1;
                 } else {
-                    self.push_code(
-                        ScriptValue::from_opcode_args(Opcode::FN_ARG_TYPED, OpcodeArgs::NIL),
-                        index,
-                    );
+                    self.emit_fn_arg(index, true, false);
                 }
             }
             State::FnArgMaybeType { lambda, index } => {
@@ -3428,10 +3786,7 @@ impl ScriptParser {
                     self.state.push(State::FnArgType { lambda, index });
                     return 1;
                 }
-                self.push_code(
-                    ScriptValue::from_opcode_args(Opcode::FN_ARG_DYN, OpcodeArgs::NIL),
-                    index,
-                );
+                self.emit_fn_arg(index, false, false);
             }
             State::FnArgList { lambda } => {
                 if id.not_empty() {
@@ -3555,8 +3910,9 @@ impl ScriptParser {
             }
             State::EndFnExpr { fn_slot, index } => {
                 self.push_code(Opcode::RETURN.into(), index);
-                self.slot_body_close();
+                self.slot_body_close(tokenizer);
                 self.set_opcode_args(
+                    tokenizer,
                     fn_slot as _,
                     OpcodeArgs::from_u32(self.code_len() as u32 - fn_slot),
                 );
@@ -3570,17 +3926,10 @@ impl ScriptParser {
                     self.pop_code();
                     self.push_code(Opcode::RETURN.into(), index);
                 }*/
-                if !last_was_sep && self.has_pop_to_me() {
-                    self.clear_pop_to_me();
-                    self.push_code(Opcode::RETURN.into(), index);
-                } else {
-                    self.push_code(
-                        ScriptValue::from_opcode_args(Opcode::RETURN, OpcodeArgs::NIL),
-                        index,
-                    );
-                }
-                self.slot_body_close();
+                self.push_fn_block_return(tokenizer, last_was_sep, index);
+                self.slot_body_close(tokenizer);
                 self.set_opcode_args(
+                    tokenizer,
                     fn_slot as _,
                     OpcodeArgs::from_u32(self.code_len() as u32 - fn_slot),
                 );
@@ -3605,6 +3954,9 @@ impl ScriptParser {
                 slot_assign,
                 rhs_start,
             } => {
+                if what_op == id!(..) {
+                    self.warn_spread_range(tokenizer, index);
+                }
                 // Only a right operand that is exactly one constant folds: the
                 // last code can also be the tail of an if, match or `||` whose
                 // jumps land after it (`z * (if c { x } else { 2.0 })`), and
@@ -3618,9 +3970,7 @@ impl ScriptParser {
                             let num = vf64 as u64;
                             if vf64.fract() == 0.0 && num <= OpcodeArgs::MAX_U32 as u64 {
                                 self.pop_code();
-                                let mut value = State::operator_to_opcode(what_op);
-                                value.set_opcode_args(OpcodeArgs::from_u32(num as u32));
-                                self.push_code(value, index);
+                                self.emit_binary(tokenizer, what_op, Some(num as u32), index, None);
                                 return 0;
                             }
                         }
@@ -3630,10 +3980,10 @@ impl ScriptParser {
                 // close can rewrite it to the slot form
                 if let Some(name) = slot_assign {
                     if let Some((opcode, _)) = State::operator_to_opcode(what_op).as_opcode() {
-                        self.slot_note_assign(name, opcode);
+                        self.slot_note_assign(tokenizer, name, opcode);
                     }
                 }
-                self.push_code(State::operator_to_opcode(what_op), index);
+                self.emit_binary(tokenizer, what_op, None, index, None);
                 return 0;
             }
             State::EmitUnary { what_op, index } => {
@@ -3641,44 +3991,32 @@ impl ScriptParser {
                 return 0;
             }
             State::EmitSplat { index } => {
-                self.push_code(Opcode::ME_SPLAT.into(), index);
+                self.emit_splat(index);
                 return 0;
             }
             State::ShortCircuitEnd { test_slot, .. } => {
                 // Patch the TEST opcode's jump to skip to current position (after second operand)
-                self.set_opcode_args(test_slot, OpcodeArgs::from_u32(self.code_len() - test_slot));
+                self.set_opcode_args(tokenizer, test_slot, OpcodeArgs::from_u32(self.code_len() - test_slot));
                 self.last_jump_target = self.code_len();
                 return 0;
             }
             State::ShortCircuitAssignEnd { test_slot, index } => {
-                // Emit ASSIGN after RHS, then patch the jump
-                self.push_code(Opcode::ASSIGN.into(), index);
-                self.set_opcode_args(test_slot, OpcodeArgs::from_u32(self.code_len() - test_slot));
-                self.last_jump_target = self.code_len();
+                self.close_short_circuit_assign(tokenizer, test_slot, index);
                 return 0;
             }
             State::EmitReturn {
                 index,
                 code_len_before,
             } => {
-                if self.code_len() as u32 == code_len_before {
-                    // No expression was parsed after `return` — bare void return
-                    self.push_code(
-                        ScriptValue::from_opcode_args(Opcode::RETURN, OpcodeArgs::NIL),
-                        index,
-                    );
-                } else {
-                    // Expression was parsed — return with value
-                    self.push_code(Opcode::RETURN.into(), index);
-                }
+                self.emit_return(index, code_len_before);
                 return 0;
             }
             State::EmitBreak { index } => {
-                self.push_code(Opcode::BREAK.into(), index);
+                self.emit_break(index);
                 return 0;
             }
             State::EmitContinue { index } => {
-                self.push_code(Opcode::CONTINUE.into(), index);
+                self.emit_continue(index);
                 return 0;
             }
             State::EndForList => {
@@ -3687,7 +4025,7 @@ impl ScriptParser {
                 return 0;
             }
             State::EndBareSquare => {
-                self.push_code(Opcode::END_ARRAY.into(), self.index);
+                self.close_end_array();
                 self.state.push(State::EndExpr);
                 if tok.is_close_square() {
                     return 1;
@@ -3697,7 +4035,7 @@ impl ScriptParser {
                 }
             }
             State::EndBare => {
-                self.push_code(Opcode::END_BARE.into(), self.index);
+                self.close_end_bare();
                 self.state.push(State::EndExpr);
                 if tok.is_close_curly() {
                     return 1;
@@ -3766,25 +4104,16 @@ impl ScriptParser {
                 }
             }
             State::EmitCallFromDo { is_method, index } => {
-                self.set_pop_to_me();
-                if is_method {
-                    self.push_code(Opcode::METHOD_CALL_EXEC.into(), index);
-                } else {
-                    self.push_code(Opcode::CALL_EXEC.into(), index);
-                }
+                self.close_call_from_do(is_method, index);
                 self.state.push(State::EndExpr);
             }
             State::CallMaybeDo { is_method, index } => {
-                if id == id!(do) {
+                if id == id!(do) && !starts_field {
                     self.state.push(State::EmitCallFromDo { is_method, index });
                     self.state.push(State::BeginExpr { required: true });
                     return 1;
                 } else {
-                    if is_method {
-                        self.push_code(Opcode::METHOD_CALL_EXEC.into(), index);
-                    } else {
-                        self.push_code(Opcode::CALL_EXEC.into(), index);
-                    }
+                    self.emit_call_exec(is_method, index);
                     self.state.push(State::EndExpr);
                     return 0;
                 }
@@ -3800,7 +4129,7 @@ impl ScriptParser {
                 }
             }
             State::ArrayIndex => {
-                self.push_code(Opcode::ARRAY_INDEX.into(), self.index);
+                self.close_array_index();
                 self.state.push(State::EndExpr);
                 if tok.is_close_square() {
                     return 1;
@@ -3848,35 +4177,25 @@ impl ScriptParser {
                 return 0;
             }
             State::OkTestExpr { ok_start } => {
-                self.set_opcode_args(
-                    ok_start,
-                    OpcodeArgs::from_u32(self.code_len() as u32 - ok_start),
-                );
-                self.push_code(Opcode::OK_END.into(), self.index);
+                self.close_ok_test(tokenizer, ok_start, false);
                 return 0;
             }
             State::OkTestBlock {
                 ok_start,
                 last_was_sep,
             } => {
-                self.set_opcode_args(
-                    ok_start,
-                    OpcodeArgs::from_u32(self.code_len() as u32 - ok_start),
-                );
                 if tok.is_close_curly() {
-                    if !last_was_sep && self.has_pop_to_me() {
-                        self.clear_pop_to_me();
-                    }
-                    self.push_code(Opcode::OK_END.into(), self.index);
+                    self.close_ok_test(tokenizer, ok_start, !last_was_sep);
                     self.state.push(State::EndExpr);
                     return 1;
                 } else {
-                    self.push_code(Opcode::OK_END.into(), self.index);
+                    self.close_ok_test(tokenizer, ok_start, false);
                     return 0;
                 }
             }
             State::TryTestExpr { try_start } => {
                 self.set_opcode_args(
+                    tokenizer,
                     try_start,
                     OpcodeArgs::from_u32(self.code_len() as u32 - try_start),
                 );
@@ -3897,6 +4216,7 @@ impl ScriptParser {
                         self.clear_pop_to_me();
                     }
                     self.set_opcode_args(
+                        tokenizer,
                         try_start,
                         OpcodeArgs::from_u32(self.code_len() as u32 - try_start),
                     );
@@ -3909,6 +4229,7 @@ impl ScriptParser {
                     return 1;
                 } else {
                     self.set_opcode_args(
+                        tokenizer,
                         try_start,
                         OpcodeArgs::from_u32(self.code_len() as u32 - try_start),
                     );
@@ -3927,7 +4248,7 @@ impl ScriptParser {
                 protected_was_block,
                 try_start,
             } => {
-                if allow_catch && id == id!(catch) {
+                if allow_catch && id == id!(catch) && !starts_field {
                     // Canonical `try protected catch fallback`. A canonical
                     // block ends its final expression with a separator, which
                     // marked it pop-to-me; retain that tail value as the try
@@ -3936,6 +4257,7 @@ impl ScriptParser {
                         self.clear_pop_to_me();
                     }
                     self.set_opcode_args(
+                        tokenizer,
                         try_start,
                         OpcodeArgs::from_u32(self.code_len() as u32 - try_start),
                     );
@@ -3967,11 +4289,7 @@ impl ScriptParser {
                 return 0;
             }
             State::TryErrExpr { err_start } => {
-                self.last_jump_target = self.code_len();
-                self.set_opcode_args(
-                    err_start,
-                    OpcodeArgs::from_u32(self.code_len() as u32 - err_start),
-                );
+                self.close_try_err(tokenizer, err_start, false);
                 self.state.push(State::TryOk {
                     err_start,
                     was_block: false,
@@ -3985,25 +4303,14 @@ impl ScriptParser {
                 if tok.is_close_curly() {
                     // Canonical fallback blocks keep their final expression as
                     // the try value even when a separator terminated it.
-                    if (canonical_catch || !last_was_sep) && self.has_pop_to_me() {
-                        self.clear_pop_to_me();
-                    }
-                    self.last_jump_target = self.code_len();
-                    self.set_opcode_args(
-                        err_start,
-                        OpcodeArgs::from_u32(self.code_len() as u32 - err_start),
-                    );
+                    self.close_try_err(tokenizer, err_start, canonical_catch || !last_was_sep);
                     self.state.push(State::TryOk {
                         err_start,
                         was_block: true,
                     });
                     return 1;
                 } else {
-                    self.last_jump_target = self.code_len();
-                    self.set_opcode_args(
-                        err_start,
-                        OpcodeArgs::from_u32(self.code_len() as u32 - err_start),
-                    );
+                    self.close_try_err(tokenizer, err_start, false);
                     error!(self, tokenizer, "Expected }} not found");
                     self.state.push(State::TryOk {
                         err_start,
@@ -4016,11 +4323,12 @@ impl ScriptParser {
                 err_start,
                 was_block,
             } => {
-                if id == id!(ok) {
+                if id == id!(ok) && !starts_field {
                     // A successful legacy try skips TRY_OK itself so it enters
                     // the ok branch; without `ok`, TRY_ERR's encoded distance
                     // lands directly on the opcode after the fallback.
                     self.set_opcode_args(
+                        tokenizer,
                         err_start,
                         OpcodeArgs::from_u32(self.code_len() as u32 - err_start + 1),
                     );
@@ -4050,23 +4358,14 @@ impl ScriptParser {
                 return 0;
             }
             State::TryOkExpr { ok_start } => {
-                self.set_opcode_args(
-                    ok_start,
-                    OpcodeArgs::from_u32(self.code_len() as u32 - ok_start),
-                );
+                self.close_try_ok(tokenizer, ok_start, false);
             }
             State::TryOkBlock {
                 ok_start,
                 last_was_sep,
             } => {
-                self.set_opcode_args(
-                    ok_start,
-                    OpcodeArgs::from_u32(self.code_len() as u32 - ok_start),
-                );
+                self.close_try_ok(tokenizer, ok_start, tok.is_close_curly() && !last_was_sep);
                 if tok.is_close_curly() {
-                    if !last_was_sep && self.has_pop_to_me() {
-                        self.clear_pop_to_me();
-                    }
                     self.state.push(State::EndExpr);
                     return 1;
                 } else {
@@ -4111,13 +4410,7 @@ impl ScriptParser {
                 stmt,
             } => {
                 if tok.is_close_curly() {
-                    let true_valued = self.close_arm_block(last_was_sep);
-                    self.state.push(State::IfMaybeElse {
-                        if_start,
-                        was_block: true,
-                        stmt,
-                        true_valued,
-                    });
+                    self.close_if_true_block(if_start, last_was_sep, stmt);
                     return 1;
                 } else {
                     self.state.push(State::EndExpr);
@@ -4131,7 +4424,7 @@ impl ScriptParser {
                 stmt,
                 true_valued,
             } => {
-                if id == id!(elif) {
+                if id == id!(elif) && !starts_field {
                     // Desugar `elif ...` as `else { if ... }`: the rest of the
                     // chain parses as a nested if, and IfElseExpr patches this
                     // arm's IF_ELSE to the chain's end once it completes. The
@@ -4141,6 +4434,7 @@ impl ScriptParser {
                     let else_start = self.code_len() as u32;
                     self.push_code(Opcode::IF_ELSE.into(), self.index);
                     self.set_opcode_args(
+                        tokenizer,
                         if_start,
                         OpcodeArgs::from_u32(self.code_len() as u32 - if_start),
                     );
@@ -4157,10 +4451,11 @@ impl ScriptParser {
                     self.state.push(State::BeginExpr { required: true });
                     return 1;
                 }
-                if id == id!(else) {
+                if id == id!(else) && !starts_field {
                     let else_start = self.code_len() as u32;
                     self.push_code(Opcode::IF_ELSE.into(), self.index);
                     self.set_opcode_args(
+                        tokenizer,
                         if_start,
                         OpcodeArgs::from_u32(self.code_len() as u32 - if_start),
                     );
@@ -4171,21 +4466,7 @@ impl ScriptParser {
                     });
                     return 1;
                 }
-                // No else: the missing arm is worth nil (IF_TEST's NEED_NIL).
-                // A statement if whose true arm leaves no value leaves none
-                // at all; in expression position that arm yields nil too.
-                let valueless = stmt && !true_valued;
-                if !true_valued && !stmt {
-                    self.push_code(Opcode::NIL_ARM.into(), self.index);
-                }
-                self.last_jump_target = self.code_len();
-                let args = OpcodeArgs::from_u32(self.code_len() as u32 - if_start);
-                if valueless {
-                    self.set_opcode_args(if_start, args);
-                    self.valueless_end = self.code_len();
-                } else {
-                    self.set_opcode_args(if_start, args.set_need_nil());
-                }
+                self.close_if_without_else(tokenizer, if_start, stmt, true_valued);
                 if was_block {
                     // allow expression to chain
                     self.state.push(State::EndExpr)
@@ -4224,7 +4505,7 @@ impl ScriptParser {
                 // An expression arm leaves a value, except an `else if`
                 // chain in statement position whose arms left none.
                 let else_valued = self.valueless_end != self.code_len();
-                self.close_if_else(else_start, stmt, true_valued, else_valued);
+                self.close_if_else(tokenizer, else_start, stmt, true_valued, else_valued);
                 return 0;
             }
             State::IfElseBlock {
@@ -4234,8 +4515,7 @@ impl ScriptParser {
                 true_valued,
             } => {
                 if tok.is_close_curly() {
-                    let else_valued = self.close_arm_block(last_was_sep);
-                    self.close_if_else(else_start, stmt, true_valued, else_valued);
+                    self.close_if_else_block(tokenizer, else_start, last_was_sep, stmt, true_valued);
                     self.state.push(State::EndExpr);
                     return 1;
                 } else {
@@ -4245,6 +4525,20 @@ impl ScriptParser {
                 }
             }
             State::BeginExpr { required } => {
+                // Field names are literal identifiers, including keywords. Resolve
+                // this context before dispatching expression keywords such as loop.
+                let field_name = matches!(
+                    self.state.last(),
+                    Some(State::EmitOp {
+                        what_op: id!(.) | id!(.?) | id!(me.),
+                        ..
+                    })
+                ) || (matches!(self.state.last(), Some(State::EndStmt { .. })) && starts_field);
+                if id.not_empty() && field_name {
+                    self.push_code(ScriptValue::from_id(id), self.index);
+                    self.state.push(State::EndExpr);
+                    return 1;
+                }
                 if !required
                     && matches!(
                         self.state.last(),
@@ -4296,7 +4590,7 @@ impl ScriptParser {
                         // += turned out to be scope-inherit: the target reads
                         // through the scope chain, so the name must stay dynamic
                         if let Some(name) = *slot_assign {
-                            self.slot_poison(name);
+                            self.slot_poison(tokenizer, name);
                         }
                         self.state.pop();
                         // Scope-inherit operator: value += { ... }
@@ -4433,6 +4727,7 @@ impl ScriptParser {
                     self.state.push(State::ForIdent {
                         idents: 0,
                         index: self.index,
+                        round: false,
                     });
                     return 1;
                 }
@@ -4534,7 +4829,7 @@ impl ScriptParser {
                     return 1;
                 }
                 if id.not_empty() {
-                    self.slot_note_read(id);
+                    self.slot_note_read(tokenizer, id);
                     self.push_code(ScriptValue::from_id(id), self.index);
                     self.state.push(State::EndExpr);
                     return 1;
@@ -4599,7 +4894,7 @@ impl ScriptParser {
                 if required {
                     error!(
                         self,
-                        tokenizer, "Expected expression after {:?} found {:?}", self.state, tok
+                        tokenizer, "Expected expression, found {}", tok.describe()
                     );
                     self.push_code_none(NIL);
                 }
@@ -4658,6 +4953,11 @@ impl ScriptParser {
                     return 1;
                 }
                 // named operators
+                // With optional commas, `and:` or `and :=` starts the next field rather
+                // than continuing the preceding field's value as an operator.
+                if starts_field {
+                    return 0;
+                }
                 let op = if id == id!(is) {
                     id!(is)
                 } else if id == id!(and) {
@@ -4672,7 +4972,7 @@ impl ScriptParser {
                 // These need the TEST opcode emitted BEFORE the second operand
                 if State::is_short_circuit_op(op) {
                     // Emit any pending unary operators first - they bind tighter than all binary ops
-                    self.flush_pending_unary();
+                    self.flush_pending_unary(tokenizer);
 
                     let op_order = State::operator_order(op);
 
@@ -4692,10 +4992,10 @@ impl ScriptParser {
                                 // defensive: a drained assign loses its slot
                                 // marker — keep the name fully dynamic
                                 if let Some(name) = *slot_assign {
-                                    self.slot_poison(name);
+                                    self.slot_poison(tokenizer, name);
                                 }
                                 self.state.pop();
-                                self.push_code(State::operator_to_opcode(what_op), index);
+                                self.emit_binary(tokenizer, what_op, None, index, Some(self.index));
                             } else {
                                 break;
                             }
@@ -4709,6 +5009,7 @@ impl ScriptParser {
                             let test_slot = *test_slot;
                             self.state.pop();
                             self.set_opcode_args(
+                                tokenizer,
                                 test_slot,
                                 OpcodeArgs::from_u32(self.code_len() - test_slot),
                             );
@@ -4722,7 +5023,7 @@ impl ScriptParser {
                     // are optional, a missing field (or a nil object) reads
                     // as nil without an error, so `??` gives `d`.
                     if op == id!(??) {
-                        self.quiet_trailing_field_reads();
+                        self.quiet_trailing_field_reads(tokenizer);
                     }
 
                     // Emit the TEST opcode with placeholder jump
@@ -4792,7 +5093,7 @@ impl ScriptParser {
                     // precedence than unary (order >= 6). Field access (order 3) has higher
                     // precedence than unary, so -x.y should parse as -(x.y), not (-x).y
                     if State::operator_order(op) >= 6 && !State::is_assign_operator(op) {
-                        self.flush_pending_unary();
+                        self.flush_pending_unary(tokenizer);
                     }
 
                     // Slot resolver: an assign operator directly after a bare
@@ -4801,7 +5102,7 @@ impl ScriptParser {
                     // their guards (ARRAY_INDEX / dot-op below) are mutually
                     // exclusive with "last emitted is that id".
                     let slot_assign = if State::is_assign_operator(op) {
-                        self.slot_take_assign_target(op)
+                        self.slot_take_assign_target(tokenizer, op)
                     } else {
                         None
                     };
@@ -4844,6 +5145,7 @@ impl ScriptParser {
 
                                     // Walk backwards through ids and FIELDs
                                     while chain_start > 0 {
+                                        if !self.charge_work(tokenizer, 1) { return 0; }
                                         let prev = chain_start - 1;
                                         if self.opcodes[prev].is_id()
                                             || self.opcodes[prev] == Opcode::FIELD.into()
@@ -4873,30 +5175,19 @@ impl ScriptParser {
                                         self.state.push(State::BeginExpr { required: true });
                                         return 1;
                                     }
-                                    // Now insert ME at chain_start
-                                    self.insert_code_with_source(
-                                        chain_start,
-                                        Opcode::ME.into(),
-                                        Some(self.index),
-                                    );
-                                    // Insert PROTO_FIELD after the first id (which is now at chain_start + 1)
-                                    // The first id is at chain_start + 1, so PROTO_FIELD goes at chain_start + 2
-                                    self.insert_code_with_source(
-                                        proto_field_index,
-                                        Opcode::PROTO_FIELD.into(),
-                                        Some(self.index),
-                                    );
+                                    if !self.insert_code_with_source(tokenizer, chain_start, Opcode::ME.into(), Some(self.index))
+                                        || !self.insert_code_with_source(tokenizer, proto_field_index, Opcode::PROTO_FIELD.into(), Some(self.index))
+                                    {
+                                        return 0;
+                                    }
                                 }
 
                                 // Patch remaining FIELD to PROTO_FIELD
-                                for pair in self.opcodes.rchunks_mut(2) {
-                                    // A malformed partial field assignment can leave a
-                                    // trailing one-opcode chunk; stop instead of
-                                    // indexing past it and let the normal error path
-                                    // reject the source.
-                                    if pair.len() != 2 {
-                                        break;
-                                    }
+                                let mut end = self.opcodes.len();
+                                while end >= 2 {
+                                    if !self.charge_work(tokenizer, 2) { return 0; }
+                                    let pair = &mut self.opcodes[end - 2..end];
+                                    end -= 2;
                                     if pair[0].is_id() && pair[1] == Opcode::FIELD.into() {
                                         pair[1] = Opcode::PROTO_FIELD.into()
                                     } else if pair[1].is_id() && pair[0] == Opcode::FIELD.into() {
@@ -5022,7 +5313,7 @@ impl ScriptParser {
                         {
                             // scope-inherit: target name must stay dynamic
                             if let Some(name) = slot_assign {
-                                self.slot_poison(name);
+                                self.slot_poison(tokenizer, name);
                             }
                             // Scope-inherit operator: value += Proto { ... }
                             // Emit SCOPE_INHERIT_READ to read variable and push proto value
@@ -5151,41 +5442,7 @@ impl ScriptParser {
                 }
                 if tok.is_close_round() || tok.is_close_curly() || tok.is_close_square() {
                     if last_was_sep {
-                        if let Some(State::TryTestBlock { last_was_sep, .. }) =
-                            self.state.last_mut()
-                        {
-                            *last_was_sep = true
-                        }
-                        if let Some(State::TryErrBlock { last_was_sep, .. }) = self.state.last_mut()
-                        {
-                            *last_was_sep = true
-                        }
-                        if let Some(State::TryOkBlock { last_was_sep, .. }) = self.state.last_mut()
-                        {
-                            *last_was_sep = true
-                        }
-                        if let Some(State::IfTrueBlock { last_was_sep, .. }) = self.state.last_mut()
-                        {
-                            *last_was_sep = true
-                        }
-                        if let Some(State::IfElseBlock { last_was_sep, .. }) = self.state.last_mut()
-                        {
-                            *last_was_sep = true
-                        }
-                        if let Some(State::MatchArmBlock { last_was_sep, .. }) =
-                            self.state.last_mut()
-                        {
-                            *last_was_sep = true
-                        }
-                        if let Some(State::MatchWildcardBlock { last_was_sep, .. }) =
-                            self.state.last_mut()
-                        {
-                            *last_was_sep = true
-                        }
-                        if let Some(State::EndFnBlock { last_was_sep, .. }) = self.state.last_mut()
-                        {
-                            *last_was_sep = true
-                        }
+                        self.mark_block_sep();
                     }
                     // pop and let the stack handle it
                     return 0;
@@ -5226,7 +5483,20 @@ impl ScriptParser {
         0
     }
 
-    #[relax_api]
+    /// No enclosing state claimed the current token. Report it and resume at the next statement.
+    fn recover_at_root(&mut self, tokenizer: &ScriptTokenizer) -> bool {
+        debug_assert!(self.state.is_empty());
+        if self.admission_error.is_some() {
+            return false;
+        }
+        let token = &tokenizer.tokens[self.index as usize].token;
+        error!(self, tokenizer, "Unexpected {}", token.describe());
+        self.index += 1;
+        self.state.push(State::BeginStmt { last_was_sep: false });
+        true
+    }
+
+    #[relax_api(run)]
     pub fn parse(
         &mut self,
         tokenizer: &ScriptTokenizer,
@@ -5240,14 +5510,19 @@ impl ScriptParser {
         // wait for the tokens to be consumed
         let mut steps_zero = 0;
         let tokens = &tokenizer.tokens;
-        while self.index < tokens.len() as u32 && self.state.len() > 0 {
+        while self.index < tokens.len() as u32 {
+            if self.state.is_empty() {
+                if !self.recover_at_root(tokenizer) { break; }
+                steps_zero = 0;
+                continue;
+            }
             let tok = if let Some(tok) = tokens.get(self.index as usize) {
                 tok.token.clone()
             } else {
                 ScriptToken::StreamEnd
             };
 
-            let step = self.parse_step(tokenizer, tok, values);
+            let step = self.parse_step(tokenizer, tok, values, None);
             if step == 0 {
                 steps_zero += 1;
             } else {
@@ -5255,172 +5530,27 @@ impl ScriptParser {
             }
             // println!("{:?} {:?}", self.code, self.state);
             if steps_zero > 1000 {
-                error!(
-                    self,
-                    tokenizer,
-                    "Parser stuck {:?} {} {:?}",
-                    self.state,
-                    step,
-                    tokens[self.index as usize]
-                );
+                error!(self, tokenizer, "Parser stuck on token {:?}", tok);
                 break;
             }
             self.index += step;
         }
 
-        // Auto-close any unclosed proto/object states left on the stack
-        // This happens when input is truncated mid-object (e.g. streaming)
-        let mut let_closed = false;
         let last_index = self.index.saturating_sub(1);
-        // set_pop_to_me() reads self.index for source map entries, so point it
-        // at the last valid token rather than one-past-end.
-        self.index = last_index;
-        while self.state.len() > 0 {
-            match self.state.pop().unwrap() {
-                State::EndProto => {
-                    self.push_code(Opcode::END_PROTO.into(), last_index);
-                }
-                State::EndProtoInherit => {
-                    self.push_code(Opcode::END_PROTO.into(), last_index);
-                    self.push_code(Opcode::PROTO_INHERIT_WRITE.into(), last_index);
-                }
-                State::EndScopeInherit => {
-                    self.push_code(Opcode::END_PROTO.into(), last_index);
-                    self.push_code(Opcode::SCOPE_INHERIT_WRITE.into(), last_index);
-                }
-                State::EndFieldInherit => {
-                    self.push_code(Opcode::END_PROTO.into(), last_index);
-                    self.push_code(Opcode::FIELD_INHERIT_WRITE.into(), last_index);
-                }
-                State::EndIndexInherit => {
-                    self.push_code(Opcode::END_PROTO.into(), last_index);
-                    self.push_code(Opcode::INDEX_INHERIT_WRITE.into(), last_index);
-                }
-                State::EndStmt { .. } => {
-                    // The EndStmt of an auto-closed `let` must NOT mark a
-                    // statement value: LET consumed it, the final RETURN
-                    // would pop an empty stack. Same for a statement that
-                    // leaves no value, such as a loop ending the source.
-                    if !let_closed && !self.last_stmt_leaves_no_value() {
-                        self.set_pop_to_me();
-                    }
-                    let_closed = false;
-                }
-                State::EmitOp {
-                    what_op,
-                    index,
-                    slot_assign,
-                    ..
-                } => {
-                    if let Some(name) = slot_assign {
-                        self.slot_poison(name);
-                    }
-                    self.push_code(State::operator_to_opcode(what_op), index);
-                }
-                State::EmitUnary { what_op, index } => {
-                    self.push_code(State::operator_to_unary(what_op), index);
-                }
-                // `use mod.x.*` as the source's last statement: the import, not a field read.
-                State::Use { index } => {
-                    if let Some((Opcode::FIELD, _)) = self.opcodes.last().and_then(|c| c.as_opcode()) {
-                        self.pop_code();
-                        self.slot_disqualify_body();
-                        self.push_code(Opcode::USE.into(), index);
-                    }
-                    let_closed = true;
-                }
-                // `a.b = v` / `a[i] = v` as the source's last statement.
-                State::EmitFieldAssign { what_op, index } => {
-                    self.push_code(State::operator_to_field_assign(what_op), index);
-                }
-                State::EmitIndexAssign { what_op, index } => {
-                    self.push_code(State::operator_to_index_assign(what_op), index);
-                }
-                State::CallMaybeDo { is_method, index } => {
-                    // A call as the final tokens of the source: no next token
-                    // arrived to rule out a trailing `do` block, so resolve it
-                    // as a plain call here.
-                    if is_method {
-                        self.push_code(Opcode::METHOD_CALL_EXEC.into(), index);
-                    } else {
-                        self.push_code(Opcode::CALL_EXEC.into(), index);
-                    }
-                }
-                State::ShortCircuitEnd { test_slot, .. } => {
-                    // A short-circuit op at end of source: patch its jump so a
-                    // taken test doesn't land on a stale zero offset.
-                    self.set_opcode_args(test_slot, OpcodeArgs::from_u32(self.code_len() - test_slot));
-                    self.last_jump_target = self.code_len();
-                }
-                // An if still open at end of source (`if c { 1 } else`): a
-                // zero jump offset loops forever, so jump to the end. The
-                // arms may not agree on a value; streamed runs are silenced.
-                State::IfTrueExpr { if_start, .. }
-                | State::IfTrueBlock { if_start, .. }
-                | State::IfMaybeElse { if_start, .. } => {
-                    let args = OpcodeArgs::from_u32(self.code_len() - if_start).set_need_nil();
-                    self.set_opcode_args(if_start, args);
-                    self.last_jump_target = self.code_len();
-                }
-                State::IfElse { else_start, .. }
-                | State::IfElseExpr { else_start, .. }
-                | State::IfElseBlock { else_start, .. } => {
-                    self.set_opcode_args(else_start, OpcodeArgs::from_u32(self.code_len() - else_start));
-                    self.last_jump_target = self.code_len();
-                }
-                // A fn/lambda body still open at end of source: close it the
-                // same way the live states do — without this, the body's
-                // jump-over stays 0 (FN_BODY_DYN re-runs, finds its me gone,
-                // and execution FALLS INTO the body at definition time) and
-                // any pending `let` below never binds.
-                State::EndFnExpr { fn_slot, index } => {
-                    self.push_code(Opcode::RETURN.into(), index);
-                    self.set_opcode_args(
-                        fn_slot as _,
-                        OpcodeArgs::from_u32(self.code_len() as u32 - fn_slot),
-                    );
-                }
-                State::EndFnBlock {
-                    fn_slot,
-                    last_was_sep,
-                    index,
-                } => {
-                    if !last_was_sep && self.has_pop_to_me() {
-                        self.clear_pop_to_me();
-                        self.push_code(Opcode::RETURN.into(), index);
-                    } else {
-                        self.push_code(
-                            ScriptValue::from_opcode_args(Opcode::RETURN, OpcodeArgs::NIL),
-                            index,
-                        );
-                    }
-                    self.set_opcode_args(
-                        fn_slot as _,
-                        OpcodeArgs::from_u32(self.code_len() as u32 - fn_slot),
-                    );
-                }
-                // `let xs = for .. { .. }` as the source's last statement: close its list.
-                State::EndForList => {
-                    self.push_code(Opcode::END_ARRAY.into(), last_index);
-                }
-                State::EmitLetDyn { index, name } => {
-                    self.slot_note_let(name);
-                    self.push_code(Opcode::LET_DYN.into(), index);
-                    // A let statement leaves no value: without this, the
-                    // trailing RETURN pops the value LET just consumed.
-                    self.clear_pop_to_me();
-                    let_closed = true;
-                }
-                State::EmitLetTyped { index } => {
-                    self.push_code(Opcode::LET_TYPED.into(), index);
-                    self.clear_pop_to_me();
-                    let_closed = true;
-                }
-                _ => {
-                    // Other states (EndExpr, BeginStmt, etc.) - just drop them
+        // A whole text that ends inside a string asked for a string and never finished it:
+        // the lexer reads on to the end of the text, so this can only be the last token.
+        if !self.had_error {
+            if let Some(last) = tokens.len().checked_sub(1) {
+                if matches!(tokens[last].token, ScriptToken::StringUnfinished) {
+                    let at = self.index;
+                    self.index = last as u32;
+                    self.report_error(tokenizer, "Unexpected end of input inside a string".to_string());
+                    self.index = at;
                 }
             }
         }
+        self.close_open_states(tokenizer, last_index, TextEnd::Final);
+        self.finish_patterns();
 
         // Handle the last value as the script's return value, similar to function blocks
         if self.has_pop_to_me() {
@@ -5444,178 +5574,294 @@ impl ScriptParser {
                 );
             }
         }
-
-        //println!("{:?}", self.opcodes)
     }
 
-    /// Save parser state before auto-close, returning a checkpoint that can be
-    /// used to restore state for continuation when more source arrives.
-    /// Call this after the main parse loop but BEFORE auto-close runs.
-    pub fn save_checkpoint(&self) -> ParserCheckpoint {
-        ParserCheckpoint {
-            opcodes_len: self.opcodes.len(),
-            source_map_len: self.source_map.len(),
-            token_index: self.index,
-            state: self.state.clone(),
-            destruct_defaults_len: self.destruct_defaults.len(),
-            nested_patterns_len: self.nested_patterns.len(),
-            last_opcode: self.opcodes.last().copied(),
-            patched_opcodes: self
-                .state
-                .iter()
-                .filter_map(|state| {
-                    let slot = match state {
-                        State::ShortCircuitEnd { test_slot, .. } => *test_slot,
-                        State::IfTrueExpr { if_start, .. }
-                        | State::IfTrueBlock { if_start, .. }
-                        | State::IfMaybeElse { if_start, .. } => *if_start,
-                        State::IfElse { else_start, .. }
-                        | State::IfElseExpr { else_start, .. }
-                        | State::IfElseBlock { else_start, .. } => *else_start,
-                        _ => return None,
-                    };
-                    Some((slot, self.opcodes[slot as usize]))
-                })
-                .collect(),
-            slot_ctxs: self.slot_ctxs.clone(),
-            slot_frames_len: self.slot_frames.len(),
+    /// Whether this state still needs a token beyond its closer or terminator.
+    fn owed_at_end(&self, state: &State) -> bool {
+        if let State::Use { .. } = state {
+            // Only the reduced operand tells us whether the import ended in a field.
+            return !matches!(self.code_last().and_then(|v| v.as_opcode()), Some((Opcode::FIELD, _)));
+        }
+        matches!(state,
+            State::BeginExpr { required: true } | State::EscapedId
+            | State::ForIdent { .. } | State::ForBody { .. } | State::Loop { .. }
+            | State::While { .. } | State::WhileTest { .. } | State::IfTest { .. } | State::IfElse { .. }
+            | State::OkTest { .. } | State::TryTest { .. } | State::TryTestBlock { .. }
+            | State::TryTestExpr { .. } | State::TryErrBlockOrExpr { .. } | State::TryOkBlockOrExpr
+            | State::FnMaybeLet { .. } | State::FnLetMaybeArgs | State::FnArgList { .. }
+            | State::FnArgType { .. } | State::FnBody { .. } | State::FnReturnType { .. } | State::FnBodyTyped { .. }
+            | State::Let { .. } | State::LetType { .. } | State::Var { .. } | State::VarType { .. }
+            | State::LetArrayDestruct { .. } | State::LetArrayDestructEl { .. }
+            | State::LetArrayDestructDefault { .. } | State::LetArrayDestructRhs { .. }
+            | State::LetArrayDestructNestedObject { .. } | State::LetArrayDestructNestedObjectEl { .. }
+            | State::LetArrayDestructNestedArray { .. } | State::LetArrayDestructNestedArrayEl { .. }
+            | State::LetObjectDestruct { .. } | State::LetObjectDestructEl { .. }
+            | State::LetObjectDestructDefault { .. } | State::LetObjectDestructRhs { .. }
+            | State::MatchSubject { .. } | State::MatchBlock { .. } | State::MatchArmArrow { .. }
+            | State::MatchArmBody { .. } | State::MatchWildcardArrow { .. } | State::MatchWildcardBody { .. }
+        )
+    }
+
+    /// A `;` ended the block's last statement: tell the block state beneath the `BeginStmt`, which
+    /// closes the block with no value. The live `BeginStmt` arm calls it on a closer, and the end of
+    /// the text on every open block, where its closer never comes.
+    fn mark_block_sep(&mut self) {
+        match self.state.last_mut() {
+            Some(
+                State::TryTestBlock { last_was_sep, .. }
+                | State::TryErrBlock { last_was_sep, .. }
+                | State::TryOkBlock { last_was_sep, .. }
+                | State::IfTrueBlock { last_was_sep, .. }
+                | State::IfElseBlock { last_was_sep, .. }
+                | State::MatchArmBlock { last_was_sep, .. }
+                | State::MatchWildcardBlock { last_was_sep, .. }
+                | State::EndFnBlock { last_was_sep, .. },
+            ) => *last_was_sep = true,
+            _ => {}
         }
     }
 
-    /// Restore parser state from a checkpoint, undoing any auto-close opcodes
-    /// that were appended after the checkpoint was taken.
-    pub fn restore_checkpoint(&mut self, cp: ParserCheckpoint) {
-        self.opcodes.truncate(cp.opcodes_len);
-        self.source_map.truncate(cp.source_map_len);
-        // Restore the last opcode in case auto-close mutated its POP_TO_ME flag
-        if let Some(saved) = cp.last_opcode {
-            if let Some(last) = self.opcodes.last_mut() {
-                *last = saved;
-            }
-        }
-        // Auto-close patched the pending short-circuit jumps in place; put
-        // the original TEST opcodes back so continuation re-patches them.
-        for (slot, opcode) in cp.patched_opcodes {
-            self.opcodes[slot as usize] = opcode;
-        }
-        self.index = cp.token_index;
-        self.state = cp.state;
-        self.destruct_defaults.truncate(cp.destruct_defaults_len);
-        self.nested_patterns.truncate(cp.nested_patterns_len);
-        self.slot_ctxs = cp.slot_ctxs;
-        self.slot_frames.truncate(cp.slot_frames_len);
+    /// A `for` loop's end: leave its slot scope, end the loop, and give its FOR the distance to here.
+    fn close_for(&mut self, tokenizer: &ScriptTokenizer, code_start: u32) {
+        self.slot_loop_exit(tokenizer);
+        self.push_code_none(Opcode::FOR_END.into());
+        let jump_to = (self.code_len() - code_start) as _;
+        self.set_opcode_args(tokenizer, code_start, OpcodeArgs::from_u32(jump_to));
     }
 
-    /// Parse tokens incrementally: run the main parse loop, then save a checkpoint,
-    /// then auto-close for execution. Returns the checkpoint for later restoration.
-    ///
-    /// `unfinished_string`: if the tokenizer's last token is `StringUnfinished`,
-    /// pass the interned value here so the parser emits the real partial string
-    /// into opcodes (for incremental UI rendering). The tokenizer token is NOT
-    /// modified, preserving its state machine for the next `tokenize()` call.
-    pub fn parse_streaming(
+    /// A `for` whose body is an expression: its value goes to `me`, then the loop ends.
+    fn close_for_expr(&mut self, tokenizer: &ScriptTokenizer, code_start: u32) {
+        self.set_pop_to_me();
+        self.close_for(tokenizer, code_start);
+    }
+
+    /// The end of an `ok` body: its OK_TEST jumps here, to its OK_END. A block's last value stays
+    /// the body's value (`clear_tail`).
+    fn close_ok_test(&mut self, tokenizer: &ScriptTokenizer, ok_start: u32, clear_tail: bool) {
+        self.set_opcode_args(tokenizer, ok_start, OpcodeArgs::from_u32(self.code_len() - ok_start));
+        if clear_tail && self.has_pop_to_me() {
+            self.clear_pop_to_me();
+        }
+        self.push_code(Opcode::OK_END.into(), self.index);
+    }
+
+    /// The end of a `try` fallback: a successful try jumps over it, to here.
+    fn close_try_err(&mut self, tokenizer: &ScriptTokenizer, err_start: u32, clear_tail: bool) {
+        if clear_tail && self.has_pop_to_me() {
+            self.clear_pop_to_me();
+        }
+        self.last_jump_target = self.code_len();
+        self.set_opcode_args(tokenizer, err_start, OpcodeArgs::from_u32(self.code_len() - err_start));
+    }
+
+    /// The end of the `ok` branch of a `try`: its TRY_OK jumps here.
+    fn close_try_ok(&mut self, tokenizer: &ScriptTokenizer, ok_start: u32, clear_tail: bool) {
+        self.set_opcode_args(tokenizer, ok_start, OpcodeArgs::from_u32(self.code_len() - ok_start));
+        if clear_tail && self.has_pop_to_me() {
+            self.clear_pop_to_me();
+        }
+    }
+
+    /// `match x {}`: patch the pending IF_ELSE of a previous arm, and the match is nil.
+    fn close_empty_match(&mut self, tokenizer: &ScriptTokenizer, prev_else_start: u32, index: u32) {
+        if prev_else_start > 0 {
+            self.set_opcode_args(
+                tokenizer,
+                prev_else_start,
+                OpcodeArgs::from_u32(self.code_len() as u32 - prev_else_start),
+            );
+        }
+        self.push_code(NIL, index);
+    }
+
+    /// A match arm's block ends. A match is an expression: a valueless arm yields nil like a
+    /// missing `_` arm does.
+    fn close_match_arm_block(&mut self, last_was_sep: bool) {
+        if !self.close_arm_block(last_was_sep) {
+            self.push_code(Opcode::NIL_ARM.into(), self.index);
+        }
+    }
+
+    /// Patch the previous arm's IF_ELSE to jump here, to the current position.
+    fn patch_previous_else(&mut self, tokenizer: &ScriptTokenizer, prev_else_start: u32) {
+        if prev_else_start > 0 {
+            self.last_jump_target = self.code_len();
+            self.set_opcode_args(
+                tokenizer,
+                prev_else_start,
+                OpcodeArgs::from_u32(self.code_len() as u32 - prev_else_start),
+            );
+        }
+    }
+
+    /// The match's last arm: no more arms, so its IF_TEST jumps here with the need_nil flag.
+    fn close_last_match_arm(&mut self, tokenizer: &ScriptTokenizer, if_start: u32) {
+        self.last_jump_target = self.code_len();
+        self.set_opcode_args(
+            tokenizer,
+            if_start,
+            OpcodeArgs::from_u32(self.code_len() as u32 - if_start).set_need_nil(),
+        );
+    }
+
+    /// `a ?= v`: ASSIGN after the right side, then the test jumps here.
+    fn close_short_circuit_assign(&mut self, tokenizer: &ScriptTokenizer, test_slot: u32, index: u32) {
+        self.push_code(Opcode::ASSIGN.into(), index);
+        self.set_opcode_args(tokenizer, test_slot, OpcodeArgs::from_u32(self.code_len() - test_slot));
+        self.last_jump_target = self.code_len();
+    }
+
+    /// The `}` of an if's true block: its last statement's value is the arm's, and `else` may follow.
+    fn close_if_true_block(&mut self, if_start: u32, last_was_sep: bool, stmt: bool) {
+        let true_valued = self.close_arm_block(last_was_sep);
+        self.state.push(State::IfMaybeElse {
+            if_start,
+            was_block: true,
+            stmt,
+            true_valued,
+        });
+    }
+
+    /// An if with no else: the missing arm is worth nil (IF_TEST's NEED_NIL). A statement if whose
+    /// true arm leaves no value leaves none at all; in expression position that arm yields nil too.
+    fn close_if_without_else(&mut self, tokenizer: &ScriptTokenizer, if_start: u32, stmt: bool, true_valued: bool) {
+        let valueless = stmt && !true_valued;
+        if !true_valued && !stmt {
+            self.push_code(Opcode::NIL_ARM.into(), self.index);
+        }
+        self.last_jump_target = self.code_len();
+        let args = OpcodeArgs::from_u32(self.code_len() as u32 - if_start);
+        if valueless {
+            self.set_opcode_args(tokenizer, if_start, args);
+            self.valueless_end = self.code_len();
+        } else {
+            self.set_opcode_args(tokenizer, if_start, args.set_need_nil());
+        }
+    }
+
+    /// The `}` of an else block: the two arms agree on a value.
+    fn close_if_else_block(
         &mut self,
         tokenizer: &ScriptTokenizer,
-        file: &str,
-        offsets: (usize, usize),
-        values: &[ScriptValue],
-        unfinished_string: Option<ScriptValue>,
-        provisional_last: bool,
-    ) -> ParserCheckpoint {
-        self.file = file.to_string();
-        self.line_offset = offsets.0;
-        self.col_offset = offsets.1;
-        let mut steps_zero = 0;
-        let tokens = &tokenizer.tokens;
-        let max_token_index = if tokens.is_empty() {
-            0
-        } else {
-            (tokens.len() - 1) as u32
-        };
-        while self.index < tokens.len() as u32 && self.state.len() > 0 {
-            let tok = if let Some(tok) = tokens.get(self.index as usize) {
-                tok.token.clone()
-            } else {
-                ScriptToken::StreamEnd
-            };
-            // When we hit StringUnfinished, or the provisional last token
-            // (ScriptTokenizer::pending_token, which more source may still
-            // extend): save checkpoint BEFORE it so the parser re-processes
-            // this token next time (with updated content). Substitute the
-            // interned value for the current execution, then consume
-            // remaining tokens and auto-close.
-            let provisional = provisional_last && self.index as usize + 1 == tokens.len();
-            if matches!(tok, ScriptToken::StringUnfinished) || provisional {
-                let checkpoint_before = self.save_checkpoint();
-                let tok = if let Some(v) = unfinished_string {
-                    ScriptToken::String(v)
-                } else {
-                    tok
-                };
-                let step = self.parse_step(tokenizer, tok, values);
-                self.index += step;
-                // Continue parsing any remaining tokens after the string
-                let mut steps_zero = 0;
-                while self.index < tokens.len() as u32 && self.state.len() > 0 {
-                    let tok2 = if let Some(tok2) = tokens.get(self.index as usize) {
-                        tok2.token.clone()
-                    } else {
-                        ScriptToken::StreamEnd
-                    };
-                    let step2 = self.parse_step(tokenizer, tok2, values);
-                    // same stuck guard as the main loop
-                    steps_zero = if step2 == 0 { steps_zero + 1 } else { 0 };
-                    if steps_zero > 1000 {
-                        break;
-                    }
-                    self.index += step2;
-                }
-                return self.auto_close(checkpoint_before, max_token_index);
-            }
-
-            let step = self.parse_step(tokenizer, tok, values);
-            if step == 0 {
-                steps_zero += 1;
-            } else {
-                steps_zero = 0;
-            }
-            if steps_zero > 1000 {
-                error!(
-                    self,
-                    tokenizer,
-                    "Parser stuck {:?} {} {:?}",
-                    self.state,
-                    step,
-                    tokens[self.index as usize]
-                );
-                break;
-            }
-            self.index += step;
-        }
-
-        // Save checkpoint BEFORE auto-close
-        let checkpoint = self.save_checkpoint();
-        self.auto_close(checkpoint, max_token_index)
+        else_start: u32,
+        last_was_sep: bool,
+        stmt: bool,
+        true_valued: bool,
+    ) {
+        let else_valued = self.close_arm_block(last_was_sep);
+        self.close_if_else(tokenizer, else_start, stmt, true_valued, else_valued);
     }
 
-    /// Auto-close any open states for execution, then append a RETURN.
-    /// `max_token_index` is the last valid token index in the tokenizer,
-    /// used to clamp source map entries for synthetic opcodes.
-    /// Returns the checkpoint that was passed in (taken before auto-close).
-    fn auto_close(
-        &mut self,
-        checkpoint: ParserCheckpoint,
-        max_token_index: u32,
-    ) -> ParserCheckpoint {
-        // Use the last consumed token index for synthetic auto-close source map entries,
-        // same as the regular parse() method. Clamp to max_token_index for safety.
-        let last_index = self.index.saturating_sub(1).min(max_token_index);
+    // The closes below are shared: the live handler of a state calls them on its closer, and
+    // `close_open_states` on the end of the text, where the closer never comes.
+
+    fn close_end_bare(&mut self) {
+        self.push_code(Opcode::END_BARE.into(), self.index);
+    }
+
+    fn close_end_array(&mut self) {
+        self.push_code(Opcode::END_ARRAY.into(), self.index);
+    }
+
+    fn close_array_index(&mut self) {
+        self.push_code(Opcode::ARRAY_INDEX.into(), self.index);
+    }
+
+    fn emit_call_exec(&mut self, is_method: bool, index: u32) {
+        if is_method {
+            self.push_code(Opcode::METHOD_CALL_EXEC.into(), index);
+        } else {
+            self.push_code(Opcode::CALL_EXEC.into(), index);
+        }
+    }
+
+    /// `f() do expr`: the expression is the call's last argument.
+    fn close_call_from_do(&mut self, is_method: bool, index: u32) {
+        self.set_pop_to_me();
+        self.emit_call_exec(is_method, index);
+    }
+
+    fn emit_splat(&mut self, index: u32) {
+        self.push_code(Opcode::ME_SPLAT.into(), index);
+    }
+
+    fn emit_return(&mut self, index: u32, code_len_before: u32) {
+        if self.code_len() as u32 == code_len_before {
+            // No expression was parsed after `return` — bare void return
+            self.push_code(ScriptValue::from_opcode_args(Opcode::RETURN, OpcodeArgs::NIL), index);
+        } else {
+            // Expression was parsed — return with value
+            self.push_code(Opcode::RETURN.into(), index);
+        }
+    }
+
+    fn emit_break(&mut self, index: u32) {
+        self.push_code(Opcode::BREAK.into(), index);
+    }
+
+    fn emit_continue(&mut self, index: u32) {
+        self.push_code(Opcode::CONTINUE.into(), index);
+    }
+
+    /// `let x` without value: stays dynamic; the name must too.
+    fn let_without_value(&mut self, tokenizer: &ScriptTokenizer, index: u32, name: LiveId) {
+        self.slot_poison(tokenizer, name);
+        self.push_code(ScriptValue::from_opcode_args(Opcode::LET_DYN, OpcodeArgs::NIL), index);
+    }
+
+    fn let_typed_without_value(&mut self, index: u32) {
+        self.push_code(ScriptValue::from_opcode_args(Opcode::LET_TYPED, OpcodeArgs::NIL), index);
+    }
+
+    /// `var x` without value: stays dynamic; the name must too.
+    fn var_without_value(&mut self, tokenizer: &ScriptTokenizer, index: u32, name: LiveId) {
+        self.slot_poison(tokenizer, name);
+        self.push_code(ScriptValue::from_opcode_args(Opcode::VAR_DYN, OpcodeArgs::NIL), index);
+    }
+
+    fn var_typed_without_value(&mut self, index: u32) {
+        self.push_code(ScriptValue::from_opcode_args(Opcode::VAR_TYPED, OpcodeArgs::NIL), index);
+    }
+
+    fn emit_var_dyn(&mut self, tokenizer: &ScriptTokenizer, index: u32, name: LiveId) {
+        // VAR_DYN binds exactly like LET_DYN; it slots like a let
+        // (VAR_SLOT keeps the var-ness for the shader compiler)
+        self.slot_note_var(tokenizer, name);
+        self.push_code(Opcode::VAR_DYN.into(), index);
+    }
+
+    fn emit_var_typed(&mut self, index: u32) {
+        self.push_code(Opcode::VAR_TYPED.into(), index);
+    }
+
+    /// One function argument: typed or not, with its default on the stack or with a nil one.
+    fn emit_fn_arg(&mut self, index: u32, typed: bool, has_default: bool) {
+        let opcode = if typed { Opcode::FN_ARG_TYPED } else { Opcode::FN_ARG_DYN };
+        let code = if has_default {
+            opcode.into()
+        } else {
+            ScriptValue::from_opcode_args(opcode, OpcodeArgs::NIL)
+        };
+        self.push_code(code, index);
+    }
+
+    /// Closes every state still open at the end of the text.
+    /// Used by the ordinary parse and the streaming run-ahead.
+    fn close_open_states(&mut self, tokenizer: &ScriptTokenizer, last_index: u32, text: TextEnd) {
         let mut let_closed = false;
         // set_pop_to_me() reads self.index for source map entries, so point it
         // at the last valid token rather than one-past-end.
         self.index = last_index;
-        while self.state.len() > 0 {
-            match self.state.pop().unwrap() {
+        while !self.state.is_empty() && self.admit_transition(tokenizer) {
+            let state = self.state.pop().unwrap();
+            let code_before = self.code_len();
+            let mut closes_let = false;
+            if text == TextEnd::Final && !self.had_error && self.owed_at_end(&state) {
+                if let Some(last) = tokenizer.tokens.get(last_index as usize) {
+                    self.report_error(tokenizer, format!("Unexpected end of input after {}", last.token.describe()));
+                }
+            }
+            match state {
                 State::EndProto => {
                     self.push_code(Opcode::END_PROTO.into(), last_index);
                 }
@@ -5640,6 +5886,8 @@ impl ScriptParser {
                     // statement value: LET consumed it, the final RETURN
                     // would pop an empty stack. Same for a statement that
                     // leaves no value, such as a loop ending the source.
+                    // A `let` inside an expression (`(0 = let l`) is not
+                    // one: what closed after it took it as an operand.
                     if !let_closed && !self.last_stmt_leaves_no_value() {
                         self.set_pop_to_me();
                     }
@@ -5652,12 +5900,21 @@ impl ScriptParser {
                     ..
                 } => {
                     if let Some(name) = slot_assign {
-                        self.slot_poison(name);
+                        self.slot_poison(tokenizer, name);
                     }
-                    self.push_code(State::operator_to_opcode(what_op), index);
+                    self.emit_binary(tokenizer, what_op, None, index, Some(last_index + 1));
                 }
                 State::EmitUnary { what_op, index } => {
                     self.push_code(State::operator_to_unary(what_op), index);
+                }
+                // `use mod.x.*` as the source's last statement: the import, not a field read.
+                State::Use { index } => {
+                    if let Some((Opcode::FIELD, _)) = self.opcodes.last().and_then(|c| c.as_opcode()) {
+                        self.pop_code();
+                        self.slot_disqualify_body();
+                        self.push_code(Opcode::USE.into(), index);
+                    }
+                    closes_let = true;
                 }
                 // `a.b = v` / `a[i] = v` as the source's last statement.
                 State::EmitFieldAssign { what_op, index } => {
@@ -5671,32 +5928,109 @@ impl ScriptParser {
                     // arrived to rule out a trailing `do` block, so resolve it
                     // as a plain call here (a later streamed append restores
                     // the checkpoint and re-parses if a `do` does arrive).
-                    if is_method {
-                        self.push_code(Opcode::METHOD_CALL_EXEC.into(), index);
-                    } else {
-                        self.push_code(Opcode::CALL_EXEC.into(), index);
-                    }
+                    self.emit_call_exec(is_method, index);
                 }
+                // The closes below run what the live handler runs on its closer, through the
+                // helper the live arm calls; the closer token itself is not needed.
+                // The `;` ended the block's last statement: the block beneath closes with no value.
+                State::BeginStmt { last_was_sep: true } => self.mark_block_sep(),
+                State::ForBlock { code_start } => self.close_for(tokenizer, code_start),
+                State::ForExpr { code_start } => self.close_for_expr(tokenizer, code_start),
+                State::OkTestBlock { ok_start, last_was_sep } => self.close_ok_test(tokenizer, ok_start, !last_was_sep),
+                State::OkTestExpr { ok_start } => self.close_ok_test(tokenizer, ok_start, false),
+                State::TryErrBlock { canonical_catch, err_start, last_was_sep } => {
+                    self.close_try_err(tokenizer, err_start, canonical_catch || !last_was_sep);
+                }
+                State::TryErrExpr { err_start } => self.close_try_err(tokenizer, err_start, false),
+                State::TryOkBlock { ok_start, last_was_sep } => self.close_try_ok(tokenizer, ok_start, !last_was_sep),
+                State::TryOkExpr { ok_start } => self.close_try_ok(tokenizer, ok_start, false),
+                State::MatchArmPattern { prev_else_start, index, .. } => {
+                    self.close_empty_match(tokenizer, prev_else_start, index);
+                }
+                // The block arms close as their `}` does, then the arm that follows closes the match.
+                State::MatchArmBlock { temp_id, if_start, prev_else_start, last_was_sep, index } => {
+                    self.close_match_arm_block(last_was_sep);
+                    self.state.push(State::MatchMaybeArm { temp_id, if_start, prev_else_start, index });
+                }
+                State::MatchWildcardBlock { prev_else_start, last_was_sep, index } => {
+                    self.close_match_arm_block(last_was_sep);
+                    self.state.push(State::MatchWildcardEnd { prev_else_start, index });
+                }
+                State::MatchMaybeArm { if_start, prev_else_start, .. } => {
+                    self.patch_previous_else(tokenizer, prev_else_start);
+                    self.close_last_match_arm(tokenizer, if_start);
+                }
+                State::MatchWildcardEnd { prev_else_start, .. } => self.patch_previous_else(tokenizer, prev_else_start),
+                State::ShortCircuitAssignEnd { test_slot, index } => {
+                    self.close_short_circuit_assign(tokenizer, test_slot, index);
+                }
+                State::EndBare => self.close_end_bare(),
+                State::EndBareSquare => self.close_end_array(),
+                // The live arm resolves the call through `CallMaybeDo`: so does the end.
+                State::EndCall { is_method, index } => {
+                    self.state.push(State::CallMaybeDo { is_method, index });
+                }
+                State::ArrayIndex => self.close_array_index(),
+                State::EmitCallFromDo { is_method, index } => self.close_call_from_do(is_method, index),
+                State::EmitSplat { index } => self.emit_splat(index),
+                State::EmitReturn { index, code_len_before } => self.emit_return(index, code_len_before),
+                State::EmitBreak { index } => self.emit_break(index),
+                State::EmitContinue { index } => self.emit_continue(index),
+                State::LetDynOrTyped { index, name } => {
+                    self.let_without_value(tokenizer, index, name);
+                    closes_let = true;
+                }
+                State::LetTypedAssign { index } => {
+                    self.let_typed_without_value(index);
+                    closes_let = true;
+                }
+                State::VarDynOrTyped { index, name } => {
+                    self.var_without_value(tokenizer, index, name);
+                    closes_let = true;
+                }
+                State::VarTypedAssign { index } => {
+                    self.var_typed_without_value(index);
+                    closes_let = true;
+                }
+                State::EmitVarDyn { index, name } => {
+                    self.emit_var_dyn(tokenizer, index, name);
+                    closes_let = true;
+                }
+                State::EmitVarTyped { index } => {
+                    self.emit_var_typed(index);
+                    closes_let = true;
+                }
+                State::FnArgMaybeType { index, .. } => self.emit_fn_arg(index, false, false),
+                State::FnArgTypeAssign { index, .. } => self.emit_fn_arg(index, true, false),
+                State::EmitFnArgDyn { index } => self.emit_fn_arg(index, false, true),
+                State::EmitFnArgTyped { index } => self.emit_fn_arg(index, true, true),
                 State::ShortCircuitEnd { test_slot, .. } => {
                     // A short-circuit op at end of source: patch its jump so a
                     // taken test doesn't land on a stale zero offset.
-                    self.set_opcode_args(test_slot, OpcodeArgs::from_u32(self.code_len() - test_slot));
+                    self.set_opcode_args(tokenizer, test_slot, OpcodeArgs::from_u32(self.code_len() - test_slot));
                     self.last_jump_target = self.code_len();
                 }
                 // An if still open at end of source (`if c { 1 } else`): a
-                // zero jump offset loops forever, so jump to the end. The
-                // arms may not agree on a value; streamed runs are silenced.
-                State::IfTrueExpr { if_start, .. }
-                | State::IfTrueBlock { if_start, .. }
-                | State::IfMaybeElse { if_start, .. } => {
+                // zero jump offset loops forever, so jump to the end.
+                // The block arms close their last statement as their `}` does and carry on below.
+                State::IfTrueBlock { if_start, last_was_sep, stmt } => {
+                    self.close_if_true_block(if_start, last_was_sep, stmt);
+                }
+                State::IfElseBlock { else_start, last_was_sep, stmt, true_valued } => {
+                    self.close_if_else_block(tokenizer, else_start, last_was_sep, stmt, true_valued);
+                }
+                State::IfMaybeElse { if_start, stmt, true_valued, .. } => {
+                    self.close_if_without_else(tokenizer, if_start, stmt, true_valued);
+                }
+                // The other arms may not agree on a value; streamed runs are silenced.
+                State::IfTrueExpr { if_start, .. } => {
                     let args = OpcodeArgs::from_u32(self.code_len() - if_start).set_need_nil();
-                    self.set_opcode_args(if_start, args);
+                    self.set_opcode_args(tokenizer, if_start, args);
                     self.last_jump_target = self.code_len();
                 }
                 State::IfElse { else_start, .. }
-                | State::IfElseExpr { else_start, .. }
-                | State::IfElseBlock { else_start, .. } => {
-                    self.set_opcode_args(else_start, OpcodeArgs::from_u32(self.code_len() - else_start));
+                | State::IfElseExpr { else_start, .. } => {
+                    self.set_opcode_args(tokenizer, else_start, OpcodeArgs::from_u32(self.code_len() - else_start));
                     self.last_jump_target = self.code_len();
                 }
                 // A fn/lambda body still open at end of source: close it the
@@ -5706,7 +6040,9 @@ impl ScriptParser {
                 // any pending `let` below never binds.
                 State::EndFnExpr { fn_slot, index } => {
                     self.push_code(Opcode::RETURN.into(), index);
+                    self.slot_body_close(tokenizer);
                     self.set_opcode_args(
+                        tokenizer,
                         fn_slot as _,
                         OpcodeArgs::from_u32(self.code_len() as u32 - fn_slot),
                     );
@@ -5716,16 +6052,10 @@ impl ScriptParser {
                     last_was_sep,
                     index,
                 } => {
-                    if !last_was_sep && self.has_pop_to_me() {
-                        self.clear_pop_to_me();
-                        self.push_code(Opcode::RETURN.into(), index);
-                    } else {
-                        self.push_code(
-                            ScriptValue::from_opcode_args(Opcode::RETURN, OpcodeArgs::NIL),
-                            index,
-                        );
-                    }
+                    self.push_fn_block_return(tokenizer, last_was_sep, index);
+                    self.slot_body_close(tokenizer);
                     self.set_opcode_args(
+                        tokenizer,
                         fn_slot as _,
                         OpcodeArgs::from_u32(self.code_len() as u32 - fn_slot),
                     );
@@ -5735,21 +6065,216 @@ impl ScriptParser {
                     self.push_code(Opcode::END_ARRAY.into(), last_index);
                 }
                 State::EmitLetDyn { index, name } => {
-                    self.slot_note_let(name);
+                    self.slot_note_let(tokenizer, name);
                     self.push_code(Opcode::LET_DYN.into(), index);
                     // A let statement leaves no value: without this, the
                     // trailing RETURN pops the value LET just consumed.
                     self.clear_pop_to_me();
-                    let_closed = true;
+                    closes_let = true;
                 }
                 State::EmitLetTyped { index } => {
                     self.push_code(Opcode::LET_TYPED.into(), index);
                     self.clear_pop_to_me();
-                    let_closed = true;
+                    closes_let = true;
                 }
-                _ => {}
+                State::EmitLetArrayDestruct { index, count, ids_start, defaults_start } => {
+                    if self.code_len() > defaults_start {
+                        self.emit_let_array_destruct(tokenizer, index, count, ids_start, defaults_start);
+                        self.clear_pop_to_me();
+                    } else {
+                        self.abandon_pattern(ids_start);
+                    }
+                    closes_let = true;
+                }
+                State::EmitLetObjectDestruct { index, count, ids_start, defaults_start } => {
+                    if self.code_len() > defaults_start {
+                        self.emit_let_object_destruct(tokenizer, index, count, ids_start, defaults_start);
+                        self.clear_pop_to_me();
+                    } else {
+                        self.abandon_pattern(ids_start);
+                    }
+                    closes_let = true;
+                }
+                State::LetArrayDestruct { ids_start, .. }
+                | State::LetArrayDestructEl { ids_start, .. }
+                | State::LetArrayDestructDefault { ids_start, .. }
+                | State::LetArrayDestructRhs { ids_start, .. }
+                | State::LetObjectDestruct { ids_start, .. }
+                | State::LetObjectDestructEl { ids_start, .. }
+                | State::LetObjectDestructDefault { ids_start, .. }
+                | State::LetObjectDestructRhs { ids_start, .. }
+                | State::LetArrayDestructNestedArray { outer_ids_start: ids_start, .. }
+                | State::LetArrayDestructNestedArrayEl { outer_ids_start: ids_start, .. }
+                | State::LetArrayDestructNestedObject { outer_ids_start: ids_start, .. }
+                | State::LetArrayDestructNestedObjectEl { outer_ids_start: ids_start, .. } => {
+                    self.abandon_pattern(ids_start);
+                    closes_let = true;
+                }
+                // A required operand the text never reached: the live arm leaves a nil when
+                // its closer arrives instead, so every parent closes as it does with one.
+                State::BeginExpr { required: true } => self.push_code_none(NIL),
+                _ => {
+                    // Other states (EndExpr, BeginStmt, etc.) - just drop them
+                }
+            }
+            // A let closed here ends its statement unless code closes after it first: that
+            // code took the let as an operand, and the statement's value is its own, as the
+            // live EndStmt (which looks only at the last opcode) gives with the closers.
+            if closes_let {
+                let_closed = true;
+            } else if self.code_len() != code_before {
+                let_closed = false;
             }
         }
+    }
+
+    /// Keep admission work, logging state and diagnostic storage on the live parser.
+    /// The checkpoint restores the append-only diagnostic lists by length.
+    fn carry_forward(&mut self, from: &mut Self) {
+        self.admission = from.admission.take();
+        self.admission_error = from.admission_error.take();
+        self.emit_errors = from.emit_errors;
+        self.parse_errors = std::mem::take(&mut from.parse_errors);
+        self.diagnostics = std::mem::take(&mut from.diagnostics);
+        self.parse_warnings = std::mem::take(&mut from.parse_warnings);
+        self.warnings = std::mem::take(&mut from.warnings);
+        self.logged_ahead = std::mem::take(&mut from.logged_ahead);
+    }
+
+    /// Move the output buffers and the live history to the parser that will keep them.
+    /// Only the output above the floor needs a second copy.
+    fn take_checkpoint_storage(&mut self, from: &mut Self) {
+        self.opcodes = std::mem::take(&mut from.opcodes);
+        self.source_map = std::mem::take(&mut from.source_map);
+        self.slot_frames = std::mem::take(&mut from.slot_frames);
+        self.carry_forward(from);
+    }
+
+    /// Snapshot the parser before it runs ahead of the last settled token.
+    pub fn save_checkpoint(&mut self) -> ParserCheckpoint {
+        let mut storage = Self::vacant();
+        storage.take_checkpoint_storage(self);
+        let rest = Box::new(self.clone());
+        self.take_checkpoint_storage(&mut storage);
+        let floor = self.stable;
+        ParserCheckpoint {
+            floor,
+            code: self.opcodes[floor.0 as usize..].to_vec(),
+            map: self.source_map[floor.0 as usize..].to_vec(),
+            frames: self.slot_frames[floor.1 as usize..].to_vec(),
+            parse_errors_len: self.parse_errors.len(),
+            diagnostics_len: self.diagnostics.len(),
+            diagnostics_truncated: self.diagnostics_truncated,
+            parse_warnings_len: self.parse_warnings.len(),
+            warnings_len: self.warnings.len(),
+            rest: Some(rest),
+        }
+    }
+
+    /// Recover the saved parser and replace the mutable tails of its output.
+    #[relax_api(run)]
+    pub fn restore_checkpoint(&mut self, cp: ParserCheckpoint) {
+        let Some(mut saved) = cp.rest else { return };
+        self.opcodes.truncate(cp.floor.0 as usize);
+        self.opcodes.extend(cp.code);
+        self.source_map.truncate(cp.floor.0 as usize);
+        self.source_map.extend(cp.map);
+        self.slot_frames.truncate(cp.floor.1 as usize);
+        self.slot_frames.extend(cp.frames);
+        self.parse_errors.truncate(cp.parse_errors_len);
+        self.parse_warnings.truncate(cp.parse_warnings_len);
+        self.logged_ahead.clear();
+        self.logged_ahead.extend(self.diagnostics.drain(cp.diagnostics_len..));
+        self.logged_ahead.extend(self.warnings.drain(cp.warnings_len..));
+        saved.take_checkpoint_storage(self);
+        saved.diagnostics_truncated = cp.diagnostics_truncated;
+        *self = *saved;
+    }
+
+    fn streaming_checkpoint(&mut self, tokenizer: &ScriptTokenizer) -> Option<ParserCheckpoint> {
+        if self.admission.is_some() {
+            // The last transition may have grown the state stack. Check before
+            // cloning it and the open function contexts for provisional input.
+            if self.admission_error.is_some() || !self.admit_transition(tokenizer)
+                || !self.charge_work(tokenizer, self.index as usize)
+            {
+                return None;
+            }
+        }
+        Some(self.save_checkpoint())
+    }
+
+    /// Save the parser before the last complete token, then parse the tail and
+    /// close open states so the source received so far can run.
+    ///
+    /// `unfinished_string`: if the tokenizer's last token is `StringUnfinished`,
+    /// pass the interned value here so the parser emits the real partial string
+    /// into opcodes (for incremental UI rendering). The tokenizer token is NOT
+    /// modified, preserving its state machine for the next `tokenize()` call.
+    #[relax_api(run)]
+    pub fn parse_streaming(
+        &mut self,
+        tokenizer: &ScriptTokenizer,
+        file: &str,
+        offsets: (usize, usize),
+        values: &[ScriptValue],
+        unfinished_string: Option<ScriptValue>,
+        provisional_last: bool,
+    ) -> ParserCheckpoint {
+        self.file = file.to_string();
+        self.line_offset = offsets.0;
+        self.col_offset = offsets.1;
+        let mut steps_zero = 0;
+        let tokens = &tokenizer.tokens;
+        let complete = tokens.len().saturating_sub(usize::from(provisional_last));
+        let run_ahead_from = complete.saturating_sub(1);
+        let mut checkpoint = None;
+        while let Some(token) = tokens.get(self.index as usize) {
+            if self.state.is_empty() {
+                if !self.recover_at_root(tokenizer) { break; }
+                steps_zero = 0;
+                continue;
+            }
+            if checkpoint.is_none() {
+                if matches!(self.state.as_slice(), [State::BeginStmt { .. }])
+                    && self.slot_ctxs.is_empty() && self.pattern_frames.is_empty()
+                    && self.destruct_defaults.is_empty() && self.nested_patterns.is_empty()
+                {
+                    self.stable = (self.code_len().saturating_sub(1), self.slot_frames.len() as u32);
+                }
+                if self.index as usize >= run_ahead_from || matches!(token.token, ScriptToken::StringUnfinished) {
+                    checkpoint = self.streaming_checkpoint(tokenizer);
+                    if checkpoint.is_none() { break; }
+                }
+            }
+            let tok = match (token.token, unfinished_string) {
+                (ScriptToken::StringUnfinished, Some(value)) => ScriptToken::String(value),
+                (tok, _) => tok,
+            };
+            let step = self.parse_step(tokenizer, tok, values, checkpoint.is_none().then_some(complete));
+            steps_zero = if step == 0 { steps_zero + 1 } else { 0 };
+            if steps_zero > 1000 {
+                error!(self, tokenizer, "Parser stuck on token {:?}", tok);
+                break;
+            }
+            self.index += step;
+        }
+        if let Some(checkpoint) = checkpoint {
+            self.auto_close(tokenizer, tokens.len().saturating_sub(1) as u32);
+            return checkpoint;
+        }
+        debug_assert!(!self.state.is_empty() || self.admission_error.is_some());
+        self.finish_patterns();
+        ParserCheckpoint::default()
+    }
+
+    /// Close the live parser for execution, after its checkpoint has been saved.
+    fn auto_close(&mut self, tokenizer: &ScriptTokenizer, max_token_index: u32) {
+        // Use the last consumed token index for synthetic auto-close source map entries,
+        // same as the regular parse() method. Clamp to max_token_index for safety.
+        let last_index = self.index.saturating_sub(1).min(max_token_index);
+        self.close_open_states(tokenizer, last_index, TextEnd::MoreMayCome);
+        self.finish_patterns();
 
         if self.has_pop_to_me() {
             self.clear_pop_to_me();
@@ -5771,8 +6296,6 @@ impl ScriptParser {
                 );
             }
         }
-
-        checkpoint
     }
 
     pub fn dump_opcodes(&self) {
@@ -5800,6 +6323,444 @@ mod tests {
     }
 
     #[test]
+    fn a_source_appended_in_pieces_parses_like_the_whole() {
+        use crate::{ScriptMod, ScriptVm, ScriptVmBase, ScriptVmHost};
+
+        #[derive(Debug, PartialEq)]
+        struct Saved {
+            index: u32,
+            state: Vec<State>,
+            had_error: bool,
+            floor: (u32, u32),
+            code: Vec<ScriptValue>,
+            map: Vec<Option<u32>>,
+            frames: Vec<SlotFrame>,
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct Outcome {
+            code: Vec<ScriptValue>,
+            frames: Vec<SlotFrame>,
+            had_error: bool,
+            parse_errors: Vec<String>,
+            diagnostics: Vec<ScriptParserDiagnostic>,
+            diagnostics_truncated: bool,
+            parse_warnings: Vec<String>,
+            warnings: Vec<ScriptParserDiagnostic>,
+            result: (ScriptValue, String),
+            errors: Vec<String>,
+            checkpoint: Saved,
+        }
+
+        // Parse both ways with the normal streaming tokenizer. Only the finished
+        // stream runs, once, with the same initial scope and module objects.
+        fn run(source: &str, split: Option<usize>) -> Outcome {
+            let mut host = ScriptVmHost::new((), ());
+            let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+            let body_id = vm.add_script_mod(ScriptMod::new("", "split", "split.splash", 0, 0, "", &[]));
+            let mut parser = ScriptParser::default();
+            parser.set_emit_errors(false);
+            let mut tokenizer = ScriptTokenizer::default();
+            let mut append = |parser: &mut ScriptParser, text: &str| {
+                if !text.is_empty() {
+                    tokenizer.tokenize(text, &mut vm.bx.heap);
+                }
+                let unfinished = tokenizer.intern_unfinished_string(&mut vm.bx.heap);
+                let provisional = tokenizer.push_pending_token(&mut vm.bx.heap);
+                parser.parse_streaming(&tokenizer, "split.splash", (0, 0), &[], unfinished, provisional)
+            };
+            let cp = if let Some(at) = split {
+                let cp = append(&mut parser, &source[..at]);
+                parser.restore_checkpoint(cp);
+                append(&mut parser, &source[at..])
+            } else {
+                append(&mut parser, source)
+            };
+            let saved = cp.rest.expect("checkpoint for a nonempty source");
+            let checkpoint = Saved {
+                index: saved.index, state: saved.state, had_error: saved.had_error,
+                floor: cp.floor, code: cp.code, map: cp.map, frames: cp.frames,
+            };
+            let code = parser.opcodes.clone();
+            let frames = parser.slot_frames.clone();
+            let had_error = parser.had_error;
+            {
+                let mut bodies = vm.bx.code.bodies.borrow_mut();
+                bodies[body_id as usize].tokenizer = tokenizer;
+                bodies[body_id as usize].parser = parser;
+            }
+            vm.capture_errors();
+            let result = vm.run_root(body_id);
+            let mut text = String::new();
+            let value = if result.is_object() || result.is_array() || result.as_string().is_some() {
+                // Heap generations identify the owning VM. Read its value there.
+                vm.heap().to_debug_string(result, &mut Vec::new(), &mut text, false, 0);
+                NIL
+            } else { result };
+            let errors = vm.take_errors();
+            let bodies = vm.bx.code.bodies.borrow();
+            let parser = &bodies[body_id as usize].parser;
+            Outcome {
+                code, frames, had_error, result: (value, text), errors, checkpoint,
+                parse_errors: parser.parse_errors.clone(), diagnostics: parser.diagnostics.clone(),
+                diagnostics_truncated: parser.diagnostics_truncated,
+                parse_warnings: parser.parse_warnings.clone(), warnings: parser.warnings.clone(),
+            }
+        }
+
+        // The first two binding names share a provisional `if`. Only the
+        // second source contains a reserved name in the finished program.
+        // Split inside the last `and` of a default, and after `let [a, b` of an open pattern.
+        // The repeated `catch` is a contextual separator followed by a variable.
+        let floor_row = "let x = 1; let y = 2; let [a, b] = [x, y]; ";
+        let mut differences = Vec::new();
+        for (source, number) in [
+            ("let iffy = 7; iffy", Some(7.0)),
+            ("let iffy = 7; let if = 8", None),
+            ("mod.std.calls = (mod.std.calls ?? 0) + 1; mod.std.calls", Some(1.0)),
+            ("let [a] = [7]\na", Some(7.0)),
+            ("let [a = 1 b] = []\na", Some(1.0)),
+            ("let {k: [x", None),
+            ("let {k: {x", None),
+            ("fn(){ let s = 7; let [a] = [s]; a }()", None),
+            ("fn f(){ let s = 7; let [a] = [s]; a }; f()", Some(7.0)),
+            ("fn(){ let s = true; let [x = (s and s and s and s and s and s) and s] = []; x }", None),
+            ("let [a, b] = [1, 2]\na + b", Some(3.0)),
+            (floor_row, None),
+            ("if true { 1 } else { 2 }", Some(1.0)),
+            ("true && false || true", None),
+            ("[1 -(2)*3]", None),
+            ("[1 -2==3]", None),
+            ("[1 -x==3]", None),
+            ("[1 -2*3==4]", None),
+            ("[1 -2*3]", None),
+            ("[1 -2 && true]", None),
+            ("[1 -2 + 3]", None),
+            ("[1 -2", None),
+            ("[a -b]", None),
+            ("let s = \"abc", None),
+            ("{scope := {v: 1}}", None),
+            ("{a +: 1}", None),
+            ("} 1 2 ", None),
+            ("let catch = 1\ntry { 2 } catch e { 3 }", None),
+            ("let catch = 1\ntry { 2 } catch { 3 }", None),
+            ("let catch = 1\ntry { 2 }\ncatch", None),
+            ("try { 2 } catch e { 3 }", None),
+            ("let catch = 41\ntry { 2 } catch catch + 1", None),
+        ] {
+            let whole = run(source, None);
+            if let Some(n) = number {
+                assert_eq!(whole.result.0.as_number(), Some(n), "{source:?}: {whole:?}");
+                assert!(!whole.had_error && whole.errors.is_empty(), "{source:?}: {whole:?}");
+            }
+            if source == "let iffy = 7; let if = 8" || source == "} 1 2 " {
+                assert!(whole.had_error && whole.result.0.is_err(), "{source:?}: {whole:?}");
+            }
+            if matches!(source, "let {k: [x" | "let {k: {x") {
+                assert!(whole.had_error && whole.result.0.is_err(), "{source:?}: {whole:?}");
+                assert!(whole.diagnostics.iter().any(|d|
+                    d.message == "Expected '=' or identifier in object destructuring pattern"),
+                    "{source:?}: {:?}", whole.diagnostics);
+            }
+            if source == floor_row {
+                assert!(whole.checkpoint.floor.0 > 0 && whole.checkpoint.code.len() < whole.code.len(),
+                    "settled statements stay below the checkpoint floor");
+            }
+            for split in 0..=source.len() {
+                let pieces = run(source, Some(split));
+                if pieces != whole {
+                    differences.push(format!("{source:?} split at {split}: {pieces:?}\nwhole: {whole:?}"));
+                    break;
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn a_restore_does_not_refund_admission_work() {
+        let mut heap = crate::heap::ScriptHeap::default();
+        let mut tokenizer = ScriptTokenizer::default();
+        tokenizer.tokenize("let a = 7 ", &mut heap);
+        let mut parser = ScriptParser::default();
+        parser.admission = Some(crate::AdmissionLimits { parse_work: 512, ..crate::AdmissionLimits::UNLIMITED });
+        let cp = parser.parse_streaming(&tokenizer, "work.splash", (0, 0), &[], None, false);
+        let remaining = parser.admission.unwrap().parse_work;
+        assert!(remaining < 512 && parser.admission_error.is_none());
+        parser.restore_checkpoint(cp);
+        assert_eq!(parser.admission.unwrap().parse_work, remaining, "a restore retains run-ahead charges");
+        tokenizer.tokenize("; a ", &mut heap);
+        parser.parse_streaming(&tokenizer, "work.splash", (0, 0), &[], None, false);
+        assert!(parser.admission.unwrap().parse_work < remaining && parser.admission_error.is_none());
+    }
+
+    #[test]
+    fn a_stray_closer_is_reported_and_the_rest_is_parsed() {
+        use crate::{ScriptMod, ScriptObject, ScriptVm, ScriptVmBase, ScriptVmHost};
+
+        fn eval(vm: &mut ScriptVm, name: &str, source: &str, streaming: bool) -> (ScriptValue, u16) {
+            let value = if streaming {
+                let module = ScriptMod::new("", name, name, 0, 0, "", &[]);
+                vm.eval_with_append_source(module, source, ScriptObject::ZERO)
+            } else {
+                vm.eval(ScriptMod::new("", name, name, 0, 0, source, &[]))
+            };
+            (value, vm.body_by_module_path(name).unwrap())
+        }
+
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        let mut failures = Vec::new();
+        for (row, (source, corrected, closer, column)) in [
+            ("} 1 2", "1 2", '}', 0),
+            ("let a = 1 } a", "let a = 1; a", '}', 10),
+            ("1 ) 2", "1 2", ')', 2),
+            ("1 ] 2", "1 2", ']', 2),
+        ].into_iter().enumerate() {
+            for streaming in [false, true] {
+                let (good, control) = eval(&mut vm, &format!("control_{row}_{streaming}"), corrected, streaming);
+                if corrected == "let a = 1; a" {
+                    assert_eq!(good.as_number(), Some(1.0), "the corrected binding must run");
+                }
+                let (value, body) = eval(&mut vm, &format!("closer_{row}_{streaming}"), source, streaming);
+                let bodies = vm.bx.code.bodies.borrow();
+                let control = &bodies[control as usize].parser;
+                let parser = &bodies[body as usize].parser;
+                assert!(!control.had_error, "{corrected}: {:?}", control.diagnostics());
+                let diagnostic = ScriptParserDiagnostic { line: 0, column, message: format!("Unexpected `{closer}`") };
+                let rejected = ScriptValue::script_err_unexpected(ScriptIp { body, index: 0 });
+                if parser.diagnostics() != [diagnostic] || parser.opcodes != control.opcodes || value != rejected {
+                    failures.push(format!("{source:?}, streaming={streaming}: diagnostics={:?}, code={:?}, expected={:?}, result={value:?}",
+                        parser.diagnostics(), parser.opcodes, control.opcodes));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn streaming_and_ordinary_parses_end_alike() {
+        fn parse_at_eof(heap: &mut crate::heap::ScriptHeap, source: &str, streaming: bool) -> ScriptParser {
+            let mut tokenizer = ScriptTokenizer::default();
+            tokenizer.tokenize(source, heap);
+            let mut parser = ScriptParser::default();
+            if streaming {
+                let unfinished = tokenizer.intern_unfinished_string(heap);
+                let provisional = tokenizer.push_pending_token(heap);
+                parser.parse_streaming(&tokenizer, "end.splash", (0, 0), &[], unfinished, provisional);
+            } else {
+                tokenizer.finish(heap);
+                parser.parse(&tokenizer, "end.splash", (0, 0), &[]);
+            }
+            // A whole text that ends inside a string is an error; the run-ahead still shows the partial text.
+            let unfinished = !streaming && source == "let s = \"partial";
+            assert_eq!(parser.had_error, unfinished, "{source:?}, streaming={streaming}: {:?}", parser.diagnostics());
+            parser
+        }
+
+        let mut heap = crate::heap::ScriptHeap::default();
+        let source = "let s = \"partial";
+        let ordinary = parse_at_eof(&mut heap, source, false).opcodes;
+        let streamed = parse_at_eof(&mut heap, source, true).opcodes;
+        let partial = heap.new_string_from_str("partial");
+        assert!(ordinary.iter().zip(&streamed).any(|(&a, &b)| a == ScriptValue::EMPTY_STRING && b == partial),
+            "an unfinished string shows its text while streaming: {ordinary:?}, {streamed:?}");
+
+        for source in [
+            "a.b = v",
+            "a[i] = v",
+            "f()",
+            "true && false",
+            "if c { 1 }",
+            "let f = || 7",
+            "let f = fn(){ 7",
+            "let xs = for i in 0..3 { i }",
+            "use mod.std.*",
+            "let [a] = [7]",
+            "let {a} = {a: 7}",
+            "let [a = 1] = []",
+            "let [[x]] = [[1]]",
+        ] {
+            let ordinary = parse_at_eof(&mut heap, source, false).opcodes;
+            let streamed = parse_at_eof(&mut heap, source, true).opcodes;
+            assert_eq!(streamed, ordinary, "code at EOF for {source:?}");
+        }
+
+        let mut failures = Vec::new();
+        for streaming in [false, true] {
+            let eof = parse_at_eof(&mut heap, "let f = fn(){ let x = 1; x", streaming);
+            let braced = parse_at_eof(&mut heap, "let f = fn(){ let x = 1; x }", streaming);
+            if eof.opcodes != braced.opcodes {
+                failures.push(format!("streaming={streaming}, code: EOF {:?}, braced {:?}", eof.opcodes, braced.opcodes));
+            }
+            if eof.slot_frames() != braced.slot_frames() {
+                failures.push(format!("streaming={streaming}, slot frames: EOF {:?}, braced {:?}",
+                    eof.slot_frames(), braced.slot_frames()));
+            }
+            let frame_size = eof.opcodes.iter().filter_map(|op| op.as_opcode())
+                .find(|(op, _)| *op == Opcode::SLOTS_FRAME).map(|(_, args)| args.to_u32());
+            if frame_size != Some(1) {
+                failures.push(format!("streaming={streaming}, expected SLOTS_FRAME(1) for x, got {frame_size:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_destructuring_let_leaves_no_state_behind() {
+        fn states(source: &str) -> Vec<State> {
+            let mut heap = crate::heap::ScriptHeap::default();
+            let mut tokenizer = ScriptTokenizer::default();
+            tokenizer.tokenize(&format!("{source}\n; z "), &mut heap);
+            let mut parser = ScriptParser::default();
+            let cp = parser.parse_streaming(&tokenizer, "bindings.splash", (0, 0), &[], None, false);
+            assert!(!parser.had_error, "{:?}", parser.diagnostics());
+            cp.saved_states().to_vec()
+        }
+
+        let plain = "let a = 1;";
+        let pattern = "let [a] = [1];";
+        let mut differences = Vec::new();
+        for (case, plain, pattern) in [
+            ("one", plain.to_owned(), pattern.to_owned()),
+            ("one hundred", plain.repeat(100), pattern.repeat(100)),
+            ("inside fn", "let w = fn(){ let a = 1; let b = 2;".to_owned(),
+                "let w = fn(){ let [a] = [1]; let [b] = [2];".to_owned()),
+        ] {
+            let (plain, pattern) = (states(&plain), states(&pattern));
+            if plain != pattern {
+                differences.push((case, plain.len(), pattern.len()));
+            }
+        }
+        assert!(differences.is_empty(), "state stacks differ (case, plain depth, destructuring depth): {differences:?}");
+    }
+
+    #[test]
+    fn the_default_inputs_parse_or_error() {
+        for source in [
+            "fn{let{d=\"\"[fn()0]",
+            "fn(){let\0std=0let[e=0(std}",
+            "fn{let[e=[]=let\0l=]]",
+            "fn{let\0std=0let[e=std=)",
+            "fn{let{e={\"\"fn()0{}}}let\0a=}",
+            "fn{let[b=fn()}",
+            "\0var\0s=0let[i=0(s",
+            "\0let{t=var\0a=",
+        ] {
+            let _ = parse_warnings(source);
+        }
+    }
+
+    #[test]
+    fn an_abandoned_pattern_releases_its_defaults_and_nested_entries() {
+        let source = "let w = fn(){ let bad = fn(){ let [old = 9, [stale]];\n\
+            let next = fn(){ let [[good], fallback = 4] = [[3]]; good + fallback }; next() }; bad() }\nw()";
+        let mut heap = crate::heap::ScriptHeap::default();
+        let mut tokenizer = ScriptTokenizer::default();
+        tokenizer.tokenize(source, &mut heap);
+        tokenizer.finish(&mut heap);
+        let mut parser = ScriptParser::default();
+        parser.set_emit_errors(false);
+        let mut opens = Vec::new();
+        while let (Some(token), Some(state)) = (tokenizer.tokens.get(parser.index as usize), parser.state.last()) {
+            let tok = token.token.clone();
+            let opening = matches!(state, State::Let { .. }) && tok.is_open_square();
+            let step = parser.parse_step(&tokenizer, tok, &[], None);
+            parser.index += step;
+            if opening {
+                let frame = parser.pattern_frames.last().expect("new pattern frame");
+                assert_eq!(frame.defaults_base as usize, parser.destruct_defaults.len());
+                assert_eq!(frame.nested_base as usize, parser.nested_patterns.len());
+                opens.push(frame.depth);
+                if opens.len() == 2 { break; }
+            }
+        }
+        parser.parse(&tokenizer, "pattern_recovery.splash", (0, 0), &[]);
+        assert!(parser.diagnostics().iter().any(|d| d.message.contains("Expected '=' after destructuring pattern")));
+        let mut defaults = Vec::new();
+        let mut bindings = Vec::new();
+        for pair in parser.opcodes.windows(2) {
+            match pair[1].as_opcode() {
+                Some((Opcode::ASSIGN_IFNIL, _)) => defaults.push(pair[0].as_id()),
+                Some((Opcode::LET_DESTRUCT_ARRAY_EL, _)) => bindings.push(pair[0].as_id()),
+                _ => {}
+            }
+        }
+        assert!(matches!(&opens[..], [old, new] if old < new), "recovery opens a deeper pattern: {opens:?}");
+        assert_eq!(defaults, [Some(id!(fallback))], "only the later default is pasted");
+        assert_eq!(bindings, [Some(id!(good)), Some(id!(fallback))], "only the later pattern binds");
+        assert!(parser.pattern_frames.is_empty() && parser.destruct_defaults.is_empty() && parser.nested_patterns.is_empty());
+
+        let mut parser = ScriptParser::default();
+        parser.set_emit_errors(false);
+        parser.parse_streaming(&tokenizer, "pattern_recovery.splash", (0, 0), &[], None, false);
+        assert!(parser.had_error);
+        assert!(parser.pattern_frames.is_empty() && parser.destruct_defaults.is_empty() && parser.nested_patterns.is_empty(),
+            "streaming completion releases abandoned patterns too");
+    }
+
+    #[test]
+    fn a_dynamic_body_keeps_its_placeholder() {
+        // slot_frames is private to the crate. Check the table both when
+        // only the outer body closes and when the inner function moves.
+        for source in [
+            "fn(){ fn(){ let q = 1; q } }",
+            "fn(){ let [f] = [fn(){ let q = 2; q }]; f() }",
+        ] {
+            let parser = parse_source(source);
+            assert!(!parser.had_error, "{source}: {:?}", parser.parse_errors);
+            assert_eq!(parser.opcodes.len(), parser.source_map.len(), "{source}: source map");
+            let body = parser.opcodes.iter()
+                .position(|v| matches!(v.as_opcode(), Some((Opcode::FN_BODY_DYN, _))))
+                .expect("outer function body");
+            assert_eq!(parser.opcodes[body + 1], Opcode::NOP.into(), "{source}: outer placeholder");
+            let [(key, names, spans, end)] = &parser.slot_frames[..] else {
+                panic!("{source}: expected one slotted inner function");
+            };
+            assert!(matches!(parser.opcodes[*key as usize].as_opcode(), Some((Opcode::SLOTS_FRAME, _))),
+                "{source}: frame key must point to SLOTS_FRAME");
+            let q = names.iter().position(|name| *name == id!(q)).expect("slot for q");
+            let (start, stop) = spans[q];
+            assert_eq!(stop, *end, "{source}: q is in scope to the end of the function");
+            assert!(matches!(parser.opcodes[(start - 1) as usize].as_opcode(),
+                Some((Opcode::LET_SLOT, args)) if args.to_u32() as usize == q),
+                "{source}: q's live span starts after its LET_SLOT");
+        }
+
+        let opcode_count = |depth: usize| {
+            let source = "fn(){".repeat(depth) + &"}".repeat(depth);
+            let parser = parse_source(&source);
+            assert!(!parser.had_error, "depth {depth}: {:?}", parser.parse_errors);
+            parser.opcodes.len()
+        };
+        let one = opcode_count(1);
+        let per_level = opcode_count(2) - one;
+        let at_2000 = opcode_count(2000);
+        assert_eq!(at_2000, one + 1999 * per_level, "opcode count at 2000 levels");
+        assert_eq!(opcode_count(4000), at_2000 + 2000 * per_level, "opcode count at 4000 levels");
+    }
+
+    #[test]
+    fn streaming_restores_an_unfinished_patterns_entries() {
+        let mut heap = crate::heap::ScriptHeap::default();
+        let mut tokenizer = ScriptTokenizer::default();
+        let mut parser = ScriptParser::default();
+        let prefix = "let [[x], y = 4, ";
+        let suffix = "z] = [[3], nil, 8]; x + y + z";
+        tokenizer.tokenize(prefix, &mut heap);
+        let cp = parser.parse_streaming(&tokenizer, "pattern.splash", (0, 0), &[], None, false);
+        assert!(parser.pattern_frames.is_empty() && parser.destruct_defaults.is_empty() && parser.nested_patterns.is_empty());
+        parser.restore_checkpoint(cp);
+        tokenizer.tokenize(suffix, &mut heap);
+        tokenizer.tokenize("\n;", &mut heap);
+        parser.parse(&tokenizer, "pattern.splash", (0, 0), &[]);
+        let whole = parse_source(&format!("{prefix}{suffix}"));
+        assert!(!whole.had_error && !parser.had_error, "{:?}", parser.parse_errors);
+        assert_eq!(parser.opcodes, whole.opcodes, "the completed pattern has its default and nested binding");
+        assert_eq!(parser.source_map, whole.source_map);
+    }
+
+    #[test]
     fn diagnostics_are_structured_and_kept_alongside_parse_errors() {
         let mut heap = crate::heap::ScriptHeap::default();
         let mut tokenizer = ScriptTokenizer::default();
@@ -5816,15 +6777,16 @@ mod tests {
             .iter()
             .find(|d| d.message.contains("Rust value index 0 is unavailable"))
             .expect("structured diagnostic");
-        // Zero-based, offset-adjusted, and without the `(from: ...)` suffix.
+        // Zero-based, offset-adjusted, and without the `(from: ...)` suffix; on the
+        // `@` that starts the Rust value token.
         assert_eq!(diagnostic.line, 11);
-        assert_eq!(diagnostic.column, 5 + 3);
+        assert_eq!(diagnostic.column, 5);
         assert!(!diagnostic.message.contains("(from:"));
         // The formatted sink still carries the same error (one-based).
         assert!(parser
             .parse_errors
             .iter()
-            .any(|e| e.starts_with("diag.octoscript:12:9: Rust value index 0 is unavailable")));
+            .any(|e| e.starts_with("diag.octoscript:12:6: Rust value index 0 is unavailable")));
         assert_eq!(parser.diagnostics.len(), parser.diagnostics().len());
     }
 
@@ -5895,22 +6857,23 @@ mod tests {
     }
 
     #[test]
-    fn streaming_checkpoint_retains_the_consumed_catch_separator() {
+    fn a_streaming_checkpoint_sits_before_the_last_complete_token() {
         let mut heap = crate::heap::ScriptHeap::default();
         let mut tokenizer = ScriptTokenizer::default();
-        // Trailing space: the identifier is only emitted once a following
-        // char arrives, and the separator must be consumed in this pass.
+        // The trailing space completes the contextual separator.
         tokenizer.tokenize("let catch = 1\ntry { 2 } catch ", &mut heap);
         let mut parser = ScriptParser::default();
         let cp = parser.parse_streaming(&tokenizer, "checkpoint.octoscript", (0, 0), &[], None, false);
         parser.restore_checkpoint(cp);
+        assert_eq!(parser.index as usize, tokenizer.tokens.len() - 1);
+        assert_eq!(tokenizer.tokens[parser.index as usize].token.identifier(), id!(catch));
 
         assert!(
             matches!(
                 parser.state.last(),
                 Some(State::TryErrBlockOrExpr {
-                    allow_catch: false,
-                    canonical_catch: true,
+                    allow_catch: true,
+                    canonical_catch: false,
                     protected_was_block: true,
                     ..
                 })
@@ -5930,7 +6893,7 @@ mod tests {
 }
 
 /// What ScriptParser::errors answers.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ParserErrors<'a> {
     pub had_error: bool,
@@ -5938,9 +6901,9 @@ pub struct ParserErrors<'a> {
     pub has_first: bool,
 }
 
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ScriptParser {
-    #[relax_api]
+    #[relax_api(run)]
     pub fn errors(&self) -> ParserErrors<'_> {
         let first = self.parse_errors.first().map(String::as_str);
         ParserErrors { had_error: self.had_error, first: first.unwrap_or(""), has_first: first.is_some() }

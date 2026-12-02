@@ -5,16 +5,27 @@ authors = ["Makepad <info@makepad.nl>"]
 edition = "2021"
 description = "Makepad script (splash)"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/makepad/makepad/"
 repository = "https://github.com/makepad/makepad/"
 metadata.makepad-auto-version = "yK9xdn_D0D3EdqleI-WHLtjk4rk="
+
+[package.metadata.relax]
+# the Splash VM: a web export ships its own code at opt-level 3, as rustc's web build compiles it
+export-opt-level = 3
+
+[package.metadata.makepad.platform-gaps]
+windows = {}
+
+[package.metadata.makepad.fuzz]
+"test:fuzz" = { targets = ["splash_parse", "splash_eval", "splash_deep", "shader", "script_natives"], minutes = 30 }
 
 [features]
 host-shims = []
 
 [dependencies]
-makepad-relax-api = { path = "../../libs/relax_api", version = "1.0.0" }
-makepad-relax = { workspace = true }
+makepad-stack-budget = { path = "../../libs/stack_budget", version = "0.1.0" }
+makepad-thread-local = { path = "../../libs/thread_local", version = "1.0.0" }
+relax-api = { path = "../../libs/relax_api", version = "1.0.0" }
+relax-attr = { workspace = true }
 makepad-shader = { path = "../shader", version = "1.0.0" }
 makepad-error-log = {path = "../../libs/error_log", version = "1.0.0" }
 makepad-math = {path = "../../libs/math", version = "1.0.0" }
@@ -23,6 +34,13 @@ makepad-script-derive = {path = "./derive", version = "1.0.0" }
 makepad-regex = {path = "../../libs/regex", version = "0.1.0" }
 makepad-html = {path = "../../libs/html", version = "1.0.0" }
 makepad-key-code = {path = "../key_code", version = "0.1.0" }
+
+[dev-dependencies]
+# tests/growth_guard.rs reads the VM's own source with the workspace's Rust lexer.
+# Path only, so publishing drops it.
+relax-lex = { path = "../../libs/relax/lex" }
+# tests/fuzz.rs: the Splash fuzz targets. Path only, so publishing drops it.
+makepad-fuzz = { path = "../../libs/fuzz" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_precompiled_shaders)"] }

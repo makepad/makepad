@@ -2,10 +2,10 @@
 //! syntax of a text backend. The module around them (declarations, entry
 //! points, preambles) is each backend's own (shader_ir_wgsl.rs,
 //! shader_ir_glsl.rs, ...).
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::shader_ir::*;
-use crate::shader_output::TextureType;
+use crate::shader_output::{pick_twin_name, glsl_texture_uniform_name, TextureType};
 use makepad_live_id::{id, LiveId};
 use std::fmt::Write;
 
@@ -30,7 +30,10 @@ pub enum Dialect {
 /// What a module printer decides for the shared printer.
 pub struct TextCx<'a> {
     pub m: &'a IrModule,
+    pub compute: Option<&'a crate::shader_ir_compute::ComputeLayout>,
     pub dialect: Dialect,
+    /// Checked once at the first discard, including derivatives in callees.
+    module_has_derivatives: Option<bool>,
     /// XR variant: the pass matrices select by the view.
     pub xr: bool,
     /// Helpers the printed code calls (the module printer emits them).
@@ -41,6 +44,8 @@ pub struct TextCx<'a> {
     /// GLSL: video textures are `samplerExternalOES` sampled by
     /// `sample2dOES` (GL ES on Android and Linux, not under Vulkan).
     pub glsl_oes_video: bool,
+    /// GLSL combined-sampler uniform for each (texture global, sampler index).
+    pub glsl_sampler_names: Vec<(GlobalId, u32, String)>,
     /// HLSL: the structs built by a constructor (HLSL has none; the module
     /// printer emits `_mp_make_<struct>` for each).
     pub hlsl_ctors: Vec<u32>,
@@ -89,12 +94,15 @@ impl<'a> TextCx<'a> {
     pub fn new(m: &'a IrModule, dialect: Dialect, xr: bool) -> Self {
         TextCx {
             m,
+            compute: None,
             dialect,
+            module_has_derivatives: None,
             xr,
             needs_inverse: false,
             needs_pass_helpers: false,
             uses_f16: std::cell::Cell::new(false),
             glsl_oes_video: false,
+            glsl_sampler_names: Vec::new(),
             hlsl_ctors: Vec::new(),
             pick_twins: Vec::new(),
         }
@@ -275,6 +283,30 @@ impl<'a> TextCx<'a> {
     }
 
     pub fn global_name(&self, g: GlobalId) -> String {
+        if let Some(layout) = self.compute {
+            if let Some(slot) = layout.slots.iter().find(|s| s.global == g) {
+                if let crate::shader_ir_compute::ComputeSlotKind::Param { scalar, lanes } = slot.kind {
+                    let parts: Vec<_> = (0..lanes).map(|i| {
+                        let byte = slot.offset + i * scalar.width();
+                        let word = byte / 4;
+                        let bits = if self.metal() { format!("_mp.kp[{word}]") }
+                            else { format!("kp[{}][{}]", word / 4, word % 4) };
+                        match (self.metal(), scalar) {
+                            (true, IrScalar::F32) => format!("as_type<float>({bits})"),
+                            (true, IrScalar::I32) => format!("as_type<int>({bits})"),
+                            (false, IrScalar::F32) => format!("asfloat({bits})"),
+                            (false, IrScalar::I32) => format!("asint({bits})"),
+                            (true, IrScalar::F16) => format!("as_type<half2>({bits})[{}]", (byte % 4) / 2),
+                            (false, IrScalar::F16) => format!("f16tof32(({bits} >> {}u) & 65535u)", (byte % 4) * 8),
+                            _ => bits,
+                        }
+                    }).collect();
+                    return if lanes == 1 { parts[0].clone() } else {
+                        format!("{}({})", self.ty_name(self.m.globals[g as usize].ty), parts.join(", "))
+                    };
+                }
+            }
+        }
         if self.metal() {
             let glob = &self.m.globals[g as usize];
             let n = lid(glob.name);
@@ -305,10 +337,12 @@ impl<'a> TextCx<'a> {
                 IrIo::Varying => format!("var_{}", n),
                 IrIo::FragmentOutput(i) => format!("frag_fb{}", i),
                 IrIo::FragmentDepth => "frag_depth_out".to_string(),
+                IrIo::FragmentPosition => "frag_position".to_string(),
+                IrIo::Texture(_) if self.glsl() => glsl_texture_uniform_name(glob.name, 0),
                 IrIo::Texture(_) => format!("tex_{}", n),
-                // Compute kernels print only to SPIR-V.
                 IrIo::Storage(_) | IrIo::Workgroup => format!("kernel_{}", n),
             },
+            IrGlobalKind::StorageTexture(_) => format!("image_{}", n),
             IrGlobalKind::VertexPosition => "vtx_pos".to_string(),
             IrGlobalKind::IterCounter => "_mp_iter".to_string(),
             IrGlobalKind::ViewId => {
@@ -325,6 +359,7 @@ impl<'a> TextCx<'a> {
             IrGlobalKind::XrDepth => "tex_xr_depth".to_string(),
             IrGlobalKind::Sampler(i) => format!("_s{}", i),
             IrGlobalKind::ClipYFlip => "mp_clip_y_flip".to_string(),
+            IrGlobalKind::FragYOrigin => "mp_frag_y".to_string(),
             IrGlobalKind::InstanceBase => "_mp_inst_base".to_string(),
         }
     }
@@ -430,6 +465,16 @@ impl<'a> TextCx<'a> {
         }
         let ex = &f.exprs[e as usize];
         let ty = ex.ty;
+        if self.hlsl() {
+            if let Some((g, offset)) = self.raw_buffer_place(f, e) {
+                return self.raw_buffer_load(g, &offset, ty);
+            }
+        }
+        if let ExprKind::Builtin(op, args) = &ex.kind {
+            if self.metal() || self.hlsl() {
+                if let Some(s) = self.compute_builtin(f, *op, args, ty) { return s; }
+            }
+        }
         let glsl = self.glsl();
         if self.hlsl() {
             if let Some(s) = self.hlsl_expr(f, e) {
@@ -562,7 +607,10 @@ impl<'a> TextCx<'a> {
             ExprKind::TexSize(t) => {
                 let ts = self.expr(f, *t);
                 let unsigned = self.m.scalar_of(ty) == Some(IrScalar::U32);
-                if glsl {
+                if matches!(self.m.get(ty), IrTy::Vec(3, IrScalar::F32)) {
+                    if glsl { format!("vec3(textureSize({}, 0))", ts) }
+                    else { format!("vec3f(textureDimensions({}))", ts) }
+                } else if glsl {
                     if unsigned {
                         format!("uvec2(textureSize({}, 0).xy)", ts)
                     } else {
@@ -813,20 +861,20 @@ impl<'a> TextCx<'a> {
             Builtin::Max => "max",
             Builtin::Min => "min",
             Builtin::Mix => "mix",
-            Builtin::FMod => {
-                let a = self.arg_as(f, args[0], ty);
-                let b = self.arg_as(f, args[1], ty);
-                // Each backend keeps its own float remainder: GLSL's
-                // floor-based mod, WGSL's truncating %.
-                if glsl {
-                    return format!("mod({}, {})", a, b);
-                }
-                return format!("({} % {})", a, b);
-            }
             Builtin::Normalize => "normalize",
             Builtin::Pow => "pow",
             Builtin::Radians => "radians",
-            Builtin::Round => "round",
+            // halfway cases to even on every target, as WGSL's and HLSL's round and SPIR-V's
+            // RoundEven: MSL's round goes away from zero and GLSL's is either
+            Builtin::Round => {
+                if self.metal() {
+                    "rint"
+                } else if glsl {
+                    "roundEven"
+                } else {
+                    "round"
+                }
+            }
             Builtin::Sign => "sign",
             Builtin::Sin => "sin",
             Builtin::Sinh => "sinh",
@@ -954,9 +1002,17 @@ impl<'a> TextCx<'a> {
     }
 
     /// GLSL samples through the host's helpers (`sample2d`, `samplecube`,
-    /// `sample2dOES`); the sampler state is bound per texture by the host.
+    /// `sample2dOES`) with one uniform for each texture/sampler pair.
     fn glsl_sample(&mut self, f: &IrFunction, s: &IrSample, ty: TyId) -> String {
-        let t = self.expr(f, s.tex);
+        let binding = match f.exprs[s.tex as usize].kind {
+            ExprKind::Global(g) => self.glsl_sampler_names.iter()
+                .find(|(global, sampler, _)| *global == g && *sampler == s.sampler),
+            _ => None,
+        };
+        let t = match binding {
+            Some((_, _, name)) => name.clone(),
+            None => self.expr(f, s.tex),
+        };
         let c = self.expr(f, s.coord);
         let r = match s.kind {
             SampleKind::CompareLevel0 => {
@@ -999,7 +1055,7 @@ impl<'a> TextCx<'a> {
         };
         let r = match (&f.exprs[s.tex as usize].kind, s.tex_type) {
             (ExprKind::Global(g), TextureType::Texture2d) => match self.pick_twins.iter().find(|(pg, _)| pg == g) {
-                Some((_, bit)) => format!("_mp_pick_sample({}u, {}__pick, {}, {})", bit, self.plain_global_name(*g), r, c),
+                Some((_, bit)) => format!("_mp_pick_sample({}u, {}, {}, {})", bit, pick_twin_name(&self.plain_global_name(*g)), r, c),
                 None => r,
             },
             _ => r,
@@ -1079,7 +1135,7 @@ impl<'a> TextCx<'a> {
                 // The pick variant: a 2D texture's sample also reads its twin.
                 let r = match (&f.exprs[smp.tex as usize].kind, smp.tex_type) {
                     (ExprKind::Global(g), TextureType::Texture2d) => match self.pick_twins.iter().find(|(pg, _)| pg == g) {
-                        Some((_, bit)) => format!("_mp_pick_sample({}u, {}__pick, {}, {})", bit, self.plain_global_name(*g), r, c),
+                        Some((_, bit)) => format!("_mp_pick_sample({}u, {}, {}, {})", bit, pick_twin_name(&self.plain_global_name(*g)), r, c),
                         None => r,
                     },
                     _ => r,
@@ -1097,7 +1153,9 @@ impl<'a> TextCx<'a> {
             }
             ExprKind::TexSize(t) => {
                 let ts = self.expr(f, *t);
-                if self.m.scalar_of(ty) == Some(IrScalar::U32) {
+                if matches!(self.m.get(ty), IrTy::Vec(3, IrScalar::F32)) {
+                    format!("_mpTexSize3D({})", ts)
+                } else if self.m.scalar_of(ty) == Some(IrScalar::U32) {
                     format!("((uint2)_mpTexSize2D({}))", ts)
                 } else {
                     format!("_mpTexSize2D({})", ts)
@@ -1112,6 +1170,8 @@ impl<'a> TextCx<'a> {
                 let r = if *layer != NO_EXPR {
                     let l = self.expr(f, *layer);
                     format!("{}.Load(int4({}, {}, {}))", ts, cs, l, ls)
+                } else if matches!(self.m.get(tt), IrTy::Texture(TextureType::Texture3d)) {
+                    format!("{}.Load(int4({}, {}))", ts, cs, ls)
                 } else {
                     format!("{}.Load(int3({}, {}))", ts, cs, ls)
                 };
@@ -1241,11 +1301,6 @@ impl<'a> TextCx<'a> {
                 let a = self.expr(f, args[0]);
                 return Some(format!("(({})sign({}))", self.ty_name(ty), a));
             }
-            Builtin::FMod => {
-                let a = self.arg_as(f, args[0], ty);
-                let b = self.arg_as(f, args[1], ty);
-                return Some(format!("fmod({}, {})", a, b));
-            }
             Builtin::Asinh => {
                 let a = self.expr(f, args[0]);
                 return Some(format!("_mp_asinh({})", a));
@@ -1287,6 +1342,28 @@ impl<'a> TextCx<'a> {
 
     // ---- Metal ----
 
+    /// Integer `a % b` of type `ty` through the `_mp_rem` helpers ([`crate::shader_ir_metal::METAL_HELPERS`]),
+    /// a vector's lane by lane, each operand at `ty` (a scalar beside a vector is splat).
+    fn metal_int_rem(&self, ty: TyId, a: &str, b: &str) -> String {
+        let lanes = self.m.lanes(ty);
+        let scalar = self.scalar_name(self.m.scalar_of(ty).unwrap());
+        if lanes == 1 {
+            format!("_mp_rem<{scalar}>({a}, {b})")
+        } else {
+            let t = self.ty_name(ty);
+            format!("_mp_remv<{scalar}>({t}({a}), {t}({b}))")
+        }
+    }
+
+    fn metal_construct(&self, ty: TyId, parts: &[String]) -> String {
+        let name = self.ty_name(ty);
+        match self.m.get(ty) {
+            IrTy::Struct(_) | IrTy::Array(..) => format!("{}{{{}}}", name, parts.join(", ")),
+            _ if parts.is_empty() => format!("{}(0)", name),
+            _ => format!("{}({})", name, parts.join(", ")),
+        }
+    }
+
     /// The expressions MSL spells its own way (None: the shared spelling).
     fn metal_expr(&mut self, f: &IrFunction, e: ExprId) -> Option<String> {
         let ex = &f.exprs[e as usize];
@@ -1299,6 +1376,9 @@ impl<'a> TextCx<'a> {
                 if *op == BinOp::Rem && self.m.scalar_of(ty).map(|s| s.is_float()).unwrap_or(false) {
                     let sa = if self.m.lanes(at) < self.m.lanes(ty) { format!("{}({})", self.ty_name(ty), sa) } else { sa };
                     return Some(format!("fmod({}, {})", sa, sb));
+                }
+                if *op == BinOp::Rem && self.m.scalar_of(ty).is_some_and(|s| s.is_int()) {
+                    return Some(self.metal_int_rem(ty, &sa, &sb));
                 }
                 if self.m.scalar_of(ty) == Some(IrScalar::Bool) && self.m.scalar_of(at) == Some(IrScalar::Bool) {
                     let o = match op {
@@ -1328,19 +1408,9 @@ impl<'a> TextCx<'a> {
                 for a in args {
                     parts.push(self.expr(f, *a));
                 }
-                let name = self.ty_name(ty);
-                match self.m.get(ty) {
-                    IrTy::Struct(_) | IrTy::Array(..) => format!("{}{{{}}}", name, parts.join(", ")),
-                    _ => {
-                        if parts.is_empty() {
-                            format!("{}(0)", name)
-                        } else {
-                            format!("{}({})", name, parts.join(", "))
-                        }
-                    }
-                }
+                self.metal_construct(ty, &parts)
             }
-            ExprKind::Builtin(op, args) => return self.metal_builtin(f, *op, args, ty),
+            ExprKind::Builtin(op, args) => return self.metal_builtin(f, *op, args),
             ExprKind::Select(c, t, fl) => {
                 let ct = f.exprs[*c as usize].ty;
                 let cs = self.expr(f, *c);
@@ -1372,13 +1442,15 @@ impl<'a> TextCx<'a> {
                         let l = self.expr(f, smp.lod);
                         format!("{}.sample(_s{}, {}, level({}))", t, smp.sampler, coord, l)
                     }
+                    // a kernel has no derivatives: an implicit sample reads the top level
+                    SampleKind::Implicit | SampleKind::Video if self.compute.is_some() => format!("{}.sample(_s{}, {}, level(0.0))", t, smp.sampler, coord),
                     SampleKind::Implicit | SampleKind::Video => format!("{}.sample(_s{}, {})", t, smp.sampler, coord),
                 };
                 // The pick variant: a 2D texture's sample also reads its twin.
                 let r = match (&f.exprs[smp.tex as usize].kind, smp.tex_type) {
                     (ExprKind::Global(g), TextureType::Texture2d) => match self.pick_twins.iter().find(|(pg, _)| pg == g) {
                         Some((_, bit)) => {
-                            let twin = format!("_mp.{}__pick", self.plain_global_name(*g));
+                            let twin = format!("_mp.{}", pick_twin_name(&self.plain_global_name(*g)));
                             format!("_mp_pick_sample(_mp, {}u, {}, {}, {})", bit, twin, r, c)
                         }
                         None => r,
@@ -1398,7 +1470,9 @@ impl<'a> TextCx<'a> {
             }
             ExprKind::TexSize(t) => {
                 let ts = self.expr(f, *t);
-                if self.m.scalar_of(ty) == Some(IrScalar::U32) {
+                if matches!(self.m.get(ty), IrTy::Vec(3, IrScalar::F32)) {
+                    format!("float3({0}.get_width(), {0}.get_height(), {0}.get_depth())", ts)
+                } else if self.m.scalar_of(ty) == Some(IrScalar::U32) {
                     format!("uint2({0}.get_width(), {0}.get_height())", ts)
                 } else {
                     format!("float2({0}.get_width(), {0}.get_height())", ts)
@@ -1413,6 +1487,8 @@ impl<'a> TextCx<'a> {
                 let r = if *layer != NO_EXPR {
                     let l = self.expr(f, *layer);
                     format!("{}.read(uint2({}), uint({}), uint({}))", ts, cs, l, ls)
+                } else if matches!(self.m.get(tt), IrTy::Texture(TextureType::Texture3d)) {
+                    format!("{}.read(uint3({}), uint({}))", ts, cs, ls)
                 } else {
                     format!("{}.read(uint2({}), uint({}))", ts, cs, ls)
                 };
@@ -1441,17 +1517,12 @@ impl<'a> TextCx<'a> {
         })
     }
 
-    fn metal_builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId], ty: TyId) -> Option<String> {
+    fn metal_builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId]) -> Option<String> {
         let name = match op {
             Builtin::InverseSqrt => "rsqrt",
             Builtin::Dpdx => "dfdx",
             Builtin::Dpdy => "dfdy",
             Builtin::Inverse => "_mp_inverse",
-            Builtin::FMod => {
-                let a = self.arg_as(f, args[0], ty);
-                let b = self.arg_as(f, args[1], ty);
-                return Some(format!("fmod({}, {})", a, b));
-            }
             Builtin::Unpack2f16 | Builtin::Unpack4u8 => {
                 let a = self.expr(f, args[0]);
                 let at = f.exprs[args[0] as usize].ty;
@@ -1479,6 +1550,12 @@ impl<'a> TextCx<'a> {
     // ---- statements ----
 
     pub fn stmts(&mut self, f: &IrFunction, stmts: &[Stmt], indent: usize, out: &mut String) {
+        if self.hlsl() && crate::shader_ir_short_circuit::needed(f, stmts) {
+            let mut lowered = f.clone();
+            let stmts = crate::shader_ir_short_circuit::lower(&mut lowered, stmts);
+            self.stmts(&lowered, &stmts, indent, out);
+            return;
+        }
         for s in stmts {
             self.stmt(f, s, indent, out);
         }
@@ -1539,6 +1616,8 @@ impl<'a> TextCx<'a> {
                 }
             }
             Stmt::Assign(p, v) => {
+                if self.hlsl() && self.raw_buffer_store(f, *p, None, *v, indent, out) { return; }
+                if self.hlsl() && self.compute.is_some() && self.vector_lane_store(f, *p, None, *v, indent, out) { return; }
                 if self.hlsl() && self.hlsl_assign(f, *p, *v, indent, out) {
                     return;
                 }
@@ -1567,6 +1646,8 @@ impl<'a> TextCx<'a> {
                 writeln!(out, "{} = {};", p, v).ok();
             }
             Stmt::CompoundAssign(p, op, v) => {
+                if self.hlsl() && self.raw_buffer_store(f, *p, Some(*op), *v, indent, out) { return; }
+                if self.hlsl() && self.compute.is_some() && self.vector_lane_store(f, *p, Some(*op), *v, indent, out) { return; }
                 let pt = f.exprs[*p as usize].ty;
                 let place = self.expr(f, *p);
                 let mut val = self.expr(f, *v);
@@ -1577,6 +1658,10 @@ impl<'a> TextCx<'a> {
                 }
                 if self.metal() && *op == BinOp::Rem && self.m.scalar_of(pt).map(|s| s.is_float()).unwrap_or(false) {
                     writeln!(out, "{} = fmod({}, {});", place, place, val).ok();
+                    return;
+                }
+                if self.metal() && *op == BinOp::Rem && self.m.scalar_of(pt).is_some_and(|s| s.is_int()) {
+                    writeln!(out, "{} = {};", place, self.metal_int_rem(pt, &place, &val)).ok();
                     return;
                 }
                 if self.glsl() && *op == BinOp::Rem && self.m.scalar_of(pt).map(|s| s.is_float()).unwrap_or(false) {
@@ -1595,6 +1680,18 @@ impl<'a> TextCx<'a> {
                 if matches!(f.exprs[*e as usize].kind, ExprKind::Nop | ExprKind::Error) {
                     return;
                 }
+                if self.hlsl() && self.m.precise {
+                    if let ExprKind::Builtin(Builtin::StorageTextureWrite, args) = &f.exprs[*e as usize].kind {
+                        let tex = self.expr(f, args[0]);
+                        let coord = self.expr(f, args[1]);
+                        let value = self.expr(f, args[2]);
+                        let ty = f.exprs[args[2] as usize].ty;
+                        let precise = if self.m.scalar_of(ty).is_some_and(|s| s.is_float()) { "precise " } else { "" };
+                        Self::pad(out, indent);
+                        writeln!(out, "{{ uint2 _coord = {coord}; {precise}{} _texel = {value}; {tex}[_coord] = _texel; }}", self.ty_name(ty)).ok();
+                        return;
+                    }
+                }
                 let ty = f.exprs[*e as usize].ty;
                 let v = self.expr(f, *e);
                 Self::pad(out, indent);
@@ -1606,13 +1703,16 @@ impl<'a> TextCx<'a> {
                 }
             }
             Stmt::If(c, a, b) => {
+                // FXC may flatten ordinary conditionals, evaluating guarded loads.
+                let branch = if self.hlsl() && matches!(f.exprs[*c as usize].kind,
+                    ExprKind::Local(l) if f.locals[l as usize].kind == LocalKind::Temp) { "[branch] " } else { "" };
                 let c = self.expr(f, *c);
                 Self::pad(out, indent);
                 if b.is_empty() && a.len() == 1 && matches!(a[0], Stmt::Break) {
                     writeln!(out, "if ({}) {{ break; }}", c).ok();
                     return;
                 }
-                writeln!(out, "if ({}) {{", c).ok();
+                writeln!(out, "{}if ({}) {{", branch, c).ok();
                 self.stmts(f, a, indent + 1, out);
                 if !b.is_empty() {
                     Self::pad(out, indent);
@@ -1647,7 +1747,14 @@ impl<'a> TextCx<'a> {
             Stmt::Loop(body) => {
                 Self::pad(out, indent);
                 if self.hlsl() {
-                    out.push_str("[loop] while (true) {\n");
+                    if let Some(count) = self.compute.and_then(|_| bounded_induction_loop(f, body)) {
+                        // FXC fails convergence analysis for a varying rolled
+                        // helper loop before a barrier. This is a proven upper
+                        // bound, not an iteration limit: no work is truncated.
+                        writeln!(out, "[unroll({count})] while (true) {{").ok();
+                    } else {
+                        out.push_str("[loop] while (true) {\n");
+                    }
                 } else if glsl {
                     out.push_str("while (true) {\n");
                 } else {
@@ -1668,6 +1775,34 @@ impl<'a> TextCx<'a> {
             Stmt::Discard => {
                 Self::pad(out, indent);
                 out.push_str(if self.metal() { "discard_fragment();\n" } else { "discard;\n" });
+                // WGSL needs uniform control flow for later implicit samples and derivatives.
+                if self.dialect == Dialect::Wgsl {
+                    return;
+                }
+                // A demoted lane still supplies its quad neighbours' derivatives.
+                if *self.module_has_derivatives.get_or_insert_with(|| {
+                    self.m.functions.iter().flat_map(|f| &f.exprs)
+                        .any(|e| matches!(e.kind, ExprKind::Builtin(Builtin::Dpdx | Builtin::Dpdy, _)))
+                }) {
+                    return;
+                }
+                if f.entry.is_some() || f.ret == TY_VOID {
+                    self.stmt(f, &Stmt::Return(NO_EXPR), indent, out);
+                } else {
+                    Self::pad(out, indent);
+                    if self.hlsl() && matches!(self.m.get(f.ret), IrTy::Array(..)) {
+                        // An HLSL array initializer list needs a declaration.
+                        writeln!(out, "{{ {} = {}; return _mp_zero; }}", self.decl(f.ret, "_mp_zero"), self.hlsl_zero_init(f.ret)).ok();
+                    } else {
+                        let zero = match self.dialect {
+                            Dialect::Metal => self.metal_construct(f.ret, &[]),
+                            Dialect::Hlsl => self.hlsl_zero_init(f.ret),
+                            Dialect::Glsl => self.glsl_zero(f.ret),
+                            Dialect::Wgsl => unreachable!(),
+                        };
+                        writeln!(out, "return {};", zero).ok();
+                    }
+                }
             }
             Stmt::Return(e) => {
                 Self::pad(out, indent);
@@ -1681,6 +1816,181 @@ impl<'a> TextCx<'a> {
                 }
             }
         }
+    }
+
+    /// Byte location within an HLSL raw buffer, including vector lanes.
+    fn raw_buffer_place(&mut self, f: &IrFunction, e: ExprId) -> Option<(GlobalId, String)> {
+        match f.exprs[e as usize].kind {
+            ExprKind::Index(base, index) => {
+                if let ExprKind::Global(g) = f.exprs[base as usize].kind {
+                    if matches!(self.m.globals[g as usize].kind, IrGlobalKind::Io(IrIo::Storage(_))) {
+                        let ty = f.exprs[e as usize].ty;
+                        let (size, align) = ir_layout(self.m, ty);
+                        let stride = round_up(size, align);
+                        return Some((g, format!("({}) * {stride}u", self.expr(f, index))));
+                    }
+                }
+                let (g, off) = self.raw_buffer_place(f, base)?;
+                let size = self.m.scalar_of(f.exprs[e as usize].ty)?.width();
+                Some((g, format!("({off}) + ({}) * {size}u", self.expr(f, index))))
+            }
+            ExprKind::Swizzle(base, lanes, 1) => {
+                let (g, off) = self.raw_buffer_place(f, base)?;
+                let size = self.m.scalar_of(f.exprs[e as usize].ty)?.width();
+                Some((g, format!("({off}) + {}u", lanes[0] as u32 * size)))
+            }
+            _ => None,
+        }
+    }
+
+    fn raw_buffer_load(&self, g: GlobalId, offset: &str, ty: TyId) -> String {
+        let name = self.plain_global_name(g);
+        let scalar = self.m.scalar_of(ty).unwrap();
+        let lanes = self.m.lanes(ty).max(1);
+        if scalar == IrScalar::F16 {
+            let parts: Vec<_> = (0..lanes).map(|lane| format!("_mp_load_half_{name}(({offset}) + {}u)", lane * 2)).collect();
+            return if lanes == 1 { parts[0].clone() } else { format!("{}({})", self.ty_name(ty), parts.join(", ")) };
+        }
+        let suffix = if lanes == 1 { String::new() } else { lanes.to_string() };
+        let load = format!("{name}.Load{suffix}({offset})");
+        return match scalar { IrScalar::F32 => format!("asfloat({load})"), IrScalar::I32 => format!("asint({load})"), _ => load };
+    }
+
+    fn vector_lane_store(&mut self, f: &IrFunction, p: ExprId, op: Option<BinOp>, v: ExprId, indent: usize, out: &mut String) -> bool {
+        let ExprKind::Index(base, index) = f.exprs[p as usize].kind else { return false };
+        let IrTy::Vec(lanes, _) = self.m.get(f.exprs[base as usize].ty) else { return false };
+        if !matches!(f.exprs[base as usize].kind, ExprKind::Local(_) | ExprKind::Param(_)) || matches!(f.exprs[index as usize].kind, ExprKind::Lit(_)) {
+            return false;
+        }
+        // DXBC has no dynamically indexed vector destination. Leaving this
+        // to FXC can force unrolling an enclosing runtime-bounded loop.
+        let base = self.expr(f, base);
+        let index = self.expr(f, index);
+        let mut value = self.expr(f, v);
+        if let Some(op) = op { value = format!("({base}[_lane] {} {value})", op.text()); }
+        Self::pad(out, indent);
+        let ty = f.exprs[p as usize].ty;
+        let precise = if self.m.precise && self.m.scalar_of(ty).is_some_and(|s| s.is_float()) { "precise " } else { "" };
+        writeln!(out, "{{ uint _lane = {index}; {precise}{} _value = {value};", self.ty_name(ty)).ok();
+        for lane in 0..*lanes {
+            let component = ['x', 'y', 'z', 'w'][lane as usize];
+            writeln!(out, "if (_lane == {lane}u) {base}.{component} = _value;").ok();
+        }
+        Self::pad(out, indent);
+        out.push_str("}\n");
+        true
+    }
+
+    fn raw_buffer_store(&mut self, f: &IrFunction, p: ExprId, op: Option<BinOp>, v: ExprId, indent: usize, out: &mut String) -> bool {
+        if let ExprKind::Swizzle(base, components, count) = f.exprs[p as usize].kind {
+            if count > 1 {
+                if let Some((g, offset)) = self.raw_buffer_place(f, base) {
+                    let ty = f.exprs[p as usize].ty;
+                    let scalar = self.m.scalar_of(ty).unwrap();
+                    let name = self.plain_global_name(g);
+                    let mut value = self.expr(f, v);
+                    if let Some(op) = op {
+                        let suffix: String = components[..count as usize].iter().map(|c| ['x', 'y', 'z', 'w'][*c as usize]).collect();
+                        let old = self.raw_buffer_load(g, "_off", f.exprs[base as usize].ty);
+                        value = format!("(({old}).{suffix} {} {value})", op.text());
+                    }
+                    Self::pad(out, indent);
+                    let precise = if self.m.precise && scalar.is_float() { "precise " } else { "" };
+                    writeln!(out, "{{ uint _off = {offset}; {precise}{} _value = {value};", self.ty_name(ty)).ok();
+                    for (i, component) in components[..count as usize].iter().enumerate() {
+                        let off = *component as u32 * scalar.width();
+                        if scalar == IrScalar::F16 {
+                            writeln!(out, "_mp_store_half_{name}(_off + {off}u, _value[{i}]);").ok();
+                        } else {
+                            writeln!(out, "{name}.Store(_off + {off}u, asuint(_value[{i}]));").ok();
+                        }
+                    }
+                    Self::pad(out, indent);
+                    out.push_str("}\n");
+                    return true;
+                }
+            }
+        }
+        let Some((g, offset)) = self.raw_buffer_place(f, p) else { return false };
+        let ty = f.exprs[p as usize].ty;
+        let scalar = self.m.scalar_of(ty).unwrap();
+        let lanes = self.m.lanes(ty).max(1);
+        let name = self.plain_global_name(g);
+        let mut value = self.expr(f, v);
+        if let Some(op) = op { value = format!("({} {} {value})", self.raw_buffer_load(g, "_off", ty), op.text()); }
+        // Evaluate the address and value once (including compound assignments).
+        Self::pad(out, indent);
+        let precise = if self.m.precise && scalar.is_float() { "precise " } else { "" };
+        writeln!(out, "{{ uint _off = {offset}; {precise}{} _value = {value};", self.ty_name(ty)).ok();
+        if scalar == IrScalar::F16 {
+            for lane in 0..lanes {
+                let val = if lanes == 1 { "_value".into() } else { format!("_value[{lane}]") };
+                writeln!(out, "_mp_store_half_{name}(_off + {}u, {val});", lane * 2).ok();
+            }
+        } else {
+            let suffix = if lanes == 1 { String::new() } else { lanes.to_string() };
+            let val = if scalar == IrScalar::U32 { "_value" } else { "asuint(_value)" };
+            writeln!(out, "{name}.Store{suffix}(_off, {val});").ok();
+        }
+        Self::pad(out, indent);
+        out.push_str("}\n");
+        true
+    }
+
+    fn compute_builtin(&mut self, f: &IrFunction, op: Builtin, args: &[ExprId], ty: TyId) -> Option<String> {
+        let metal = self.metal();
+        if op == Builtin::StorageTextureWrite {
+            let tex = self.expr(f, args[0]);
+            let coord = self.expr(f, args[1]);
+            let mut value = self.expr(f, args[2]);
+            if metal {
+                let t = f.exprs[args[2] as usize].ty;
+                if self.m.lanes(t) <= 1 {
+                    value = format!("{}4({value}, 0, 0, 0)", if t == TY_U32 { "uint" } else { "float" });
+                }
+                return Some(format!("{tex}.write({value}, {coord})"));
+            }
+            return Some(format!("{tex}[{coord}] = {value}"));
+        }
+        let field = match op {
+            Builtin::GlobalId => Some("global_id"), Builtin::LocalId => Some("local_id"),
+            Builtin::GroupId => Some("group_id"), Builtin::GroupCount => Some("group_count"),
+            Builtin::LocalIndex => Some("local_index"), Builtin::SubgroupSize => Some("subgroup_size"),
+            Builtin::SubgroupLane => Some("subgroup_lane"), Builtin::SubgroupId => Some("subgroup_id"),
+            _ => None,
+        };
+        if let Some(field) = field {
+            if !metal && op == Builtin::GroupCount {
+                let offset = self.compute.unwrap().group_count_offset.unwrap() / 16;
+                return Some(format!("kp[{offset}].xyz"));
+            }
+            return Some(format!("{}_{field}", if metal { "_mp." } else { "_mp" }));
+        }
+        if op == Builtin::Barrier {
+            return Some(if metal { "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)" }
+                else { "AllMemoryBarrierWithGroupSync()" }.into());
+        }
+        if matches!(op, Builtin::AtomicAdd | Builtin::AtomicMin | Builtin::AtomicMax) {
+            let value = self.expr(f, args[1]);
+            let (g, off) = self.raw_buffer_place(f, args[0]).expect("atomic buffer place");
+            let name = match op { Builtin::AtomicMin => "min", Builtin::AtomicMax => "max", _ => "add" };
+            if metal {
+                let scalar = if ty == TY_I32 { "int" } else { "uint" };
+                let buffer = self.global_name(g);
+                return Some(format!("atomic_fetch_{name}_explicit(reinterpret_cast<device atomic_{scalar}*>({buffer}) + (({off}) / 4u), {value}, memory_order_relaxed)"));
+            }
+            let suffix = if name == "add" { String::new() } else { format!("{name}_") };
+            return Some(format!("_mp_atomic_{suffix}{}({off}, {value})", self.plain_global_name(g)));
+        }
+        let name = match op {
+            Builtin::SubgroupAdd => "simd_sum", Builtin::SubgroupMin => "simd_min",
+            Builtin::SubgroupMax => "simd_max", Builtin::SubgroupShuffle => "simd_shuffle",
+            Builtin::SubgroupShuffleXor => "simd_shuffle_xor", Builtin::SubgroupFirst => "simd_broadcast_first",
+            Builtin::ExtractBits => "_mp_extract_bits", Builtin::Dot4U8 => "_mp_dot4_u8",
+            Builtin::PackHalf2 => "_mp_pack_half2",
+            _ => return None,
+        };
+        Some(self.call_text(f, name, args))
     }
 
     /// A function's text (not an entry point).
@@ -1730,6 +2040,35 @@ impl<'a> TextCx<'a> {
         self.stmts(f, &f.body, 1, out);
         out.push_str("}\n\n");
     }
+}
+
+fn bounded_induction_loop(f: &IrFunction, body: &[Stmt]) -> Option<u32> {
+    let Stmt::If(test, yes, no) = body.first()? else { return None };
+    if !no.is_empty() || !matches!(yes.as_slice(), [Stmt::Break]) { return None; }
+    let ExprKind::Unary(UnOp::Not, cond) = f.exprs[*test as usize].kind else { return None };
+    let ExprKind::Binary(BinOp::Lt, left, right) = f.exprs[cond as usize].kind else { return None };
+    let ExprKind::Local(var) = f.exprs[left as usize].kind else { return None };
+    if f.locals[var as usize].ty != TY_U32 { return None; }
+    let ExprKind::Lit(IrLit::U32(bound)) = f.exprs[right as usize].kind else { return None };
+    let Stmt::CompoundAssign(place, BinOp::Add, step) = body.last()? else { return None };
+    if !matches!(f.exprs[*place as usize].kind, ExprKind::Local(l) if l == var) { return None; }
+    let ExprKind::Lit(IrLit::U32(step)) = f.exprs[*step as usize].kind else { return None };
+    if step == 0 || bound == 0 || bound.checked_add(step - 1).is_none() { return None; }
+    fn modifies(f: &IrFunction, stmts: &[Stmt], var: LocalId) -> bool {
+        stmts.iter().any(|s| match s {
+            Stmt::Assign(p, _) | Stmt::CompoundAssign(p, _, _) => matches!(f.exprs[*p as usize].kind, ExprKind::Local(l) if l == var),
+            Stmt::Local(l, _) | Stmt::For(l, _, _, _) if *l == var => true,
+            Stmt::For(_, _, _, body) | Stmt::Loop(body) => modifies(f, body, var),
+            Stmt::If(_, a, b) => modifies(f, a, var) || modifies(f, b, var),
+            Stmt::Continue => true,
+            _ => false,
+        })
+    }
+    if modifies(f, &body[..body.len() - 1], var) || f.exprs.iter().any(|e|
+        matches!(e.kind, ExprKind::AddrOf(p) if matches!(f.exprs[p as usize].kind, ExprKind::Local(l) if l == var))) {
+        return None;
+    }
+    Some((bound + step - 1) / step)
 }
 
 pub fn pass_matrix_name(which: PassMatrix) -> &'static str {

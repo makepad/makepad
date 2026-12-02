@@ -2,27 +2,31 @@
 //! borrows themselves: `vm.value(obj, id!(x))` instead of
 //! `vm.bx.heap.value(obj, id!(x).into(), NoTrap)`. Engine code then reaches nothing inside the
 //! VM's state but through methods, which is what lets the VM be a rustc-built part of the
-//! makepad loader with Rapid-compiled apps (local/plans/loader-core.md section 8, step 6).
+//! makepad loader with Rapid-compiled apps.
 //! `*_trap` forms report failures at the current thread's trap (as
 //! `vm.bx.threads.cur().trap.pass()` did); the plain forms report nothing (NoTrap).
 //! `vm.heap()` / `vm.heap_mut()` cover the remaining heap calls.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::heap::ScriptHeap;
 use crate::object::*;
 use crate::trap::*;
 use crate::mod_pod::ScriptPodBuiltins;
 use crate::thread::ScriptThreadId;
+use crate::units::UnitTable;
 use crate::value::*;
 use crate::vm::*;
 use crate::vm_ctl::*;
 use crate::vm_query::*;
 
+// take_call_back constructs this tagged result in the caller from the op's two outputs.
+relax_api::option_layouts! { ([ScriptValue; 4], ScriptValue) }
+
 /// Where a VM call writes text the caller keeps: `{ctx, write}` with a C-ABI `write`, made on
 /// the caller's side ([`ScriptTextOut::new`] is inline) so the caller's own `String` grows; the
 /// VM only calls `write` with views of its text. No owned string crosses (loader-core.md
 /// section 8: the VM is rustc-built, its callers may be Rapid-built).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptTextOut<'a> {
     ctx: *mut u8,
@@ -61,7 +65,7 @@ impl<'a> ScriptTextOut<'a> {
 }
 
 /// A source line and column (1-based as ScriptLoc's), an out-parameter of the `*_into` calls.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScriptLineCol {
@@ -69,7 +73,7 @@ pub struct ScriptLineCol {
     pub col: u32,
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptVm<'_> {
     #[inline(always)]
     pub fn set_type_getter_native(&mut self, ty: ScriptTypeRedux, f: crate::native::NativeGetterFn) {
@@ -144,6 +148,14 @@ impl ScriptVm<'_> {
     pub fn set_keep_numbers(&mut self, keep: bool) { self.bx.vm_ctl(&mut ScriptCtlReq::with(CTL_SET_KEEP_NUMBERS, keep as u64)); }
     #[inline(always)]
     pub fn keep_numbers(&self) -> bool { self.bx.vm_stat(&mut ScriptCtlReq::new(STAT_KEEP_NUMBERS)) != 0 }
+
+    /// Number suffixes for code parsed from now on; parsed bodies keep their values.
+    #[inline(always)]
+    pub fn set_unit_table(&mut self, units: &UnitTable) { self.bx.set_unit_table(units); }
+
+    /// A copy of the table used for new code.
+    #[inline(always)]
+    pub fn unit_table(&self) -> UnitTable { self.bx.unit_table() }
 
     #[inline(always)]
     pub fn numeric_vec3(&mut self, value: crate::makepad_math::Vec3f) -> ScriptValue {
@@ -425,7 +437,48 @@ impl ScriptVm<'_> {
         self.bx.vm_stat(&mut ScriptCtlReq::new(STAT_PAUSED)) != 0
     }
 
-    /// Pauses the current thread (a native waiting on something); its id resumes it.
+    /// Whether the current thread's run stopped at a sliced run's soft deadline
+    /// ([`ScriptRunBudget::slice`]): it is paused between two instructions, the entry that ran
+    /// it returned nil, and [`ScriptVm::resume`] continues it (and finishes that entry's work).
+    /// `resume` runs the current thread: a later entry to the VM selects an unpaused one, so a
+    /// caller keeps this thread's index ([`ScriptVm::current_thread`]) and selects it first.
+    #[inline(always)]
+    pub fn run_yielded(&self) -> bool {
+        self.bx.vm_stat(&mut ScriptCtlReq::new(STAT_RUN_YIELDED)) != 0
+    }
+
+    /// Run a callback. Return the immediate result for a native callback or a bad call.
+    /// On `None`, return nil from the native: the interpreter runs the script callback
+    /// and re-enters the native at the same instruction. The four kept values remain
+    /// rooted in both cases.
+    #[inline(always)]
+    pub fn call_back(&mut self, f: ScriptValue, args: &[ScriptValue], keep: [ScriptValue; 4]) -> Option<ScriptValue> {
+        let mut ret = NIL;
+        self.request_call_back(f, args, &keep, &mut ret).then_some(ret)
+    }
+
+    /// Take the callback result on re-entry, before doing the native's initial work.
+    #[inline(always)]
+    pub fn take_call_back(&mut self) -> Option<([ScriptValue; 4], ScriptValue)> {
+        let mut keep = [NIL; 4];
+        let mut ret = NIL;
+        self.take_callback_result(&mut keep, &mut ret).then_some((keep, ret))
+    }
+
+    /// Whether the native running now may [`Self::pause`]: the outermost run called it and no
+    /// synchronous native waits below it. A native reached through a callback that another
+    /// native drives with `vm.call` must not pause: that native would get nil for the
+    /// callback's value. It does its work at once instead. Callbacks run through
+    /// [`Self::call_back`] (`array.map` and friends) share the caller's run, so a native
+    /// inside them may pause.
+    #[inline(always)]
+    pub fn can_pause(&self) -> bool {
+        self.bx.vm_stat(&mut ScriptCtlReq::new(STAT_CAN_PAUSE)) != 0
+    }
+
+    /// Pauses the current thread (a native waiting on something); its id resumes it. The paused
+    /// call runs again on `resume` (it is re-executed, not continued), so a pausing native is a
+    /// poll; what it returned when it paused is discarded.
     #[inline(always)]
     pub fn pause(&mut self) -> ScriptThreadId {
         ScriptThreadId(self.bx.vm_ctl(&mut ScriptCtlReq::new(CTL_PAUSE)) as u32)
@@ -551,7 +604,7 @@ impl ScriptVm<'_> {
 
     /// [`Self::fn_image`] as the handle crosses to Relax-compiled code: an
     /// empty image when `f` is no script fn.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn fn_image_of(&self, f: ScriptObject) -> ScriptFnImage {
         self.bx.heap.fn_script_ip(f).and_then(|ip| self.bx.code.fn_image(&self.bx.heap, ip)).unwrap_or_else(ScriptFnImage::empty)
     }
@@ -559,12 +612,12 @@ impl ScriptVm<'_> {
     /// The tokens of the script fn whose code holds `ip`, each with its
     /// document place (ScriptCode::fn_tokens_placed). None when there is none.
     // (an op: marked one by one in this impl, and not inline(always), which compiles on the caller's side)
-    #[relax_api]
+    #[relax_api(run)]
     pub fn fn_tokens_placed_raw(&self, ip: ScriptIp, out: &mut ScriptFnTokensRaw) -> bool {
         match self.bx.code.fn_tokens_placed(ip) {
             Some(t) => {
-                out.file = makepad_relax_api::string_to_words(t.file);
-                out.tokens = makepad_relax_api::vec_to_words(t.tokens);
+                out.file = relax_api::string_to_words(t.file);
+                out.tokens = relax_api::vec_to_words(t.tokens);
                 out.closure = t.closure;
                 true
             }
@@ -782,7 +835,7 @@ impl ScriptVm<'_> {
 
 /// Shared live-reload overrides. The collection stays on the VM side; snapshots are
 /// built by callbacks on the caller side, so no Rust collection layout crosses the boundary.
-#[relax_api(handle, default)]
+#[relax_api(handle, default, run)]
 #[derive(Clone, Default)]
 pub struct ScriptModOverrides(std::rc::Rc<std::cell::RefCell<std::collections::HashMap<ScriptModKey, String>>>);
 
@@ -797,7 +850,7 @@ pub const OVR_REPLACE_FROM: u32 = 3;
 /// Calls `push(ctx, key, text, len)` for each override; the key and text are borrowed for the call.
 pub const OVR_SNAPSHOT: u32 = 4;
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptModOverridesReq<'a> {
     pub op: u32,
@@ -816,10 +869,10 @@ impl<'a> ScriptModOverridesReq<'a> {
     }
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptModOverrides {
     /// Reads or changes the overrides by `req.op` (OVR_*).
-    #[relax_api]
+    #[relax_api(run)]
     pub fn edit(&self, req: &ScriptModOverridesReq) -> u64 {
         // SAFETY: the request's pointers are the caller's borrows for this call
         match req.op {
@@ -891,7 +944,7 @@ impl ScriptModOverrides {
 }
 
 /// Shared manifest lookup, available even while the host has parked its VM.
-#[relax_api(handle, default)]
+#[relax_api(handle, default, run)]
 #[derive(Clone, Default)]
 pub struct ScriptCrateManifests(std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>);
 
@@ -918,11 +971,19 @@ impl ScriptCrateManifests {
 
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptVmBase {
-    #[relax_api]
+    /// Number suffixes for code parsed from now on.
+    #[relax_api(run)]
+    pub fn set_unit_table(&mut self, units: &UnitTable) { self.units = units.clone(); }
+
+    /// A copy of the table used for new code.
+    #[relax_api(run)]
+    pub fn unit_table(&self) -> UnitTable { self.units.clone() }
+
+    #[relax_api(run)]
     pub fn shared_crate_manifests(&self) -> ScriptCrateManifests { ScriptCrateManifests(self.code.crate_manifests.clone()) }
-    #[relax_api]
+    #[relax_api(run)]
     pub fn shared_mod_overrides(&self) -> ScriptModOverrides { ScriptModOverrides(self.code.script_mod_overrides.clone()) }
 }
 
@@ -938,9 +999,9 @@ impl ScriptVm<'_> {
         // SAFETY: the words came from string_to_words / vec_to_words in the op just above.
         Some(unsafe {
             ScriptFnTokens {
-                file: makepad_relax_api::string_from_words(raw.file),
+                file: relax_api::string_from_words(raw.file),
                 closure: raw.closure,
-                tokens: makepad_relax_api::vec_from_words(raw.tokens),
+                tokens: relax_api::vec_from_words(raw.tokens),
             }
         })
     }

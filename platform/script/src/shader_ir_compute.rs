@@ -1,4 +1,4 @@
-//! Splash compute kernels, compiled to SPIR-V.
+//! Splash compute kernels, compiled to SPIR-V, MSL or HLSL cs_5_0.
 //!
 //! A kernel is a Splash object with a `main: fn() { ... }` body:
 //!
@@ -18,11 +18,11 @@
 //!
 //! Variants are prototypes: `Scale{workgroup_size: 128}` compiles the same
 //! body with another constant. `workgroup_size_y` / `workgroup_size_z`
-//! default to 1. Buffers are reached by device address, so the host binds a
-//! kernel only through its push constants (`ComputeLayout`).
+//! default to 1. `ComputeLayout` describes the common parameter byte block
+//! and every target resource binding; no backend infers offsets from source.
 
 pub use makepad_shader::shader_ir_compute::*;
-use makepad_shader::shader_ir::CooperativeMatrix;
+use makepad_shader::shader_ir::{CooperativeMatrix, FuncId, IrGlobalKind, IrModule, IrTy};
 use crate::{
     shader::{ShaderMode, ShaderType},
     shader_lower::IrFnCompiler,
@@ -32,40 +32,73 @@ use crate::{
     vm::ScriptVm,
 };
 use makepad_live_id::{id, LiveId};
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 /// `compile_compute_kernel` as an op (makepad run): the result stays in this crate, JIT code
 /// reads it through `view` and builds its own `CompiledKernel` (`CompiledKernelView::to_kernel`).
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 pub struct CompiledKernelResult {
     result: Result<CompiledKernel, String>,
 }
 
-#[relax_api]
-pub fn compile_compute_kernel_result(vm: &mut ScriptVm, kernel: ScriptObject) -> CompiledKernelResult {
-    CompiledKernelResult { result: compile_compute_kernel(vm, kernel) }
+#[relax_api(run)]
+pub fn compile_compute_kernel_result(vm: &mut ScriptVm, kernel: ScriptObject, target: ComputeTarget) -> CompiledKernelResult {
+    CompiledKernelResult { result: compile_compute_kernel(vm, kernel, target) }
 }
 
-#[relax_api]
 impl CompiledKernelResult {
-    /// The kernel's SPIR-V and layout as plain data, or the error.
-    #[relax_api]
+    /// A result compiled on this side ([`compile_compute_ir`]), for JIT code to `view`.
+    pub fn new(result: Result<CompiledKernel, String>) -> CompiledKernelResult {
+        CompiledKernelResult { result }
+    }
+}
+#[relax_api(run)]
+impl CompiledKernelResult {
+    /// Target code and complete binding/layout reflection as plain data, or the error.
+    #[relax_api(run)]
     pub fn view(&self) -> CompiledKernelView<'_> {
         match &self.result {
-            Ok(k) => CompiledKernelView { error: None, spirv: &k.spirv, slots: &k.layout.slots, cooperative_matrices: &k.layout.cooperative_matrices,
-                push_size: k.layout.push_size, workgroup: k.layout.workgroup, shared_bytes: k.layout.shared_bytes },
+            Ok(k) => CompiledKernelView {
+                error: None,
+                target: k.layout.target,
+                spirv: k.code.as_spirv().unwrap_or(&[]),
+                text: k.code.as_text().unwrap_or(""),
+                buffers: &k.layout.buffers,
+                storage_textures: &k.layout.storage_textures,
+                textures: &k.layout.textures,
+                samplers: &k.layout.samplers,
+                param_binding: k.layout.param_binding,
+                param_binding_size: k.layout.param_binding_size,
+                group_count_offset: k.layout.group_count_offset,
+                precise_math: k.layout.precise_math,
+                slots: &k.layout.slots,
+                cooperative_matrices: &k.layout.cooperative_matrices,
+                push_size: k.layout.push_size,
+                workgroup: k.layout.workgroup,
+                shared_bytes: k.layout.shared_bytes,
+            },
             Err(e) => CompiledKernelView { error: Some(e), ..Default::default() },
         }
     }
 }
 
 /// [`CompiledKernelResult::view`].
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct CompiledKernelView<'a> {
     pub error: Option<&'a str>,
     pub spirv: &'a [u32],
+    pub target: ComputeTarget,
+    pub text: &'a str,
+    pub buffers: &'a [ComputeBufferBinding],
+    pub storage_textures: &'a [StorageTextureBinding],
+    pub textures: &'a [SampledTextureBinding],
+    pub samplers: &'a [ComputeSampler],
+    pub param_binding: Option<u32>,
+    pub param_binding_size: u32,
+    pub group_count_offset: Option<u32>,
+    pub precise_math: bool,
     pub slots: &'a [ComputeSlot],
     pub cooperative_matrices: &'a [CooperativeMatrix],
     pub push_size: u32,
@@ -79,17 +112,53 @@ impl CompiledKernelView<'_> {
         if let Some(error) = self.error {
             return Err(error.to_string());
         }
-        Ok(CompiledKernel { spirv: self.spirv.to_vec(), layout: ComputeLayout { slots: self.slots.to_vec(), push_size: self.push_size,
-            workgroup: self.workgroup, shared_bytes: self.shared_bytes, cooperative_matrices: self.cooperative_matrices.to_vec() } })
+        Ok(CompiledKernel {
+            code: match self.target {
+                ComputeTarget::Spirv => KernelCode::Spirv(self.spirv.to_vec()),
+                ComputeTarget::Msl => KernelCode::Msl(self.text.into()),
+                ComputeTarget::Hlsl => KernelCode::Hlsl(self.text.into()),
+            },
+            layout: ComputeLayout {
+                target: self.target,
+                buffers: self.buffers.to_vec(),
+                storage_textures: self.storage_textures.to_vec(),
+                textures: self.textures.to_vec(),
+                samplers: self.samplers.to_vec(),
+                param_binding: self.param_binding,
+                param_binding_size: self.param_binding_size,
+                group_count_offset: self.group_count_offset,
+                precise_math: self.precise_math,
+                slots: self.slots.to_vec(),
+                push_size: self.push_size,
+                workgroup: self.workgroup,
+                shared_bytes: self.shared_bytes,
+                cooperative_matrices: self.cooperative_matrices.to_vec(),
+            },
+        })
     }
 }
 
-/// A compiled kernel: its SPIR-V (entry point `kernel_main`) and the
-/// push-constant layout its host fills.
+/// A compiled kernel, entry point `kernel_main`, and its complete host ABI.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel {
-    pub spirv: Vec<u32>,
+    pub code: KernelCode,
     pub layout: ComputeLayout,
+}
+
+#[derive(Clone, Debug)]
+pub enum KernelCode {
+    Spirv(Vec<u32>),
+    Msl(String),
+    Hlsl(String),
+}
+
+impl KernelCode {
+    pub fn as_spirv(&self) -> Option<&[u32]> {
+        if let Self::Spirv(words) = self { Some(words) } else { None }
+    }
+    pub fn as_text(&self) -> Option<&str> {
+        match self { Self::Msl(text) | Self::Hlsl(text) => Some(text), _ => None }
+    }
 }
 
 fn size_field(vm: &ScriptVm, kernel: ScriptObject, name: LiveId) -> Result<u32, String> {
@@ -103,8 +172,21 @@ fn size_field(vm: &ScriptVm, kernel: ScriptObject, name: LiveId) -> Result<u32, 
     }
 }
 
-/// Compiles `kernel` (an object with a `main` fn) to SPIR-V for Vulkan.
-pub fn compile_compute_kernel(vm: &mut ScriptVm, kernel: ScriptObject) -> Result<CompiledKernel, String> {
+/// The samplers a kernel's texture samples use, in `_s<i>` order.
+fn compute_samplers(samplers: &[makepad_shader::shader_output::ShaderSampler]) -> Result<Vec<ComputeSampler>, String> {
+    use makepad_shader::shader_output::{SamplerAddress, SamplerCoord, SamplerFilter};
+    samplers.iter().map(|s| {
+        if s.compare || s.is_video || s.coord != SamplerCoord::Normalized {
+            return Err("a kernel samples textures with plain samplers only (no depth compare, video or pixel coordinates)".to_string());
+        }
+        let filter = match s.filter { SamplerFilter::Nearest => 0, SamplerFilter::Linear => 1 };
+        let address = match s.address { SamplerAddress::Repeat => 0, SamplerAddress::ClampToEdge => 1, SamplerAddress::ClampToZero => 2, SamplerAddress::MirroredRepeat => 3 };
+        Ok(ComputeSampler { filter, address })
+    }).collect()
+}
+
+/// Compiles `kernel` (an object with a `main` fn) to the explicit target.
+pub fn compile_compute_kernel(vm: &mut ScriptVm, kernel: ScriptObject, target: ComputeTarget) -> Result<CompiledKernel, String> {
     let workgroup = [
         size_field(vm, kernel, id!(workgroup_size))?,
         size_field(vm, kernel, id!(workgroup_size_y))?,
@@ -125,10 +207,40 @@ pub fn compile_compute_kernel(vm: &mut ScriptVm, kernel: ScriptObject) -> Result
     }
     let main = main.ok_or("the kernel's main fn did not compile")?;
     output.compiled.ir.refresh_struct_names(&vm.bx.heap);
+    output.validate_shader_identifiers(&vm.bx.heap)?;
     let ir = &mut output.compiled.ir;
     ir.workgroup = workgroup;
+    ir.precise = vm.bx.heap.value(kernel, id!(precise_math).into(), NoTrap).as_bool().unwrap_or(false);
+    let samplers = compute_samplers(&output.samplers)?;
+    compile_compute_ir_sampled(&mut output.compiled.ir, main, target, samplers)
+}
+
+/// Compiles a kernel already in shader IR (`main`: its body, no params, void; the module's
+/// workgroup and precision set) to the explicit target.
+pub fn compile_compute_ir(ir: &mut IrModule, main: FuncId, target: ComputeTarget) -> Result<CompiledKernel, String> {
+    compile_compute_ir_sampled(ir, main, target, Vec::new())
+}
+
+/// [`compile_compute_ir`] for a kernel whose texture samples use `samplers` (`_s<i>` order).
+fn compile_compute_ir_sampled(ir: &mut IrModule, main: FuncId, target: ComputeTarget, samplers: Vec<ComputeSampler>) -> Result<CompiledKernel, String> {
     let entry = build_compute_entry(ir, main);
-    let layout = compute_layout(ir)?;
-    let spirv = makepad_shader::shader_ir_spirv::ir_to_spirv(ir, entry, false)?;
-    Ok(CompiledKernel { spirv, layout })
+    if target == ComputeTarget::Spirv {
+        // SPIR-V binds the samples' samplers as globals (the text targets name `_s<i>` in the text)
+        let ty = ir.ty(IrTy::Sampler(false));
+        for i in 0..samplers.len() as u32 { ir.global(IrGlobalKind::Sampler(i), LiveId(i as u64), ty); }
+    }
+    let mut layout = compute_target_layout(ir, target)?;
+    layout.samplers = samplers;
+    if target == ComputeTarget::Hlsl {
+        let read = layout.buffers.iter().filter(|b| !b.writable).count() + layout.textures.len();
+        if read > 128 { return Err(format!("D3D11 has 128 shader-resource slots; the kernel reads {read} buffers and textures")); }
+        if layout.samplers.len() > 16 { return Err(format!("D3D11 has 16 sampler slots; the kernel samples with {}", layout.samplers.len())); }
+    }
+    makepad_shader::shader_ir_precise::lower_precise(ir, target != ComputeTarget::Msl);
+    let code = match target {
+        ComputeTarget::Spirv => KernelCode::Spirv(makepad_shader::shader_ir_spirv::ir_to_spirv(ir, entry, false)?),
+        ComputeTarget::Msl => KernelCode::Msl(makepad_shader::shader_ir_compute_text::compute_text(ir, entry, &layout)?),
+        ComputeTarget::Hlsl => KernelCode::Hlsl(makepad_shader::shader_ir_compute_text::compute_text(ir, entry, &layout)?),
+    };
+    Ok(CompiledKernel { code, layout })
 }

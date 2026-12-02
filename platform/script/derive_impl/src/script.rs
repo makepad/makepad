@@ -15,7 +15,7 @@ pub fn script_mod_impl(input: TokenStream) -> TokenStream {
     tb.add("#[inline(never)] pub fn script_mod(vm:&mut ScriptVm)->ScriptValue{");
     tb.add("    vm.census_begin(module_path!());");
     tb.add("    let sb=").stream(Some(ts)).add(";");
-    tb.add("    let value=vm.eval(sb);");
+    tb.add("    let value=vm.eval_script_mod(sb);");
     tb.add("    vm.census_end();");
     tb.add("    value");
     tb.add("}");
@@ -75,7 +75,7 @@ pub fn script_impl(input: TokenStream) -> TokenStream {
 
         // One non-generic constructor call, not a struct literal: under `makepad run` ScriptMod
         // is laid out by rustc inside the loader (loader-core.md section 8).
-        tb.add("ScriptMod::from_parts(");
+        tb.add("{ ScriptMod!(env!(").string("CARGO_MANIFEST_DIR").add(")); ScriptMod::from_parts(");
         tb.add("env!(").string("CARGO_MANIFEST_DIR").add("),");
         tb.ident_with_span("module_path", span).add("!(),");
         tb.ident_with_span("file", span).add("!(),");
@@ -94,7 +94,7 @@ pub fn script_impl(input: TokenStream) -> TokenStream {
             tb.add("{").stream(Some(value.clone())).add("}.script_to_value(vm),");
         }
         tb.add("]");
-        tb.add(")");
+        tb.add(")}");
     } else {
         tb.add("ScriptMod::default()");
     }

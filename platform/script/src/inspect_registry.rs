@@ -7,7 +7,9 @@
 use crate::heap::ScriptHeap;
 use crate::vm::ScriptVmBase;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use relax_api::relax_api;
+use relax_api::sync::Mutex;
+use std::sync::Arc;
 
 struct Entry {
     id: u32,
@@ -73,6 +75,10 @@ fn now_ms() -> u64 {
 }
 
 fn note_diag(e: &Entry, kind: &'static str, at: Option<(&str, u32)>, text: &str) {
+    relax_api::process_heap(|| note_diag_here(e, kind, at, text))
+}
+
+fn note_diag_here(e: &Entry, kind: &'static str, at: Option<(&str, u32)>, text: &str) {
     let Ok(mut d) = e.diags.lock() else { return };
     let (file, line) = at.unwrap_or(("", 0));
     let t = now_ms();
@@ -89,10 +95,63 @@ fn note_diag(e: &Entry, kind: &'static str, at: Option<(&str, u32)>, text: &str)
 
 static REGISTRY: Mutex<Vec<Arc<Entry>>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// (`crate::end_run`) The entries name VMs in the ended run's heap, which never dropped.
+pub(crate) fn end_run() {
+    let entries = std::mem::take(&mut *REGISTRY.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(entries);
+    EVALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// (`crate::end_domain`) The entries of the VMs in a heap that goes.
+pub(crate) fn end_domain(heap: std::ops::Range<usize>) {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !heap.contains(&e.base));
+    EVALS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !heap.contains(&e.1));
+}
 static ERROR_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// set by the host that reads the registry (makepad inspect, through `set_error_hook`): until then
 /// the hooks cost one relaxed load (a native build never pays more)
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// this thread runs an evaluation whose errors are its answer ([`unreported`])
+    static UNREPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with the errors of the evaluations this thread runs in it kept out of the registry and
+/// the error hook: an evaluation whose errors are its answer (a file read only to say why it does
+/// not read) is no run's error. Its capture still gets them.
+pub fn unreported<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            set_unreported(self.0);
+        }
+    }
+    let _back = Back(set_unreported(true));
+    f()
+}
+
+/// Sets whether this thread's evaluations are unreported ([`unreported`]) and gives what it was.
+/// This and [`is_unreported`] are ops, so under `makepad run` the flag is always the loader's
+/// thread-local, whichever side sets or reads it. [`unreported`] is generic and compiles from
+/// source there, and the VM's ops file their errors in the loader. A thread-local that either
+/// side touched itself would be that side's own copy: thread-locals are never shared across the
+/// boundary.
+#[relax_api(run)]
+pub fn set_unreported(on: bool) -> bool {
+    UNREPORTED.with(|u| u.replace(on))
+}
+
+/// Whether this thread's evaluations are unreported ([`set_unreported`]).
+#[relax_api(run)]
+pub fn is_unreported() -> bool {
+    UNREPORTED.with(|u| u.get())
+}
+
+fn reported() -> bool {
+    ENABLED.load(Relaxed) && !is_unreported()
+}
 
 /// Live counts (allocated slots) and the retained slot bytes of the object, string and array
 /// tables: slots * size_of the table element (heap-owned buffers inside elements not counted).
@@ -120,7 +179,12 @@ fn find(addr: usize, by_heap: bool) -> Option<Arc<Entry>> {
 }
 
 /// Register a VM base (its address must be stable: it is boxed). A second call is a no-op.
+#[relax_api]
 pub fn register(base: *const ScriptVmBase, label: &'static str) {
+    relax_api::process_heap(|| register_here(base, label))
+}
+
+fn register_here(base: *const ScriptVmBase, label: &'static str) {
     let Ok(mut reg) = REGISTRY.lock() else { return };
     if reg.iter().any(|e| e.base == base as usize) {
         return;
@@ -147,6 +211,7 @@ pub fn register(base: *const ScriptVmBase, label: &'static str) {
     reg.push(Arc::new(e));
 }
 
+#[relax_api]
 pub fn unregister(base: *const ScriptVmBase) {
     if !ENABLED.load(Relaxed) {
         return;
@@ -191,7 +256,7 @@ pub(crate) fn gc_done(heap: &ScriptHeap, ns: u64) {
 
 /// An error was drained on this VM; `line` formats it only when a hook is set.
 pub(crate) fn error(base: &ScriptVmBase, line: impl FnOnce() -> String) {
-    if !ENABLED.load(Relaxed) {
+    if !reported() {
         return;
     }
     let text = line();
@@ -209,7 +274,7 @@ pub(crate) fn error(base: &ScriptVmBase, line: impl FnOnce() -> String) {
 /// A host diagnostic at script site `at` (vm_ctl ERR_PUSH_DIAGNOSTIC / _ERROR): counted on every call, the
 /// error hook (the `scripterr` event) only at a site's `first` report.
 pub(crate) fn diagnostic(base: &ScriptVmBase, at: Option<(&str, u32)>, text: &str, first: bool) {
-    if !ENABLED.load(Relaxed) {
+    if !reported() {
         return;
     }
     let addr = base as *const ScriptVmBase as usize;
@@ -236,6 +301,7 @@ pub(crate) fn diagnostic(base: &ScriptVmBase, at: Option<(&str, u32)>, text: &st
 }
 
 /// `script errors [vm=V<n>]`: every VM's error sites, the most frequent first, one JSON line each.
+#[relax_api::relax_api(loader = "the loader's inspector reads the VMs' error sites: JIT code has no use for it")]
 pub fn script_errors(vm: Option<u32>) -> Vec<String> {
     let list: Vec<Arc<Entry>> = match REGISTRY.lock() {
         Ok(r) => r.iter().filter(|e| vm.map_or(true, |v| v == e.id)).cloned().collect(),
@@ -269,6 +335,7 @@ pub fn script_errors(vm: Option<u32>) -> Vec<String> {
 
 /// Every uncaught error that is reported or captured is passed to `f` as one formatted line.
 /// Setting it also switches the registry on.
+#[relax_api::relax_api(loader = "the loader's inspect hook of script errors: JIT code has no use for it")]
 pub fn set_error_hook(f: fn(&str)) {
     ERROR_HOOK.store(f as usize, Relaxed);
     ENABLED.store(true, Relaxed);
@@ -293,6 +360,7 @@ pub(crate) fn json_str(s: &str) -> String {
 }
 
 /// One compact JSON object per live VM (atomics only; safe from any thread).
+#[relax_api::relax_api(loader = "the loader's inspector lists the VMs: JIT code has no use for it")]
 pub fn summaries() -> Vec<String> {
     let list: Vec<Arc<Entry>> = match REGISTRY.lock() {
         Ok(r) => r.clone(),
@@ -356,7 +424,7 @@ pub(crate) fn eval_guard(base: &ScriptVmBase) -> EvalGuard {
                     e.1 = base as *const ScriptVmBase as usize;
                     e.2 += 1;
                 }
-                None => v.push((key, base as *const ScriptVmBase as usize, 1)),
+                None => relax_api::process_heap(|| v.push((key, base as *const ScriptVmBase as usize, 1))),
             }
         }
     }
@@ -386,6 +454,7 @@ impl Drop for EvalGuard {
 /// Only valid while that thread is stopped (parked at a panic or breakpoint, or paused): it
 /// reads the VM's call frames and code bodies without any lock. The caller guarantees the
 /// stop. Any panic while reading (a body borrowed mid-edit) gives None.
+#[relax_api::relax_api(loader = "the loader's inspector reads a stopped VM's stack: JIT code has no use for it")]
 pub fn script_stack(thread: u64, max: usize) -> Option<Vec<String>> {
     let base = EVALS.lock().ok()?.iter().find(|e| e.0 == thread)?.1;
     if find(base, false).is_none() {
@@ -400,8 +469,8 @@ pub fn script_stack(thread: u64, max: usize) -> Option<Vec<String>> {
             if ips.len() >= max {
                 break;
             }
-            if let Some(ip) = frame.return_ip {
-                ips.push(crate::value::ScriptIp { body: ip.body, index: ip.index.saturating_sub(1) });
+            if let Some(ip) = frame.call_site() {
+                ips.push(ip);
             }
         }
         ips.iter()
@@ -427,6 +496,7 @@ pub fn script_stack(thread: u64, max: usize) -> Option<Vec<String>> {
 
 /// The names of the modules of VM `vm_id` (the number of its "V<n>" label). Same caveat as
 /// [`script_stack`]: only while the VM is stopped or idle; empty when unknown.
+#[relax_api::relax_api(loader = "the loader's inspector reads a stopped VM's modules: JIT code has no use for it")]
 pub fn modules(vm_id: u32) -> Vec<String> {
     let heap = match REGISTRY.lock() {
         Ok(r) => match r.iter().find(|e| e.id == vm_id) {

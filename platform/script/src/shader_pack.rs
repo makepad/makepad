@@ -49,17 +49,17 @@
 //! object (its methods, then scope lookups), which needs only heap lookups.
 //! Where recording finds no such path, or the running heap no longer has
 //! it, the value recorded with the shader is used.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::{heap::ScriptHeap, pod::*, shader::*, tokenizer::ScriptTokenTag, value::*, shader_reflection::*, *};
 use makepad_live_id::*;
 use std::collections::{HashMap, HashSet};
 /// Bumped whenever the key's recipe or the pack's layout changes; a pack of
 /// another version is refused.
-const SHADER_PACK_VERSION: u32 = 3;
+const SHADER_PACK_VERSION: u32 = 5;
 const SHADER_PACK_MAGIC: &[u8; 4] = b"MPSP";
 
 /// One draw shader of a pack: its GLSL ES 3.0 code and reflection.
-#[relax_api(handle, eq)]
+#[relax_api(handle, eq, clone, run)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShaderPackEntry {
     /// [`shader_pack_key`] of the shader objects it serves.
@@ -73,6 +73,7 @@ pub struct ShaderPackEntry {
     /// The io in the compiler's order.
     pub io: Vec<PackIo>,
     pub samplers: Vec<ShaderSampler>,
+    pub glsl_texture_bindings: Vec<DrawShaderDescGlslTexture>,
     /// In io order.
     pub scope_uniforms: Vec<PackScopeUniform>,
     pub table_consts: Vec<PackTableConst>,
@@ -92,8 +93,6 @@ pub struct PackIo {
     pub buffer_index: Option<u32>,
     /// Uniform buffers: the block name the code declares.
     pub block_name: String,
-    /// Textures: the sampler the code samples it with.
-    pub sampler: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +111,8 @@ pub enum PackIoKind {
     ScopeUniform,
     /// The fragment depth output and its conservative mode (`FRAG_DEPTH_*`).
     FragmentDepth(u8),
+    /// The fragment's own position (`fragment_position()`).
+    FragmentPosition,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -550,7 +551,7 @@ fn shader_key_walk<'a>(bx: &'a ScriptVmBase, io_self: ScriptObject, const_table:
 /// The key a draw shader object's pack entry is found by: the same in
 /// every process, on every target, in any load order (see the module
 /// docs for what it covers).
-#[relax_api]
+#[relax_api(run)]
 pub fn shader_pack_key(vm: &ScriptVm, io_self: ScriptObject, const_table: bool) -> u64 {
     shader_key_walk(&vm.bx, io_self, const_table).h.0
 }
@@ -558,12 +559,12 @@ pub fn shader_pack_key(vm: &ScriptVm, io_self: ScriptObject, const_table: bool) 
 // ---------------------------------------------------------------------------
 // Entry <-> reflection.
 
-#[relax_api]
+#[relax_api(run)]
 impl ShaderPackEntry {
     /// The reflection of this shader for the shader object `io_self` of
     /// this heap (its scope uniforms are found again from it), for
     /// `CxDrawShaderMapping::from_desc`.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn to_desc(&self, heap: &ScriptHeap, io_self: ScriptObject) -> DrawShaderDesc {
         let tys: Vec<ScriptPodTy> = (0..self.pod_types.len()).map(|i| pod_from_pack(&self.pod_types, i as u32)).collect();
         let io = self
@@ -585,6 +586,7 @@ impl ShaderPackEntry {
                     PackIoKind::DynInstance => ShaderIoKind::dyn_instance(),
                     PackIoKind::ScopeUniform => ShaderIoKind::scope_uniform(),
                     PackIoKind::FragmentDepth(m) => ShaderIoKind::FragmentDepth(m),
+                    PackIoKind::FragmentPosition => ShaderIoKind::FragmentPosition,
                 };
                 // A custom uniform buffer keeps the heap's pod type: the one
                 // its marker on the shader object names.
@@ -607,7 +609,6 @@ impl ShaderPackEntry {
                     pod_type,
                     buffer_index: io.buffer_index.map(|i| i as usize),
                     block_name: io.block_name.as_str().into(),
-                    sampler: io.sampler as usize,
                 }
             })
             .collect();
@@ -633,6 +634,7 @@ impl ShaderPackEntry {
         DrawShaderDesc {
             io,
             samplers: self.samplers.clone(),
+            glsl_texture_bindings: self.glsl_texture_bindings.clone(),
             scope_uniforms,
             table_consts: self
                 .table_consts
@@ -646,6 +648,7 @@ impl ShaderPackEntry {
                 bindings
             },
             uses_time: self.uses_time,
+            return_facts: Box::default(),
         }
     }
 }
@@ -777,6 +780,7 @@ pub(crate) fn pack_entry_from_desc(
             crate::shader_output::ShaderIoKindTag::DynInstance => PackIoKind::DynInstance,
             crate::shader_output::ShaderIoKindTag::ScopeUniform => PackIoKind::ScopeUniform,
             crate::shader_output::ShaderIoKindTag::FragmentDepth => PackIoKind::FragmentDepth(d.kind.fragment_depth().unwrap()),
+            crate::shader_output::ShaderIoKindTag::FragmentPosition => PackIoKind::FragmentPosition,
             crate::shader_output::ShaderIoKindTag::Workgroup => return Err(format!("io `{}` is a compute kernel's workgroup array; draw packs have none", d.name)),
         };
         io.push(PackIo {
@@ -785,7 +789,6 @@ pub(crate) fn pack_entry_from_desc(
             ty,
             buffer_index: d.buffer_index.map(|i| i as u32),
             block_name: d.block_name.to_string(),
-            sampler: d.sampler as u32,
         });
     }
     let mut paths = ScopePaths::new(&vm.bx, io_self, fns);
@@ -821,6 +824,7 @@ pub(crate) fn pack_entry_from_desc(
         pod_types,
         io,
         samplers: desc.samplers.clone(),
+        glsl_texture_bindings: desc.glsl_texture_bindings.clone(),
         scope_uniforms,
         table_consts: desc
             .table_consts
@@ -1095,12 +1099,12 @@ impl PackWriter {
                     self.u8(12);
                     self.u8(m);
                 }
+                PackIoKind::FragmentPosition => self.u8(13),
             }
             self.u64(io.name);
             self.u32(io.ty);
             self.opt(io.buffer_index);
             self.str(&io.block_name);
-            self.u32(io.sampler);
         }
         self.len(e.samplers.len());
         for s in &e.samplers {
@@ -1109,6 +1113,14 @@ impl PackWriter {
             self.u8(code_of(&COORDS, &s.coord));
             self.u8(s.is_video as u8);
             self.u8(s.compare as u8);
+            self.u8(s.anisotropy);
+        }
+        self.len(e.glsl_texture_bindings.len());
+        for b in &e.glsl_texture_bindings {
+            self.str(&b.uniform_name);
+            self.u32(b.texture_slot);
+            self.u32(b.sampler_index);
+            self.u8(b.stages);
         }
         self.len(e.scope_uniforms.len());
         for su in &e.scope_uniforms {
@@ -1152,6 +1164,17 @@ impl PackWriter {
 
 /// Entries as pack bytes.
 pub fn write_shader_pack(entries: &[ShaderPackEntry]) -> Vec<u8> {
+    shader_pack_bytes(entries).0
+}
+
+/// Entries as pack bytes, written by this crate's build (an op: JIT-compiled code reads no
+/// entry's reflection itself).
+#[relax_api(run)]
+pub fn shader_pack_bytes(entries: &[ShaderPackEntry]) -> ShaderPackBytes {
+    ShaderPackBytes(write_pack(entries))
+}
+
+fn write_pack(entries: &[ShaderPackEntry]) -> Vec<u8> {
     fn string<'a>(s: &'a str, strings: &mut Vec<&'a str>) -> u32 {
         match strings.iter().position(|t| *t == s) {
             Some(i) => i as u32,
@@ -1187,8 +1210,17 @@ pub fn write_shader_pack(entries: &[ShaderPackEntry]) -> Vec<u8> {
     w.out
 }
 
-/// The entries of pack bytes, in pack order.
+/// The entries of pack bytes, in pack order: read by this crate's build (`inspect_shader_pack`; JIT-
+/// compiled code builds no entry itself), each a clone of the inspected one.
 pub fn read_shader_pack(bytes: &[u8]) -> Result<Vec<ShaderPackEntry>, String> {
+    let contents = inspect_shader_pack(bytes);
+    match contents.error() {
+        Some(error) => Err(error.to_owned()),
+        None => Ok(contents.view().entries.to_vec()),
+    }
+}
+
+fn read_pack(bytes: &[u8]) -> Result<Vec<ShaderPackEntry>, String> {
     let strings = read_strings(bytes)?;
     let mut entries = Vec::new();
     for (key, offset) in read_index(bytes)? {
@@ -1300,6 +1332,7 @@ impl<'a> PackReader<'a> {
                 10 => PackIoKind::DynInstance,
                 11 => PackIoKind::ScopeUniform,
                 12 => PackIoKind::FragmentDepth(self.u8()?),
+                13 => PackIoKind::FragmentPosition,
                 _ => return Err("a shader pack holds an unknown io kind".into()),
             };
             io.push(PackIo {
@@ -1308,7 +1341,6 @@ impl<'a> PackReader<'a> {
                 ty: self.u32()?,
                 buffer_index: self.opt()?,
                 block_name: self.str()?.to_string(),
-                sampler: self.u32()?,
             });
         }
         let n = self.len()?;
@@ -1320,7 +1352,24 @@ impl<'a> PackReader<'a> {
                 coord: self.code(&COORDS)?,
                 is_video: self.u8()? != 0,
                 compare: self.u8()? != 0,
+                anisotropy: self.u8()?,
             });
+        }
+        let n = self.len()?;
+        let texture_slots = io.iter().filter(|row| matches!(row.kind, PackIoKind::Texture(_))).count();
+        let mut glsl_texture_bindings = Vec::new();
+        for _ in 0..n {
+            let binding = DrawShaderDescGlslTexture {
+                uniform_name: self.str()?.into(),
+                texture_slot: self.u32()?,
+                sampler_index: self.u32()?,
+                stages: self.u8()?,
+            };
+            if binding.texture_slot as usize >= texture_slots || binding.sampler_index as usize >= samplers.len()
+                || !(1..=3).contains(&binding.stages) {
+                return Err("invalid GLSL texture binding in shader pack".into());
+            }
+            glsl_texture_bindings.push(binding);
         }
         let n = self.len()?;
         let mut scope_uniforms = Vec::with_capacity(n.min(1024));
@@ -1366,6 +1415,7 @@ impl<'a> PackReader<'a> {
             pod_types,
             io,
             samplers,
+            glsl_texture_bindings,
             scope_uniforms,
             table_consts,
             uniform_buffer_bindings,
@@ -1416,16 +1466,16 @@ fn read_index(bytes: &[u8]) -> Result<Vec<(u64, usize)>, String> {
 }
 
 
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 #[derive(Default)]
 pub struct ShaderPackBytes(Vec<u8>);
-#[relax_api]
+#[relax_api(run)]
 impl ShaderPackBytes { pub fn bytes(&self) -> &[u8] { &self.0 } }
 
 pub struct ShaderPackLookup(Option<ShaderPackEntry>);
 impl ShaderPackLookup { pub fn entry(&self) -> Option<&ShaderPackEntry> { self.0.as_ref() } }
 
-#[relax_api(handle, default)]
+#[relax_api(handle, default, run)]
 #[derive(Default)]
 pub struct ShaderPacks {
     packs: Vec<Vec<u8>>,
@@ -1436,7 +1486,7 @@ pub struct ShaderPacks {
     recorder: Option<ShaderPackRecorder>,
 }
 /// What ShaderPacks::view answers.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ShaderPacksView<'a> {
     pub error: &'a str,
@@ -1448,11 +1498,11 @@ pub struct ShaderPacksView<'a> {
 pub const SHADER_PACKS_INSTALL: u32 = 0;
 pub const SHADER_PACKS_RECORD_ENABLED: u32 = 1;
 
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ShaderPacks {
     pub fn new() -> Self { Self::default() }
     pub fn is_empty(&self) -> bool { self.index.is_empty() }
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self) -> ShaderPacksView<'_> {
         #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
         let recording = self.recorder.is_some();
@@ -1474,7 +1524,7 @@ impl ShaderPacks {
     pub fn record_enabled(&mut self, on: bool) { self.control(SHADER_PACKS_RECORD_ENABLED, &[], on); }
     /// Changes the packs by `mode`: SHADER_PACKS_INSTALL adds the pack `bytes` (false: it does not
     /// read, see `view().error`); SHADER_PACKS_RECORD_ENABLED turns recording `on` or off.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn control(&mut self, mode: u32, bytes: &[u8], on: bool) -> bool {
         if mode == SHADER_PACKS_RECORD_ENABLED {
             #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
@@ -1509,16 +1559,16 @@ impl ShaderPacks {
         ShaderPackLookup(entry)
     }
     #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn take_recording(&mut self) -> ShaderPackBytes {
         let entries = match &mut self.recorder {
             Some(recorder) => { recorder.keys.clear(); std::mem::take(&mut recorder.entries) }
             None => Vec::new(),
         };
-        ShaderPackBytes(write_shader_pack(&entries))
+        ShaderPackBytes(write_pack(&entries))
     }
     #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn record(&mut self, vm: &mut ScriptVm, shader: ScriptObject) {
         self.error.clear();
         let Some(recorder) = self.recorder.as_mut() else { return; };
@@ -1542,10 +1592,10 @@ struct ShaderPackRecorder {
     entries: Vec<ShaderPackEntry>, keys: HashSet<u64>, objects: HashSet<(usize, ScriptObject)>, epoch: u64,
 }
 
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 pub struct ShaderPackRecord(Result<ShaderPackEntry, String>);
 /// What ShaderPackRecord::view answers: the entry, or the error.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ShaderPackRecordView<'a> {
     pub entry: *const ShaderPackEntry,
@@ -1553,9 +1603,9 @@ pub struct ShaderPackRecordView<'a> {
     pub failed: bool,
 }
 
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ShaderPackRecord {
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self) -> ShaderPackRecordView<'_> {
         match &self.0 {
             Ok(entry) => ShaderPackRecordView { entry, error: "", failed: false },
@@ -1569,13 +1619,13 @@ impl ShaderPackRecord {
     }
     #[inline]
     pub fn error(&self) -> Option<&str> { let v = self.view(); v.failed.then_some(v.error) }
-    #[relax_api]
+    #[relax_api(run)]
     pub fn bytes(&self) -> ShaderPackBytes {
-        ShaderPackBytes(match self.0.as_ref().ok() { Some(entry) => write_shader_pack(std::slice::from_ref(entry)), None => Vec::new() })
+        ShaderPackBytes(match self.0.as_ref().ok() { Some(entry) => write_pack(std::slice::from_ref(entry)), None => Vec::new() })
     }
 }
 #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
-#[relax_api]
+#[relax_api(run)]
 pub fn record_shader(vm: &mut ScriptVm, shader: ScriptObject) -> ShaderPackRecord {
     let walk = shader_key_walk(&vm.bx, shader, false);
     let key = walk.h.0;
@@ -1598,7 +1648,7 @@ fn record_shader_with_key(vm: &mut ScriptVm, shader: ScriptObject, key: u64, mut
     ShaderPackRecord(pack_entry_from_desc(vm, shader, key, name, src.vertex().to_owned(), src.fragment().to_owned(), &desc, &fns))
 }
 /// What ShaderPackEntry::view answers.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ShaderPackEntryView<'a> {
     pub key: u64,
@@ -1606,9 +1656,9 @@ pub struct ShaderPackEntryView<'a> {
     pub vertex: &'a str,
     pub fragment: &'a str,
 }
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ShaderPackEntry {
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self) -> ShaderPackEntryView<'_> {
         ShaderPackEntryView { key: self.key, name: &self.name, vertex: &self.vertex, fragment: &self.fragment }
     }
@@ -1622,19 +1672,19 @@ impl ShaderPackEntry {
     pub fn fragment(&self) -> &str { self.view().fragment }
 }
 
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 pub struct ShaderPackContents(Result<Vec<ShaderPackEntry>, String>);
 /// What ShaderPackContents::view answers.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ShaderPackContentsView<'a> {
     pub entries: &'a [ShaderPackEntry],
     pub error: &'a str,
     pub failed: bool,
 }
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ShaderPackContents {
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self) -> ShaderPackContentsView<'_> {
         match &self.0 {
             Ok(entries) => ShaderPackContentsView { entries, error: "", failed: false },
@@ -1648,8 +1698,47 @@ impl ShaderPackContents {
     #[inline]
     pub fn error(&self) -> Option<&str> { let v = self.view(); v.failed.then_some(v.error) }
 }
-#[relax_api]
-pub fn inspect_shader_pack(bytes: &[u8]) -> ShaderPackContents { ShaderPackContents(read_shader_pack(bytes)) }
+#[relax_api(run)]
+pub fn inspect_shader_pack(bytes: &[u8]) -> ShaderPackContents { ShaderPackContents(read_pack(bytes)) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_shader::shader_output::{GLSL_STAGE_FRAGMENT, GLSL_STAGE_VERTEX};
+
+    #[test]
+    fn shader_pack_v5_round_trips_glsl_texture_bindings() {
+        let repeat = ShaderSampler { address: SamplerAddress::Repeat, ..ShaderSampler::default() };
+        let entry = ShaderPackEntry {
+            key: 1,
+            name: "two_samplers".into(),
+            vertex: "uniform sampler2D tex_img; void main() { gl_Position = textureLod(tex_img, vec2(0.5), 0.0); }".into(),
+            fragment: "uniform sampler2D tex_img, mp_s1_img; out vec4 color; void main() { color = texture(tex_img, vec2(0.5)) + texture(mp_s1_img, vec2(0.5)); }".into(),
+            pod_types: vec![PackPodType { name: 0, kind: PackPodKind::Void }],
+            io: vec![PackIo {
+                kind: PackIoKind::Texture(TextureType::Texture2d), name: id!(img).0, ty: 0,
+                buffer_index: None, block_name: String::new(),
+            }],
+            samplers: vec![ShaderSampler { anisotropy: 16, ..repeat }, repeat],
+            glsl_texture_bindings: vec![
+                DrawShaderDescGlslTexture {
+                    uniform_name: "tex_img".into(), texture_slot: 0, sampler_index: 0,
+                    stages: GLSL_STAGE_VERTEX | GLSL_STAGE_FRAGMENT,
+                },
+                DrawShaderDescGlslTexture {
+                    uniform_name: "mp_s1_img".into(), texture_slot: 0, sampler_index: 1, stages: GLSL_STAGE_FRAGMENT,
+                },
+            ],
+            scope_uniforms: vec![], table_consts: vec![], uniform_buffer_bindings: vec![],
+            scope_uniform_buffer_index: None, uses_time: false,
+        };
+        let mut bytes = write_shader_pack(std::slice::from_ref(&entry));
+        assert_eq!(&bytes[4..8], &5u32.to_le_bytes());
+        assert_eq!(read_shader_pack(&bytes).unwrap(), vec![entry]);
+        bytes[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(read_shader_pack(&bytes).unwrap_err(), "shader pack version 4 (this build reads 5)");
+    }
+}
 
 #[cfg(not(all(target_arch = "wasm32", makepad_precompiled_shaders)))]
 fn write_value_to_f32_slots(
@@ -1890,5 +1979,5 @@ fn write_value_to_f32_slots(
 fn write_pack_value(heap: &ScriptHeap, value: ScriptValue, output: &mut [f32]) { write_value_to_f32_slots(heap, value, output, 0, output.len()); }
 
 /// Compare reflected POD layouts without exporting the pack serialization model.
-#[relax_api]
+#[relax_api(run)]
 pub fn same_pod_structure(a: &ScriptPodTy, b: &ScriptPodTy) -> bool { pod_structure(None, a) == pod_structure(None, b) }

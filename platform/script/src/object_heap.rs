@@ -1,4 +1,4 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::apply::Apply;
 use crate::heap::*;
 use crate::makepad_live_id::*;
@@ -11,7 +11,7 @@ use crate::*;
 
 /// An object's header (obj_info): the tag, the prototype, the construction site and the sizes of
 /// its vec and map.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ObjInfo {
@@ -23,7 +23,7 @@ pub struct ObjInfo {
 }
 
 /// What obj_get answers: the value, and whether an optional lookup found anything.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ObjGot {
@@ -32,7 +32,7 @@ pub struct ObjGot {
 }
 
 /// What obj_iter_at answers: the entry (when `found`) and the object's vec and map sizes.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ObjIterAt {
@@ -77,6 +77,8 @@ pub const OBJ_SET_MERGE: u32 = 9;
 /// Write `value` where the name `key` lives: a named child in `obj`'s own vec is replaced in
 /// place, anything else is `set_value`.
 pub const OBJ_SET_SLOT: u32 = 10;
+// A quoted field in a +: write keeps its literal key and opts the receiver into string lookup.
+const OBJ_SET_INHERIT_SLOT: u32 = 11;
 
 // obj_new modes
 pub const OBJ_NEW: u32 = 0;
@@ -105,13 +107,19 @@ pub const OBJ_MODE_MADE_AT: u32 = 12;
 pub const OBJ_MODE_REFFED: u32 = 13;
 pub const OBJ_MODE_TYPE_DEFAULT: u32 = 14;
 
-#[relax_api]
+const ADDING_AN_OBJECT_PROPERTY: &str = "out of memory while adding an object property";
+const EXTENDING_AN_OBJECT_VECTOR: &str = "out of memory while extending an object vector";
+
+#[relax_api(run)]
 impl ScriptHeap {
     // New objects
 
+    /// Charge `entries` more values of `ptr`'s vector to the budget, then make room
+    /// for them, so the push or resize that follows allocates nothing.
     #[inline]
     pub(crate) fn charge_object_vec_entries(
         &mut self,
+        ptr: ScriptObject,
         entries: usize,
         operation: &'static str,
     ) -> bool {
@@ -119,6 +127,7 @@ impl ScriptHeap {
             .checked_mul(std::mem::size_of::<ScriptVecValue>())
             .unwrap_or(usize::MAX);
         self.charge_allocation(bytes, operation)
+            && self.reserve_for(EXTENDING_AN_OBJECT_VECTOR, NoTrap, |heap| heap.objects[ptr].vec.try_reserve(entries))
     }
 
     #[inline]
@@ -148,7 +157,9 @@ impl ScriptHeap {
         // overhead. This is deliberately conservative across both layouts.
         let bytes = std::mem::size_of::<(ScriptValue, ScriptMapValue)>()
             .saturating_add(2 * std::mem::size_of::<usize>());
+        // Then room for the key, so the insert that follows allocates nothing.
         self.charge_allocation(bytes, operation)
+            && self.reserve_for(ADDING_AN_OBJECT_PROPERTY, NoTrap, |heap| heap.objects[ptr].map.try_reserve_insert())
     }
 
     /// Insert an already converted Rust-map entry with the same budget charge
@@ -172,9 +183,9 @@ impl ScriptHeap {
     ) {
         if self.charge_object_map_entry(object, key, "converting a Rust map to a script object") {
             self.objects[object].map.insert(key, ScriptMapValue { tag: Default::default(), value });
-        }
-        if key.is_string_like() {
-            self.objects[object].tag.set_string_keys();
+            if key.is_string_like() {
+                self.objects[object].tag.set_string_keys();
+            }
         }
     }
 
@@ -205,7 +216,9 @@ impl ScriptHeap {
         }
         let bytes = std::mem::size_of::<(ScriptValue, ScriptMapValue)>()
             .saturating_add(2 * std::mem::size_of::<usize>());
-        if !self.charge_allocation(bytes, operation) {
+        if !self.charge_allocation(bytes, operation)
+            || !self.reserve_for(ADDING_AN_OBJECT_PROPERTY, NoTrap, |heap| heap.objects[ptr].map.try_reserve_insert())
+        {
             return;
         }
         self.objects[ptr].map_insert_absent_untracked(key, value);
@@ -229,6 +242,9 @@ impl ScriptHeap {
             ) {
                 return self.allocation_poison_object;
             }
+            if !self.reserve_object_slot() {
+                return self.allocation_poison_object;
+            }
             let index = self.objects.len() as u32;
             let mut object = ScriptObjectData::default();
             object.tag.set_alloced();
@@ -245,7 +261,7 @@ impl ScriptHeap {
 
     /// Header of `obj`: its tag, proto, made_at and the sizes of its vec and map.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn obj_info(&self, obj: ScriptObject) -> ObjInfo {
         let object = &self.objects[obj];
         ObjInfo {
@@ -259,7 +275,7 @@ impl ScriptHeap {
 
     /// Reads from `obj` by `mode` (OBJ_GET_*): `found` is false when an optional lookup missed.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn obj_get(&self, mode: u32, obj: ScriptObject, key: ScriptValue, trap: ScriptTrap) -> ObjGot {
         let at = match &trap {
             ScriptTrap::Inner(inner) => Some(inner.ip),
@@ -297,12 +313,14 @@ impl ScriptHeap {
     /// Writes to `obj` by `mode` (OBJ_SET_*). The result is the mode's: an error value or NIL, or
     /// a bool for the poke and rebind modes.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn obj_set(&mut self, mode: u32, obj: ScriptObject, key: ScriptValue, value: ScriptValue, trap: ScriptTrap) -> ScriptValue {
         match mode {
             OBJ_SET_VALUE => self.set_value_impl(obj, key, value, trap),
             OBJ_SET_VEC => self.set_value_vec_impl(obj, key, value, trap),
-            OBJ_SET_SLOT => self.set_value_slot_impl(obj, key, value, trap),
+            OBJ_SET_SLOT | OBJ_SET_INHERIT_SLOT => self.set_value_slot_impl(
+                obj, key, value, mode == OBJ_SET_INHERIT_SLOT && key.is_string_like(), trap,
+            ),
             OBJ_SET_MAP_OWN => {
                 self.objects[obj].map.insert(key, ScriptMapValue { tag: Default::default(), value });
                 NIL
@@ -326,7 +344,7 @@ impl ScriptHeap {
 
     /// The `index`-th entry of `obj` across its vec then its map (a `for k, v in obj` step).
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn obj_iter_at(&self, obj: ScriptObject, index: usize) -> ObjIterAt {
         self.touch_obj(obj);
         let object = &self.objects[obj];
@@ -335,16 +353,26 @@ impl ScriptHeap {
             let kv = object.vec[index];
             return ObjIterAt { key: kv.key, value: kv.value, found: true, vec_len, map_len: object.map.len() };
         }
-        match object.map.iter().nth(index - vec_len) {
+        match object.map.get_index(index - vec_len) {
             Some((key, map_val)) => ObjIterAt { key: *key, value: map_val.value, found: true, vec_len, map_len: object.map.len() },
             None => ObjIterAt { key: NIL, value: NIL, found: false, vec_len, map_len: object.map.len() },
         }
     }
 
+    /// A live object's vector children precede the insertion-ordered fields.
+    pub(crate) fn next_object_entry(&mut self, obj: ScriptObject, cursor: usize, iteration: usize) -> Option<ScriptVecValue> {
+        self.touch_obj(obj);
+        let object = &mut self.objects[obj];
+        if let Some(kv) = object.vec.get(iteration) {
+            return Some(*kv);
+        }
+        object.map.cursor_next(cursor).map(|(key, v)| ScriptVecValue { key: *key, value: v.value })
+    }
+
     /// A new object by `mode` (OBJ_NEW*). `proto` is the prototype, or for OBJ_NEW_MODULE the
     /// module's name as an id value.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn obj_new(&mut self, mode: u32, proto: ScriptValue) -> ScriptObject {
         match mode {
             OBJ_NEW => self.new_object_impl(),
@@ -363,8 +391,9 @@ impl ScriptHeap {
     /// Changes the tag or header of `obj` by `mode` (OBJ_MODE_*); `arg` is the mode's operand.
     /// OBJ_MODE_TYPE_DEFAULT answers whether `obj` has a type (1) to be the default of.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn obj_mode(&mut self, obj: ScriptObject, mode: u32, arg: u64) -> u64 {
+        if self.is_allocation_poison_object(obj) { return 0; }
         let object = &mut self.objects[obj];
         match mode {
             OBJ_MODE_FREEZE => object.tag.freeze(),
@@ -530,6 +559,21 @@ impl ScriptHeap {
         ) {
             return self.allocation_poison_object;
         }
+        // Before the prototype chain is referenced: a refusal must leave nothing to undo.
+        if self.objects_free.is_empty() && !self.reserve_object_slot() {
+            return self.allocation_poison_object;
+        }
+        // The copied values get their room the same way: in the free slot about to be
+        // reused (an empty vector keeps its capacity there), or in the new object's vector.
+        let mut copied = Vec::new();
+        if copy_count != 0 && !self.reserve_for("out of memory while copying prototype values", NoTrap, |heap| {
+            match heap.objects_free.last().copied() {
+                Some(free) => heap.objects.slots_split_at_mut(free.index as usize).1[0].data.vec.try_reserve_exact(copy_count),
+                None => copied.try_reserve_exact(copy_count),
+            }
+        }) {
+            return self.allocation_poison_object;
+        }
         if ref_proto {
             self.ref_object_chain(proto_ptr);
         }
@@ -565,6 +609,7 @@ impl ScriptHeap {
             object.tag.set_proto_fwd(proto_fwd);
             let proto_object = &self.objects[proto_ptr];
             if copy_vec_from_auto_proto && proto_object.tag.is_auto() {
+                object.vec = copied;
                 object.vec.extend_from_slice(&proto_object.vec);
             }
             let (_, generation) = self.objects.push(object);
@@ -601,6 +646,7 @@ impl ScriptHeap {
 
     #[inline]
     pub fn set_object_deep(&mut self, ptr: ScriptObject) {
+        if self.is_allocation_poison_object(ptr) { return; }
         self.objects[ptr].tag.set_deep()
     }
 
@@ -616,11 +662,13 @@ impl ScriptHeap {
 
     #[inline]
     pub fn set_object_pod_type(&mut self, ptr: ScriptObject, pt: ScriptPodType) {
+        if self.is_allocation_poison_object(ptr) { return; }
         self.objects[ptr].tag.set_pod_type(pt)
     }
 
     #[inline]
     pub fn set_first_applied_and_clean(&mut self, ptr: ScriptObject) {
+        if self.is_allocation_poison_object(ptr) { return; }
         self.objects[ptr].tag.set_first_applied_and_clean()
     }
 
@@ -636,11 +684,13 @@ impl ScriptHeap {
 
     #[inline]
     pub fn set_notproto(&mut self, ptr: ScriptObject) {
+        if self.is_allocation_poison_object(ptr) { return; }
         self.objects[ptr].tag.set_notproto()
     }
 
     #[inline]
     pub fn set_from_eval(&mut self, ptr: ScriptObject) {
+        if self.is_allocation_poison_object(ptr) { return; }
         self.objects[ptr].tag.set_from_eval()
     }
 
@@ -651,6 +701,7 @@ impl ScriptHeap {
 
     #[inline]
     pub fn freeze_module(&mut self, ptr: ScriptObject) {
+        if self.is_allocation_poison_object(ptr) { return; }
         self.objects[ptr].tag.freeze_module()
     }
 
@@ -722,7 +773,8 @@ impl ScriptHeap {
         value: ScriptValue,
         trap: ScriptTrap,
     ) -> ScriptValue {
-        if self.is_allocation_poison_object(ptr) || self.objects[ptr].tag.is_vec_frozen() {
+        if self.is_allocation_poison_object(ptr) { return NIL; }
+        if self.objects[ptr].tag.is_vec_frozen() {
             // has rw flags
             return script_err_immutable!(trap, "cannot set index on frozen vec");
         }
@@ -734,7 +786,7 @@ impl ScriptHeap {
                 .checked_add(1)
                 .and_then(|target| target.checked_sub(len))
                 .unwrap_or(usize::MAX);
-            if !self.charge_object_vec_entries(additional, "growing a sparse object index") {
+            if !self.charge_object_vec_entries(ptr, additional, "growing a sparse object index") {
                 return NIL;
             }
         }
@@ -751,14 +803,37 @@ impl ScriptHeap {
         ptr: ScriptObject,
         key: ScriptValue,
         value: ScriptValue,
+        literal_string: bool,
         trap: ScriptTrap,
     ) -> ScriptValue {
-        // an instance holds its own copy of the template's vec, so its own vec is where a
-        // named child lives; a typed object's set_value routes a proto's vec child itself
+        if self.is_allocation_poison_object(ptr) { return NIL; }
+        // A named child lives in the instance's own copy of the template's vec.
         if self.objects[ptr].vec.iter().any(|kv| kv.key == key) {
-            return self.set_value_vec_impl(ptr, key, value, trap);
+            let result = self.set_value_vec_impl(ptr, key, value, trap);
+            // An existing vec slot is replaced in place, with no allocation charge.
+            if literal_string && !result.is_err() {
+                self.objects[ptr].tag.set_string_keys();
+            }
+            return result;
+        }
+        if literal_string {
+            // Use the literal spelling for this write without changing subsequent lookups
+            // until the store (including its allocation charge) actually succeeds.
+            return match self.store_non_id_property(ptr, key, value, trap) {
+                Ok(()) => {
+                    self.escape_value(value);
+                    self.objects[ptr].tag.set_string_keys();
+                    NIL
+                }
+                Err(result) => result,
+            };
         }
         self.set_value_impl(ptr, key, value, trap)
+    }
+
+    #[inline]
+    pub(crate) fn set_inherit_slot(&mut self, ptr: ScriptObject, key: ScriptValue, value: ScriptValue, trap: ScriptTrap) -> ScriptValue {
+        self.obj_set(OBJ_SET_INHERIT_SLOT, ptr, key, value, trap)
     }
 
     #[inline]
@@ -773,11 +848,12 @@ impl ScriptHeap {
         value: ScriptValue,
         trap: ScriptTrap,
     ) -> ScriptValue {
-        self.escape_value(value);
-        let object = &mut self.objects[ptr];
-        if object.tag.is_vec_frozen() {
+        if self.is_allocation_poison_object(ptr) { return NIL; }
+        if self.objects[ptr].tag.is_vec_frozen() {
             return script_err_immutable!(trap, "cannot set vec key on frozen vec");
         }
+        self.escape_value(value);
+        let object = &mut self.objects[ptr];
         for kv in object.vec.iter_mut().rev() {
             if kv.key == key {
                 kv.value = value;
@@ -785,7 +861,7 @@ impl ScriptHeap {
             }
         }
         // just append it
-        if !self.charge_object_vec_entries(1, "adding an object vector property") {
+        if !self.charge_object_vec_entries(ptr, 1, "adding an object vector property") {
             return NIL;
         }
         let object = &mut self.objects[ptr];
@@ -799,7 +875,8 @@ impl ScriptHeap {
         key: ScriptValue,
         value: ScriptValue,
         trap: ScriptTrap,
-    ) -> ScriptValue {
+    ) -> Result<(), ScriptValue> {
+        if self.is_allocation_poison_object(ptr) { return Err(NIL); }
         let mut ptr = ptr;
         loop {
             let object = &mut self.objects[ptr];
@@ -808,19 +885,19 @@ impl ScriptHeap {
             for kv in object.vec.iter_mut().rev() {
                 if kv.key == key {
                     if is_immutable {
-                        return script_err_immutable!(trap, "cannot modify immutable object");
+                        return Err(script_err_immutable!(trap, "cannot modify immutable object"));
                     }
                     kv.value = value;
-                    return NIL;
+                    return Ok(());
                 }
             }
             // Check map for key
             if object.map_get(&key).is_some() {
                 if is_immutable {
-                    return script_err_immutable!(trap, "cannot modify immutable object");
+                    return Err(script_err_immutable!(trap, "cannot modify immutable object"));
                 }
                 object.map_set_if_exist(key, value);
-                return NIL;
+                return Ok(());
             }
             if let Some(next_ptr) = object.proto.as_object() {
                 ptr = next_ptr
@@ -829,23 +906,24 @@ impl ScriptHeap {
             }
         }
         // alright nothing found
+        if self.is_allocation_poison_object(ptr) { return Err(NIL); }
         if self.objects[ptr].tag.is_immutable() {
-            return script_err_immutable!(trap, "cannot modify immutable object");
+            return Err(script_err_immutable!(trap, "cannot modify immutable object"));
         }
         if self.objects[ptr].tag.is_vec2() {
-            if !self.charge_object_vec_entries(1, "adding a deep object vector property") {
-                return NIL;
+            if !self.charge_object_vec_entries(ptr, 1, "adding a deep object vector property") {
+                return Err(NIL);
             }
             let object = &mut self.objects[ptr];
             object.vec.push(ScriptVecValue { key, value });
         } else {
             if !self.charge_object_map_entry(ptr, key, "adding a deep object property") {
-                return NIL;
+                return Err(NIL);
             }
             let object = &mut self.objects[ptr];
             object.map_insert(key, value);
         }
-        NIL
+        Ok(())
     }
 
     #[inline]
@@ -861,6 +939,7 @@ impl ScriptHeap {
         value: ScriptValue,
         trap: ScriptTrap,
     ) -> ScriptValue {
+        if self.is_allocation_poison_object(top_ptr) { return NIL; }
         let object = &self.objects[top_ptr];
         if object.tag.is_immutable() {
             return script_err_immutable!(trap, "cannot set property on immutable object");
@@ -956,7 +1035,7 @@ impl ScriptHeap {
                                     format_value_type(self, value)
                                 );
                             }
-                            return self.set_value_shallow(top_ptr, key, value, trap);
+                            return self.set_value_shallow(top_ptr, key, value, trap).err().unwrap_or(NIL);
                         }
                     }
                 }
@@ -970,7 +1049,7 @@ impl ScriptHeap {
                             format_value_type(self, value)
                         );
                     }
-                    return self.set_value_shallow(top_ptr, key, value, trap);
+                    return self.set_value_shallow(top_ptr, key, value, trap).err().unwrap_or(NIL);
                 }
                 // also check vec for := defined properties on non-vec2 objects
                 if !object.tag.is_vec2() {
@@ -999,7 +1078,7 @@ impl ScriptHeap {
                         return script_err_duplicate!(trap, "key {:?} already exists in vec", key);
                     }
                 }
-                if !self.charge_object_vec_entries(1, "adding a checked object vector property") {
+                if !self.charge_object_vec_entries(top_ptr, 1, "adding a checked object vector property") {
                     return NIL;
                 }
                 let object = &mut self.objects[top_ptr];
@@ -1030,30 +1109,31 @@ impl ScriptHeap {
         key: ScriptValue,
         value: ScriptValue,
         trap: ScriptTrap,
-    ) -> ScriptValue {
-        if self.is_allocation_poison_object(ptr) || self.objects[ptr].tag.is_immutable() {
-            return script_err_immutable!(trap, "cannot set property on immutable object");
+    ) -> Result<(), ScriptValue> {
+        if self.is_allocation_poison_object(ptr) { return Err(NIL); }
+        if self.objects[ptr].tag.is_immutable() {
+            return Err(script_err_immutable!(trap, "cannot set property on immutable object"));
         }
         if self.objects[ptr].tag.is_vec2() {
             for kv in self.objects[ptr].vec.iter_mut().rev() {
                 if kv.key == key {
                     kv.value = value;
-                    return NIL;
+                    return Ok(());
                 }
             }
-            if !self.charge_object_vec_entries(1, "adding an object vector property") {
-                return NIL;
+            if !self.charge_object_vec_entries(ptr, 1, "adding an object vector property") {
+                return Err(NIL);
             }
             let object = &mut self.objects[ptr];
             object.vec.push(ScriptVecValue { key, value });
-            return NIL;
+            return Ok(());
         }
         if !self.charge_object_map_entry(ptr, key, "adding an object property") {
-            return NIL;
+            return Err(NIL);
         }
         let object = &mut self.objects[ptr];
         object.map_insert(key, value);
-        NIL
+        Ok(())
     }
 
     /// A loop variable bound into its iteration scope: `set_value_def`,
@@ -1089,8 +1169,25 @@ impl ScriptHeap {
         value: ScriptValue,
         trap: ScriptTrap,
     ) -> ScriptValue {
+        if self.is_allocation_poison_object(ptr) { return NIL; }
         self.escape_value(value);
-        let key = key.unescape_id();
+        let mut key = key.unescape_id();
+        if key.is_string_like() {
+            let named = self.with_string_key_id(key, self.objects[ptr].tag.is_string_keys(),
+                |id, text| (id, LiveId::lut_try_insert(id, text)));
+            if let Some((id, outcome)) = named {
+                match outcome {
+                    NameInsert::Recorded => key = ScriptValue::from_id(id),
+                    NameInsert::Refused => {
+                        self.refuse_memory(NAMING_A_PROPERTY, trap);
+                        return NIL;
+                    }
+                    NameInsert::Collision => return self.string_with(key, |_, text| {
+                        script_err_duplicate!(trap, "property name `{}` collides with `{}`", text, id)
+                    }).unwrap(),
+                }
+            }
+        }
         if let Some(key_id) = key.as_id() {
             let object = &self.objects[ptr];
             if !object.tag.is_deep() {
@@ -1111,14 +1208,15 @@ impl ScriptHeap {
                             None
                         }
                     }) {
-                        return self.set_value_shallow(ptr, skey, value, trap);
+                        if skey.is_nil() { return NIL; }
+                        return self.set_value_shallow(ptr, skey, value, trap).err().unwrap_or(NIL);
                     }
                     // LiveId couldn't be converted to string - fall through to use LiveId
                     // This happens for hashed IDs that lost their string representation
                 }
-                return self.set_value_shallow(ptr, key, value, trap);
+                return self.set_value_shallow(ptr, key, value, trap).err().unwrap_or(NIL);
             } else {
-                return self.set_value_deep(ptr, key, value, trap);
+                return self.set_value_deep(ptr, key, value, trap).err().unwrap_or(NIL);
             }
         }
         if key.is_index() {
@@ -1126,18 +1224,27 @@ impl ScriptHeap {
             return self.set_value_index(ptr, key, value, trap);
         }
         if key.is_string_like() || key.is_object() || key.is_color() || key.is_bool() {
-            // scan protochain for object
-            let object = &mut self.objects[ptr];
-            if !object.tag.is_deep() {
-                if object.tag.needs_checking() {
-                    return script_err_type_mismatch!(trap, "invalid key type for checked object");
-                }
-                return self.set_value_shallow(ptr, key, value, trap);
-            } else {
-                return self.set_value_deep(ptr, key, value, trap);
-            }
+            return self.store_non_id_property(ptr, key, value, trap).err().unwrap_or(NIL);
         }
         script_err_type_mismatch!(trap, "unsupported key type for set_value")
+    }
+
+    fn store_non_id_property(
+        &mut self,
+        ptr: ScriptObject,
+        key: ScriptValue,
+        value: ScriptValue,
+        trap: ScriptTrap,
+    ) -> Result<(), ScriptValue> {
+        if self.is_allocation_poison_object(ptr) { return Err(NIL); }
+        let tag = self.objects[ptr].tag;
+        if tag.is_deep() {
+            self.set_value_deep(ptr, key, value, trap)
+        } else if tag.needs_checking() {
+            Err(script_err_type_mismatch!(trap, "invalid key type for checked object"))
+        } else {
+            self.set_value_shallow(ptr, key, value, trap)
+        }
     }
 
     // scope specific value get/set
@@ -1152,6 +1259,7 @@ impl ScriptHeap {
         self.escape_value(value);
         let root_ptr = ptr;
         let mut ptr = ptr;
+        let mut below: Option<ScriptObject> = None;
         loop {
             let object = &mut self.objects[ptr];
             if let Some(set) = object.map.get_mut(&key.into()) {
@@ -1161,6 +1269,15 @@ impl ScriptHeap {
                 set.value = value;
                 return NIL;
             }
+            // A declared parameter the call did not pass reads through to the fn's default; an
+            // assignment binds it in that call's own scope (the fn's child), never in the fn.
+            if object.tag.is_fn() && object.vec.iter().any(|kv| kv.key == key.into()) {
+                if let Some(call_scope) = below {
+                    self.bind_map_entry(call_scope, key.into(), value, "assigning a function argument");
+                    return NIL;
+                }
+            }
+            below = Some(ptr);
             if let Some(next_ptr) = object.proto.as_object() {
                 ptr = next_ptr
             } else {
@@ -1200,7 +1317,7 @@ impl ScriptHeap {
         self.made_at_sites_into(body, &mut ScriptIpsOut::new(&mut out));
         out
     }
-    #[relax_api]
+    #[relax_api(run)]
     pub fn made_at_sites_into(&self, body: u16, sink: &mut ScriptIpsOut) {
         let mut out: Vec<ScriptIp> = (0..self.objects.len())
             .map(|i| self.objects.get_at(i))
@@ -1218,7 +1335,7 @@ impl ScriptHeap {
     /// record's field written as a literal), where the records that literal
     /// built already exist. A field that holds something else (set again
     /// since) is left. How many changed.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn poke_made_at_field(&mut self, made_at: ScriptIp, key: LiveId, was: ScriptValue, value: ScriptValue) -> usize {
         self.escape_value(value);
         let key: ScriptValue = key.into();
@@ -1256,7 +1373,7 @@ impl ScriptHeap {
         self.places_holding_into(was, &mut ScriptPlacesOut::new(&mut out));
         out
     }
-    #[relax_api]
+    #[relax_api(run)]
     pub fn places_holding_into(&self, was: ScriptValue, out: &mut ScriptPlacesOut) {
         for i in 0..self.objects.len() {
             let object = self.objects.get_at(i);
@@ -1293,7 +1410,7 @@ impl ScriptHeap {
     /// `was` (and is still the object built where it was) to `value`, in
     /// place, frozen objects too. A place that holds something else now
     /// (set again, or its slot reused) is left. How many changed.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn set_places(&mut self, places: &[ScriptValuePlace], was: ScriptValue, value: ScriptValue) -> usize {
         self.escape_value(value);
         let mut changed = 0;
@@ -1352,7 +1469,9 @@ impl ScriptHeap {
     }
 
     /// A name's value as seen from scope `ptr`, or `None` when no scope in
-    /// its chain has it (no error raised).
+    /// its chain has it (no error raised). Run as rustc built it: it reads the
+    /// objects' maps, whose bytes are rustc's.
+    #[relax_api(run)]
     pub fn scope_value_opt(&self, ptr: ScriptObject, key: LiveId) -> Option<ScriptValue> {
         let mut ptr = ptr;
         let key_sv: ScriptValue = key.into();
@@ -1417,6 +1536,9 @@ impl ScriptHeap {
     #[cold]
     #[inline(never)]
     fn scope_value_not_found(&self, root_ptr: ScriptObject, key: LiveId, trap: ScriptTrap) -> ScriptValue {
+        if let Some(value) = self.glob_value(root_ptr, key) {
+            return value;
+        }
         script_err_not_found!(
             trap,
             "variable {} not found in scope{}{}",
@@ -1424,6 +1546,41 @@ impl ScriptHeap {
             suggest_scope_var(self, root_ptr, key),
             self.import_hint(key)
         )
+    }
+
+    /// Read names added after a glob `use`, from inner scopes and later sources first.
+    /// Kept on the miss path so the copied bindings still cost just their usual lookup.
+    #[cold]
+    #[inline(never)]
+    fn glob_value(&self, root: ScriptObject, key: LiveId) -> Option<ScriptValue> {
+        if self.is_private_name_uncached(key) {
+            return None;
+        }
+        let key: ScriptValue = key.into();
+        let mut ptr = root;
+        loop {
+            let scope = &self.objects[ptr];
+            if scope.tag.has_globs() {
+                if let Some(sources) = self.glob_sources.get(&ptr) {
+                    for &src in sources.iter().rev() {
+                        if !self.objects.is_valid(src) {
+                            continue;
+                        }
+                        self.touch_obj(src);
+                        let source = &self.objects[src];
+                        for kv in source.vec.iter().rev() {
+                            if kv.key == key {
+                                return Some(kv.value);
+                            }
+                        }
+                        if let Some(entry) = source.map.get(&key) {
+                            return Some(entry.value);
+                        }
+                    }
+                }
+            }
+            ptr = scope.proto.as_object()?;
+        }
     }
 
     /// Where a name that is not in scope lives among the system modules, as the `use` to add:
@@ -1528,8 +1685,10 @@ impl ScriptHeap {
         let key: ScriptValue = key.into();
         if self.objects[ptr].map.contains_key(&key) {
             let new_scope = self.new_with_proto(ptr.into());
-            if !self.charge_object_map_entry(new_scope, key, "defining a scope value") {
-                return Some(new_scope);
+            if self.is_allocation_poison_object(new_scope)
+                || !self.charge_object_map_entry(new_scope, key, "defining a scope value")
+            {
+                return None;
             }
             let object = &mut self.objects[new_scope];
             object.map.insert(
@@ -1604,7 +1763,22 @@ impl ScriptHeap {
         )
     }
 
+    /// The identifier a string key names. On an object that is not string-keyed
+    /// (`is_string_keys`, the JSON interop objects) the field `o.ab` and the key
+    /// `o["a" + "b"]` are one property: the store and every lookup map the text
+    /// to this id. Text-keyed objects keep the string itself.
+    fn with_string_key_id<R>(&self, key: ScriptValue, string_keys: bool,
+        f: impl FnOnce(LiveId, &str) -> R) -> Option<R> {
+        if string_keys { return None; }
+        self.string_with(key, |_, text| f(LiveId::from_str(text), text))
+    }
+
+    pub(crate) fn string_key_id(&self, key: ScriptValue, string_keys: bool) -> Option<ScriptValue> {
+        self.with_string_key_id(key, string_keys, |id, _| ScriptValue::from_id(id))
+    }
+
     fn value_deep(&self, obj_ptr: ScriptObject, key: ScriptValue, trap: ScriptTrap) -> ScriptValue {
+        let named = self.string_key_id(key, false);
         let mut ptr = obj_ptr;
         loop {
             self.touch_obj(ptr);
@@ -1644,22 +1818,13 @@ impl ScriptHeap {
                         return value;
                     }
                 }
-            } else if key.is_string_like() {
-                let id = if let Some(s) = key.as_string() {
-                    if let Some(s) = &self.strings[s] {
-                        LiveId::from_str(&s.string.0)
-                    } else {
-                        LiveId(0)
-                    }
-                } else {
-                    key.as_inline_string(|s| LiveId::from_str(s)).unwrap()
-                };
-                if let Some(value) = object.map_get(&id.into()) {
+            } else if let Some(id) = named {
+                if let Some(value) = object.map_get(&id) {
                     return value;
                 }
             }
             for kv in object.vec.iter().rev() {
-                if kv.key == key {
+                if kv.key == key || Some(kv.key) == named {
                     return kv.value;
                 }
             }
@@ -1701,6 +1866,9 @@ impl ScriptHeap {
     pub fn value_path(&self, ptr: ScriptObject, keys: &[LiveId], trap: ScriptTrap) -> ScriptValue {
         let mut value: ScriptValue = ptr.into();
         for key in keys {
+            if value.is_reported_err() {
+                return value;
+            }
             if let Some(obj) = value.as_object() {
                 value = self.value(obj, (*key).into(), trap);
             } else {
@@ -1750,6 +1918,7 @@ impl ScriptHeap {
             if let Some(default_obj) = self.type_default_for_id(field_type_id) {
                 // Create a new object with the default as prototype
                 let new_obj = self.new_with_proto(default_obj.into());
+                if self.is_allocation_poison_object(new_obj) { return NIL; }
                 // Set it on the parent object
                 self.set_value(obj, field_id.into(), new_obj.into(), trap);
                 return new_obj.into();
@@ -1805,6 +1974,7 @@ impl ScriptHeap {
             // Create a new object with the prototype value as its proto
             // Note: new_with_proto automatically copies type_index from prototype chain
             let new_obj = self.new_with_proto(value_obj.into());
+            if self.is_allocation_poison_object(new_obj) { return NIL; }
             // Set it on the current object, where the name lives (a named child keeps its vec position)
             self.set_value_slot(obj, field, new_obj.into(), trap);
             return new_obj.into();
@@ -1896,18 +2066,13 @@ impl ScriptHeap {
         &object.map
     }
 
-    /// `object`'s own map entries (no prototype chain) in map order, appended to `out`;
-    /// `ordered`: in definition order (the map tag's order) instead.
-    #[relax_api]
-    pub fn map_entries_into(&self, object: ScriptObject, ordered: bool, out: &mut ScriptEntriesOut) {
+    /// Appends own fields in insertion order. Both historical ordering modes now agree.
+    #[relax_api(run)]
+    pub fn map_entries_into(&self, object: ScriptObject, _ordered: bool, out: &mut ScriptEntriesOut) {
         self.touch_obj(object);
-        let map = &self.objects[object].map;
-        let mut entries: Vec<(u32, ScriptMapEntry)> =
-            map.iter().map(|(k, v)| (v.tag.order(), ScriptMapEntry { key: *k, value: v.value })).collect();
-        if ordered {
-            entries.sort_by_key(|(order, _)| *order);
-        }
-        let entries: Vec<ScriptMapEntry> = entries.into_iter().map(|(_, e)| e).collect();
+        let entries: Vec<_> = self.objects[object].map.iter()
+            .map(|(k, v)| ScriptMapEntry { key: *k, value: v.value })
+            .collect();
         out.push(&entries);
     }
 
@@ -2084,7 +2249,7 @@ impl ScriptHeap {
 
     /// The vec part of `ptr`, a view into the heap.
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn vec_ref(&self, ptr: ScriptObject) -> &[ScriptVecValue] {
         self.touch_obj(ptr);
         let object = &self.objects[ptr];
@@ -2125,6 +2290,7 @@ impl ScriptHeap {
         source: ScriptObject,
         trap: ScriptTrap,
     ) -> ScriptValue {
+        if self.is_allocation_poison_object(target) { return NIL; }
         if target == source {
             return script_err_invalid_args!(
                 trap,
@@ -2132,11 +2298,11 @@ impl ScriptHeap {
                 target.index
             );
         }
-        if self.is_allocation_poison_object(target) || self.objects[target].tag.is_vec_frozen() {
+        if self.objects[target].tag.is_vec_frozen() {
             return script_err_immutable!(trap, "cannot push to frozen vec");
         }
         let source_len = self.objects[source].vec.len();
-        if !self.charge_object_vec_entries(source_len, "extending an object vector") {
+        if !self.charge_object_vec_entries(target, source_len, "extending an object vector") {
             return NIL;
         }
         let (target_obj, source_obj) = if target.index > source.index {
@@ -2157,6 +2323,7 @@ impl ScriptHeap {
         map: bool,
         trap: ScriptTrap,
     ) -> ScriptValue {
+        if self.is_allocation_poison_object(target) { return NIL; }
         let len = self.objects[source].vec.len();
         for i in 0..len {
             if let Some(source) = self.objects[source].vec[i].value.as_object() {
@@ -2167,9 +2334,7 @@ impl ScriptHeap {
                         target.index
                     );
                 }
-                if self.is_allocation_poison_object(target)
-                    || self.objects[target].tag.is_vec_frozen()
-                {
+                if self.objects[target].tag.is_vec_frozen() {
                     return script_err_immutable!(
                         trap,
                         "cannot push to frozen vec in nested push"
@@ -2196,6 +2361,12 @@ impl ScriptHeap {
                 ) {
                     return NIL;
                 }
+                if !self.reserve_for("out of memory while merging nested object containers", trap, |heap| {
+                    let dst = &mut heap.objects[target];
+                    if vec_entries != 0 { dst.vec.try_reserve(vec_entries)?; }
+                    if map_entries != 0 { dst.map.try_reserve(map_entries)?; }
+                    Ok(())
+                }) { return NIL; }
                 let (target_obj, source_obj) = if target.index > source.index {
                     let (o1, o2) = self.objects.slots_split_at_mut(target.index as usize);
                     (&mut o2[0].data, &mut o1[source.index as usize].data)
@@ -2226,6 +2397,7 @@ impl ScriptHeap {
         source: ScriptObject,
         trap: ScriptTrap,
     ) -> ScriptValue {
+        if self.is_allocation_poison_object(target) { return NIL; }
         if target == source {
             return script_err_invalid_args!(
                 trap,
@@ -2233,7 +2405,7 @@ impl ScriptHeap {
                 target.index
             );
         }
-        if self.is_allocation_poison_object(target) || self.objects[target].tag.is_immutable() {
+        if self.objects[target].tag.is_immutable() {
             return script_err_immutable!(trap, "cannot merge into immutable object");
         }
         let vec_entries = if self.objects[target].tag.is_vec_frozen() {
@@ -2246,9 +2418,8 @@ impl ScriptHeap {
             .iter()
             .filter(|(key, _)| !self.objects[target].map.contains_key(key))
             .count();
-        let temp_bytes = self.objects[source]
-            .map
-            .len()
+        let source_map_len = self.objects[source].map.len();
+        let temp_bytes = source_map_len
             .checked_mul(std::mem::size_of::<ScriptValue>())
             .unwrap_or(usize::MAX);
         let vec_bytes = vec_entries
@@ -2267,17 +2438,21 @@ impl ScriptHeap {
         if !self.charge_allocation(bytes, "merging object containers") {
             return NIL;
         }
+        let mut map_vals = Vec::new();
+        if !self.reserve_for("out of memory while merging object containers", trap, |heap| {
+            map_vals.try_reserve_exact(source_map_len)?;
+            let dst = &mut heap.objects[target];
+            if vec_entries != 0 { dst.vec.try_reserve(vec_entries)?; }
+            if missing_map_entries != 0 { dst.map.try_reserve(missing_map_entries)?; }
+            Ok(())
+        }) { return NIL; }
         // escape barrier: source's values become reachable from target
         let vec_len = self.objects[source].vec.len();
         for i in 0..vec_len {
             let v = self.objects[source].vec[i].value;
             self.escape_value(v);
         }
-        let map_vals: Vec<ScriptValue> = self.objects[source]
-            .map
-            .iter()
-            .map(|(_, v)| v.value)
-            .collect();
+        map_vals.extend(self.objects[source].map.iter().map(|(_, v)| v.value));
         for v in map_vals {
             self.escape_value(v);
         }
@@ -2314,10 +2489,11 @@ impl ScriptHeap {
         value: ScriptValue,
         trap: ScriptTrap,
     ) -> ScriptValue {
-        if self.is_allocation_poison_object(ptr) || self.objects[ptr].tag.is_vec_frozen() {
+        if self.is_allocation_poison_object(ptr) { return NIL; }
+        if self.objects[ptr].tag.is_vec_frozen() {
             return script_err_immutable!(trap, "cannot push to frozen vec");
         }
-        if !self.charge_object_vec_entries(1, "pushing an object vector value") {
+        if !self.charge_object_vec_entries(ptr, 1, "pushing an object vector value") {
             return NIL;
         }
         self.escape_value(value);
@@ -2335,7 +2511,7 @@ impl ScriptHeap {
         if self.is_allocation_poison_object(ptr) || self.allocation_exceeded() {
             return;
         }
-        if !self.charge_object_vec_entries(1, "pushing an object vector value") {
+        if !self.charge_object_vec_entries(ptr, 1, "pushing an object vector value") {
             return;
         }
         let object = &mut self.objects[ptr];
@@ -2389,6 +2565,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inherit_string_key_only_changes_receiver_on_success() {
+        use crate::opcode::{Opcode, OpcodeArgs};
+
+        fn snapshot(object: &ScriptObjectData) -> (u64, Vec<(ScriptValue, ScriptMapValue)>, Vec<ScriptVecValue>) {
+            // SAFETY: ScriptObjectTag consists of one initialized u64.
+            let bits = unsafe { std::mem::transmute::<ScriptObjectTag, u64>(object.tag) };
+            (bits, object.map.iter().map(|(k, v)| (*k, *v)).collect(), object.vec.clone())
+        }
+
+        let mut host = ScriptVmHost::new((), ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        let key = vm.heap_mut().new_string_from_str("child");
+        let built = vm.heap_mut().new_object();
+        for opcode in [Opcode::PROTO_INHERIT_WRITE, Opcode::FIELD_INHERIT_WRITE] {
+            for (protection, in_vec) in [
+                ("frozen", false), ("static", false), ("mutable", false),
+                ("frozen", true), ("static", true), ("mutable", true),
+            ] {
+                let receiver = vm.heap_mut().new_object();
+                let vec_key = if in_vec { key } else { id!(sibling).into() };
+                vm.heap_mut().set_value_def(receiver, id!(existing).into(), 1.into());
+                vm.heap_mut().vec_push(receiver, vec_key, 2.into(), NoTrap);
+                match protection {
+                    "frozen" => vm.heap_mut().freeze(receiver),
+                    "static" => vm.heap_mut().set_static(receiver.into()),
+                    _ => {}
+                }
+                let before = snapshot(&vm.heap().objects[receiver]);
+                let thread = vm.thread_mut();
+                if opcode == Opcode::PROTO_INHERIT_WRITE {
+                    thread.mes.push(ScriptMe::Object(receiver));
+                } else {
+                    thread.stack.push(receiver.into());
+                }
+                thread.stack.push(key);
+                thread.stack.push(built.into());
+                vm.opcode(opcode, OpcodeArgs::NONE);
+                vm.thread_mut().stack.pop();
+                vm.thread_mut().mes.clear();
+
+                let errors = vm.thread().trap.err_take();
+                let object = &vm.heap().objects[receiver];
+                if protection == "mutable" {
+                    assert!(errors.is_empty(), "{opcode:?} on mutable receiver: {errors:?}");
+                    assert!(object.tag.is_string_keys(), "successful merge must enable string lookup");
+                    let stored = if in_vec { Some(object.vec[0].value) } else { object.map_get(&key) };
+                    assert_eq!(stored, Some(built.into()), "merged object must occupy the literal key");
+                } else {
+                    assert_eq!(errors.len(), 1, "{opcode:?} must refuse the {protection} write");
+                    assert_eq!(snapshot(object), before, "{opcode:?} changed the {protection} receiver");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn capped_map_insert_is_refused_before_mutation() {
         let mut heap = ScriptHeap::empty();
         let object = heap.new_object();
@@ -2429,7 +2661,7 @@ mod tests {
 
 /// A place in the heap a value is held: an object's field (by key) or
 /// entry (by slot), or a list's item. See [`ScriptHeap::places_holding`].
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Clone, Debug)]
 #[repr(C, u8)]
 pub enum ScriptValuePlace {
@@ -2443,7 +2675,7 @@ impl ScriptValuePlace {
 }
 
 /// Synchronous output into a caller-owned vector; opaque elements are cloned natively.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptPlacesOut<'a> {
     ctx: *mut u8,
@@ -2464,7 +2696,7 @@ impl<'a> ScriptPlacesOut<'a> {
 }
 
 /// Synchronous output into a caller-owned vector; opaque elements are cloned natively.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 pub struct ScriptIpsOut<'a> {
     ctx: *mut u8,
@@ -2481,5 +2713,61 @@ impl<'a> ScriptIpsOut<'a> {
     }
     pub fn push(&mut self, value: &ScriptIp) {
         unsafe { (self.push)(self.ctx, value) }
+    }
+}
+
+// The VM's own (no relax API: the JIT never calls them)
+impl ScriptHeap {
+    /// A module's private key (`__forms`, `__tag`): a glob `use` leaves it behind.
+    #[inline]
+    pub fn is_private_name(&mut self, id: LiveId) -> bool {
+        *self.private_names.entry(id).or_insert_with(|| {
+            let mut head = [0u8; 2];
+            LiveId::lut_name_copy(id, &mut head) == 2 && head == *b"__"
+        })
+    }
+
+    /// The same private-name rule for a read-only lookup, without updating the cache.
+    fn is_private_name_uncached(&self, id: LiveId) -> bool {
+        let mut head = [0u8; 2];
+        LiveId::lut_name_copy(id, &mut head) == 2 && head == *b"__"
+    }
+
+    /// `use <object>.*`: the names of `items` into scope `ptr` at once, as [`Self::def_scope_value`]
+    /// one by one would put them, up to the first the scope has already: that one shadows it in a
+    /// new scope, returned with how many items went in. With no allocation budget (every Makepad
+    /// host) one reserve and no charge per name: a design re-run brings ~600 names into each of
+    /// ~280 module scopes, and the per-name path was 12% of its main thread (a large app, 11-04).
+    pub fn def_scope_values(&mut self, ptr: ScriptObject, items: &[(LiveId, ScriptValue)]) -> (usize, Option<ScriptObject>) {
+        if self.has_allocation_budget() || self.is_allocation_poison_object(ptr) {
+            for (n, (id, value)) in items.iter().enumerate() {
+                if let Some(scope) = self.def_scope_value(ptr, *id, *value) {
+                    return (n + 1, Some(scope));
+                }
+                if self.allocation_error_pending { break; }
+            }
+            return (items.len(), None);
+        }
+        if !self.reserve_for(ADDING_AN_OBJECT_PROPERTY, NoTrap, |heap| heap.objects[ptr].map.try_reserve(items.len())) {
+            return (items.len(), None);
+        }
+        for (n, (id, value)) in items.iter().enumerate() {
+            self.escape_value(*value);
+            let key: ScriptValue = (*id).into();
+            let entry = ScriptMapValue { tag: Default::default(), value: *value };
+            if let Some(had) = self.objects[ptr].map.insert(key, entry) {
+                // the scope had the name: it keeps its value, the new one shadows it
+                self.objects[ptr].map.insert(key, had);
+                let scope = self.new_with_proto(ptr.into());
+                if self.is_allocation_poison_object(scope)
+                    || !self.reserve_for(ADDING_AN_OBJECT_PROPERTY, NoTrap, |heap| heap.objects[scope].map.try_reserve_insert())
+                {
+                    return (items.len(), None);
+                }
+                self.objects[scope].map.insert(key, ScriptMapValue { tag: Default::default(), value: *value });
+                return (n + 1, Some(scope));
+            }
+        }
+        (items.len(), None)
     }
 }

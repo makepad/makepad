@@ -14,7 +14,7 @@
 //! The host scheduler runs fixed chunks; a reduce kernel combines its
 //! chunk partials in chunk order, so every result is bit-identical whatever
 //! the backend, thread count or scheduling.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::ir::{self, Program};
 pub use crate::boundary::KernelRef;
@@ -272,6 +272,16 @@ pub fn compile(src: &str) -> Result<KernelRef, Vec<ShaderError>> {
     compile_with(src, &[], Backend::Native)
 }
 
+/// A kernel's text lowered for a host to read and not compiled (`lower::trace`).
+#[inline(always)]
+pub fn trace(src: &str) -> Result<crate::lower::trace::KernelTrace, Vec<ShaderError>> {
+    let mut compiled = crate::boundary::kernel_compile(&crate::boundary::CompileReq::Traced { src });
+    compiled.take_trace().ok_or_else(|| (0..compiled.error_count()).map(|index| {
+        let error = compiled.error(index);
+        ShaderError::new(error.start, error.end, error.message.to_string())
+    }).collect())
+}
+
 /// Compiles with host layouts (GPU vertex/instance structs a kernel may
 /// write by field) for a backend.
 #[inline(always)]
@@ -335,20 +345,91 @@ pub(crate) fn compile_live_impl(src: &str, layouts: &[Layout], backend: Backend,
     compile_items_impl(items, src.len(), src, layouts, backend, modules, lift)
 }
 
-/// Compiles a kernel's syntax tree: `items` (the kernel's own items, their
-/// spans below `src_len`) with the prelude and the modules they use.
-/// `source` is the kernel's text when it was written as text (empty for
-/// a kernel built from Splash values), kept by the recorder.
-pub(crate) fn compile_items_impl(items: Vec<crate::parse::Item>, src_len: usize, source: &str, layouts: &[Layout], backend: Backend, modules: &[crate::module::Module], lift: Option<crate::lower::LiveLift>) -> Result<Arc<KernelBody>, Vec<ShaderError>> {
+/// The kernel's items with the prelude and the modules they use, pruned to what they reach.
+fn program_items(items: Vec<crate::parse::Item>, src_len: usize, modules: &[crate::module::Module]) -> Result<Vec<crate::parse::Item>, Vec<ShaderError>> {
     let prelude = crate::parse_prelude(KERNEL_PRELUDE, src_len);
     // Module spans go past the prelude's, so errors inside them are
     // reported at the kernel's call like the prelude's.
     // The kernel's own items are the roots; library items (modules, the
     // prelude) are compiled in only when reached.
-    let roots: std::collections::HashSet<String> = items.iter().filter(|i| !matches!(i, crate::parse::Item::Use { .. })).map(|i| i.name().to_string()).collect();
+    let roots: std::collections::HashSet<String> = items.iter().filter(|i| !matches!(i, crate::parse::Item::Use { .. } | crate::parse::Item::Decl { .. })).map(|i| i.name().to_string()).collect();
     let items = crate::module::resolve(items, src_len + 1 + KERNEL_PRELUDE.len() + 1, modules, &prelude).map_err(|e| vec![e])?;
-    let all = crate::module::prune(crate::with_prelude(&items, prelude, &roots), &roots);
-    let lowered = kl::lower_kernel(&all, src_len + 1, layouts, lift).map_err(|e| vec![e])?;
+    Ok(crate::module::prune(crate::with_prelude(&items, prelude, &roots), &roots))
+}
+
+/// The shared tables a run reads: the lowered image, then the program's `init` over it.
+fn initial_shared(lowered: &kl::KernelLowered, ctx_words: usize) -> Result<Vec<u32>, Vec<ShaderError>> {
+    let mut shared = lowered.shared_init.clone();
+    if shared.is_empty() {
+        shared.push(0);
+    }
+    if let Some(init) = &lowered.init {
+        let init_regions = ir::Regions {
+            ctx: ctx_words as u32,
+            state: 1,
+            shared: lowered.shared_init.len().max(1) as u32,
+            frame: init.frame_words,
+            shared_writable: true,
+            bufs: Vec::new(),
+            io: false,
+        };
+        if let Err(e) = ir::validate(init, &init_regions) {
+            return Err(vec![ShaderError::new(0, 1, format!("internal compiler error in init: {}", e))]);
+        }
+        let mut ctx = vec![0u32; ctx_words];
+        let mut state = [0u32; 1];
+        let mut scratch = vec![0u32; init.scratch_words()];
+        let mut mem = ir::Mem { ctx: &mut ctx, state: &mut state, shared: ir::Shared::Write(&mut shared), bufs: &[] };
+        let mut io = ir::Io::default();
+        ir::run(init, &mut scratch, &mut mem, &mut io, 1);
+    }
+    Ok(shared)
+}
+
+/// A kernel's text lowered for a host to read (`lower/trace.rs`): nothing is compiled.
+pub(crate) fn trace_source_impl(src: &str) -> Result<crate::lower::trace::KernelTrace, Vec<ShaderError>> {
+    let toks = crate::parse::lex(src).map_err(|e| vec![e])?;
+    let items = crate::parse::Parser::new(&toks).items().map_err(|e| vec![e])?;
+    trace_items_impl(items, src.len())
+}
+
+/// A kernel's syntax tree lowered for a host to read (`lower/trace.rs`): nothing is compiled.
+pub(crate) fn trace_items_impl(items: Vec<crate::parse::Item>, src_len: usize) -> Result<crate::lower::trace::KernelTrace, Vec<ShaderError>> {
+    let all = program_items(items, src_len, &[])?;
+    let lowered = kl::lower_kernel(&all, src_len + 1, &[], None, true).map_err(|e| vec![e])?;
+    let shared = initial_shared(&lowered, K_PARAMS as usize + lowered.params.len())?;
+    crate::lower::trace::KernelTrace::new(lowered, shared).map_err(|e| vec![ShaderError::new(0, 1, format!("internal compiler error: {e}"))])
+}
+
+/// Compiles a kernel's syntax tree: `items` (the kernel's own items, their
+/// spans below `src_len`) with the prelude and the modules they use.
+/// `source` is the kernel's text when it was written as text (empty for
+/// a kernel built from Splash values), kept by the recorder.
+pub(crate) fn compile_items_impl(items: Vec<crate::parse::Item>, src_len: usize, source: &str, layouts: &[Layout], backend: Backend, modules: &[crate::module::Module], lift: Option<crate::lower::LiveLift>) -> Result<Arc<KernelBody>, Vec<ShaderError>> {
+    let all = program_items(items, src_len, modules)?;
+    let lowered = kl::lower_kernel(&all, src_len + 1, layouts, lift, false).map_err(|e| vec![e])?;
+    install_lowered(lowered, source, #[cfg(not(target_arch = "wasm32"))] layouts, backend, #[cfg(not(target_arch = "wasm32"))] modules)
+}
+
+/// Compiles a program a host built as AIR objects ([`crate::ir::to_words`]): an element loop in
+/// the shape [`kl::lower_kernel`] emits, reading and writing `buffers` (buffer 0 is the control
+/// word), `shared` its tables. Nothing is parsed or printed: the program goes straight to the
+/// optimizer and the backends.
+pub(crate) fn compile_air_impl(words: &[u32], shared: &[u32], buffers: &[crate::boundary::AirBufferView<'_>], math: MathMode, backend: Backend) -> Result<Arc<KernelBody>, Vec<ShaderError>> {
+    let Some(program) = crate::ir::from_words(words) else {
+        return Err(vec![ShaderError::new(0, 1, "the host's words are no AIR program".to_string())]);
+    };
+    let buffers = buffers.iter().map(|b| BufferDecl { name: b.name.to_string(), access: if b.write { Access::Write } else { Access::Read }, stride: b.stride }).collect();
+    let lowered = kl::lowered_from_air(program, shared.to_vec(), buffers, math).map_err(|e| vec![e])?;
+    install_lowered(lowered, "", #[cfg(not(target_arch = "wasm32"))] &[], backend, #[cfg(not(target_arch = "wasm32"))] &[])
+}
+
+/// The backends' code and the kernel's body, from a lowered program.
+fn install_lowered(lowered: kl::KernelLowered, source: &str, #[cfg(not(target_arch = "wasm32"))] layouts: &[Layout], backend: Backend, #[cfg(not(target_arch = "wasm32"))] modules: &[crate::module::Module<'_>]) -> Result<Arc<KernelBody>, Vec<ShaderError>> {
+    // The binding table carries word lengths and has no element-kind field.
+    if ir::has_narrow(&lowered.program) || ir::has_narrow(&lowered.flat) {
+        return Err(vec![ShaderError::new(0, 1, "the buffer table requires Word buffers".into())]);
+    }
     let ctx_words = K_PARAMS as usize + lowered.params.len();
     let shared_words = lowered.shared_init.len().max(1);
     let regions = ir::Regions {
@@ -363,32 +444,7 @@ pub(crate) fn compile_items_impl(items: Vec<crate::parse::Item>, src_len: usize,
     if let Err(e) = ir::validate(&lowered.program, &regions) {
         return Err(vec![ShaderError::new(0, 1, format!("internal compiler error: {}", e))]);
     }
-    let mut shared = lowered.shared_init.clone();
-    if shared.is_empty() {
-        shared.push(0);
-    }
-    if let Some(init) = &lowered.init {
-        let init_regions = ir::Regions {
-            ctx: ctx_words as u32,
-            state: 1,
-            shared: shared_words as u32,
-            frame: init.frame_words,
-            shared_writable: true,
-            bufs: Vec::new(),
-            io: false,
-        };
-        if let Err(e) = ir::validate(init, &init_regions) {
-            return Err(vec![ShaderError::new(0, 1, format!("internal compiler error in init: {}", e))]);
-        }
-        let mut ctx = vec![0u32; ctx_words];
-        let mut state = [0u32; 1];
-        let mut scratch = vec![0u32; init.scratch_words()];
-        let zeros = [0f32; 1];
-        let (mut o0, mut o1) = ([0f32; 1], [0f32; 1]);
-        let mut mem = ir::Mem { ctx: &mut ctx, state: &mut state, shared: ir::Shared::Write(&mut shared), bufs: &[] };
-        let mut io = ir::Io { ins: [&zeros, &zeros], outs: [&mut o0, &mut o1] };
-        ir::run(init, &mut scratch, &mut mem, &mut io, 1);
-    }
+    let shared = initial_shared(&lowered, ctx_words)?;
     let flat = lowered.flat;
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let native = if backend == Backend::Native {
@@ -470,7 +526,7 @@ pub(crate) fn compile_items_impl(items: Vec<crate::parse::Item>, src_len: usize,
     }
     #[cfg(not(target_arch = "wasm32"))]
     if RECORDING.load(Ordering::Relaxed) {
-        let modules = modules.iter().map(|m| (m.path.to_string(), m.source.to_string())).collect();
+        let modules = modules.iter().map(|m| KernelModule { path: m.path.to_string(), text: m.source.to_string() }).collect();
         recorded().0.send(Recorded { kernel: KernelRef::from_arc(kernel.clone()), source: source.to_string(), layouts: layouts.to_vec(), modules }).ok();
     }
     #[cfg(target_arch = "wasm32")]
@@ -534,24 +590,39 @@ pub fn take_unlinked() -> Vec<KernelRef> {
 
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// (`crate::end_run`) A recording goes with the run that asked for it.
+pub(crate) fn end_run() {
+    RECORDING.store(false, std::sync::atomic::Ordering::Relaxed);
+    let q = recorded();
+    let rx = q.1.lock().unwrap_or_else(|e| e.into_inner());
+    while rx.try_recv().is_ok() {}
+}
+
 /// A kernel compiled while recording, with what it was compiled from (so
 /// a tool can compile it again elsewhere: its source, host layouts and the
-/// modules its `use` items named).
+/// modules its `use` items named). Built by the caller in its own memory
+/// ([`take_recorded`]).
 pub struct Recorded {
     pub kernel: KernelRef,
     /// Its text; empty for a kernel built from Splash values (the kernel's
     /// program is what a build tool compiles).
     pub source: String,
     pub layouts: Vec<Layout>,
-    /// (path, source) of each module.
-    pub modules: Vec<(String, String)>,
+    /// The modules used to compile this kernel.
+    pub modules: Vec<KernelModule>,
 }
 
-fn recorded() -> &'static (std::sync::mpsc::Sender<Recorded>, std::sync::Mutex<std::sync::mpsc::Receiver<Recorded>>) {
-    static Q: std::sync::OnceLock<(std::sync::mpsc::Sender<Recorded>, std::sync::Mutex<std::sync::mpsc::Receiver<Recorded>>)> = std::sync::OnceLock::new();
+/// The path and source text of a module used by a recorded kernel.
+pub struct KernelModule {
+    pub path: String,
+    pub text: String,
+}
+
+fn recorded() -> &'static (std::sync::mpsc::Sender<Recorded>, relax_api::sync::Mutex<std::sync::mpsc::Receiver<Recorded>>) {
+    static Q: std::sync::OnceLock<(std::sync::mpsc::Sender<Recorded>, relax_api::sync::Mutex<std::sync::mpsc::Receiver<Recorded>>)> = std::sync::OnceLock::new();
     Q.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
-        (tx, std::sync::Mutex::new(rx))
+        (tx, relax_api::sync::Mutex::new(rx))
     })
 }
 
@@ -559,15 +630,93 @@ fn recorded() -> &'static (std::sync::mpsc::Sender<Recorded>, std::sync::Mutex<s
 /// for [`take_recorded`], or stops keeping them: how a build tool learns
 /// which kernels a document compiles while it evaluates it (desktop hosts;
 /// a wasm host links its kernels instead).
+#[relax_api]
 pub fn record_compiled(on: bool) {
     RECORDING.store(on, Ordering::Relaxed);
 }
 
 /// The kernels compiled while recording, since the last call (a build
 /// tool's thread; sending never waits).
+#[inline(always)]
 pub fn take_recorded() -> Vec<Recorded> {
-    let Ok(rx) = recorded().1.lock() else { return Vec::new() };
-    rx.try_iter().collect()
+    let mut out = Vec::new();
+    take_recorded_into(&mut RecordedOut::new(&mut out));
+    out
+}
+
+/// Where [`take_recorded_into`] writes the recorded kernels, into a
+/// caller-owned `Vec<Recorded>`: each kernel, then its layouts (each
+/// followed by its fields), then its modules. The callbacks build every
+/// `String` and `Vec` in the caller's memory and clone the kernel through
+/// its handle.
+#[relax_api(plain)]
+#[repr(C)]
+pub struct RecordedOut<'a> {
+    ctx: *mut u8,
+    push_kernel: unsafe extern "C-unwind" fn(*mut u8, *const KernelRef, *const u8, usize),
+    push_layout: unsafe extern "C-unwind" fn(*mut u8, *const u8, usize, u32),
+    push_layout_field: unsafe extern "C-unwind" fn(*mut u8, *const u8, usize, FieldTy, u32),
+    push_module: unsafe extern "C-unwind" fn(*mut u8, *const u8, usize, *const u8, usize),
+    _out: std::marker::PhantomData<&'a mut u8>,
+}
+
+impl<'a> RecordedOut<'a> {
+    #[inline(always)]
+    pub fn new(out: &'a mut Vec<Recorded>) -> Self {
+        unsafe fn text(ptr: *const u8, len: usize) -> String {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)).to_string()
+        }
+        unsafe extern "C-unwind" fn push_kernel(ctx: *mut u8, kernel: *const KernelRef, source: *const u8, source_len: usize) {
+            let out = &mut *(ctx as *mut Vec<Recorded>);
+            out.push(Recorded { kernel: (*kernel).clone(), source: text(source, source_len), layouts: Vec::new(), modules: Vec::new() });
+        }
+        unsafe extern "C-unwind" fn push_layout(ctx: *mut u8, name: *const u8, name_len: usize, stride: u32) {
+            let out = &mut *(ctx as *mut Vec<Recorded>);
+            if let Some(r) = out.last_mut() {
+                r.layouts.push(Layout { name: text(name, name_len), stride, fields: Vec::new() });
+            }
+        }
+        unsafe extern "C-unwind" fn push_layout_field(ctx: *mut u8, name: *const u8, name_len: usize, ty: FieldTy, offset: u32) {
+            let out = &mut *(ctx as *mut Vec<Recorded>);
+            if let Some(layout) = out.last_mut().and_then(|r| r.layouts.last_mut()) {
+                layout.fields.push(LayoutField { name: text(name, name_len), ty, offset });
+            }
+        }
+        unsafe extern "C-unwind" fn push_module(ctx: *mut u8, path: *const u8, path_len: usize, source: *const u8, source_len: usize) {
+            let out = &mut *(ctx as *mut Vec<Recorded>);
+            if let Some(r) = out.last_mut() {
+                r.modules.push(KernelModule { path: text(path, path_len), text: text(source, source_len) });
+            }
+        }
+        Self { ctx: out as *mut Vec<Recorded> as *mut u8, push_kernel, push_layout, push_layout_field, push_module, _out: std::marker::PhantomData }
+    }
+
+    fn kernel(&mut self, r: &Recorded) {
+        unsafe { (self.push_kernel)(self.ctx, &r.kernel, r.source.as_ptr(), r.source.len()) }
+        for layout in &r.layouts {
+            unsafe { (self.push_layout)(self.ctx, layout.name.as_ptr(), layout.name.len(), layout.stride) }
+            for field in &layout.fields {
+                unsafe { (self.push_layout_field)(self.ctx, field.name.as_ptr(), field.name.len(), field.ty, field.offset) }
+            }
+        }
+        for m in &r.modules {
+            unsafe { (self.push_module)(self.ctx, m.path.as_ptr(), m.path.len(), m.text.as_ptr(), m.text.len()) }
+        }
+    }
+}
+
+/// Drains the recorded kernels into `out`, in recording order.
+#[relax_api]
+pub fn take_recorded_into(out: &mut RecordedOut<'_>) {
+    // The guard drops at the end of this statement: `out` runs the caller's
+    // code, which never runs under the lock.
+    let kernels: Vec<Recorded> = match recorded().1.lock() {
+        Ok(rx) => rx.try_iter().collect(),
+        Err(_) => Vec::new(),
+    };
+    for r in &kernels {
+        out.kernel(r);
+    }
 }
 
 /// A kernel program's identity across hosts: the same program has the
@@ -620,6 +769,7 @@ pub fn mark_wasm_link_thread() {
     wasm_link_thread::mark();
 }
 
+#[relax_api::relax_api(loader = "the loader's precompiled kernels: JIT code has no use for it")]
 pub fn register_precompiled(entries: &[Precompiled]) -> bool {
     #[cfg(target_arch = "wasm32")]
     wasm_link_thread::mark();
@@ -642,6 +792,7 @@ fn precompiled(p: &Program) -> Option<(u32, u32)> {
 
 /// Compiles that found their precompiled code, and compiles that did not
 /// (and were linked at run time), since start.
+#[relax_api::relax_api(loader = "the loader's precompiled kernels: JIT code has no use for it")]
 pub fn precompiled_stats() -> (u32, u32) {
     (PRECOMPILED_HITS.load(Ordering::Relaxed), PRECOMPILED_MISSES.load(Ordering::Relaxed))
 }
@@ -652,7 +803,7 @@ impl KernelBody {
     /// within each worker's share, so the slices running at once cannot
     /// pass the limit; at least four (four-wide code runs whole groups: a
     /// call stops at most four elements a worker past its limit), at most
-    /// a chunk, and a slice's loop count fits the u32 ctx word. Far from
+    /// a chunk, and a slice's host-call work fits its u32 ctx word. Far from
     /// the limit, whole chunks run with no more looks at the count than
     /// one a chunk.
     pub(crate) fn slice(&self, remaining: u64, threads: usize) -> usize {
@@ -830,15 +981,15 @@ impl KernelBody {
                 // One element a call: each stores its own loops' count.
                 let base = ctx[K_BASE as usize];
                 let w = kl::K_WORK as usize;
-                let mut sum = 0u32;
+                let mut sum = 0u64;
                 for e in 0..n {
                     ctx[K_BASE as usize] = base.wrapping_add(e as u32);
-                    ctx[w] = 0;
+                    ctx[w..w + 2].fill(0);
                     call(simd, args(1, frame, ctx));
-                    sum = sum.wrapping_add(ctx[w]);
+                    sum = sum.saturating_add(crate::work::read_count(ctx, w));
                 }
                 ctx[K_BASE as usize] = base;
-                ctx[w] = sum;
+                crate::work::write_count(ctx, w, sum);
             }
         });
         true
@@ -847,9 +998,10 @@ impl KernelBody {
     /// Runs `n` elements and returns the ops they counted: each element's
     /// own, and what their loops counted (ctx `K_WORK`).
     fn run_raw(&self, ctx: &mut [u32], table: &[u64], n: usize, mode: Mode) -> u64 {
-        ctx[kl::K_WORK as usize] = 0;
+        let w = kl::K_WORK as usize;
+        crate::work::write_count(ctx, w, 0);
         self.run_once(ctx, table, n, mode);
-        self.element_work * n as u64 + ctx[kl::K_WORK as usize] as u64
+        self.element_work.saturating_mul(n as u64).saturating_add(crate::work::read_count(ctx, w))
     }
 
     /// One run of the generated code (or the interpreter).
@@ -871,13 +1023,14 @@ impl KernelBody {
                 if n4 < n {
                     // The tail on scalar code, its loops' count added.
                     let w = kl::K_WORK as usize;
-                    let counted = ctx[w];
+                    let counted = crate::work::read_count(ctx, w);
                     let base = ctx[K_BASE as usize];
                     ctx[K_BASE as usize] = base.wrapping_add(n4 as u32);
-                    ctx[w] = 0;
+                    ctx[w..w + 2].fill(0);
                     self.run_once(ctx, table, n - n4, Mode::Scalar);
                     ctx[K_BASE as usize] = base;
-                    ctx[w] = ctx[w].wrapping_add(counted);
+                    let sum = counted.saturating_add(crate::work::read_count(ctx, w));
+                    crate::work::write_count(ctx, w, sum);
                 }
                 return;
             }
@@ -908,14 +1061,12 @@ impl KernelBody {
             }
             let mut state = [0u32; 1];
             // No references over host memory: word access through atomics.
-            let mut bufs = [ir::RawBuf { ptr: std::ptr::null_mut(), len: 0, writable: false }; kl::MAX_BUFFERS];
+            let mut bufs = [ir::RawBuf { elem: ir::Elem::Word, ptr: std::ptr::null_mut(), len: 0, writable: false }; kl::MAX_BUFFERS];
             for k in 0..self.buffers.len() {
-                bufs[k] = ir::RawBuf { ptr: table[2 * k] as *mut u32, len: table[2 * k + 1] as usize, writable: self.buffers[k].access != Access::Read };
+                bufs[k] = ir::RawBuf { elem: ir::Elem::Word, ptr: table[2 * k] as *mut u32, len: table[2 * k + 1] as usize, writable: self.buffers[k].access != Access::Read };
             }
             let mut mem = ir::Mem { ctx, state: &mut state, shared: ir::Shared::Read(&self.shared), bufs: &bufs[..self.buffers.len()] };
-            let zeros = [0f32; 1];
-            let (mut o0, mut o1) = ([0f32; 1], [0f32; 1]);
-            let mut io = ir::Io { ins: [&zeros, &zeros], outs: [&mut o0, &mut o1] };
+            let mut io = ir::Io::default();
             ir::run(&self.flat, &mut scratch[..need], &mut mem, &mut io, n as u32);
         });
     }
@@ -1146,10 +1297,58 @@ pub enum Mode {
 /// entry is four wide (element-local kernels the backend vectorizes) or
 /// scalar. After linking, the host calls [`Kernel::set_wasm_slots`] on
 /// each (`(0, slot)` for a four-wide entry, `(slot, 0)` for a scalar one).
+#[inline(always)]
 pub fn wasm_module(kernels: &[&Kernel], target: crate::wasm::Target) -> Option<(Vec<u8>, Vec<bool>)> {
-    let simd: Vec<bool> = kernels.iter().map(|k| k.parallel_safe && crate::wasm::simd_supported(&k.program)).collect();
-    let entries: Vec<crate::wasm::Entry> = kernels.iter().zip(&simd).map(|(k, s)| crate::wasm::Entry { program: &k.program, simd: *s }).collect();
-    crate::wasm::module(&entries, target).map(|m| (m, simd))
+    let mut out = None;
+    wasm_module_into(kernels, target, true, &mut WasmModuleOut::new(&mut out));
+    out
+}
+
+/// The same kernels as [`wasm_module`] without four-wide code, for a build tool to compare module sizes.
+#[inline(always)]
+pub fn wasm_module_scalar(kernels: &[&Kernel], target: crate::wasm::Target) -> Option<Vec<u8>> {
+    let mut out = None;
+    wasm_module_into(kernels, target, false, &mut WasmModuleOut::new(&mut out));
+    out.map(|(module, _)| module)
+}
+
+/// Where [`wasm_module_into`] writes the module: its bytes and per kernel
+/// whether its entry is four wide, copied into vectors the caller's memory
+/// holds (`None` stays when the kernels do not compile).
+#[relax_api(plain)]
+#[repr(C)]
+pub struct WasmModuleOut<'a> {
+    ctx: *mut u8,
+    write: unsafe extern "C-unwind" fn(*mut u8, *const u8, usize, *const bool, usize),
+    _out: std::marker::PhantomData<&'a mut u8>,
+}
+
+impl<'a> WasmModuleOut<'a> {
+    #[inline(always)]
+    pub fn new(out: &'a mut Option<(Vec<u8>, Vec<bool>)>) -> Self {
+        unsafe extern "C-unwind" fn write(ctx: *mut u8, module: *const u8, module_len: usize, simd: *const bool, simd_len: usize) {
+            let out = &mut *(ctx as *mut Option<(Vec<u8>, Vec<bool>)>);
+            *out = Some((std::slice::from_raw_parts(module, module_len).to_vec(), std::slice::from_raw_parts(simd, simd_len).to_vec()));
+        }
+        Self { ctx: out as *mut Option<(Vec<u8>, Vec<bool>)> as *mut u8, write, _out: std::marker::PhantomData }
+    }
+
+    fn write(&mut self, module: &[u8], simd: &[bool]) {
+        unsafe { (self.write)(self.ctx, module.as_ptr(), module.len(), simd.as_ptr(), simd.len()) }
+    }
+}
+
+/// Compiles the kernels in order, using four-wide entries where supported
+/// if `simd`, and writes the module to `out` (the flags empty without `simd`).
+#[relax_api]
+pub fn wasm_module_into(kernels: &[&Kernel], target: crate::wasm::Target, simd: bool, out: &mut WasmModuleOut<'_>) {
+    let entries: Vec<_> = kernels.iter().map(|k| crate::wasm::Entry {
+        program: &k.program,
+        simd: simd && k.parallel_safe && crate::wasm::simd_supported(&k.program),
+    }).collect();
+    let Some(module) = crate::wasm::module(&entries, target) else { return };
+    let flags: Vec<bool> = if simd { entries.iter().map(|entry| entry.simd).collect() } else { Vec::new() };
+    out.write(&module, &flags);
 }
 
 /// A four-lane install's way to eight lanes: the vector elements run so far (u64::MAX: no

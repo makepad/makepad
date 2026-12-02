@@ -1,5 +1,5 @@
 //! Finished draw reflection shared by live compilation and shader packs.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::{
     heap::ScriptHeap,
     literal::LiteralSite,
@@ -8,9 +8,10 @@ use crate::{
     value::{ScriptObject, ScriptPodType},
 };
 use makepad_live_id::LiveId;
+use makepad_shader::FnReturnFacts;
 /// One io row. Plain data (fixed-layout fields, the pod type boxed): JIT code reads it
 /// without crossing into the VM (relax_api.txt `jit`).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Clone, Debug)]
 pub struct DrawShaderDescIo {
     pub(crate) kind: ShaderIoKind,
@@ -24,12 +25,27 @@ pub struct DrawShaderDescIo {
     pub(crate) buffer_index: Option<usize>,
     /// Uniform buffers: the block name the code declares.
     pub(crate) block_name: Box<str>,
-    /// Textures: the sampler the code samples it with.
-    pub(crate) sampler: usize,
+}
+
+/// A combined GLSL sampler uniform and its logical texture, sampler, and stage mask.
+#[relax_api(plain, run)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawShaderDescGlslTexture {
+    pub(crate) uniform_name: Box<str>,
+    pub(crate) texture_slot: u32,
+    pub(crate) sampler_index: u32,
+    pub(crate) stages: u8,
+}
+
+impl DrawShaderDescGlslTexture {
+    pub fn uniform_name(&self) -> &str { &self.uniform_name }
+    pub fn texture_slot(&self) -> u32 { self.texture_slot }
+    pub fn sampler_index(&self) -> u32 { self.sampler_index }
+    pub fn stages(&self) -> u8 { self.stages }
 }
 
 /// Where a scope uniform's value comes from.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Clone, Debug)]
 #[repr(C, u8)]
 pub enum DrawShaderDescScope {
@@ -41,7 +57,7 @@ pub enum DrawShaderDescScope {
     Fixed(Box<[f32]>),
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Clone, Debug)]
 pub struct DrawShaderDescScopeUniform {
     pub(crate) shader_name: LiveId,
@@ -53,11 +69,12 @@ pub struct DrawShaderDescScopeUniform {
 /// code: the io in the compiler's order, samplers, scope uniforms (in io
 /// order), table constants and uniform buffer bindings. A compile makes one
 /// ([`DrawShaderDesc::from_output`]); a prebuilt shader carries one.
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 #[derive(Clone, Debug, Default)]
 pub struct DrawShaderDesc {
     pub(crate) io: Vec<DrawShaderDescIo>,
     pub(crate) samplers: Vec<ShaderSampler>,
+    pub(crate) glsl_texture_bindings: Vec<DrawShaderDescGlslTexture>,
     pub(crate) scope_uniforms: Vec<DrawShaderDescScopeUniform>,
     pub(crate) table_consts: Vec<ShaderTableConst>,
     /// Live literals that stayed folded (see `ShaderOutput::folded_sites`).
@@ -65,13 +82,14 @@ pub struct DrawShaderDesc {
     pub(crate) uniform_buffer_bindings: UniformBufferBindings,
     /// The shader reads `draw_pass.time`.
     pub(crate) uses_time: bool,
+    pub(crate) return_facts: Box<[FnReturnFacts]>,
 }
 
-#[relax_api]
+#[relax_api(run)]
 impl DrawShaderDesc {
     /// The description of a finished compile (after
     /// `assign_uniform_buffer_indices`).
-    #[relax_api]
+    #[relax_api(run)]
     pub fn from_output(heap: &ScriptHeap, output: &crate::shader_compile::CompiledShader) -> Self {
         let io = output
             .io()
@@ -90,13 +108,6 @@ impl DrawShaderDesc {
                             format!("{}_Uniforms", output.backend().map_io_name(io.name())).into()
                         }
                         _ => Box::default(),
-                    },
-                    sampler: match io.kind().kind() {
-                        crate::shader_output::ShaderIoKindTag::Texture => {
-                            let texture_name = format!("tex_{}", io.name());
-                            output.texture_sampler_index(&texture_name)
-                        }
-                        _ => 0,
                     },
                 }
             })
@@ -123,44 +134,61 @@ impl DrawShaderDesc {
         DrawShaderDesc {
             io,
             samplers: output.samplers().to_vec(),
+            glsl_texture_bindings: output.glsl_texture_bindings().iter().map(|b| DrawShaderDescGlslTexture {
+                uniform_name: b.uniform_name.as_str().into(),
+                texture_slot: b.texture_slot,
+                sampler_index: b.sampler_index,
+                stages: b.stages,
+            }).collect(),
             scope_uniforms,
             table_consts: output.table_consts().to_vec(),
             folded_sites: output.folded_sites().to_vec(),
             uniform_buffer_bindings: output.uniform_buffer_bindings().clone(),
             uses_time: output.uses_time(),
+            return_facts: output.return_facts().into(),
         }
     }
 }
 
 /// [`DrawShaderDesc::view`]: the description as slices of plain rows, borrowed.
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DrawShaderDescView<'a> {
     pub io: &'a [DrawShaderDescIo],
     pub samplers: &'a [ShaderSampler],
+    pub glsl_texture_bindings: &'a [DrawShaderDescGlslTexture],
     pub scope_uniforms: &'a [DrawShaderDescScopeUniform],
     pub table_consts: &'a [ShaderTableConst],
     pub folded_sites: &'a [LiteralSite],
     pub uniform_buffer_bindings: &'a UniformBufferBindings,
     pub uses_time: bool,
+    pub return_facts: &'a [FnReturnFacts],
 }
 
-#[relax_api]
+impl<'a> DrawShaderDescView<'a> {
+    pub fn glsl_texture_bindings(&self) -> &'a [DrawShaderDescGlslTexture] {
+        self.glsl_texture_bindings
+    }
+}
+
+#[relax_api(run)]
 impl DrawShaderDesc {
     /// Every part of the description in one call (the accessors below read it; under Relax
     /// they are compiled on the caller's side).
     #[inline]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn view(&self) -> DrawShaderDescView<'_> {
         DrawShaderDescView {
             io: &self.io,
             samplers: &self.samplers,
+            glsl_texture_bindings: &self.glsl_texture_bindings,
             scope_uniforms: &self.scope_uniforms,
             table_consts: &self.table_consts,
             folded_sites: &self.folded_sites,
             uniform_buffer_bindings: &self.uniform_buffer_bindings,
             uses_time: self.uses_time,
+            return_facts: &self.return_facts,
         }
     }
     #[inline(always)]
@@ -170,6 +198,10 @@ impl DrawShaderDesc {
     #[inline(always)]
     pub fn samplers(&self) -> &[ShaderSampler] {
         self.view().samplers
+    }
+    #[inline(always)]
+    pub fn glsl_texture_bindings(&self) -> &[DrawShaderDescGlslTexture] {
+        self.view().glsl_texture_bindings()
     }
     #[inline(always)]
     pub fn scope_uniforms(&self) -> &[DrawShaderDescScopeUniform] {
@@ -190,6 +222,10 @@ impl DrawShaderDesc {
     #[inline(always)]
     pub fn uses_time(&self) -> bool {
         self.view().uses_time
+    }
+    #[inline(always)]
+    pub fn return_facts(&self) -> &[FnReturnFacts] {
+        self.view().return_facts
     }
 }
 impl DrawShaderDescIo {
@@ -213,9 +249,6 @@ impl DrawShaderDescIo {
     }
     pub fn block_name(&self) -> &str {
         &self.block_name
-    }
-    pub fn sampler(&self) -> usize {
-        self.sampler
     }
 }
 impl DrawShaderDescScopeUniform {

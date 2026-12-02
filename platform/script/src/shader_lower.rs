@@ -5,7 +5,7 @@
 //! collection on `ShaderOutput`, scope uniforms, table constants and live
 //! literals, function memoisation and the loop-cost accounting are the
 //! text compiler's, unchanged.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 use crate::makepad_error_log::*;
 use crate::mod_shader::*;
@@ -85,6 +85,15 @@ impl IrScope {
 }
 
 impl IrVar {
+    /// Why `id`, bound to this, takes no assignment.
+    pub fn not_assignable(&self, id: LiveId) -> String {
+        match self {
+            IrVar::Local(..) | IrVar::CooperativeMatrix(..) => format!("cannot assign to let binding {id:?}"),
+            IrVar::Param(..) => format!("cannot assign to parameter {id:?}"),
+            IrVar::IoSelf(_) | IrVar::ScopeObject(_) | IrVar::PodType(_) => format!("cannot assign to {id:?}: it is not a variable"),
+        }
+    }
+
     pub fn pod(&self) -> ScriptPodType {
         match self {
             IrVar::Param(_, t) | IrVar::Local(_, t, _) | IrVar::PodType(t) => *t,
@@ -131,6 +140,7 @@ pub(crate) enum IrMe {
     },
     LogicOp {
         target_ip: u32,
+        block_depth: usize,
         op: BinOp,
         first: ExprId,
         first_type: ShaderType,
@@ -167,7 +177,7 @@ pub(crate) enum IrMe {
     },
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 pub(crate) struct IrLoopFrame {
     pub literal: Option<u64>,
     /// The `_mp_iter` charge literal, patched when the loop closes.
@@ -202,7 +212,7 @@ pub struct IrFnCompiler {
     pub(crate) ns_input_mark: Option<NsInputMark>,
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Clone, Copy)]
 pub(crate) struct NsInputMark {
     pub tex: ExprId,
@@ -925,7 +935,7 @@ impl IrFnCompiler {
             Opcode::OR => self.handle_arithmetic(vm, output, opargs, BinOp::BitOr, true),
             Opcode::XOR => self.handle_arithmetic(vm, output, opargs, BinOp::BitXor, true),
 
-            Opcode::SLOTS_FRAME | Opcode::ARGS_TO_SLOTS => {}
+            Opcode::NOP | Opcode::SLOTS_FRAME | Opcode::ARGS_TO_SLOTS => {}
             Opcode::NIL_ARM => {}
             Opcode::PUSH_SLOT => {
                 let name = {
@@ -933,7 +943,7 @@ impl IrFnCompiler {
                     let body = &bodies[self.trap.ip.body as usize];
                     let ip = self.trap.ip.index;
                     let mut found = None;
-                    for (frame_ip, names) in body.parser.slot_frames.iter().rev() {
+                    for (frame_ip, names, _, _) in body.parser.slot_frames.iter().rev() {
                         if *frame_ip < ip {
                             found = names.get(opargs.to_u32() as usize).copied();
                             break;

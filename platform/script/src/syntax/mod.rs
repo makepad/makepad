@@ -17,20 +17,48 @@
 //!   insert is written by [`write`] from a Rust [`write::Value`]; that is the
 //!   one way text is produced.
 //!
-//! Operator sequences are kept as written, left to right ([`Kind::Chain`]);
-//! precedence is the VM's, not modelled here. Where the VM decides by
-//! evaluation (a `{` after a name is an object only when it follows
+//! Operator sequences stay flat, in source order ([`Kind::Chain`]);
+//! [`Node::grouped`] applies the VM's precedence ([`operator_order`]). Where the
+//! VM decides by evaluation (a `{` after a name is an object only when it follows
 //! the name closely or the name is a type) the tree follows the same lexical
 //! rules the VM's parser uses.
 
 mod parse;
 pub mod edit;
+pub mod diff;
+pub mod literal_class;
+pub mod widget;
+pub mod quantity;
 pub mod write;
 
 use std::ops::Range;
+use crate::units::UnitTable;
 
 pub use edit::{At, EditError};
-pub use parse::parse_value;
+pub use parse::{parse_value, parse_value_with};
+
+/// The VM parser's binding order for a chain operator; lower orders bind tighter.
+///
+/// Includes the named operators `and`, `or` and `is`, and `>>>` (the unsigned
+/// shift of Splash compute kernels) at the order of `>>`. Returns `None` for
+/// assignments, operators represented by other node kinds, and unknown spellings.
+pub fn operator_order(op: &str) -> Option<u32> {
+    operator_info(op).map(|(order, _)| order)
+}
+
+fn operator_info(op: &str) -> Option<(u32, bool)> {
+    let op = match op {
+        "and" => "&&",
+        "or" => "||",
+        "is" => "is",
+        ">>>" => ">>",
+        op if parse::BINARY.contains(&op) => op,
+        _ => return None,
+    };
+    let op = crate::makepad_live_id::LiveId::from_str(op);
+    let order = crate::parser::State::operator_order(op);
+    (order != 0).then_some((order as u32, crate::parser::State::is_short_circuit_op(op)))
+}
 
 /// A parse failure: where, and what was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +78,36 @@ impl std::fmt::Display for SyntaxError {
 pub struct Node {
     pub span: Range<usize>,
     pub kind: Kind,
+}
+
+/// A `Chain` with the VM's precedence applied.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Grouped<'a> {
+    Operand(&'a Node),
+    Binary {
+        op: &'a str,
+        op_span: Range<usize>,
+        lhs: Box<Grouped<'a>>,
+        rhs: Box<Grouped<'a>>,
+    },
+}
+
+impl Grouped<'_> {
+    /// The source range from the first operand through the last operand.
+    pub fn span(&self) -> Range<usize> {
+        let mut first = self;
+        while let Self::Binary { lhs, .. } = first {
+            first = lhs;
+        }
+        let mut last = self;
+        while let Self::Binary { rhs, .. } = last {
+            last = rhs;
+        }
+        match (first, last) {
+            (Self::Operand(first), Self::Operand(last)) => first.span.start..last.span.end,
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// A `{ ... }` of statements, or a file (no braces).
@@ -98,6 +156,8 @@ pub struct Arm {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
+    /// An over-nested subtree, preserved verbatim in its source span.
+    Error,
     Number(f64),
     /// A string, escapes resolved.
     Str(String),
@@ -150,6 +210,20 @@ pub enum Kind {
     Jump { keyword: String, value: Option<Box<Node>> },
 }
 
+/// Hands each child of a node to a visitor, with the `push` / `extend` of a list.
+struct Push<'f, 'a>(&'f mut dyn FnMut(&'a Node));
+
+impl<'a> Push<'_, 'a> {
+    fn push(&mut self, node: &'a Node) {
+        (self.0)(node);
+    }
+    fn extend(&mut self, nodes: impl Iterator<Item = &'a Node>) {
+        for node in nodes {
+            (self.0)(node);
+        }
+    }
+}
+
 /// An address of a node: child indexes from the root (see [`Node::children`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Loc(pub Vec<usize>);
@@ -193,6 +267,50 @@ impl Step {
 }
 
 impl Node {
+    /// Group a flat chain in linear time, leaving parentheses and other operands intact.
+    ///
+    /// Equal orders associate left. As in the VM, a pending short-circuit
+    /// operator keeps a following range inside its right operand.
+    /// A manually constructed chain with an unknown operator stays one operand.
+    pub fn grouped(&self) -> Grouped<'_> {
+        let Kind::Chain { first, rest } = &self.kind else {
+            return Grouped::Operand(self);
+        };
+        let mut value = Grouped::Operand(first);
+        let mut pending: Vec<(Grouped<'_>, &Link, u32, bool)> = Vec::new();
+        for link in rest {
+            let Some((order, short_circuit)) = operator_info(&link.op) else {
+                return Grouped::Operand(self);
+            };
+            // Ordinary EmitOps cannot pop past ShortCircuitEnd in the VM parser.
+            while pending
+                .last()
+                .is_some_and(|(_, _, previous_order, previous_short)| {
+                    *previous_order <= order && (short_circuit || !*previous_short)
+                })
+            {
+                let (lhs, operator, _, _) = pending.pop().unwrap();
+                value = Grouped::Binary {
+                    op: &operator.op,
+                    op_span: operator.op_span.clone(),
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(value),
+                };
+            }
+            pending.push((value, link, order, short_circuit));
+            value = Grouped::Operand(&link.operand);
+        }
+        while let Some((lhs, operator, _, _)) = pending.pop() {
+            value = Grouped::Binary {
+                op: &operator.op,
+                op_span: operator.op_span.clone(),
+                lhs: Box::new(lhs),
+                rhs: Box::new(value),
+            };
+        }
+        value
+    }
+
     pub fn text<'a>(&self, source: &'a str) -> &'a str {
         &source[self.span.clone()]
     }
@@ -304,8 +422,15 @@ impl Node {
     /// The nodes inside this one, in source order. A [`Loc`] step indexes this list.
     pub fn children(&self) -> Vec<&Node> {
         let mut out: Vec<&Node> = Vec::new();
+        self.for_each_child(&mut |child| out.push(child));
+        out
+    }
+
+    /// Each of [`children`](Self::children) in order, without collecting them.
+    pub fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
+        let mut out = Push(f);
         match &self.kind {
-            Kind::Number(_) | Kind::Str(_) | Kind::Name(_) | Kind::Color(_) | Kind::Ident(_) => {}
+            Kind::Number(_) | Kind::Str(_) | Kind::Name(_) | Kind::Color(_) | Kind::Ident(_) | Kind::Error => {}
             Kind::Call { callee, args, .. } => {
                 out.push(callee);
                 out.extend(args.iter());
@@ -358,24 +483,44 @@ impl Node {
             }
             Kind::Jump { value, .. } => out.extend(value.iter().map(|v| &**v)),
         }
-        out
     }
 
     /// The node at `loc` below this one.
     pub fn at(&self, loc: &[usize]) -> Option<&Node> {
         let mut node = self;
         for &step in loc {
-            node = node.children().get(step).copied()?;
+            node = node.child(step)?;
         }
         Some(node)
     }
 
+    /// Child `index` of [`children`](Self::children).
+    pub fn child(&self, index: usize) -> Option<&Node> {
+        let (mut at, mut found) = (0, None);
+        self.for_each_child(&mut |child| {
+            if at == index {
+                found = Some(child);
+            }
+            at += 1;
+        });
+        found
+    }
+
     /// Visit this node and everything inside it, depth first, in source order.
     pub fn walk<'a>(&'a self, loc: &Loc, f: &mut dyn FnMut(&Loc, &'a Node)) {
+        self.walk_at(&mut loc.clone(), f);
+    }
+
+    /// [`walk`](Self::walk) with one address that each step extends and takes back.
+    fn walk_at<'a>(&'a self, loc: &mut Loc, f: &mut dyn FnMut(&Loc, &'a Node)) {
         f(loc, self);
-        for (i, child) in self.children().into_iter().enumerate() {
-            child.walk(&loc.child(i), f);
-        }
+        let mut i = 0;
+        self.for_each_child(&mut |child| {
+            loc.0.push(i);
+            child.walk_at(&mut *loc, &mut *f);
+            loc.0.pop();
+            i += 1;
+        });
     }
 
     /// The value one step below this one.
@@ -408,19 +553,39 @@ impl Node {
 
 /// A parsed file: its text and its tree. The text is the tree's source of truth;
 /// every edit returns a new `Syntax`.
+///
+/// The parser sizes the tree for its thread's available stack. Walk, print
+/// and drop it on a thread with at least as much stack available as at parse
+/// entry, including when moving a tree between threads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Syntax {
+    diagnostics: Vec<SyntaxError>,
     source: String,
     root: Node,
+    units: UnitTable,
 }
 
 /// Parse a whole file.
 pub fn parse(source: &str) -> Result<Syntax, SyntaxError> {
-    let root = parse::parse_file(source)?;
-    Ok(Syntax { source: source.to_string(), root })
+    parse_with(source, &UnitTable::standard())
+}
+
+/// Parse a whole file with the host's registered number suffixes, kept for edits.
+pub fn parse_with(source: &str, units: &UnitTable) -> Result<Syntax, SyntaxError> {
+    let origin = 0u8;
+    let marker = std::hint::black_box(&origin) as *const u8 as usize;
+    parse_with_budget(source, units, marker, makepad_stack_budget::native_stack_budget(marker))
+}
+
+fn parse_with_budget(source: &str, units: &UnitTable, origin: usize, budget: usize) -> Result<Syntax, SyntaxError> {
+    let (root, diagnostics) = parse::parse_file(source, units, origin, budget)?;
+    Ok(Syntax { diagnostics, source: source.to_string(), root, units: units.clone() })
 }
 
 impl Syntax {
+    /// Nodes skipped to keep deeply nested input safe to edit.
+    pub fn diagnostics(&self) -> &[SyntaxError] { &self.diagnostics }
+
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -562,6 +727,7 @@ pub fn check_nesting(syntax: &Syntax) -> Result<(), String> {
 impl Node {
     pub fn kind_name(&self) -> &'static str {
         match self.kind {
+            Kind::Error => "error",
             Kind::Number(_) => "number",
             Kind::Str(_) => "string",
             Kind::Name(_) => "name",

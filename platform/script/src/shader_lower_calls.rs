@@ -38,6 +38,13 @@ impl IrFnCompiler {
                 return;
             }
             let value = vm.bx.heap.scope_value(self.script_scope, name.into(), self.trap.pass());
+            // `mod(x, y)` is the modulo, as in script functions; `mod` itself
+            // stays the module root (`define_mod_call`).
+            if value == vm.bx.heap.modules.into() {
+                self.mes.push(IrMe::BuiltinCall { name: id!(mod), args: Vec::new() });
+                self.maybe_pop_to_me(vm, output, opargs);
+                return;
+            }
             if let Some(pod_ty) = vm.bx.heap.pod_type(value) {
                 self.handle_pod_type_call(vm, output, opargs, pod_ty, name);
                 return;
@@ -99,6 +106,11 @@ impl IrFnCompiler {
         let elem_data = vm.bx.heap.pod_types[elem_ty.index as usize].clone();
         let elem_inline = ScriptPodTypeInline { self_ref: elem_ty, data: elem_data };
         let align_of = elem_inline.data.ty.align_of();
+        if align_of == 0 {
+            output.push_error("array element type has no size".to_string());
+            script_err_shader!(self.trap, "array element type has no size");
+            return self.push(ShaderType::Error(NIL), NO_EXPR);
+        }
         let raw_size = elem_inline.data.ty.size_of();
         let stride = if raw_size % align_of != 0 { raw_size + (align_of - (raw_size % align_of)) } else { raw_size };
         let array_ty = vm.bx.heap.new_pod_array_type(
@@ -532,6 +544,9 @@ impl IrFnCompiler {
             }
             return;
         }
+        if name == id!(mod) || name == id!(modf) {
+            return self.lower_mod(vm, output, name, args);
+        }
         let builtins = vm.bx.code.builtins.pod.clone();
         if name == id!(instance_index) {
             if output.mode != ShaderMode::Vertex || !args.is_empty() {
@@ -621,12 +636,128 @@ impl IrFnCompiler {
         let Some(op) = Builtin::from_name(name) else {
             return self.push(ShaderType::Pod(ret), NO_EXPR);
         };
+        if matches!(op, Builtin::AtomicAdd | Builtin::AtomicMin | Builtin::AtomicMax) && !exprs.is_empty() {
+            let mut place = exprs[0];
+            if place == NO_EXPR { return self.void_nop(vm); }
+            loop {
+                match self.f.exprs[place as usize].kind {
+                    ExprKind::Index(base, _) | ExprKind::Swizzle(base, _, _) => place = base,
+                    ExprKind::Global(g) if output.compiled.ir.globals[g as usize].kind == IrGlobalKind::Io(IrIo::Storage(true)) => break,
+                    _ => {
+                        output.push_error("atomic_add, atomic_min and atomic_max require an element of a writable device buffer".into());
+                        return self.void_nop(vm);
+                    }
+                }
+            }
+        }
         let rt = Self::ir_ty(vm, output, ret);
         let e = self.expr(ExprKind::Builtin(op, exprs), rt);
         self.push(ShaderType::Pod(ret), e);
     }
 
+    /// `mod(x, y)`, the floored modulo of shading languages,
+    /// `x - y * floor(x / y)` (the result takes y's sign), and `modf(x, y)`,
+    /// the truncating remainder `x - y * trunc(x / y)` (x's sign), on floats
+    /// and float vectors (a scalar beside a vector applies to every lane),
+    /// as in script functions (`define_mod_call`, `x % y`). Both are lowered
+    /// to that arithmetic, so every backend computes the same thing (GLSL's
+    /// own `mod` floors, WGSL's `%`, HLSL's and Metal's `fmod` and SPIR-V's
+    /// OpFRem truncate); literals fold.
+    fn lower_mod(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, name: LiveId, args: Vec<(ShaderType, ExprId)>) {
+        let pods = vm.bx.code.builtins.pod.clone();
+        let floored = name == id!(mod);
+        if args.len() != 2 {
+            let message = format!("{name}(x, y) takes two arguments, not {}", args.len());
+            output.push_error(message.clone());
+            script_err_shader!(self.trap, "{}", message);
+            return self.push(ShaderType::Error(NIL), NO_EXPR);
+        }
+        if args.iter().any(|(_, e)| *e == NO_EXPR) {
+            return self.push(ShaderType::Error(NIL), NO_EXPR);
+        }
+        for (ty, _) in &args {
+            let float = match ty {
+                ShaderType::AbstractInt | ShaderType::AbstractFloat => true,
+                ShaderType::Pod(pt) => crate::shader_lower_ops::is_float_pod(&pods, *pt),
+                _ => false,
+            };
+            if !float {
+                let message = format!("{name}(x, y) takes floats or float vectors; integers use %");
+                output.push_error(message.clone());
+                script_err_shader!(self.trap, "{}", message);
+                return self.push(ShaderType::Error(NIL), NO_EXPR);
+            }
+        }
+        let number = |l: Option<IrLit>| match l {
+            Some(IrLit::AbstractInt(i)) => Some(i as f32),
+            Some(IrLit::AbstractFloat(f)) => Some(f as f32),
+            _ => None,
+        };
+        if let (Some(x), Some(y)) = (number(self.lit_of(args[0].1)), number(self.lit_of(args[1].1))) {
+            // In f32, as the GPU computes it (shader_lower_ops' `fold`).
+            let q = if floored { (x / y).floor() } else { (x / y).trunc() };
+            let e = self.expr(ExprKind::Lit(IrLit::AbstractFloat((x - y * q) as f64)), TY_AFLOAT);
+            return self.push(ShaderType::AbstractFloat, e);
+        }
+        // Each operand is read twice: a plain read is repeated, anything
+        // else is computed once into a temporary.
+        let mut reads = Vec::new();
+        for (ty, e) in args {
+            let expr = &self.f.exprs[e as usize];
+            let (kind, ir_ty) = (expr.kind.clone(), expr.ty);
+            let kind = match kind {
+                ExprKind::Lit(_) | ExprKind::Local(_) | ExprKind::Param(_) | ExprKind::Global(_) => kind,
+                _ => {
+                    let tmp = self.f.local(id!(_mp_mod), 0, ir_ty, false, LocalKind::Temp);
+                    self.emit(Stmt::Local(tmp, e));
+                    ExprKind::Local(tmp)
+                }
+            };
+            reads.push((ty, kind, ir_ty));
+        }
+        let read = |this: &mut Self, i: usize| {
+            let (ty, kind, ir_ty) = reads[i].clone();
+            (ty, this.expr(kind, ir_ty))
+        };
+        let (x0, y0) = (read(self, 0), read(self, 1));
+        let (qt, q) = self.arithmetic(vm, output, BinOp::Div, false, x0, y0);
+        if q == NO_EXPR {
+            return self.push(ShaderType::Error(NIL), NO_EXPR);
+        }
+        let round = if floored { Builtin::Floor } else { Builtin::Trunc };
+        let whole = self.expr(ExprKind::Builtin(round, vec![q]), self.f.ty_of(q));
+        let y1 = read(self, 1);
+        let m = self.arithmetic(vm, output, BinOp::Mul, false, y1, (qt, whole));
+        let x1 = read(self, 0);
+        let (ty, e) = self.arithmetic(vm, output, BinOp::Sub, false, x1, m);
+        self.push(ty, e);
+    }
+
     fn handle_texture_builtin(&mut self, vm: &mut ScriptVm, output: &mut ShaderOutput, method_id: LiveId, tex_type: TextureType, tex: ExprId, args: Vec<(ShaderType, ExprId)>) {
+        if let Some(ExprKind::Global(g)) = self.f.exprs.get(tex as usize).map(|e| &e.kind) {
+            if let IrGlobalKind::StorageTexture(format) = output.compiled.ir.globals[*g as usize].kind {
+                if method_id != id!(write) || args.len() != 2 {
+                    output.push_error("storage textures are write-only; use .write(uint2, texel)".into());
+                    return self.void_nop(vm);
+                }
+                let coord = args[0].1;
+                let value = args[1].1;
+                if coord == NO_EXPR || value == NO_EXPR { return self.void_nop(vm); }
+                if matches!(args[1].0, ShaderType::AbstractInt | ShaderType::AbstractFloat) {
+                    self.concretize(value, format.scalar());
+                }
+                let coord_ty = output.compiled.ir.get(self.f.exprs[coord as usize].ty);
+                let value_ty = output.compiled.ir.get(self.f.exprs[value as usize].ty);
+                let expected = if format.channels() == 1 { IrTy::Scalar(format.scalar()) } else { IrTy::Vec(4, format.scalar()) };
+                if *coord_ty != IrTy::Vec(2, IrScalar::U32) || *value_ty != expected {
+                    output.push_error(format!("storage texture {:?}.write requires vec2u and {:?}", format, expected));
+                    return self.void_nop(vm);
+                }
+                let e = self.expr(ExprKind::Builtin(Builtin::StorageTextureWrite, vec![tex, coord, value]), TY_VOID);
+                self.emit(Stmt::Expr(e));
+                return self.void_nop(vm);
+            }
+        }
         // A namespaced fn's input read (`self.<field>.<method>(self.<at>())`):
         // the parameter that stands for it, and nothing of the read itself.
         if let Some(mark) = self.ns_input_mark.filter(|m| m.tex == tex && tex != NO_EXPR) {
@@ -663,7 +794,24 @@ impl IrFnCompiler {
             exprs.push(*e);
         }
         let vec4 = output.compiled.ir.vec_ty(4, IrScalar::F32);
+        if tex_type == TextureType::Texture3d && output.compiled.backend == crate::shader_backend::ShaderBackend::Rust {
+            output.push_error("volume textures are unsupported by the CPU shader backend".into());
+            return self.push(ShaderType::Error(NIL), NO_EXPR);
+        }
         match method_id {
+            id!(load) if tex_type == TextureType::Texture3d => {
+                let [coord] = exprs.as_slice() else {
+                    output.push_error("texture_3d.load requires one vec3i coordinate".into());
+                    return self.push(ShaderType::Error(NIL), NO_EXPR);
+                };
+                if *coord == NO_EXPR || *output.compiled.ir.get(self.f.ty_of(*coord)) != IrTy::Vec(3, IrScalar::I32) {
+                    output.push_error("texture_3d.load requires a vec3i coordinate (three signed integers)".into());
+                    return self.push(ShaderType::Error(NIL), NO_EXPR);
+                }
+                let level = self.expr(ExprKind::Lit(IrLit::I32(0)), TY_I32);
+                let e = self.expr(ExprKind::TexLoad(tex, *coord, NO_EXPR, level), vec4);
+                self.push(ShaderType::Pod(pods.pod_vec4f), e);
+            }
             id!(sample_compare) => {
                 if tex_type != TextureType::TextureDepth || exprs.len() != 2 {
                     script_err_invalid_args!(self.trap, "texture_depth.sample_compare requires (uv, reference_depth)");
@@ -689,11 +837,18 @@ impl IrFnCompiler {
                 self.push(ShaderType::Pod(pods.pod_f32), e);
             }
             id!(size) => {
-                let v2 = output.compiled.ir.vec_ty(2, IrScalar::F32);
-                let e = self.expr(ExprKind::TexSize(tex), v2);
-                self.push(ShaderType::Pod(pods.pod_vec2f), e);
+                let (lanes, pod) = if tex_type == TextureType::Texture3d {
+                    if !exprs.is_empty() {
+                        output.push_error("texture_3d.size takes no arguments".into());
+                        return self.push(ShaderType::Error(NIL), NO_EXPR);
+                    }
+                    (3, pods.pod_vec3f)
+                } else { (2, pods.pod_vec2f) };
+                let ty = output.compiled.ir.vec_ty(lanes, IrScalar::F32);
+                let e = self.expr(ExprKind::TexSize(tex), ty);
+                self.push(ShaderType::Pod(pod), e);
             }
-            id!(sample) | id!(sample_lod) | id!(sample_nearest) | id!(sample_repeat) => {
+            id!(sample) | id!(sample_lod) | id!(sample_nearest) | id!(sample_repeat) | id!(sample_aniso_repeat) => {
                 let args_ok = if method_id == id!(sample_lod) {
                     exprs.len() == 2
                 } else if method_id == id!(sample_nearest) {
@@ -709,6 +864,8 @@ impl IrFnCompiler {
                     ShaderSampler { filter: SamplerFilter::Nearest, ..ShaderSampler::default() }
                 } else if method_id == id!(sample_repeat) {
                     ShaderSampler { address: SamplerAddress::Repeat, ..ShaderSampler::default() }
+                } else if method_id == id!(sample_aniso_repeat) {
+                    ShaderSampler { address: SamplerAddress::Repeat, anisotropy: output.request_anisotropy(16), ..ShaderSampler::default() }
                 } else {
                     ShaderSampler::default()
                 };
@@ -737,16 +894,19 @@ impl IrFnCompiler {
             // `sample_grad_repeat`: the same with a repeating sampler (a
             // tiled texture read where implicit derivatives are not
             // defined: inside a branch that differs between pixels).
-            id!(sample_grad) | id!(sample_grad_repeat) => {
+            id!(sample_grad) | id!(sample_grad_repeat) | id!(sample_grad_aniso_repeat) => {
                 if exprs.len() != 3 || !matches!(tex_type, TextureType::Texture2d | TextureType::Texture2dArray) {
                     script_err_invalid_args!(self.trap, "texture.{:?}(coord, dx, dy) takes 3 args, on a 2D texture or 2D array (coord.z = layer)", method_id);
                     return self.push(ShaderType::Pod(pods.pod_vec4f), NO_EXPR);
                 }
-                let sampler = output.get_or_create_sampler(if method_id == id!(sample_grad_repeat) {
+                let sampler = if method_id == id!(sample_grad_repeat) {
                     ShaderSampler { address: SamplerAddress::Repeat, ..ShaderSampler::default() }
+                } else if method_id == id!(sample_grad_aniso_repeat) {
+                    ShaderSampler { address: SamplerAddress::Repeat, anisotropy: output.request_anisotropy(16), ..ShaderSampler::default() }
                 } else {
                     ShaderSampler::default()
-                });
+                };
+                let sampler = output.get_or_create_sampler(sampler);
                 let coord = self.settle_float(output, exprs[0], coord_lanes(tex_type));
                 let dx = self.settle_float(output, exprs[1], 2);
                 let dy = self.settle_float(output, exprs[2], 2);
@@ -794,7 +954,7 @@ impl IrFnCompiler {
                     method_id,
                     suggest_from_live_ids(
                         method_id,
-                        &[id!(sample), id!(sample_nearest), id!(sample_repeat), id!(sample_lod), id!(sample_grad), id!(sample_grad_repeat), id!(sample_video), id!(size)]
+                        &[id!(sample), id!(sample_nearest), id!(sample_repeat), id!(sample_aniso_repeat), id!(sample_lod), id!(sample_grad), id!(sample_grad_repeat), id!(sample_grad_aniso_repeat), id!(sample_video), id!(size)]
                     )
                 );
             }
@@ -1087,5 +1247,110 @@ fn is_compute_builtin(op: Builtin) -> bool {
             | Builtin::SubgroupFirst
             | Builtin::Dot4U8
             | Builtin::AtomicAdd
+            | Builtin::AtomicMin
+            | Builtin::AtomicMax
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_identifiers_are_checked_only_in_shaders() {
+        let mut host = ScriptVmHost::new(0i32, ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.bx.captured_errors = Some(Vec::new());
+        let ordinary = "let shade__value = 17.0\nlet _mp_value = 25.0\nshade__value + _mp_value";
+        assert_eq!(vm.eval(ScriptMod::new("", "", "ordinary_names", 0, 0, ordinary, &[])).as_number(), Some(42.0));
+
+        let source = "use mod.pod.*\nuse mod.shader\n{
+            pixel: shader.fragment_output(0, vec4f)
+            mp_backdrop: fn(PARAM: float) -> float { let LOCAL = PARAM + 1.0; return LOCAL }
+            vertex: fn() {}
+            fragment: fn() { self.pixel = vec4f(self.mp_backdrop(0.25)) }
+        }";
+        for (param, local, error) in [
+            ("value", "shade__value", Some("shader identifier `shade__value` contains reserved sequence `__`")),
+            ("_mp_value", "shade", Some("shader identifier `_mp_value` starts with reserved prefix `_mp_`")),
+            ("value", "shade", None),
+        ] {
+            let text = source.replace("PARAM", param).replace("LOCAL", local);
+            let shader = vm.eval(ScriptMod::new("", "", "shader_names", 0, 0, &text, &[])).as_object().expect("shader object");
+            let output = crate::shader_ir_draw::compile_draw_shader_ir_with(&mut vm, shader, &Default::default());
+            if let Some(message) = error {
+                assert_eq!(output.errors.as_slice(), &[message]);
+            } else {
+                assert!(!output.has_errors, "{}", output.error_report());
+                assert!(output.ir.functions.iter().any(|f| f.key_name == id!(mp_backdrop)));
+            }
+        }
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "unexpected Splash diagnostics: {errors:?}");
+    }
+
+    #[test]
+    fn anisotropic_samples_opt_in_and_share_the_repeat_sampler() {
+        let mut host = ScriptVmHost::new(0i32, ());
+        let mut vm = ScriptVm { host: host.host_context(), bx: Box::new(ScriptVmBase::new()) };
+        vm.bx.captured_errors = Some(Vec::new());
+        let source = "use mod.pod.*\nuse mod.math.*\nuse mod.shader\n{
+            geom: shader.vertex_buffer(vec2f, nil)
+            vertex_pos: shader.vertex_position(vec4f)
+            tex: shader.texture_2d(float)
+            layers: shader.texture_2d_array(float)
+            pixel: shader.fragment_output(0, vec4f)
+            vertex: fn() { self.vertex_pos = vec4f(self.geom, 0.0, 1.0) }
+            fragment: fn() {
+                let uv = vec2(0.25, 0.5)
+                let layer = vec3(0.25, 0.5, 0.0)
+                let dx = vec2(0.125, 0.0)
+                let dy = vec2(0.0, 0.125)
+                self.pixel = self.tex.sample_repeat(uv)
+                    + self.tex.sample_grad_repeat(uv, dx, dy)
+                    + self.tex.sample_aniso_repeat(uv)
+                    + self.tex.sample_grad_aniso_repeat(uv, dx, dy)
+                    + self.layers.sample_repeat(layer)
+                    + self.layers.sample_grad_repeat(layer, dx, dy)
+                    + self.layers.sample_aniso_repeat(layer)
+                    + self.layers.sample_grad_aniso_repeat(layer, dx, dy)
+            }
+        }";
+        let shader = vm.eval(ScriptMod::new("", "", "anisotropic_samples", 0, 0, source, &[])).as_object().expect("shader object");
+        for (cap, expected) in [(16, 16), (8, 8), (32, 16), (1, 1), (0, 1)] {
+            let opts = crate::shader_ir_draw::IrCompileOptions { max_sampler_anisotropy: cap, ..Default::default() };
+            let output = crate::shader_ir_draw::compile_draw_shader_ir_with(&mut vm, shader, &opts);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "shader evaluation and lowering errors: {errors:?}");
+            assert!(!output.has_errors, "{}", output.error_report());
+            assert!(output.requests_anisotropy, "an anisotropic request counts even at cap {expected}");
+            assert_eq!(output.samplers.len(), if expected == 1 { 1 } else { 2 }, "only anisotropy separates the samplers");
+            let mut counts = [0; 4];
+            for sample in output.ir.functions.iter().flat_map(|f| &f.exprs).filter_map(|e| {
+                if let ExprKind::Sample(s) = &e.kind { Some(s) } else { None }
+            }) {
+                let (index, anisotropy, grad) = match sample.method {
+                    id!(sample_repeat) => (0, 1, false),
+                    id!(sample_grad_repeat) => (1, 1, true),
+                    id!(sample_aniso_repeat) => (2, expected, false),
+                    id!(sample_grad_aniso_repeat) => (3, expected, true),
+                    _ => panic!("unexpected texture method"),
+                };
+                counts[index] += 1;
+                assert_eq!(output.samplers[sample.sampler as usize], ShaderSampler {
+                    filter: SamplerFilter::Linear, address: SamplerAddress::Repeat,
+                    coord: SamplerCoord::Normalized, is_video: false, compare: false, anisotropy,
+                }, "sampler for {:?}", sample.method);
+                assert_eq!(matches!(sample.kind, SampleKind::Grad), grad, "gradient sampling for {:?}", sample.method);
+                assert_eq!(sample.dx != NO_EXPR && sample.dy != NO_EXPR, grad, "gradient operands for {:?}", sample.method);
+            }
+            assert_eq!(counts, [2; 4], "each method lowers on both 2D and array textures");
+        }
+        assert_eq!(ShaderSampler::video().anisotropy, 1, "video sampling remains isotropic");
+        let plain = source.replace("sample_aniso_repeat(", "sample(").replace("sample_grad_aniso_repeat(", "sample_grad(");
+        let shader = vm.eval(ScriptMod::new("", "", "plain_samples", 0, 0, &plain, &[])).as_object().expect("plain shader object");
+        let output = crate::shader_ir_draw::compile_draw_shader_ir_with(&mut vm, shader, &Default::default());
+        assert!(!output.has_errors, "{}", output.error_report());
+        assert!(!output.requests_anisotropy, "plain texture samples must share a program across caps");
+    }
 }

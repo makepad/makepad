@@ -66,7 +66,7 @@ pub fn hlsl_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shader
                 if k < 32 && tt == TextureType::Texture2d {
                     if let Some(g) = ir.find_global(IrGlobalKind::Io(IrIo::Texture(tt)), io.name) {
                         cx.pick_twins.push((g, k));
-                        twins.push((k, cx.plain_global_name(g)));
+                        twins.push((k, pick_twin_name(&cx.plain_global_name(g))));
                     }
                 }
                 k += 1;
@@ -132,6 +132,9 @@ pub fn hlsl_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shader
     }
 
     let mut out = String::new();
+    for b in &info.storage_buffers {
+        crate::shader_ir_compute_text::hlsl_buffer_declaration(&cx, b, &mut out);
+    }
     out.push_str("#pragma pack_matrix(row_major)\n");
     let mut done = vec![false; ir.structs.len()];
     for s in 0..ir.structs.len() {
@@ -199,7 +202,7 @@ pub fn hlsl_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shader
     }
     if pick {
         for (k, name) in &twins {
-            writeln!(out, "Texture2D {}__pick : register(t{});", name, ntex as u32 + 1 + k).ok();
+            writeln!(out, "Texture2D {} : register(t{});", name, ntex as u32 + 1 + k).ok();
         }
         out.push_str(HLSL_PICK);
     }
@@ -212,7 +215,7 @@ pub fn hlsl_draw(output: &ShaderOutput, types: &impl crate::shader_types::Shader
         }
         let name = cx.global_name(g as GlobalId);
         match glob.kind {
-            IrGlobalKind::Io(IrIo::Geometry | IrIo::DynInstance | IrIo::RustInstance | IrIo::Varying | IrIo::FragmentOutput(_) | IrIo::FragmentDepth)
+            IrGlobalKind::Io(IrIo::Geometry | IrIo::DynInstance | IrIo::RustInstance | IrIo::Varying | IrIo::FragmentOutput(_) | IrIo::FragmentDepth | IrIo::FragmentPosition)
             | IrGlobalKind::VertexPosition
             | IrGlobalKind::InstanceIndex => {
                 writeln!(out, "static {};", cx.decl(glob.ty, &name)).ok();
@@ -339,13 +342,14 @@ float4 _mp_pick_sample(uint b, Texture2D tw, float4 c, float2 uv) {
 }
 ";
 
-const HLSL_HELPERS: &str = "float2 _mp_unpack2f16(float x) { uint u = asuint(x); return float2(f16tof32(u & 0xffff), f16tof32(u >> 16)); }
+pub(crate) const HLSL_HELPERS: &str = "float2 _mp_unpack2f16(float x) { uint u = asuint(x); return float2(f16tof32(u & 0xffff), f16tof32(u >> 16)); }
 float4 _mp_unpack4u8(float x) { uint u = asuint(x); return float4(float(u & 0xff), float((u >> 8) & 0xff), float((u >> 16) & 0xff), float((u >> 24) & 0xff)) * (1.0 / 255.0); }
 float2 _mp_unpack_half2x16(uint u) { return float2(f16tof32(u & 0xffff), f16tof32(u >> 16)); }
 float2 _mp_unpack_unorm2x16(uint u) { return float2(float(u & 0xffff), float(u >> 16)) * (1.0 / 65535.0); }
 float2 _mp_unpack_snorm2x16(uint u) { int2 i = int2(int(u << 16), int(u)) >> 16; return clamp(float2(i) / 32767.0, -1.0, 1.0); }
 float4 _mp_unpack_unorm4x8(uint u) { return float4(float(u & 0xff), float((u >> 8) & 0xff), float((u >> 16) & 0xff), float((u >> 24) & 0xff)) * (1.0 / 255.0); }
 float4 _mp_unpack_snorm4x8(uint u) { int4 i = int4(int(u << 24), int(u << 16), int(u << 8), int(u)) >> 24; return clamp(float4(i) / 127.0, -1.0, 1.0); }
+float3 _mpTexSize3D(Texture3D tex) { uint w, h, d; tex.GetDimensions(w, h, d); return float3(w, h, d); }
 float2 _mpTexSize2D(Texture2D tex) { uint w, h; tex.GetDimensions(w, h); return float2(w, h); }
 float2 _mpTexSize2D(Texture2D<float> tex) { uint w, h; tex.GetDimensions(w, h); return float2(w, h); }
 #define _mp_asinh(x) log((x) + sqrt((x) * (x) + 1.0))

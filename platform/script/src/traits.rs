@@ -1,4 +1,4 @@
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use crate::apply::*;
 use crate::heap::*;
 use crate::value::*;
@@ -19,7 +19,7 @@ pub trait ScriptDeriveMarker {}
 /// `script_type_id_static` gets the id of `core::any::type_name::<Self>()` (such types exist
 /// only in the code of the compiler that names them). Registration checks for collisions
 /// (ScriptHeap::register_type).
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ScriptTypeId {
@@ -206,7 +206,7 @@ pub fn script_derive_enum_type_check(heap: &ScriptHeap, value: ScriptValue, vari
 
 // The per-type functions the VM calls (type checks, proto builders) are `extern "C-unwind"`
 // trampolines over the trait methods: the VM calls them without knowing which compiler built
-// the type (local/plans/loader-core.md section 8). Same cost as a Rust fn pointer.
+// the type. Same cost as a Rust fn pointer.
 pub type ScriptTypeCheckFn = extern "C-unwind" fn(&ScriptHeap, ScriptValue) -> bool;
 pub type ScriptProtoBuildFn = extern "C-unwind" fn(&mut ScriptVm, &mut ScriptTypeProps) -> ScriptValue;
 pub type ScriptProtoPropsFn = extern "C-unwind" fn(&mut ScriptVm, ScriptObject, &mut ScriptTypeProps);
@@ -237,14 +237,14 @@ pub extern "C-unwind" fn script_on_proto_methods_c<T: ScriptHook + ?Sized>(vm: &
     T::on_proto_methods(vm, object)
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Clone, Copy, Debug)]
 pub struct ScriptTypeProp {
     pub order: u32,
     pub ty: ScriptTypeId,
 }
 
-#[relax_api(handle, default)]
+#[relax_api(handle, default, run)]
 #[derive(Default, Debug)]
 pub struct ScriptTypeProps {
     pub props: LiveIdMap<LiveId, ScriptTypeProp>,
@@ -259,12 +259,12 @@ pub struct ScriptTypeProps {
 pub const PROPS_INSERT: u32 = 0;
 pub const PROPS_MARK_RUST_INSTANCE_START: u32 = 1;
 
-#[relax_api]
+#[relax_api(run)]
 impl ScriptTypeProps {
     /// Edits the props by `op`: [`PROPS_INSERT`] adds field `id` of type `ty`;
     /// [`PROPS_MARK_RUST_INSTANCE_START`] marks the current position as where Rust instance
     /// fields begin.
-    #[relax_api]
+    #[relax_api(run)]
     pub fn edit(&mut self, op: u32, id: LiveId, ty: ScriptTypeId) {
         match op {
             PROPS_INSERT => {
@@ -309,7 +309,7 @@ impl ScriptTypeProps {
 
     /// # Safety
     /// `ctx` must remain valid for each synchronous invocation of `push`.
-    #[relax_api]
+    #[relax_api(run)]
     pub unsafe fn ordered_with(&self, rust_only: bool, ctx: *mut u8, push: unsafe extern "C-unwind" fn(*mut u8, LiveId, ScriptTypeId)) {
         let mut ordered: Vec<_> = self.props.iter().filter(|(_, prop)| !rust_only || prop.order >= self.rust_instance_start).collect();
         ordered.sort_by_key(|(_, prop)| prop.order);
@@ -317,7 +317,7 @@ impl ScriptTypeProps {
     }
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 pub struct ScriptTypeObject {
     pub(crate) type_id: ScriptTypeId,
     pub(crate) check: ScriptTypeCheckFn,
@@ -345,13 +345,13 @@ pub(crate) fn script_type_id_collision(id: ScriptTypeId, have: Option<&str>, new
     panic!("ScriptTypeId collision: {:?} is registered for `{}` and now for `{}`", id, have.unwrap_or("?"), new.unwrap_or("?"))
 }
 
-#[relax_api(marked)]
+#[relax_api(marked, run)]
 impl ScriptTypeCheck {
     /// A check holding `props` (taken), `object` (moved in; null: none) and `is_repr_u32_enum`.
     ///
     /// # Safety
     /// `object` is null or a readable `ScriptTypeObject` the caller relinquishes.
-    #[relax_api]
+    #[relax_api(run)]
     pub unsafe fn build(props: &mut ScriptTypeProps, object: *const ScriptTypeObject, is_repr_u32_enum: bool) -> Self {
         let object = if object.is_null() { None } else { Some(std::ptr::read(object)) };
         Self { props: std::mem::take(props), object, is_repr_u32_enum }
@@ -361,11 +361,11 @@ impl ScriptTypeCheck {
         // SAFETY: no object
         unsafe { Self::build(props, std::ptr::null(), false) }
     }
-    #[relax_api]
+    #[relax_api(run)]
     pub fn props(&self) -> &ScriptTypeProps { &self.props }
 }
 
-#[relax_api(handle)]
+#[relax_api(handle, run)]
 pub struct ScriptTypeCheck {
     pub props: ScriptTypeProps,
     pub object: Option<ScriptTypeObject>,
@@ -373,7 +373,7 @@ pub struct ScriptTypeCheck {
     pub is_repr_u32_enum: bool,
 }
 
-#[relax_api(plain)]
+#[relax_api(plain, run)]
 #[derive(Copy, Clone, Hash, Eq, PartialEq)]
 pub struct ScriptTypeIndex(pub(crate) u32);
 
@@ -490,16 +490,30 @@ pub fn script_type_check_inner(
 // one call here instead of an inline block, so the per-field work is compiled
 // once per field TYPE (or not generic at all) rather than once per struct and
 // field. Not meant to be called by hand.
-#[relax_api]
+#[relax_api(run)]
 impl ScriptVm<'_> {
     /// The `#[live]` / `#[apply_default]` fields of one derived `script_apply`, resolved in one
     /// call (ScriptHeap::resolve_fields): `fields` sorted by id with each field's slot, `out` the
     /// slots in declaration order; a field set nowhere holds `ScriptValue::NOT_FOUND`. Eval applies
     /// read only the object's own map.
     #[doc(hidden)]
-    #[relax_api]
+    #[relax_api(run)]
     pub fn script_derive_resolve(&mut self, apply: &Apply, value: ScriptValue, fields: &[(LiveId, u32)], out: &mut [ScriptValue]) {
         self.heap().resolve_fields(value, apply.is_eval(), fields, out)
+    }
+
+    /// A live edit keeps runtime state when the old and new templates resolve the same value,
+    /// including a field set nowhere in either template.
+    #[doc(hidden)]
+    #[relax_api(run)]
+    #[inline(never)]
+    pub fn script_derive_unchanged(&mut self, apply: &Apply, old: ScriptValue, key: LiveId, slot: ScriptValue) -> bool {
+        if !apply.is_live_edit_reload() || !old.is_object() {
+            return false;
+        }
+        let mut old_value = [ScriptValue::NOT_FOUND];
+        self.heap().resolve_fields(old, false, &[(key, 0)], &mut old_value);
+        self.heap().deep_eq(old_value[0], slot)
     }
 
     /// One resolved field of `script_apply`: apply `slot` to the field; a field set nowhere gets,
@@ -556,7 +570,9 @@ impl ScriptVm<'_> {
             return value;
         }
         let proto = T::script_proto(self).into();
+        if self.heap().allocation_error_pending() { return NIL; }
         let obj = self.new_with_proto_of(proto);
+        if self.heap().allocation_error_pending() { return obj.into(); }
         this.script_to_value_props(self, obj);
         obj.into()
     }
@@ -565,8 +581,10 @@ impl ScriptVm<'_> {
     /// values[i]`, in order, in one call.
     #[doc(hidden)]
     pub fn script_derive_set_props(&mut self, obj: ScriptObject, ids: &[LiveId], values: &[ScriptValue]) {
+        if self.heap().allocation_error_pending() { return; }
         for (id, value) in ids.iter().zip(values) {
             self.set_value_trap_of(obj, ScriptValue::from_id(*id), *value);
+            if self.heap().allocation_error_pending() { break; }
         }
     }
 
@@ -607,12 +625,25 @@ impl ScriptVm<'_> {
         repr_value: Option<f64>,
     ) {
         let bare = self.new_with_proto_of(LiveId::from_str_with_lut(proto_name).unwrap().into());
+        if self.heap().allocation_error_pending() { return; }
         if let Some(repr_value) = repr_value {
             self.set_value_trap_of(bare, id!(_repr_u32_enum_value).into(), repr_value.into());
+            if self.heap().allocation_error_pending() { return; }
         }
         self.set_value_trap_of(enum_object, key.into(), bare.into());
+        if self.heap().allocation_error_pending() { return; }
         self.set_value_trap_of(bare, LiveId::from_str_with_lut("__enum").unwrap().into(), LiveId::from_str_with_lut(enum_name).unwrap().into());
+        if self.heap().allocation_error_pending() { return; }
         self.heap_mut().freeze(bare);
+    }
+
+    /// Records the argument types of a derived enum's tuple variant, so a value built from data
+    /// (`typed_value`) can check and build each argument without calling the constructor.
+    #[doc(hidden)]
+    #[relax_api(run)]
+    #[inline(never)]
+    pub fn script_derive_enum_tuple_args(&mut self, enum_ty: ScriptTypeId, variant: LiveId, args: &[ScriptTypeId]) {
+        self.bx.heap.tuple_arg_types.insert((enum_ty, variant), args.into());
     }
 
     /// The constructor method of a tuple variant of a derived enum: builds
@@ -630,11 +661,13 @@ impl ScriptVm<'_> {
         line: u32,
     ) -> ScriptValue {
         let tuple = self.new_with_proto_of(key.into());
+        if self.heap().allocation_error_pending() { return NIL; }
         self.set_value_trap_of(
             tuple,
             LiveId::from_str_with_lut("__enum").unwrap().into(),
             LiveId::from_str_with_lut(enum_name).unwrap().into(),
         );
+        if self.heap().allocation_error_pending() { return NIL; }
         if self.heap().vec_len(args) != checks.len() {
             self.script_derive_push_err(
                 ScriptValue::script_err_invalid_args,
@@ -743,9 +776,13 @@ impl ScriptVm<'_> {
 /// Non-generic body of the default `ScriptNew::script_pod`: the pod struct type of a registered
 /// type (`type_name` for the layout assertions' messages).
 #[inline(never)]
-#[relax_api]
+#[relax_api(run)]
 pub fn script_pod_inner(vm: &mut ScriptVm, type_id: ScriptTypeId, type_name: &str) -> Option<ScriptPodType> {
     use crate::pod::*;
+    // one pod type per Rust type (`ScriptHeap::rust_pod_types`)
+    if let Some(pt) = vm.bx.heap.rust_pod_types.get(&type_id).copied() {
+        return Some(pt);
+    }
     use makepad_math::{
         F16x2, F16x4, I16x2, Mat4f, Quat, SNorm16x2, SNorm8x4, U16x2, UNorm16x2, UNorm8x4,
         Vec2f, Vec3f, Vec4f,
@@ -916,6 +953,8 @@ pub fn script_pod_inner(vm: &mut ScriptVm, type_id: ScriptTypeId, type_name: &st
     let pt = vm.bx.heap.new_pod_type(pod_obj, None, pod_ty, NIL);
     vm.bx.heap.set_object_pod_type(pod_obj, pt);
     vm.bx.heap.freeze(pod_obj);
+    vm.bx.heap.set_static(pod_obj.into());
+    vm.bx.heap.rust_pod_types.insert(type_id, pt);
 
     Some(pt)
 }
@@ -1140,8 +1179,11 @@ pub trait ScriptApply {
     /// with the same source location won't create multiple code blocks.
     /// The script code should be wrapped as `__script_source__{...}` and this method
     /// sets `__script_source__` on the scope to `self.script_source()` before evaluation.
+    /// A target without a source (an empty widget ref) has nothing to build from, so nothing
+    /// is evaluated or applied: the callsite's scope may still hold an earlier call's source.
     fn script_apply_eval(&mut self, vm: &mut ScriptVm, script_mod: ScriptMod) {
         let source = self.script_source();
+        if source == ScriptObject::ZERO { return }
         let value = vm.eval_with_source(script_mod, source);
         self.script_apply(vm, &Apply::Eval, &mut Scope::default(), value);
     }
