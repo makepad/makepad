@@ -3,7 +3,7 @@
 //! more values live at once than there are registers -- run through every tier this crate and the
 //! back end have (baseline and thorough register allocation, the spill-elision and copy-reuse
 //! knobs off and on, the O2 clean-up passes and the O3 loop passes) and compared with a direct
-//! RIR evaluator: the result, every memory word, and (MAKEPAD_RUN_OPT=+checkra, on here) the
+//! RIR evaluator: the result, every memory word, and (RELAX_OPT=+checkra, on here) the
 //! register allocation checker. A mismatch prints the seed and the knob set; `FUZZ_SEED=<n>`
 //! reruns one program, `FUZZ_N=<count>` sets how many (the gate's long run on a node).
 #![cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
@@ -24,6 +24,21 @@ impl Rng {
         self.below(100) < pct
     }
 }
+
+thread_local! {
+    /// The wide-constant programs (wide_constant_programs_agree, or FUZZ_WIDE=1 with FUZZ_SEED):
+    /// immediates and compare constants from the edges of the 32- and 64-bit ranges, some ops in
+    /// place. Off, the generator draws exactly what it always drew (the seeds keep their programs).
+    static WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The rotated-latch programs (rotated_latch_programs_agree, or FUZZ_ROTATED=1 with
+    /// FUZZ_SEED): half the counted loops test at the bottom, the counter's old value copied
+    /// before its step (`k = i; i = i + 1; branch i < n`). Off, the generator draws what it drew.
+    static ROTATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Constants at the edges of the imm32 forms: a 64-bit op's imm32 is sign-extended, so these
+/// must reach the code whole (`x & 0xffff_ffff` in place was once `and r64, -1`).
+const WIDE_K: [i64; 14] = [0xffff_ffff, 0x8000_0000, 0x7fff_ffff, -0x8000_0000, -0x8000_0001, 0x1_0000_0000, 0x1_0000_00ff, 1 << 40, 0xffff_ffff_0000, -1, i64::MIN, i64::MAX, 0x7fff_ffff_ffff_0000, -0x1_0000_0001];
 
 /// words of the memory buffer: [0, INT_WORDS) integers, [INT_WORDS, WORDS) floats
 const INT_WORDS: usize = 48;
@@ -107,6 +122,12 @@ impl Gen<'_> {
         let v = self.int();
         let c = self.f.vreg(Cls::I);
         let k = self.r.below(3) as i64;
+        if WIDE.get() && self.r.chance(30) {
+            let k = WIDE_K[self.r.below(WIDE_K.len() as u64) as usize];
+            let (cc, sg) = (CONDS[self.r.below(6) as usize], self.r.chance(50));
+            self.i(Inst::ICmpI(cc, sg, c, v, k));
+            return c;
+        }
         self.i(Inst::ICmpI(Cond::Gt, false, c, v, k));
         c
     }
@@ -153,7 +174,16 @@ impl Gen<'_> {
                 let (op, ty) = self.op_ty();
                 let a = self.canon(a, ty);
                 // (an immediate in the type's canonical form, as lowering makes them)
-                let k = if matches!(op, IOp::Shl | IOp::Shr) { self.r.below(ty.bits as u64) as i64 } else if op == IOp::Rotl { self.r.below(200) as i64 } else { passes::fold_ibin(IOp::Add, ty, self.r.below(200) as i64 - 60, 0).unwrap() };
+                let mut k = if matches!(op, IOp::Shl | IOp::Shr) { self.r.below(ty.bits as u64) as i64 } else if op == IOp::Rotl { self.r.below(200) as i64 } else { passes::fold_ibin(IOp::Add, ty, self.r.below(200) as i64 - 60, 0).unwrap() };
+                if WIDE.get() && !matches!(op, IOp::Shl | IOp::Shr | IOp::Rotl) && self.r.chance(50) {
+                    // (in the type's canonical form, as lowering makes them)
+                    k = passes::fold_ibin(IOp::Add, ty, WIDE_K[self.r.below(WIDE_K.len() as u64) as usize], 0).unwrap();
+                    if ty.bits == 64 && !self.counters.contains(&a) && self.r.chance(50) {
+                        // in place: the result register is the operand's
+                        self.i(Inst::IBinI(op, ty, a, a, k));
+                        return;
+                    }
+                }
                 let d = self.dst_i();
                 self.i(Inst::IBinI(op, ty, d, a, k));
             }
@@ -274,6 +304,30 @@ impl Gen<'_> {
         let src = self.int();
         self.i(Inst::IBinI(IOp::And, W64, n, src, 7));
         self.i(Inst::Iconst(i, 0));
+        if ROTATED.get() && self.r.chance(50) {
+            // the copy k of the old count is read after the loop: live out of the latch, where
+            // the step reads i last and the branch reads it again (copy_reuse, regress_latch_step)
+            let (k, c2) = (self.f.vreg(Cls::I), self.f.vreg(Cls::I));
+            self.i(Inst::Iconst(k, 0));
+            self.i(Inst::ICmp(Cond::Lt, false, c, i, n));
+            let (body, exit) = (self.f.block(), self.f.block());
+            self.f.blocks[self.cur as usize].term = Term::Branch(c, body, exit);
+            self.cur = body;
+            let (ni, nf) = (self.ints.len(), self.flts.len());
+            self.ints.push(i);
+            self.counters.push(i);
+            self.seq(depth + 1);
+            self.counters.pop();
+            self.ints.truncate(ni);
+            self.flts.truncate(nf);
+            self.i(Inst::Mov(k, i));
+            self.i(Inst::IBinI(IOp::Add, W64, i, i, 1));
+            self.i(Inst::ICmp(Cond::Lt, false, c2, i, n));
+            self.f.blocks[self.cur as usize].term = Term::Branch(c2, body, exit);
+            self.cur = exit;
+            self.ints.push(k);
+            return;
+        }
         let (h, body, exit) = (self.f.block(), self.f.block(), self.f.block());
         self.f.blocks[self.cur as usize].term = Term::Jump(h);
         self.cur = h;
@@ -522,7 +576,7 @@ fn eval(f: &Func, mem: &mut [u64; WORDS], args: [u64; 3]) -> Option<u64> {
 
 #[cfg(target_arch = "x86_64")]
 fn native(o: &relax_session::Options, f: &Func, thorough: bool) -> Result<Vec<u8>, String> {
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: thorough, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(thorough);
     let c = relax_backend::x64::compile(o, f, &env)?;
     // (the float constant pool follows the text: the whole code runs; nothing to link here)
     if !c.relocs.is_empty() {
@@ -533,7 +587,7 @@ fn native(o: &relax_session::Options, f: &Func, thorough: bool) -> Result<Vec<u8
 
 #[cfg(target_arch = "aarch64")]
 fn native(o: &relax_session::Options, f: &Func, thorough: bool) -> Result<Vec<u8>, String> {
-    let env = relax_backend::arm64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: thorough, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::arm64::Env::standalone(thorough);
     let c = relax_backend::arm64::compile(o, f, &env)?;
     // (the float constant pool follows the text: the whole code runs; nothing to link here)
     if !c.relocs.is_empty() {
@@ -762,11 +816,11 @@ fn random_programs_agree_across_tiers() {
                         let g = pipe(&o, &r, p);
                         eprintln!("reduced {:#x} {:?} {:?} thorough={}:\n{}", s, p, knobs, thorough, r.dump());
                         eprintln!("after the pipeline:\n{}", g.dump());
-                        // the allocation (MAKEPAD_RUN_RA_TRACE) and the code (FUZZ_CODE_OUT=<file>)
+                        // the allocation (RELAX_RA_TRACE) and the code (FUZZ_CODE_OUT=<file>)
                         // of the reduced program, for reading the miscompile
-                        std::env::set_var("MAKEPAD_RUN_RA_TRACE", &r.name);
+                        std::env::set_var("RELAX_RA_TRACE", &r.name);
                         let bytes = native(&o, &g, thorough).unwrap();
-                        std::env::remove_var("MAKEPAD_RUN_RA_TRACE");
+                        std::env::remove_var("RELAX_RA_TRACE");
                         if let Ok(path) = std::env::var("FUZZ_CODE_OUT") {
                             std::fs::write(path, &bytes).unwrap();
                         }
@@ -787,6 +841,8 @@ fn random_programs_agree_across_tiers() {
         eprintln!("{:#x} agrees everywhere", s);
         return;
     }
+    WIDE.set(std::env::var_os("FUZZ_WIDE").is_some());
+    ROTATED.set(std::env::var_os("FUZZ_ROTATED").is_some());
     if let Some(s) = std::env::var("FUZZ_SEED").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()) {
         eprintln!("{:?}", check(s));
         if let Ok(dump) = std::env::var("FUZZ_DUMP") {
@@ -813,6 +869,36 @@ fn random_programs_agree_across_tiers() {
     }
     eprintln!("fuzz: {} programs, {} native runs, {} disagree", n, runs, fails.len());
     assert!(fails.is_empty(), "programs disagreeing across tiers (rerun with FUZZ_SEED=<hex>): {:x?}", fails);
+}
+
+/// The wide-constant programs: as random_programs_agree_across_tiers, with constants from the
+/// edges of the imm32 range (WIDE_K), some 64-bit ops in place. Rerun one with FUZZ_WIDE=1
+/// FUZZ_SEED=<hex> in random_programs_agree_across_tiers.
+#[test]
+fn wide_constant_programs_agree() {
+    WIDE.set(true);
+    let n: u64 = std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let first: u64 = std::env::var("FUZZ_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let fails: Vec<String> = (first..first + n).filter_map(|k| check(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)).err()).collect();
+    for e in &fails {
+        eprintln!("fuzz: wide {}", e);
+    }
+    assert!(fails.is_empty(), "wide-constant programs disagree (rerun with FUZZ_WIDE=1 FUZZ_SEED=<hex>):\n{}", fails.join("\n"));
+}
+
+/// The rotated-latch programs: as random_programs_agree_across_tiers, half the counted loops
+/// rotated with the counter's old value copied before its step (ROTATED). Rerun one with
+/// FUZZ_ROTATED=1 FUZZ_SEED=<hex> in random_programs_agree_across_tiers.
+#[test]
+fn rotated_latch_programs_agree() {
+    ROTATED.set(true);
+    let n: u64 = std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let first: u64 = std::env::var("FUZZ_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let fails: Vec<String> = (first..first + n).filter_map(|k| check(k.wrapping_mul(0x9e37_79b9_7f4a_7c15)).err()).collect();
+    for e in &fails {
+        eprintln!("fuzz: rotated {}", e);
+    }
+    assert!(fails.is_empty(), "rotated-latch programs disagree (rerun with FUZZ_ROTATED=1 FUZZ_SEED=<hex>):\n{}", fails.join("\n"));
 }
 
 /// Seeds the clock-seeded batch found (FUZZ-NEW): they block from then on, in every tier.
@@ -1015,6 +1101,105 @@ fn regress_dead_copy_not_reused() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The latch of `vec![x; n]` (Vec's extend_with: `while i + 1 < n { write(i, x.clone()); i += 1;
+/// len = i }`, then x moved into slot i) rotated and copy-propagated: `i = t; len = t; t = t + 1;
+/// branch t < n`. With t spilled and i in a register (12 values read 8 times each per iteration
+/// live across the loop and its call: the clone kept as a call), the step reads t through i's
+/// register (copy_reuse); the branch, emitted at the step's position after it ran, read that
+/// register too: the old count. The clone ran n times instead of n - 1 and x went one slot past
+/// the buffer (an O3 build corrupted the heap). Word 41 counts the clones, word 40 is len.
+fn regress_latch_step() -> Func {
+    let mut f = Func::new("regress_latch_step".to_string(), 0);
+    let mem = f.vreg(Cls::I);
+    let ps: Vec<VReg> = (0..3).map(|_| f.vreg(Cls::I)).collect();
+    f.params = std::iter::once(mem).chain(ps.iter().copied()).collect();
+    f.rets = vec![Cls::I];
+    let (b0, body, exit) = (f.block(), f.block(), f.block());
+    let push = |f: &mut Func, b: u32, i: Inst| {
+        f.blocks[b as usize].insts.push(i);
+        f.blocks[b as usize].pos.push(0);
+    };
+    let (h6, n0, n, i, len, t, c0, c) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    push(&mut f, b0, Inst::Iconst(h6, host6 as *const () as usize as i64));
+    // n in 1..=16: slots 0..n of the buffer
+    push(&mut f, b0, Inst::IBinI(IOp::And, W64, n0, ps[1], 15));
+    push(&mut f, b0, Inst::IBinI(IOp::Add, W64, n, n0, 1));
+    push(&mut f, b0, Inst::Iconst(i, 0));
+    push(&mut f, b0, Inst::Iconst(len, 0));
+    let live: Vec<VReg> = (0..12)
+        .map(|k| {
+            let v = f.vreg(Cls::I);
+            push(&mut f, b0, Inst::IBinI(IOp::Add, W64, v, ps[2], 11 * k as i64 + 1));
+            v
+        })
+        .collect();
+    // the rotated loop's entry test
+    push(&mut f, b0, Inst::IBinI(IOp::Add, W64, t, i, 1));
+    push(&mut f, b0, Inst::ICmp(Cond::Lt, false, c0, t, n));
+    f.blocks[b0 as usize].term = Term::Branch(c0, body, exit);
+    // the slot's address first (i dies there), the clone counted and called, its write
+    let (sh, p, k0, k1, x, z) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+    push(&mut f, body, Inst::IBinI(IOp::Shl, W64, sh, i, 3));
+    push(&mut f, body, Inst::IBin(IOp::Add, W64, p, mem, sh));
+    push(&mut f, body, Inst::Load(Mem::Int(8, false), k0, mem, 8 * 41));
+    push(&mut f, body, Inst::IBinI(IOp::Add, W64, k1, k0, 1));
+    push(&mut f, body, Inst::Store(Mem::Int(8, false), mem, 8 * 41, k1));
+    push(&mut f, body, Inst::Iconst(z, 0));
+    push(&mut f, body, Inst::Call(Callee::Indirect(h6), vec![k1, live[0], ps[0], n, z, z], vec![x]));
+    let mut acc = x;
+    for r in 0..8 {
+        for &l in &live {
+            let a = f.vreg(Cls::I);
+            push(&mut f, body, Inst::IBin(if r % 2 == 0 { IOp::Add } else { IOp::Xor }, W64, a, acc, l));
+            acc = a;
+        }
+    }
+    push(&mut f, body, Inst::Store(Mem::Int(8, false), p, 0, acc));
+    // the latch: `i = t; len = i; t = i + 1` with i copy-propagated to t
+    push(&mut f, body, Inst::Mov(i, t));
+    push(&mut f, body, Inst::Mov(len, t));
+    push(&mut f, body, Inst::IBinI(IOp::Add, W64, t, t, 1));
+    push(&mut f, body, Inst::ICmp(Cond::Lt, false, c, t, n));
+    f.blocks[body as usize].term = Term::Branch(c, body, exit);
+    // x moved into slot i (= n - 1), len stored
+    let (sh2, p2) = (f.vreg(Cls::I), f.vreg(Cls::I));
+    push(&mut f, exit, Inst::IBinI(IOp::Shl, W64, sh2, i, 3));
+    push(&mut f, exit, Inst::IBin(IOp::Add, W64, p2, mem, sh2));
+    push(&mut f, exit, Inst::Store(Mem::Int(8, false), p2, 0, ps[2]));
+    push(&mut f, exit, Inst::Store(Mem::Int(8, false), mem, 8 * 40, len));
+    let mut r = i;
+    for l in live {
+        let a = f.vreg(Cls::I);
+        push(&mut f, exit, Inst::IBin(IOp::Xor, W64, a, r, l));
+        r = a;
+    }
+    f.blocks[exit as usize].term = Term::Ret(vec![r]);
+    f
+}
+
+#[test]
+fn regress_latch_step_branches_on_the_new_count() {
+    let f = regress_latch_step();
+    f.verify().unwrap();
+    assert!(undefined_read(&f).is_none());
+    // (+checkra: the allocation checker reads the branch's operands where the emitters do)
+    let o = options(&[]);
+    for thorough in [false, true] {
+        let code = Code::new(&native(&o, &f, thorough).unwrap_or_else(|e| panic!("thorough={}: {}", thorough, e))).unwrap();
+        let run: extern "C" fn(*mut u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+        for a in [[0x1234_5678, 11, 0x99], [5, 0, 7], [42, 15, 1]] {
+            let mut want_mem = [0u64; WORDS];
+            let want = eval(&f, &mut want_mem, a).unwrap();
+            let mut m = [0u64; WORDS];
+            let got = run(m.as_mut_ptr(), a[0], a[1], a[2]);
+            // the clone count (word 41), len (word 40), the slots, the result
+            assert_eq!((m[41], m[40]), (want_mem[41], want_mem[40]), "thorough={} args {:?}: (clones, len)", thorough, a);
+            assert_eq!(m, want_mem, "thorough={} args {:?}: memory", thorough, a);
+            assert_eq!(got, want, "thorough={} args {:?}: result", thorough, a);
         }
     }
 }

@@ -18,7 +18,7 @@ use crate::typeck::{Body, Res, PAT_KEY};
 use crate::types::{TyId, TyKind, TypeFlags};
 use constructor::{ConstructorSet, Ctor, IntRange, MaybeInfiniteInt, RangeEnd, Slice, SliceKind, VariantVisibility};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::fxhash::HashMap;
 use usefulness::{MatchArm, PlaceValidity, Usefulness, WitnessPat};
 
 /// A deconstructed pattern's index in `Cx::pats`.
@@ -288,8 +288,10 @@ impl<'a> Cx<'a> {
             Pat::Wild | Pat::Rest => None,
             Pat::Ident { name, .. } => Some(name.lo),
             Pat::Lit(e) => Some(ast.expr(*e).lo),
-            Pat::Range(a, b, _) => a.or(*b).map(|e| ast.expr(e).lo),
-            Pat::Path(path) | Pat::TupleStruct(path, _) | Pat::Struct(path, _, _) => Some(path.lo),
+            Pat::Range(a, b, _) => a.get().or(b.get()).map(|e| ast.expr(e).lo),
+            Pat::Path(path) => Some(path.lo),
+            Pat::TupleStruct(r) => Some(ast.row(*r).path.lo),
+            Pat::Struct(r) => Some(ast.row(*r).path.lo),
             Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => ast.list(*v).iter().find_map(|x| self.pat_pos(*x)),
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_pos(*x),
             Pat::Mac(m) => Some(ast.row(*m).path.lo),
@@ -375,7 +377,7 @@ impl<'a> Cx<'a> {
                 let vi = if let Ctor::Variant(i) = ctor { i } else { 0 };
                 let tys = self.ctor_sub_tys(&ctor, t);
                 let mut fields = Vec::new();
-                for fe in ast.list(ast.row(row).fields) {
+                for fe in ast.list(ast.row(row).fields()) {
                     let idx = self.field_index(ad, vi, fe.name)?;
                     let (ft, _) = *tys.get(idx)?;
                     fields.push((idx, self.lower_assignee(fe.expr, ft, depth + 1)?));
@@ -403,31 +405,31 @@ impl<'a> Cx<'a> {
                         return self.lower_path_res(p, d, t, pos);
                     }
                 }
-                match sub {
+                match sub.get() {
                     Some(s) => self.lower(s),
                     None => Some(self.push(Ctor::Wildcard, Vec::new(), 0, t, pos)),
                 }
             }
             Pat::Paren(x) => self.lower(x),
             Pat::Lit(e) => self.lower_lit(e, t, pos),
-            Pat::Range(a, b, incl) => self.lower_range(a, b, incl, t, pos),
+            Pat::Range(a, b, incl) => self.lower_range(a.get(), b.get(), incl, t, pos),
             Pat::Path(_) => match self.body.pat_res.get(&p.0).copied() {
                 Some(Res::Def(d)) => self.lower_path_res(p, d, t, pos),
                 _ => None,
             },
-            Pat::TupleStruct(_, subs) => {
+            Pat::TupleStruct(r) => {
                 let Some(Res::Def(d)) = self.body.pat_res.get(&p.0).copied() else { return None };
                 let (ctor, arity) = self.adt_ctor(t, d)?;
-                let fields = self.seq_fields(ast.list(subs), arity)?;
+                let fields = self.seq_fields(ast.list(ast.row(r).fields), arity)?;
                 Some(self.push(ctor, fields, arity, t, pos))
             }
-            Pat::Struct(_, fps, _) => {
+            Pat::Struct(r) => {
                 let Some(Res::Def(d)) = self.body.pat_res.get(&p.0).copied() else { return None };
                 let (ctor, arity) = self.adt_ctor(t, d)?;
                 let TyKind::Adt(ad, _, _) = self.kind(t) else { return None };
                 let vi = if let Ctor::Variant(i) = ctor { i } else { 0 };
                 let mut fields = Vec::new();
-                for fp in ast.list(fps) {
+                for fp in ast.list(ast.row(r).fields()) {
                     let idx = self.field_index(ad, vi, fp.name)?;
                     let f = self.lower(fp.pat)?;
                     fields.push((idx, f));
@@ -449,7 +451,7 @@ impl<'a> Cx<'a> {
                 let subs = ast.list(subs);
                 let is_rest = |x: PatId| match ast.pat(x) {
                     Pat::Rest => true,
-                    Pat::Ident { sub: Some(s), .. } => matches!(ast.pat(*s), Pat::Rest),
+                    Pat::Ident { sub, .. } if let Some(s) = &sub.get() => matches!(ast.pat(*s), Pat::Rest),
                     _ => false,
                 };
                 let rest = subs.iter().position(|x| is_rest(*x));
@@ -545,8 +547,11 @@ impl<'a> Cx<'a> {
     /// A path pattern: a unit variant / struct, or a constant (rustc const_to_pat for the
     /// scalar types; other constants are opaque).
     fn lower_path_res(&mut self, p: PatId, d: DefId, t: TyId, pos: Option<u32>) -> Option<PIx> {
-        match self.prog.def(d).kind {
+        let def = self.prog.def(d);
+        match def.kind {
             DefKind::Variant | DefKind::Struct => {
+                let (adt, vi) = if def.kind == DefKind::Variant { (def.parent, def.sub as usize) } else { (d, 0) };
+                if self.tcx.adts.get(&adt)?.variants.get(vi)?.shape != 0 { return None; }
                 let (ctor, arity) = self.adt_ctor(t, d)?;
                 Some(self.push(ctor, Vec::new(), arity, t, pos))
             }
@@ -603,6 +608,7 @@ impl<'a> Cx<'a> {
     fn type_marked_structural(&self, t: TyId) -> bool {
         let t = self.tcx.tys.erase_all_regions(t);
         let Some(td) = self.tcx.lang_items.get(crate::lang_items::LangItem::StructuralPeq) else { return true };
+        let _scratch = self.tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::new(self.tcx, crate::tcx::TypingMode::non_body_analysis(), self.env.limit);
         let goal = crate::next_solver::Goal { param_env: self.env.param_env, predicate: crate::next_solver::collect::trait_predicate(td, vec![crate::consts::GenericArg::Type(t)]) };
         infcx.evaluate_obligation(self.prog, goal).may_apply()
@@ -621,6 +627,7 @@ impl<'a> Cx<'a> {
         if !matches!(self.kind(t), TyKind::Adt(..) | TyKind::Ref(..) | TyKind::Slice(_) | TyKind::Array(..) | TyKind::Tuple(_)) { return; }
         let t = self.tcx.tys.erase_all_regions(t);
         if let Some(pe) = self.tcx.lang_items.get(crate::lang_items::LangItem::PartialEq) {
+            let _scratch = self.tcx.tys.enter_scratch_if_none();
             let infcx = crate::infer::InferCtxt::new(self.tcx, crate::tcx::TypingMode::non_body_analysis(), self.env.limit);
             let goal = crate::next_solver::Goal { param_env: self.env.param_env, predicate: crate::next_solver::collect::trait_predicate(pe, vec![crate::consts::GenericArg::Type(t), crate::consts::GenericArg::Type(t)]) };
             if !infcx.evaluate_obligation(self.prog, goal).may_apply() { self.not_structural(t, pos); }
@@ -712,11 +719,14 @@ impl<'a> Cx<'a> {
         Some(leaf.to_bits(leaf.size()))
     }
 
-    /// The value of constant `d` (resolution args under `key`) of type `t`: only for a
-    /// constant declared with that type (no alias for the evaluator to normalize).
+    /// Evaluate constant `d` using the resolution arguments under `key` at the pattern's
+    /// normalized type `t`. Writeback can resolve a projection or const-item array length
+    /// in `t` even when the declared type still carries the alias. The evaluator normalizes
+    /// the declared type. An alias or type parameter remaining in `t` keeps the pattern
+    /// opaque. An unsupported value returns None without an E0080 so `lower_path_res` can
+    /// diagnose the constant pattern using the interpreter.
     fn const_value(&self, d: DefId, key: u32, t: TyId) -> Option<crate::consts::ValTree> {
-        let declared = self.tcx.type_of(self.prog, d).ok()?;
-        if self.tcx.tys.flags(declared).intersects(TypeFlags::HAS_ALIAS) || self.tcx.tys.flags(t).intersects(TypeFlags::HAS_ALIAS) || !self.valtree_type(t, 0) {
+        if self.tcx.tys.flags(t).intersects(TypeFlags::HAS_ALIAS | TypeFlags::HAS_TY_PARAM) {
             return None;
         }
         let args: Vec<crate::consts::GenericArg> = match self.body.res_args.get(&key) {
@@ -738,30 +748,6 @@ impl<'a> Cx<'a> {
         }
         let env = TypingEnv { mode: crate::tcx::TypingMode::PostAnalysis, ..self.env };
         self.tcx.const_eval_resolve(self.prog, env, d, &args).ok()
-    }
-
-    /// Whether a value of type `t` has a value tree (valtrees.rs: no raw pointers, unions,
-    /// trait objects, ..): a constant of another type is opaque to the analysis, never
-    /// evaluated for it (a failed evaluation would be reported as E0080).
-    fn valtree_type(&self, t: TyId, depth: u32) -> bool {
-        if depth > 16 {
-            return false;
-        }
-        match self.kind(t) {
-            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str => true,
-            TyKind::Ref(_, i, _) => self.valtree_type(i, depth + 1),
-            TyKind::Array(e, _) | TyKind::Slice(e) => self.valtree_type(e, depth + 1),
-            TyKind::Tuple(l) => self.tcx.tys.list(l).iter().all(|x| self.valtree_type(*x, depth + 1)),
-            TyKind::Adt(d, args, _) => {
-                let Some(a) = self.tcx.adts.get(&d) else { return false };
-                use crate::tcx::AdtFlags;
-                if a.is_union || [AdtFlags::IS_MANUALLY_DROP, AdtFlags::IS_UNSAFE_CELL, AdtFlags::IS_UNSAFE_PINNED, AdtFlags::IS_BOX].iter().any(|f| a.flags.contains(*f)) {
-                    return false;
-                }
-                (0..a.variants.len()).all(|vi| self.variant_field_tys(d, vi as u32, args).into_iter().all(|ft| self.valtree_type(ft, depth + 1)))
-            }
-            _ => false,
-        }
     }
 
     /// A constant's value as a pattern (const_to_pat.rs valtree_to_pat); None: a value the
@@ -1244,7 +1230,7 @@ enum LetSource {
 pub fn body_cx<'a>(prog: &'a Program, tcx: &'a Tcx, body: &'a Body) -> Cx<'a> {
     let d = prog.def(body.def);
     let env = TypingEnv { limit: crate::tcx::RecursionLimit::for_item(prog, body.def), param_env: body.param_env.unwrap_or_default(), mode: crate::tcx::TypingMode::non_body_analysis() };
-    Cx { prog, tcx, body, env, module: d.scope, krate: d.krate, pats: Vec::new(), next_opaque: 0, inhabited: RefCell::new(HashMap::new()), const_errors: Vec::new() }
+    Cx { prog, tcx, body, env, module: d.scope, krate: d.krate, pats: Vec::new(), next_opaque: 0, inhabited: RefCell::new(HashMap::default()), const_errors: Vec::new() }
 }
 
 impl Cx<'_> {
@@ -1289,9 +1275,9 @@ impl<'a> Checker<'a> {
         let n = body.expr_ty.len();
         let typed = |i: usize| body.expr_typed.get(i);
         // the `let` expressions of `if` / `while` conditions
-        let mut let_source: HashMap<u32, LetSource> = HashMap::new();
+        let mut let_source: HashMap<u32, LetSource> = HashMap::default();
         // the attributes of the arm an `if let` guard belongs to
-        let mut guard_attrs: HashMap<u32, Vec<Attr>> = HashMap::new();
+        let mut guard_attrs: HashMap<u32, Vec<Attr>> = HashMap::default();
         let mut blocks: Vec<BlockId> = body.body.into_iter().collect();
         for i in 0..n {
             if !typed(i) { continue; }
@@ -1308,11 +1294,11 @@ impl<'a> Checker<'a> {
                     let c = crate::lit::strip_paren(ast, w.cond);
                     if let ExprKind::Let(..) = ast.expr(c).kind { let_source.insert(c.0, LetSource::WhileLet); }
                 }
-                ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => blocks.push(b),
+                ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => blocks.push(b),
                 ExprKind::For(row) => blocks.push(ast.row(row).body),
                 ExprKind::Match(_, arms) => {
                     for arm in ast.list(arms) {
-                        let Some(g) = arm.guard else { continue };
+                        let Some(g) = arm.guard.get() else { continue };
                         let g = crate::lit::strip_paren(ast, g);
                         if let ExprKind::Let(..) = ast.expr(g).kind {
                             let_source.insert(g.0, LetSource::IfLetGuard);
@@ -1337,10 +1323,10 @@ impl<'a> Checker<'a> {
             for s in ast.stmts(b) {
                 let Stmt::Let(row) = s else { continue };
                 let l = *ast.row(*row);
-                match l.else_ {
-                    None => self.check_binding_is_irrefutable(l.pat, "local binding", l.init, l.init.map(|e| ast.expr(e).lo)),
+                match l.else_.get() {
+                    None => self.check_binding_is_irrefutable(l.pat, "local binding", l.init.get(), l.init.map(|e| ast.expr(e).lo)),
                     Some(_) => {
-                        if let Some(true) = self.is_let_irrefutable(l.pat, l.init) {
+                        if let Some(true) = self.is_let_irrefutable(l.pat, l.init.get()) {
                             let pos = self.cx.pat_pos(l.pat).or(l.init.map(|e| ast.expr(e).lo));
                             if let Some(pos) = pos {
                                 self.lint(&crate::lint::IRREFUTABLE_LET_PATTERNS, pos, "unreachable `else` clause -- this pattern always matches, so the else clause is unreachable");
@@ -1389,7 +1375,7 @@ impl<'a> Checker<'a> {
                     if mc.args == NO_MAC_ARGS { continue; }
                     let args = ast.mac_arg(mc.args);
                     // `matches!(e, pat if guard)`: `match e { pat if guard => true, _ => false }`
-                    if let (Some(pat), Some(&scrut)) = (args.pat, ast.list(args.exprs).first()) {
+                    if let (Some(pat), Some(&scrut)) = (args.pat.get(), ast.list(args.exprs).first()) {
                         self.check_match(scrut, &[(pat, args.guard.is_some(), ex.lo, List::default())], true, &[]);
                     }
                 }
@@ -1627,9 +1613,11 @@ impl<'a> Checker<'a> {
     fn pat_children(&self, p: PatId) -> Vec<PatId> {
         let ast = self.ast();
         match ast.pat(p) {
-            Pat::Ident { sub: Some(s), .. } | Pat::Ref(_, s) | Pat::Paren(s) | Pat::Box(s) => vec![*s],
-            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => ast.list(*l).to_vec(),
-            Pat::Struct(_, fields, _) => ast.list(*fields).iter().map(|f| f.pat).collect(),
+            Pat::Ident { sub, .. } if let Some(s) = &sub.get() => vec![*s],
+            Pat::Ref(_, s) | Pat::Paren(s) | Pat::Box(s) => vec![*s],
+            Pat::TupleStruct(r) => ast.list(ast.row(*r).fields).to_vec(),
+            Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => ast.list(*l).to_vec(),
+            Pat::Struct(r) => ast.list(ast.row(*r).fields()).iter().map(|f| f.pat).collect(),
             _ => Vec::new(),
         }
     }
@@ -1654,7 +1642,9 @@ impl<'a> Checker<'a> {
     /// check_match.rs lower_pattern's walk: check_borrow_conflicts_in_at_patterns at every
     /// subpattern of `p`.
     fn check_at_patterns(&mut self, p: PatId) {
-        if let Pat::Ident { sub: Some(sub), .. } = *self.ast().pat(p) { self.check_borrow_conflicts_in_at_pattern(p, sub); }
+        if let Pat::Ident { sub, .. } = *self.ast().pat(p) {
+            if let Some(sub) = sub.get() { self.check_borrow_conflicts_in_at_pattern(p, sub); }
+        }
         for c in self.pat_children(p) { self.check_at_patterns(c); }
     }
 

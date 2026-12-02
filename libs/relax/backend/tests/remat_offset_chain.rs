@@ -2,7 +2,7 @@
 //! `a` at its uses, so `a` must hold its value there too -- not only `w`. The loop split parks `a`
 //! (live through the loop, never read in it: only the chain reads it) in a copy around a loop that
 //! needs the registers while `w` stays live past it; `v` is read inside the loop: the load must not
-//! use `a`'s register, which the loop's values take while `a` is parked. (Sandbox race x64 segfault
+//! use `a`'s register, which the loop's values take while `a` is parked. (a game x64 segfault
 //! at 0x2948 in Renderer::draw_scene_inner: `self` parked around a set_uniform loop, the loop counter
 //! in its register.)
 #![cfg(any(all(target_arch = "x86_64", unix), all(target_arch = "aarch64", unix)))]
@@ -10,14 +10,14 @@ use relax_backend::{exec::Code, rir::*};
 
 #[cfg(target_arch = "x86_64")]
 fn compile(f: &Func) -> Vec<u8> {
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&relax_session::Options::default(), f, &env).unwrap();
     c.code[..c.text_len as usize].to_vec()
 }
 
 #[cfg(target_arch = "aarch64")]
 fn compile(f: &Func) -> Vec<u8> {
-    let env = relax_backend::arm64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::arm64::Env::standalone(true);
     let c = relax_backend::arm64::compile(&relax_session::Options::default(), f, &env).unwrap();
     c.code[..c.text_len as usize].to_vec()
 }

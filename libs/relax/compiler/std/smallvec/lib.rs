@@ -4,7 +4,8 @@
 //! panic messages); the algorithms are ported from it (Copyright (c) 2018 The Servo Project
 //! Developers, MIT/Apache-2.0; see libs/relax/compiler/std/CREDITS.md). `smallvec!` is a
 //! Relax built-in that expands per SV2; `smallvec_inline!` is exported without a feature gate.
-//! The rustc path keeps using the real crate; std/check_ext tests this file against it.
+//! The rustc path keeps using the real crate; Makepad's tools/run/tests/check_ext tests this file
+//! against it.
 
 extern crate alloc;
 
@@ -955,6 +956,27 @@ where
 {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (**self).hash(state)
+    }
+}
+
+// smallvec 1.15.1 src/lib.rs, feature `write`: written bytes are appended.
+#[cfg(feature = "write")]
+impl<A: Array<Item = u8>> std::io::Write for SmallVec<A> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.extend_from_slice(buf);
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

@@ -6,7 +6,7 @@ use crate::fmt;
 /// A source location, as `#[track_caller]` / `Location::caller()` report it.
 // (Eq / Ord / Hash over the bytes with the nul order exactly as over `file()`)
 #[derive(Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(not(relax_check), lang = "panic_location")]
+#[lang = "panic_location"]
 pub struct Location<'a> {
     // the file name and its terminating nul (rustc Location::file_bytes_with_nul)
     file_bytes_with_nul: &'a [u8],
@@ -52,21 +52,54 @@ impl<'a> fmt::Display for Location<'a> {
 }
 
 /// What a panic hook sees.
-#[cfg_attr(not(relax_check), lang = "panic_info")]
+#[lang = "panic_info"]
 pub struct PanicInfo<'a> {
     message: fmt::Arguments<'a>,
     location: &'a Location<'a>,
+}
+
+/// rustc 1.81.0 (panic_info_message): the formatted message supplied to a panic.
+pub struct PanicMessage<'a> {
+    message: &'a fmt::Arguments<'a>,
+}
+
+impl PanicMessage<'_> {
+    /// rustc 1.81.0 (panic_info_message): returns the static text when no runtime formatting is needed.
+    #[must_use]
+    pub const fn as_str(&self) -> Option<&'static str> {
+        self.message.as_str()
+    }
+}
+
+impl fmt::Display for PanicMessage<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_fmt(*self.message)
+    }
+}
+
+impl fmt::Debug for PanicMessage<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_fmt(*self.message)
+    }
 }
 
 impl<'a> PanicInfo<'a> {
     pub(crate) fn new(message: fmt::Arguments<'a>, location: &'a Location<'a>) -> PanicInfo<'a> {
         PanicInfo { message, location }
     }
-    pub fn message(&self) -> fmt::Arguments<'a> {
-        self.message
+    /// rustc 1.81.0 (panic_info_message): the message that was given to the panic macro.
+    #[must_use]
+    pub fn message(&self) -> PanicMessage<'_> {
+        PanicMessage { message: &self.message }
     }
     pub fn location(&self) -> Option<&Location<'_>> {
         Some(self.location)
+    }
+    /// rustc 1.10.0 (panic_hooks): returns an opaque placeholder payload.
+    #[deprecated(since = "1.81.0", note = "this never returns anything useful")]
+    pub fn payload(&self) -> &(dyn crate::any::Any + Send) {
+        struct NoPayload;
+        &NoPayload
     }
 }
 
@@ -112,6 +145,16 @@ impl<T> crate::ops::DerefMut for AssertUnwindSafe<T> {
         &mut self.0
     }
 }
+impl<T: fmt::Debug> fmt::Debug for AssertUnwindSafe<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AssertUnwindSafe").field(&self.0).finish()
+    }
+}
+impl<T: crate::default::Default> crate::default::Default for AssertUnwindSafe<T> {
+    fn default() -> AssertUnwindSafe<T> {
+        AssertUnwindSafe(T::default())
+    }
+}
 /// As real std (library/core/src/panic/unwind_safe.rs): `catch_unwind(AssertUnwindSafe(|| ..))`
 /// learns its result type R from this impl's Output.
 impl<R, F: FnOnce() -> R> crate::ops::FnOnce<()> for AssertUnwindSafe<F> {
@@ -119,5 +162,15 @@ impl<R, F: FnOnce() -> R> crate::ops::FnOnce<()> for AssertUnwindSafe<F> {
     // library/core/src/panic/unwind_safe.rs:270-277 @8d1a764.
     extern "rust-call" fn call_once(self, _args: ()) -> R {
         (self.0)()
+    }
+}
+
+impl<F: crate::future::Future> crate::future::Future for AssertUnwindSafe<F> {
+    type Output = F::Output;
+
+    fn poll(self: crate::pin::Pin<&mut Self>, cx: &mut crate::task::Context<'_>) -> crate::task::Poll<Self::Output> {
+        // SAFETY: pinning this wrapper pins its future. The
+        // projection neither moves the future nor exposes an unpinned borrow.
+        unsafe { self.map_unchecked_mut(|wrapper| &mut wrapper.0) }.poll(cx)
     }
 }

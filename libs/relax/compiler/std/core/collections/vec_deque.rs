@@ -75,7 +75,16 @@ impl<T> VecDeque<T> {
 
     /// Moves the contents into a buffer of `new_cap` (>= len), head becomes 0.
     fn realloc(&mut self, new_cap: usize) {
-        let mut v: Vec<T> = Vec::with_capacity(new_cap);
+        if let Err(e) = self.try_realloc(new_cap) {
+            crate::vec::handle_error(e);
+        }
+    }
+
+    /// The buffer moved to a new one of `new_cap` (>= len) slots, its parts made contiguous; Err
+    /// (and the deque unchanged) when the allocator cannot give it.
+    fn try_realloc(&mut self, new_cap: usize) -> Result<(), super::TryReserveError> {
+        let mut v: Vec<T> = Vec::new();
+        v.try_reserve_exact(new_cap)?;
         let dst = v.as_mut_ptr();
         let new_cap = v.capacity();
         crate::mem::forget(v);
@@ -90,6 +99,7 @@ impl<T> VecDeque<T> {
         self.buf = unsafe { ptr::NonNull::new_unchecked(dst) };
         self.cap = unsafe { Cap::new::<T>(new_cap) };
         self.head = 0;
+        Ok(())
     }
 
     fn free_buf(&mut self) {
@@ -152,8 +162,17 @@ impl<T> VecDeque<T> {
         if crate::heap::Layout::array::<T>(new_cap).is_err() {
             return Err(super::TryReserveError::capacity_overflow());
         }
-        self.realloc(new_cap);
-        Ok(())
+        self.try_realloc(new_cap)
+    }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), super::TryReserveError> {
+        let required = match self.len.checked_add(additional) {
+            Some(r) => r,
+            None => return Err(super::TryReserveError::capacity_overflow()),
+        };
+        if required <= self.capacity() {
+            return Ok(());
+        }
+        self.try_realloc(required)
     }
     pub fn shrink_to_fit(&mut self) {
         self.shrink_to(0);
@@ -306,13 +325,19 @@ impl<T> VecDeque<T> {
     }
 
     pub fn insert(&mut self, index: usize, value: T) {
+        let _ = self.insert_mut(index, value);
+    }
+
+    /// rustc 1.95.0 (push_mut): inserts at `index` and returns a mutable reference to the new element.
+    #[must_use = "if you don't need a reference to the value, use `VecDeque::insert` instead"]
+    pub fn insert_mut(&mut self, index: usize, value: T) -> &mut T {
         if index > self.len {
             crate::panicking::panic_str("index out of bounds");
         }
         if self.len == self.capacity() {
             self.grow_for(1);
         }
-        if index < self.len - index {
+        if index <= self.len - index {
             // shift the front part one to the left
             self.head = if self.head == 0 { self.capacity() - 1 } else { self.head - 1 };
             let mut i = 0;
@@ -327,8 +352,10 @@ impl<T> VecDeque<T> {
                 i -= 1;
             }
         }
-        unsafe { ptr::write(self.slot(index), value) };
+        let slot = self.slot(index);
+        unsafe { ptr::write(slot, value) };
         self.len += 1;
+        unsafe { &mut *slot }
     }
 
     pub fn remove(&mut self, index: usize) -> Option<T> {
@@ -732,7 +759,7 @@ impl<T> Index<usize> for VecDeque<T> {
     fn index(&self, index: usize) -> &T {
         match self.get(index) {
             Some(v) => v,
-            None => crate::panicking::panic_str("Out of bounds access"),
+            None => crate::panicking::panic_str("out of bounds access"),
         }
     }
 }
@@ -741,7 +768,7 @@ impl<T> IndexMut<usize> for VecDeque<T> {
     fn index_mut(&mut self, index: usize) -> &mut T {
         match self.get_mut(index) {
             Some(v) => v,
-            None => crate::panicking::panic_str("Out of bounds access"),
+            None => crate::panicking::panic_str("out of bounds access"),
         }
     }
 }
@@ -857,6 +884,30 @@ impl<'a, T> Iterator for Iter<'a, T> {
         let n = self.a.len() + self.b.len();
         (n, Some(n))
     }
+    // core vec_deque iter.rs: the front half, then the rest of `n` in the back one, each in O(1)
+    fn advance_by(&mut self, n: usize) -> Result<(), usize> {
+        match self.a.advance_by(n) {
+            Ok(()) => Ok(()),
+            Err(k) => {
+                crate::mem::swap(&mut self.a, &mut self.b);
+                self.a.advance_by(k)
+            }
+        }
+    }
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> &'a T {
+        // SAFETY: TrustedRandomAccess callers pass an index below the items left, which are a's
+        // and then b's
+        unsafe {
+            let a_len = self.a.len();
+            if idx < a_len {
+                self.a.__iterator_get_unchecked(idx)
+            } else {
+                self.b.__iterator_get_unchecked(idx - a_len)
+            }
+        }
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
@@ -869,10 +920,24 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
             }
         }
     }
+    // core vec_deque iter.rs: the back half from its end, then the rest of `n` in the front one
+    fn advance_back_by(&mut self, n: usize) -> Result<(), usize> {
+        match self.b.advance_back_by(n) {
+            Ok(()) => Ok(()),
+            Err(k) => {
+                crate::mem::swap(&mut self.a, &mut self.b);
+                self.b.advance_back_by(k)
+            }
+        }
+    }
 }
 
 impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
 impl<'a, T> FusedIterator for Iter<'a, T> {}
+unsafe impl<'a, T> crate::iter::TrustedRandomAccess for Iter<'a, T> {}
+unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for Iter<'a, T> {
+    const MAY_HAVE_SIDE_EFFECT: bool = false;
+}
 
 impl<'a, T: fmt::Debug> fmt::Debug for Iter<'a, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -900,6 +965,30 @@ impl<'a, T> Iterator for IterMut<'a, T> {
         let n = self.a.len() + self.b.len();
         (n, Some(n))
     }
+    // core vec_deque iter.rs: the front half, then the rest of `n` in the back one, each in O(1)
+    fn advance_by(&mut self, n: usize) -> Result<(), usize> {
+        match self.a.advance_by(n) {
+            Ok(()) => Ok(()),
+            Err(k) => {
+                crate::mem::swap(&mut self.a, &mut self.b);
+                self.a.advance_by(k)
+            }
+        }
+    }
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> &'a mut T {
+        // SAFETY: TrustedRandomAccess callers pass an index below the items left, which are a's
+        // and then b's
+        unsafe {
+            let a_len = self.a.len();
+            if idx < a_len {
+                self.a.__iterator_get_unchecked(idx)
+            } else {
+                self.b.__iterator_get_unchecked(idx - a_len)
+            }
+        }
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
@@ -912,13 +1001,39 @@ impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
             }
         }
     }
+    // core vec_deque iter.rs: the back half from its end, then the rest of `n` in the front one
+    fn advance_back_by(&mut self, n: usize) -> Result<(), usize> {
+        match self.b.advance_back_by(n) {
+            Ok(()) => Ok(()),
+            Err(k) => {
+                crate::mem::swap(&mut self.a, &mut self.b);
+                self.b.advance_back_by(k)
+            }
+        }
+    }
 }
 
 impl<'a, T> ExactSizeIterator for IterMut<'a, T> {}
 impl<'a, T> FusedIterator for IterMut<'a, T> {}
+unsafe impl<'a, T> crate::iter::TrustedRandomAccess for IterMut<'a, T> {}
+unsafe impl<'a, T> crate::iter::TrustedRandomAccessNoCoerce for IterMut<'a, T> {
+    const MAY_HAVE_SIDE_EFFECT: bool = false;
+}
 
 pub struct IntoIter<T> {
     inner: VecDeque<T>,
+}
+
+// alloc/src/collections/vec_deque/into_iter.rs (`cycle()` clones the IntoIter)
+impl<T: Clone> Clone for IntoIter<T> {
+    fn clone(&self) -> Self {
+        IntoIter { inner: self.inner.clone() }
+    }
+}
+impl<T: fmt::Debug> fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.inner).finish()
+    }
 }
 
 impl<T> Iterator for IntoIter<T> {

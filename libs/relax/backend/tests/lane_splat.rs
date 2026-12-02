@@ -13,7 +13,7 @@ type Entry = extern "C" fn(*const f32, *const f32, *const f32, *mut f32);
 fn compile(f: &Func) -> Code {
     let mut options = relax_session::Options::default();
     options.cpu = relax_backend::x64::detect_cpu(&options);
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&options, f, &env).unwrap();
     Code::new(&c.code).unwrap()
 }
@@ -21,7 +21,7 @@ fn compile(f: &Func) -> Code {
 #[cfg(target_arch = "aarch64")]
 fn compile(f: &Func) -> Code {
     let options = relax_session::Options::default();
-    let env = relax_backend::arm64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::arm64::Env::standalone(true);
     let c = relax_backend::arm64::compile(&options, f, &env).unwrap();
     Code::new(&c.code).unwrap()
 }
@@ -42,8 +42,8 @@ fn func(np: bool, na: bool, nb: NanBits) -> Func {
         Inst::VSplat(x, s),
         Inst::VLoad(a, pa, 0),
         Inst::VLoad(c, pc, 0),
-        Inst::VFma(np, na, d0, a, x, c),
-        Inst::VFma(np, na, d1, x, a, c),
+        Inst::VFma(np, na, false, false, d0, a, x, c),
+        Inst::VFma(np, na, false, false, d1, x, a, c),
         Inst::VX(VX::FMul(VW::S, nb), d2, a, x),
         Inst::VX(VX::FMul(VW::S, nb), d3, x, a),
         Inst::VStore(pd, 0, d0),

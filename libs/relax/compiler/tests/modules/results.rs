@@ -88,12 +88,13 @@ pub fn local_nested() -> [Local; 1] { [local()] }
     let dependent = Module::load_source("dependent", "dependent.rs", "pub fn other() -> results::Local { results::local() }", &["results"]).unwrap();
     println!("out module dependency refused: {}", dependent.get::<fn() -> u32>("other").err().unwrap().contains("cannot leave a sandboxed module"));
     dependent.unload();
-    // Exports discovered after an initially empty stream use the same arena result path.
+    // An export added to an empty stream keeps its wrapper when a nested function is patched.
     let streamed = Module::load_stream("result_stream", "result_stream.rs", "", &[]).unwrap();
-    streamed.finish_stream("pub fn color() -> [f32; 4] { [1.0; 4] }").unwrap();
+    streamed.finish_stream("pub fn color() -> [f32; 4] { fn channel() -> f32 { 1.0 } [channel(); 4] }").unwrap();
     let sf: fn() -> [f32; 4] = streamed.get("color").unwrap();
     let first = sf();
-    streamed.finish_stream("pub fn color() -> [f32; 4] { [2.0; 4] }").unwrap();
+    let edit = streamed.finish_stream("pub fn color() -> [f32; 4] { fn channel() -> f32 { 2.0 } [channel(); 4] }").unwrap();
+    assert_eq!(edit, std::relax::Edit::Patched);
     println!("out streamed result: {}", first == [1.0; 4] && sf() == [2.0; 4]);
     streamed.unload();
     // More total return bytes than the shadow stack: every call must reclaim its result slot.

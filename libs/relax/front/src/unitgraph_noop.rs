@@ -12,9 +12,7 @@ struct Parsed<'a> {
 
 fn parse(source: &str, edition: u16) -> Option<Parsed<'_>> {
     let mut lexed = Vec::new();
-    crate::lexer::lex_with(source.as_bytes(), &crate::lexer::LexOptions {
-        edition, mode: crate::lexer::Mode::Rust, trivia: false,
-    }, &mut lexed).ok()?;
+    crate::lexer::lex(source.as_bytes(), edition, &mut lexed).ok()?;
     lexed.pop();
     let tokens: Vec<_> = lexed.iter().map(|t| t.text(source)).collect();
     // Attributes/macros can replace main or establish a different entrypoint.
@@ -61,7 +59,7 @@ fn inert_helper(script: &BuildScript, units: &[RawUnit], dependency: &str, funct
         .and_then(|(index, _)| units.get(*index)) else { return false };
     let Ok(manifest) = crate::vfs::read_to_string(format!("{}/Cargo.toml", unit.pkg.0)) else { return false };
     let Ok(manifest) = crate::toml::parse_toml(&manifest) else { return false };
-    let Some(inert) = manifest.get_path(&["package", "metadata", "makepad-run", "build-script-noop"])
+    let Some(inert) = manifest.get_path(&["package", "metadata", "relax", "build-script-noop"])
         .and_then(|value| value.as_array()) else { return false };
     inert.iter().any(|value| value.as_str() == Some(function))
 }
@@ -111,7 +109,7 @@ pub fn script(script: &BuildScript, units: &[RawUnit]) -> bool {
     // With an absolute std path this expression cannot resolve to a script's
     // own env module. Only inert statements precede it; the runner sets the variable.
     let guard = ["if", "::", "std", "::", "env", "::", "var_os", "(",
-        "\"MAKEPAD_RUN_BUILD_SCRIPT\"", ")", ".", "is_some", "(", ")", "{", "return", ";", "}"];
+        "\"RELAX_BUILD_SCRIPT\"", ")", ".", "is_some", "(", ")", "{", "return", ";", "}"];
     while !body.is_empty() {
         if before_guard && body.starts_with(&guard) { return true; }
         if let Some(len) = check_cfg(body).filter(|_| println) {
@@ -211,10 +209,10 @@ mod tests {
             std::fs::create_dir_all(dir.join("helper")).unwrap();
             std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"script\"\nversion = \"0.0.0\"\n").unwrap();
             std::fs::write(dir.join("helper/Cargo.toml"),
-                "[package]\nname = \"renamed-helper\"\n[package.metadata.makepad-run]\nbuild-script-noop = [\"build\", \"empty\"]\n").unwrap();
+                "[package]\nname = \"renamed-helper\"\n[package.metadata.relax]\nbuild-script-noop = [\"build\", \"empty\"]\n").unwrap();
             let mut f = Self {
                 script: BuildScript { krate: 0, also: Vec::new(), src_path: dir.join("build.rs").display().to_string(), edition: 2021,
-                    features: Vec::new(), build_deps: vec![(0, "helper".into())] },
+                    features: Vec::new(), build_deps: vec![(0, "helper".into())], links_deps: Vec::new(), kept: false, wants_units: false, profile: crate::resolve::ScriptProfile::RUN, host: false },
                 dir, units: Vec::new(),
             };
             f.units.push(f.unit("helper", Vec::new()));
@@ -230,7 +228,7 @@ mod tests {
             let src_path = self.dir.join(format!("{name}.rs")).display().to_string();
             std::fs::write(&src_path, "// fixture\n").unwrap();
             RawUnit { name: name.into(), src_path, edition: 2021, features: Vec::new(), proc_macro: false, deps,
-                run_script: false, pkg: (self.dir.join(name).display().to_string(), name.into(), "0.0.0".into()) }
+                run_script: false, pkg: (self.dir.join(name).display().to_string(), name.into(), "0.0.0".into()), path_source: true, registry: false, git: false, host_checks: None }
         }
     }
 
@@ -249,7 +247,7 @@ mod tests {
                 assert!(script(&f.script, &f.units), "{body}");
             }
             f.write(&format!("use helper::Thing; use std::env; fn main() {{ {line} {line}
-                if ::std::env::var_os(\"MAKEPAD_RUN_BUILD_SCRIPT\").is_some() {{ return; }}
+                if ::std::env::var_os(\"RELAX_BUILD_SCRIPT\").is_some() {{ return; }}
                 helper::real_work(); println!(\"cargo:rerun-if-changed={{}}\", env::var(\"OUT_DIR\").unwrap());
             }}"));
             assert!(script(&f.script, &f.units));
@@ -271,7 +269,7 @@ mod tests {
             assert!(!script(&f.script, &f.units), "{statement}");
         }
         let body = r#"fn main() { println!("cargo:rustc-check-cfg=cfg(relax)");
-            if ::std::env::var_os("MAKEPAD_RUN_BUILD_SCRIPT").is_some() { return; } }"#;
+            if ::std::env::var_os("RELAX_BUILD_SCRIPT").is_some() { return; } }"#;
         for prefix in ["use custom::println;", "use custom::*;", "use custom::r#println;",
             "macro_rules! println { ($($tt:tt)*) => {}; }"] {
             f.write(&format!("{prefix} {body}"));
@@ -359,33 +357,52 @@ fn main() {
         f.script.build_deps.push((3, "retained".into()));
         let target = f.dir.join("target").display().to_string();
         let r = rewrite(&f.script, &f.units).unwrap();
-        let (json, hash) = super::super::script_units(&f.script, &f.units, Some(&r), &target);
+        let (json, hash, _) = super::super::script_units(&f.script, &f.units, Some(&r), &target, "");
         let g = super::super::Units::from_json(json.as_bytes()).unwrap();
+        // the child learns the workspace root only when one of its path units compiles from it
+        let ws = f.dir.display().to_string();
+        let (with_root, _, _) = super::super::script_units(&f.script, &f.units, Some(&r), &target, &ws);
+        assert_eq!(super::super::Units::from_json(with_root.as_bytes()).unwrap().workspace_root, ws, "a unit under the workspace root carries it to the child");
+        assert_eq!(super::super::script_units(&f.script, &f.units, Some(&r), &target, "/elsewhere").0, json, "a root none of its units lies under leaves the child's graph and key as they were");
         assert_eq!(g.units.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["shared", "retained", "build-script-build"]);
         let root = &g.units[g.roots[0]];
         assert_eq!(root.deps, vec![(1, "retained".into())]);
         assert_eq!(g.units[1].deps, vec![(0, "shared".into())]);
         assert_eq!(root.src_path, format!("{target}/build-scripts/{hash:016x}/build.rs"));
         assert_eq!(root.pkg_id, format!("path+file://{}#build-script-build@0.0.0", f.dir.display()));
-        let (original, original_hash) = super::super::script_units(&f.script, &f.units, None, &target);
+        let (original, original_hash, _) = super::super::script_units(&f.script, &f.units, None, &target, "");
         assert_ne!(hash, original_hash);
         let original = super::super::Units::from_json(original.as_bytes()).unwrap();
         assert_eq!(original.units[original.roots[0]].src_path, f.script.src_path);
+
+        let read_back = |u: &super::super::Units| super::super::Units::from_json(u.to_json().as_bytes()).unwrap();
+        let mut loaded = g.clone();
+        // Insert before the packages so every surviving edge and root must be renumbered.
+        for u in &mut loaded.units {
+            for (d, _) in &mut u.deps { *d += 1; }
+        }
+        for root in &mut loaded.roots { *root += 1; }
+        loaded.units.insert(0, super::super::GraphUnit { name: "proc_macro".into(), sysroot: true, ..Default::default() });
+        loaded.units[loaded.roots[0]].deps.push((0, "proc_macro".into()));
+        let mut broken = Vec::new();
+        if read_back(&g) != g { broken.push("the package units must round-trip through JSON"); }
+        if read_back(&loaded) != g { broken.push("removing the sysroot unit must restore the original package units, edges and roots"); }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
 
         // A same-length change to an inert call or to its exclusive dependency
         // cannot affect the child; a change to retained code must invalidate it.
         f.write(&source.replace("build", "empty"));
         let r = rewrite(&f.script, &f.units).unwrap();
         std::fs::write(&f.units[0].src_path, "// changed inert helper\n").unwrap();
-        assert_eq!(hash, super::super::script_units(&f.script, &f.units, Some(&r), &target).1);
+        assert_eq!(hash, super::super::script_units(&f.script, &f.units, Some(&r), &target, "").1);
         let changed = Rewrite { source: r.source.replace("work", "changed"), calls: r.calls.clone() };
-        assert_ne!(hash, super::super::script_units(&f.script, &f.units, Some(&changed), &target).1);
+        assert_ne!(hash, super::super::script_units(&f.script, &f.units, Some(&changed), &target, "").1);
         std::fs::write(&f.units[1].src_path, "// changed shared dependency\n").unwrap();
-        assert_ne!(hash, super::super::script_units(&f.script, &f.units, Some(&r), &target).1);
+        assert_ne!(hash, super::super::script_units(&f.script, &f.units, Some(&r), &target, "").1);
 
         // If another root reaches the helper, only its direct edge is removed.
         f.units[3].deps.push((0, "helper".into()));
-        let (json, _) = super::super::script_units(&f.script, &f.units, Some(&r), &target);
+        let (json, _, _) = super::super::script_units(&f.script, &f.units, Some(&r), &target, "");
         let g = super::super::Units::from_json(json.as_bytes()).unwrap();
         assert_eq!(g.units.len(), 5);
         assert_eq!(g.units[g.roots[0]].deps, vec![(3, "retained".into())]);

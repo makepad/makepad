@@ -10,6 +10,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
+use core::panic::Location;
 use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use core::time::Duration;
@@ -20,7 +21,7 @@ use crate::sys;
 
 mod local;
 
-pub use self::local::{AccessError, LazyKey, LocalKey};
+pub use self::local::{AccessError, KeyCache, LazyKey, LocalKey};
 #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 pub use self::local::EagerStorage;
 
@@ -67,6 +68,13 @@ struct Inner {
     name: Option<CString>,
     id: ThreadId,
     parker: Parker,
+    /// where `spawn` was called (none for the main thread and threads std did not start): an
+    /// unnamed thread's panic says it (`unnamed_note`)
+    spawned_at: Option<&'static Location<'static>>,
+    /// (Linux) the OS name an unnamed thread starts with, its spawner's: the note names the
+    /// thread's OS name only when it set another
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    inherited: [u8; 16],
 }
 
 #[derive(Clone)]
@@ -76,7 +84,29 @@ pub struct Thread {
 
 impl Thread {
     fn new(name: Option<CString>) -> Thread {
-        Thread { inner: Arc::new(Inner { name, id: ThreadId::new(), parker: Parker::new() }) }
+        Thread::spawned(name, None)
+    }
+    /// (called on the spawning thread)
+    fn spawned(name: Option<CString>, spawned_at: Option<&'static Location<'static>>) -> Thread {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mut inherited = [0u8; 16];
+        // (a Linux thread starts with the name of the thread that created it: this one)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if name.is_none() && spawned_at.is_some() {
+            let mut b = [0u8; 64];
+            let n = sys::os::thread_os_name(&mut b).min(inherited.len());
+            inherited[..n].copy_from_slice(&b[..n]);
+        }
+        Thread {
+            inner: Arc::new(Inner {
+                name,
+                id: ThreadId::new(),
+                parker: Parker::new(),
+                spawned_at,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                inherited,
+            }),
+        }
     }
     pub fn id(&self) -> ThreadId {
         self.inner.id
@@ -89,6 +119,29 @@ impl Thread {
     }
     pub fn unpark(&self) {
         self.inner.parker.unpark();
+    }
+}
+
+/// For a panic on the calling thread `t` (its handle) when std has no name for it: a note line
+/// with what else names it, the name it set at the OS and where it was spawned (None: nothing
+/// does). The panic's own lines stay rustc's; the note follows them.
+pub(crate) fn unnamed_note(t: &Thread) -> Option<String> {
+    if t.inner.name.is_some() {
+        return None;
+    }
+    let mut b = [0u8; 64];
+    let n = sys::os::thread_os_name(&mut b);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let n = {
+        let had = &t.inner.inherited;
+        if b[..n] == had[..had.iter().position(|&c| c == 0).unwrap_or(had.len())] { 0 } else { n }
+    };
+    let os = if n == 0 { None } else { Some(String::from_utf8_lossy(&b[..n])) };
+    match (os, t.inner.spawned_at) {
+        (None, None) => None,
+        (Some(os), None) => Some(alloc::format!("note: thread '<unnamed>' is named '{}' by the OS\n", os)),
+        (None, Some(at)) => Some(alloc::format!("note: thread '<unnamed>' was spawned at {}\n", at)),
+        (Some(os), Some(at)) => Some(alloc::format!("note: thread '<unnamed>' is named '{}' by the OS and was spawned at {}\n", os, at)),
     }
 }
 
@@ -187,27 +240,45 @@ impl Builder {
         self.stack_size = Some(size);
         self
     }
+    // (#[track_caller] only to know where a thread was spawned, as real std under Miri: the
+    // panics these make stay inside std, in fns of their own)
+    #[track_caller]
     pub fn spawn<F, T>(self, f: F) -> io::Result<JoinHandle<T>>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        unsafe { Ok(JoinHandle(self.spawn_unchecked_(f, None)?)) }
+        unsafe { self.spawn_unchecked(f) }
     }
 
+    /// rustc 1.82.0 (thread_spawn_unchecked): spawns a thread whose closure and result may borrow local data.
+    ///
+    /// # Safety
+    /// All borrows in the closure and its result must remain valid for their uses, including their drops.
+    /// Joining the thread before the borrowed data goes out of scope satisfies this requirement.
+    #[track_caller]
+    pub unsafe fn spawn_unchecked<F, T>(self, f: F) -> io::Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send,
+        T: Send,
+    {
+        unsafe { Ok(JoinHandle(self.spawn_unchecked_(f, None, Location::caller())?)) }
+    }
+
+    #[track_caller]
     pub fn spawn_scoped<'scope, 'env, F, T>(self, scope: &'scope Scope<'scope, 'env>, f: F) -> io::Result<ScopedJoinHandle<'scope, T>>
     where
         F: FnOnce() -> T + Send + 'scope,
         T: Send + 'scope,
     {
-        unsafe { Ok(ScopedJoinHandle(self.spawn_unchecked_(f, Some(scope.data.clone()))?)) }
+        unsafe { Ok(ScopedJoinHandle(self.spawn_unchecked_(f, Some(scope.data.clone()), Location::caller())?)) }
     }
 
-    /// # Safety: `f` and `T` must outlive the thread (callers: 'static, or a scope that joins).
-    unsafe fn spawn_unchecked_<'a, F, T>(self, f: F, scope_data: Option<Arc<ScopeData>>) -> io::Result<JoinInner<'a, T>>
+    /// # Safety: the caller must keep the data borrowed by `f` and `T` alive through their uses.
+    unsafe fn spawn_unchecked_<'a, F, T>(self, f: F, scope_data: Option<Arc<ScopeData>>, at: &'static Location<'static>) -> io::Result<JoinInner<'a, T>>
     where
-        F: FnOnce() -> T + Send + 'a,
-        T: Send + 'a,
+        F: FnOnce() -> T + Send,
+        T: Send,
     {
         let stack_size = match self.stack_size {
             Some(s) => s,
@@ -220,45 +291,26 @@ impl Builder {
             },
             None => None,
         };
-        let my_thread = Thread::new(cname);
-        let their_thread = my_thread.clone();
+        let my_thread = Thread::spawned(cname, Some(at));
         let my_packet: Arc<Packet<'a, T>> = Arc::new(Packet { scope: scope_data, result: UnsafeCell::new(None), _marker: PhantomData });
-        // The thread's reference to the packet lives in `finish`, never in `main`: a panic resets
-        // the stack without dropping main's captures (R11), and a leaked packet reference would
-        // keep a scope waiting for this thread forever.
-        let their_packet = my_packet.clone();
-        let result_ptr = SendPtr(Arc::as_ptr(&their_packet) as *const u8);
         if let Some(scope) = &my_packet.scope {
             scope.increment_num_running_threads();
         }
-        let main = move || {
-            crate::panic::prepare_payload();
-            let r = f();
-            let packet = result_ptr;
-            unsafe { *(*(packet.0 as *const Packet<'a, T>)).result.get() = Some(Ok(r)) };
-        };
-        let finish = move |panicked: bool| {
-            if panicked {
-                let payload: Box<dyn Any + Send> = crate::panic::take_payload();
-                unsafe { *their_packet.result.get() = Some(Err(payload)) };
-            }
-            drop(their_packet);
-        };
-        let main: Box<dyn FnOnce() + Send + 'a> = Box::new(main);
-        let finish: Box<dyn FnOnce(bool) + Send + 'a> = Box::new(finish);
-        // lifetime erased: the thread is joined before 'a ends (scope) or 'a is 'static
-        let main: Box<dyn FnOnce() + Send + 'static> = core::mem::transmute(main);
-        let finish: Box<dyn FnOnce(bool) + Send + 'static> = core::mem::transmute(finish);
-        let start = Box::new(ThreadStart { thread: their_thread, main: Some(main), finish: Some(finish) });
-        match spawn_native(stack_size, start) {
-            Ok(native) => Ok(JoinInner { native, thread: my_thread, packet: my_packet }),
-            Err(e) => {
-                if let Some(scope) = &my_packet.scope {
-                    scope.decrement_num_running_threads(false);
-                }
-                Err(e)
-            }
-        }
+        // The packet's erased scope lifetime is covered by the caller's safety contract.
+        let their_packet: Arc<Packet<'static, T>> = core::mem::transmute(my_packet.clone());
+        #[cfg(not(relax_web))]
+        let test = unsafe { __relax_test_inherit() };
+        let start = Box::new(ThreadStart {
+            #[cfg(not(relax_web))]
+            test,
+            thread: my_thread.clone(), main: Some(f), packet: their_packet,
+        });
+        // a refused thread drops its start (and its packet reference) in spawn_native; the last
+        // reference, `my_packet` here, then tells the scope this thread is not running (Packet's
+        // Drop, as in std: no decrement of its own, which counted the thread out twice and left
+        // the scope waiting forever)
+        let native = spawn_native(stack_size, start)?;
+        Ok(JoinInner { native, thread: my_thread, packet: my_packet })
     }
 }
 
@@ -268,18 +320,32 @@ impl Default for Builder {
     }
 }
 
-struct ThreadStart {
-    thread: Thread,
-    main: Option<Box<dyn FnOnce() + Send + 'static>>,
-    /// Runs after main, with whether it panicked: stores the panic's payload, then drops the
-    /// thread's packet reference (which tells a scope this thread is done).
-    finish: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+#[cfg(not(relax_web))]
+extern "C" {
+    fn __relax_test_inherit() -> usize;
+    fn __relax_test_adopt(token: usize);
+    fn __relax_test_cancel(token: usize);
 }
 
-/// A raw pointer moved into a thread's main closure (the packet outlives it: `finish` holds it).
-#[derive(Clone, Copy)]
-struct SendPtr(*const u8);
-unsafe impl Send for SendPtr {}
+/// What a new thread starts with, in one allocation (with its handle and its packet, as many as
+/// std's spawn makes): the program's closure and the thread's reference to the packet. The packet
+/// reference is the start's, never the closure's: a panic resets the stack without dropping the
+/// closure's captures (R11), and a leaked packet reference would keep a scope waiting for this
+/// thread forever. Declaration order is drop order: the packet goes last.
+struct ThreadStart<F, T> {
+    #[cfg(not(relax_web))]
+    test: usize,
+    thread: Thread,
+    main: Option<F>,
+    packet: Arc<Packet<'static, T>>,
+}
+
+impl<F, T> Drop for ThreadStart<F, T> {
+    fn drop(&mut self) {
+        #[cfg(not(relax_web))]
+        unsafe { __relax_test_cancel(self.test); }
+    }
+}
 
 /// Relax's code needs more stack per call than rustc's: a frame holds what LLVM keeps in
 /// registers or shares between slots (a type parser 1000 generics deep, rustc 1 MiB, Relax over
@@ -288,12 +354,12 @@ unsafe impl Send for SendPtr {}
 /// pages are committed as they are touched.
 const STACK_SCALE: usize = 4;
 
-fn spawn_native(stack_size: usize, start: Box<ThreadStart>) -> io::Result<sys::NativeThread> {
+fn spawn_native<F: FnOnce() -> T + Send, T: Send>(stack_size: usize, start: Box<ThreadStart<F, T>>) -> io::Result<sys::NativeThread> {
     let arg = Box::into_raw(start) as *mut u8;
-    match sys::spawn_thread(stack_size.saturating_mul(STACK_SCALE), thread_start, arg) {
+    match sys::spawn_thread(stack_size.saturating_mul(STACK_SCALE), thread_start::<F, T>, arg) {
         Ok(native) => Ok(native),
         Err(r) => {
-            drop(unsafe { Box::from_raw(arg as *mut ThreadStart) });
+            drop(unsafe { Box::from_raw(arg as *mut ThreadStart<F, T>) });
             #[cfg(target_family = "wasm")]
             let _ = r;
             #[cfg(target_family = "wasm")]
@@ -304,15 +370,20 @@ fn spawn_native(stack_size: usize, start: Box<ThreadStart>) -> io::Result<sys::N
     }
 }
 
-fn run_main(p: *mut u8) {
-    let slot = unsafe { &mut *(p as *mut Option<Box<dyn FnOnce() + Send + 'static>>) };
-    if let Some(main) = slot.take() {
-        main();
+/// The program's closure, under the thread's recovery point: its value goes to the packet.
+fn run_main<F: FnOnce() -> T, T>(p: *mut u8) {
+    let start = unsafe { &mut *(p as *mut ThreadStart<F, T>) };
+    crate::panic::prepare_payload();
+    if let Some(f) = start.main.take() {
+        let r = f();
+        unsafe { *start.packet.result.get() = Some(Ok(r)) };
     }
 }
 
-fn thread_start(arg: *mut u8) {
-    let mut start = unsafe { Box::from_raw(arg as *mut ThreadStart) };
+fn thread_start<F: FnOnce() -> T, T>(arg: *mut u8) {
+    let mut start = unsafe { Box::from_raw(arg as *mut ThreadStart<F, T>) };
+    #[cfg(not(relax_web))]
+    unsafe { __relax_test_adopt(crate::mem::replace(&mut start.test, 0)); }
     if let Some(name) = &start.thread.inner.name {
         sys::os::set_thread_name(name.as_ptr());
         #[cfg(not(relax_web))]
@@ -322,12 +393,11 @@ fn thread_start(arg: *mut u8) {
         }
     }
     set_current(start.thread.clone());
-    let mut main = start.main.take();
-    let panicked = sys::rt::catch_panic(run_main, &mut main as *mut Option<Box<dyn FnOnce() + Send + 'static>> as *mut u8);
-    if let Some(finish) = start.finish.take() {
-        finish(panicked);
+    let panicked = sys::rt::catch_panic(run_main::<F, T>, &mut *start as *mut ThreadStart<F, T> as *mut u8, false);
+    if panicked {
+        let payload: Box<dyn Any + Send> = crate::panic::take_payload();
+        unsafe { *start.packet.result.get() = Some(Err(payload)) };
     }
-    drop(main);
     drop(start);
 }
 
@@ -389,11 +459,11 @@ impl<T> JoinHandle<T> {
     pub fn is_finished(&self) -> bool {
         self.0.is_finished()
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn as_raw(&self) -> usize {
         self.0.native.raw()
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn into_raw(self) -> usize {
         self.0.native.into_raw()
     }
@@ -405,6 +475,7 @@ impl<T> fmt::Debug for JoinHandle<T> {
     }
 }
 
+#[track_caller]
 pub fn spawn<F, T>(f: F) -> JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -412,8 +483,14 @@ where
 {
     match Builder::new().spawn(f) {
         Ok(h) => h,
-        Err(e) => panic!("failed to spawn thread: {:?}", e),
+        Err(e) => spawn_failed(e),
     }
+}
+
+/// (the panic of a spawn that failed: at std's line, not the caller's)
+#[inline(never)]
+fn spawn_failed(e: io::Error) -> ! {
+    panic!("failed to spawn thread: {:?}", e)
 }
 
 // ---- scoped threads
@@ -458,17 +535,21 @@ where
         scope: PhantomData,
         env: PhantomData,
     };
-    let result = f(&scope);
+    // std's scope: a panic of `f` (a spawn the OS refused, say) waits for the threads it started
+    // too, which borrow from the frames the panic leaves; it goes on once they are done
+    let result = crate::panic::catch_unwind(crate::panic::AssertUnwindSafe(|| f(&scope)));
     while scope.data.num_running_threads.load(SeqCst) != 0 {
         park();
     }
-    if scope.data.a_thread_panicked.load(Relaxed) {
-        panic!("a scoped thread panicked");
+    match result {
+        Err(e) => crate::panic::resume_unwind(e),
+        Ok(_) if scope.data.a_thread_panicked.load(Relaxed) => panic!("a scoped thread panicked"),
+        Ok(result) => result,
     }
-    result
 }
 
 impl<'scope, 'env> Scope<'scope, 'env> {
+    #[track_caller]
     pub fn spawn<F, T>(&'scope self, f: F) -> ScopedJoinHandle<'scope, T>
     where
         F: FnOnce() -> T + Send + 'scope,
@@ -476,7 +557,7 @@ impl<'scope, 'env> Scope<'scope, 'env> {
     {
         match Builder::new().spawn_scoped(self, f) {
             Ok(h) => h,
-            Err(e) => panic!("failed to spawn thread: {:?}", e),
+            Err(e) => spawn_failed(e),
         }
     }
 }
@@ -491,11 +572,11 @@ impl<'scope, T> ScopedJoinHandle<'scope, T> {
     pub fn is_finished(&self) -> bool {
         self.0.is_finished()
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn as_raw(&self) -> usize {
         self.0.native.raw()
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn into_raw(self) -> usize {
         self.0.native.into_raw()
     }

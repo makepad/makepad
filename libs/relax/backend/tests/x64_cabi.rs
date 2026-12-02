@@ -23,7 +23,7 @@ fn signature(conv: CConv) -> CSig {
     let f = CArg::Scalar(Mem::F64);
     let pair = CAgg { size: 16, align: 8, fields: vec![(0, Mem::Int(8, true)), (8, Mem::F64)] };
     CSig { conv, args: vec![i.clone(), f.clone(), CArg::Agg(pair.clone()), i.clone(), i.clone(), f, i.clone(), i.clone(), i],
-        ret: Some(pair), n_fixed: u32::MAX, ret_narrow: None, unwinds: false }
+        ret: Some(pair), n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false }
 }
 
 fn forwarding_body(body: CConv, callee: CConv, regs: bool) -> Code {
@@ -44,7 +44,7 @@ fn forwarding_body(body: CConv, callee: CConv, regs: bool) -> Code {
     f.blocks[b as usize].pos = vec![0, 0];
     f.blocks[b as usize].term = Term::Ret(Vec::new());
     f.verify().unwrap();
-    let env = x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: regs, syms: 0, sym_class: 0, near: false };
+    let env = x64::Env::standalone(regs);
     let c = x64::compile(&relax_session::Options::default(), &f, &env).unwrap();
     assert!(c.relocs.is_empty());
     Code::new(&c.code).unwrap()

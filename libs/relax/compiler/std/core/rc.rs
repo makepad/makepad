@@ -1,9 +1,10 @@
 //! Rc / Weak: single-threaded reference counting.
 //!
-//! Layout (Relax's own, R14): one heap block = a header (strong, weak, block size, block
-//! align) followed by the value at the next multiple of the value's alignment. An `Rc<T>` is
-//! a single (possibly fat) pointer to the value; the header is found from the value's
-//! alignment (header_of). So `Rc<str>`, `Rc<[T]>` and `Rc<dyn Trait>` need no custom DST and
+//! Layout: one heap block = rustc's RcInner / ArcInner, the two counts (strong, weak) followed
+//! by the value at the next multiple of the value's alignment, the block padded to its
+//! alignment (the allocator sees rustc's request). An `Rc<T>` is a single (possibly fat) pointer
+//! to the value; the header is found from the value's alignment (header_of), and the block's
+//! layout from the value's size and alignment (block_layout, free_block_of). So `Rc<str>`, `Rc<[T]>` and `Rc<dyn Trait>` need no custom DST and
 //! unsizing an `Rc<T>` to `Rc<dyn Tr>` is the plain pointer unsizing of its one field.
 
 use crate::vec::Vec;
@@ -13,7 +14,7 @@ use crate::fmt;
 use crate::hash::{Hash, Hasher};
 use crate::ops::{Deref, DispatchFromDyn};
 use crate::marker::Unsize;
-use crate::pin::PinSafePointer;
+use crate::pin::{Pin, PinSafePointer};
 
 // library/alloc/src/rcs/rc.rs:357,2604 @8d1a764
 impl<T: ?Sized + Unsize<U>, U: ?Sized> DispatchFromDyn<Rc<U>> for Rc<T> {}
@@ -42,11 +43,9 @@ pub(crate) unsafe fn block_free(p: *mut u8, size: usize, align: usize) {
 pub(crate) struct Header {
     pub strong: usize,
     pub weak: usize,
-    pub size: usize,
-    pub align: usize,
 }
 
-pub(crate) const HEADER: usize = 4 * crate::mem::size_of::<usize>();
+pub(crate) const HEADER: usize = crate::mem::size_of::<Header>();
 
 /// Offset of a value with alignment `align` after the header.
 #[inline]
@@ -54,16 +53,27 @@ pub(crate) fn value_offset(align: usize) -> usize {
     (HEADER + align - 1) & !(align - 1)
 }
 
+/// The block's (size, align) for a value of `value_size` bytes at alignment `value_align`:
+/// rustc's rc_inner_layout_for_value_layout, `Layout::new::<RcInner<()>>().extend(value)` padded
+/// to its alignment (library/alloc/src/rc.rs; sync.rs's ArcInner is the same). A free computes it
+/// again from the value's size and alignment, as rustc's Layout::for_value_raw does.
+pub(crate) fn block_layout(value_size: usize, value_align: usize) -> (usize, usize) {
+    let word = crate::mem::align_of::<usize>();
+    let align = if value_align > word { value_align } else { word };
+    match value_offset(value_align).checked_add(value_size).and_then(|s| s.checked_add(align - 1)) {
+        Some(s) => (s & !(align - 1), align),
+        None => crate::panicking::panic_str("Rc/Arc: capacity overflow"),
+    }
+}
+
 /// A block for `value_size` bytes at alignment `value_align`: (header, value address).
 pub(crate) fn alloc_block(value_size: usize, value_align: usize, strong: usize, weak: usize) -> (*mut Header, *mut u8) {
-    let off = value_offset(value_align);
-    let align = if value_align > 8 { value_align } else { 8 };
-    let size = off + value_size;
+    let (size, align) = block_layout(value_size, value_align);
     let base = block_alloc(size, align);
     let h = base as *mut Header;
     unsafe {
-        ptr::write(h, Header { strong, weak, size, align });
-        (h, base.add(off))
+        ptr::write(h, Header { strong, weak });
+        (h, base.add(value_offset(value_align)))
     }
 }
 
@@ -81,10 +91,18 @@ pub(crate) fn is_dangling<T: ?Sized>(p: *const T) -> bool {
     (p as *const u8 as usize) == DANGLING
 }
 
-pub(crate) unsafe fn free_block(h: *mut Header) {
-    let size = (*h).size;
-    let align = (*h).align;
+/// Frees the block at `h` that holds a value of `value_size` bytes at `value_align`.
+pub(crate) unsafe fn free_block(h: *mut Header, value_size: usize, value_align: usize) {
+    let (size, align) = block_layout(value_size, value_align);
     block_free(h as *mut u8, size, align);
+}
+
+/// Frees the block of the value at `p`, dropped or not: its size and alignment come from the
+/// pointer's metadata (a slice's length, a trait object's vtable).
+pub(crate) unsafe fn free_block_of<T: ?Sized>(p: *const T) {
+    let size = crate::intrinsics_mem::size_of_val(&*p);
+    let align = crate::intrinsics_mem::align_of_val(&*p);
+    free_block(header_of(p), size, align);
 }
 
 // ---------------------------------------------------------------- Rc
@@ -108,6 +126,13 @@ impl<T> Rc<T> {
         let p = p as *mut T;
         unsafe { ptr::write(p, value) };
         Rc { ptr: unsafe { ptr::NonNull::new_unchecked(p) }, _marker: crate::marker::PhantomData }
+    }
+
+    /// rustc 1.33.0 (pin): allocates a reference-counted value pinned in place.
+    #[must_use]
+    pub fn pin(value: T) -> Pin<Rc<T>> {
+        // SAFETY: the newly allocated value can only be reached through the pinned pointer.
+        unsafe { Pin::new_unchecked(Rc::new(value)) }
     }
 
     pub fn new_cyclic<F: FnOnce(&Weak<T>) -> T>(data_fn: F) -> Rc<T> {
@@ -136,6 +161,28 @@ impl<T> Rc<T> {
             }
         } else {
             Err(this)
+        }
+    }
+
+    /// rustc 1.100.0 (smart_pointer_map): `f` of the value, in the same allocation when this is the only
+    /// reference and `U` fits it exactly
+    pub fn map<U>(this: Self, f: impl FnOnce(&T) -> U) -> Rc<U> {
+        if crate::mem::size_of::<T>() == crate::mem::size_of::<U>()
+            && crate::mem::align_of::<T>() == crate::mem::align_of::<U>()
+            && Rc::is_unique(&this)
+        {
+            unsafe {
+                let ptr = Rc::into_raw(this);
+                let value = ptr::read(ptr);
+                let mut allocation = Rc::from_raw(ptr as *const crate::mem::MaybeUninit<U>);
+                Rc::get_mut_unchecked(&mut allocation).write(f(&value));
+                allocation.assume_init()
+            }
+        } else {
+            let output = f(&*this);
+            let ptr = Rc::into_raw(this);
+            unsafe { Rc::decrement_strong_count(ptr) }
+            Rc::new(output)
         }
     }
 
@@ -180,7 +227,7 @@ impl<T: ?Sized + crate::clone_uninit::CloneToUninit> Rc<T> {
                 let size = crate::intrinsics_mem::size_of_val(&*p);
                 let align = crate::intrinsics_mem::align_of_val(&*p);
                 let (nh, np) = alloc_block(size, align, 1, 1);
-                let guard = FreeBlockGuard(nh);
+                let guard = FreeBlockGuard(nh, size, align);
                 (*p).clone_to_uninit(np);
                 crate::mem::forget(guard);
                 *this = Rc::from_parts(crate::clone_uninit::with_addr(p, np));
@@ -201,12 +248,12 @@ impl<T: ?Sized + crate::clone_uninit::CloneToUninit> Rc<T> {
     }
 }
 
-/// Frees a fresh block if cloning into it panics.
-pub(crate) struct FreeBlockGuard(pub(crate) *mut Header);
+/// Frees a fresh block (its header, the value's size and alignment) if cloning into it panics.
+pub(crate) struct FreeBlockGuard(pub(crate) *mut Header, pub(crate) usize, pub(crate) usize);
 
 impl Drop for FreeBlockGuard {
     fn drop(&mut self) {
-        unsafe { free_block(self.0) }
+        unsafe { free_block(self.0, self.1, self.2) }
     }
 }
 
@@ -236,6 +283,11 @@ impl<T: ?Sized> Rc<T> {
 
     pub fn strong_count(this: &Rc<T>) -> usize {
         unsafe { (*header_of(this.ptr.as_ptr())).strong }
+    }
+
+    /// The only Rc, and no Weak exists (alloc's `is_unique`).
+    fn is_unique(this: &Rc<T>) -> bool {
+        unsafe { (*header_of(this.ptr.as_ptr())).strong == 1 && (*header_of(this.ptr.as_ptr())).weak == 1 }
     }
 
     pub fn get_mut(this: &mut Rc<T>) -> Option<&mut T> {
@@ -288,7 +340,7 @@ impl<T: ?Sized> Rc<T> {
             ptr::drop_in_place(self.ptr.as_ptr());
             (*header_of(self.ptr.as_ptr())).weak -= 1;
             if (*header_of(self.ptr.as_ptr())).weak == 0 {
-                free_block(header_of(self.ptr.as_ptr()));
+                free_block_of(self.ptr.as_ptr());
             }
         }
     }
@@ -381,6 +433,38 @@ impl<'a, T: Clone> From<&'a [T]> for Rc<[T]> {
     }
 }
 
+// library/alloc/src/rcs/rc.rs:3060,3100,3188,3215 @8d1a764
+impl<'a, T: Clone> From<&'a mut [T]> for Rc<[T]> {
+    fn from(v: &'a mut [T]) -> Rc<[T]> {
+        Rc::from(&*v)
+    }
+}
+
+impl<'a> From<&'a mut str> for Rc<str> {
+    fn from(v: &'a mut str) -> Rc<str> {
+        Rc::from(&*v)
+    }
+}
+
+impl<'a, B> From<crate::borrow::Cow<'a, B>> for Rc<B>
+where
+    B: crate::borrow::ToOwned + ?Sized,
+    Rc<B>: From<&'a B> + From<<B as crate::borrow::ToOwned>::Owned>,
+{
+    fn from(cow: crate::borrow::Cow<'a, B>) -> Rc<B> {
+        match cow {
+            crate::borrow::Cow::Borrowed(s) => Rc::from(s),
+            crate::borrow::Cow::Owned(s) => Rc::from(s),
+        }
+    }
+}
+
+impl From<Rc<str>> for Rc<[u8]> {
+    fn from(rc: Rc<str>) -> Rc<[u8]> {
+        unsafe { Rc::from_raw(Rc::into_raw(rc) as *const [u8]) }
+    }
+}
+
 /// Moves a boxed (possibly unsized) value into a new Rc block and frees the box's allocation.
 impl<T: ?Sized> From<crate::boxed::Box<T>> for Rc<T> {
     fn from(b: crate::boxed::Box<T>) -> Rc<T> {
@@ -399,10 +483,7 @@ impl<T: ?Sized> From<crate::boxed::Box<T>> for Rc<T> {
 /// Frees a Box's allocation whose value was moved out (bytes copied, not dropped).
 pub(crate) unsafe fn free_box_allocation(p: *mut u8, size: usize, align: usize) {
     if size != 0 {
-        #[cfg(not(relax_check))]
         crate::heap::dealloc(p, crate::heap::Layout::from_size_align_unchecked(size, align));
-        #[cfg(relax_check)]
-        std::alloc::dealloc(p, std::alloc::Layout::from_size_align_unchecked(size, align));
     }
 }
 
@@ -515,6 +596,18 @@ impl<T> Weak<T> {
 }
 
 impl<T: ?Sized> Weak<T> {
+    /// The value's pointer, with this Weak's count (alloc rc.rs; sync::Weak's twin): from_raw
+    /// takes both back. An empty Weak gives its dangling sentinel, which stays empty.
+    pub fn into_raw(self) -> *const T {
+        let p = self.ptr.as_ptr() as *const T;
+        crate::mem::forget(self);
+        p
+    }
+
+    pub unsafe fn from_raw(p: *const T) -> Weak<T> {
+        Weak { ptr: unsafe { ptr::NonNull::new_unchecked(p as *mut T) } }
+    }
+
     pub fn upgrade(&self) -> Option<Rc<T>> {
         if is_dangling(self.ptr.as_ptr()) {
             return None;
@@ -577,7 +670,7 @@ unsafe impl<#[may_dangle] T: ?Sized> Drop for Weak<T> {
         unsafe {
             (*header_of(self.ptr.as_ptr())).weak -= 1;
             if (*header_of(self.ptr.as_ptr())).weak == 0 {
-                free_block(header_of(self.ptr.as_ptr()));
+                free_block_of(self.ptr.as_ptr());
             }
         }
     }

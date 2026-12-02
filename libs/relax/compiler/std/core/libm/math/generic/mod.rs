@@ -9,6 +9,7 @@
 
 mod copysign;
 mod fabs;
+mod fdim;
 mod floor;
 mod fma;
 mod fma_wide;
@@ -20,6 +21,7 @@ mod trunc;
 
 pub use copysign::copysign;
 pub use fabs::fabs;
+pub use fdim::fdim;
 pub use floor::floor_status;
 pub use fma::fma_round;
 pub use fma_wide::fma_wide_round;

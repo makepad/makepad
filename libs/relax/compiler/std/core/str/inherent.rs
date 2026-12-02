@@ -1,11 +1,26 @@
-//! `impl str` (Relax only: real core owns str's inherent methods). Each method forwards to
-//! the free fns in str/ and string.rs, which the rustc shim tests against real std.
+//! Relax's `impl str`. Each method forwards to the free fns in str/ and string.rs.
 
 use super::pattern::{DoubleEndedSearcher, Pattern, ReverseSearcher};
 use super::*;
 use crate::string::String;
 
 impl str {
+    /// `core::str::from_utf8`, reachable as `str::from_utf8` (an associated function since 1.87).
+    pub const fn from_utf8(v: &[u8]) -> Result<&str, crate::str::Utf8Error> {
+        crate::str::from_utf8(v)
+    }
+    /// `core::str::from_utf8_mut` as an associated function.
+    pub const fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, crate::str::Utf8Error> {
+        crate::str::from_utf8_mut(v)
+    }
+    /// `core::str::from_utf8_unchecked` as an associated function.
+    pub const unsafe fn from_utf8_unchecked(v: &[u8]) -> &str {
+        crate::str::from_utf8_unchecked(v)
+    }
+    /// `core::str::from_utf8_unchecked_mut` as an associated function.
+    pub const unsafe fn from_utf8_unchecked_mut(v: &mut [u8]) -> &mut str {
+        crate::str::from_utf8_unchecked_mut(v)
+    }
     pub fn into_string(self: crate::boxed::Box<str>) -> crate::string::String {
         let len = (*self).len();
         let p = crate::boxed::Box::into_raw(self) as *mut u8;
@@ -16,11 +31,18 @@ impl str {
         let p = crate::boxed::Box::into_raw(self) as *mut u8;
         unsafe { crate::boxed::Box::from_raw(crate::ptr::slice_from_raw_parts_mut(p, len)) }
     }
+    #[rustc_no_implicit_autorefs]
     pub const fn len(&self) -> usize {
         unsafe { crate::intrinsics_mem::slice_len(crate::intrinsics_mem::str_as_bytes(self)) }
     }
+    #[rustc_no_implicit_autorefs]
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// rustc 1.98.0 (substr_range): returns the byte range of a substring by address.
+    #[must_use]
+    pub fn substr_range(&self, substr: &str) -> Option<crate::range::Range<usize>> {
+        self.as_bytes().subslice_range(substr.as_bytes())
     }
     pub const fn as_bytes(&self) -> &[u8] {
         unsafe { crate::intrinsics_mem::str_as_bytes(self) }
@@ -36,6 +58,8 @@ impl str {
     pub const fn as_mut_ptr(&mut self) -> *mut u8 {
         self.as_ptr() as *mut u8
     }
+    // core's own attribute: a crate's extension trait `as_str` (shellexpand's) is the one picked
+    #[unstable(feature = "str_as_str", issue = "130366")]
     pub const fn as_str(&self) -> &str {
         self
     }
@@ -64,6 +88,14 @@ impl str {
     }
     pub unsafe fn slice_unchecked(&self, begin: usize, end: usize) -> &str {
         sub(self, begin, end)
+    }
+    /// rustc 1.5.0 (str_slice_mut): takes a mutable subslice between byte offsets.
+    ///
+    /// # Safety
+    /// Both offsets must be character boundaries and satisfy `begin <= end <= self.len()`.
+    #[deprecated(since = "1.29.0", note = "use `get_unchecked_mut(begin..end)` instead")]
+    pub unsafe fn slice_mut_unchecked(&mut self, begin: usize, end: usize) -> &mut str {
+        unsafe { self.get_unchecked_mut(begin..end) }
     }
     #[track_caller]
     pub const fn split_at(&self, mid: usize) -> (&str, &str) {
@@ -97,6 +129,12 @@ impl str {
     }
     pub fn lines(&self) -> Lines<'_> {
         lines(self)
+    }
+    /// rustc 1.0.0 (rust1): iterates over lines ending in LF or CRLF.
+    #[deprecated(since = "1.4.0", note = "use lines() instead now", suggestion = "lines")]
+    #[allow(deprecated)]
+    pub fn lines_any(&self) -> LinesAny<'_> {
+        LinesAny(self.lines())
     }
     pub fn encode_utf16(&self) -> EncodeUtf16<'_> {
         encode_utf16(self)
@@ -227,11 +265,29 @@ impl str {
     pub fn strip_prefix<'a, P: Pattern<'a>>(&'a self, prefix: P) -> Option<&'a str> {
         strip_prefix(self, prefix)
     }
+    /// rustc 1.98.0 (strip_circumfix): removes a matching prefix followed by a matching suffix.
+    #[must_use = "this returns the remaining substring as a new slice, without modifying the original"]
+    pub fn strip_circumfix<'a, P: Pattern<'a>, S: Pattern<'a>>(&'a self, prefix: P, suffix: S) -> Option<&'a str>
+    where
+        S::Searcher: ReverseSearcher<'a>,
+    {
+        self.strip_prefix(prefix)?.strip_suffix(suffix)
+    }
     pub fn strip_suffix<'a, P: Pattern<'a>>(&'a self, suffix: P) -> Option<&'a str>
     where
         P::Searcher: ReverseSearcher<'a>,
     {
         strip_suffix(self, suffix)
+    }
+    /// rustc 1.100.0 (trim_prefix_suffix): `self` without `prefix` if it starts with it, else `self`
+    pub fn trim_prefix<'a, P: Pattern<'a>>(&'a self, prefix: P) -> &'a str {
+        strip_prefix(self, prefix).unwrap_or(self)
+    }
+    pub fn trim_suffix<'a, P: Pattern<'a>>(&'a self, suffix: P) -> &'a str
+    where
+        P::Searcher: ReverseSearcher<'a>,
+    {
+        strip_suffix(self, suffix).unwrap_or(self)
     }
     pub const fn trim_ascii_start(&self) -> &str {
         trim_ascii_start(self)

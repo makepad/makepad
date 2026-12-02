@@ -30,20 +30,10 @@ pub(crate) fn expand<'a>(src: &'a [u8], toks: impl Into<super::lazy_bodies::Toks
 ) -> Surface {
     let reuse = crate::parse_work::Session::new(Arc::default());
     let toks: super::lazy_bodies::Toks<'_> = toks.into();
-    outline(Parser::new(&ctx.cfg.session, src, toks, edition), ctx.clone(), table, reuse)
-}
-
-/// Declaration expansion has a distinct contract and never contributes executable
-/// expansions to parse reuse. The normal parser supplies cfg and macro scope.
-pub(crate) fn expand_declarations(input: &crate::builtins::Expansion, edition: u16,
-    ctx: std::rc::Rc<crate::builtins::FileCtx>, table: Arc<crate::macros::MacroTable>,
-) -> Surface {
-    crate::macro_reg::with_declarations(|| {
-        let mut toks = super::lazy_bodies::Toks::from(&input.toks[..]);
-        let end = input.text.len() as u32;
-        toks.push(Tok { kind: T::Eof, lo: end, hi: end });
-        expand(input.text.as_bytes(), toks, edition, ctx, table)
-    })
+    // the lints' records come from the parse (uses::unrecorded)
+    crate::macro_reg::capture_derive_failures(|| {
+        crate::macros::uses::unrecorded(|| outline(Parser::new(&ctx.cfg.session, src, toks, edition), ctx.clone(), table, reuse))
+    }).0
 }
 
 fn outline(mut p: Parser<'_>, ctx: std::rc::Rc<crate::builtins::FileCtx>, table: Arc<crate::macros::MacroTable>,
@@ -113,14 +103,14 @@ impl Parser<'_> {
                 let (_, range) = self.delim_tt()?;
                 let exported = attrs.iter().any(|a| self.tok_text(self.toks.at(a.toks.lo as usize)) == b"macro_export");
                 let local_inner = attrs.iter().any(|a| (a.toks.lo..a.toks.hi).any(|i| self.tok_text(self.toks.at(i as usize)) == b"local_inner_macros"));
-                self.define_rules(name, range, exported, local_inner)?;
+                self.define_rules(self.toks.at(head).lo, name, range, exported, local_inner)?;
                 self.eat(T::Semi);
                 out.extend_from_slice(&self.toks.range(start, self.pos));
                 continue;
             }
             if self.mac_ahead() {
                 let path = self.path(true)?;
-                let name = self.ast.segs(path.segs).last().map(|s| String::from_utf8_lossy(self.bytes(s.name.lo, s.name.hi)).into_owned()).unwrap_or_default();
+                let name = self.ast.segs(path.segs).last().map(|s| String::from_utf8_lossy(self.seg_bytes(*s)).into_owned()).unwrap_or_default();
                 let def = self.rules_macro(&path);
                 self.expect(T::Not)?;
                 let (_, range) = self.delim_tt()?;
@@ -131,8 +121,11 @@ impl Parser<'_> {
                 if can_expand {
                     if self.session.runtime.profile { eprintln!("rs-outline-expand: {:?} macro {name:?}", self.bctx.as_ref().map(|c| &c.path)); }
                     let before = out.len();
-                    let result = self.expand_call(def.as_ref().unwrap(), range, self.toks.at(head).lo)
-                        .and_then(|at| self.in_expansion(at, |p| p.outline_items(T::Eof, out, unknown, eager_bodies)));
+                    // an item-position call: what it reads reaches other crates as the items it expands to
+                    self.item_macro = true;
+                    let at = self.expand_call(def.as_ref().unwrap(), range, self.toks.at(head).lo);
+                    self.item_macro = false;
+                    let result = at.and_then(|at| self.in_expansion(at, |p| p.outline_items(T::Eof, out, unknown, eager_bodies)));
                     if let Err(e) = result {
                         out.truncate(before);
                         out.extend_from_slice(&self.toks.range(start, after));
@@ -145,7 +138,8 @@ impl Parser<'_> {
                 self.pos = after;
                 continue;
             }
-            if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs) {
+            // (the outline copies the item's tokens: its parse reads the hints)
+            if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs, &mut Vec::new()) {
                 let attr = &attrs[k];
                 let mut name_at = attr.toks.lo as usize;
                 while name_at + 2 < attr.toks.hi as usize && self.toks.at(name_at + 1).kind == T::PathSep { name_at += 2; }
@@ -212,10 +206,13 @@ impl Parser<'_> {
                 out.extend_from_slice(&self.toks.range(start, stop));
             }
             if kind == T::KwUse {
+                self.pos = head;
+                let vis = self.vis()?;
                 self.pos = keyword + 1;
-                let global = self.eat(T::PathSep);
+                let global = self.eat(T::PathSep) || self.at_dollar_crate();
                 let tree = self.use_tree()?;
-                self.record_use(global, &tree);
+                let vis = self.use_vis(vis);
+                self.record_use(global, &tree, vis);
             }
             self.pos = stop;
             let mut linked = true;
@@ -269,7 +266,7 @@ impl Parser<'_> {
                 continue;
             }
             let path = self.path(true)?;
-            let name = self.ast.segs(path.segs).last().map(|s| String::from_utf8_lossy(self.bytes(s.name.lo, s.name.hi)).into_owned()).unwrap_or_default();
+            let name = self.ast.segs(path.segs).last().map(|s| String::from_utf8_lossy(self.seg_bytes(*s)).into_owned()).unwrap_or_default();
             let def = self.rules_macro(&path);
             self.expect(T::Not)?;
             let (_, range) = self.delim_tt()?;
@@ -344,6 +341,22 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_derive_failures_stay_out_of_global_table() {
+        let path = crate::macro_reg::FailurePath("derive_outline.rs");
+        let src = b"#[derive(__Slice2OutlineDerive)] pub struct S { x: u32 }";
+        let sess = Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        let _guard = crate::builtins::seed_pre_derive_failure(path.0, cfg.holds("test"), 0, src.len() as u32,
+            "__Slice2OutlineDerive", "outline");
+        let mut toks = Vec::new();
+        crate::lexer::lex(src, 2021, &mut toks).map_err(|e| e.msg).unwrap();
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path.0, "test", &cfg));
+        expand(src, toks, 2021, ctx, Arc::default());
+        assert!(!crate::builtins::has_pre_derive_entries(path.0), "outline missed the seeded entry");
+        assert!(path.messages().is_empty(), "outline published a failure");
+    }
 
     #[test]
     fn inner_cfg_precedes_item_macro_expansion() {

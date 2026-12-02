@@ -8,14 +8,14 @@ use relax_backend::{exec::Code, rir::*, switch};
 
 #[cfg(target_arch = "x86_64")]
 fn compile(options: &relax_session::Options, f: &Func, regs: bool) -> Vec<u8> {
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: regs, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(regs);
     let c = relax_backend::x64::compile(options, f, &env).unwrap();
     c.code[..c.text_len as usize].to_vec()
 }
 
 #[cfg(target_arch = "aarch64")]
 fn compile(options: &relax_session::Options, f: &Func, regs: bool) -> Vec<u8> {
-    let env = relax_backend::arm64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: regs, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::arm64::Env::standalone(regs);
     let c = relax_backend::arm64::compile(options, f, &env).unwrap();
     c.code[..c.text_len as usize].to_vec()
 }
@@ -148,10 +148,11 @@ fn rand_arms(r: &mut Rng, span: u64, signed: bool) -> Vec<Vec<Vec<T>>> {
                 0..=3 => vec![T { cond: Cond::Eq, signed, k }],
                 4..=5 => {
                     let w = r.below(span / 3 + 1) as i64;
-                    vec![T { cond: Cond::Ge, signed, k }, T { cond: Cond::Le, signed, k: k + w }]
+                    // a base near i64::MAX takes the range's end past it: the bound wraps, as a case
+                    vec![T { cond: Cond::Ge, signed, k }, T { cond: Cond::Le, signed, k: k.wrapping_add(w) }]
                 }
                 6 => vec![T { cond: if r.below(2) == 0 { Cond::Lt } else { Cond::Gt }, signed, k }],
-                _ => vec![T { cond: Cond::Ne, signed, k }, T { cond: Cond::Lt, signed, k: k + 3 }],
+                _ => vec![T { cond: Cond::Ne, signed, k }, T { cond: Cond::Lt, signed, k: k.wrapping_add(3) }],
             };
             alts.push(alt);
         }

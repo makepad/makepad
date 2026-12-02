@@ -3,12 +3,11 @@
 use super::*;
 
 impl Program {
-    pub fn ast_validation_errors(&self, own: &[bool]) -> Vec<String> {
+    pub fn ast_validation_errors(&self, j: Judged) -> Vec<String> {
         let mut out = Vec::new();
-        for i in 0..self.defs.len() {
-            let d = DefId(i as u32);
+        for d in j.defs(self) {
             let def = self.def(d);
-            if !own.get(def.krate as usize).copied().unwrap_or(false) || def.item.0 == u32::MAX {
+            if !j.has_crate(def.krate) || def.item.0 == u32::MAX {
                 continue;
             }
             if self.item_defs.get(&(def.file, def.item.0)) != Some(&d) {
@@ -22,7 +21,7 @@ impl Program {
             let it = ast.item(def.item);
             let mut err = |pos: u32, msg: String| out.push(self.record_error(def.file, pos, "parse", msg));
             // `pub(in path)` on the item and on its fields
-            self.check_vis_path(&mut err, ast, def, &it.vis, it.lo);
+            self.check_vis_path(&mut err, ast, def, &it.vis(), it.lo);
             let field_vis = |data: VariantData, out: &mut Vec<(Vis, u32)>| {
                 if let VariantData::Tuple(l) | VariantData::Struct(l) = data {
                     for fd in ast.list(l) {
@@ -77,9 +76,9 @@ impl Program {
                 let feats = self.crates[def.krate as usize].features(self);
                 let fn_trait_return = feats.has("impl_trait_in_fn_trait_return");
                 for p in ast.list(sig.params) { self.check_nested_impl_trait(&mut err, ast, p.ty, false, fn_trait_return, true, it.lo); }
-                if let Some(r) = sig.ret { self.check_nested_impl_trait(&mut err, ast, r, false, fn_trait_return, false, it.lo); }
+                if let Some(r) = sig.ret.get() { self.check_nested_impl_trait(&mut err, ast, r, false, fn_trait_return, false, it.lo); }
             }
-            let not_permitted = |vis: &Vis| !matches!(vis, Vis::Private);
+            let not_permitted = |vis: &Vis| !vis.is_private();
             match def.kind {
                 DefKind::Impl => {
                     let Some(imp) = ast.as_impl(&it.kind) else { continue };
@@ -87,12 +86,12 @@ impl Program {
                     if self.ty_has_self(ast, imp.self_ty, 0) {
                         err(it.lo, "`Self` is not valid in the self type of an impl block".into());
                     }
-                    if not_permitted(&it.vis) {
+                    if not_permitted(&it.vis()) {
                         err(it.lo, "E0449: visibility qualifiers are not permitted here -- note: place qualifiers on individual impl items instead".into());
                     }
                     for &c in ast.list(imp.items) {
                         let ci = ast.item(c);
-                        if imp.trait_.is_some() && not_permitted(&ci.vis) {
+                        if imp.trait_.is_some() && not_permitted(&ci.vis()) {
                             err(ci.lo, "E0449: visibility qualifiers are not permitted here -- note: trait items always share the visibility of their trait".into());
                         }
                         self.body_required(ast, &mut err, ci, Some("`impl`"));
@@ -105,7 +104,7 @@ impl Program {
                     for &c in ast.list(tr.items) {
                         let ci = ast.item(c);
                         self.patterns_in_bodiless(ast, &mut err, ci);
-                        if not_permitted(&ci.vis) {
+                        if not_permitted(&ci.vis()) {
                             err(ci.lo, "E0449: visibility qualifiers are not permitted here -- note: trait items always share the visibility of their trait".into());
                         }
                         self.assoc_const_name(&mut err, f, ci);
@@ -182,7 +181,7 @@ impl Program {
             Ty::Fn(f) => {
                 let f = ast.fn_ptr(*f);
                 for &x in ast.list(f.params) { self.check_nested_impl_trait(err, ast, x, in_impl, fn_ret_ok, arg_pos, pos); }
-                if let Some(r) = f.ret { self.check_nested_impl_trait(err, ast, r, in_impl, fn_ret_ok, arg_pos, pos); }
+                if let Some(r) = f.ret.get() { self.check_nested_impl_trait(err, ast, r, in_impl, fn_ret_ok, arg_pos, pos); }
             }
             Ty::Path(p) => self.check_nested_in_segs(err, ast, ast.segs(p.segs), in_impl, fn_ret_ok, arg_pos, pos),
             Ty::ImplTrait(bs) => {
@@ -207,20 +206,21 @@ impl Program {
 
     fn check_nested_in_segs(&self, err: &mut impl FnMut(u32, String), ast: &Ast, segs: &[PathSeg], in_impl: bool, fn_ret_ok: bool, arg_pos: bool, pos: u32) {
         for seg in segs {
-            let Some(a) = ast.gargs(seg.args()) else { continue };
+            let Some(a) = ast.gargs_kind(ast.seg_args(*seg)) else { continue };
             match a {
-                GenericArgs::Angle(v) => for g in ast.list(*v) {
-                    match g {
-                        GenericArg::Type(x) => self.check_nested_impl_trait(err, ast, *x, in_impl, fn_ret_ok, arg_pos, pos),
+                GenericArgsKind::Angle(v) => for g in ast.list(v) {
+                    match g.kind() {
+                        GenericArgKind::Type(x) => self.check_nested_impl_trait(err, ast, x, in_impl, fn_ret_ok, arg_pos, pos),
                         // `Item = impl Debug` and `Item: Bound` start afresh
-                        GenericArg::Binding(_, _, x) => self.check_nested_impl_trait(err, ast, *x, false, fn_ret_ok, arg_pos, pos),
-                        GenericArg::Constraint(_, _, bs) => self.check_nested_in_bounds(err, ast, *bs, false, fn_ret_ok, arg_pos, pos),
+                        GenericArgKind::Binding(row) => self.check_nested_impl_trait(err, ast, ast.row(row).ty, false, fn_ret_ok, arg_pos, pos),
+                        GenericArgKind::Constraint(row) => self.check_nested_in_bounds(err, ast, ast.row(row).bounds, false, fn_ret_ok, arg_pos, pos),
                         _ => {}
                     }
                 },
-                GenericArgs::Paren(ins, out) => {
+                GenericArgsKind::Paren(row) => {
+                    let ParenArgsRow { inputs: ins, ret: out } = ast.row(row);
                     for &x in ast.list(*ins) { self.check_nested_impl_trait(err, ast, x, in_impl, fn_ret_ok, arg_pos, pos); }
-                    if let Some(o) = out {
+                    if let Some(o) = &out.get() {
                         if !fn_ret_ok && ty_holds_impl_trait(ast, *o) {
                             err(pos, "E0562: `impl Trait` is not allowed in the return type of `Fn` trait bounds".into());
                         } else {
@@ -234,8 +234,8 @@ impl Program {
 
     /// rustc_resolve build_reduced_graph `resolve_visibility`: `pub(in path)` names an ancestor module.
     fn check_vis_path(&self, err: &mut impl FnMut(u32, String), ast: &Ast, def: &Def, vis: &Vis, pos: u32) {
-        let Vis::In(row) = vis else { return };
-        let p = ast.row(*row);
+        let VisKind::In(row) = vis.kind() else { return };
+        let p = ast.row(row);
         let segs = path_segs(self, def.file, p);
         let Some(first) = segs.first() else { return };
         let edition = self.crates[def.krate as usize].edition;
@@ -246,8 +246,18 @@ impl Program {
         let Some(target) = self.resolve_mod_path(def.scope, p.global(), &segs, edition < 2018, false) else {
             // the first segment that does not resolve
             let k = (1..=segs.len()).find(|&k| self.resolve_mod_path(def.scope, p.global(), &segs[..k], edition < 2018, false).is_none()).unwrap_or(1) - 1;
-            let name = self.syms.str(segs[k.min(segs.len() - 1)].1);
-            err(pos, format!("E0433: failed to resolve: cannot find module or crate `{name}` in the crate root"));
+            let written = ast.segs(p.segs);
+            let names: Vec<_> = written.iter().map(|s| self.files[def.file as usize].seg_text(*s)).collect();
+            // try_resolve_visibility, rustc_resolve/src/build_reduced_graph.rs:252-272:
+            // Rust 2015 prepends a root segment to an unqualified visibility path.
+            let global = p.global() || (edition < 2018 && first.0 == SegKind::Ident);
+            let parent = if k == 0 && global && edition < 2018 {
+                Some(self.mods[self.crates[def.krate as usize].root_mod as usize].def)
+            } else {
+                self.resolve_mod_path(def.scope, p.global(), &segs[..k], edition < 2018, false)
+            };
+            let message = self.path_resolution_message(def.scope, global, &names, k, parent);
+            err(ast.seg_name(written[k]).lo, format!("E0433: {message}"));
             return;
         };
         let td = self.def(target);
@@ -262,7 +272,7 @@ impl Program {
         let (VariantData::Struct(fs) | VariantData::Tuple(fs)) = data else { return };
         let mut seen: Vec<&str> = Vec::new();
         for fd in ast.list(fs) {
-            let Some(n) = fd.name else { continue };
+            let Some(n) = fd.name.get() else { continue };
             let name = f.text(n);
             if seen.contains(&name) {
                 err(n.lo, format!("E0124: field `{name}` is already declared"));
@@ -278,7 +288,7 @@ impl Program {
         let ItemKind::Mac(m) = it.kind else { return };
         let ast = &f.ast;
         let Some(sg) = ast.segs(ast.row(m).path.segs).last() else { return };
-        let name = f.text(sg.name).trim_start_matches("r#");
+        let name = f.seg_text(*sg).trim_start_matches("r#");
         if self.macros.defs.contains_key(name) || crate::builtins::macro_def(name).is_some() {
             return;
         }
@@ -288,12 +298,14 @@ impl Program {
     /// ast_validation check_decl_no_pat: a trait method without a body takes only plain identifier and `_`
     /// patterns (a `mut` identifier is the lint `patterns_in_fns_without_body`).
     fn patterns_in_bodiless(&self, ast: &Ast, err: &mut impl FnMut(u32, String), it: &Item) {
-        let ItemKind::Fn(sig, None, _) = it.kind else { return };
+        let ItemKind::Fn(sig, body, _) = it.kind else { return };
+        if body.is_some() { return; }
         let sig = ast.fn_sig(sig);
         if sig.lazy_body.is_some() { return; }
         for prm in ast.list(sig.params) {
             match ast.pat(prm.pat) {
-                Pat::Wild | Pat::Ident { by_ref: false, sub: None, .. } => {}
+                Pat::Wild => {}
+                Pat::Ident { by_ref: false, sub, .. } if sub.is_none() => {}
                 _ => err(it.lo, "E0642: patterns aren't allowed in functions without bodies".into()),
             }
         }
@@ -303,24 +315,28 @@ impl Program {
     fn ty_has_self(&self, ast: &Ast, t: TyId, depth: u32) -> bool {
         if depth > 32 { return false; }
         let segs = |segs: SegList, depth: u32| -> bool {
-            ast.segs(segs).iter().any(|s| match ast.gargs(s.args()) {
-                Some(GenericArgs::Angle(v)) => ast.list(*v).iter().any(|a| match a {
-                    GenericArg::Type(x) | GenericArg::Binding(_, _, x) => self.ty_has_self(ast, *x, depth + 1),
-                    GenericArg::Constraint(_, _, bs) => self.bounds_have_self(ast, *bs, depth + 1),
+            ast.segs(segs).iter().any(|s| match ast.gargs_kind(ast.seg_args(*s)) {
+                Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().any(|a| match a.kind() {
+                    GenericArgKind::Type(x) => self.ty_has_self(ast, x, depth + 1),
+                    GenericArgKind::Binding(r) => self.ty_has_self(ast, ast.row(r).ty, depth + 1),
+                    GenericArgKind::Constraint(r) => self.bounds_have_self(ast, ast.row(r).bounds, depth + 1),
                     _ => false,
                 }),
-                Some(GenericArgs::Paren(ins, out)) => ast.list(*ins).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || out.is_some_and(|o| self.ty_has_self(ast, o, depth + 1)),
+                Some(GenericArgsKind::Paren(r)) => {
+                    let row = ast.row(r);
+                    ast.list(row.inputs).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || row.ret.get().is_some_and(|o| self.ty_has_self(ast, o, depth + 1))
+                }
                 None => false,
             })
         };
         match ast.ty(t) {
             Ty::Path(p) => {
                 if let Some(q) = ast.qself(p) { if self.ty_has_self(ast, q.ty, depth + 1) { return true; } }
-                ast.segs(p.segs).first().is_some_and(|s| s.kind() == SegKind::SelfType) || segs(p.segs, depth)
+                ast.segs(p.segs).first().is_some_and(|s| ast.seg_kind(*s) == SegKind::SelfType) || segs(p.segs, depth)
             }
             Ty::Ref(_, _, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Array(x, _) | Ty::Paren(x) => self.ty_has_self(ast, *x, depth + 1),
             Ty::Tuple(l) => ast.list(*l).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)),
-            Ty::Fn(f) => { let f = ast.fn_ptr(*f); ast.list(f.params).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || f.ret.is_some_and(|r| self.ty_has_self(ast, r, depth + 1)) }
+            Ty::Fn(f) => { let f = ast.fn_ptr(*f); ast.list(f.params).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || f.ret.get().is_some_and(|r| self.ty_has_self(ast, r, depth + 1)) }
             Ty::ImplTrait(bs) | Ty::DynTrait(bs, _) => self.bounds_have_self(ast, *bs, depth + 1),
             _ => false,
         }
@@ -328,9 +344,12 @@ impl Program {
 
     fn bounds_have_self(&self, ast: &Ast, bs: List<Bound>, depth: u32) -> bool {
         ast.list(bs).iter().any(|b| match b {
-            Bound::Trait { path, .. } => ast.segs(path.segs).iter().any(|s| match ast.gargs(s.args()) {
-                Some(GenericArgs::Angle(v)) => ast.list(*v).iter().any(|a| matches!(a, GenericArg::Type(x) | GenericArg::Binding(_, _, x) if self.ty_has_self(ast, *x, depth + 1))),
-                Some(GenericArgs::Paren(ins, out)) => ast.list(*ins).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || out.is_some_and(|o| self.ty_has_self(ast, o, depth + 1)),
+            Bound::Trait { path, .. } => ast.segs(path.segs).iter().any(|s| match ast.gargs_kind(ast.seg_args(*s)) {
+                Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().any(|a| a.type_or_binding(ast).is_some_and(|x| self.ty_has_self(ast, x, depth + 1))),
+                Some(GenericArgsKind::Paren(r)) => {
+                    let row = ast.row(r);
+                    ast.list(row.inputs).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || row.ret.get().is_some_and(|o| self.ty_has_self(ast, o, depth + 1))
+                }
                 None => false,
             }),
             _ => false,
@@ -347,7 +366,7 @@ impl Program {
     /// A free item / an impl item must have its body (`fn f();`, `const C: u8;`, `type T;`).
     fn body_required(&self, ast: &Ast, err: &mut impl FnMut(u32, String), it: &Item, assoc_in: Option<&str>) {
         let (what, free_what, missing) = match it.kind {
-            ItemKind::Fn(sig, None, _) => ("function", "function", ast.fn_sig(sig).lazy_body.is_none()),
+            ItemKind::Fn(sig, body, _) if body.is_none() => ("function", "function", ast.fn_sig(sig).lazy_body.is_none()),
             ItemKind::Const(_, e) => ("constant", "constant item", e.get().is_none()),
             ItemKind::Static(_, _, e) => ("static", "static item", e.get().is_none()),
             ItemKind::TypeAlias(r) => ("type", "type alias", ast.row(r).ty.is_none()),

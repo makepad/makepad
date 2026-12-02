@@ -1,15 +1,18 @@
 #!/bin/bash
 # tools/run/host/build.sh: the `makepad` JIT binary (Relax + makepad run) built for speed on the machine
-# that runs it: Cargo.toml [profile.host] (opt-level 3, thin LTO, codegen-units 16) + -Ctarget-cpu=native,
-# optionally with PGO. The result is installed at target/host/makepad (never over target/release/makepad:
-# release stays the distributable build and the one every gate, A/B and timing series uses).
+# that runs it: Cargo.toml [profile.host] (opt-level 3, codegen-units 16, LTO within each crate) + -Ctarget-cpu=native,
+# optionally with PGO. The result and its tiny makepad-launcher companion are installed at target/host/.
+# target/release stays the distributable build and the one every gate, A/B and timing series uses.
 #
 #   build.sh plain           host profile + native cpu
 #   build.sh gen  <dir>      instrumented build (-Cprofile-generate=<dir>), for train.sh
+#                            (with --cfg makepad_profile_runtime: the JIT's exit, which skips the C library's
+#                            exit handlers, writes the profile runtime's counts itself)
 #   build.sh use  <profdata> PGO build from a merged profile
 #   build.sh pgo             gen -> train.sh -> llvm-profdata merge -> use, in one go
 #
-# Env: HOST_OUT       installed binary (default <root>/target/host/makepad; gen: <root>/target/host/makepad-gen)
+# Env: HOST_OUT       installed binary (default <root>/target/host/makepad; gen: <root>/target/host/makepad-gen),
+#                     with makepad-launcher installed in the same directory
 #      HOST_CPU       -Ctarget-cpu (default native; a distributable host build would name a cpu)
 #      HOST_JOBS      cargo -j (default 4)
 #      HOST_TARGET_DIR  cargo target dir (default <root>/target/hostbuild-<mode>: each flavour keeps its own,
@@ -53,11 +56,14 @@ build() {
     mkdir -p "$(dirname "$out")" "$td"
     echo "build.sh: $flavour -> $out (target dir $td, log $log)"
     local t0=$SECONDS
-    if ! ( cd "$root" && RUSTFLAGS="-Ctarget-cpu=$cpu $extra" nice -n 15 cargo build --profile host \
-        --target "$triple" -p makepad-run --bin makepad -j "$jobs" --target-dir "$td" ) > "$log" 2>&1; then
+    if ! ( cd "$root" && RUSTFLAGS="-Ctarget-cpu=$cpu -Z allow-features= $extra" nice -n 15 cargo build --profile host \
+        --target "$triple" -p makepad-run --bin makepad --bin makepad-launcher -j "$jobs" --target-dir "$td" ) > "$log" 2>&1; then
         grep -E '^(warning|error)' "$log" | head -20; echo "build.sh: $flavour build FAILED (log $log)" >&2; exit 3
     fi
     echo "build.sh: $flavour built in $((SECONDS - t0)) s"
+    local launcher=$(dirname "$out")/makepad-launcher
+    cp "$td/$triple/host/makepad-launcher" "$launcher.new"
+    mv "$launcher.new" "$launcher"
     cp "$td/$triple/host/makepad" "$out.new"
     mv "$out.new" "$out"
 }
@@ -69,7 +75,7 @@ plain)
 gen)
     dir=${2:?usage: build.sh gen <raw profile dir>}
     mkdir -p "$dir"
-    build gen "-Cprofile-generate=$dir" "${HOST_OUT:-$root/target/host/makepad-gen}"
+    build gen "-Cprofile-generate=$dir --cfg makepad_profile_runtime" "${HOST_OUT:-$root/target/host/makepad-gen}"
     ;;
 use)
     prof=${2:?usage: build.sh use <merged .profdata>}
@@ -81,7 +87,7 @@ pgo)
     raw=$pgo_dir/raw
     rm -rf "$raw"
     mkdir -p "$raw"
-    build gen "-Cprofile-generate=$raw" "$pgo_dir/makepad-gen"
+    build gen "-Cprofile-generate=$raw --cfg makepad_profile_runtime" "$pgo_dir/makepad-gen"
     "$here/train.sh" "$pgo_dir/makepad-gen" "$raw" "$pgo_dir/train"
     "$tool" merge -o "$pgo_dir/makepad.profdata.new" "$raw"
     mv "$pgo_dir/makepad.profdata.new" "$pgo_dir/makepad.profdata"

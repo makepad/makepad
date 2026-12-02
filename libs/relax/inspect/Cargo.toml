@@ -1,0 +1,36 @@
+[package]
+name = "relax-inspect"
+version = "0.1.0"
+edition = "2021"
+description = "Relax: makepad inspect's command router, analysis commands and client, downstream of the compiler"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# files outside this crate its build reads (makepad-source-slice ships them in a slice or source archive)
+[package.metadata.commercial]
+include = ["../compiler/src/rt_abi.rs"]
+
+# a Windows box runs its unit tests after the landings that reach it (devhub's windows-tests
+# bucket), as relax-compiler's ran these tests before they moved here
+[package.metadata.makepad.windows-tests]
+"lib" = "the command router and client on Windows: its sockets and handles"
+
+[lib]
+name = "relax_inspect"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }
+relax-compiler = { workspace = true }
+relax-session = { workspace = true }
+relax-backend = { workspace = true }
+relax-codegen = { workspace = true }
+makepad-cpu-budget = { workspace = true }
+makepad-remote = { workspace = true }
+makepad-strict-json = { workspace = true }
+makepad-gpu-trace = { workspace = true }
+makepad-prof-stream = { workspace = true }
+
+[lints.rust]
+# `cfg(relax)`: set when makepad run (Relax) compiles the crate
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }

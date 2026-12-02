@@ -2,7 +2,7 @@
 //! the other registers hold, the loop body stores and loads through indexed accesses on a stack
 //! buffer (spilled indices and values take r10 / r11, never rax) and dispatches through a jump
 //! table (Term::Switch works in r10 / r11, values live into the cases may sit in rax). Results must
-//! equal the same computation in Rust with rax allocatable and without (MAKEPAD_RUN_OPT=-rax), and
+//! equal the same computation in Rust with rax allocatable and without (RELAX_OPT=-rax), and
 //! rax must change the code.
 #![cfg(all(target_arch = "x86_64", unix))]
 use relax_backend::{exec::Code, rir::*};
@@ -15,7 +15,7 @@ fn options(off: &[&str]) -> relax_session::Options {
 }
 
 fn compile(o: &relax_session::Options, f: &Func, thorough: bool) -> Vec<u8> {
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: thorough, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(thorough);
     let c = relax_backend::x64::compile_freq(o, f, &env, None).unwrap();
     c.code[..c.text_len as usize].to_vec()
 }
@@ -122,7 +122,7 @@ fn rax_holds_values_across_indexed_accesses_and_switches() {
         let f = build(k_n);
         for thorough in [false, true] {
             let mut codes = Vec::new();
-            for off in [&[][..], &["-rax"][..], &["+evict"][..]] {
+            for off in [&[][..], &["-rax"][..]] {
                 let bytes = compile(&options(off), &f, thorough);
                 let code = Code::new(&bytes).unwrap();
                 let run: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };

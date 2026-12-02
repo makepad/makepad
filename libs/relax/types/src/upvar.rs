@@ -397,7 +397,7 @@ fn coroutine_closure_view(
 }
 
 pub(crate) fn dump_captures(prog: &Program, body: &Body) {
-    if std::env::var_os("MAKEPAD_RUN_DUMP_CAPTURES").is_some() {
+    if std::env::var_os("RELAX_DUMP_CAPTURES").is_some() {
         dump(prog, body);
     }
 }
@@ -409,14 +409,14 @@ pub(crate) fn capture_keys(c: &ClosureCaptures) -> Vec<(u32, String, u8)> {
         }
         (c.place.root, path, match c.info.kind { CaptureKind::ByValue => 3, CaptureKind::ByRef(k) => k as u8 })
     }).collect();
-    keys.sort(); keys
+    keys.sort_unstable(); keys
 }
 fn dump(prog: &Program, b: &Body) {
     for ce in &b.closures {
         let Some(c) = b.min_captures.get(ce) else {
             continue;
         };
-        eprintln!("MAKEPAD_RUN_CAPTURES {} file={} closure={} kind={:?} origin={:?} captures={:?} errors={:?} root_slots={:?} keys={:?} coroutine={:?}", prog.def_path(b.def), b.file, ce, c.kind, c.kind_origin, c.captures, c.errors, b.closure_locals.get(ce), capture_keys(c), c.coroutine);
+        eprintln!("RELAX_CAPTURES {} file={} closure={} kind={:?} origin={:?} captures={:?} errors={:?} root_slots={:?} keys={:?} coroutine={:?}", prog.def_path(b.def), b.file, ce, c.kind, c.kind_origin, c.captures, c.errors, b.closure_locals.get(ce), capture_keys(c), c.coroutine);
     }
 }
 
@@ -561,6 +561,22 @@ mod tests {
         let mut c = capture(r, vec![(Projection::Deref, tuple), (Projection::Field(0, 0), t)], CaptureKind::ByRef(BorrowKind::Imm), 1);
         optimize(&tx, &mut c);
         assert_eq!(c.place.projections.len(), 1);
+    }
+    #[test]
+    fn a_wildcard_index_captures_its_base() {
+        // `let _ = s[i]` reads s (its bounds check), so the closure captures `*s` by shared reference;
+        // rustc_capture_analysis: `s[Deref] -> Immutable`, `n[] -> Immutable`, `a[] -> Immutable`.
+        // Left out, the closure's body read s through another capture (Amp's wave line: a false
+        // "len 16, index 17" after an edit made that its only use of s)
+        let (prog, tcx) = crate::mir::build::pattern::tests::program("pub fn f(s: &[u8], n: usize, a: [u8; 4]) { let c = |i: usize| { let _ = s[i * n]; let _ = a[i]; }; }");
+        let body = tcx.typeck(&prog, crate::mir::build::pattern::tests::named(&prog, "f"));
+        assert!(body.errors.is_empty(), "{:?}", body.errors);
+        let got: Vec<(String, usize, CaptureKind)> = body.min_captures[&body.closures[0]].captures.iter().map(|c| (prog.syms.str(body.locals[c.place.root as usize].name).to_string(), c.place.projections.len(), c.info.kind)).collect();
+        let imm = CaptureKind::ByRef(BorrowKind::Imm);
+        for want in [("s", 1, imm), ("n", 0, imm), ("a", 0, imm)] {
+            assert!(got.iter().any(|g| (g.0.as_str(), g.1, g.2) == want), "missing capture {:?}: {:?}", want, got);
+        }
+        assert_eq!(got.len(), 3, "{:?}", got);
     }
     #[test]
     fn opaque_index_restricts_to_array() {

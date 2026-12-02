@@ -43,8 +43,13 @@ use crate::typeck::Body;
 pub struct Verdict {
     /// Structured diagnostics shared by checker consumers.
     pub errors: Vec<event::BorrowError>,
-    /// bodies (fn + closures) the builder could not express, with why
+    /// bodies (fn + closures) a failure inside the borrow check left unchecked, with why: a MIR bug, an
+    /// internal error, a type op that failed with no error to explain it (the check reports each as an
+    /// internal error: rustc's delayed bug)
     pub unchecked: Vec<String>,
+    /// bodies holding a construct the MIR builder does not express (inline asm, custom MIR, C-variadic, ..),
+    /// with which: not borrow-checked, a known gap the check names
+    pub unsupported: Vec<String>,
     /// relaxed crates: conflicts accepted only with field views (rustc would reject them)
     pub fv_only: Vec<event::BorrowError>,
     /// the field borrows (MIR spans and places) the export to rustc rewrites (field_views::edit)
@@ -54,7 +59,7 @@ pub struct Verdict {
     pub bodies: usize,
 }
 
-/// Mode from MAKEPAD_RUN_BORROWCK: "off" disables the checker.
+/// Mode from RELAX_BORROWCK: "off" disables the checker.
 pub fn enabled(options: &crate::options::Options) -> bool {
     options.borrowck != crate::options::Borrowck::Off
 }
@@ -82,12 +87,19 @@ pub fn check_body_in(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, bod
     let checkpoint = tcx.dcx.checkpoint();
     let mut result = driver::check_root(cx, prog, tcx, body, fv_cx);
     if !result.errors.is_empty() || !body.errors.is_empty() { tcx.dcx.note_reported_error(); }
-    let (errors, warnings) = tcx.dcx.take_since(checkpoint);
-    for error in errors {
-        let owner = if error.cause.body_id == crate::program::NO_DEF { body.def } else { error.cause.body_id };
-        let mut diagnostic = diagnostics::Diag::new("", crate::mir::Span { file: prog.def(owner).file, lo: error.cause.span, hi: error.cause.span }, error.message);
+    let crate::infer::diagnostics::Taken { errors, warnings, drained } = tcx.dcx.take_since(checkpoint);
+    let push = |result: &mut Verdict, cause: crate::next_solver::fulfill::ObligationCause, message: String| {
+        let owner = if cause.body_id == crate::program::NO_DEF { body.def } else { cause.body_id };
+        let mut diagnostic = diagnostics::Diag::new("", crate::mir::Span { file: prog.def(owner).file, lo: cause.span, hi: cause.span }, message);
         diagnostic.labels.push((diagnostic.span, String::new(), true));
         result.errors.push(diagnostics::capture(prog, owner, &diagnostic));
+    };
+    for error in errors { push(&mut result, error.cause, error.message); }
+    // the session's drain took this check's only error: it is still not clean
+    if let (true, Some(d)) = (result.errors.is_empty(), drained) {
+        let owner = if d.cause.body_id == crate::program::NO_DEF { body.def } else { d.cause.body_id };
+        let message = crate::typeck::previous_errors_summary(prog, prog.def(owner).file, &d, crate::infer::diagnostics::Untaken::Delivered);
+        push(&mut result, d.cause, message);
     }
     for warning in warnings { eprintln!("warning: {}", warning.message); }
     result
@@ -99,12 +111,12 @@ pub fn check_anon_const(cx: &crate::tcx::EvalCx<'_>, prog: &Program, tcx: &Tcx, 
     driver::check_anon_const(cx, prog, tcx, body, expr)
 }
 
-/// MAKEPAD_RUN_BORROWCK=moves: only the move / initialization checks (no regions).
+/// RELAX_BORROWCK=moves: only the move / initialization checks (no regions).
 pub fn regions_enabled(options: &crate::options::Options) -> bool {
     options.borrowck != crate::options::Borrowck::Moves
 }
 
-/// `MAKEPAD_RUN_BORROWCK_ALL=1 makepad check <pkg>`: type-check and borrow-check every fn with a body
+/// `RELAX_BORROWCK_ALL=1 makepad check <pkg>`: type-check and borrow-check every fn with a body
 /// in every crate of the graph except Relax's std (generic ones polymorphically); prints the
 /// diagnostics and a summary. The makepad false-positive gate.
 pub fn check_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
@@ -118,7 +130,7 @@ pub fn check_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
     let mut errors = 0usize;
     let mut unchecked: std::collections::BTreeMap<String, usize> = Default::default();
     let mut unchecked_ex: std::collections::BTreeMap<String, String> = Default::default();
-    let t0 = relax_backend::cpu_ns();
+    let t0 = relax_session::clock::cpu_ns();
     let mut bck_ns = 0u64;
     let only = options.borrowck_only.clone();
     for owner in body::owners(prog) {
@@ -142,22 +154,22 @@ pub fn check_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
         let body = match body {
             Ok(b) if b.errors.is_empty() => b,
             r => {
-                if std::env::var_os("MAKEPAD_RUN_BORROWCK_TYFAIL").is_some() {
+                if std::env::var_os("RELAX_BORROWCK_TYFAIL").is_some() {
                     match &r {
-                        Ok(b) => eprintln!("makepad-run borrowck: typeck failed polymorphically: {}: {}", prog.def_path(def), b.errors.first().map(|e| e.as_str()).unwrap_or("")),
-                        Err(_) => eprintln!("makepad-run borrowck: typeck panicked polymorphically: {}", prog.def_path(def)),
+                        Ok(b) => eprintln!("relax borrowck: typeck failed polymorphically: {}: {}", prog.def_path(def), b.errors.first().map(|e| e.as_str()).unwrap_or("")),
+                        Err(_) => eprintln!("relax borrowck: typeck panicked polymorphically: {}", prog.def_path(def)),
                     }
                 }
                 n_typeck_fail += 1;
                 continue;
             }
         };
-        let c0 = relax_backend::cpu_ns();
+        let c0 = relax_session::clock::cpu_ns();
         let v = check_body(&crate::tcx::EvalCx::new(prog, &tcx, crate::tcx::TypingEnv::fully_monomorphized(&prog), &crate::tcx::EvalState::new()), prog, tcx, &body);
         note_verdict(&v);
-        bck_ns += relax_backend::cpu_ns() - c0;
+        bck_ns += relax_session::clock::cpu_ns() - c0;
         n_bodies += v.bodies;
-        for u in &v.unchecked {
+        for u in v.unchecked.iter().chain(&v.unsupported) {
             let why = u.rsplit(": ").next().unwrap_or("").to_string();
             *unchecked.entry(why.clone()).or_insert(0) += 1;
             unchecked_ex.entry(why).or_insert_with(|| u.clone());
@@ -168,9 +180,9 @@ pub fn check_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
         errors += v.errors.len();
     }
     if options.verbose {
-        eprintln!("makepad-run borrowck: {} owners ({} failed typeck polymorphically), {} bodies, {} errors; borrowck cpu {:.1} ms, total {:.1} ms", n_fns, n_typeck_fail, n_bodies, errors, bck_ns as f64 / 1e6, (relax_backend::cpu_ns() - t0) as f64 / 1e6);
+        eprintln!("relax borrowck: {} owners ({} failed typeck polymorphically), {} bodies, {} errors; borrowck cpu {:.1} ms, total {:.1} ms", n_fns, n_typeck_fail, n_bodies, errors, bck_ns as f64 / 1e6, (relax_session::clock::cpu_ns() - t0) as f64 / 1e6);
         for (k, n) in &unchecked {
-            eprintln!("makepad-run borrowck: unchecked {:>6}  {}   e.g. {}", n, k, unchecked_ex.get(k).map_or("", |s| s.as_str()));
+            eprintln!("relax borrowck: unchecked {:>6}  {}   e.g. {}", n, k, unchecked_ex.get(k).map_or("", |s| s.as_str()));
         }
     }
     finish_check(prog);
@@ -183,13 +195,33 @@ static RELAXED_RECORDS: relax_session::sync::Mutex<Vec<field_views::RelaxedRecor
 
 /// `makepad check`: remember a verdict's field-view-only acceptances (relaxed crates).
 pub fn note_verdict(v: &Verdict) {
-    FV_ONLY.lock().unwrap_or_else(|e| e.into_inner()).extend(v.fv_only.iter().cloned());
-    FV_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).extend(v.fv_records.iter().cloned());
-    RELAXED_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).extend(v.relaxed_records.iter().cloned());
+    if !crate::body_facts::record(|f| {
+        f.fv_only.extend(v.fv_only.iter().cloned());
+        f.fv_records.extend(v.fv_records.iter().cloned());
+        f.relaxed_records.extend(v.relaxed_records.iter().cloned());
+    }) {
+        FV_ONLY.lock().unwrap_or_else(|e| e.into_inner()).extend(v.fv_only.iter().cloned());
+        FV_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).extend(v.fv_records.iter().cloned());
+        RELAXED_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).extend(v.relaxed_records.iter().cloned());
+    }
+}
+
+/// Publishes one owner's acceptance notes before the check reports or exports relaxed code.
+pub(crate) fn merge_verdict_notes(fv_only: Vec<event::BorrowError>, fv_records: Vec<field_views::FvRecordRaw>, relaxed_records: Vec<field_views::RelaxedRecord>) {
+    if !fv_only.is_empty() { FV_ONLY.lock().unwrap_or_else(|e| e.into_inner()).extend(fv_only); }
+    if !fv_records.is_empty() { FV_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).extend(fv_records); }
+    if !relaxed_records.is_empty() { RELAXED_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).extend(relaxed_records); }
+}
+
+/// Whether the check's bodies accepted anything only relaxed Rust allows (field views, Polonius,
+/// disjoint indices: what `finish_check` reports): such a check's verdicts are not stored
+/// (check_reuse.rs: its report is the whole check's).
+pub fn relaxed_pending() -> bool {
+    !FV_ONLY.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || !RELAXED_RECORDS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// End of `makepad check`: the "accepted only with field views" report (what rustc would reject)
-/// and, with MAKEPAD_RUN_FV_EXPORT=<dir>, the rewritten sources for rustc.
+/// and, with RELAX_FV_EXPORT=<dir>, the rewritten sources for rustc.
 pub fn finish_check(prog: &Program) {
     let fvo = std::mem::take(&mut *FV_ONLY.lock().unwrap_or_else(|e| e.into_inner()));
     let recs = std::mem::take(&mut *FV_RECORDS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -198,12 +230,13 @@ pub fn finish_check(prog: &Program) {
     let relaxed = std::mem::take(&mut *RELAXED_RECORDS.lock().unwrap_or_else(|e| e.into_inner()));
     for n in field_views::edit::plan_relaxed(prog, &relaxed) { crate::relaxed::note(n); }
     if !fvo.is_empty() {
-        eprintln!("makepad check: {} conflict(s) accepted only in relaxed Rust (field views, extended two-phase borrows, Polonius, disjoint indices; rustc would reject them):", fvo.len());
+        eprintln!("relax check: {} conflict(s) accepted only in relaxed Rust (field views, extended two-phase borrows, Polonius, disjoint indices; rustc would reject them):", fvo.len());
+        // The body phase's list comes in owner order (body_facts::merge).
         for d in &fvo {
             eprintln!("{}", d.render());
         }
     }
-    if let Ok(dir) = std::env::var("MAKEPAD_RUN_FV_EXPORT") {
+    if let Ok(dir) = std::env::var("RELAX_FV_EXPORT") {
         for r in field_views::edit::plan(prog, &recs) {
             let path = &prog.file_paths[r.file as usize];
             let rel = path.trim_start_matches('/');
@@ -214,12 +247,12 @@ pub fn finish_check(prog: &Program) {
             let pf = &prog.files[r.file as usize];
             let _ = std::fs::write(&out, crate::relaxed::apply(&pf.src[..pf.src_len as usize], &r.edits).0);
             for a in &r.applied {
-                eprintln!("makepad-run fv-export: {}", a);
+                eprintln!("relax fv-export: {}", a);
             }
             for s in &r.skipped {
-                eprintln!("makepad-run fv-export: skipped {}", s);
+                eprintln!("relax fv-export: skipped {}", s);
             }
-            eprintln!("makepad-run fv-export: wrote {}", out.display());
+            eprintln!("relax fv-export: wrote {}", out.display());
         }
     }
 }
@@ -256,4 +289,16 @@ mod type_check_tests;
 #[cfg(test)]
 mod root_cx_tests;
 #[cfg(test)]
-mod mir_source_tests;
+pub(crate) mod mir_source_tests;
+#[cfg(test)]
+mod lint_scope_tests;
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    event::reset_statics();
+    lazy::reset_statics();
+    reset(&FV_ONLY, relax_session::sync::Mutex::new(Vec::new()));
+    reset(&FV_RECORDS, relax_session::sync::Mutex::new(Vec::new()));
+    reset(&RELAXED_RECORDS, relax_session::sync::Mutex::new(Vec::new()));
+}

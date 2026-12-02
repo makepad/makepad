@@ -7,6 +7,8 @@ use core::time::Duration;
 
 pub type clockid_t = c_int;
 pub const CLOCK_REALTIME: clockid_t = 0;
+/// The most buffers one writev(2) takes (real std's fd max_iov: UIO_MAXIOV on Linux and Android).
+pub const MAX_IOV: usize = 1024;
 pub const CLOCK_MONOTONIC: clockid_t = 1;
 /// What real std's Instant uses on Linux.
 pub const CLOCK_INSTANT: clockid_t = 1;
@@ -23,6 +25,8 @@ pub const SC_PAGESIZE: c_int = 0x27;
 pub const SC_NPROCESSORS_ONLN: c_int = 0x61;
 
 pub const O_CREAT: c_int = 0x40;
+/// fcntl.h (glibc and bionic): the current directory, for the *at calls.
+pub const AT_FDCWD: c_int = -100;
 pub const O_EXCL: c_int = 0x80;
 pub const O_TRUNC: c_int = 0x200;
 pub const O_APPEND: c_int = 0x400;
@@ -146,11 +150,14 @@ pub struct stat_t {
 }
 
 impl stat_t {
-    /// A stat of a file Relax's VFS serves (git runs): its type bits and size only.
-    pub fn synthetic(mode: u32, size: i64) -> stat_t {
+    /// A stat of a file Relax's VFS serves (git runs): its type bits, size and modification time
+    /// (ns since the Unix epoch).
+    pub fn synthetic(mode: u32, size: i64, mtime_ns: u64) -> stat_t {
         let mut st = stat_t::zeroed();
         st.st_mode = mode as u32;
         st.st_size = size;
+        st.st_mtime = (mtime_ns / 1_000_000_000) as _;
+        st.st_mtime_nsec = (mtime_ns % 1_000_000_000) as _;
         st
     }
     pub fn zeroed() -> stat_t {
@@ -208,8 +215,11 @@ extern "C" {
     pub fn fstat(fd: c_int, buf: *mut stat_t) -> c_int;
     pub fn readdir(dir: *mut c_void) -> *mut dirent_t;
     fn pthread_setname_np(thread: usize, name: *const c_char) -> c_int;
+    fn pthread_getname_np(thread: usize, name: *mut c_char, len: usize) -> c_int;
     fn pthread_self() -> usize;
     fn syscall(num: c_long, ...) -> c_long;
+    // the loader's: a signal ended a futex wait's system call (a test's watch may end the wait)
+    fn __relax_wait_interrupted();
     fn gettid() -> i32;
     fn getrandom(buf: *mut c_void, len: usize, flags: u32) -> isize;
     fn readlink(path: *const c_char, buf: *mut c_char, size: usize) -> isize;
@@ -378,12 +388,17 @@ pub fn errno_location() -> *mut c_int {
 
 mod c {
     extern "C" {
-        pub static environ: *const *const core::ffi::c_char;
+        pub static mut environ: *const *const core::ffi::c_char;
     }
 }
 
 pub fn environ() -> *const *const c_char {
     unsafe { c::environ }
+}
+
+/// Makes `env` this process's environment (the array is the caller's to keep alive).
+pub unsafe fn set_environ(env: *const *const c_char) {
+    c::environ = env;
 }
 
 /// glibc passes argc/argv to .init_array functions; Relax's runtime records them instead.
@@ -400,10 +415,20 @@ pub fn executable_path(buf: &mut [u8]) -> Option<usize> {
     }
 }
 
+/// Cut to 15 bytes, TASK_COMM_LEN less its NUL (real std's cut; Android's prctl cuts the same).
 pub fn set_thread_name(name: *const c_char) {
+    let cut = super::cut_thread_name::<16>(name);
     unsafe {
-        pthread_setname_np(pthread_self(), name);
+        pthread_setname_np(pthread_self(), cut.as_ptr());
     }
+}
+
+/// The calling thread's name at the OS into `buf`: its length (0: none).
+pub fn thread_os_name(buf: &mut [u8; 64]) -> usize {
+    if unsafe { pthread_getname_np(pthread_self(), buf.as_mut_ptr() as *mut c_char, buf.len()) } != 0 {
+        return 0;
+    }
+    buf.iter().position(|&c| c == 0).unwrap_or(0)
 }
 
 pub fn fill_random(buf: &mut [u8]) {
@@ -445,6 +470,7 @@ pub fn futex_wait(futex: &AtomicU32, expected: u32, timeout: Option<Duration>) -
                 return false;
             }
             if e == EINTR {
+                unsafe { __relax_wait_interrupted() };
                 continue;
             }
         }

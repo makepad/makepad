@@ -40,14 +40,46 @@ struct StmtRange {
 struct FileView<'a> {
     prog: &'a Program,
     file: u32,
+    authored_toks: std::cell::OnceCell<Option<Vec<crate::lexer::Tok>>>,
 }
 impl<'a> FileView<'a> {
+    fn new(prog: &'a Program, file: u32) -> Self {
+        Self { prog, file, authored_toks: std::cell::OnceCell::new() }
+    }
     fn pf(&self) -> &'a crate::parser::ParsedFile { &self.prog.files[self.file as usize] }
     fn ast(&self) -> &'a Ast { &self.pf().ast }
     fn text(&self, lo: u32, hi: u32) -> String { String::from_utf8_lossy(self.pf().bytes(lo, hi)).into_owned() }
 
+    fn local_toks(&self) -> Option<&[crate::lexer::Tok]> {
+        self.authored_toks
+            .get_or_init(|| {
+                let pf = self.pf();
+                if !pf.toks.is_sparse() || pf.token_input {
+                    return None;
+                }
+                let mut v = Vec::new();
+                crate::lexer::lex(&pf.src[..pf.src_len as usize], pf.edition, &mut v).ok().map(|()| v)
+            })
+            .as_deref()
+    }
+
+    fn tok_at(&self, i: u32) -> crate::lexer::Tok {
+        if let Some(toks) = self.local_toks() {
+            return toks.get(i as usize).copied().unwrap_or(crate::lexer::Tok { kind: crate::lexer::T::Eof, lo: 0, hi: 0 });
+        }
+        self.pf().tok(i)
+    }
+
+    fn tok_str(&self, i: u32) -> &str {
+        let t = self.tok_at(i);
+        std::str::from_utf8(self.pf().bytes(t.lo, t.hi)).unwrap_or("?")
+    }
+
     /// Index of the first token starting at or after `pos` (the token table is ordered by position).
     fn tok_from(&self, pos: u32) -> u32 {
+        if let Some(toks) = self.local_toks() {
+            return toks.partition_point(|t| t.kind != crate::lexer::T::Eof && t.lo < pos) as u32;
+        }
         let pf = self.pf();
         let eof = |i: u32| pf.tok(i).kind == crate::lexer::T::Eof;
         let mut hi = 1u32;
@@ -64,15 +96,15 @@ impl<'a> FileView<'a> {
         let mut i = self.tok_from(at);
         while i > 0 {
             i -= 1;
-            if self.pf().tok_text(i) == "let" { return Some(self.pf().tok(i).lo); }
+            if self.tok_str(i) == "let" { return Some(self.tok_at(i).lo); }
         }
         None
     }
     /// The `;` token starting at or after `end`, when it is the next token.
     fn semi_after(&self, end: u32) -> Option<u32> {
         let i = self.tok_from(end);
-        let t = self.pf().tok(i);
-        (self.pf().tok_text(i) == ";").then_some(t.hi)
+        let t = self.tok_at(i);
+        (self.tok_str(i) == ";").then_some(t.hi)
     }
 
     fn stmt_ranges(&self, block: BlockId) -> Vec<StmtRange> {
@@ -80,14 +112,14 @@ impl<'a> FileView<'a> {
         let mut out = Vec::new();
         for (index, stmt) in ast.stmts(block).iter().enumerate() {
             let range = match *stmt {
-                Stmt::Expr(e, semi) => {
+                Stmt::Expr(semi, e) => {
                     let ex = ast.expr(e);
                     let hi = if semi { self.semi_after(ex.hi) } else { Some(ex.hi) };
                     hi.map(|hi| (ex.lo, hi))
                 }
                 Stmt::Let(row) => {
                     let l = ast.row(row);
-                    match (l.init, ast.pat(l.pat)) {
+                    match (l.init.get(), ast.pat(l.pat)) {
                         (Some(init), Pat::Ident { name, .. }) => {
                             let ex = ast.expr(init);
                             self.let_keyword_before(name.lo).and_then(|lo| self.semi_after(ex.hi).map(|hi| (lo, hi)))
@@ -162,7 +194,7 @@ impl<'a> FileView<'a> {
         let ast = self.ast();
         self.exprs().any(|(_, e)| {
             range.0 <= e.lo && e.hi <= range.1
-                && matches!(e.kind, ExprKind::Path(p) if { let s = ast.segs(p.segs); s.len() == 1 && self.pf().text(s[0].name) == name })
+                && matches!(e.kind, ExprKind::Path(p) if { let s = ast.segs(p.segs); s.len() == 1 && self.pf().seg_text(s[0]) == name })
         })
     }
 }
@@ -170,11 +202,11 @@ impl<'a> FileView<'a> {
 /// Plan the rewrites of `records` (one `PlannedRewrite` per file).
 pub fn plan(prog: &Program, records: &[FvRecordRaw]) -> Vec<PlannedRewrite> {
     let mut files: Vec<u32> = records.iter().map(|r| r.span.file).collect();
-    files.sort();
+    files.sort_unstable();
     files.dedup();
     let mut out = Vec::new();
     for file in files {
-        let view = FileView { prog, file };
+        let view = FileView::new(prog, file);
         let mut recs: Vec<&FvRecordRaw> = records.iter().filter(|r| r.span.file == file).collect();
         recs.sort_by_key(|r| (r.span.lo, r.access.lo));
         recs.dedup_by_key(|r| (r.span.lo, r.access.lo));
@@ -230,7 +262,9 @@ fn rewrite_one(v: &FileView<'_>, r: &FvRecordRaw, n: usize) -> Result<(Vec<Edit>
     }
 
     // the field-level borrow `&P` / `&mut P`, or the place `P` itself
-    let (borrow_id, borrow) = v.expr_at(r.span).ok_or("the borrow is not an expression")?;
+    let (borrow_id, _) = v.expr_at(r.span).ok_or("the borrow is not an expression")?;
+    let borrow_id = v.unparen(borrow_id);
+    let borrow = *ast.expr(borrow_id);
     let (place_id, place) = match borrow.kind { ExprKind::AddrOf(false, _, x) => (x, *ast.expr(x)), _ => (borrow_id, borrow) };
     if !v.is_plain(place_id) { return Err("the place is not a plain place path"); }
     let place_text = v.text(place.lo, place.hi);
@@ -239,17 +273,19 @@ fn rewrite_one(v: &FileView<'_>, r: &FvRecordRaw, n: usize) -> Result<(Vec<Edit>
     let stmts = ast.stmts(stmt.block);
     if let Stmt::Let(row) = stmts[stmt.index] {
         let l = ast.row(row);
-        if let (Some(init), Pat::Ident { by_ref: false, mutbl: false, name, sub: None }) = (l.init, ast.pat(l.pat)) {
-            let init_e = ast.expr(init);
-            if init_e.lo <= r.span.lo && r.span.hi <= init_e.hi && matches!(init_e.kind, ExprKind::AddrOf(false, _, x) if v.is_plain(x)) {
-                let bound = v.pf().text(*name).to_string();
-                let access = v.stmt_ranges(stmt.block).into_iter().find(|s| s.index > stmt.index && s.lo <= r.access.lo && r.access.hi <= s.hi)
-                    .ok_or("the conflicting statement is not later in the same block")?;
-                if v.mentions((access.lo, access.hi), &bound) { return Err("the conflicting statement uses the borrow"); }
-                let init_text = v.text(init_e.lo, init_e.hi);
-                let indent = v.indent_at(access.lo);
-                return Ok((vec![Edit { lo: access.hi, hi: access.hi, text: format!("\n{indent}let {bound} = {init_text};") }],
-                    format!("`{place_text}` borrowed again after the conflicting statement")));
+        if let (Some(init), Pat::Ident { by_ref: false, mutbl: false, name, sub }) = (l.init.get(), ast.pat(l.pat)) {
+            if sub.is_none() {
+                let init_e = ast.expr(init);
+                if init_e.lo <= r.span.lo && r.span.hi <= init_e.hi && matches!(init_e.kind, ExprKind::AddrOf(false, _, x) if v.is_plain(x)) {
+                    let bound = v.pf().text(*name).to_string();
+                    let access = v.stmt_ranges(stmt.block).into_iter().find(|s| s.index > stmt.index && s.lo <= r.access.lo && r.access.hi <= s.hi)
+                        .ok_or("the conflicting statement is not later in the same block")?;
+                    if v.mentions((access.lo, access.hi), &bound) { return Err("the conflicting statement uses the borrow"); }
+                    let init_text = v.text(init_e.lo, init_e.hi);
+                    let indent = v.indent_at(access.lo);
+                    return Ok((vec![Edit { lo: access.hi, hi: access.hi, text: format!("\n{indent}let {bound} = {init_text};") }],
+                        format!("`{place_text}` borrowed again after the conflicting statement")));
+                }
             }
         }
         return Err("the borrow of a field is neither a single statement's nor a `let` re-borrowable after the conflict");
@@ -281,7 +317,7 @@ pub fn plan_relaxed(prog: &Program, records: &[super::RelaxedRecord]) -> Vec<cra
                     let (l, c) = prog.files[span.file as usize].line_col(span.lo);
                     format!("{}:{}:{}", prog.file_paths[span.file as usize], l, c)
                 };
-                let view = FileView { prog, file: p.loan.file };
+                let view = FileView::new(prog, p.loan.file);
                 let planned = match p.lookup {
                     Some(lookup) if lookup.call.file == p.loan.file => relookup(&view, lookup),
                     Some(_) => Err("the lookup is in another file"),
@@ -302,7 +338,7 @@ pub fn plan_relaxed(prog: &Program, records: &[super::RelaxedRecord]) -> Vec<cra
                     let (l, c) = prog.files[span.file as usize].line_col(span.lo);
                     format!("{}:{}:{}", prog.file_paths[span.file as usize], l, c)
                 };
-                let view = FileView { prog, file: d.second.file };
+                let view = FileView::new(prog, d.second.file);
                 let planned = if d.first.file != d.second.file { Err("the borrows are in different files") } else { disjoint_rewrite(&view, d) };
                 let (fix, how) = match planned {
                     Ok((edits, what)) => (Some((prog.file_paths[d.second.file as usize].clone(), edits)), format!("will write: {what}")),
@@ -337,9 +373,10 @@ fn disjoint_rewrite(v: &FileView<'_>, d: &super::DisjointRecord) -> Result<(Vec<
         let stmt = v.enclosing_stmt(span).ok_or("the borrow is not inside a plain statement")?;
         let Stmt::Let(row) = ast.stmts(stmt.block)[stmt.index] else { return Err("the borrow is not a `let`") };
         let l = ast.row(row);
-        let (Some(init), Pat::Ident { by_ref: false, mutbl, name, sub: None }, None, None) = (l.init, *ast.pat(l.pat), l.ty, l.else_) else {
+        let (Some(init), Pat::Ident { by_ref: false, mutbl, name, sub }, None, None) = (l.init.get(), *ast.pat(l.pat), l.ty.get(), l.else_.get()) else {
             return Err("the `let` is not `let <name> = ..;`");
         };
+        if sub.is_some() { return Err("the `let` is not `let <name> = ..;`"); }
         if !matches!(ast.expr(v.unparen(init)).kind, ExprKind::AddrOf(false, true, x) if v.unparen(x) == index_id) { return Err("the `let` does not bind `&mut base[index]`"); }
         let name = format!("{}{}", if mutbl { "mut " } else { "" }, v.pf().text(name));
         Ok((stmt, name, base, i))
@@ -364,25 +401,27 @@ fn disjoint_rewrite(v: &FileView<'_>, d: &super::DisjointRecord) -> Result<(Vec<
 fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, String), &'static str> {
     let ast = v.ast();
     if lookup.call.hi > v.pf().src_len { return Err("inside a macro expansion"); }
-    let (call_id, call) = v.exprs().find(|(_, e)| e.lo == lookup.call.lo && e.hi == lookup.call.hi && matches!(e.kind, ExprKind::MethodCall(..)))
+    let (call_id, _) = v.expr_at(lookup.call)
         .ok_or("the lookup is not a method call expression")?;
-    let ExprKind::MethodCall(recv, row) = call.kind else { return Err("the lookup is not a method call") };
+    let call_id = v.unparen(call_id);
+    let ExprKind::MethodCall(recv, row) = ast.expr(call_id).kind else { return Err("the lookup is not a method call") };
     let row = ast.row(row);
     let args = ast.list(row.args);
     if args.len() != 1 || !v.simple_place(recv) || !v.simple_key(args[0]) { return Err("the map or the key is not a plain place"); }
     let method = if lookup.mutable { "get_mut" } else { "get" };
-    if v.pf().text(row.name) != method { return Err("the lookup is written through another method"); }
+    if v.pf().seg_text(row.seg) != method { return Err("the lookup is written through another method"); }
     let (r, k) = (v.text(ast.expr(recv).lo, ast.expr(recv).hi), v.text(ast.expr(args[0]).lo, ast.expr(args[0]).hi));
     let contains = format!("{r}.contains_key({k})");
     let again = |name: &str, mutbl: bool| format!("let {}{name} = {r}.{method}({k}).unwrap();", if mutbl { "mut " } else { "" });
     // `Some(name)` / `Some(mut name)` with a by-value binding
     let some_binding = |pat: crate::ast::PatId| -> Option<(String, bool)> {
-        let crate::ast::Pat::TupleStruct(path, ps) = *ast.pat(pat) else { return None };
-        let segs = ast.segs(path.segs);
-        if v.pf().text(segs.last()?.name) != "Some" { return None; }
-        let [p] = ast.list(ps) else { return None };
+        let crate::ast::Pat::TupleStruct(r) = *ast.pat(pat) else { return None };
+        let row = ast.row(r);
+        let segs = ast.segs(row.path.segs);
+        if v.pf().seg_text(*segs.last()?) != "Some" { return None; }
+        let [p] = ast.list(row.fields) else { return None };
         match *ast.pat(*p) {
-            crate::ast::Pat::Ident { by_ref: false, mutbl, name, sub: None } => Some((v.pf().text(name).to_string(), mutbl)),
+            crate::ast::Pat::Ident { by_ref: false, mutbl, name, sub } if sub.is_none() => Some((v.pf().text(name).to_string(), mutbl)),
             _ => None,
         }
     };
@@ -390,8 +429,8 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
     // it names the variant or binds), `Option::None`, or `_`
     let is_none = |pat: crate::ast::PatId| match *ast.pat(pat) {
         crate::ast::Pat::Wild => true,
-        crate::ast::Pat::Ident { by_ref: false, mutbl: false, name, sub: None } => v.pf().text(name) == "None",
-        crate::ast::Pat::Path(path) => ast.segs(path.segs).last().is_some_and(|s| v.pf().text(s.name) == "None"),
+        crate::ast::Pat::Ident { by_ref: false, mutbl: false, name, sub } if sub.is_none() => v.pf().text(name) == "None",
+        crate::ast::Pat::Path(path) => ast.segs(path.segs).last().is_some_and(|s| v.pf().seg_text(*s) == "None"),
         _ => false,
     };
     for (id, e) in v.exprs() {
@@ -482,7 +521,7 @@ impl FileView<'_> {
             (_, ExprKind::Paren(y)) => self.same_place(a, y),
             (ExprKind::Path(p), ExprKind::Path(q)) => {
                 let (sp, sq) = (ast.segs(p.segs), ast.segs(q.segs));
-                sp.len() == sq.len() && sp.iter().zip(sq).all(|(x, y)| self.pf().text(x.name) == self.pf().text(y.name))
+                sp.len() == sq.len() && sp.iter().zip(sq).all(|(x, y)| self.pf().seg_text(*x) == self.pf().seg_text(*y))
             }
             (ExprKind::Field(x, n), ExprKind::Field(y, m)) => self.pf().text(n) == self.pf().text(m) && self.same_place(x, y),
             (ExprKind::TupleField(x, i), ExprKind::TupleField(y, j)) => i == j && self.same_place(x, y),
@@ -508,7 +547,7 @@ impl FileView<'_> {
 mod tests {
     use super::*;
 
-    const SRC: &str = "struct V { a: Vec<u32>, b: Vec<u32> }\nfn add(v: &mut V, x: u32) {}\nfn count(v: &mut V) -> u32 { 0 }\nfn draw(v: &mut V, s: &Vec<u32>) {}\nfn clear(v: &mut V) {}\nfn f(vm: &mut V) {\n    add(vm, count(vm));\n}\nfn g(vm: &mut V) {\n    draw(vm, &vm.a);\n}\nfn h(vm: &mut V) -> u32 {\n    let first = &vm.a[0];\n    clear(vm);\n    *first\n}\nfn k(vm: &mut V) {\n    let c = || add(vm, count(vm));\n}\nfn pair(v: &mut V, s: &Vec<u32>, n: usize) {}\nfn p(vm: &mut V) {\n    pair(vm, &vm.a, (vm .a).len());\n}\nfn main() {}\n";
+    const SRC: &str = "struct V { a: Vec<u32>, b: Vec<u32> }\nfn add(v: &mut V, x: u32) {}\nfn count(v: &mut V) -> u32 { 0 }\nfn draw(v: &mut V, s: &Vec<u32>) {}\nfn clear(v: &mut V) {}\nfn f(vm: &mut V) {\n    add(vm, count(vm));\n}\nfn g(vm: &mut V) {\n    draw(vm, &vm.a);\n}\nfn g2(vm: &mut V) {\n    draw(vm, (&vm.a));\n}\nfn h(vm: &mut V) -> u32 {\n    let first = &vm.a[0];\n    clear(vm);\n    *first\n}\nfn k(vm: &mut V) {\n    let c = || add(vm, count(vm));\n}\nfn pair(v: &mut V, s: &Vec<u32>, n: usize) {}\nfn p(vm: &mut V) {\n    pair(vm, &vm.a, (vm .a).len());\n}\nfn main() {}\n";
 
     fn prog() -> Program {
         let session = std::sync::Arc::new(crate::Session::default());
@@ -565,6 +604,10 @@ mod tests {
         let (out, _, skipped) = run(&prog, rec(sp(&prog, "&vm.a", 0), within(&prog, "draw(vm, &vm.a)", 0, "vm", 0), true, None));
         assert!(skipped.is_empty(), "{skipped:?}");
         assert!(out.contains("    let mut __fv0 = std::mem::take(&mut vm.a);\n    draw(vm, &__fv0);\n    vm.a = __fv0;"), "{out}");
+        // a parenthesized borrow: the record has the parentheses' span (THIR's span of the borrow), the place is still `vm.a`
+        let (out, _, skipped) = run(&prog, rec(sp(&prog, "(&vm.a)", 0), within(&prog, "draw(vm, (&vm.a))", 0, "vm", 0), true, None));
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(out.contains("    let mut __fv0 = std::mem::take(&mut vm.a);\n    draw(vm, (&__fv0));\n    vm.a = __fv0;"), "{out}");
         // without Default the rewrite is reported, not guessed
         let (_, applied, skipped) = run(&prog, rec(sp(&prog, "&vm.a", 0), within(&prog, "draw(vm, &vm.a)", 0, "vm", 0), false, None));
         assert!(applied.is_empty() && skipped[0].contains("no Default"), "{skipped:?}");
@@ -578,7 +621,7 @@ mod tests {
         assert!(out.contains("    clear(vm);\n    let first = &vm.a[0];\n    *first"), "{out}");
     }
 
-    const MAPS: &str = "use std::collections::HashMap;\nfn d<'a>(map: &'a mut HashMap<u32, u32>, key: u32) -> &'a mut u32 {\n    match map.get_mut(&key) {\n        Some(v) => v,\n        None => { map.insert(key, 0); map.get_mut(&key).unwrap() }\n    }\n}\nfn e<'a>(map: &'a mut HashMap<u32, u32>, key: u32) -> &'a mut u32 {\n    if let Some(v) = map.get_mut(&key) {\n        return v;\n    }\n    map.insert(key, 0);\n    map.get_mut(&key).unwrap()\n}\nfn k() -> u32 { 0 }\nfn f<'a>(map: &'a mut HashMap<u32, u32>) -> &'a mut u32 {\n    if let Some(v) = map.get_mut(&k()) {\n        return v;\n    }\n    map.get_mut(&1).unwrap()\n}\nfn main() {}\n";
+    const MAPS: &str = "use std::collections::HashMap;\nfn d<'a>(map: &'a mut HashMap<u32, u32>, key: u32) -> &'a mut u32 {\n    match map.get_mut(&key) {\n        Some(v) => v,\n        None => { map.insert(key, 0); map.get_mut(&key).unwrap() }\n    }\n}\nfn e<'a>(map: &'a mut HashMap<u32, u32>, key: u32) -> &'a mut u32 {\n    if let Some(v) = map.get_mut(&key) {\n        return v;\n    }\n    map.insert(key, 0);\n    map.get_mut(&key).unwrap()\n}\nfn k() -> u32 { 0 }\nfn f<'a>(map: &'a mut HashMap<u32, u32>) -> &'a mut u32 {\n    if let Some(v) = map.get_mut(&k()) {\n        return v;\n    }\n    map.get_mut(&1).unwrap()\n}\nfn e2<'a>(map: &'a mut HashMap<u32, u32>, key: u32) -> &'a mut u32 {\n    if let Some(v) = (map.get_mut(&key)) {\n        return v;\n    }\n    map.insert(key, 0);\n    map.get_mut(&key).unwrap()\n}\nfn main() {}\n";
 
     fn map_prog() -> Program {
         let session = std::sync::Arc::new(crate::Session::default());
@@ -611,6 +654,11 @@ mod tests {
         let out = String::from_utf8(crate::relaxed::apply(MAPS.as_bytes(), &edits).0).unwrap();
         assert!(out.contains("    if map.contains_key(&key) {\n        let v = map.get_mut(&key).unwrap();\n        return v;\n    }"), "{out}");
         assert!(n.msg.contains("accepted under Polonius"), "{}", n.msg);
+        // a parenthesized lookup: the loan has the parentheses' span (THIR's span of the call)
+        let n = polonius_note(&prog, "(map.get_mut(&key))", 0);
+        let (_, edits) = n.fix.expect("an if-let on a parenthesized lookup is rewritten");
+        let out = String::from_utf8(crate::relaxed::apply(MAPS.as_bytes(), &edits).0).unwrap();
+        assert!(out.contains("    if map.contains_key(&key) {\n        let v = map.get_mut(&key).unwrap();\n        return v;\n    }\n    map.insert(key, 0);\n    map.get_mut(&key).unwrap()\n}\nfn main"), "{out}");
     }
 
     #[test]

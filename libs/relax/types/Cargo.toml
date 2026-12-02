@@ -10,7 +10,11 @@ publish = false
 [package.metadata.commercial]
 include = ["../self_stamp.rs", "../base/src/sha256.rs"]
 
+[package.metadata.makepad.platform-gaps]
+windows = { "lib" = "6 of 838 fail there: pattern_analysis" }
+
 [dependencies]
+makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }
 relax-codegen = { workspace = true }
 relax-backend = { workspace = true }
 relax-front = { workspace = true }

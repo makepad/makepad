@@ -6,6 +6,7 @@
 use relax_backend::passes;
 use relax_backend::rir::*;
 
+#[cfg(all(target_arch = "x86_64", unix))]
 const CONDS: [Cond; 6] = [Cond::Lt, Cond::Le, Cond::Gt, Cond::Ge, Cond::Eq, Cond::Ne];
 const U64: IntTy = IntTy { bits: 64, signed: false };
 
@@ -50,6 +51,7 @@ fn build(cc: Cond, signed: bool, k: i64, narrow: u8) -> Func {
     f
 }
 
+#[cfg(all(target_arch = "x86_64", unix))]
 fn want(cc: Cond, signed: bool, k: i64, narrow: u8, a: u64, b: u64) -> u64 {
     let ord: i64 = if a < b { -1 } else { (a != b) as i64 };
     let x = match narrow {
@@ -131,7 +133,7 @@ fn folded_ordering_compares_compute_the_same() {
                 for k in [-2i64, -1, 0, 1, 2, 254, 255] {
                     let mut f = build(cc, signed, k, narrow);
                     passes::simplify(&options, &mut f, None, true, true);
-                    let env = x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+                    let env = x64::Env::standalone(true);
                     let c = x64::compile(&options, &f, &env).unwrap();
                     let code = Code::new(&c.code).unwrap();
                     let run: Entry = unsafe { std::mem::transmute(code.ptr()) };

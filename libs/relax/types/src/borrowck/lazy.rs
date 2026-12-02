@@ -1,7 +1,7 @@
 //! Gandalf, Relax's lazy borrow checker. Named by Kevin Boos: never early, nor late, but precisely when he means to.
 
 use super::event::{admit, BorrowError, GandalfEvent, Origin, APP_CRATES_ONLY};
-use crate::fxhash::HashMap;
+use crate::fxhash::{HashMap, HashSet};
 use crate::program::{DefId, Program};
 use crate::tcx::Tcx;
 use crate::types::TyId;
@@ -38,7 +38,78 @@ pub enum FnVerdict { Clean, Errors(Vec<GandalfEvent>), Unchecked(String), Pendin
 // rustc mir_borrowck is per LocalDefId, independent of codegen substitutions.
 type ItemKey = (usize, DefId, u64);
 // Group by owner so live edits invalidate only that definition.
-static VERDICTS: LazyLock<Mutex<HashMap<DefId, HashMap<ItemKey, FnVerdict>>>> = LazyLock::new(|| Mutex::new(HashMap::default()));
+static VERDICTS: LazyLock<Mutex<HashMap<DefId, Instances>>> = LazyLock::new(|| Mutex::new(HashMap::default()));
+
+/// An owner's verdicts by key. A check records one clean verdict for each body it checks and
+/// keeps them to its end (a run in the same process checks none of those bodies again), so that
+/// one is held in the owner's entry, without a table of its own.
+enum Instances {
+    None,
+    /// one verdict, `Clean`, under this key
+    Clean(ItemKey),
+    Any(Box<HashMap<ItemKey, FnVerdict>>),
+}
+
+impl Instances {
+    fn get(&self, key: &ItemKey) -> Option<&FnVerdict> {
+        match self {
+            Instances::None => None,
+            Instances::Clean(k) => (k == key).then_some(&FnVerdict::Clean),
+            Instances::Any(m) => m.get(key),
+        }
+    }
+    /// The verdicts as a table, to change one of several.
+    fn table(&mut self) -> &mut HashMap<ItemKey, FnVerdict> {
+        if !matches!(self, Instances::Any(_)) {
+            let mut m = HashMap::default();
+            if let Instances::Clean(k) = *self { m.insert(k, FnVerdict::Clean); }
+            *self = Instances::Any(Box::new(m));
+        }
+        let Instances::Any(m) = self else { unreachable!() };
+        m
+    }
+    fn insert(&mut self, key: ItemKey, value: FnVerdict) {
+        let alone = match self {
+            Instances::None => true,
+            Instances::Clean(k) => *k == key,
+            Instances::Any(m) => m.keys().all(|k| *k == key),
+        };
+        if alone && value == FnVerdict::Clean { *self = Instances::Clean(key); } else { self.table().insert(key, value); }
+    }
+    fn remove(&mut self, key: &ItemKey) {
+        match self {
+            Instances::Clean(k) if k == key => *self = Instances::None,
+            Instances::Any(m) => { m.remove(key); }
+            _ => {}
+        }
+    }
+    fn retain(&mut self, keep: impl Fn(&ItemKey) -> bool) {
+        match self {
+            Instances::Clean(k) if !keep(k) => *self = Instances::None,
+            Instances::Any(m) => m.retain(|k, _| keep(k)),
+            _ => {}
+        }
+    }
+    /// Every verdict becomes `value`.
+    fn set_all(&mut self, value: &FnVerdict) {
+        match self {
+            Instances::None => {}
+            Instances::Clean(k) => { let k = *k; if *value != FnVerdict::Clean { self.table().insert(k, value.clone()); } }
+            Instances::Any(m) => for old in m.values_mut() { *old = value.clone(); },
+        }
+    }
+    fn keys(&self) -> Vec<ItemKey> {
+        match self {
+            Instances::None => Vec::new(),
+            Instances::Clean(k) => vec![*k],
+            Instances::Any(m) => m.keys().copied().collect(),
+        }
+    }
+    fn len(&self) -> usize {
+        match self { Instances::None => 0, Instances::Clean(_) => 1, Instances::Any(m) => m.len() }
+    }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+}
 pub fn verdict(src: usize, def: DefId, _args: &[TyId], epoch: u64) -> FnVerdict {
     let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let epoch = queue.as_ref().map_or(epoch, |q| q.canon(src, epoch));
@@ -68,7 +139,7 @@ fn runtime_disjoint(v: &super::Verdict) -> Vec<(crate::mir::Span, crate::mir::Sp
 /// disjoint-index checks is checked again in every run (the checks are not part of the stored verdict).
 fn storable(result: &Result<Option<super::Verdict>, String>) -> Option<StoredVerdict> {
     match result {
-        Ok(Some(v)) if v.errors.is_empty() && runtime_disjoint(v).is_empty() => Some(v.unchecked.first().map_or(StoredVerdict::Clean, |why| StoredVerdict::Unchecked(why.clone()))),
+        Ok(Some(v)) if v.errors.is_empty() && runtime_disjoint(v).is_empty() => Some(v.unchecked.first().or(v.unsupported.first()).map_or(StoredVerdict::Clean, |why| StoredVerdict::Unchecked(why.clone()))),
         Ok(Some(_)) => None,
         Ok(None) => Some(StoredVerdict::Unchecked("typeck".into())),
         _ => None,
@@ -82,7 +153,7 @@ pub static RECORDED: AtomicU64 = AtomicU64::new(0);
 /// (SPEC-V's sweep looks again only at the slots of these owners; None: nobody asked yet).
 static RECORDED_OWNERS: Mutex<Option<Vec<DefId>>> = Mutex::new(None);
 fn record(key: ItemKey, value: FnVerdict) {
-    VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.1).or_default().insert(key, value);
+    VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.1).or_insert(Instances::None).insert(key, value);
     if let Some(owners) = RECORDED_OWNERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         crate::zone_alloc::kept_with(|| owners.push(key.1));
     }
@@ -108,7 +179,7 @@ pub fn report_checked(prog: &Program, src: usize, epoch: u64, def: DefId, args: 
     VIOLATIONS.fetch_add(errors.len() as u64, Ordering::Relaxed);
     // a check names the crates it checks: it reports all of them. Only what runs on its own (a
     // run's background check, a live edit's gate) keeps to the application's crates.
-    let asked = matches!(origin, Origin::Check | Origin::Serve);
+    let asked = matches!(origin, Origin::Check | Origin::Serve | Origin::DeferredCheck);
     for error in errors {
         let allowed = asked || admit(prog, error.krate);
         let mut ev = GandalfEvent { seq: 0, origin, src, epoch, args: args.to_vec(), error };
@@ -120,22 +191,42 @@ pub fn report_checked(prog: &Program, src: usize, epoch: u64, def: DefId, args: 
     admitted
 }
 
-/// MAKEPAD_RUN_FRONT_TRACE=1: background checks that hold the front end's read lock over 200 ms
+/// RELAX_FRONT_TRACE=1: background checks that hold the front end's read lock over 200 ms
 /// (a live patch's commit waits for them), with the phase they ended in.
 fn front_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MAKEPAD_RUN_FRONT_TRACE").is_some())
+    *ON.get_or_init(|| std::env::var_os("RELAX_FRONT_TRACE").is_some())
+}
+
+/// What a live patch's epoch move ([`carry_epoch`]) does with an owner's verdicts and queued checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Carry {
+    /// it reads what it read before (outside the edited crates and their dependents): kept
+    Keep,
+    /// its text is the edit's (changed, removed): dropped; the patch notes what it rebuilds again
+    Drop,
+    /// it can see the edit, and its text is unchanged: its verdicts go (an error's place may have
+    /// moved), and a check of it that is queued, or ran when the patch came, stays queued: no one
+    /// else queues it again (an unchanged fn does not compile again, and only the aot levels'
+    /// discovery walks the program). `keyed`: the check stores its verdict under the key it was
+    /// queued with (a body-only edit of another fn: the same text reads the same declarations);
+    /// otherwise under none (an edit of a declaration it may read).
+    Again { keyed: bool },
 }
 
 /// A live patch moved the program from collect epoch `from` to `to` without changing what
 /// owners outside the edited crates and their dependents read: `to` becomes an alias of
-/// `from`'s epoch for `src`, so the verdicts, seen marks and queued checks of owners `keep`
-/// accepts stay valid (they are not checked again); the other owners' entries and the
-/// discovery pass are dropped (discovery runs again and queues those owners). Without this
-/// every live edit re-checked the whole program in the background, and the patch's commit
-/// waited for whichever long check (seconds) happened to hold the front end's read lock.
+/// `from`'s epoch for `src`, so the verdicts, seen marks and queued checks of the owners `owner`
+/// keeps stay valid (they are not checked again); the other owners' entries and the discovery
+/// pass are dropped (discovery runs again and queues those owners), except the queued checks of
+/// owners it checks again ([`Carry::Again`]). Without the carry every live edit re-checked the
+/// whole program in the background, and the patch's commit waited for whichever long check
+/// (seconds) happened to hold the front end's read lock. Without the checks kept again, an edit
+/// made before the background pass ended left the rest of its file's fns unchecked for the
+/// session (an error in one went unreported) and checked at the next start (60 of a fixture's 95
+/// fns, 11-19).
 /// Call with the front end's write lock held (no check is running).
-pub fn carry_epoch(src: usize, from: u64, to: u64, keep: &dyn Fn(DefId) -> bool) {
+pub fn carry_epoch(src: usize, from: u64, to: u64, owner: &dyn Fn(DefId) -> Carry) {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(q) = guard.as_mut() else { return };
     let base = q.canon(src, from);
@@ -144,14 +235,31 @@ pub fn carry_epoch(src: usize, from: u64, to: u64, keep: &dyn Fn(DefId) -> bool)
     q.alias.insert((src, to), base);
     // every queued, seen or checked key of an owner has a verdict entry (Pending at least), so
     // the dropped keys are found from the verdicts of the dropped owners: no pass over the
-    // queue or the seen set (they hold the whole program)
+    // queue or the seen set (they hold the whole program). The map is the process's: another
+    // checker's entries (the macro world's front) carry DefIds of its own program, which may
+    // lie past this program's defs, so `owner` is asked only about owners with a key of `src`.
     let mut verdicts = VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
-    let dropped: Vec<DefId> = verdicts.keys().copied().filter(|d| *d == crate::program::NO_DEF || !keep(*d)).collect();
+    let moved: Vec<(DefId, Carry)> = verdicts.iter().filter_map(|(&d, instances)| {
+        if !instances.keys().into_iter().any(|k| k.0 == src) { return None; }
+        let how = if d == crate::program::NO_DEF { Carry::Drop } else { owner(d) };
+        (how != Carry::Keep).then_some((d, how))
+    }).collect();
     let mut gone: Vec<ItemKey> = vec![(src, crate::program::NO_DEF, base)];
-    for d in dropped {
+    for (d, how) in moved {
         let Some(instances) = verdicts.get_mut(&d) else { continue };
-        let keys: Vec<ItemKey> = instances.keys().filter(|k| k.0 == src).cloned().collect();
+        let keys: Vec<ItemKey> = instances.keys().into_iter().filter(|k| k.0 == src).collect();
         for k in keys {
+            // (a Pending entry is a queued check, or the one a writer preempted: the worker queues
+            // that one again after this, [`still_wanted`])
+            if let (Carry::Again { keyed }, Some(FnVerdict::Pending)) = (how, instances.get(&k)) {
+                if !keyed {
+                    match q.rank_of.get(&k).and_then(|at| q.items.get_mut(at)) {
+                        Some(item) => item.cache_key = None,
+                        None => { UNKEYED.lock().unwrap_or_else(|e| e.into_inner()).insert(k); }
+                    }
+                }
+                continue;
+            }
             instances.remove(&k);
             gone.push(k);
         }
@@ -162,6 +270,7 @@ pub fn carry_epoch(src: usize, from: u64, to: u64, keep: &dyn Fn(DefId) -> bool)
         let mut d = DISJOINT.lock().unwrap_or_else(|e| e.into_inner());
         for k in &gone { d.remove(k); }
     }
+    let gone_defs: Vec<DefId> = gone.iter().map(|k| k.1).collect();
     for k in gone {
         q.seen.remove(&k);
         if let Some(at) = q.rank_of.remove(&k) {
@@ -170,8 +279,25 @@ pub fn carry_epoch(src: usize, from: u64, to: u64, keep: &dyn Fn(DefId) -> bool)
             STALE.fetch_add(1, Ordering::Relaxed);
         }
     }
-    q.pending_ranks.retain(|k, _| k.0 != src || keep(k.1));
-    q.pending_order.retain(|k| k.0 != src || keep(k.1));
+    q.pending_ranks.retain(|k, _| k.0 != src || owner(k.1) != Carry::Drop);
+    q.pending_order.retain(|k| k.0 != src || owner(k.1) != Carry::Drop);
+    // the dropped owners a waiting patch group wants: checked again at the carried epoch
+    if q.requeue_wanted(src, base, Some(&gone_defs)) > 0 { WAKE.notify_one(); }
+}
+
+/// The preempted checks [`carry_epoch`] kept over an edit of a declaration their owner may read
+/// ([`Carry::Again`] unkeyed): out of the queue then (the worker queues them again), their items
+/// lose their keys there ([`still_wanted`]).
+static UNKEYED: LazyLock<Mutex<HashSet<ItemKey>>> = LazyLock::new(|| Mutex::new(HashSet::default()));
+
+/// Whether a check a front-end writer preempted is still wanted after that writer: its owner's
+/// verdict entry is still Pending (a live patch's carry dropped the owner, [`Carry::Drop`]: the
+/// patch notes what it rebuilds again, with its new body's key). Its item stores under no key
+/// when the carry said so.
+fn still_wanted(item: &mut Item) -> bool {
+    let pending = matches!(VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).get(&item.key.1).and_then(|i| i.get(&item.key)), Some(FnVerdict::Pending));
+    if UNKEYED.lock().unwrap_or_else(|e| e.into_inner()).remove(&item.key) { item.cache_key = None; }
+    pending
 }
 
 /// The program behind `src` was rebuilt unchanged (the settle rebuild: a restored program and
@@ -188,8 +314,9 @@ pub fn carry_whole(src: usize, from: u64, to: u64) {
 
 /// A source of the program / type context for the worker (the unit's shared front end).
 pub trait FrontSource: Send + Sync {
-    /// Wait for the runner to admit background checking (once, before any work).
-    fn wait_start(&self) {}
+    /// Whether the runner admits background checking (its startup is over). Before that the
+    /// worker checks a live edit's owners only.
+    fn started(&self) -> bool { true }
     /// Runs `f` with the program and type context if the unit is alive (under the front
     /// end's read lock); None when it is gone or not checkable right now.
     fn with_front(&self, f: &mut dyn FnMut(&Program, &Tcx, &crate::tcx::EvalCx<'_>)) -> bool;
@@ -215,14 +342,18 @@ pub trait FrontSource: Send + Sync {
 /// BORROWCK_VERSION), so an unchanged body is never checked again: Clean, or Unchecked -- the
 /// check completed but could not certify the body (its identity body has type errors, or a
 /// trait property stays unresolved). Both are deterministic for one build and source; errors
-/// and checker failures are never stored (they are reported again).
+/// and checker failures are never stored (they are reported again). Failed is a crate's (the
+/// background type check's, by crate check key): its bodies' type errors, a registry crate's
+/// Relax gaps, so a warm run does not check that crate again.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StoredVerdict { Clean, Unchecked(String) }
+pub enum StoredVerdict { Clean, Unchecked(String), Failed(Vec<String>) }
 impl StoredVerdict {
     fn reuse(self, key: ItemKey) {
         match self {
             StoredVerdict::Clean => { record(key, FnVerdict::Clean); CACHED_CLEAN.fetch_add(1, Ordering::Relaxed); }
             StoredVerdict::Unchecked(why) => { record(key, FnVerdict::Unchecked(why)); CACHED_UNCHECKED.fetch_add(1, Ordering::Relaxed); }
+            // (a crate's verdict, under no body's key)
+            StoredVerdict::Failed(_) => {}
         }
     }
 }
@@ -237,7 +368,23 @@ struct Queue {
     epoch: HashMap<usize, u64>, seq: u64,
     /// (src, epoch) -> the earlier epoch it stands for (carry_epoch): keys hold that one
     alias: HashMap<(usize, u64), u64>,
+    /// The checks live patch groups wait for (`want`), by (src, owner): queued again in the step
+    /// that drops them (`advance`, `carry_epoch`) until every group that wants one is settled.
+    wanted: HashMap<(usize, DefId), Wanted>,
 }
+struct Wanted { src: Arc<dyn FrontSource>, args: Vec<TyId>, groups: Vec<u32> }
+/// A live edit's checks: the person waits for its verdict. Ahead of hot code's: those are
+/// promoted keeping their place among the startup's checks, so a first edit after a cold start,
+/// at rank 0 with them, waited 9 s behind 362 promoted after it (an app, 11-04).
+pub const RANK_EDIT: u32 = 0;
+/// A body no earlier run of the program checked clean, after a start or a restart in place (the
+/// driver's seen-bodies index): the one the person just edited. Ahead of hot code's and the
+/// startup's checks, run while compiles go on: after a Relax update every body misses the
+/// verdict cache, and an edited per-frame body's error waited 228 s behind the startup's
+/// thousands (W14431, 11-19).
+pub const RANK_EDITED: u32 = 1;
+/// Hot code waiting for its verdict (SPEC-V twins and callers).
+pub const RANK_HOT: u32 = 2;
 pub const RANK_DEFAULT: u32 = 1 << 31;
 const RANK_DISCOVER: u32 = u32::MAX - 1;
 const RANK_OWNER: u32 = u32::MAX;
@@ -249,6 +396,8 @@ impl Queue {
     /// The epoch `src`'s keys use for collect epoch `epoch`.
     fn canon(&self, src: usize, epoch: u64) -> u64 { self.alias.get(&(src, epoch)).copied().unwrap_or(epoch) }
     fn insert(&mut self, item: Item, rank: u32) {
+        // a live edit's check: the background check running now gives way (worker)
+        if rank == RANK_EDIT { crate::preempt::set_urgent(true); }
         let at = (rank, self.seq); self.seq += 1;
         self.rank_of.insert(item.key.clone(), at);
         self.order.insert(at); self.items.insert(at, item);
@@ -258,6 +407,22 @@ impl Queue {
         let item = self.items.remove(&at).unwrap();
         self.rank_of.remove(&item.key);
         Some((at.0, item))
+    }
+    /// Queue the wanted checks of `src` at `epoch` again (of `defs` only, when given): the step
+    /// that dropped them asks for them, as no running code may (a static's initializer runs once).
+    fn requeue_wanted(&mut self, src: usize, epoch: u64, defs: Option<&[DefId]>) -> usize {
+        let again: Vec<(DefId, Arc<dyn FrontSource>, Vec<TyId>)> = self.wanted.iter()
+            .filter(|(k, _)| k.0 == src && defs.is_none_or(|d| d.contains(&k.1)) && !self.rank_of.contains_key(&(src, k.1, epoch)))
+            .map(|(k, w)| (k.1, w.src.clone(), w.args.clone())).collect();
+        let n = again.len();
+        for (def, item_src, args) in again {
+            let key = (src, def, epoch);
+            if specv_trace() { eprintln!("gandalf: the check of {def:?} a live patch waits for is queued again at epoch {epoch}"); }
+            self.seen.insert(key, ());
+            record(key, FnVerdict::Pending);
+            self.insert(Item { key, args: Some(args), cache_key: None, src: item_src, discovery: 0 }, RANK_EDIT);
+        }
+        n
     }
     fn advance(&mut self, src: usize, epoch: u64) -> bool {
         let previous = self.epoch.get(&src).copied();
@@ -272,19 +437,38 @@ impl Queue {
         self.pending_ranks.retain(|k, _| k.0 != src);
         self.pending_order.retain(|k| k.0 != src);
         VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, instances| {
-            instances.retain(|k, _| k.0 != src || k.2 >= epoch);
+            instances.retain(|k| k.0 != src || k.2 >= epoch);
             !instances.is_empty()
         });
+        self.requeue_wanted(src, epoch, None);
         true
     }
+}
+
+/// A live patch group (`group`) runs `def`'s code unverified and waits for its verdict: an epoch
+/// move or an edit's carry that drops the check queues it again in the same step, until `unwant`.
+pub fn want(src: &Arc<dyn FrontSource>, def: DefId, args: Vec<TyId>, group: u32) {
+    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = guard.get_or_insert_with(Queue::default);
+    let w = q.wanted.entry((src.identity(), def)).or_insert_with(|| Wanted { src: src.clone(), args: Vec::new(), groups: Vec::new() });
+    w.args = args;
+    if !w.groups.contains(&group) { w.groups.push(group); }
+}
+/// Patch group `group` of `src` is settled (verified or reverted): its checks are not wanted again.
+pub fn unwant(src: usize, group: u32) {
+    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(q) = guard.as_mut() else { return };
+    q.wanted.retain(|k, w| {
+        if k.0 == src { w.groups.retain(|g| *g != group); }
+        !w.groups.is_empty()
+    });
 }
 pub fn set_ranks(src: usize, epoch: u64, ranks: &[(DefId, Vec<TyId>, u32)]) {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = guard.get_or_insert_with(Queue::default);
     let epoch = q.canon(src, epoch);
     if !q.advance(src, epoch) { return; }
-    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let trace = *TRACE.get_or_init(|| std::env::var_os("MAKEPAD_RUN_SPECV_TRACE").is_some());
+    let trace = specv_trace();
     for (def, _, rank) in ranks {
         let key = (src, *def, epoch);
         if trace {
@@ -296,6 +480,7 @@ pub fn set_ranks(src: usize, epoch: u64, ranks: &[(DefId, Vec<TyId>, u32)]) {
             q.order.remove(&at);
             let item = q.items.remove(&at).unwrap();
             let next = ((*rank).min(at.0), at.1);
+            if next.0 == RANK_EDIT { crate::preempt::set_urgent(true); }
             q.order.insert(next); q.items.insert(next, item); q.rank_of.insert(key, next);
         } else if !q.seen.contains_key(&key) {
             let key = (src, *def);
@@ -364,8 +549,20 @@ fn rehomed(dead: &Arc<dyn FrontSource>) -> Option<Arc<dyn FrontSource>> {
 static WAKE: Condvar = Condvar::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The worker waits on WAKE for work (set before its wait and cleared after it, under QUEUE).
+static WORKER_PARKED: AtomicBool = AtomicBool::new(false);
 
 fn stopping() -> bool { STOP.load(Ordering::SeqCst) || crate::preempt::is_stopped() }
+/// The worker paces itself (`ms`) on WAKE, not in a sleep: a check queued at rank `rank` or
+/// ahead ends the wait at once. A plain sleep missed the wake of a live edit's check, which then
+/// waited out the rest of it at the front of the queue (an app early in a session: up to 500 ms
+/// behind the compile-quiet pacing, verdicts 110-450 ms late, 11-04).
+fn pace(ms: u64, rank: u32) {
+    let guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = WAKE.wait_timeout_while(guard, std::time::Duration::from_millis(ms), |q| {
+        !stopping() && !q.as_ref().and_then(|q| q.order.first()).is_some_and(|a| a.0 <= rank)
+    });
+}
 pub static CHECKED: AtomicU64 = AtomicU64::new(0);
 /// checks that failed inside the checker (a panic): those fns are NOT checked
 pub static PANICS: AtomicU64 = AtomicU64::new(0);
@@ -384,7 +581,7 @@ const QUIET_NS: u64 = 500_000_000;
 /// Definitions discovery looks at per item (it yields the front read lock between items).
 const DISCOVERY_BATCH: usize = 4096;
 
-/// Background mode: MAKEPAD_RUN_GANDALF=0 turns it off (default on when the checker is on).
+/// Background mode: RELAX_GANDALF=0 turns it off (default on when the checker is on).
 pub fn gandalf_enabled(options: &crate::options::Options) -> bool {
     !DISABLED.load(Ordering::Relaxed) && (super::enabled(options) && options.gandalf)
 }
@@ -402,7 +599,10 @@ pub fn note_compiled(options: &crate::options::Options, src: &Arc<dyn FrontSourc
 }
 fn enqueue(options: &crate::options::Options, src: &Arc<dyn FrontSource>, def: DefId, args: Option<Vec<TyId>>, cache_key: Option<u128>, epoch: u64, rank: Option<u32>, cached: Option<StoredVerdict>) {
     if !gandalf_enabled(options) { return; }
-    {
+    // (every way out below wakes the worker: the epoch move may have queued wanted checks again,
+    // and a worker waiting on an empty queue waits until it is woken; only a check queued here
+    // starts it)
+    let queued = 'locked: {
         let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = guard.get_or_insert_with(Queue::default);
         let epoch = q.canon(src.identity(), epoch);
@@ -419,7 +619,7 @@ fn enqueue(options: &crate::options::Options, src: &Arc<dyn FrontSource>, def: D
                         q.items.remove(&at);
                     }
                     v.reuse(key);
-                    return;
+                    break 'locked false;
                 }
             }
             // Discovery may have queued this owner first. A compiled instance
@@ -433,12 +633,12 @@ fn enqueue(options: &crate::options::Options, src: &Arc<dyn FrontSource>, def: D
                     q.order.insert(next); q.items.insert(next, item); q.rank_of.insert(key, next);
                 }
             }
-            return;
+            break 'locked false;
         }
         q.seen.insert(key, ());
         if let Some(v) = cached {
             v.reuse(key);
-            return;
+            break 'locked false;
         }
         let k = (key.0, def);
         let pending = q.pending_ranks.remove(&k);
@@ -446,18 +646,97 @@ fn enqueue(options: &crate::options::Options, src: &Arc<dyn FrontSource>, def: D
         let rank = if def == crate::program::NO_DEF { RANK_DISCOVER } else if args.is_none() { RANK_OWNER } else { rank.or(pending).unwrap_or(RANK_DEFAULT) };
         record(key, FnVerdict::Pending);
         q.insert(Item { key, args, cache_key, src: src.clone(), discovery: 0 }, rank);
-    }
+        true
+    };
+    if queued { start_worker(src, options.verbose); } else { WAKE.notify_one(); }
+}
+/// The worker runs (started by the first check asked for) and looks at the queue again.
+fn start_worker(src: &Arc<dyn FrontSource>, verbose: bool) {
     if !STARTED.swap(true, Ordering::SeqCst) {
-        let s = src.clone(); let verbose = options.verbose;
+        let s = src.clone();
         { let _k = crate::zone_alloc::kept();
-        let _ = std::thread::Builder::new().name("gandalf".to_string()).spawn(move || { let _z = crate::zone_alloc::compiler_thread(); worker(s, verbose) });
+        let _ = crate::run_threads::spawn("gandalf", move || { let _z = crate::zone_alloc::compiler_thread(); worker(s, verbose) });
         }
     }
     WAKE.notify_one();
 }
+/// A live patch group (`group`) waits for `def`'s verdict: the watcher's settle asks for it (once per
+/// owner and epoch). It is wanted for the group from now on, and queued at the edit's rank unless a
+/// check of it is queued there, runs, or has its verdict. The install of the group's code asks for
+/// these checks; a request that went nowhere left the group waiting for good with the checker idle
+/// (an app, 11-17: the install of an unverified-mode twin queued nothing for its base, which had no
+/// code of its own). Returns what the checker had when no check was under way (None: one was, or
+/// its verdict is in), for the group's `unverified_why` and the log.
+pub fn ask(options: &crate::options::Options, src: &Arc<dyn FrontSource>, def: DefId, args: Vec<TyId>, epoch: u64, group: u32) -> Option<String> {
+    if !gandalf_enabled(options) { return None; }
+    let id = src.identity();
+    // (every way out wakes the worker: the epoch move below may have queued wanted checks again)
+    let found = 'locked: {
+        let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = guard.get_or_insert_with(Queue::default);
+        let w = q.wanted.entry((id, def)).or_insert_with(|| Wanted { src: src.clone(), args: Vec::new(), groups: Vec::new() });
+        w.args = args.clone();
+        if !w.groups.contains(&group) { w.groups.push(group); }
+        let epoch = q.canon(id, epoch);
+        let was = q.epoch.get(&id).copied();
+        if !q.advance(id, epoch) {
+            break 'locked Some(format!("the checker is at epoch {}, past the program's {epoch}", was.unwrap_or(0)));
+        }
+        // (an epoch move nothing had told the checker of: the wanted checks are queued again)
+        let behind = was.filter(|&e| e < epoch).map(|e| format!("the checker was at epoch {e}, behind the program's {epoch}"));
+        let key = (id, def, epoch);
+        if let Some(at) = q.rank_of.get(&key).copied() {
+            if at.0 <= RANK_EDIT { break 'locked behind; }
+            // behind the background's checks (they wait for the compiles to go quiet)
+            q.order.remove(&at);
+            let item = q.items.remove(&at).unwrap();
+            let next = (RANK_EDIT, at.1);
+            q.order.insert(next); q.items.insert(next, item); q.rank_of.insert(key, next);
+            crate::preempt::set_urgent(true);
+            Some(format!("queued at rank {}, behind the background's checks: moved to the edit's rank", at.0))
+        } else {
+            let had = VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).get(&def).and_then(|i| i.get(&key)).cloned();
+            let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|r| r.1 == def);
+            let why = match had {
+                Some(FnVerdict::Pending) if running => break 'locked behind,
+                Some(FnVerdict::Pending) => "pending with no check queued or running".to_string(),
+                Some(FnVerdict::Unchecked(why)) if matches!(why.as_str(), "stale" | "not queued" | "changed") => why,
+                Some(_) => break 'locked behind,
+                None => "not queued".to_string(),
+            };
+            q.seen.insert(key, ());
+            record(key, FnVerdict::Pending);
+            q.insert(Item { key, args: Some(args), cache_key: None, src: src.clone(), discovery: 0 }, RANK_EDIT);
+            Some(format!("{why}: queued at the edit's rank"))
+        }
+    };
+    start_worker(src, options.verbose);
+    found
+}
+/// (trace) Where `def`'s check stands: its rank and the checks queued ahead of it; None: not queued.
+/// What the worker checks now: (rank, definition (NO_DEF: discovery), since wall ns).
+static RUNNING: Mutex<Option<(u32, DefId, u64)>> = Mutex::new(None);
+/// The check the worker runs now (a verdict wait's trace names what it waits behind).
+pub fn running() -> Option<(u32, DefId, u64)> {
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+pub fn queue_place(src: usize, def: DefId, epoch: u64) -> Option<(u32, usize)> {
+    let guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = guard.as_ref()?;
+    let at = *q.rank_of.get(&(src, def, q.canon(src, epoch)))?;
+    Some((at.0, q.order.range(..at).count()))
+}
 /// Checks queued (0 also before the worker started); the aot levels' completion line reads it.
 pub fn queued() -> usize {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |q| q.order.len())
+}
+
+/// Whether the worker waits for work with none queued: no check runs, nor is one about to. (A
+/// check it took from the queue runs before it waits again: `running` reads None between its pop
+/// and its start.) Read under QUEUE, against which the worker sets its wait and pops.
+pub fn worker_parked() -> bool {
+    let guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    WORKER_PARKED.load(Ordering::Relaxed) && guard.as_ref().is_none_or(|q| q.order.is_empty())
 }
 
 /// Bodies checked so far this run.
@@ -491,13 +770,13 @@ pub fn print_summary(options: &crate::options::Options) {
     }
     let preempted = PREEMPTED.load(Ordering::Relaxed);
     if preempted > 0 {
-        s.push_str(&format!(", {} preempted by live patches (queued again)", preempted));
+        s.push_str(&format!(", {} preempted by live patches or a waiting UI (queued again)", preempted));
     }
     if stale > 0 {
         s.push_str(&format!(", {} dropped (queued before the program was collected again, or by a retired unit)", stale));
     }
     if panics > 0 {
-        s.push_str(&format!(", {} NOT CHECKED: the checker failed on them (makepad run bug, please report)", panics));
+        s.push_str(&format!(", {} NOT CHECKED: the checker failed on them (Relax bug, please report)", panics));
     }
     eprintln!("{}", s);
     for n in PANIC_NOTES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -538,11 +817,31 @@ fn settle_finished_check() {
 pub(crate) fn panic_message(e: &Box<dyn std::any::Any + Send>) -> String {
     e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
 }
+/// Where a checker panic goes beyond the run's log and summary (the compiler: devhub's ledger):
+/// body, message.
+static PANIC_SINK: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
+pub fn set_panic_sink(sink: fn(&str, &str)) {
+    let _ = PANIC_SINK.set(sink);
+}
+/// A panic in a check of `body`: counted and noted for the run's summary, and sent to the sink (a
+/// cancellation that reached the catch is no panic of the checker). Returns its message.
+fn report_panic(body: String, payload: &Box<dyn std::any::Any + Send>) -> String {
+    let _k = crate::zone_alloc::kept();
+    let message = panic_message(payload);
+    PANICS.fetch_add(1, Ordering::Relaxed);
+    let mut notes = PANIC_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if notes.len() < 5 { notes.push(format!("{}: {}", body, message)); }
+    drop(notes);
+    if !crate::preempt::is_cancelled(&**payload) {
+        if let Some(sink) = PANIC_SINK.get() { sink(&body, &message); }
+    }
+    message
+}
 fn finish_verdict(prog: &Program, src: usize, epoch: u64, def: DefId, args: &[TyId], result: Result<Option<super::Verdict>, String>, origin: Origin) -> Vec<GandalfEvent> {
     let key = (src, def, epoch);
     match result {
         Ok(Some(v)) => {
-            let incomplete = v.errors.is_empty().then(|| v.unchecked.first().cloned()).flatten();
+            let incomplete = v.errors.is_empty().then(|| v.unchecked.first().or(v.unsupported.first()).cloned()).flatten();
             let checks = runtime_disjoint(&v);
             {
                 let mut d = DISJOINT.lock().unwrap_or_else(|e| e.into_inner());
@@ -556,20 +855,57 @@ fn finish_verdict(prog: &Program, src: usize, epoch: u64, def: DefId, args: &[Ty
         Err(message) => { record(key, FnVerdict::Unchecked(format!("checker failure: {}", message))); Vec::new() }
     }
 }
+/// The worker's stand-in for its source while it waits for work (`worker`): the identity only.
+/// Dead, so the next look rehomes it; quiet, so it never holds the worker back.
+struct Parked(usize);
+
+impl FrontSource for Parked {
+    fn with_front(&self, _f: &mut dyn FnMut(&Program, &Tcx, &crate::tcx::EvalCx<'_>)) -> bool {
+        false
+    }
+    fn quiet_ns(&self) -> u64 {
+        u64::MAX
+    }
+    fn alive(&self) -> bool {
+        false
+    }
+    fn lower_priority(&self) {}
+    fn identity(&self) -> usize {
+        self.0
+    }
+}
+
 fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
     let _mem = crate::memstat::tag(crate::memstat::Tag::Borrowck);
-    src.lower_priority(); src.wait_start();
+    src.lower_priority();
+    let mut started = false;
+    let edit_first = || QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.order.first()).is_some_and(|a| a.0 == RANK_EDIT);
     loop {
         if stopping() { return; }
+        // The startup's checks wait for the runner; a live edit's do not: the person waits for its
+        // verdict (a large app's cold start releases the checker 1.5 s after its first present; an edit saved
+        // in that time waited for the release, 11-04).
+        if !started {
+            started = src.started();
+            if !started && !edit_first() {
+                pace(20, RANK_EDIT);
+                continue;
+            }
+        }
+        // Leave the worker's CPU to the waiting frame's app check unless a live edit needs a verdict.
+        if crate::preempt::ui_waits() && !edit_first() {
+            pace(20, RANK_EDIT);
+            continue;
+        }
         // (the source the worker started with must not keep a replaced front state alive)
         if !src.alive() {
             if let Some(n) = rehomed(&src) { src = n; }
         }
         let quiet = src.quiet_ns();
-        // rank 0 (hot code waiting for its verdict, set_ranks) runs while compiles go on
-        let urgent = || QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.order.first()).is_some_and(|a| a.0 == 0);
+        // a live edit's checks and hot code waiting for its verdict (set_ranks) run while compiles go on
+        let urgent = || QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.order.first()).is_some_and(|a| a.0 <= RANK_HOT);
         if quiet < QUIET_NS && !urgent() {
-            std::thread::sleep(std::time::Duration::from_millis(((QUIET_NS - quiet) / 1_000_000).clamp(20, 500)));
+            pace(((QUIET_NS - quiet) / 1_000_000).clamp(20, 500), RANK_HOT);
             continue;
         }
         let (rank, item) = {
@@ -577,13 +913,29 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
             loop {
                 if stopping() { return; }
                 settle_finished_check();
-                if let Some(item) = guard.as_mut().and_then(Queue::pop) { break item; }
-                if verbose && std::env::var_os("MAKEPAD_RUN_GANDALF_STATS").is_some() && CHECKED.load(Ordering::Relaxed) > 0 && !IDLE_REPORTED.swap(true, Ordering::Relaxed) {
+                if let Some(item) = guard.as_mut().and_then(Queue::pop) {
+                    // urgent while a live edit's check is still queued
+                    crate::preempt::set_urgent(guard.as_ref().and_then(|q| q.order.first()).is_some_and(|a| a.0 == RANK_EDIT));
+                    break item;
+                }
+                if verbose && std::env::var_os("RELAX_GANDALF_STATS").is_some() && CHECKED.load(Ordering::Relaxed) > 0 && !IDLE_REPORTED.swap(true, Ordering::Relaxed) {
                     eprintln!("gandalf: idle at t={:.0} ms: {} fns checked, {} violations, cpu {:.1} ms ({:.1} us/fn), {} clean from the cache",
                         crate::clock::wall_ns() as f64 / 1e6, CHECKED.load(Ordering::Relaxed), VIOLATIONS.load(Ordering::Relaxed),
                         CHECK_NS.load(Ordering::Relaxed) as f64 / 1e6, CHECK_NS.load(Ordering::Relaxed) as f64 / 1e3 / CHECKED.load(Ordering::Relaxed).max(1) as f64, CACHED_CLEAN.load(Ordering::Relaxed));
                 }
+                // The worker waits without holding its source: a settle rebuild that replaces
+                // the front state while the queue is empty must be able to drop the old one (it
+                // kept the old front's memos alive, and with them the cold state's compiler
+                // chunks). Woken, it takes the source back, or the rehomed one of its identity.
+                let parked = Arc::downgrade(&src);
+                let identity = src.identity();
+                src = Arc::new(Parked(identity));
+                WORKER_PARKED.store(true, Ordering::Relaxed);
                 guard = WAKE.wait(guard).unwrap_or_else(|e| e.into_inner());
+                WORKER_PARKED.store(false, Ordering::Relaxed);
+                if let Some(s) = parked.upgrade().filter(|s| s.alive()).or_else(|| rehomed(&src)) {
+                    src = s;
+                }
                 IDLE_REPORTED.store(false, Ordering::Relaxed);
             }
         };
@@ -597,14 +949,19 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
             continue;
         }
         let _cost = relax_codegen::fncost::Record::new(u32::MAX, 0, "gandalf");
-        let t0 = relax_backend::cpu_ns();
+        let t0 = relax_session::clock::cpu_ns();
         let mut stale = false;
         let mut discovery_next = None;
         let mut reused_owner = false;
         let mut preempted = false;
         let (identity, def, epoch) = &item.key;
         let phase = std::cell::Cell::new("start");
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some((rank, *def, crate::clock::wall_ns()));
         let ok = item.src.with_front(&mut |prog, tcx, cx| {
+            // A panic in this item's steps around the body's own check below (its stored verdict, its
+            // owner's identity arguments, a discovery batch) ends this item, reported like the
+            // check's own; the worker goes on.
+            let around = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             struct Slow<'a>(std::time::Instant, &'a std::cell::Cell<&'static str>, &'a Program, DefId, usize);
             impl Drop for Slow<'_> {
                 fn drop(&mut self) {
@@ -617,7 +974,18 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
             }
             let _slow = Slow(std::time::Instant::now(), &phase, prog, *def, item.discovery);
             let now = tcx.collect_epoch.load(Ordering::SeqCst);
-            if QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(now != *epoch, |q| q.canon(*identity, now) != *epoch || q.epoch.get(identity).is_some_and(|e| *e > *epoch)) {
+            let moved = match QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                None => now != *epoch,
+                Some(q) => {
+                    // the program moved on since this check was queued: the queue moves with it here
+                    // (it drops the older epoch's checks and queues the wanted ones again), not only at
+                    // the next check asked for
+                    let at = q.canon(*identity, now);
+                    if at > *epoch { q.advance(*identity, at); }
+                    at != *epoch || q.epoch.get(identity).is_some_and(|e| *e > *epoch)
+                }
+            };
+            if moved {
                 stale = true; return;
             }
             if *def == crate::program::NO_DEF {
@@ -666,6 +1034,10 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _p = crate::preempt::Preemptible::on();
+                // every other check gives way to a live edit's (hot code's too: RANK_EDIT is ahead
+                // of it): the edit's verdict waited at the front of the queue for the check
+                // running, 133-480 ms in a session's first edits (a large app, 11-04)
+                let _y = (rank > RANK_EDIT).then(crate::preempt::Yields::on);
                 crate::preempt::point();
                 let _origin = crate::clock::origin("gandalf");
                 phase.set("typeck");
@@ -676,7 +1048,7 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
                 if !body.errors.is_empty() { phase.set("typeck (errors)"); return None; }
                 phase.set("borrowck");
                 static COUNTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *COUNTS.get_or_init(|| std::env::var_os("MAKEPAD_RUN_BODY_COUNTS").is_some()) { eprintln!("body-count borrowck"); }
+                if *COUNTS.get_or_init(|| std::env::var_os("RELAX_BODY_COUNTS").is_some()) { eprintln!("body-count borrowck"); }
                 Some(super::check_body(cx, prog, tcx, &body))
             }));
             if result.as_ref().is_err_and(|p| crate::preempt::is_preempted(&**p)) {
@@ -684,12 +1056,7 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
                 preempted = true;
                 return;
             }
-            let result = result.map_err(|e| panic_message(&e));
-            if let Err(msg) = &result {
-                PANICS.fetch_add(1, Ordering::Relaxed);
-                let mut notes = PANIC_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                if notes.len() < 5 { notes.push(format!("{}: {}", prog.def_path(*def), msg)); }
-            }
+            let result = result.map_err(|e| report_panic(prog.def_path(*def), &e));
             // Re-ranking to a new epoch may have happened during the check.
             let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if queue.as_ref().and_then(|q| q.epoch.get(identity)).is_some_and(|e| *e > *epoch) {
@@ -702,8 +1069,15 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
             }
             phase.set("finish");
             finish_verdict(prog, *identity, *epoch, *def, args, result, Origin::Background);
+            }));
+            if let Err(p) = around {
+                let body = if *def == crate::program::NO_DEF { "(discovery)".to_string() } else { prog.def_path(*def) };
+                let message = report_panic(body, &p);
+                record(item.key.clone(), FnVerdict::Unchecked(format!("checker failure: {}", message)));
+            }
         });
-        CHECK_NS.fetch_add(relax_backend::cpu_ns() - t0, Ordering::Relaxed);
+        CHECK_NS.fetch_add(relax_session::clock::cpu_ns() - t0, Ordering::Relaxed);
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // An exit cancels the whole attempt, including constant deferrals/discovery.
         // Only a front writer's temporary preemption is queued again below.
         if crate::preempt::is_stopped() { return; }
@@ -722,11 +1096,14 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
             let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if crate::preempt::is_stopped() { return; }
             if let Some(q) = guard.as_mut() {
-                if !q.epoch.get(identity).is_some_and(|e| *e > *epoch) { q.insert(item, rank); }
+                if !q.epoch.get(identity).is_some_and(|e| *e > *epoch) {
+                    if still_wanted(&mut item) { q.insert(item, rank); } else { STALE.fetch_add(1, Ordering::Relaxed); }
+                }
             }
             drop(guard);
-            // the writer runs; checking again at once would only meet it again
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            // the writer runs; checking again at once would only meet it again (a live edit's
+            // check, which preempted this one, runs at once)
+            pace(50, RANK_EDIT);
             continue;
         }
         if !ok {
@@ -735,8 +1112,9 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
                 if q.epoch.get(identity).is_some_and(|e| *e > *epoch) { STALE.fetch_add(1, Ordering::Relaxed); }
                 else { q.insert(item, rank); }
             }
-            drop(guard);
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            // the front was not to be had (the failed check went back at its rank, maybe the
+            // front of the queue): again after a while, or when other work is queued
+            let _ = WAKE.wait_timeout(guard, std::time::Duration::from_millis(200));
             continue;
         }
         if let Some(next) = discovery_next {
@@ -748,7 +1126,16 @@ fn worker(mut src: Arc<dyn FrontSource>, verbose: bool) {
             }
         }
         if *def != crate::program::NO_DEF && !reused_owner { CHECKED.fetch_add(1, Ordering::Relaxed); }
+        if rank <= RANK_HOT && *def != crate::program::NO_DEF && specv_trace() {
+            eprintln!("gandalf @{:.3}: hot check of {:?} done{}", crate::clock::wall_ns() as f64 / 1e9, def, if reused_owner { " (its stored verdict)" } else { "" });
+        }
     }
+}
+
+/// RELAX_SPECV_TRACE: the ranks asked for (set_ranks) and the hot checks run.
+fn specv_trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("RELAX_SPECV_TRACE").is_some())
 }
 
 /// `makepad run` never executes a body its checker rejects (check-before-run): the verdict of
@@ -782,21 +1169,16 @@ pub fn check_before_run(prog: &Program, tcx: &Tcx, src: &Arc<dyn FrontSource>, d
     if let Some(v) = stored { v.reuse(key); return Vec::new(); }
     let Some(owner) = super::body::CheckedBody::item(prog, def) else { record(key, FnVerdict::Unchecked("no body".into())); return Vec::new(); };
     let args = owner.identity_args(prog, tcx);
-    let t0 = relax_backend::cpu_ns();
+    let t0 = relax_session::clock::cpu_ns();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let state = crate::tcx::EvalState::new();
         let cx = crate::tcx::EvalCx::new(prog, tcx, crate::tcx::TypingEnv::fully_monomorphized(prog), &state);
         let body = tcx.typeck(prog, def);
         if !body.errors.is_empty() { return None; }
         Some(super::check_body(&cx, prog, tcx, &body))
-    })).map_err(|e| panic_message(&e));
-    CHECK_NS.fetch_add(relax_backend::cpu_ns() - t0, Ordering::Relaxed);
+    })).map_err(|e| report_panic(prog.def_path(def), &e));
+    CHECK_NS.fetch_add(relax_session::clock::cpu_ns() - t0, Ordering::Relaxed);
     CHECKED.fetch_add(1, Ordering::Relaxed);
-    if let Err(msg) = &result {
-        PANICS.fetch_add(1, Ordering::Relaxed);
-        let mut notes = PANIC_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-        if notes.len() < 5 { notes.push(format!("{}: {}", prog.def_path(def), msg)); }
-    }
     if let Some(v) = storable(&result) {
         let mut keys = VERDICT_KEYS.lock().unwrap_or_else(|e| e.into_inner());
         keys.extend(cache_key.into_iter().chain(owner_key).map(|k| (k, v.clone())));
@@ -832,9 +1214,7 @@ pub fn check_now(prog: &Program, tcx: &Tcx, req: &CheckRequest<'_>) -> GateResul
     {
         let mut verdicts = VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
         for def in req.changed {
-            if let Some(instances) = verdicts.get_mut(def) {
-                for value in instances.values_mut() { *value = FnVerdict::Unchecked("changed".into()); }
-            }
+            if let Some(instances) = verdicts.get_mut(def) { instances.set_all(&FnVerdict::Unchecked("changed".into())); }
         }
     }
     for (def, args) in todo {
@@ -846,15 +1226,15 @@ pub fn check_now(prog: &Program, tcx: &Tcx, req: &CheckRequest<'_>) -> GateResul
             let body = tcx.typeck(prog, def);
             if !body.errors.is_empty() { return None; }
             Some(super::check_body_in(&cx, prog, tcx, &body, req.fv))
-        })).map_err(|e| panic_message(&e));
+        })).map_err(|e| report_panic(prog.def_path(def), &e));
         let errors = result.as_ref().ok().and_then(|v| v.as_ref()).map_or(0, |v| v.errors.len());
         let events = finish_verdict(prog, 0, req.epoch, def, &args, result, req.origin);
         out.withheld += errors - events.len();
         out.events.extend(events);
         let mut verdicts = VERDICTS.lock().unwrap_or_else(|e| e.into_inner());
         let instances = verdicts.get_mut(&def).expect("completed gate verdict");
-        let value = instances[&(0, def, req.epoch)].clone();
-        for old in instances.values_mut() { *old = value.clone(); }
+        let value = instances.get(&(0, def, req.epoch)).expect("completed gate verdict").clone();
+        instances.set_all(&value);
         if out.refuses() { break; }
     }
     if out.refuses() { return out; }
@@ -896,7 +1276,7 @@ pub fn check_now(prog: &Program, tcx: &Tcx, req: &CheckRequest<'_>) -> GateResul
                 matched
             });
             Some(v)
-        })).map_err(|e| panic_message(&e));
+        })).map_err(|e| report_panic(prog.def_path(d), &e));
         let errors = result.as_ref().ok().and_then(|v| v.as_ref()).map_or(0, |v| v.errors.len());
         let events = finish_verdict(prog, 0, req.epoch, d, &args, result, req.origin);
         out.withheld += errors - events.len();
@@ -916,3 +1296,32 @@ fn grew(b: &super::field_views::Summary, a: &super::field_views::Summary) -> boo
 #[cfg(test)]
 #[path = "lazy_tests.rs"]
 mod lazy_tests;
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&WITHHELD, AtomicU64::new(0));
+    reset(&SUBS, Mutex::new(Vec::new()));
+    reset(&VERDICTS, LazyLock::new(|| Mutex::new(HashMap::default())));
+    reset(&UNKEYED, LazyLock::new(|| Mutex::new(HashSet::default())));
+    reset(&DISJOINT, LazyLock::new(|| Mutex::new(HashMap::default())));
+    reset(&RECORDED_OWNERS, Mutex::new(None));
+    reset(&VERDICT_KEYS, Mutex::new(Vec::new()));
+    reset(&CACHED_CLEAN, AtomicU64::new(0));
+    reset(&CACHED_UNCHECKED, AtomicU64::new(0));
+    reset(&QUEUE, Mutex::new(None));
+    reset(&REHOMED, Mutex::new(Vec::new()));
+    reset(&STARTED, AtomicBool::new(false));
+    reset(&STOP, AtomicBool::new(false));
+    reset(&WORKER_PARKED, AtomicBool::new(false));
+    reset(&CHECKED, AtomicU64::new(0));
+    reset(&PANICS, AtomicU64::new(0));
+    reset(&STALE, AtomicU64::new(0));
+    reset(&PANIC_NOTES, Mutex::new(Vec::new()));
+    reset(&CHECK_NS, AtomicU64::new(0));
+    reset(&PREEMPTED, AtomicU64::new(0));
+    reset(&VIOLATIONS, AtomicU64::new(0));
+    reset(&IDLE_REPORTED, AtomicBool::new(false));
+    reset(&RUNNING, Mutex::new(None));
+    reset(&SETTLE, Mutex::new(Vec::new()));
+}

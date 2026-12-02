@@ -4,22 +4,25 @@
 # macOS the view was behind another window; its choices read "1 retry 2 restart 3 panic").
 #   main   : a panic on the UI thread: the view comes over the app with Retry, Restart app,
 #            Let it panic (in that order); on a backend with window layers it is drawn over the
-#            app's dimmed last frame in its own window; Esc (`session view dismiss`) hides it
+#            app's dimmed last frame in its own window; `session view dismiss` leaves it there
+#            (the UI thread is parked: nothing else answers the window)
 #   thread : a panic on a worker thread (`park-worker`): no Retry (its job does not wait for the
 #            rerun); Restart app and Unwind the thread lead; unwinding takes the view away and the
 #            app goes on
 # Hidden and muted, fresh homes. Run from the workspace root after
 # `cargo build --release -p makepad-run`. TARGET (default target/release). PARK_VIEW_DUMP=<dir>
-# keeps the window's frames as PNG files (MAKEPAD_RUN_BOOT_DUMP) to look at.
+# keeps the window's frames as PNG files (RELAX_BOOT_DUMP) to look at.
 T=${TARGET:-${CARGO_TARGET_DIR:-target}/release}
-export MAKEPAD_RUN_STD=${MAKEPAD_RUN_STD:-$PWD/libs/relax/compiler/std}
+export RELAX_STD=${RELAX_STD:-$PWD/libs/relax/compiler/std}
 dir=$(mktemp -d "${TMPDIR:-/tmp}/park_view.XXXXXX") || exit 1
 fail=""
 run_case() { # run_case <main|thread>
     local case=$1 log="$dir/$1.log" pid ask view
     mkdir -p "$dir/$case-home" "$dir/$case-t"
-    env PARK_VIEW=$case MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 SANDBOX_MUTE=1 MAKEPAD_HOME="$dir/$case-home" TMPDIR="$dir/$case-t" \
-        MAKEPAD_RUN_HOME="$dir/$case-runhome" ${PARK_VIEW_DUMP:+MAKEPAD_RUN_BOOT_DUMP=$PARK_VIEW_DUMP/$case@400} \
+    # the panic parks on purpose and this script decides it: the test's own (RELAX_EXPECTED_CRASH),
+    # which a devhub node's watch leaves alone in the run of a lease nobody attends
+    env PARK_VIEW=$case RELAX_EXPECTED_CRASH="park_view.sh parks a panic and decides it" MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_HOME="$dir/$case-home" TMPDIR="$dir/$case-t" \
+        RELAX_HOME="$dir/$case-runhome" ${PARK_VIEW_DUMP:+RELAX_BOOT_DUMP=$PARK_VIEW_DUMP/$case@400} \
         "$T/makepad" run relax-park-view > "$log" 2>&1 &
     pid=$!
     for i in $(seq 1 1200); do
@@ -40,7 +43,7 @@ run_case() { # run_case <main|thread>
         echo "$view" | grep -q '"choices":\["retry","restart","panic"\]' || fail="$fail main-choices"
         ask session view dismiss > /dev/null
         sleep 1
-        ask session view | grep -q '"over_app":false' || fail="$fail main-not-dismissed"
+        ask session view | grep -q '"over_app":true' || fail="$fail main-dismissed"
     else
         echo "$view" | grep -q '"thread":"park-worker"' || fail="$fail thread-name"
         echo "$view" | grep -q '"choices":\["restart","panic"\]' || fail="$fail thread-choices"

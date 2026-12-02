@@ -55,24 +55,28 @@ fn head_for(u: &crate::jit::Unit, id: u32, target: u64) -> u64 {
 #[test]
 fn patched_callee_while_callers_run() {
     // process-global runtime state: a child process of this test binary
-    const CHILD: &str = "MAKEPAD_RUN_CALLS_TEST";
+    const CHILD: &str = "RELAX_CALLS_TEST";
     if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "calls_tests::patched_callee_while_callers_run", "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1").env("MAKEPAD_RUN_GANDALF_ALL", "0")
-            .output().unwrap();
+            .env(CHILD, "1").env("RELAX_GANDALF_ALL", "0"));
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return;
     }
     crate::jit::CHECK_FIRST.store(false, Ordering::Relaxed);
-    std::env::set_var("MAKEPAD_RUN_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+    std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
     let dir = std::env::temp_dir().join(format!("relax-calls-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("app/src")).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
     std::fs::write(dir.join("app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
     std::fs::write(dir.join("app/src/lib.rs"), APP).unwrap();
     let app = dir.join("app/src/lib.rs").to_string_lossy().into_owned();
-    let session = Arc::new(crate::Session::default());
+    // no O3 tier-up: while a slot counts its calls toward O3 its table word (and so its thunk
+    // head) is the count stub, not its code, and the O3 install is a second writer of leaf's
+    // slot that this test does not drive (under the JIT, leaf was still counting when it looked)
+    let mut session = crate::Session::default();
+    session.options.tier1 = false;
+    let session = Arc::new(session);
     let (prog, core, app_crate) = crate::load_with_std(&session, &app, "calls_app", false).unwrap();
     let def = |name: &str| prog.defs.iter().enumerate().find_map(|(i, d)| {
         let id = crate::program::DefId(i as u32);

@@ -7,7 +7,7 @@ impl ReverseSccGraph {
     pub fn compute(sccs: &ConstraintSccs, universal_regions: &UniversalRegions) -> Self {
         let graph = sccs.reverse();
         let mut pairs: Vec<_> = universal_regions.universal_regions_iter().map(|r| (sccs.scc(r), r)).collect();
-        pairs.sort();
+        pairs.sort_unstable();
         let universal_regions = pairs.iter().map(|p| p.1).collect();
         let mut scc_regions = vec![0..0; graph.len()];
         let mut start = 0;

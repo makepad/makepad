@@ -160,7 +160,8 @@ pub enum Builtin {
     Memmove,
     /// (dst, byte, n) -> [dst]: memory.fill
     Memset,
-    /// (f, data) -> u64: calls fn pointer `f(data)`; 0 when it returned, 1 when it unwound
+    /// (f, data, caught) -> u64: calls `f(data)` and returns 0 if it returned or 1 if it unwound.
+    /// Both kinds of catch use the same Wasm handler.
     CatchPanic,
     /// does nothing; its results are zero (single-threaded waits and wakes)
     Nop,
@@ -263,7 +264,7 @@ pub struct Stats {
     pub n_folded: usize,
     /// (slot id, function name, body bytes) of every chosen function
     pub fn_sizes: Vec<(u32, String, usize)>,
-    /// MAKEPAD_RUN_WASM_EXPORT_FNLIST: (slot id, [(inline context, code bytes)]) of every chosen body
+    /// RELAX_WASM_EXPORT_FNLIST: (slot id, [(inline context, code bytes)]) of every chosen body
     pub fn_ctx_bytes: Vec<(u32, Vec<(u64, i64)>)>,
     /// (slot id, absolute module offset, encoded body length), including final
     /// relocation encodings. Folded aliases own no bytes: (slot, 0, 0).
@@ -423,10 +424,6 @@ impl<'a> Module<'a> {
         self.funcs.push((id, f));
     }
 
-    pub fn has_func(&self, id: u32) -> bool {
-        self.fn_ix.contains_key(&id)
-    }
-
     /// Exports function `id` (in the chosen set) as `name`.
     pub fn export_func(&mut self, id: u32, name: &str) {
         self.exports.push((name.to_string(), id));
@@ -452,12 +449,6 @@ impl<'a> Module<'a> {
     pub fn data_at(&mut self, addr: u64, bytes: Vec<u8>) {
         self.data_end = self.data_end.max(addr + bytes.len() as u64);
         self.data.push(DataSeg { addr: Some(addr), bytes });
-    }
-
-    /// A passive segment (copied in with `memory.init` by code that wants it); its index.
-    pub fn data_passive(&mut self, bytes: Vec<u8>) -> u32 {
-        self.data.push(DataSeg { addr: None, bytes });
-        self.data.len() as u32 - 1
     }
 
     /// End of the placed data (the heap starts at the next 16 bytes).
@@ -1138,6 +1129,7 @@ const I32_EQZ: u8 = 0x45;
 const I64_EQZ: u8 = 0x50;
 const I32_ADD: u8 = 0x6A;
 const I32_SUB: u8 = 0x6B;
+const I32_AND: u8 = 0x71;
 const I64_AND: u8 = 0x83;
 const I64_ADD: u8 = 0x7C;
 const I64_SUB: u8 = 0x7D;
@@ -1585,7 +1577,7 @@ struct Fx<'a> {
     me: usize,
     /// per vreg: every definition is below 32 (a 5-bit mask or such a constant): a shift count
     small5: Vec<bool>,
-    /// MAKEPAD_RUN_WASM_EXPORT_FNLIST: code bytes per inline context (rir::pos_ctx of the
+    /// RELAX_WASM_EXPORT_FNLIST: code bytes per inline context (rir::pos_ctx of the
     /// statement's position; a block's terminator counts with its last statement)
     ctx_bytes: Option<HashMap<u64, i64>>,
     /// bytes attributed so far (a terminator emits its nested blocks: they claim their own)
@@ -1595,7 +1587,7 @@ struct Fx<'a> {
 /// Whether bodies attribute their bytes to inline contexts (size analysis only).
 fn ctx_bytes_on() -> bool {
     static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    relax_session::phase::env_once(&T, "MAKEPAD_RUN_WASM_EXPORT_FNLIST").is_some()
+    relax_session::phase::env_once(&T, "RELAX_WASM_EXPORT_FNLIST").is_some()
 }
 
 /// Whether a call's arguments are pushed for the call itself (a direct call of a module
@@ -1605,7 +1597,7 @@ fn direct_callee(c: &Callee, fn_ix: &HashMap<u32, u32>, link: &dyn Link) -> bool
         Callee::Fn(id) | Callee::CFn(id, _) => fn_ix.contains_key(id),
         Callee::Host(s) | Callee::CHost(s, _) => !matches!(link.host(s.id), HostBind::Trap),
         Callee::Indirect(_) | Callee::CIndirect(..) => true,
-        Callee::Asm(_) => false,
+        Callee::Part(_) | Callee::Asm(_) => false,
     }
 }
 
@@ -1693,7 +1685,7 @@ fn sink_trees(f: &Func, direct: &dyn Fn(&Callee) -> bool) -> Option<Func> {
     let movable = |i: &Inst| -> Option<bool> {
         // Some(barrier-sensitive): may move; true: not past a memory effect
         match i {
-            Inst::Call(..) | Inst::TlsAddr(..) | Inst::TlsStatic(..) | Inst::AtomicLoad(..) | Inst::Coverage { .. } => None,
+            Inst::Call(..) | Inst::TlsAddr(..) | Inst::TlsStatic(..) | Inst::AtomicLoad(..) | Inst::Coverage { .. } | Inst::StorageDead(..) => None,
             _ if crate::passes::is_mem_effect(i) => None,
             Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::VGather(..) => Some(true),
             Inst::IBin(IOp::Div | IOp::Rem, ..) | Inst::IBinI(IOp::Div | IOp::Rem, ..) => Some(true),
@@ -1984,14 +1976,18 @@ fn lower_func(o: &Options, options: &relax_session::Options, f: &Func, me: usize
         }
     }
     // the frame first: rematerialising a slot address prices its offset (plan_remat)
-    let (slot_at, end) = crate::frame::slot_layout(f, 0, true);
-    let frame = ((end + 15) & !15) as u32;
+    // (a slot aligned above 16: the frame pointer is aligned to the largest such alignment, the
+    // caller's stack pointer kept in a local to restore it, and the frame a multiple of it)
+    let (slot_at, end, over) = crate::frame::slot_layout(f, 0, true, false);
+    let realign = over.iter().copied().max().unwrap_or(0) as i64;
+    let to = realign.max(16);
+    let frame = ((end + to - 1) / to * to) as u32;
     fx.slot_at = slot_at;
     fx.frame = frame;
     fx.plan_folds();
     let has_invoke = f.blocks.iter().any(|b| matches!(b.term, Term::Invoke(..)));
     let n_ret = fx.cfg.rpo.iter().filter(|b| matches!(f.blocks[**b as usize].term, Term::Ret(_))).count();
-    let want_sp0 = o.sp0 && frame > 0 && n_ret >= 2;
+    let want_sp0 = frame > 0 && (o.sp0 && n_ret >= 2 || realign > 0);
     let locals = fx.colour(frame > 0 || has_invoke, want_sp0)?;
     // locals declaration
     let mut body = Vec::new();
@@ -2018,6 +2014,10 @@ fn lower_func(o: &Options, options: &relax_session::Options, f: &Func, me: usize
         }
         fx.aconst(frame as i64);
         fx.a_op(I32_SUB, I64_SUB);
+        if realign > 0 {
+            fx.aconst(-realign);
+            fx.a_op(I32_AND, I64_AND);
+        }
         fx.out.push(LTEE);
         let fp = fx.fp;
         uleb(&mut fx.out, fp as u64);
@@ -3760,6 +3760,8 @@ impl<'a> Fx<'a> {
                 return Ok(());
             }
             IOp::Bzhi => unreachable!("bzhi handled above"),
+            IOp::Crc32B | IOp::Crc32H | IOp::Crc32W | IOp::Crc32X => return Err("crc32 is an Arm instruction".into()),
+            IOp::Crc32CB | IOp::Crc32CH | IOp::Crc32CW | IOp::Crc32CX => return Err("crc32c is an Arm and x86 instruction".into()),
             IOp::Rotl => {
                 if it.bits != 64 {
                     return Err(format!("rotate of {}-bit {}", it.bits, if it.signed { "signed" } else { "unsigned" }));
@@ -3799,7 +3801,10 @@ impl<'a> Fx<'a> {
             _ => None,
         };
         match callee {
+            // black_box's block: no instruction to run (the passes kept what it stands for)
+            Callee::Asm(a) if a.is_empty() => return Ok(()),
             Callee::Asm(_) => return Err("inline assembly (asm!) has no wasm form".to_string()),
+            Callee::Part(_) => return Err("outlined calls are native only".to_string()),
             Callee::Fn(id) | Callee::CFn(id, _) => match self.fn_ix.get(id) {
                 Some(&u) => {
                     let want = sig(self)?;
@@ -4098,6 +4103,8 @@ impl<'a> Fx<'a> {
                 self.set(*d);
             }
             Inst::Coverage { .. } => return Err("native coverage probe in wasm output".into()),
+            // (removed by the coroutine transform before any pass)
+            Inst::StorageDead(..) => {}
             Inst::Fence(..) => {}
             Inst::FpEnv(false, d) => {
                 self.i64c(0);
@@ -4176,6 +4183,8 @@ impl<'a> Fx<'a> {
         match &t {
             Term::Jump(x) => self.do_branch(b, *x)?,
             Term::Branch(c, x, y) => self.branch(b, *c, *x, *y)?,
+            // (made by the native back ends' compares_into_readers only)
+            Term::BranchCmp(..) => return Err(format!("{}: b{}: a compare-and-branch reaches the wasm back end", self.f.name, b)),
             Term::Ret(vs) => {
                 for (k, v) in vs.iter().enumerate() {
                     let narrow = self.sigs[self.me].ret.get(k).is_some_and(|x| *x != 0);
@@ -4901,8 +4910,9 @@ fn helper_body(o: &Options, h: Helper, sh: &mut Shared, fn_ix: &HashMap<u32, u32
                 Builtin::CatchPanic => {
                     sh.uses_tag = true;
                     let fty = sh.ty(FnType { params: vec![I64], results: vec![] });
+                    let saved_sp = t.params.len() as u8;
                     locals.push((1, aty));
-                    c.extend_from_slice(&[GGET, 0, LSET, 2]);
+                    c.extend_from_slice(&[GGET, 0, LSET, saved_sp]);
                     if o.exnref {
                         c.extend_from_slice(&[BLOCK, 0x40, TRY_TABLE, 0x40, 1, 2, 0]);
                     } else {
@@ -4924,7 +4934,7 @@ fn helper_body(o: &Options, h: Helper, sh: &mut Shared, fn_ix: &HashMap<u32, u32
                         c.push(CATCH_ALL);
                     }
                     c.push(END);
-                    c.extend_from_slice(&[LGET, 2, GSET, 0]);
+                    c.extend_from_slice(&[LGET, saved_sp, GSET, 0]);
                     c.push(I64C);
                     c.push(1);
                 }

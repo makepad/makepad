@@ -3,25 +3,30 @@
 //! domain zero on the process heap and selects an arena only for hosted program allocations.
 
 use crate::fmt;
+use crate::ptr::NonNull;
 #[cfg(relax_web)]
 use crate::web_allocator as sys;
 
-#[cfg(all(not(relax_check), not(relax_web)))]
+#[cfg(not(relax_web))]
 mod sys {
     extern "C" {
         pub fn relax_alloc(size: usize, align: usize) -> *mut u8;
         pub fn relax_alloc_zeroed(size: usize, align: usize) -> *mut u8;
         pub fn relax_dealloc(p: *mut u8, size: usize, align: usize);
         pub fn relax_realloc(p: *mut u8, old: usize, align: usize, size: usize) -> *mut u8;
+        pub fn relax_program_owns(p: *mut u8) -> bool;
+        pub fn relax_program_outside(p: *mut u8, size: usize, align: usize) -> !;
+        pub fn relax_loader_dealloc(p: *mut u8, size: usize, align: usize);
+        pub fn relax_loader_realloc(p: *mut u8, old: usize, align: usize, new: usize) -> *mut u8;
     }
 }
 
 /// A power-of-two alignment, with scalar range 1..=(1 << (usize::BITS - 1)).
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-#[cfg_attr(not(relax_check), rustc_layout_scalar_valid_range_start(1))]
-#[cfg_attr(all(not(relax_check), target_pointer_width = "64"), rustc_layout_scalar_valid_range_end(0x8000_0000_0000_0000))]
-#[cfg_attr(all(not(relax_check), target_pointer_width = "32"), rustc_layout_scalar_valid_range_end(0x8000_0000))]
+#[rustc_layout_scalar_valid_range_start(1)]
+#[cfg_attr(target_pointer_width = "64", rustc_layout_scalar_valid_range_end(0x8000_0000_0000_0000))]
+#[cfg_attr(target_pointer_width = "32", rustc_layout_scalar_valid_range_end(0x8000_0000))]
 struct Alignment(usize);
 
 impl Alignment {
@@ -36,7 +41,7 @@ impl Alignment {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(not(relax_check), lang = "alloc_layout")]
+#[lang = "alloc_layout"]
 pub struct Layout {
     size: usize,
     align: Alignment,
@@ -59,7 +64,6 @@ impl fmt::Display for LayoutError {
     }
 }
 
-#[cfg(not(relax_check))]
 impl crate::error::Error for LayoutError {}
 
 impl Layout {
@@ -158,42 +162,63 @@ impl Layout {
         Layout::from_size_align(size, self.align())
     }
     pub fn dangling(&self) -> crate::ptr::NonNull<u8> {
-        unsafe { crate::ptr::NonNull::new_unchecked(self.align() as *mut u8) }
+        self.dangling_ptr()
+    }
+    /// rustc 1.95.0 (alloc_layout_extra): returns a dangling pointer aligned for this layout.
+    #[must_use]
+    pub const fn dangling_ptr(&self) -> NonNull<u8> {
+        NonNull::without_provenance(unsafe { crate::num::NonZeroUsize::new_unchecked(self.align()) })
     }
 }
 
 /// Allocates `layout` (size must be non-zero) with the program's global allocator. Returns null
 /// on failure, as real alloc.
 pub unsafe fn alloc(layout: Layout) -> *mut u8 {
-    #[cfg(not(relax_check))]
     { crate::intrinsics_rt::rust_alloc(layout.size, layout.align()) }
-    #[cfg(relax_check)]
-    { std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(layout.size, layout.align())) }
 }
 
 pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
-    #[cfg(not(relax_check))]
     { crate::intrinsics_rt::rust_alloc_zeroed(layout.size, layout.align()) }
-    #[cfg(relax_check)]
-    { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align_unchecked(layout.size, layout.align())) }
 }
 
 pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
-    #[cfg(not(relax_check))]
     { crate::intrinsics_rt::rust_dealloc(ptr, layout.size, layout.align()) }
-    #[cfg(relax_check)]
-    { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align_unchecked(layout.size, layout.align())) }
 }
 
 pub unsafe fn realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    #[cfg(not(relax_check))]
     { crate::intrinsics_rt::rust_realloc(ptr, layout.size, layout.align(), new_size) }
-    #[cfg(relax_check)]
-    { std::alloc::realloc(ptr, std::alloc::Layout::from_size_align_unchecked(layout.size, layout.align()), new_size) }
 }
 
+/// Allocates for a provided crate's op through the program's global allocator. The loader's
+/// `zone_alloc::domain::ProgramAllocator` supplies a nonzero layout to these entries.
+pub unsafe extern "C" fn __relax_program_alloc(size: usize, align: usize, zeroed: bool) -> *mut u8 {
+    if zeroed { crate::intrinsics_rt::rust_loader_alloc_zeroed(size, align) } else { crate::intrinsics_rt::rust_loader_alloc(size, align) }
+}
+
+/// Frees a provided crate's block through the program's global allocator.
+pub unsafe extern "C" fn __relax_program_dealloc(p: *mut u8, size: usize, align: usize) {
+    crate::intrinsics_rt::rust_loader_dealloc(p, size, align)
+}
+
+/// rustc's `__rust_alloc_error_handler` with std's default hook (library/std/src/alloc.rs
+/// rust_oom, default_alloc_error_hook @1.100.0): the message on stderr, then the process ends with
+/// SIGABRT, which no catch_unwind catches. The JIT's runtime does both (relax_alloc_error, its
+/// os/fault.rs), so a sandboxed module's twin of this fn reaches no C function the sandbox refuses:
+/// its call is the module's contained fault there. Without std's process (the web runtime) the
+/// error panics, which aborts there.
+#[rustc_do_not_const_check] // const evaluation: an error, as rustc's ct_error panic
 pub const fn handle_alloc_error(layout: Layout) -> ! {
+    #[cfg(not(relax_web))]
+    unsafe {
+        relax_alloc_error(layout.size)
+    }
+    #[cfg(relax_web)]
     crate::panicking::panic_fmt(format_args!("memory allocation of {} bytes failed", layout.size))
+}
+
+#[cfg(not(relax_web))]
+extern "C" {
+    fn relax_alloc_error(size: usize) -> !;
 }
 
 /// Allocates or aborts; zero-sized layouts give the dangling pointer `align`.
@@ -208,72 +233,81 @@ pub(crate) fn alloc_or_abort(layout: Layout) -> *mut u8 {
     p
 }
 
-pub(crate) fn realloc_or_abort(ptr: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
-    if old.size == 0 {
-        return alloc_or_abort(unsafe { Layout::from_size_align_unchecked(new_size, old.align()) });
-    }
-    if new_size == 0 {
-        unsafe { dealloc(ptr, old) };
-        return old.align() as *mut u8;
-    }
-    let p = unsafe { realloc(ptr, old, new_size) };
-    if p.is_null() {
-        handle_alloc_error(unsafe { Layout::from_size_align_unchecked(new_size, old.align()) });
-    }
-    p
+/// Gives a block back to its allocator when dropped, on the unwind path too (library/'s
+/// DeallocDropGuard of Box::try_clone_from_ref_in; Box's and Vec's drops free their block with
+/// it after dropping the contents). A zero-sized layout is no block.
+pub(crate) struct DeallocGuard<'a, A: Allocator> {
+    pub(crate) ptr: NonNull<u8>,
+    pub(crate) layout: Layout,
+    pub(crate) alloc: &'a A,
 }
 
-pub(crate) fn free(ptr: *mut u8, layout: Layout) {
-    if layout.size != 0 {
-        unsafe { dealloc(ptr, layout) }
-    }
-}
-
-// library/alloc/src/boxed.rs: Box::try_clone_from_ref_in uses DeallocDropGuard
-// to keep deallocation on the unwind path.
-pub(crate) struct DeallocGuard(pub(crate) *mut u8, pub(crate) Layout);
-
-impl Drop for DeallocGuard {
+impl<'a, A: Allocator> Drop for DeallocGuard<'a, A> {
     fn drop(&mut self) {
-        free(self.0, self.1);
+        if self.layout.size != 0 {
+            unsafe { self.alloc.deallocate(self.ptr, self.layout) }
+        }
     }
 }
 
 /// rustc_builtin_macros global_allocator.rs: the `__rg_*` fns its expansion defines for a
 /// `#[global_allocator]` static, here generic over the static's type; the allocator shim
-/// (intrinsics_rt::rust_alloc & co) calls them with the static.
-#[cfg(not(relax_check))]
+/// (intrinsics_rt::rust_alloc & co) calls them with the static, and the loader's own calls
+/// (intrinsics_rt::rust_loader_*: its probe, an op's routed alloc and free) do so in every program.
 pub(crate) unsafe fn __rg_alloc<A: GlobalAlloc>(a: &A, size: usize, align: usize) -> *mut u8 {
     a.alloc(Layout::from_size_align_unchecked(size, align))
 }
-#[cfg(not(relax_check))]
 pub(crate) unsafe fn __rg_alloc_zeroed<A: GlobalAlloc>(a: &A, size: usize, align: usize) -> *mut u8 {
     a.alloc_zeroed(Layout::from_size_align_unchecked(size, align))
 }
-#[cfg(not(relax_check))]
 pub(crate) unsafe fn __rg_dealloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, size: usize, align: usize) {
     a.dealloc(ptr, Layout::from_size_align_unchecked(size, align))
 }
-#[cfg(not(relax_check))]
 pub(crate) unsafe fn __rg_realloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
     a.realloc(ptr, Layout::from_size_align_unchecked(old_size, align), new_size)
 }
 
+/// The program's own calls in a program whose domains route the provided crates' run ops to
+/// its allocator (the JIT's Unit::routes_allocator). A block the allocator cannot own is the
+/// loader's (a host op's buffer): the loader frees or resizes it as its own code would drop it.
+/// The allocator's results are checked too: a block outside the memory its domain owns ends the
+/// process (`relax_program_outside`). A domain whose heap does not route through the allocator
+/// owns every block here (`relax_program_owns`).
+pub(crate) unsafe fn __rg_checked_alloc<A: GlobalAlloc>(a: &A, size: usize, align: usize) -> *mut u8 {
+    checked_result(a.alloc(Layout::from_size_align_unchecked(size, align)), size, align)
+}
+pub(crate) unsafe fn __rg_checked_alloc_zeroed<A: GlobalAlloc>(a: &A, size: usize, align: usize) -> *mut u8 {
+    checked_result(a.alloc_zeroed(Layout::from_size_align_unchecked(size, align)), size, align)
+}
+pub(crate) unsafe fn __rg_checked_dealloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, size: usize, align: usize) {
+    #[cfg(not(relax_web))]
+    if !sys::relax_program_owns(ptr) { return sys::relax_loader_dealloc(ptr, size, align); }
+    a.dealloc(ptr, Layout::from_size_align_unchecked(size, align))
+}
+pub(crate) unsafe fn __rg_checked_realloc<A: GlobalAlloc>(a: &A, ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
+    #[cfg(not(relax_web))]
+    if !sys::relax_program_owns(ptr) { return sys::relax_loader_realloc(ptr, old_size, align, new_size); }
+    checked_result(a.realloc(ptr, Layout::from_size_align_unchecked(old_size, align), new_size), new_size, align)
+}
+
+#[inline]
+unsafe fn checked_result(p: *mut u8, _size: usize, _align: usize) -> *mut u8 {
+    #[cfg(not(relax_web))]
+    if !p.is_null() && !sys::relax_program_owns(p) { sys::relax_program_outside(p, _size, _align); }
+    p
+}
+
 /// library/std/src/alloc.rs `__rdl_*`: the default allocator (System) of a program without a
 /// `#[global_allocator]`.
-#[cfg(not(relax_check))]
 pub(crate) unsafe fn __rdl_alloc(size: usize, align: usize) -> *mut u8 {
     sys::relax_alloc(size, align)
 }
-#[cfg(not(relax_check))]
 pub(crate) unsafe fn __rdl_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
     sys::relax_alloc_zeroed(size, align)
 }
-#[cfg(not(relax_check))]
 pub(crate) unsafe fn __rdl_dealloc(ptr: *mut u8, size: usize, align: usize) {
     sys::relax_dealloc(ptr, size, align)
 }
-#[cfg(not(relax_check))]
 pub(crate) unsafe fn __rdl_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
     sys::relax_realloc(ptr, old_size, align, new_size)
 }
@@ -302,32 +336,323 @@ pub unsafe trait GlobalAlloc {
     }
 }
 
+#[derive(Copy, Clone, Default, Debug)]
 pub struct System;
 
 /// The system allocator (Relax's program heap), whatever the program's global allocator is.
 unsafe impl GlobalAlloc for System {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        #[cfg(not(relax_check))]
         { __rdl_alloc(layout.size, layout.align()) }
-        #[cfg(relax_check)]
-        { <std::alloc::System as std::alloc::GlobalAlloc>::alloc(&std::alloc::System, std::alloc::Layout::from_size_align_unchecked(layout.size, layout.align())) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        #[cfg(not(relax_check))]
         { __rdl_alloc_zeroed(layout.size, layout.align()) }
-        #[cfg(relax_check)]
-        { <std::alloc::System as std::alloc::GlobalAlloc>::alloc_zeroed(&std::alloc::System, std::alloc::Layout::from_size_align_unchecked(layout.size, layout.align())) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        #[cfg(not(relax_check))]
         { __rdl_dealloc(ptr, layout.size, layout.align()) }
-        #[cfg(relax_check)]
-        { <std::alloc::System as std::alloc::GlobalAlloc>::dealloc(&std::alloc::System, ptr, std::alloc::Layout::from_size_align_unchecked(layout.size, layout.align())) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        #[cfg(not(relax_check))]
         { __rdl_realloc(ptr, layout.size, layout.align(), new_size) }
-        #[cfg(relax_check)]
-        { <std::alloc::System as std::alloc::GlobalAlloc>::realloc(&std::alloc::System, ptr, std::alloc::Layout::from_size_align_unchecked(layout.size, layout.align()), new_size) }
+    }
+}
+
+/// library/core/src/alloc/mod.rs @1.100.0: an allocation failed (resource exhaustion, or a layout the
+/// allocator does not serve).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct AllocError;
+
+impl crate::error::Error for AllocError {}
+
+impl fmt::Display for AllocError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("memory allocation failed")
+    }
+}
+
+/// library/core/src/alloc/mod.rs @1.100.0 (stable allocator_api): allocates, grows, shrinks and frees
+/// blocks described by a Layout. The defaults of `allocate_zeroed`, `grow`, `grow_zeroed` and
+/// `shrink` are library/'s: allocate, copy, deallocate (its debug_asserts on the sizes are off in
+/// the release std a program links, so none here).
+pub unsafe trait Allocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;
+
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = self.allocate(layout)?;
+        unsafe { crate::ptr::write_bytes(ptr.as_mut_ptr(), 0, ptr.len()) }
+        Ok(ptr)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
+
+    unsafe fn grow(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let new_ptr = self.allocate(new_layout)?;
+        unsafe {
+            crate::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_mut_ptr(), old_layout.size());
+            self.deallocate(ptr, old_layout);
+        }
+        Ok(new_ptr)
+    }
+
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let new_ptr = self.allocate_zeroed(new_layout)?;
+        unsafe {
+            crate::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_mut_ptr(), old_layout.size());
+            self.deallocate(ptr, old_layout);
+        }
+        Ok(new_ptr)
+    }
+
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let new_ptr = self.allocate(new_layout)?;
+        unsafe {
+            crate::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_mut_ptr(), new_layout.size());
+            self.deallocate(ptr, old_layout);
+        }
+        Ok(new_ptr)
+    }
+}
+
+unsafe impl<A: Allocator + ?Sized> Allocator for &A {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        (**self).allocate(layout)
+    }
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        (**self).allocate_zeroed(layout)
+    }
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { (**self).deallocate(ptr, layout) }
+    }
+    #[inline]
+    unsafe fn grow(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).grow(ptr, old_layout, new_layout) }
+    }
+    #[inline]
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).grow_zeroed(ptr, old_layout, new_layout) }
+    }
+    #[inline]
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).shrink(ptr, old_layout, new_layout) }
+    }
+}
+
+unsafe impl<A: Allocator + ?Sized> Allocator for &mut A {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        (**self).allocate(layout)
+    }
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        (**self).allocate_zeroed(layout)
+    }
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { (**self).deallocate(ptr, layout) }
+    }
+    #[inline]
+    unsafe fn grow(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).grow(ptr, old_layout, new_layout) }
+    }
+    #[inline]
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).grow_zeroed(ptr, old_layout, new_layout) }
+    }
+    #[inline]
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { (**self).shrink(ptr, old_layout, new_layout) }
+    }
+}
+
+/// library/core/src/alloc/mod.rs @1.100.0 (unstable allocator_ext): an allocator whose blocks stay
+/// valid until they are deallocated, whatever happens to the allocator value. Box::into_pin and
+/// `Pin<Box<T, A>>: From<Box<T, A>>` require it of A; Global and System are, and a reference to one.
+pub unsafe trait StaticAllocator: Allocator {}
+
+unsafe impl<A: StaticAllocator + ?Sized> StaticAllocator for &A {}
+unsafe impl<A: StaticAllocator + ?Sized> StaticAllocator for &mut A {}
+
+/// library/alloc/src/alloc.rs @1.100.0: the global memory allocator as an `Allocator`. It goes to the
+/// program's global allocator (`alloc` and the rest: a `#[global_allocator]` static, else System),
+/// as Box's and Vec's allocations do. A zero-sized allocation is the layout's dangling pointer and
+/// touches no heap; `grow`, `grow_zeroed` and `shrink` of one alignment are a realloc, as library/'s.
+#[derive(Copy, Clone, Default, Debug)]
+#[lang = "global_alloc_ty"]
+pub struct Global;
+
+unsafe impl StaticAllocator for Global {}
+unsafe impl StaticAllocator for System {}
+
+/// library/alloc/src/alloc.rs @1.100.0: the bound of the stable methods whose result names an
+/// allocator parameter that is still unstable (Vec::drain, splice and extract_if: Drain, Splice and
+/// ExtractIf). library/ implements it for every allocator only under `allocator_ext`
+/// (`#[unstable_feature_bound]`), which Relax does not take: here, as on stable, Global alone.
+#[doc(hidden)]
+pub trait AllocatorNightly: Allocator {}
+
+impl AllocatorNightly for Global {}
+
+impl Global {
+    #[inline]
+    fn alloc_impl(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+        match layout.size() {
+            0 => Ok(NonNull::slice_from_raw_parts(layout.dangling(), 0)),
+            size => unsafe {
+                let raw = if zeroed { alloc_zeroed(layout) } else { alloc(layout) };
+                let ptr = NonNull::new(raw).ok_or(AllocError)?;
+                Ok(NonNull::slice_from_raw_parts(ptr, size))
+            },
+        }
+    }
+
+    #[inline]
+    unsafe fn grow_impl(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+        match old_layout.size() {
+            0 => self.alloc_impl(new_layout, zeroed),
+            old_size if old_layout.align() == new_layout.align() => unsafe {
+                let new_size = new_layout.size();
+                let raw = realloc(ptr.as_ptr(), old_layout, new_size);
+                let ptr = NonNull::new(raw).ok_or(AllocError)?;
+                if zeroed {
+                    crate::ptr::write_bytes(raw.add(old_size), 0, new_size - old_size);
+                }
+                Ok(NonNull::slice_from_raw_parts(ptr, new_size))
+            },
+            old_size => unsafe {
+                let new_ptr = self.alloc_impl(new_layout, zeroed)?;
+                crate::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_mut_ptr(), old_size);
+                self.deallocate(ptr, old_layout);
+                Ok(new_ptr)
+            },
+        }
+    }
+}
+
+unsafe impl Allocator for Global {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.alloc_impl(layout, false)
+    }
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.alloc_impl(layout, true)
+    }
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() != 0 {
+            unsafe { dealloc(ptr.as_ptr(), layout) }
+        }
+    }
+    #[inline]
+    unsafe fn grow(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { self.grow_impl(ptr, old_layout, new_layout, false) }
+    }
+    #[inline]
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { self.grow_impl(ptr, old_layout, new_layout, true) }
+    }
+    #[inline]
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        match new_layout.size() {
+            0 => unsafe {
+                self.deallocate(ptr, old_layout);
+                Ok(NonNull::slice_from_raw_parts(new_layout.dangling(), 0))
+            },
+            new_size if old_layout.align() == new_layout.align() => unsafe {
+                let raw = realloc(ptr.as_ptr(), old_layout, new_size);
+                let ptr = NonNull::new(raw).ok_or(AllocError)?;
+                Ok(NonNull::slice_from_raw_parts(ptr, new_size))
+            },
+            new_size => unsafe {
+                let new_ptr = self.allocate(new_layout)?;
+                crate::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_mut_ptr(), new_size);
+                self.deallocate(ptr, old_layout);
+                Ok(new_ptr)
+            },
+        }
+    }
+}
+
+/// library/std/src/alloc.rs @1.100.0: System as an `Allocator`, on Relax's program heap whatever the
+/// program's global allocator is (`__rdl_*`), with library/'s zero-size and realloc rules.
+impl System {
+    #[inline]
+    fn alloc_impl(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+        match layout.size() {
+            0 => Ok(NonNull::slice_from_raw_parts(layout.dangling(), 0)),
+            size => unsafe {
+                let raw = if zeroed { __rdl_alloc_zeroed(size, layout.align()) } else { __rdl_alloc(size, layout.align()) };
+                let ptr = NonNull::new(raw).ok_or(AllocError)?;
+                Ok(NonNull::slice_from_raw_parts(ptr, size))
+            },
+        }
+    }
+
+    #[inline]
+    unsafe fn grow_impl(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+        match old_layout.size() {
+            0 => self.alloc_impl(new_layout, zeroed),
+            old_size if old_layout.align() == new_layout.align() => unsafe {
+                let new_size = new_layout.size();
+                let raw = __rdl_realloc(ptr.as_ptr(), old_size, old_layout.align(), new_size);
+                let ptr = NonNull::new(raw).ok_or(AllocError)?;
+                if zeroed {
+                    crate::ptr::write_bytes(raw.add(old_size), 0, new_size - old_size);
+                }
+                Ok(NonNull::slice_from_raw_parts(ptr, new_size))
+            },
+            old_size => unsafe {
+                let new_ptr = self.alloc_impl(new_layout, zeroed)?;
+                crate::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_mut_ptr(), old_size);
+                Allocator::deallocate(self, ptr, old_layout);
+                Ok(new_ptr)
+            },
+        }
+    }
+}
+
+unsafe impl Allocator for System {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.alloc_impl(layout, false)
+    }
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.alloc_impl(layout, true)
+    }
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() != 0 {
+            unsafe { __rdl_dealloc(ptr.as_ptr(), layout.size(), layout.align()) }
+        }
+    }
+    #[inline]
+    unsafe fn grow(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { self.grow_impl(ptr, old_layout, new_layout, false) }
+    }
+    #[inline]
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        unsafe { self.grow_impl(ptr, old_layout, new_layout, true) }
+    }
+    #[inline]
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        match new_layout.size() {
+            0 => unsafe {
+                Allocator::deallocate(self, ptr, old_layout);
+                Ok(NonNull::slice_from_raw_parts(new_layout.dangling(), 0))
+            },
+            new_size if old_layout.align() == new_layout.align() => unsafe {
+                let raw = __rdl_realloc(ptr.as_ptr(), old_layout.size(), old_layout.align(), new_size);
+                let ptr = NonNull::new(raw).ok_or(AllocError)?;
+                Ok(NonNull::slice_from_raw_parts(ptr, new_size))
+            },
+            new_size => unsafe {
+                let new_ptr = Allocator::allocate(self, new_layout)?;
+                crate::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_mut_ptr(), new_size);
+                Allocator::deallocate(self, ptr, old_layout);
+                Ok(new_ptr)
+            },
+        }
     }
 }

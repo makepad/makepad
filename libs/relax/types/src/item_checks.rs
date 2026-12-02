@@ -2,8 +2,9 @@
 //! rustc_resolve build_reduced_graph / report_conflict) and recursive types without
 //! indirection (E0072, rustc_ty_utils representability.rs).
 
+use crate::ast::{GenericArgKind, GenericArgsKind};
 use crate::ast;
-use crate::program::{DefId, DefKind, Program, NO_DEF};
+use crate::program::{DefId, DefKind, Judged, Program, NO_DEF};
 use crate::tcx::Tcx;
 use crate::types::{TyId, TyKind};
 
@@ -29,14 +30,19 @@ fn namespaces(prog: &Program, d: DefId) -> (bool, bool) {
     }
 }
 
-/// E0428: two items of one module (or block) with the same name in the same namespace. The
-/// second is reported, as rustc does ("the name `X` is defined multiple times").
-pub fn duplicate_items(prog: &Program, own: &[bool]) -> Vec<String> {
-    let mut seen: crate::fxhash::HashMap<(DefId, bool, u32), DefId> = Default::default();
+/// E0428: two items of one module, block or trait with the same name in the same namespace. The
+/// second is reported at its start (its visibility, not its attributes), as rustc does ("the name
+/// `X` is defined multiple times"). A body's items are their block's: the anonymous module they
+/// are collected into (their `scope`; their parent is the body's owner, a fn, a constant or a
+/// closure), so sibling blocks, a block and the module around it, and an inner block and the outer
+/// one never collide. (Two of one block were let through, and a lookup took one for both.)
+pub fn duplicate_items(prog: &Program, j: Judged) -> Vec<String> {
+    // (the scope: a module's or a trait's def, or a block's module index, with whether it is a block)
+    let mut seen: crate::fxhash::HashMap<(u32, bool, bool, u32), DefId> = Default::default();
     let mut errors = Vec::new();
     let mut top_foreign: crate::fxhash::HashSet<(u32, u32)> = Default::default();
     for (m, md) in prog.mods.iter().enumerate() {
-        if !own.get(md.krate as usize).copied().unwrap_or(false) || md.lexical_parent.is_some() { continue; }
+        if !j.has_file(prog, md.file) || md.lexical_parent.is_some() { continue; }
         let (file, items) = crate::lint_dead::module_items(prog, m as u32);
         let ast = &prog.files[file as usize].ast;
         for it in items {
@@ -45,11 +51,18 @@ pub fn duplicate_items(prog: &Program, own: &[bool]) -> Vec<String> {
             }
         }
     }
-    for i in 0..prog.defs.len() {
-        let d = DefId(i as u32);
+    for d in j.defs(prog) {
         let def = prog.def(d);
-        if !own.get(def.krate as usize).copied().unwrap_or(false) || def.parent == NO_DEF { continue; }
-        if !matches!(prog.def(def.parent).kind, DefKind::Mod | DefKind::Trait) { continue; }
+        if !j.has_crate(def.krate) || def.parent == NO_DEF { continue; }
+        let parent_kind = prog.def(def.parent).kind;
+        let (scope, block) = match parent_kind {
+            DefKind::Mod | DefKind::Trait => (def.parent.0, false),
+            // (an impl's items and a type's fields and variants are in a block's module too, but
+            // are none of its names)
+            DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static | DefKind::AnonConst | DefKind::Closure
+                if prog.mods.get(def.scope as usize).is_some_and(|m| m.lexical_parent.is_some()) => (def.scope, true),
+            _ => continue,
+        };
         // only items the module's source declares (not the compiler's own definitions)
         if prog.item_defs.get(&(def.file, def.item.0)) != Some(&d) { continue; }
         let name = prog.syms.str(def.name);
@@ -65,19 +78,19 @@ pub fn duplicate_items(prog: &Program, own: &[bool]) -> Vec<String> {
         let (ty_ns, value_ns) = namespaces(prog, d);
         for (ns, on) in [(true, ty_ns), (false, value_ns)] {
             if !on { continue; }
-            match seen.get(&(def.parent, ns, def.name)) {
+            match seen.get(&(scope, block, ns, def.name)) {
                 Some(&first) if first != d => {
                     let ast = &prog.files[def.file as usize].ast;
-                    let pos = if foreign { ast.item(def.item).lo } else { ast.item(def.item).name.lo };
+                    let pos = ast.item(def.item).lo;
                     let ns_name = if ns { "type" } else { "value" };
-                    let module = if prog.def(def.parent).kind == DefKind::Trait { "this trait" } else if prog.block_owner.get(&prog.def(def.parent).sub).is_some() { "this block" } else { "this module" };
+                    let module = if parent_kind == DefKind::Trait { "this trait" } else if block { "this block" } else { "this module" };
                     errors.push(prog.record_error(def.file, pos, "resolve", format!(
                         "E0428: the name `{}` is defined multiple times -- note: `{}` must be defined only once in the {} namespace of {}",
                         name, name, ns_name, module)));
                     break;
                 }
                 Some(_) => {}
-                None => { seen.insert((def.parent, ns, def.name), d); }
+                None => { seen.insert((scope, block, ns, def.name), d); }
             }
         }
     }
@@ -89,6 +102,7 @@ pub fn duplicate_items(prog: &Program, own: &[bool]) -> Vec<String> {
 /// source order, is reported; a macro the definition of which another crate wrote is not ours.
 pub fn duplicate_exported_macros(prog: &Program, own: &[bool]) -> Vec<String> {
     let mut errors = Vec::new();
+    let scope = relax_front::macros::MacroScope::new(prog.macros.clone());
     for (name, defs) in prog.macros.defs.iter() {
         let mut seen: Vec<(u32, u32, u32)> = Vec::new(); // (krate, file, pos)
         let mut mine: Vec<&crate::macros::MacroDef> = defs.iter().map(|d| &**d).filter(|d| d.exported && d.builtin == 0 && !d.def_file.is_empty()).collect();
@@ -114,9 +128,18 @@ pub fn duplicate_exported_macros(prog: &Program, own: &[bool]) -> Vec<String> {
             let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
             if !own.get(krate as usize).copied().unwrap_or(false) || d.def_pos >= prog.files[file].src_len { continue; }
             let root = prog.crates[krate as usize].root_mod;
+            let krate_name = prog.syms.str(prog.crates[krate as usize].name);
+            let module_name = prog.def_path(prog.mods[root as usize].def);
             let clash = prog.imports_iter().any(|im| im.module == root && !im.glob && !im.ext && im.bind == sym && sym.is_some()
                 && im.segs.len() > 1 && im.segs.last().map(|s| s.1) == sym
-                && (crate::program::BUILTIN_MACROS.contains(&name.as_str()) || relax_front::builtins::is_macro_name(name)));
+                // A value named `column` does not import the built-in `column!`.
+                // Resolve the import's macro path, including public re-exports,
+                // rather than inferring its namespace from the final spelling.
+                && scope.builtin_macro(krate_name, &module_name, &{
+                    let mut path: Vec<_> = im.segs.iter().map(|s| prog.syms.str(s.1).to_string()).collect();
+                    if im.global { path.insert(0, String::new()); }
+                    path
+                }).is_some());
             if clash {
                 errors.push(prog.record_error(file as u32, d.def_pos, "resolve", format!(
                     "E0255: the name `{}` is defined multiple times -- note: `{}` must be defined only once in the macro namespace of this module", name, name)));
@@ -129,7 +152,7 @@ pub fn duplicate_exported_macros(prog: &Program, own: &[bool]) -> Vec<String> {
 /// E0446 (rustc_privacy `check_assoc_item` with `hard_error` for associated types): the type of an
 /// associated type of a trait impl is no less visible than the impl itself (the least visible of
 /// the trait and the types of its trait reference).
-pub fn private_assoc_types(prog: &Program, tcx: &Tcx, own: &[bool]) -> Vec<String> {
+pub fn private_assoc_types(prog: &Program, tcx: &Tcx, judged: Judged) -> Vec<String> {
     fn adts(prog: &Program, tcx: &Tcx, t: TyId, out: &mut Vec<DefId>, depth: u32) {
         if depth > 24 { return; }
         match tcx.tys.kind(t).clone() {
@@ -154,37 +177,41 @@ pub fn private_assoc_types(prog: &Program, tcx: &Tcx, own: &[bool]) -> Vec<Strin
     let mut errors = Vec::new();
     // (a definition an expansion wrote has no visibility the AST states: its checks are skipped)
     let written = |d: DefId| { let def = prog.def(d); def.item.0 != u32::MAX && prog.files.get(def.file as usize).is_some_and(|f| f.ast.items.get(def.item.0 as usize).is_some_and(|it| it.lo < f.src_len)) };
-    for i in 0..prog.defs.len() {
-        let imp = DefId(i as u32);
+    // the associated types of each impl, in definition order
+    let mut assoc_tys: std::collections::HashMap<DefId, Vec<DefId>> = std::collections::HashMap::new();
+    // (an impl's associated types are in its file)
+    for a in judged.defs(prog) {
+        let adef = prog.def(a);
+        if adef.kind == DefKind::AssocTy && adef.parent != NO_DEF { assoc_tys.entry(adef.parent).or_default().push(a); }
+    }
+    for imp in judged.defs(prog) {
         let idef = prog.def(imp);
-        if idef.kind != DefKind::Impl || !own.get(idef.krate as usize).copied().unwrap_or(false) || !written(imp) { continue; }
+        if idef.kind != DefKind::Impl || !judged.has_crate(idef.krate) || !written(imp) { continue; }
         let Some(&tr) = tcx.impl_trait.get(&imp) else { continue };
-        if !own.get(prog.def(tr).krate as usize).copied().unwrap_or(false) && prog.def(tr).krate != idef.krate { /* foreign trait: its vis is public */ }
+        if !judged.has_crate(prog.def(tr).krate) && prog.def(tr).krate != idef.krate { /* foreign trait: its vis is public */ }
         // the impl's visibility
         let mut vis = prog.def_item_vis(tr);
-        if !own.get(prog.def(tr).krate as usize).copied().unwrap_or(false) { vis = None; }
+        if !judged.has_crate(prog.def(tr).krate) { vis = None; }
         let mut tys: Vec<DefId> = Vec::new();
         let args = tcx.generic_indices_of(prog, imp).identity_args(&tcx.tys);
         for a in tcx.impl_trait_ref(prog, imp, &args).args.iter() {
             if let crate::consts::GenericArg::Type(t) = a { adts(prog, tcx, *t, &mut tys, 0); }
         }
-        let mut known = written(tr) || !own.get(prog.def(tr).krate as usize).copied().unwrap_or(false);
+        let mut known = written(tr) || !judged.has_crate(prog.def(tr).krate);
         for d in tys {
-            if own.get(prog.def(d).krate as usize).copied().unwrap_or(false) {
+            if judged.has_crate(prog.def(d).krate) {
                 known &= written(d);
                 vis = prog.vis_min(vis, prog.def_item_vis(d));
             }
         }
         if !known { continue; }
-        for j in 0..prog.defs.len() {
-            let ad = DefId(j as u32);
+        for &ad in assoc_tys.get(&imp).into_iter().flatten() {
             let adef = prog.def(ad);
-            if adef.kind != DefKind::AssocTy || adef.parent != imp { continue; }
             let Ok(t) = tcx.type_of(prog, ad) else { continue };
             let mut used = Vec::new();
             adts(prog, tcx, t, &mut used, 0);
             for u in used {
-                if !own.get(prog.def(u).krate as usize).copied().unwrap_or(false) || !written(u) { continue; }
+                if !judged.has_crate(prog.def(u).krate) || !written(u) { continue; }
                 // (a trait's associated item has the trait's visibility: rustc resolve_visibility
                 // of an inherited visibility directly inside a trait)
                 let owner = if prog.def(u).kind == DefKind::AssocTy && prog.def(prog.def(u).parent).kind == DefKind::Trait { prog.def(u).parent } else { u };
@@ -206,15 +233,14 @@ pub fn private_assoc_types(prog: &Program, tcx: &Tcx, own: &[bool]) -> Vec<Strin
 
 /// The path of an impl's trait is privacy-checked like any path (rustc_resolve: E0603 for a
 /// private module or trait on the way).
-pub fn impl_trait_path_privacy(prog: &Program, tcx: &Tcx, own: &[bool]) -> Vec<String> {
+pub fn impl_trait_path_privacy(prog: &Program, tcx: &Tcx, j: Judged) -> Vec<String> {
     let mut errors = Vec::new();
-    for i in 0..prog.defs.len() {
-        let d = DefId(i as u32);
+    for d in j.defs(prog) {
         let def = prog.def(d);
-        if def.kind != DefKind::Impl || !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
+        if def.kind != DefKind::Impl || !j.has_crate(def.krate) { continue; }
         let ast = &prog.files[def.file as usize].ast;
         let Some(imp) = ast.as_impl(&ast.item(def.item).kind) else { continue };
-        let Some(p) = imp.trait_ else { continue };
+        let Some(p) = imp.trait_.get() else { continue };
         if p.segs.len() < 2 || !p.no_qself() || p.lo >= prog.files[def.file as usize].src_len { continue; }
         let segs = crate::program::path_segs(prog, def.file, &p);
         let module = tcx.item_module(prog, d);
@@ -236,12 +262,12 @@ fn vis_path_segments(prog: &Program, file: u32, scope: u32, p: crate::ast::Row<c
     let written = ast.segs(p.segs);
     let from = prog.mods[scope as usize].normal;
     for k in 1..segs.len().saturating_sub(1) {
-        if written[k].kind() != SegKind::Ident { continue; }
+        if ast.seg_kind(written[k]) != SegKind::Ident { continue; }
         match prog.resolve_mod_path(from, p.global(), &segs[..=k], false, false) {
             Some(m) if prog.def(m).kind != DefKind::Mod => {
-                let at = written[k].name.lo;
+                let at = ast.seg_name(written[k]).lo;
                 if at < pf.src_len {
-                    errors.push(prog.record_error(file, at, "resolve", format!("E0433: cannot find module `{}` in `{}`", pf.text(written[k].name), pf.text(written[k - 1].name))));
+                    errors.push(prog.record_error(file, at, "resolve", format!("E0433: cannot find module `{}` in `{}`", pf.seg_text(written[k]), pf.seg_text(written[k - 1]))));
                 }
                 break;
             }
@@ -254,47 +280,48 @@ fn vis_path_segments(prog: &Program, file: u32, scope: u32, p: crate::ast::Row<c
 /// E0433 `too many leading `super` keywords`: a `pub(super)` / `pub(in super::super)` visibility
 /// (also one a macro expansion wrote) with fewer enclosing modules than `super`s; and a global
 /// `::super::x` path in a `use` (rustc_resolve: global paths cannot start with `super`).
-pub fn super_paths(prog: &Program, own: &[bool]) -> Vec<String> {
-    use crate::ast::{SegKind, Vis};
+pub fn super_paths(prog: &Program, j: Judged) -> Vec<String> {
+    use crate::ast::SegKind;
     let mut errors = Vec::new();
-    for i in 0..prog.defs.len() {
-        let d = DefId(i as u32);
+    for d in j.defs(prog) {
         let def = prog.def(d);
-        if !own.get(def.krate as usize).copied().unwrap_or(false) || def.item.0 == u32::MAX { continue; }
+        if !j.has_crate(def.krate) || def.item.0 == u32::MAX { continue; }
         if prog.item_defs.get(&(def.file, def.item.0)) != Some(&d) { continue; }
         let ast = &prog.files[def.file as usize].ast;
         let item = ast.item(def.item);
         let depth = |m: u32| { let mut n = 0; let mut cur = prog.mods[prog.mods[m as usize].normal as usize].parent_mod; while let Some(p) = cur { n += 1; cur = prog.mods[p as usize].parent_mod; } n };
         let scope = if matches!(def.kind, DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy) { prog.def(def.parent).scope } else { def.scope };
-        let too_many = match item.vis {
-            Vis::Super => depth(scope) == 0,
-            Vis::In(p) => {
+        let too_many = match item.vis().kind() {
+            ast::VisKind::Super => depth(scope) == 0,
+            ast::VisKind::In(p) => {
                 let p = ast.row(p);
-                let supers = ast.segs(p.segs).iter().take_while(|s| s.kind() == SegKind::Super).count();
+                let supers = ast.segs(p.segs).iter().take_while(|s| ast.seg_kind(**s) == SegKind::Super).count();
                 supers > depth(scope)
             }
             _ => false,
         };
         if too_many {
-            errors.push(prog.record_error(def.file, item.lo, "resolve", "E0433: failed to resolve: too many leading `super` keywords".to_string()));
-        } else if let Vis::In(p) = item.vis {
+            errors.push(prog.record_error(def.file, item.lo, "resolve", format!("E0433: {}", prog.too_many_super_message(scope))));
+        } else if let ast::VisKind::In(p) = item.vis().kind() {
             vis_path_segments(prog, def.file, scope, p, &mut errors);
         }
     }
     let mut seen_items = crate::fxhash::HashSet::default();
     for im in prog.imports_iter() {
         let krate = prog.mods[im.module as usize].krate;
-        if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
+        if !j.has_crate(krate) || j.files.is_some_and(|fs| !fs.contains(&im.file)) { continue; }
         // the visibility path of the `use` / `extern crate` item this import came from
         if im.pos < prog.files[im.file as usize].src_len && seen_items.insert((im.file, im.pos)) {
             let ast = &prog.files[im.file as usize].ast;
             if let Some(item) = ast.items.iter().find(|it| it.lo == im.pos && matches!(it.kind, crate::ast::ItemKind::Use { .. } | crate::ast::ItemKind::ExternCrate(_))) {
-                if let Vis::In(p) = item.vis { vis_path_segments(prog, im.file, im.module, p, &mut errors); }
+                if let ast::VisKind::In(p) = item.vis().kind() { vis_path_segments(prog, im.file, im.module, p, &mut errors); }
             }
         }
         if im.ext || !im.global || im.segs.first().map(|s| s.0) != Some(SegKind::Super) { continue; }
         if im.pos >= prog.files[im.file as usize].src_len { continue; }
-        errors.push(prog.record_error(im.file, im.pos, "resolve", "E0433: failed to resolve: global paths cannot start with `super`".to_string()));
+        // resolve_path_with_ribs, rustc_resolve/src/ident.rs:1990-2000: this is the message;
+        // the former "failed to resolve" prefix belongs to neither the message nor the label.
+        errors.push(prog.record_error(im.file, im.pos, "resolve", "E0433: global paths cannot start with `super`".to_string()));
     }
     errors
 }
@@ -459,13 +486,14 @@ pub fn bound_assoc_cycles(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
             let ast::Bound::Trait { path, .. } = b else { continue };
             let Some(bt) = tcx.resolve_type_path_def(prog, def.file, def.scope, path) else { continue };
             for seg in ast.segs(path.segs) {
-                let Some(ast::GenericArgs::Angle(v)) = ast.gargs(seg.args()) else { continue };
-                for a in ast.list(*v) {
-                    let ast::GenericArg::Binding(_, _, t) = a else { continue };
-                    let ast::Ty::Path(p) = ast.ty(*t) else { continue };
+                let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*seg)) else { continue };
+                for a in ast.list(v) {
+                    let ast::GenericArgKind::Binding(row) = a.kind() else { continue };
+                    let t = ast.row(row).ty;
+                    let ast::Ty::Path(p) = ast.ty(t) else { continue };
                     let segs = ast.segs(p.segs);
-                    if segs.len() == 2 && p.no_qself() && prog.files[def.file as usize].text(segs[0].name) == param {
-                        let sym = prog.syms.get(prog.files[def.file as usize].text(segs[1].name)).unwrap_or(u32::MAX);
+                    if segs.len() == 2 && p.no_qself() && prog.files[def.file as usize].seg_text(segs[0]) == param {
+                        let sym = prog.syms.get(prog.files[def.file as usize].seg_text(segs[1])).unwrap_or(u32::MAX);
                         if tcx.trait_assoc(prog, bt, sym).is_some() {
                             out.push(prog.record_error(def.file, pos, "typeck", format!("E0391: cycle detected when computing the bounds for type parameter `{}`", param)));
                         }
@@ -485,8 +513,8 @@ pub fn bound_assoc_cycles(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
             if let ast::Ty::Path(p) = ast.ty(*ty) {
                 let segs = ast.segs(p.segs);
                 if segs.len() == 1 && p.no_qself() {
-                    let name = prog.files[def.file as usize].text(segs[0].name).to_string();
-                    check(&name, ast.list(*bounds), segs[0].name.lo);
+                    let name = prog.files[def.file as usize].seg_text(segs[0]).to_string();
+                    check(&name, ast.list(*bounds), ast.seg_name(segs[0]).lo);
                 }
             }
         }
@@ -537,10 +565,11 @@ pub fn supertrait_cycles(prog: &Program, tcx: &Tcx, td: DefId) -> Vec<String> {
     for b in ast.list(*supers) {
         if let ast::Bound::Trait { path, .. } = b {
             for seg in ast.segs(path.segs) {
-                let Some(ast::GenericArgs::Angle(v)) = ast.gargs(seg.args()) else { continue };
-                for a in ast.list(*v) {
-                    let ast::GenericArg::Constraint(_, _, cbs) = a else { continue };
-                    for cb in ast.list(*cbs) {
+                let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*seg)) else { continue };
+                for a in ast.list(v) {
+                    let ast::GenericArgKind::Constraint(row) = a.kind() else { continue };
+                    let cbs = ast.row(row).bounds;
+                    for cb in ast.list(cbs) {
                         if let ast::Bound::Trait { path: cp, .. } = cb {
                             if tcx.resolve_type_path_def(prog, def.file, def.scope, cp) == Some(td) {
                                 out.push(prog.record_error(def.file, ast.item(def.item).lo, "typeck",
@@ -558,9 +587,9 @@ pub fn supertrait_cycles(prog: &Program, tcx: &Tcx, td: DefId) -> Vec<String> {
             let Some(bt) = tcx.resolve_type_path_def(prog, def.file, def.scope, path) else { continue };
             let mut names = Vec::new();
             for seg in ast.segs(path.segs) {
-                if let Some(ast::GenericArgs::Angle(v)) = ast.gargs(seg.args()) {
-                    for g in ast.list(*v) {
-                        if let ast::GenericArg::Type(t) | ast::GenericArg::Binding(_, _, t) = g { self_assoc_names(ast, *t, 0, &mut names); }
+                if let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                    for g in ast.list(v) {
+                        if let Some(t) = g.type_or_binding(ast) { self_assoc_names(ast, t, 0, &mut names); }
                     }
                 }
             }
@@ -583,11 +612,11 @@ fn self_assoc_names(ast: &ast::Ast, t: ast::TyId, depth: u32, out: &mut Vec<ast:
     match ast.ty(t) {
         ast::Ty::Path(p) => {
             let segs = ast.segs(p.segs);
-            if segs.len() >= 2 && p.no_qself() && segs[0].kind() == ast::SegKind::SelfType { out.push(segs[1].name); }
+            if segs.len() >= 2 && p.no_qself() && ast.seg_kind(segs[0]) == ast::SegKind::SelfType { out.push(ast.seg_name(segs[1])); }
             for s in segs {
-                if let Some(ast::GenericArgs::Angle(v)) = ast.gargs(s.args()) {
-                    for g in ast.list(*v) {
-                        if let ast::GenericArg::Type(x) | ast::GenericArg::Binding(_, _, x) = g { self_assoc_names(ast, *x, depth + 1, out); }
+                if let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*s)) {
+                    for g in ast.list(v) {
+                        if let Some(x) = g.type_or_binding(ast) { self_assoc_names(ast, x, depth + 1, out); }
                     }
                 }
             }
@@ -621,6 +650,7 @@ pub fn copy_impl(prog: &Program, tcx: &Tcx, imp: DefId) -> Vec<String> {
         _ => return vec![report("E0206", "the trait `Copy` cannot be implemented for this type; type is not a structure or enumeration")],
     };
     let Some(def_adt) = tcx.adts.get(&adt) else { return Vec::new() };
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let env = tcx.param_env_id(prog, imp);
     let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), imp);
     for v in &def_adt.variants {
@@ -701,7 +731,7 @@ pub fn generic_param_rules(prog: &Program, d: DefId) -> Vec<String> {
             errors.push(prog.record_error(def.file, item.lo, "parse", "functions cannot be both `const` and `async`".to_string()));
         }
     }
-    let has_default = |p: &crate::ast::GenericParam| matches!(p.kind, GenericParamKind::Type(_, Some(_)) | GenericParamKind::Const(_, Some(_)));
+    let has_default = |p: &crate::ast::GenericParam| matches!(p.kind, GenericParamKind::Type(_, d) if d.is_some()) || matches!(p.kind, GenericParamKind::Const(_, d) if d.is_some());
     if matches!(item.kind, ItemKind::Fn(..) | ItemKind::Impl(..)) {
         for p in params {
             if has_default(p) {
@@ -762,7 +792,7 @@ pub fn entry_point(prog: &Program, root: u32) -> Vec<String> {
     if sig.asyncness {
         return err("E0752: `main` function is not allowed to be `async`");
     }
-    let rust_abi = match sig.abi {
+    let rust_abi = match sig.abi.get() {
         None => true,
         Some(None) => false,
         Some(Some(name)) => prog.files[def.file as usize].text(name) == "\"Rust\"",
@@ -776,7 +806,21 @@ pub fn entry_point(prog: &Program, root: u32) -> Vec<String> {
     if !sig.generics.where_.is_empty() {
         return err("E0646: `main` function is not allowed to have a `where` clause");
     }
-    Vec::new()
+    // rustc_hir_analysis check/entry.rs check_main: the entry point only, a `main` of a library or
+    // under the test harness is a function like any other
+    let p = prog.src(def.file);
+    let mut errors = Vec::new();
+    for a in ast.list(item.attrs) {
+        let lo = a.toks.lo as usize;
+        if a.toks.hi as usize <= lo || p.tok(lo).lo >= prog.files[def.file as usize].src_len { continue; }
+        let what = match crate::cfg::tok_str(p, lo) {
+            b"track_caller" => "be `#[track_caller]`",
+            b"target_feature" => "have `#[target_feature]`",
+            _ => continue,
+        };
+        errors.push(prog.record_uncoded_error(def.file, p.tok(lo).lo, "typeck", format!("`main` function is not allowed to {what}")));
+    }
+    errors
 }
 
 fn no_main_error(prog: &Program, root: u32, file: u32) -> String {
@@ -827,12 +871,12 @@ pub fn entry_symbol_conflict(prog: &Program, own: &[bool], root: u32) -> Vec<Str
 /// rustc_ast_passes `extern` block validation and the lints on them: `unsafe extern` blocks
 /// (`unsafe_code`), plain `extern` blocks (`missing_unsafe_on_extern`, an error from edition
 /// 2024), and a safety qualifier on an item of a plain block.
-pub fn foreign_blocks(prog: &Program, own: &[bool]) -> Vec<String> {
+pub fn foreign_blocks(prog: &Program, j: Judged) -> Vec<String> {
     use crate::ast::ItemKind;
     let mut errors = Vec::new();
     let mut scope: crate::fxhash::HashMap<u32, DefId> = Default::default();
-    for (i, d) in prog.defs.iter().enumerate() {
-        if own.get(d.krate as usize).copied().unwrap_or(false) { scope.entry(d.file).or_insert(DefId(i as u32)); }
+    for i in j.defs(prog) {
+        if j.has_crate(prog.def(i).krate) { scope.entry(prog.def(i).file).or_insert(i); }
     }
     for (&file, &def) in &scope {
         let pf = &prog.files[file as usize];
@@ -847,7 +891,7 @@ pub fn foreign_blocks(prog: &Program, own: &[bool]) -> Vec<String> {
             if !prog.active(file, &attrs) { continue; }
             match item.kind {
                 ItemKind::ForeignMod(_) => blocks.push(item),
-                ItemKind::Mod(Some(l)) => stack.extend(ast.list(l).iter().copied()),
+                ItemKind::Mod(crate::ast::Opt::Some(l)) => stack.extend(ast.list(l).iter().copied()),
                 _ => {}
             }
         }
@@ -864,7 +908,7 @@ pub fn foreign_blocks(prog: &Program, own: &[bool]) -> Vec<String> {
             let fm = ast.row(r);
             let attrs: Vec<crate::ast::Attr> = ast.list(item.attrs).to_vec();
             // rustc_ast_lowering lower_abi: the block's ABI string names an ABI
-            if let Some(a) = fm.abi {
+            if let Some(a) = fm.abi.get() {
                 let text = pf.text(a);
                 if !crate::types::Abi::is_rustc_name(&crate::lit::unescape_str(text)) {
                     errors.push(prog.record_error(file, a.lo, "typeck", format!("E0703: invalid ABI: found `{}`", crate::lit::unescape_str(text))));
@@ -921,7 +965,7 @@ pub fn foreign_blocks(prog: &Program, own: &[bool]) -> Vec<String> {
                                 }
                                 if t == b"kind" && crate::cfg::tok_str(sp, i + 2) == b"\"framework\"" {
                                     let target = &prog.session.options.target;
-                                    let apple = if target.is_empty() { cfg!(target_vendor = "apple") } else { target.contains("apple") };
+                                    let apple = target.contains("apple");
                                     if !apple {
                                         errors.push(prog.record_error(file, sp.tok(lo).lo, "typeck", "E0455: link kind `framework` is only supported on Apple targets".to_string()));
                                     }
@@ -990,7 +1034,7 @@ pub fn foreign_blocks(prog: &Program, own: &[bool]) -> Vec<String> {
                 }
                 {
                     // `#[track_caller]` on an item of a block whose ABI is not "Rust" (E0737)
-                    let abi = fm.abi.map_or("C".to_string(), |a| crate::lit::unescape_str(pf.text(a)));
+                    let abi = fm.abi.get().map_or("C".to_string(), |a| crate::lit::unescape_str(pf.text(a)));
                     let sp = prog.src(file);
                     for a in ast.list(ast.item(it).attrs) {
                         let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
@@ -1006,7 +1050,7 @@ pub fn foreign_blocks(prog: &Program, own: &[bool]) -> Vec<String> {
                     }
                     // check_abi: a C-variadic foreign function has a C-like calling convention
                     if sig.variadic {
-                        let abi = fm.abi.map_or(&b"\"C\""[..], |a| pf.bytes(a.lo, a.hi));
+                        let abi = fm.abi.get().map_or(&b"\"C\""[..], |a| pf.bytes(a.lo, a.hi));
                         let abi = abi.strip_prefix(b"\"").and_then(|a| a.strip_suffix(b"\"")).unwrap_or(abi);
                         if !matches!(abi, b"C" | b"C-unwind" | b"cdecl" | b"cdecl-unwind" | b"system" | b"system-unwind" | b"aapcs" | b"aapcs-unwind" | b"win64" | b"win64-unwind" | b"sysv64" | b"sysv64-unwind" | b"efiapi") {
                             errors.push(prog.record_error(file, ast.item(it).lo, "typeck", format!("E0045: C-variadic functions with the \"{}\" calling convention are not supported", String::from_utf8_lossy(abi))));
@@ -1017,7 +1061,7 @@ pub fn foreign_blocks(prog: &Program, own: &[bool]) -> Vec<String> {
                         errors.push(prog.record_error(file, g.name.lo, "typeck", format!("E0044: foreign items may not have {} parameters", what)));
                     }
                     for prm in ast.list(sig.params) {
-                        if !matches!(ast.pat(prm.pat), crate::ast::Pat::Wild | crate::ast::Pat::Ident { by_ref: false, mutbl: false, sub: None, .. }) {
+                        if !matches!(ast.pat(prm.pat), crate::ast::Pat::Wild) && !matches!(ast.pat(prm.pat), crate::ast::Pat::Ident { by_ref: false, mutbl: false, sub, .. } if sub.is_none()) {
                             errors.push(prog.record_error(file, ast.item(it).lo, "typeck", "E0130: patterns aren't allowed in foreign function declarations".to_string()));
                         }
                     }
@@ -1144,10 +1188,6 @@ pub fn attribute_safety(prog: &Program, d: DefId) -> Vec<String> {
             }
             continue;
         }
-        if from_source && matches!(name.as_slice(), b"track_caller" | b"target_feature") && def.kind == DefKind::Fn && prog.syms.str(def.name) == "main" && prog.def(def.parent).kind == DefKind::Mod && prog.mods[prog.def(def.parent).sub as usize].parent_mod.is_none() && crate::wfcheck::obligations::is_entry_main(prog, d) {
-            let what = if name == b"track_caller" { "be `#[track_caller]`" } else { "have `#[target_feature]`" };
-            errors.push(prog.record_uncoded_error(def.file, pos, "typeck", format!("`main` function is not allowed to {what}")));
-        }
         if from_source && name == b"deprecated" && ast.list(ast.item(def.item).attrs).iter().take_while(|b| b.toks.lo != a.toks.lo).any(|b| b.toks.hi > b.toks.lo && crate::cfg::tok_str(p, b.toks.lo as usize) == b"deprecated") {
             errors.push(prog.record_uncoded_error(def.file, pos, "typeck", "multiple `deprecated` attributes".to_string()));
         }
@@ -1157,10 +1197,9 @@ pub fn attribute_safety(prog: &Program, d: DefId) -> Vec<String> {
         // check_attr.rs check_instruction_set: `arm::*` instruction sets are for the arm targets
         if from_source && name == b"instruction_set" && hi > first + 2 && crate::cfg::tok_str(p, first + 1) == b"(" && crate::cfg::tok_str(p, first + 2) == b"arm" {
             let target = &prog.session.options.target;
-            let arch = if target.is_empty() { std::env::consts::ARCH } else { target.split('-').next().unwrap_or("") };
+            let arch = target.split('-').next().unwrap_or("");
             if !arch.starts_with("arm") && arch != "thumbv7em" {
-                let triple = if target.is_empty() { format!("{}-unknown-{}-gnu", arch, std::env::consts::OS) } else { target.clone() };
-                errors.push(prog.record_uncoded_error(def.file, pos, "typeck", format!("target `{}` does not support `#[instruction_set(arm::*)]`", triple)));
+                errors.push(prog.record_uncoded_error(def.file, pos, "typeck", format!("target `{}` does not support `#[instruction_set(arm::*)]`", target)));
             }
         }
         if from_source && name == b"export_name" && hi > first + 2 && crate::cfg::tok_str(p, first + 1) == b"=" {
@@ -1178,7 +1217,7 @@ pub fn attribute_safety(prog: &Program, d: DefId) -> Vec<String> {
         }
         if from_source && name == b"track_caller" {
             if let crate::ast::ItemKind::Fn(sig, _, _) = ast.item(def.item).kind {
-                let abi = match ast.fn_sig(sig).abi { None => None, Some(None) => Some("C".to_string()), Some(Some(a)) => Some(crate::lit::unescape_str(pf.text(a))) };
+                let abi = match ast.fn_sig(sig).abi.get() { None => None, Some(None) => Some("C".to_string()), Some(Some(a)) => Some(crate::lit::unescape_str(pf.text(a))) };
                 if abi.is_some_and(|a| a != "Rust") {
                     errors.push(prog.record_error(def.file, pos, "typeck", "E0737: `#[track_caller]` can only be used with the Rust ABI".to_string()));
                 }
@@ -1211,6 +1250,7 @@ pub fn union_fields(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
     let Some(adt) = tcx.adts.get(&d) else { return Vec::new() };
     if !adt.is_union { return Vec::new(); }
     let Some(copy) = tcx.copy_trait else { return Vec::new() };
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let env = tcx.param_env_id(prog, d);
     let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), d);
     fn no_drop(prog: &Program, tcx: &Tcx, infcx: &crate::infer::InferCtxt, env: crate::tcx::ParamEnvId, copy: DefId, t: TyId, depth: u32) -> bool {
@@ -1237,6 +1277,87 @@ pub fn union_fields(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// rustc_hir_analysis check/check.rs `check_transparent`, its field check (E0690, at the ADT's
+/// def span): a `repr(transparent)` ADT with one variant has at most one non-trivial field. A
+/// field is trivial when its layout is known, sized, of size 0 and alignment 1 (a 1-ZST), and
+/// `is_trivial` finds no reason inside it. Relax's diagnostics carry no labels, so rustc's
+/// per-field labels (which reason makes each field non-trivial) are not kept: the count is the
+/// message. The variant count (E0731) is repr_checks' own; a union's gate is feature_gate.rs's.
+fn transparent_fields(prog: &Program, tcx: &Tcx, d: DefId) -> Option<String> {
+    let adt = tcx.adts.get(&d)?;
+    // bad_variant_count: the fields are not checked
+    if adt.variants.len() != 1 { return None; }
+    let fields = &adt.variants[0].fields;
+    if fields.len() <= 1 { return None; }
+    let env = crate::tcx::TypingEnv { limit: crate::tcx::RecursionLimit::for_item(prog, d), param_env: tcx.param_env_id(prog, d), mode: crate::tcx::TypingMode::non_body_analysis() };
+    let (lay, lcx) = (crate::layout::Layouts::new(), crate::layout::LayoutCx::new(prog));
+    let krate = prog.def(d).krate;
+    let count = fields.iter().filter(|f| {
+        // layout_of fails for a type that does not normalize, references an error or depends on
+        // a parameter (NormalizationFailure, ReferencesError, Unknown / TooGeneric)
+        let Ok(ty) = tcx.try_normalize_erasing_regions(prog, env, f.ty) else { return true };
+        if tcx.tys.has_error(ty) || crate::transmute::too_generic(prog, tcx, env, ty, 0) { return true; }
+        let l = lay.of(&lcx, tcx, ty);
+        if lay.is_unsized(&lcx, tcx, ty) || l.size != 0 || l.align != 1 { return true; }
+        !transparent_trivial(prog, tcx, env, krate, ty, &mut Vec::new())
+    }).count();
+    if count <= 1 { return None; }
+    let desc = if adt.is_enum() { "the variant of a transparent enum" } else if adt.is_union() { "transparent union" } else { "transparent struct" };
+    Some(format!("E0690: {desc} needs at most one non-trivial field, but has {count}"))
+}
+
+/// check_transparent's `is_trivial` on a 1-ZST field type of an ADT of crate `krate`: false at a
+/// `repr(C)` type inside it, or at a type of another crate (unless `#[rustc_pub_transparent]`)
+/// that is `#[non_exhaustive]` or has a field that is not `pub`, either of which could make it
+/// non-zero-sized later. `path`: the ADTs being walked. rustc meets no cycle here (a 1-ZST
+/// cannot contain itself); Relax's layout gives a cyclic type (E0072) a stand-in 1-ZST, which
+/// must not recurse forever.
+fn transparent_trivial(prog: &Program, tcx: &Tcx, env: crate::tcx::TypingEnv, krate: u32, ty: TyId, path: &mut Vec<TyId>) -> bool {
+    let ty = tcx.try_normalize_erasing_regions(prog, env, ty).unwrap_or(ty);
+    match *tcx.tys.kind(ty) {
+        TyKind::Tuple(l) => tcx.tys.list(l).to_vec().into_iter().all(|t| transparent_trivial(prog, tcx, env, krate, t, path)),
+        TyKind::Array(e, _) => transparent_trivial(prog, tcx, env, krate, e, path),
+        TyKind::Adt(a, args, _) => {
+            let Some(adt) = tcx.adts.get(&a) else { return true };
+            let def = prog.def(a);
+            let ast = &prog.files[def.file as usize].ast;
+            let item = ast.item(def.item);
+            if def.krate != krate && !crate::lang_items::has_attr(prog, def.file, ast.list(item.attrs), "rustc_pub_transparent") {
+                let non_exhaustive = |attrs: ast::List<ast::Attr>| crate::lang_items::has_attr(prog, def.file, ast.list(attrs), "non_exhaustive");
+                // is_variant_list_non_exhaustive, or a variant's is_field_list_non_exhaustive
+                let marked = match item.kind {
+                    ast::ItemKind::Enum(r) => adt.is_variant_list_non_exhaustive() || ast.list(ast.row(r).variants).iter().any(|v| non_exhaustive(v.attrs)),
+                    _ => non_exhaustive(item.attrs),
+                };
+                if marked { return false; }
+                // a field that is not `pub` (an enum's fields have the enum's visibility)
+                let private_in = |l: ast::List<ast::FieldDef>| ast.list(l).iter().any(|f| !f.vis.is_pub());
+                let private = match item.kind {
+                    ast::ItemKind::Enum(_) => !item.vis().is_pub() && adt.variants.iter().any(|v| !v.fields.is_empty()),
+                    ast::ItemKind::Union(r) => private_in(ast.row(r).fields),
+                    ast::ItemKind::Struct(r) => match ast.row(r).data {
+                        ast::VariantData::Tuple(l) | ast::VariantData::Struct(l) => private_in(l),
+                        ast::VariantData::Unit => false,
+                    },
+                    _ => false,
+                };
+                if private { return false; }
+            }
+            // `def.repr().c()`: `repr(C)` as written (AdtT::repr_c also holds for `repr(transparent)`)
+            let f = &prog.files[def.file as usize];
+            let repr_c = ast.list(item.attrs).iter().any(|at| at.toks.hi > at.toks.lo && f.tok_text(at.toks.lo) == "repr" && (at.toks.lo + 1..at.toks.hi).any(|i| f.tok_text(i) == "C"));
+            if repr_c { return false; }
+            if path.contains(&ty) { return true; }
+            path.push(ty);
+            let args = tcx.tys.list(args).to_vec();
+            let trivial = adt.variants.iter().all(|v| v.fields.iter().all(|f| transparent_trivial(prog, tcx, env, krate, tcx.tys.subst(f.ty, &args), path)));
+            path.pop();
+            trivial
+        }
+        _ => true,
+    }
 }
 
 /// rustc_passes check_attr.rs `check_repr` (and the packed/align checks of check/check.rs):
@@ -1354,8 +1475,12 @@ pub fn repr_checks(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
     if transparent && is_enum {
         if let ItemKind::Enum(r) = item.kind {
             let n = ast.list(ast.row(r).variants).len();
-            if n != 1 { err(item.name.lo, format!("E0731: transparent enum needs exactly one variant, but has {}", n)); }
+            // bad_variant_count, at the def span as check_transparent passes it
+            if n != 1 { err(item.lo, format!("E0731: transparent enum needs exactly one variant, but has {}", n)); }
         }
+    }
+    if transparent && (is_struct || is_enum || is_union) {
+        if let Some(msg) = transparent_fields(prog, tcx, d) { err(item.lo, msg); }
     }
     if ints.len() > 1 { err(first_pos, "E0566: conflicting representation hints".to_string()); }
     // `repr(C, u64)` on a fieldless enum
@@ -1408,7 +1533,7 @@ pub fn repr_checks(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
 /// lifetime (`impl Foo<'_>`) with an elided `&` in its type -- the elided lifetime means
 /// `'static` there (lint `elided_lifetimes_in_associated_constant`).
 pub fn assoc_const_elision(prog: &Program, d: DefId) -> Vec<String> {
-    use crate::ast::{GenericArg, GenericArgs, ItemKind, Ty};
+    use crate::ast::{ItemKind, Ty};
     if !crate::lint::enabled() { return Vec::new(); }
     let def = prog.def(d);
     if def.kind != DefKind::AssocConst || def.parent == NO_DEF || prog.def(def.parent).kind != DefKind::Impl { return Vec::new(); }
@@ -1423,20 +1548,20 @@ pub fn assoc_const_elision(prog: &Program, d: DefId) -> Vec<String> {
     fn anon<'t>(ast: &crate::ast::Ast, text: &dyn Fn(crate::ast::Ident) -> &'t str, t: crate::ast::TyId, refs_too: bool, depth: u32) -> bool {
         if depth > 16 { return false; }
         let args = |gs: crate::ast::GenericArgsId, depth: u32| -> bool {
-            match ast.gargs(gs) {
-                Some(GenericArgs::Angle(v)) => ast.list(*v).iter().any(|a| match a {
-                    GenericArg::Lifetime(l) => text(*l) == "'_",
-                    GenericArg::Type(x) => anon(ast, text, *x, refs_too, depth + 1),
+            match ast.gargs_kind(gs) {
+                Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().any(|a| match a.kind() {
+                    GenericArgKind::Lifetime(l) => text(l) == "'_",
+                    GenericArgKind::Type(x) => anon(ast, text, x, refs_too, depth + 1),
                     _ => false,
                 }),
                 _ => false,
             }
         };
         match ast.ty(t) {
-            Ty::Ref(lt, _, x) => (match lt { None => refs_too, Some(l) => text(*l) == "'_" }) || anon(ast, text, *x, refs_too, depth + 1),
+            Ty::Ref(_, lt, x) => (match &lt.get() { None => refs_too, Some(l) => text(*l) == "'_" }) || anon(ast, text, *x, refs_too, depth + 1),
             Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Array(x, _) | Ty::Paren(x) => anon(ast, text, *x, refs_too, depth + 1),
             Ty::Tuple(l) => ast.list(*l).iter().any(|x| anon(ast, text, *x, refs_too, depth + 1)),
-            Ty::Path(p) => ast.segs(p.segs).iter().any(|s| args(s.args(), depth)),
+            Ty::Path(p) => ast.segs(p.segs).iter().any(|s| args(ast.seg_args(*s), depth)),
             _ => false,
         }
     }
@@ -1445,8 +1570,8 @@ pub fn assoc_const_elision(prog: &Program, d: DefId) -> Vec<String> {
     // a lifetime is in scope: one the impl declares (`impl<'a>`), or an anonymous one its header names
     let declared = iast.list(im.generics.params).iter().any(|p| matches!(p.kind, crate::ast::GenericParamKind::Lifetime(_)));
     let header = declared || anon(iast, &itext, im.self_ty, false, 0)
-        || im.trait_.as_ref().is_some_and(|p| iast.segs(p.segs).iter().any(|s| match iast.gargs(s.args()) {
-            Some(GenericArgs::Angle(v)) => iast.list(*v).iter().any(|a| matches!(a, GenericArg::Lifetime(l) if itext(*l) == "'_")),
+        || im.trait_.get().as_ref().is_some_and(|p| iast.segs(p.segs).iter().any(|s| match iast.gargs_kind(iast.seg_args(*s)) {
+            Some(GenericArgsKind::Angle(v)) => iast.list(v).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(l) if itext(l) == "'_")),
             _ => false,
         }));
     if header && anon(ast, &ctext, ty, true, 0) {
@@ -1491,7 +1616,7 @@ pub(crate) fn attribute_target(prog: &Program, d: DefId) -> Option<(&'static str
     let item = ast.item(def.item);
     Some(match def.kind {
         K::Fn | K::AssocFn => {
-            let body = matches!(item.kind, ItemKind::Fn(_, Some(_), _));
+            let body = matches!(item.kind, ItemKind::Fn(_, body, _) if body.is_some());
             let in_trait = def.kind == K::AssocFn && prog.def(def.parent).kind == K::Trait;
             ("functions", true, in_trait && !body, false)
         }
@@ -1515,9 +1640,13 @@ pub(crate) fn attribute_target(prog: &Program, d: DefId) -> Option<(&'static str
 /// rustc_codegen_ssa / rustc_monomorphize: two definitions of the checked crates that export
 /// one symbol (`#[no_mangle]` names it after the item, `#[export_name = ".."]` as given) are
 /// "symbol `x` is already defined". The second, in definition order, is reported.
-pub fn duplicate_symbols(prog: &Program, own: &[bool]) -> Vec<String> {
+/// They clash only where they meet: in one crate, or in two crates one of `binaries` links. A
+/// crate and its own test harness (`--tests`: its files built twice, into binaries cargo links
+/// apart) export the same symbols and never clash.
+pub fn duplicate_symbols(prog: &Program, own: &[bool], binaries: &[u32]) -> Vec<String> {
     use crate::program::DefKind as K;
-    let mut seen: crate::fxhash::HashMap<Vec<u8>, DefId> = Default::default();
+    let meet = |a: u32, b: u32| a == b || binaries.iter().any(|&bin| prog.crate_sees(bin, a) && prog.crate_sees(bin, b));
+    let mut seen: crate::fxhash::HashMap<Vec<u8>, Vec<DefId>> = Default::default();
     let mut errors = Vec::new();
     for i in 0..prog.defs.len() {
         let d = DefId(i as u32);
@@ -1546,11 +1675,12 @@ pub fn duplicate_symbols(prog: &Program, own: &[bool]) -> Vec<String> {
             }
         }
         let Some(sym) = symbol else { continue };
-        match seen.get(&sym) {
-            Some(&first) if first != d => errors.push(prog.record_uncoded_error(def.file, ast.item(def.item).lo, "typeck", format!("symbol `{}` is already defined", String::from_utf8_lossy(&sym)))),
-            Some(_) => {}
-            None => { seen.insert(sym, d); }
+        let earlier = seen.entry(sym.clone()).or_default();
+        if earlier.contains(&d) { continue; }
+        if earlier.iter().any(|&first| meet(prog.def(first).krate, def.krate)) {
+            errors.push(prog.record_uncoded_error(def.file, ast.item(def.item).lo, "typeck", format!("symbol `{}` is already defined", String::from_utf8_lossy(&sym))));
         }
+        earlier.push(d);
     }
     errors
 }
@@ -1652,13 +1782,13 @@ fn entry_main(prog: &Program, root: u32) -> Option<DefId> {
 /// scope of the opaque (`Self` of a trait too). The syntax of the list (order, duplicates) is checked where its
 /// names resolve (resolve_bound_vars).
 pub fn precise_capture_params(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
-    use crate::ast::{Bound, GenericArg, GenericArgs, ItemKind, Ty};
+    use crate::ast::{Bound, ItemKind, Ty};
     let def = prog.def(d);
     if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn) { return Vec::new(); }
     let pf = &prog.files[def.file as usize];
     let ast = &pf.ast;
     let ItemKind::Fn(sig, _, _) = ast.item(def.item).kind else { return Vec::new() };
-    let Some(ret) = ast.fn_sig(sig).ret else { return Vec::new() };
+    let Some(ret) = ast.fn_sig(sig).ret.get() else { return Vec::new() };
     // the `use<..>` lists of the opaque types written in the return type
     fn walk(ast: &crate::ast::Ast, t: crate::ast::TyId, out: &mut Vec<(crate::ast::GenericArgsId, crate::ast::TyId)>, depth: u32) {
         if depth > 16 { return; }
@@ -1667,8 +1797,8 @@ pub fn precise_capture_params(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String
                 match b {
                     Bound::Use(a) => out.push((*a, t)),
                     Bound::Trait { path, .. } => for s in ast.segs(path.segs) {
-                        if let Some(GenericArgs::Angle(v)) = ast.gargs(s.args()) {
-                            for a in ast.list(*v) { if let GenericArg::Type(x) | GenericArg::Binding(_, _, x) = a { walk(ast, *x, out, depth + 1); } }
+                        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*s)) {
+                            for a in ast.list(v) { if let Some(x) = a.type_or_binding(ast) { walk(ast, x, out, depth + 1); } }
                         }
                     },
                     _ => {}
@@ -1681,8 +1811,8 @@ pub fn precise_capture_params(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String
             Ty::Ref(_, _, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Array(x, _) | Ty::Paren(x) => walk(ast, *x, out, depth + 1),
             Ty::Tuple(l) => for x in ast.list(*l) { walk(ast, *x, out, depth + 1); },
             Ty::Path(p) => for s in ast.segs(p.segs) {
-                if let Some(GenericArgs::Angle(v)) = ast.gargs(s.args()) {
-                    for a in ast.list(*v) { if let GenericArg::Type(x) | GenericArg::Binding(_, _, x) = a { walk(ast, *x, out, depth + 1); } }
+                if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*s)) {
+                    for a in ast.list(v) { if let Some(x) = a.type_or_binding(ast) { walk(ast, x, out, depth + 1); } }
                 }
             },
             _ => {}
@@ -1694,12 +1824,12 @@ pub fn precise_capture_params(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String
     let env = tcx.declaration_env(prog, d);
     let mut errors = Vec::new();
     for (args, opaque_ty) in uses {
-        let Some(GenericArgs::Angle(list)) = ast.gargs(args) else { continue };
+        let Some(GenericArgsKind::Angle(list)) = ast.gargs_kind(args) else { continue };
         let mut listed: Vec<&str> = Vec::new();
-        for a in ast.list(*list) {
-            match a {
-                GenericArg::Lifetime(lt) => listed.push(pf.text(*lt)),
-                GenericArg::Type(t) => if let Ty::Path(p) = ast.ty(*t) { if p.no_qself() && ast.segs(p.segs).len() == 1 { listed.push(pf.text(ast.segs(p.segs)[0].name)); } },
+        for a in ast.list(list) {
+            match a.kind() {
+                GenericArgKind::Lifetime(lt) => listed.push(pf.text(lt)),
+                GenericArgKind::Type(t) => if let Ty::Path(p) = ast.ty(t) { if p.no_qself() && ast.segs(p.segs).len() == 1 { listed.push(pf.seg_text(ast.segs(p.segs)[0])); } },
                 _ => {}
             }
         }
@@ -1768,17 +1898,27 @@ fn precise_capture_lifetimes(prog: &Program, tcx: &Tcx, owner: DefId, opaque: De
     errors
 }
 
-/// rustc_builtin_macros global_allocator.rs / rustc_metadata allocator.rs / rustc_passes weak_lang_items.rs /
-/// check_attr.rs: `#[global_allocator]` is for statics and there is one per program; a `#[panic_handler]` of a
-/// crate that links `std` duplicates `std`'s; `#[no_mangle]` is not for the language items.
-pub fn global_allocators_and_lang_items(prog: &Program, own: &[bool]) -> Vec<String> {
+/// rustc_builtin_macros global_allocator.rs / rustc_metadata creader.rs inject_allocator_crate /
+/// rustc_passes weak_lang_items.rs / check_attr.rs: `#[global_allocator]` is for statics; a crate
+/// defines at most one ("cannot define multiple global allocators", at the second), and a compiled
+/// binary (`binaries`: a bin, or a test target of `makepad test`) links at most one across itself and
+/// its dependencies (ConflictingGlobalAlloc). Every test target of a package is its own binary, so
+/// two of them each defining one is no conflict. A `#[panic_handler]` of a crate that links `std`
+/// duplicates `std`'s; `#[no_mangle]` is not for the language items.
+pub fn global_allocators_and_lang_items(prog: &Program, own: &[bool], binaries: &[u32]) -> Vec<String> {
     use crate::program::DefKind as K;
     let mut errors = Vec::new();
-    let mut allocators = 0usize;
+    // the crates the binaries link: their allocators decide the conflicts
+    let linked = |k: u32| binaries.iter().any(|&b| prog.crate_sees(b, k));
+    // per crate: its first allocator seen (the def), so a second in the same crate is reported
+    let mut first_allocator: Vec<Option<DefId>> = vec![None; prog.crates.len()];
     for i in 0..prog.defs.len() {
         let d = DefId(i as u32);
         let def = prog.def(d);
-        if !own.get(def.krate as usize).copied().unwrap_or(false) || !matches!(def.kind, K::Fn | K::AssocFn | K::Static | K::Const | K::Struct | K::Enum | K::Impl | K::TypeAlias | K::Trait) { continue; }
+        let is_own = own.get(def.krate as usize).copied().unwrap_or(false);
+        // a dependency's items are only asked whether they are its global allocator
+        if !is_own && (def.kind != K::Static || !linked(def.krate)) { continue; }
+        if !matches!(def.kind, K::Fn | K::AssocFn | K::Static | K::Const | K::Struct | K::Enum | K::Impl | K::TypeAlias | K::Trait) { continue; }
         if prog.item_defs.get(&(def.file, def.item.0)) != Some(&d) { continue; }
         let pf = &prog.files[def.file as usize];
         let ast = &pf.ast;
@@ -1799,13 +1939,15 @@ pub fn global_allocators_and_lang_items(prog: &Program, own: &[bool]) -> Vec<Str
         if allocator.is_some() {
             if def.kind != K::Static {
                 errors.push(prog.record_uncoded_error(def.file, item.lo, "typeck", "allocators must be statics".to_string()));
-            } else {
-                allocators += 1;
-                if allocators > 1 {
+            } else if first_allocator[def.krate as usize].is_some() {
+                if is_own {
                     errors.push(prog.record_uncoded_error(def.file, item.lo, "typeck", "cannot define multiple global allocators".to_string()));
                 }
+            } else {
+                first_allocator[def.krate as usize] = Some(d);
             }
         }
+        if !is_own { continue; }
         if panic_handler.is_some() {
             let root_file = prog.mods[prog.crates[def.krate as usize].root_mod as usize].file;
             let no_std = prog.files[root_file as usize].ast.root_attrs.iter().any(|a| a.toks.hi > a.toks.lo && prog.files[root_file as usize].tok_text(a.toks.lo) == "no_std");
@@ -1817,28 +1959,52 @@ pub fn global_allocators_and_lang_items(prog: &Program, own: &[bool]) -> Vec<Str
             }
         }
     }
+    // per binary, as rustc's inject_allocator_crate: the binary's own allocator first ("this
+    // crate"), then its dependencies' in crate order; each further one conflicts with the first
+    for &b in binaries {
+        let mut first: Option<String> = first_allocator[b as usize].map(|_| "this crate".to_string());
+        for k in 0..prog.crates.len() as u32 {
+            if k == b || first_allocator[k as usize].is_none() || !prog.crate_sees(b, k) { continue; }
+            let name = prog.crates[k as usize].crate_name(prog).into_owned();
+            match &first {
+                Some(other) => {
+                    let file = prog.mods[prog.crates[b as usize].root_mod as usize].file;
+                    errors.push(prog.record_uncoded_error(file, 0, "typeck", format!("the `#[global_allocator]` in {other} conflicts with global allocator in: {name}")));
+                }
+                None => first = Some(name),
+            }
+        }
+    }
     errors
 }
 
 /// rustc_ast_passes feature_gate `gate_all`: syntax the parser recorded (ParseSess::gated_spans)
-/// whose feature the crate does not enable is E0658. Text a macro expanded is not judged.
-pub fn gated_syntax(prog: &Program, own: &[bool]) -> Vec<String> {
+/// whose feature the crate does not enable is E0658. The crate's own text is judged: the file's,
+/// and the body of a `macro_rules!` defined in it (reported at the token in the definition, as
+/// rustc does); what a built-in macro or another crate's macro produced is not (it may carry
+/// `allow_internal_unstable`). A body parsed after the load (a run's) is judged once it is parsed.
+pub fn gated_syntax(prog: &Program, j: Judged) -> Vec<String> {
+    use crate::parser::ExpnKind;
     let mut errors = Vec::new();
-    for (f, pf) in prog.files.iter().enumerate() {
-        if pf.ast.gated_syntax.is_empty() { continue; }
+    for f in j.file_ids(prog).map(|f| f as usize) {
+        let pf = &prog.files[f];
+        // the file's text, then its bodies a run parsed on their first need (ParsedFile::part)
+        let asts = || std::iter::successors(Some(&pf.ast), |a| a.part.get().map(|p| &**p));
+        if asts().all(|a| a.gated_syntax.is_empty()) { continue; }
         let krate = prog.file_crate.get(f).copied().unwrap_or(u32::MAX);
-        if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
+        if !j.has_crate(krate) { continue; }
         let features = prog.crates[krate as usize].features(prog);
-        for &(feature, pos) in &pf.ast.gated_syntax {
-            if pos >= pf.src_len || features.has(feature) { continue; }
+        for &(feature, pos) in asts().flat_map(|a| &a.gated_syntax) {
+            if features.has(feature) || !matches!(pf.expansion_kind(pos), ExpnKind::Root | ExpnKind::LocalRules) { continue; }
             let msg = match feature {
                 "stmt_expr_attributes" => "attributes on expressions are experimental",
                 "coroutines" => "coroutine syntax is experimental",
                 "async_trait_bounds" => "`async` trait bounds are unstable",
                 "closure_track_caller" => "`#[track_caller]` on closures is currently unstable",
+                "default_field_values" => "default values on fields are experimental",
                 _ => continue,
             };
-            errors.push(prog.record_error(f as u32, pos, "typeck", format!("E0658: {msg}")));
+            errors.push(prog.record_error(f as u32, pf.lint_pos(pos), "typeck", format!("E0658: {msg}")));
         }
     }
     errors
@@ -1847,13 +2013,14 @@ pub fn gated_syntax(prog: &Program, own: &[bool]) -> Vec<String> {
 /// rustc_attr_parsing `AllowedTargets` for the attributes of nodes that have no definition of
 /// their own: the targets of `#[inline]`, `#[track_caller]`, `#[target_feature]`, `#[used]`,
 /// `#[export_name]` and `#[link_ordinal]` never include enum variants or the crate.
-pub fn node_attribute_targets(prog: &Program, own: &[bool]) -> Vec<String> {
+pub fn node_attribute_targets(prog: &Program, j: Judged) -> Vec<String> {
     use crate::ast::ItemKind;
     const NAMES: &[&[u8]] = &[b"inline", b"track_caller", b"target_feature", b"used", b"export_name", b"link_ordinal"];
     let mut errors = Vec::new();
-    for (f, pf) in prog.files.iter().enumerate() {
+    for f in j.file_ids(prog).map(|f| f as usize) {
+        let pf = &prog.files[f];
         let krate = prog.file_crate.get(f).copied().unwrap_or(u32::MAX);
-        if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
+        if !j.has_crate(krate) { continue; }
         let ast = &pf.ast;
         let p = prog.src(f as u32);
         let mut check = |attrs: &[crate::ast::Attr], what: &str| {
@@ -1884,11 +2051,12 @@ pub fn node_attribute_targets(prog: &Program, own: &[bool]) -> Vec<String> {
 /// rustc_ast_passes `check_decl_attrs` (+ rustc_resolve): the attributes of a function parameter
 /// are `cfg`, `cfg_attr` and the lint attributes, or non-builtin ones; a built-in attribute macro
 /// (`#[test]`) is not a non-macro attribute.
-pub fn param_attributes(prog: &Program, own: &[bool]) -> Vec<String> {
+pub fn param_attributes(prog: &Program, j: Judged) -> Vec<String> {
     let mut errors = Vec::new();
-    for (f, pf) in prog.files.iter().enumerate() {
+    for f in j.file_ids(prog).map(|f| f as usize) {
+        let pf = &prog.files[f];
         let krate = prog.file_crate.get(f).copied().unwrap_or(u32::MAX);
-        if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
+        if !j.has_crate(krate) { continue; }
         let ast = &pf.ast;
         let p = prog.src(f as u32);
         // rustc_resolve: enum variants and struct fields take only non-macro attributes (struct-pattern

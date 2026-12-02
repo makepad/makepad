@@ -43,6 +43,7 @@ unsafe impl Pod for crate::ast::MacArgs {}
 unsafe impl Pod for crate::ast::Pat {}
 unsafe impl Pod for crate::ast::PatId {}
 unsafe impl Pod for crate::ast::PathSeg {}
+unsafe impl Pod for crate::ast::PathSegOverflow {}
 unsafe impl Pod for crate::ast::QSelf {}
 unsafe impl Pod for crate::ast::Stmt {}
 unsafe impl Pod for crate::ast::Ty {}
@@ -59,6 +60,8 @@ unsafe impl Pod for crate::ast::MethodCallRow {}
 unsafe impl Pod for crate::ast::ForRow {}
 unsafe impl Pod for crate::ast::ClosureRow {}
 unsafe impl Pod for crate::ast::StructRow {}
+unsafe impl Pod for crate::ast::TupleStructPatRow {}
+unsafe impl Pod for crate::ast::StructPatRow {}
 unsafe impl Pod for crate::ast::MacCall {}
 unsafe impl Pod for crate::ast::WhileRow {}
 unsafe impl Pod for crate::ast::LetStmt {}
@@ -73,10 +76,15 @@ unsafe impl Pod for crate::ast::TraitAliasItem {}
 unsafe impl Pod for crate::ast::ImplItem {}
 unsafe impl Pod for crate::ast::ForeignModItem {}
 unsafe impl Pod for crate::ast::Path {}
+unsafe impl Pod for crate::ast::Vis {}
+unsafe impl Pod for crate::ast::GenericBindingRow {}
+unsafe impl Pod for crate::ast::GenericConstraintRow {}
+unsafe impl Pod for crate::ast::ParenArgsRow {}
+unsafe impl Pod for crate::ast::BlockAttrsRow {}
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RFI1");
 /// bump when a section's meaning changes (layouts are covered by the codegen identity: relax-base is in it)
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 17;
 
 const HEAD: usize = 16;
 const ENTRY: usize = 24;
@@ -110,6 +118,9 @@ impl Chunk<'_> {
 #[derive(Clone, Default)]
 pub struct Writer<'a> {
     secs: Vec<(u32, u32, Vec<Chunk<'a>>, u64)>,
+    // Sorted (section, earlier identical section). Readers already address each section
+    // using its own directory entry. Both entries can safely name the same immutable bytes.
+    aliases: Vec<(usize, usize)>,
 }
 
 impl<'a> Writer<'a> {
@@ -124,12 +135,25 @@ impl<'a> Writer<'a> {
         self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::Mapped(bytes)], v.len() as u64));
     }
 
-    /// One array with a mapped prefix and newly generated tail, in the same section.
-    pub fn add_mapped_prefix<T: Pod>(&mut self, id: u32, mapped: &'static [T], tail: &[T]) {
+    /// One array with a mapped prefix and a newly generated tail (its elements' bytes, taken as
+    /// they are), in the same section.
+    pub fn add_mapped_prefix<T: Pod>(&mut self, id: u32, mapped: &'static [T], tail: Vec<u8>) {
+        debug_assert!(tail.len() % std::mem::size_of::<T>() == 0);
         let mapped_bytes = unsafe { std::slice::from_raw_parts(mapped.as_ptr() as *const u8, std::mem::size_of_val(mapped)) };
-        let tail_bytes = unsafe { std::slice::from_raw_parts(tail.as_ptr() as *const u8, std::mem::size_of_val(tail)) };
-        self.secs.push((id, std::mem::size_of::<T>() as u32,
-            vec![Chunk::Mapped(mapped_bytes), Chunk::Owned(tail_bytes.to_vec())], (mapped.len() + tail.len()) as u64));
+        let n = mapped.len() + tail.len() / std::mem::size_of::<T>();
+        self.secs.push((id, std::mem::size_of::<T>() as u32, vec![Chunk::Mapped(mapped_bytes), Chunk::Owned(tail)], n as u64));
+    }
+
+    /// One array from a mapped prefix and borrowed runs, in the same section: the bytes of
+    /// `add_mapped_prefix(id, mapped, &runs.concat())` without the concatenated copy.
+    pub fn add_parts<T: Pod>(&mut self, id: u32, mapped: &'static [T], runs: Vec<&'a [T]>) {
+        fn bytes<T: Pod>(v: &[T]) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        }
+        let n = mapped.len() + runs.iter().map(|r| r.len()).sum::<usize>();
+        let mut chunks = vec![Chunk::Mapped(bytes(mapped))];
+        chunks.extend(runs.into_iter().map(|r| Chunk::Borrowed(bytes(r))));
+        self.secs.push((id, std::mem::size_of::<T>() as u32, chunks, n as u64));
     }
 
     /// Small generated sections whose temporary backing array does not outlive the writer.
@@ -159,25 +183,91 @@ impl<'a> Writer<'a> {
     /// (relax-types Tcx::collected_writer_with encodes the type interner last).
     pub fn insert_image(&mut self, at: usize, id: u32, image: std::sync::Arc<Writer<'a>>) {
         let n = image.len() as u64;
+        for (index, referent) in &mut self.aliases {
+            if *index >= at { *index += 1; }
+            if *referent >= at { *referent += 1; }
+        }
         self.secs.insert(at, (id, 1, vec![Chunk::Image(image)], n));
     }
 
-    /// Freeze borrowed arrays while keeping generated sections and nested images intact.
-    pub fn into_owned(self) -> Writer<'static> {
-        Writer { secs: self.secs.into_iter().map(|(id, es, chunks, n)| {
-            let chunks = chunks.into_iter().map(|chunk| match chunk {
-                Chunk::Borrowed(b) => Chunk::Owned(b.to_vec()),
-                Chunk::Mapped(b) => Chunk::Mapped(b),
-                Chunk::Owned(b) => Chunk::Owned(b),
-                Chunk::Shared(b) => Chunk::Shared(b),
-                Chunk::Image(image) => {
-                    // Shared builders are legal too; only that case needs an owned copy.
-                    let image = std::sync::Arc::try_unwrap(image).unwrap_or_else(|image| (*image).clone());
-                    Chunk::Image(std::sync::Arc::new(image.into_owned()))
+    /// Coalesce byte-identical arrays within this image. Compare section contents in place
+    /// and keep one copy. Nested images and fragmented sections remain independently owned.
+    pub fn share_equal_sections(&mut self, stop: &dyn Fn() -> bool) -> Option<()> {
+        fn contiguous<'a>(chunks: &'a [Chunk<'_>]) -> Option<&'a [u8]> {
+            match chunks {
+                [Chunk::Borrowed(bytes) | Chunk::Mapped(bytes)] => Some(bytes),
+                [Chunk::Owned(bytes)] => Some(bytes),
+                [Chunk::Shared(bytes)] => Some(bytes),
+                _ => None,
+            }
+        }
+        let mut lengths = std::collections::HashMap::<usize, Vec<usize>>::new();
+        for index in 0..self.secs.len() {
+            if stop() { return None; }
+            let Some(bytes) = contiguous(&self.secs[index].2) else { continue; };
+            if bytes.is_empty() { continue; }
+            let candidates = lengths.entry(bytes.len()).or_default();
+            let mut found = None;
+            for &prior in candidates.iter() {
+                let other = contiguous(&self.secs[prior].2).unwrap();
+                let mut equal = true;
+                for (a, b) in bytes.chunks(1 << 20).zip(other.chunks(1 << 20)) {
+                    if stop() { return None; }
+                    if a != b { equal = false; break; }
                 }
-            }).collect();
-            (id, es, chunks, n)
-        }).collect() }
+                if equal { found = Some(prior); break; }
+            }
+            if let Some(prior) = found {
+                self.secs[index].2.clear();
+                let at = self.aliases.partition_point(|&(i, _)| i < index);
+                self.aliases.insert(at, (index, prior));
+            } else {
+                candidates.push(index);
+            }
+        }
+        Some(())
+    }
+
+    /// Freeze borrowed arrays while keeping generated sections and nested images intact.
+    /// `stop` is asked before each OWN_STEP bytes copied: yes drops the copy and None comes back
+    /// (a background encode under the owner thread yields to a waiting request: copying a large
+    /// program's arrays in one go held it 48 ms).
+    pub fn into_owned(self, stop: &dyn Fn() -> bool) -> Option<Writer<'static>> {
+        const OWN_STEP: usize = 4 << 20;
+        let mut secs = Vec::with_capacity(self.secs.len());
+        for (id, es, chunks, n) in self.secs {
+            let mut owned = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                owned.push(match chunk {
+                    Chunk::Borrowed(b) => {
+                        let mut v = Vec::with_capacity(b.len());
+                        for piece in b.chunks(OWN_STEP) {
+                            if stop() { return None; }
+                            v.extend_from_slice(piece);
+                        }
+                        Chunk::Owned(v)
+                    }
+                    Chunk::Mapped(b) => Chunk::Mapped(b),
+                    Chunk::Owned(b) => Chunk::Owned(b),
+                    Chunk::Shared(b) => Chunk::Shared(b),
+                    Chunk::Image(image) => {
+                        // Shared builders are legal too; only that case needs an owned copy.
+                        let image = std::sync::Arc::try_unwrap(image).unwrap_or_else(|image| (*image).clone());
+                        Chunk::Image(std::sync::Arc::new(image.into_owned(stop)?))
+                    }
+                });
+            }
+            secs.push((id, es, owned, n));
+        }
+        Some(Writer { secs, aliases: self.aliases })
+    }
+
+    /// The bytes the writer holds itself (generated sections, frozen copies), nested images'
+    /// included: what it adds to the process beyond the arrays it borrows or maps.
+    pub fn owned_len(&self) -> usize {
+        self.secs.iter().flat_map(|(_, _, b, _)| b).map(|c| match c {
+            Chunk::Owned(b) => b.len(), Chunk::Image(image) => image.owned_len(), _ => 0,
+        }).sum()
     }
 
     pub fn len(&self) -> usize {
@@ -191,8 +281,13 @@ impl<'a> Writer<'a> {
         out.write_all(&(self.secs.len() as u32).to_le_bytes())?;
         out.write_all(&0u32.to_le_bytes())?;
         let mut off = align8(HEAD + ENTRY * self.secs.len());
-        for (id, es, b, n) in &self.secs {
-            out.write_all(&(off as u64).to_le_bytes())?;
+        let mut aliases = self.aliases.iter().copied().peekable();
+        let mut starts = Vec::new();
+        if !self.aliases.is_empty() { starts.reserve_exact(self.secs.len()); }
+        for (i, (id, es, b, n)) in self.secs.iter().enumerate() {
+            let at = aliases.next_if(|&(index, _)| index == i).map_or(off, |(_, prior)| starts[prior]);
+            if !self.aliases.is_empty() { starts.push(at); }
+            out.write_all(&(at as u64).to_le_bytes())?;
             out.write_all(&n.to_le_bytes())?;
             out.write_all(&es.to_le_bytes())?;
             out.write_all(&id.to_le_bytes())?;
@@ -302,6 +397,15 @@ mod tests {
         w.add::<u32>(2, &[1, 2, 3]);
         w.add::<(u32, u32, u32)>(3, &[(4, 5, 6)]);
         w.add_bytes(4, vec![9; 3]);
+        w.add_bytes(5, b"hello".to_vec());
+        w.add_bytes(6, b"world".to_vec());
+        let long = w.len();
+        w.share_equal_sections(&|| false).unwrap();
+        assert_eq!(long - w.len(), 8);
+        let mut nested = Writer::default();
+        nested.add_bytes(7, b"part".to_vec());
+        w.insert_image(2, 8, std::sync::Arc::new(nested));
+        let w = w.into_owned(&|| false).unwrap();
         let img = w.finish();
         // the store hands out 8-byte aligned payloads: leak an aligned copy
         let words: &'static mut [u64] = Box::leak(vec![0u64; img.len() / 8].into_boxed_slice());
@@ -310,8 +414,10 @@ mod tests {
         let r = Reader::new(b).unwrap();
         assert_eq!(r.slice::<u8>(0, 1).unwrap(), b"hello");
         assert_eq!(r.slice::<u32>(1, 2).unwrap(), &[1, 2, 3]);
-        assert_eq!(r.slice::<(u32, u32, u32)>(2, 3).unwrap(), &[(4, 5, 6)]);
-        assert_eq!(r.bytes(3, 4).unwrap(), &[9, 9, 9]);
+        assert_eq!(r.slice::<(u32, u32, u32)>(3, 3).unwrap(), &[(4, 5, 6)]);
+        assert_eq!(r.bytes(4, 4).unwrap(), &[9, 9, 9]);
+        assert_eq!(r.bytes(5, 5).unwrap().as_ptr(), r.bytes(0, 1).unwrap().as_ptr());
+        assert_eq!(r.bytes(6, 6).unwrap(), b"world");
         assert!(r.slice::<u32>(0, 1).is_none());
         assert!(r.slice::<u8>(1, 9).is_none());
     }

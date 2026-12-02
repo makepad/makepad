@@ -15,7 +15,7 @@ pub(super) fn try_instantiate_mir_and_normalize_erasing_regions(prog: &Program, 
 /// substitutions. Unresolved projections still fail at this fallible boundary.
 pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::TypingEnv, body: &Body, args: &[TyId]) -> Result<Body, crate::next_solver::NoSolution> {
     static COUNTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *COUNTS.get_or_init(|| std::env::var_os("MAKEPAD_RUN_BODY_COUNTS").is_some()) { eprintln!("body-count instantiate-clone"); }
+    if *COUNTS.get_or_init(|| std::env::var_os("RELAX_BODY_COUNTS").is_some()) { eprintln!("body-count instantiate-clone"); }
     // a body is instantiated with exactly its generics (a `fn main<T>()`, E0131, has no instance)
     if args.len() != tcx.generic_indices_of(prog, body.def).types_consts.len() { return Err(crate::next_solver::NoSolution); }
     let mut b = body.clone();
@@ -35,7 +35,22 @@ pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::Typ
     let mut s = |ty: TyId| {
         if let Some(&ty) = folded.get(&ty) { return Ok(ty); }
         let instantiated = crate::types::fold::EarlyBinder::bind(&tcx.tys, ty).instantiate(&tcx.tys, &indices, &full);
-        let result = tcx.try_normalize_erasing_regions(prog, env, instantiated)?;
+        let result = tcx.try_normalize_erasing_regions(prog, env, instantiated).inspect_err(|_| {
+            // RELAX_NORMALIZE_TRACE=1: which type of which body has no normal form
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ON.get_or_init(|| std::env::var_os("RELAX_NORMALIZE_TRACE").is_some()) {
+                eprintln!("normalize-trace: {} has no normal form for `{}` (as written `{}`)", prog.def_path(body.def), type_name(prog, tcx, instantiated), type_name(prog, tcx, ty));
+                // the alias's own arguments, and for a closure among them what its callable goals read
+                if let TyKind::Alias(_, alias) = tcx.tys.kind(instantiated) {
+                    for &arg in tcx.tys.list(alias.args).iter() {
+                        eprintln!("normalize-trace:   arg `{}`", type_name(prog, tcx, arg));
+                        if let TyKind::Closure(_, _, closure) = tcx.tys.kind(arg) {
+                            eprintln!("normalize-trace:   closure sig `{}`, kind `{}`, upvars `{}`, coroutine {}", type_name(prog, tcx, closure.sig_as_fn_ptr_ty()), type_name(prog, tcx, closure.kind_ty()), type_name(prog, tcx, closure.tupled_upvars_ty()), tcx.is_coroutine(arg));
+                        }
+                    }
+                }
+            }
+        })?;
         folded.insert(ty, result);
         Ok(result)
     };
@@ -62,9 +77,10 @@ pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::Typ
         }
     }
     // The canonical annotations are the generic body's: they have no instantiated reading
-    // (regions are erased here), and nothing reads them from an instance.
+    // (regions are erased here). The types are read from no instance; a closure's written
+    // signature is read by the MIR borrowck of the body it checks, an instance's too (the check
+    // server's), so the instance keeps the generic body's.
     b.user_provided_types = SideTable::new();
-    b.user_provided_sigs = SideTable::new();
     for (_, args) in b.ov_index.values_mut() { sl(args, &mut s)?; }
     for (_, args) in b.mutable_index.values_mut() { sl(args, &mut s)?; }
     for (_, args) in b.std_index.values_mut() { sl(args, &mut s)?; }
@@ -88,10 +104,15 @@ pub(super) fn try_normalize_body(prog: &Program, tcx: &Tcx, env: crate::tcx::Typ
         }
     }
     if !b.errors.is_empty() { errors.note_reported_error(); }
-    let (reported, warnings) = errors.take_since(checkpoint);
+    let crate::infer::diagnostics::Taken { errors: reported, warnings, drained } = errors.take_since(checkpoint);
     for error in reported {
         let owner = if error.cause.body_id == crate::program::NO_DEF { body.def } else { error.cause.body_id };
         b.errors.push(prog.record_error(prog.def(owner).file, error.cause.span, "typeck", error.message));
+    }
+    if let (true, Some(d)) = (b.errors.is_empty(), drained) {
+        let owner = if d.cause.body_id == crate::program::NO_DEF { body.def } else { d.cause.body_id };
+        let file = prog.def(owner).file;
+        b.errors.push(prog.record_error(file, d.cause.span, "typeck", super::previous_errors_summary(prog, file, &d, crate::infer::diagnostics::Untaken::Delivered)));
     }
     for warning in warnings { eprintln!("warning: {}", warning.message); }
     Ok(b)

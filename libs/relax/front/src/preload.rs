@@ -29,9 +29,24 @@ pub struct PreCrate {
     /// the extern prelude: (name the crate uses, the dependency's crate name)
     pub deps: Vec<(String, String)>,
     pub proc_macro: bool,
+    /// a binary target (CrateInfo::is_bin): carried so a restore sets it as the load does
+    pub is_bin: bool,
+    /// built with `--test` (CrateInfo::harness)
+    pub harness: bool,
     /// Indices in this preload, in Program dependency order (including implicit std).
     pub image_deps: Vec<usize>,
     pub image_dep_names: Vec<(String, String)>,
+}
+
+/// Test and build crates can share both their name and root file.
+pub type CrateKey = (String, String, bool);
+
+pub fn crate_key(name: &str, root: &str, cfg: &CfgSet) -> CrateKey {
+    (name.to_string(), root.to_string(), cfg.holds("test"))
+}
+
+impl PreCrate {
+    pub fn key(&self) -> CrateKey { crate_key(&self.name, &self.root, &self.cfg) }
 }
 
 /// `crates` in the load order `order` (positions in `crates`, each once), the dependency indices
@@ -77,7 +92,40 @@ pub struct CrateAhead {
     pub demand_plan: u128,
 }
 
+/// Publish against the loader's dependency imports, without the prescan's resolved scopes.
+pub(crate) fn publish_macros(table: &mut MacroTable, name: &str, defs: &[MacroRef],
+    aliases: &[((String, String), (String, String))], mods: &crate::macros::CrateMods,
+    macro_use: &[String], deps: &[(String, String)]) {
+    for d in defs { table.push(d.clone()); }
+    for (k, v) in aliases { table.add_alias(k.0.clone(), k.1.clone(), v.clone()); }
+    let mut externs = mods.externs.clone();
+    for (n, dep) in deps {
+        // std / core / alloc are in every extern prelude already.
+        if !matches!(n.as_str(), "std" | "core" | "alloc") { externs.insert(n.clone(), dep.clone()); }
+    }
+    // A single-crate prescan does not know the dependency names yet. Retry extern aliases
+    // (`use ::dep as alias`) now that they are available, while leaving unavailable crates
+    // named in discarded macro input out of the extern prelude.
+    for u in mods.uses.values().flatten() {
+        if let Some(bind) = &u.bind {
+            if u.module == mods.root && u.path.len() == 2 && u.path[0].is_empty() {
+                if let Some(target) = crate::macros::extern_target(&externs, &u.path[1]) { externs.insert(bind.clone(), target); }
+            }
+        }
+    }
+    let mods = Arc::new(crate::macros::CrateMods { root: mods.root.clone(), src: mods.src.clone(), mods: mods.mods.clone(), items: mods.items.clone(), inner_macro_use: mods.inner_macro_use.clone(), uses: mods.uses.clone(), externs, renames: mods.renames.clone(), recursion_limit: mods.recursion_limit, ..Default::default() });
+    table.add_crate(name.to_string(), mods);
+    if !macro_use.is_empty() {
+        let v = table.macro_use.entry(name.to_string()).or_default();
+        for u in macro_use {
+            if !v.contains(u) { v.push(u.clone()); }
+        }
+    }
+}
+
 pub struct Preparsed {
+    /// Failures from this parse, published when the loader accepts the file.
+    pub derive_failures: Vec<crate::macro_reg::DeriveFailure>,
     /// A lowered file parsed in the loader's scope failed; retrying cannot change it.
     pub error: Option<String>,
     pub verify: Option<fn(&ParsedFile, &ParsedFile)>,
@@ -86,7 +134,17 @@ pub struct Preparsed {
     pub prep: Option<crate::program::FilePrep>,
     pub mod_path: String,
     pub src_len: usize,
+    /// the bytes of the image the worker wrote for `parsed` (0: none; parse_job)
+    pub image_bytes: usize,
 }
+
+/// Images parse workers wrote (parse_job), and of those the ones a publication kept (the rest are
+/// parses the load made again or did not take: unreferenced entries in the run store), with bytes,
+/// for the run summary
+pub static WORKER_IMAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WORKER_IMAGE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WORKER_IMAGES_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WORKER_IMAGE_BYTES_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Files of parsed crates taken from an earlier record's images (Pool::previous), for the summary
 pub static PREVIOUS_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -139,8 +197,14 @@ type ScanPriority = (usize, u64);
 struct PoolState {
     stopped: bool,
     planning: bool,
-    /// Crates whose loader has published the dependency macro imports and own definitions.
+    /// Work the pool's threads owned ended in a panic (the plan, a scan, a parse): what it would
+    /// have published never comes, so the loader's waits fail with this (take_ahead, wait_inner)
+    /// and the workers end, rather than wait for work nobody owns.
+    failed: Option<String>,
+    /// Crates whose parse scope has dependency imports and their own scan publication.
     parse_ready: HashSet<u32>,
+    /// Crates successfully collected and sealed by the loader.
+    loaded: Vec<bool>,
     images: Vec<Option<crate::crate_image::CrateImage>>,
     pending_images: Vec<Option<crate::crate_image::CrateImage>>,
     /// per crate: its record validated (restored or fingerprint only)
@@ -181,6 +245,9 @@ pub struct Pool {
     /// per crate parsed (no crate image): its unchanged files' images from an earlier record
     /// (CrateImages::previous_files), taken instead of a parse when the loader replays them
     previous: Vec<Option<crate::crate_image::PreviousFiles>>,
+    /// what writes a parse's images (the program's front sink): a worker writes them as it ends
+    /// its parse (parse_job), set before the loader starts any crate's parses
+    sink: std::sync::OnceLock<Arc<dyn crate::parser::ImageSink>>,
     st: Mutex<PoolState>,
     cv: Condvar,
 }
@@ -204,8 +271,20 @@ enum Work {
 }
 
 impl Pool {
-    /// Start this crate's parses only once the sequential loader has the macro environment
-    /// its dependencies produced (including imports emitted by macro expansions).
+    /// The demand plan's outline macro definitions of crate `ci` (PendingPlan::outline_macros).
+    pub(crate) fn outline_macros(&self, ci: u32) -> Option<Vec<MacroRef>> {
+        self.demand_plan.as_ref()?.outline_macros(ci as usize + self.plan_offset)
+    }
+    /// The program's image sink (Program::front_sink), before its first start_parsing.
+    pub fn set_sink(&self, sink: Arc<dyn crate::parser::ImageSink>) {
+        let _ = self.sink.set(sink);
+    }
+
+    /// The demand plan's outline of crate `ci`: its expansion-made imports (PendingPlan::outline_expansions).
+    pub(crate) fn outline_expansions(&self, ci: u32) -> Option<Arc<crate::fxhash::HashMap<(String, String), Vec<crate::macros::ExpUse>>>> {
+        self.demand_plan.as_ref()?.outline_expansions(ci as usize + self.plan_offset)
+    }
+    /// Set queued jobs' scope; entering the crate replaces an early snapshot with the loader's.
     pub fn start_parsing(&self, ci: u32, table: Arc<MacroTable>) {
         let mut st = self.st.lock().unwrap();
         let c = &self.crates[ci as usize];
@@ -213,6 +292,27 @@ impl Pool {
         for job in st.jobs.values_mut().filter(|j| j.krate == ci) { job.ctx = ctx.clone(); }
         st.parse_ready.insert(ci);
         self.cv.notify_all();
+    }
+
+    /// Start published crates as soon as all their dependencies have been collected.
+    pub fn crate_loaded(&self, loaded: u32, table: Arc<MacroTable>) {
+        let ready: Vec<_> = {
+            let mut st = self.st.lock().unwrap();
+            st.loaded[loaded as usize] = true;
+            if st.through.is_some() { return; }
+            self.crates.iter().enumerate().filter_map(|(ci, c)| {
+                if st.parse_ready.contains(&(ci as u32)) || !c.image_deps.iter().all(|&d| st.loaded[d]) { return None; }
+                let a = st.ahead.get(&(ci as u32))?;
+                Some((ci as u32, a.defs.clone(), a.aliases.clone(), a.mods.clone(), a.macro_use.clone()))
+            }).collect()
+        };
+        for (ci, defs, aliases, mods, macro_use) in ready {
+            let c = &self.crates[ci as usize];
+            let mut table = table.clone();
+            publish_macros(Arc::make_mut(&mut table), &c.name, &defs, &aliases, &mods, &macro_use, &c.deps);
+            self.start_parsing(ci, table);
+            if trace() { eprintln!("boot-trace: early parse {} after {}", c.name, self.crates[loaded as usize].name); }
+        }
     }
 
     pub fn context(&self, ci: u32) -> Arc<crate::source_context::Context> { self.contexts[ci as usize].clone() }
@@ -238,6 +338,11 @@ impl Pool {
             if let Some(a) = st.ahead.remove(&ci) {
                 WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 return a;
+            }
+            if let Some(why) = st.failed.clone() {
+                // (not under the lock: the pool's teardown takes it on the way out)
+                drop(st);
+                panic!("the load of crate {} cannot complete: {why}", self.crates[ci as usize].name);
             }
             // the loader thread helps with scans (never with a parse: those must not wait on it)
             if let Some(key) = Self::next_scan(&st, Some(ci as usize)) {
@@ -272,6 +377,10 @@ impl Pool {
             if let Some(x) = st.done.remove(key) {
                 return Some(x);
             }
+            if let Some(why) = st.failed.clone() {
+                drop(st);
+                panic!("the parse of {} cannot complete: {why}", key.1);
+            }
             if !st.running.contains(key) {
                 let k = st.jobs.iter().find(|(_, j)| j.krate == key.0 && j.path == key.1).map(|(k, _)| *k);
                 let Some(k) = k else { return None };
@@ -284,7 +393,7 @@ impl Pool {
                 }
                 self.cv.notify_all();
                 drop(st);
-                return Some(parse_job(sess, job, true).1);
+                return Some(parse_job(sess, job, true, self.sink.get()).1);
             }
             let _wait = crate::load_profile::span(sess.runtime.profile, "wait-parse", &key.1);
             st = self.cv.wait(st).unwrap();
@@ -308,7 +417,8 @@ impl Pool {
     }
 
     pub fn stop(&self) {
-        self.st.lock().unwrap().stopped = true;
+        // (also on the way out of a failed load)
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
         self.cv.notify_all();
     }
 
@@ -347,6 +457,7 @@ impl Pool {
         st.scanned[ci].insert(key, r);
         st.scan_left[ci] -= 1;
         drop(self.publish(st));
+        crate::program::load_step();
         self.cv.notify_all();
     }
 
@@ -478,7 +589,10 @@ impl Pool {
         let mut inputs = Vec::new();
         let mut probes = Vec::new();
         let mut stack = vec![(c.root.clone(), crate::program::dir_of(&c.root).to_string(), c.name.clone())];
+        // each file and the module it is parsed as (its first); `walked`: every (file, module),
+        // one file declared as two modules (`#[path]`) being two modules with their own imports
         let mut seen: HashMap<String, String> = HashMap::default();
+        let mut walked: crate::fxhash::HashSet<(String, String)> = Default::default();
         let mut defs = Vec::new();
         let mut aliases = Vec::new();
         let mut macro_use: Vec<String> = Vec::new();
@@ -489,15 +603,25 @@ impl Pool {
         let mut lexed: Vec<(String, Vec<u8>, Vec<Tok>)> = Vec::new();
         let replay = crate::load_profile::span(c.cfg.session.runtime.profile, "publish-replay", &c.name);
         while let Some((path, dir, mpath)) = stack.pop() {
-            if seen.contains_key(&path) {
+            if !walked.insert((path.clone(), mpath.clone())) {
                 continue;
             }
-            seen.insert(path.clone(), mpath.clone());
-            let Some(Some(s)) = scanned.remove(&(ci, path.clone(), dir, mpath)) else {
-                complete = false;
-                continue;
+            // a file met again under another module: that module's items, imports and children
+            // count; the file's input and its parse job are the first module's
+            let first = !seen.contains_key(&path);
+            if first {
+                seen.insert(path.clone(), mpath.clone());
+            }
+            let s = match scanned.remove(&(ci, path.clone(), dir, mpath)) {
+                Some(Some(s)) => s,
+                // (a file that includes itself: the scan stopped at the repeat)
+                _ if !first => continue,
+                _ => { complete = false; continue; }
             };
-            inputs.push((path.clone(), crate::crate_image::file_hash(&path, &s.src[..s.src_len])));
+            if first {
+                inputs.push((path.clone(), crate::crate_image::file_hash(&path, &s.src[..s.src_len])));
+                inputs.extend(s.included);
+            }
             probes.extend(s.probes);
             if path == c.root && s.recursion_limit.is_some() {
                 cmods.recursion_limit = s.recursion_limit;
@@ -513,6 +637,7 @@ impl Pool {
                 cmods.mods.insert(m);
             }
             cmods.items.extend(s.mod_items);
+            cmods.inner_macro_use.extend(s.inner_macro_use);
             for u in s.uses {
                 if let Some(b) = &u.bind {
                     if u.path.last() != Some(b) {
@@ -523,8 +648,7 @@ impl Pool {
                         if u.path.len() == 1 && u.path[0] == "crate" {
                             cmods.externs.insert(b.clone(), c.name.clone());
                         } else if u.path.len() == 2 && u.path[0].is_empty() {
-                            let target = cmods.externs.get(&u.path[1]).cloned().unwrap_or_else(|| u.path[1].clone());
-                            cmods.externs.insert(b.clone(), target);
+                            if let Some(target) = crate::macros::extern_target(&cmods.externs, &u.path[1]) { cmods.externs.insert(b.clone(), target); }
                         }
                     }
                 }
@@ -539,7 +663,7 @@ impl Pool {
             }
             // Stack traversal must publish sibling definitions in source order.
             stack.extend(s.children.into_iter().rev());
-            if !self.demand_plan.as_ref().is_some_and(|p| p.skips(&c.root, &path)) {
+            if first && !self.demand_plan.as_ref().is_some_and(|p| p.skips(&c.root, c.cfg.holds("test"), &path)) {
                 lexed.push((path, s.src[..s.src_len].to_vec(), s.toks.into_vec()));
             }
         }
@@ -593,13 +717,21 @@ impl Pool {
         Publication { ahead, jobs, done }
     }
 
+    /// The work a thread of the pool owns ends in a panic (`what`): the pool fails (`failed`).
+    fn fail(&self, what: &str) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.failed.get_or_insert_with(|| format!("{what} panicked on its thread"));
+        drop(st);
+        self.cv.notify_all();
+    }
+
     fn work(&self, sess: &std::sync::Arc<crate::Session>, _worker: usize) {
         let _reads = self.contexts.first().map(|c| c.bind_source_reads());
         loop {
             let w = {
                 let mut st = self.st.lock().unwrap();
                 loop {
-                    if st.stopped { return; }
+                    if st.stopped || st.failed.is_some() { return; }
                     let scan = Self::next_scan(&st, None);
                     // Syntax, derives and file preparation run on workers. The loader
                     // validates recorded macro lookups in its exact textual environment
@@ -621,16 +753,18 @@ impl Pool {
                     st = self.cv.wait(st).unwrap();
                 }
             };
+            let _owned = OwnedWork(self, match &w { Work::Scan(k) => format!("the scan of {}", k.1), Work::Parse(j) => format!("the parse of {}", j.path) });
             match w {
                 Work::Scan(k) => self.scan(k),
                 Work::Parse(job) => {
-                    let ((krate, path), x) = parse_job(sess, job, false);
+                    let ((krate, path), x) = parse_job(sess, job, false, self.sink.get());
                     let mut st = self.st.lock().unwrap();
                     let key = (krate, path);
                     st.running.remove(&key);
                     if !st.cancelled.remove(&key) {
                         st.done.insert(key, x);
                     }
+                    crate::program::load_step();
                     self.cv.notify_all();
                 }
             }
@@ -638,9 +772,29 @@ impl Pool {
     }
 }
 
+/// Work a worker of the pool owns (a scan, a parse): a panic that ends it fails the pool.
+struct OwnedWork<'a>(&'a Pool, String);
+impl Drop for OwnedWork<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() { self.0.fail(&self.1); }
+    }
+}
+
+/// The planning thread's plan: a panic that ends it fails the pool (if the load still has it).
+struct OwnedPlan(std::sync::Weak<Pool>);
+impl Drop for OwnedPlan {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(pool) = self.0.upgrade() { pool.fail("the demand plan"); }
+        }
+    }
+}
+
 /// Parses one file against its crate's table snapshot. A speculative failure is
-/// retried in the loader's scope; only that scope can certify a parse error.
-fn parse_job(_sess: &std::sync::Arc<crate::Session>, job: Job, in_scope: bool) -> ((u32, String), Preparsed) {
+/// retried in the loader's scope; only that scope can certify a parse error. With a `sink`, the
+/// finished parse's image is written here, by the thread that made it (Program::write_image): the
+/// loader no longer encodes the files it publishes as they are, and their arrays leave the heap now.
+fn parse_job(_sess: &std::sync::Arc<crate::Session>, job: Job, in_scope: bool, sink: Option<&Arc<dyn crate::parser::ImageSink>>) -> ((u32, String), Preparsed) {
     let Job { krate, path, mod_path, src, toks, ctx } = job;
     struct World((bool, bool));
     impl Drop for World {
@@ -653,10 +807,12 @@ fn parse_job(_sess: &std::sync::Arc<crate::Session>, job: Job, in_scope: bool) -
     let src_len = src.len();
     let t = std::time::Instant::now();
     if trace() && crate::memstat::enabled() { eprintln!("boot-trace-job-start: {} {} src={}KB", ctx.name, path, src_len >> 10); }
-    // MAKEPAD_RUN_BOOT_TRACE with MAKEPAD_RUN_MEM_REPORT: the bytes this job retains on its thread and its peak
+    // RELAX_BOOT_TRACE with RELAX_MEM_REPORT: the bytes this job retains on its thread and its peak
     let (live0, peak) = (crate::memstat::thread_live(), crate::memstat::peak_start());
     let bctx = std::rc::Rc::new(crate::builtins::FileCtx::new(&ctx.name, &path, &mod_path, &ctx.cfg));
-    let r = ctx.context.parse_input(src, Some(toks), ctx.edition, Some(crate::macros::MacroScope::new(ctx.table.clone())), bctx, crate::parser::lazy_auto());
+    let (r, derive_failures) = crate::macro_reg::capture_derive_failures(|| {
+        ctx.context.parse_input(src, Some(toks), ctx.edition, Some(crate::macros::MacroScope::new(ctx.table.clone())), bctx, crate::parser::lazy_auto())
+    });
     PARSE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     if trace() && crate::memstat::enabled() {
         let pk = crate::memstat::peak_end(peak);
@@ -672,30 +828,42 @@ fn parse_job(_sess: &std::sync::Arc<crate::Session>, job: Job, in_scope: bool) -
             None
         }
     };
-    let prep = parsed.as_mut().map(|(pf, _)| crate::program::prepare_file(pf, &ctx.cfg));
+    let prep = parsed.as_mut().map(|(pf, _)| {
+        let prep = crate::program::prepare_file(pf, &ctx.cfg);
+        if pf.lazy.is_some() { let _ = pf.part(&ctx.cfg); }
+        prep
+    });
+    let mut image_bytes = 0;
+    if let (Some(sink), Some((pf, _))) = (sink, parsed.as_mut()) {
+        image_bytes = crate::program::write_image(sink, &path, pf);
+        if image_bytes > 0 {
+            WORKER_IMAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WORKER_IMAGE_BYTES.fetch_add(image_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let verify = ctx.cfg.session.runtime.parse_verify.then(|| VERIFY.get().copied()).flatten();
-    ((krate, path), Preparsed { parsed, prep, mod_path, src_len, verify, error })
+    ((krate, path), Preparsed { parsed, prep, mod_path, src_len, verify, error, image_bytes, derive_failures })
 }
 
-/// MAKEPAD_RUN_BOOT_TRACE=1: boot-path timing and why files were parsed again (stderr `boot-trace`).
+/// RELAX_BOOT_TRACE=1: boot-path timing and why files were parsed again (stderr `boot-trace`).
 pub fn trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var("MAKEPAD_RUN_BOOT_TRACE").is_ok())
+    *T.get_or_init(|| std::env::var("RELAX_BOOT_TRACE").is_ok())
 }
 
-/// MAKEPAD_RUN_TRACE, read once (parse workers ask per expansion; std::env::var takes the env lock and
+/// RELAX_TRACE, read once (parse workers ask per expansion; std::env::var takes the env lock and
 /// allocates).
 pub fn relax_trace() -> Option<&'static str> {
     static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    relax_session::phase::env_once(&T, "MAKEPAD_RUN_TRACE")
+    relax_session::phase::env_once(&T, "RELAX_TRACE")
 }
 
-/// MAKEPAD_RUN_DERIVES=0 (derives are not expanded; measurement baseline), read once.
+/// RELAX_DERIVES=0 (derives are not expanded; measurement baseline), read once.
 pub fn derives_off(options: &crate::options::Options) -> bool {
     !options.derives
 }
 
-/// Parse-time split for MAKEPAD_RUN_BOOT_TRACE: 0 fn bodies, 1 derives, 2 macro_rules transcription,
+/// Parse-time split for RELAX_BOOT_TRACE: 0 fn bodies, 1 derives, 2 macro_rules transcription,
 /// 3 built-in macros (format family etc.), 4 hosted / native fn-like macros; outermost call per slot only.
 pub static PHASE_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -724,7 +892,7 @@ pub fn timed<R>(slot: usize, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Per macro name: (calls, ns) for MAKEPAD_RUN_BOOT_TRACE.
+/// Per macro name: (calls, ns) for RELAX_BOOT_TRACE.
 pub static BY_NAME: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 
 pub fn timed_named<R>(slot: usize, name: &str, f: impl FnOnce() -> R) -> R {
@@ -762,7 +930,7 @@ pub fn jobs() -> usize {
     if SINGLE.with(|s| s.get()) {
         return 1;
     }
-    std::env::var("MAKEPAD_RUN_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(crate::options::default_parse_jobs).clamp(1, 32)
+    std::env::var("RELAX_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(crate::options::default_parse_jobs).clamp(1, 32)
 }
 
 /// A scanned file's source bytes: its own, a mapped image's, or the registry's authored bytes
@@ -773,12 +941,18 @@ pub(crate) enum ScanBytes {
     Owned(Vec<u8>),
     Mapped(&'static [u8]),
     Shared(Arc<[u8]>),
+    SharedPrefix(Arc<Vec<u8>>, usize),
 }
 impl std::ops::Deref for ScanBytes {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] {
-        match self { Self::Owned(v) => v, Self::Mapped(s) => s, Self::Shared(a) => a }
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(s) => s,
+            Self::Shared(a) => a,
+            Self::SharedPrefix(a, len) => &a[..(*len).min(a.len())],
+        }
     }
 }
 impl From<Vec<u8>> for ScanBytes {
@@ -788,6 +962,7 @@ impl From<&crate::source::SourceBytes> for ScanBytes {
     fn from(src: &crate::source::SourceBytes) -> Self {
         match src {
             crate::source::SourceBytes::Shared(a) => Self::Shared(a.clone()),
+            crate::source::SourceBytes::SharedPrefix(a, len) => Self::SharedPrefix(a.clone(), *len),
             crate::source::SourceBytes::Mapped(m) => Self::Mapped(m),
         }
     }
@@ -813,8 +988,42 @@ struct Scanned {
     mods: Vec<String>,
     /// the `mod` item of each module declared in the file
     mod_items: Vec<(String, crate::macros::ModItem)>,
+    /// `#![macro_use]` belongs to this file's module bodies, not their declarations.
+    inner_macro_use: Vec<String>,
     /// `#![recursion_limit = ".."]` in the file's leading inner attributes
     pub(crate) recursion_limit: Option<u32>,
+    /// the files `include!`d at item position, with their content hashes: inputs of the scan
+    included: Vec<(String, u128)>,
+}
+
+/// The text of a plain string literal token (`"a/b.rs"`, `r"a/b.rs"`, `r#"a/b.rs"#`); None for one
+/// with escapes or a byte or C string.
+fn plain_str(lit: &[u8]) -> Option<String> {
+    let lit = std::str::from_utf8(lit).ok()?;
+    let raw = lit.strip_prefix('r').map(|r| r.trim_matches('#'));
+    let body = raw.unwrap_or(lit).strip_prefix('"')?.strip_suffix('"')?;
+    (raw.is_some() || !body.contains('\\')).then(|| body.to_string())
+}
+
+thread_local! {
+    /// the files an `include!` scan is inside of on this thread (a file that includes itself, a
+    /// rustc error, stops at the repeat)
+    static INCLUDING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The scan of a file `include!`d into module `mpath`, and its content hash. Its `mod x;` resolve
+/// in its own folder, in any module (rustc's expand_include sets the module's directory to the
+/// included file's and owns it).
+fn scan_included(path: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context, surface: ScanSurface) -> Option<(u128, Scanned)> {
+    if INCLUDING.with(|c| c.borrow().iter().any(|p| p == path)) { return None; }
+    let src = context.read_source(path).ok()?.src.to_vec();
+    let hash = crate::crate_image::file_hash(path, &src);
+    let mut toks = Vec::with_capacity(src.len() / 4);
+    crate::lexer::lex(&src, edition, &mut toks).ok()?;
+    INCLUDING.with(|c| c.borrow_mut().push(path.to_string()));
+    let s = scan_tokens(path, crate::program::dir_of(path), mpath, krate, edition, cfg, src.len(), src.into(), toks, context, surface);
+    INCLUDING.with(|c| { c.borrow_mut().pop(); });
+    Some((hash, s?))
 }
 
 /// The bindings of a `use` tree in tokens `lo..hi` (after `use`, before `;`) under `prefix`.
@@ -833,7 +1042,66 @@ fn use_item_end(toks: &[Tok], at: usize) -> Option<usize> {
     None
 }
 
-pub(crate) fn use_tree(text: &dyn Fn(usize) -> String, toks: &[Tok], lo: usize, hi: usize, prefix: &[String], module: &str, is_pub: bool, out: &mut Vec<crate::macros::UseItem>) {
+/// Read the visibility immediately before this item. Block imports have no
+/// visibility outside the enclosing module in the prescan.
+fn scan_vis(src: &[u8], toks: &[Tok], i: usize, module_level: bool) -> crate::macros::UseVis {
+    use crate::macros::UseVis;
+    if !module_level || i == 0 { return UseVis::Private; }
+    match toks[i - 1].kind {
+        T::KwPub => return UseVis::Pub,
+        T::CloseParen => {}
+        _ => return UseVis::Private,
+    }
+    // Visibility paths contain no nested delimiters.
+    let mut open = i - 1;
+    while open > 0 {
+        open -= 1;
+        match toks[open].kind {
+            T::OpenParen => break,
+            T::KwIn | T::KwCrate | T::KwSuper | T::KwSelfValue | T::PathSep | T::Ident | T::RawIdent => {}
+            _ => return UseVis::Private,
+        }
+    }
+    if open == 0 || toks[open - 1].kind != T::KwPub { return UseVis::Private; }
+    let mut inner = &toks[open + 1..i - 1];
+    if inner.first().is_some_and(|t| t.kind == T::KwIn) {
+        inner = &inner[1..];
+    } else if inner.len() != 1 {
+        return UseVis::Private;
+    } else {
+        return match inner[0].kind {
+            T::KwCrate => UseVis::Crate,
+            T::KwSuper => UseVis::Super,
+            _ => UseVis::Private,
+        };
+    }
+    if let [one] = inner {
+        match one.kind {
+            T::KwCrate => return UseVis::Crate,
+            T::KwSuper => return UseVis::Super,
+            T::KwSelfValue => return UseVis::Private,
+            _ => {}
+        }
+    }
+    let mut path = Vec::new();
+    if inner.first().is_some_and(|t| t.kind == T::PathSep) {
+        path.push(String::new());
+        inner = &inner[1..];
+    }
+    if inner.is_empty() || inner.len() % 2 == 0 { return UseVis::Private; }
+    for (j, t) in inner.iter().enumerate() {
+        if j % 2 == 1 {
+            if t.kind != T::PathSep { return UseVis::Private; }
+        } else if matches!(t.kind, T::Ident | T::RawIdent | T::KwCrate | T::KwSuper | T::KwSelfValue) {
+            path.push(String::from_utf8_lossy(&src[t.lo as usize..t.hi as usize]).trim_start_matches("r#").to_string());
+        } else {
+            return UseVis::Private;
+        }
+    }
+    UseVis::In(path)
+}
+
+pub(crate) fn use_tree(text: &dyn Fn(usize) -> String, toks: &[Tok], lo: usize, hi: usize, prefix: &[String], module: &str, vis: &crate::macros::UseVis, out: &mut Vec<crate::macros::UseItem>) {
     let mut path: Vec<String> = prefix.to_vec();
     let mut i = lo;
     if i < hi && toks[i].kind == T::PathSep && prefix.is_empty() {
@@ -854,14 +1122,14 @@ pub(crate) fn use_tree(text: &dyn Fn(usize) -> String, toks: &[Tok], lo: usize, 
                             d -= 1;
                             if d == 0 {
                                 if k > s {
-                                    use_tree(text, toks, s, k, &path, module, is_pub, out);
+                                    use_tree(text, toks, s, k, &path, module, vis, out);
                                 }
                                 break;
                             }
                         }
                         T::Comma if d == 1 => {
                             if k > s {
-                                use_tree(text, toks, s, k, &path, module, is_pub, out);
+                                use_tree(text, toks, s, k, &path, module, vis, out);
                             }
                             s = k + 1;
                         }
@@ -872,7 +1140,7 @@ pub(crate) fn use_tree(text: &dyn Fn(usize) -> String, toks: &[Tok], lo: usize, 
                 return;
             }
             T::Star => {
-                out.push(crate::macros::UseItem { module: module.to_string(), path, bind: None, is_pub });
+                out.push(crate::macros::UseItem { module: module.to_string(), path, bind: None, vis: vis.clone() });
                 return;
             }
             T::PathSep => i += 1,
@@ -885,7 +1153,7 @@ pub(crate) fn use_tree(text: &dyn Fn(usize) -> String, toks: &[Tok], lo: usize, 
                         if b != "_" && !path.is_empty() {
                             let last = path.last().cloned().unwrap_or_default();
                             let p = if last == "self" { path[..path.len() - 1].to_vec() } else { path.clone() };
-                            out.push(crate::macros::UseItem { module: module.to_string(), path: p, bind: Some(b), is_pub });
+                            out.push(crate::macros::UseItem { module: module.to_string(), path: p, bind: Some(b), vis: vis.clone() });
                         }
                     }
                     return;
@@ -900,10 +1168,10 @@ pub(crate) fn use_tree(text: &dyn Fn(usize) -> String, toks: &[Tok], lo: usize, 
         if last == "self" {
             if path.len() >= 2 {
                 let b = path[path.len() - 2].clone();
-                out.push(crate::macros::UseItem { module: module.to_string(), path: path[..path.len() - 1].to_vec(), bind: Some(b), is_pub });
+                out.push(crate::macros::UseItem { module: module.to_string(), path: path[..path.len() - 1].to_vec(), bind: Some(b), vis: vis.clone() });
             }
         } else if !last.is_empty() {
-            out.push(crate::macros::UseItem { module: module.to_string(), path, bind: Some(last), is_pub });
+            out.push(crate::macros::UseItem { module: module.to_string(), path, bind: Some(last), vis: vis.clone() });
         }
     }
 }
@@ -946,8 +1214,8 @@ fn decl_attrs(src: &[u8], toks: &[Tok], i: usize, cfg: &CfgSet) -> DeclAttrs {
     out
 }
 
-/// The file's leading inner attributes (`#![..]`) hold their #[cfg]s.
-pub fn file_cfg_active(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> bool {
+/// Leading inner attributes, configured just like the parser's `inner_attrs`.
+fn inner_attrs(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> Vec<Attr> {
     let mut attrs = Vec::new();
     let mut i = 0;
     while i + 2 < toks.len() && toks[i].kind == T::Pound && toks[i + 1].kind == T::Not && toks[i + 2].kind == T::OpenBracket {
@@ -969,7 +1237,18 @@ pub fn file_cfg_active(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> bool {
         attrs.push(Attr { inner: true, toks: TokRange { lo: (i + 3) as u32, hi: j as u32 } });
         i = j + 1;
     }
-    attrs.is_empty() || crate::cfg::active(Src { src, plain: toks, ext: &[], parts: None }, &attrs, cfg)
+    crate::cfg::expand_cfg_attr_list(Src { src, plain: toks, ext: &[], parts: None }, &attrs, cfg)
+}
+
+/// The file's leading inner attributes (`#![..]`) hold their #[cfg]s.
+pub fn file_cfg_active(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> bool {
+    let attrs = inner_attrs(src, toks, cfg);
+    crate::cfg::active(Src { src, plain: toks, ext: &[], parts: None }, &attrs, cfg)
+}
+
+fn inner_macro_use(src: &[u8], toks: &[Tok], cfg: &CfgSet) -> bool {
+    let p = Src { src, plain: toks, ext: &[], parts: None };
+    inner_attrs(src, toks, cfg).iter().any(|a| a.toks.hi > a.toks.lo && crate::cfg::tok_str(p, a.toks.lo as usize) == b"macro_use")
 }
 
 fn scan_file(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, context: &crate::source_context::Context) -> Option<Scanned> {
@@ -1002,24 +1281,77 @@ fn scan_text_mode(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16,
     if declarations_only && !cfg.session.options.rs_lazy {
         toks = lazy::demand::active_tokens(&src, &toks, cfg);
     }
-    scan_tokens(path, dir, mpath, krate, edition, cfg, src_len, src, toks, context, macro_surface)
+    scan_tokens(path, dir, mpath, krate, edition, cfg, src_len, src, toks, context, if macro_surface { ScanSurface::Macros } else { ScanSurface::Modules })
+}
+
+/// What an edit to the snapshot's file changes in its crate's imports (None: nothing, or text
+/// the lexer refuses, which the parse reports). The macro definitions it adds come from the parse.
+pub(crate) fn import_edit(s: &crate::program::ParseSnapshot, src: &[u8]) -> Option<crate::macros::ImportEdit> {
+    let previous = s.previous.as_ref()?;
+    let old = &previous.src[..previous.src_len as usize];
+    if old == src { return None; }
+    let imports = |text: &[u8]| file_imports(&s.path, &s.dir, &s.mod_path, &s.kname, s.edition, &s.cfg, text, &s.context);
+    let (was, now) = (imports(old)?, imports(src)?);
+    if was.same_as(&now) { return None; }
+    Some(crate::macros::ImportEdit { krate: s.kname.clone(), root: s.root.clone(), was, now })
+}
+
+/// A module file a live edit declared: no prescan read its imports.
+pub(crate) fn new_file_imports(path: &str, mpath: &str, krate: &str, root: &str, edition: u16, cfg: &CfgSet, src: &[u8], context: &crate::source_context::Context) -> Option<crate::macros::ImportEdit> {
+    let dir = if path.ends_with("/mod.rs") { crate::program::dir_of(path).to_string() } else { format!("{}/{}", crate::program::dir_of(path), crate::program::stem_of(path)) };
+    let now = file_imports(path, &dir, mpath, krate, edition, cfg, src, context)?;
+    Some(crate::macros::ImportEdit { krate: krate.to_string(), root: root.to_string(), was: Default::default(), now })
+}
+
+fn file_imports(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src: &[u8], context: &crate::source_context::Context) -> Option<crate::macros::FileImports> {
+    let mut toks = Vec::with_capacity(src.len() / 4);
+    crate::lexer::lex(src, edition, &mut toks).ok()?;
+    let scan = scan_tokens(path, dir, mpath, krate, edition, cfg, src.len(), src.to_vec().into(), toks, context, ScanSurface::Imports)?;
+    Some(crate::macros::FileImports { uses: scan.uses, aliases: scan.aliases, macro_use: scan.macro_use, mods: scan.mods, mod_items: scan.mod_items, inner_macro_use: scan.inner_macro_use })
+}
+
+/// What a scan reads besides the file's modules.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ScanSurface {
+    Modules,
+    Imports,
+    /// imports and macro definitions, running the hosted item macros that can define them
+    Macros,
 }
 
 fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cfg: &CfgSet, src_len: usize,
-    src: ScanBytes, toks: Vec<Tok>, context: &crate::source_context::Context, macro_surface: bool,
+    src: ScanBytes, toks: Vec<Tok>, context: &crate::source_context::Context, surface: ScanSurface,
 ) -> Option<Scanned> {
+    // A scan of one of the macro world's crates runs for the world's builder, on whichever thread
+    // takes it (a parse worker, a demand plan's discovery). A hosted item macro in it that the boot
+    // world lacks (builtins.rs prescan_defs) must not wait for the world, as on the builder's own
+    // thread: the builder waits for this scan (take_ahead). A parse job carries the same state
+    // (CrateCtx::world). Before: every scan worker stood in pmhost world_inner behind the builder,
+    // which stood in take_ahead (sqlx-macros' world holds tokio, serde_json and time).
+    struct ForBuilder(bool);
+    impl Drop for ForBuilder {
+        fn drop(&mut self) { crate::macro_reg::set_world_builder(self.0); }
+    }
+    let _for_builder = context.world_builder().then(|| {
+        let was = crate::macro_reg::world_builder();
+        crate::macro_reg::set_world_builder(true);
+        ForBuilder(was)
+    });
     let mut defs = Vec::new();
     let mut children = Vec::new();
     let mut probes = Vec::new();
     let mut aliases = Vec::new();
+    let mut included: Vec<(String, u128)> = Vec::new();
     let mut macro_use = Vec::new();
     let mut uses: Vec<crate::macros::UseItem> = Vec::new();
     let mut mods: Vec<String> = vec![mpath.to_string()];
     let mut mod_items: Vec<(String, crate::macros::ModItem)> = Vec::new();
     if !file_cfg_active(&src, &toks, cfg) {
         // `#![cfg(false)]` file: removed with its module; nothing in it counts
-        return Some(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods: Vec::new(), mod_items: Vec::new(), recursion_limit: None });
+        return Some(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods: Vec::new(), mod_items: Vec::new(), inner_macro_use: Vec::new(), recursion_limit: None, included: Vec::new() });
     }
+    let mut inner_macro_uses = Vec::new();
+    if inner_macro_use(&src, &toks, cfg) { inner_macro_uses.push(mpath.to_string()); }
     let mut recursion_limit = None;
     {
         let mut i = 0;
@@ -1074,16 +1406,16 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                     };
                     // Demand discovery extracts module bindings in Names::scan;
                     // it never consumes this macro prescan's imports or aliases.
-                    if !macro_surface { i = j + 1; continue; }
+                    if surface == ScanSurface::Modules { i = j + 1; continue; }
                     let attrs = decl_attrs(&src, &toks, i, cfg);
                     // its bindings, for the module (an import in a fn body is block-scoped in
                     // rustc; macro calls inside that body see it -- the module's lookups also do
                     // here, which only matters if another module-level binding shadows it)
                     if attrs.active && dirs.last().map_or(true, |l| l.3) {
-                        let is_pub = i >= 1 && (toks[i - 1].kind == T::KwPub || toks[i - 1].kind == T::CloseParen);
+                        let vis = scan_vis(&src, &toks, i, depth == dirs.last().unwrap().0);
                         let module = dirs.last().unwrap().2.clone();
                         let tx = |k: usize| String::from_utf8_lossy(text(k)).trim_start_matches("r#").to_string();
-                        use_tree(&tx, &toks, i + 1, j, &[], &module, is_pub, &mut uses);
+                        use_tree(&tx, &toks, i + 1, j, &[], &module, &vis, &mut uses);
                     }
                     if attrs.active && dirs.last().map_or(true, |l| l.3) {
                         let mut f = i + 1;
@@ -1122,7 +1454,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                 }
                 // `#[macro_use] extern crate dep;`: dep's exported macros in scope (rustc's
                 // macro_use prelude)
-                T::KwExtern if macro_surface && i + 2 < toks.len() && toks[i + 1].kind == T::KwCrate && matches!(toks[i + 2].kind, T::Ident | T::RawIdent | T::KwSelfValue) => {
+                T::KwExtern if surface != ScanSurface::Modules && i + 2 < toks.len() && toks[i + 1].kind == T::KwCrate && matches!(toks[i + 2].kind, T::Ident | T::RawIdent | T::KwSelfValue) => {
                     let attrs = decl_attrs(&src, &toks, i, cfg);
                     let n = String::from_utf8_lossy(text(i + 2)).trim_start_matches("r#").to_string();
                     if attrs.active && dirs.last().map_or(true, |l| l.3) {
@@ -1130,15 +1462,15 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                         let bind = if i + 4 < toks.len() && text(i + 3) == b"as" { String::from_utf8_lossy(text(i + 4)).trim_start_matches("r#").to_string() } else { n.clone() };
                         if n != "self" && bind != "_" {
                             let module = dirs.last().unwrap().2.clone();
-                            let is_pub = i >= 1 && (toks[i - 1].kind == T::KwPub || toks[i - 1].kind == T::CloseParen);
-                            uses.push(crate::macros::UseItem { module, path: vec![String::new(), n.clone()], bind: Some(bind), is_pub });
+                            let vis = scan_vis(&src, &toks, i, depth == dirs.last().unwrap().0);
+                            uses.push(crate::macros::UseItem { module, path: vec![String::new(), n.clone()], bind: Some(bind), vis });
                         } else if n == "self" && bind != "self" && bind != "_" {
                             // `extern crate self as name;` (makepad-draw): the crate under another
                             // name -- bound in the module, and at the root in the extern prelude
                             // (the collector below adds it, UseItem path ["crate"])
                             let module = dirs.last().unwrap().2.clone();
-                            let is_pub = i >= 1 && (toks[i - 1].kind == T::KwPub || toks[i - 1].kind == T::CloseParen);
-                            uses.push(crate::macros::UseItem { module, path: vec!["crate".to_string()], bind: Some(bind), is_pub });
+                            let vis = scan_vis(&src, &toks, i, depth == dirs.last().unwrap().0);
+                            uses.push(crate::macros::UseItem { module, path: vec!["crate".to_string()], bind: Some(bind), vis });
                         }
                     }
                     if attrs.active && dirs.last().map_or(true, |l| l.3) && attrs.macro_use {
@@ -1158,7 +1490,8 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                     let active = attrs.active;
                     let pa = attrs.path;
                     if cur_active && active {
-                        mod_items.push((child_path.clone(), crate::macros::ModItem { pos: toks[i].lo, end: toks[i + 2].hi, macro_use: attrs.macro_use }));
+                        let vis = scan_vis(&src, &toks, i, depth == dirs.last().unwrap().0);
+                        mod_items.push((child_path.clone(), crate::macros::ModItem { pos: toks[i].lo, end: toks[i + 2].hi, macro_use: attrs.macro_use, vis }));
                     }
                     if toks[i + 2].kind == T::Semi {
                         if cur_active && active {
@@ -1189,26 +1522,65 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                         let active = active && file_cfg_active(&src, &toks[i + 3..], cfg);
                         if cur_active && active {
                             mods.push(child_path.clone());
+                            if inner_macro_use(&src, &toks[i + 3..], cfg) { inner_macro_uses.push(child_path.clone()); }
                         }
-                        let child_dir = pa.map_or_else(|| format!("{}/{}", cur, name), |p| crate::crates::join_path(&cur, &p));
+                        // at file level an explicit path is relative to the file, as a `mod x;`'s is, not
+                        // to the module directory a non-mod.rs file implies
+                        let child_dir = pa.map_or_else(|| format!("{}/{}", cur, name), |p| crate::crates::join_path(if dirs.len() > 1 { &cur } else { &fdir }, &p));
                         dirs.push((depth + 1, child_dir, child_path, cur_active && active));
                     }
+                }
+                // `include!("file.rs");` at item position (rustc_builtin_macros source_util.rs
+                // expand_include): the file's items are this module's, so its `use`s and `mod`
+                // declarations are scanned as the module's, and its `mod x;` resolve in the
+                // included file's folder. Its macro definitions come from the parse, as before.
+                // (A module the included file declares got no imports: relax issue 173.)
+                T::Ident
+                    if text(i) == b"include"
+                        && i + 4 < toks.len()
+                        && toks[i + 1].kind == T::Not
+                        && toks[i + 2].kind == T::OpenParen
+                        && toks[i + 3].kind == T::Str
+                        && toks[i + 4].kind == T::CloseParen
+                        && dirs.last().map_or(false, |l| l.0 == depth && l.3) =>
+                {
+                    if let Some(name) = decl_attrs(&src, &toks, i, cfg).active.then(|| plain_str(text(i + 3))).flatten() {
+                        let inc = crate::crates::join_path(&fdir, &name);
+                        let module = dirs.last().unwrap().2.clone();
+                        let inc_surface = if surface == ScanSurface::Macros { ScanSurface::Imports } else { surface };
+                        match scan_included(&inc, &module, krate, edition, cfg, context, inc_surface) {
+                            Some((hash, s)) => {
+                                probes.push((inc.clone(), true));
+                                included.push((inc, hash));
+                                included.extend(s.included);
+                                probes.extend(s.probes);
+                                children.extend(s.children);
+                                aliases.extend(s.aliases);
+                                macro_use.extend(s.macro_use);
+                                uses.extend(s.uses);
+                                for m in s.mods {
+                                    if !mods.contains(&m) { mods.push(m); }
+                                }
+                                mod_items.extend(s.mod_items);
+                            }
+                            None => probes.push((inc, false)),
+                        }
+                    }
+                    i += 5;
+                    continue;
                 }
                 T::Ident
                     if i + 2 < toks.len()
                         && toks[i + 1].kind == T::Not
-                        && toks[i + 2].kind == T::OpenParen
+                        && matches!(toks[i + 2].kind, T::OpenParen | T::OpenBracket | T::OpenBrace)
                         && dirs.last().map_or(false, |l| l.0 == depth && l.3)
                         && crate::builtins::prescan_hosted(&String::from_utf8_lossy(text(i))) =>
                 {
                     // item macros that may define macro_rules!: function-like proc macros of
                     // the JIT host called at item position (run here, their macro_rules! kept;
                     // builtins.rs prescan_defs)
-                    let mut close = i + 2;
-                    while close < toks.len() && toks[close].kind != T::CloseParen {
-                        close += 1;
-                    }
-                    if close < toks.len() && macro_surface && decl_attrs(&src, &toks, i, cfg).active {
+                    let close = lazy::demand::close(&toks, i + 2);
+                    if close < toks.len() && surface == ScanSurface::Macros && decl_attrs(&src, &toks, i, cfg).active {
                         let arg = &src[toks[i + 2].hi as usize..toks[close].lo as usize];
                         defs.extend(crate::builtins::prescan_defs(cfg, &String::from_utf8_lossy(text(i)), arg, krate));
                     }
@@ -1234,7 +1606,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
                     }
                     // The demand outline only needs the definition's tokens.
                     // Building matcher trees here duplicates the real preload.
-                    if !macro_surface { i = close + 1; continue; }
+                    if surface != ScanSurface::Macros { i = close + 1; continue; }
                     // A cfg-false definition must never reach either textual scope or
                     // the crate-root export table, including inside an inactive module.
                     let attrs = decl_attrs(&src, &toks, i, cfg);
@@ -1263,7 +1635,7 @@ fn scan_tokens(path: &str, dir: &str, mpath: &str, krate: &str, edition: u16, cf
             i += 1;
         }
     }
-    Some(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods, mod_items, recursion_limit })
+    Some(Scanned { src_len, src, toks: toks.into(), defs, children, probes, aliases, macro_use, uses, mods, mod_items, inner_macro_use: inner_macro_uses, recursion_limit, included })
 }
 
 /// Starts the pipeline for `crates` (load order): scans (all crates at once, earliest crate
@@ -1328,17 +1700,24 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         if image.is_none() { wants_previous.push((ci, deps)); }
         restored.push(image);
     }
-    // a parsed crate's unchanged files: earlier records' images (the proc-macro crates of the
-    // whole program known by now: those this load restores and those a partial restore kept)
+    // a parsed crate's unchanged files: earlier records' images. The proc-macro crates known by
+    // now (those a partial restore kept and those this load restores) as a record hashes them:
+    // those loaded up to its crate (a record written as its crate loaded) or the whole
+    // program's (one written at the end of the load). Either holds every proc macro its crate
+    // can reach, the loads being in dependency order.
     if let Some(i) = images {
-        let mut procs: Vec<(String, Option<u128>)> = crates.iter().enumerate().filter(|(_, c)| c.proc_macro).map(|(k, c)| (c.name.clone(), fps[k])).collect();
-        procs.extend(i.retained_proc_macros().into_iter().map(|(n, f)| (n, Some(f))));
-        let proc = crate::crate_image::proc_fps(procs.into_iter());
+        let retained: Vec<(String, Option<u128>)> = i.retained_proc_macros().into_iter().map(|(n, f)| (n, Some(f))).collect();
+        let procs: Vec<(usize, String, Option<u128>)> = crates.iter().enumerate().filter(|(_, c)| c.proc_macro).map(|(k, c)| (k, c.name.clone(), fps[k])).collect();
+        let upto = |last: usize| crate::crate_image::proc_fps(retained.iter().cloned()
+            .chain(procs.iter().filter(|(k, _, _)| *k <= last).map(|(_, n, f)| (n.clone(), *f))));
+        let whole = upto(n);
         for (ci, deps) in wants_previous {
             let c = &crates[ci];
-            previous[ci] = if deps.is_some() || proc.is_some() { i.previous_files(c, deps.as_deref(), proc) } else { None };
+            let mut proc: Vec<u128> = upto(ci).into_iter().chain(whole).collect();
+            proc.dedup();
+            previous[ci] = if deps.is_some() || !proc.is_empty() { i.previous_files(c, deps.as_deref(), &proc) } else { None };
             if trace() {
-                eprintln!("boot-trace: {}: parsed; earlier images: {}", c.name, if previous[ci].is_some() { "yes" } else if deps.is_none() && proc.is_none() { "dependencies not restored" } else { "none" });
+                eprintln!("boot-trace: {}: parsed; earlier images: {}", c.name, if previous[ci].is_some() { "yes" } else if deps.is_none() && proc.is_empty() { "dependencies not restored" } else { "none" });
             }
         }
     }
@@ -1347,9 +1726,9 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         let count = restored.iter().flatten().count();
         let files: usize = restored.iter().flatten().map(|i| i.files.len()).sum();
         if planning {
-            eprintln!("makepad-run front: {count} crate image candidates ({files} files); selection validation on planning worker");
+            eprintln!("relax front: {count} crate image candidates ({files} files); selection validation on planning worker");
         } else {
-            eprintln!("makepad-run front: {} crates from crate images ({} files, no parse), {} crates parsed", count, files, n - count);
+            eprintln!("relax front: {} crates from crate images ({} files, no parse), {} crates parsed", count, files, n - count);
         }
     }
     let pending_images = if planning { std::mem::replace(&mut restored, (0..n).map(|_| None).collect()) }
@@ -1357,7 +1736,9 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
     let mut st = PoolState {
         stopped: false,
         planning,
+        failed: None,
         parse_ready: Default::default(),
+        loaded: vec![false; n],
         images: restored,
         pending_images,
         valid,
@@ -1392,7 +1773,7 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         let seq = st.scan_seq;
         st.scans.insert((ci, seq), k);
     }
-    let pool = Arc::new(Pool { demand_plan, plan_offset, contexts, crates, parse: jobs >= 2, previous, st: Mutex::new(st), cv: Condvar::new() });
+    let pool = Arc::new(Pool { demand_plan, plan_offset, contexts, crates, parse: jobs >= 2, previous, sink: std::sync::OnceLock::new(), st: Mutex::new(st), cv: Condvar::new() });
     if let Some(plan) = &pool.demand_plan {
         let weak = Arc::downgrade(&pool);
         plan.on_early_publish(move || {
@@ -1414,9 +1795,12 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         let weak = Arc::downgrade(&pool);
         let plan = pool.demand_plan.clone().expect("a planning pool has a plan");
         let in_world = crate::macro_reg::in_world();
-        let _ = std::thread::Builder::new().name("run-demand-select".into()).spawn(move || { let _z = crate::zone_alloc::compiler_thread();
+        let _ = relax_base::run_threads::spawn("run-demand-select", move || { let _z = crate::zone_alloc::compiler_thread();
             crate::macro_reg::set_in_world(in_world);
-            plan.complete();
+            {
+                let _owned = OwnedPlan(weak.clone());
+                plan.complete();
+            }
             if let Some(pool) = weak.upgrade() {
                 let mut st = pool.st.lock().unwrap();
                 st.planning = false;
@@ -1432,7 +1816,7 @@ fn start_with_contexts_plan(sess: &std::sync::Arc<crate::Session>, crates: Vec<P
         for worker in 0..jobs {
             let p = pool.clone();
             let sess = sess.clone();
-            if let Ok(h) = std::thread::Builder::new().name(format!("run-parse-{worker}")).spawn(move || { let _z = crate::zone_alloc::compiler_thread();
+            if let Ok(h) = relax_base::run_threads::spawn_sized(&format!("run-parse-{worker}"), relax_base::run_threads::COMPILER_STACK, move || { let _z = crate::zone_alloc::compiler_thread();
                 crate::macro_reg::set_in_world(in_world);
                 let _mem = crate::memstat::tag(if in_world { crate::memstat::Tag::PmHost } else { crate::memstat::Tag::Parse });
                 p.work(&sess, worker)
@@ -1456,9 +1840,21 @@ pub fn check_macros(prog: &mut crate::program::Program, krate: u32, files: &[(u3
         let mut reachable = Vec::new();
         let root = c.root_path().to_string();
         let mut todo = vec![(root.clone(), crate::program::dir_of(&root).to_string(), name.clone())];
+        // every (file, module): one file declared as two modules (`#[path]`) is two modules with
+        // their own imports; a file that includes itself (its path an enclosing module's: rustc's
+        // error) stops at the repeat
+        let mut walked: crate::fxhash::HashSet<(String, String)> = Default::default();
+        let mut file_of: HashMap<String, String> = HashMap::default();
         while let Some((path, dir, module)) = todo.pop() {
-            if reachable.contains(&path) { continue; }
-            reachable.push(path.clone());
+            let mut up = module.rsplit_once("::").map(|(m, _)| m);
+            let mut on_chain = false;
+            while let (false, Some(m)) = (on_chain, up) {
+                on_chain = file_of.get(m) == Some(&path);
+                up = m.rsplit_once("::").map(|(m, _)| m);
+            }
+            if on_chain || !walked.insert((path.clone(), module.clone())) { continue; }
+            file_of.insert(module.clone(), path.clone());
+            if !reachable.contains(&path) { reachable.push(path.clone()); }
             let text = files.iter().find(|(f, _)| prog.file_paths[*f as usize] == path).map(|(_, t)| t.clone())
                 .or_else(|| crate::vfs::read(&path).ok());
             if let Some(scan) = text.and_then(|t| scan_text(&path, &dir, &module, &name, c.edition, &c.cfg, t.into(), &c.context)) {
@@ -1483,20 +1879,8 @@ pub fn check_macros(prog: &mut crate::program::Program, krate: u32, files: &[(u3
             table.macro_use.entry(name.clone()).or_default().extend(scan.macro_use);
             mods.mods.extend(scan.mods);
             mods.items.extend(scan.mod_items);
-            for u in scan.uses {
-                if let Some(b) = &u.bind {
-                    if u.path.last() != Some(b) { mods.renames.insert(b.clone()); }
-                    if u.module == name {
-                        if u.path.len() == 1 && u.path[0] == "crate" {
-                            mods.externs.insert(b.clone(), name.clone());
-                        } else if u.path.len() == 2 && u.path[0].is_empty() {
-                            let target = mods.externs.get(&u.path[1]).cloned().unwrap_or_else(|| u.path[1].clone());
-                            mods.externs.insert(b.clone(), target);
-                        }
-                    }
-                }
-                mods.uses.entry(u.module.clone()).or_default().push(u);
-            }
+            mods.inner_macro_use.extend(scan.inner_macro_use);
+            for u in scan.uses { mods.add_use(u); }
         }
         table.add_crate(name.clone(), std::sync::Arc::new(mods));
         reached.push((k, reachable));
@@ -1507,6 +1891,59 @@ pub fn check_macros(prog: &mut crate::program::Program, krate: u32, files: &[(u3
 #[cfg(test)]
 mod cold_tests {
     use super::*;
+
+    #[test]
+    fn parse_job_captures_derive_failures_without_touching_global_table() {
+        let path = crate::macro_reg::FailurePath("derive_parse_job.rs");
+        let name = "__Slice2ParseJobDerive";
+        let src = b"#[derive(__Slice2ParseJobDerive)] pub struct S { x: u32 }";
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let _guard = crate::builtins::seed_pre_derive_failure(path.0, cfg.holds("test"), 0, src.len() as u32, name, "worker");
+        let mut toks = Vec::new();
+        crate::lexer::lex(src, 2021, &mut toks).map_err(|e| e.msg).unwrap();
+        let ctx = Arc::new(CrateCtx {
+            context: crate::source_context::Context::new(path.0, Default::default(), &sess),
+            name: "test".into(), edition: 2021, cfg, table: Arc::default(), world: (false, false),
+        });
+        let job = Job { krate: 0, path: path.0.into(), mod_path: "test".into(), src: src.to_vec(), toks, ctx };
+        let (_, preparsed) = parse_job(&sess, job, false, None);
+        assert!(preparsed.parsed.is_some(), "worker discarded the fixture's parse");
+        assert!(!crate::builtins::has_pre_derive_entries(path.0), "worker missed the seeded entry");
+        assert!(path.messages().is_empty(), "speculative worker published a failure");
+        assert_eq!(preparsed.derive_failures, [crate::macro_reg::DeriveFailure {
+            path: path.0.into(), item_lo: 0, line: 1, col: 1, name: name.into(), msg: "worker".into(),
+        }]);
+        drop(preparsed);
+        assert!(path.messages().is_empty(), "discarding the worker result published its failure");
+    }
+
+    /// A file-level inline module's `#[path]` is relative to its file: in a non-mod.rs file the
+    /// scan finds the module's children there, and their imports (relax PR 182).
+    #[test]
+    fn inline_path_scans_imports_relative_to_the_containing_file() {
+        let dir = std::env::temp_dir().join(format!("relax-inline-path-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        std::fs::create_dir_all(dir.join("custom")).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(dir.clone());
+        let file = dir.join("module.rs").to_string_lossy().into_owned();
+        let child = dir.join("custom/leaf.rs").to_string_lossy().into_owned();
+        let source = b"#[path=\"custom\"] mod inside { mod leaf; }";
+        let imported = b"use dep::answer;";
+        std::fs::write(&file, source).unwrap();
+        std::fs::write(&child, imported).unwrap();
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let context = crate::source_context::Context::new(&file, Default::default(), &sess);
+        let module_dir = dir.join("module").to_string_lossy().into_owned();
+        let scan = scan_text_mode(&file, &module_dir, "app::module", "app", 2021, &cfg, source.to_vec().into(), &context, false).unwrap();
+        let expected = (child, dir.join("custom/leaf").to_string_lossy().into_owned(), "app::module::inside::leaf".to_string());
+        assert_eq!(scan.children, vec![expected.clone()], "the child is found beside the file");
+        let (path, dir, module) = expected;
+        let child = scan_text_mode(&path, &dir, &module, "app", 2021, &cfg, imported.to_vec().into(), &context, false).unwrap();
+        assert!(child.uses.iter().any(|u| u.module == module && u.bind.as_deref() == Some("answer")), "its import is scanned");
+    }
 
     #[test]
     fn configured_inner_attributes_do_not_absorb_the_next_items_cfg() {
@@ -1529,6 +1966,78 @@ mod cold_tests {
 
     /// Feed the same source to rustc and the real prescan/outline pipeline. rustc only
     /// compiles fixture libraries; none of their code is launched.
+    fn scan_macro_test_crate(table: &mut MacroTable, cfg: &CfgSet, name: &str, path: &str, source: &str, deps: &[&str]) {
+        let context = crate::source_context::Context::new(path, Default::default(), &cfg.session);
+        let scan = scan_text_mode(path, ".", name, name, 2021, cfg, source.as_bytes().to_vec().into(), &context, true).unwrap();
+        let mut mods = crate::macros::CrateMods { root: name.into(), src: path.into(), ..Default::default() };
+        mods.externs.extend(deps.iter().map(|dep| (dep.to_string(), dep.to_string())));
+        mods.mods.extend(scan.mods);
+        mods.items.extend(scan.mod_items);
+        mods.inner_macro_use.extend(scan.inner_macro_use);
+        for u in scan.uses { mods.add_use(u); }
+        for def in scan.defs { table.define(def); }
+        table.add_crate(name.into(), Arc::new(mods));
+    }
+
+    #[test]
+    fn cross_crate_macro_glob_visibility_matches_rustc() {
+        let dir = std::env::temp_dir().join(format!("relax-glob-vis-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(dir.clone());
+        let dep = r#"
+            #[macro_export] macro_rules! m { () => {} }
+            pub mod via_pub { pub use crate::*; }
+            pub mod via_priv_helper { pub use self::hidden::*; mod hidden { pub use crate::m; } }
+            pub mod via_crate { pub(crate) use crate::*; pub fn keep() { m!(); } }
+            pub mod via_priv { use crate::*; pub fn keep() { m!(); } }
+            pub mod via_pub_over_crate { pub use super::via_crate::*; }
+            pub mod via_crate_mod { pub(crate) mod inner { pub use crate::m; } pub fn keep() { inner::m!(); } }
+        "#;
+        let cfg = CfgSet::host(&Arc::new(crate::Session::default()), &[]);
+        let dep_path = dir.join("dep.rs");
+        std::fs::write(&dep_path, dep).unwrap();
+        let output = std::process::Command::new("rustc").args(["--edition=2021", "--crate-type=rlib"])
+            .arg(&dep_path).arg("--out-dir").arg(&dir).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut base = MacroTable::default();
+        scan_macro_test_crate(&mut base, &cfg, "dep", dep_path.to_str().unwrap(), dep, &[]);
+        base.seal_crate("dep");
+
+        let app = dir.join("app.rs");
+        for (module, inner, legal) in [("via_pub", false, true), ("via_priv_helper", false, true),
+            ("via_crate", false, false), ("via_priv", false, false), ("via_pub_over_crate", false, false),
+            ("via_crate_mod", true, false)] {
+            let leaf = if inner { "inner::m" } else { "m" };
+            let source = format!("use dep::{module}::*; pub fn call() {{ {leaf}!(); dep::{module}::{leaf}!(); }}");
+            std::fs::write(&app, &source).unwrap();
+            let output = std::process::Command::new("rustc").args(["--edition=2021", "--crate-type=rlib", "--emit=metadata"])
+                .arg(&app).arg("--out-dir").arg(&dir).arg("--extern").arg(format!("dep={}", dir.join("libdep.rlib").display()))
+                .output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), legal, "{module}: {errors}");
+            if !legal {
+                assert!(errors.contains(if inner { "E0433" } else { "cannot find macro `m`" }), "{module}: {errors}");
+            }
+            let mut table = base.clone();
+            scan_macro_test_crate(&mut table, &cfg, "app", app.to_str().unwrap(), &source, &["dep"]);
+            let table = Arc::new(table);
+            let scope = crate::macros::MacroScope::new(table.clone());
+            let local: Vec<String> = if inner { vec!["inner".into()] } else { vec![] };
+            let mut qualified = vec!["dep".into(), module.into()];
+            qualified.extend(local.iter().cloned());
+            for path in [&local, &qualified] {
+                assert_eq!(table.lookup("m", "app", path, "app").is_some(), legal, "{module} {path:?}: scope table");
+                assert_eq!(scope.lookup("m", "app", path, "app").is_some(), legal, "{module} {path:?}: import fallback");
+                // import_binds reports explicit imports; a macro_export in the root is a definition.
+                if !legal || module == "via_priv_helper" {
+                    assert_eq!(scope.import_binds("app", "app", path, "m"), legal, "{module} {path:?}: alias scope");
+                }
+            }
+        }
+    }
+
     fn check_glob_cycle(sources: &[(&str, &[&str], &str)], modules: &[&str]) {
         let dir = std::env::temp_dir().join(format!("relax-glob-cycle-{}-{}", std::process::id(), crate::clock::wall_ns()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1547,20 +2056,7 @@ mod cold_tests {
             assert!(output.status.success(), "rustc {name}: {}", String::from_utf8_lossy(&output.stderr));
 
             let path = path.to_string_lossy().into_owned();
-            let context = crate::source_context::Context::new(&path, Default::default(), &sess);
-            let scan = scan_text_mode(&path, ".", name, name, 2021, &cfg, source.as_bytes().to_vec().into(), &context, true).unwrap();
-            let mut mods = crate::macros::CrateMods { root: name.into(), src: path.clone(), ..Default::default() };
-            mods.externs.extend(deps.iter().map(|dep| (dep.to_string(), dep.to_string())));
-            mods.mods.extend(scan.mods);
-            mods.items.extend(scan.mod_items);
-            for u in scan.uses {
-                if let Some(bind) = &u.bind {
-                    if u.path.last() != Some(bind) { mods.renames.insert(bind.clone()); }
-                }
-                mods.uses.entry(u.module.clone()).or_default().push(u);
-            }
-            for def in scan.defs { table.define(def); }
-            table.add_crate(name.into(), Arc::new(mods));
+            scan_macro_test_crate(&mut table, &cfg, name, &path, source, deps);
             let mut toks = Vec::new();
             assert!(crate::lexer::lex(source.as_bytes(), 2021, &mut toks).is_ok());
             let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new(name, &path, name, &cfg));
@@ -1695,6 +2191,7 @@ mod cold_tests {
             mods.externs.extend(deps.into_iter().map(|dep| (dep.into(), dep.into())));
             mods.mods.extend(scan.mods);
             mods.items.extend(scan.mod_items);
+            mods.inner_macro_use.extend(scan.inner_macro_use);
             for u in scan.uses {
                 if let Some(bind) = &u.bind {
                     if u.path.last() != Some(bind) { mods.renames.insert(bind.clone()); }
@@ -1741,7 +2238,7 @@ mod cold_tests {
         let crates: Vec<_> = (0..5).map(|i| {
             let root = dir.join(format!("c{}.rs", i)).to_string_lossy().into_owned();
             std::fs::write(&root, "pub fn f() -> u32 { 1 }").unwrap();
-            PreCrate {  name: format!("c{}", i), root, edition: 2021, cfg: CfgSet::host(sess, &[]), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![] }
+            PreCrate { is_bin: false, harness: false,  name: format!("c{}", i), root, edition: 2021, cfg: CfgSet::host(sess, &[]), deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![] }
         }).collect();
         let (pool, workers) = start(sess, crates, &MacroTable::default(), None, true, Default::default());
         for ci in 0..5 {
@@ -1799,5 +2296,46 @@ mod lowered_scope_tests {
         }
     }
 
+    #[test]
+    fn inner_macro_use_is_configured_and_owned_by_the_module_body() {
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let path = "defs.rs";
+        let context = crate::source_context::Context::new(path, Default::default(), &sess);
+        let source = br#"
+            #![cfg_attr(all(), macro_use)]
+            mod enabled { #![cfg_attr(all(), macro_use)] }
+            mod disabled { #![cfg_attr(any(), macro_use)] }
+            mod removed { #![cfg(any())] #![macro_use] }
+        "#;
+        for declarations_only in [false, true] {
+            let scan = scan_text_mode(path, ".", "c::defs", "c", 2021, &cfg, source.to_vec().into(), &context, declarations_only).unwrap();
+            assert_eq!(scan.inner_macro_use, ["c::defs", "c::defs::enabled"]);
+            assert!(scan.mod_items.iter().all(|(_, item)| !item.macro_use), "inner attributes do not rewrite parent declarations");
+        }
+        let before = file_imports(path, ".", "c::defs", "c", 2021, &cfg, source, &context).unwrap();
+        let changed = String::from_utf8(source.to_vec()).unwrap().replacen("cfg_attr(all(), macro_use)", "cfg_attr(any(), macro_use)", 1);
+        let after = file_imports(path, ".", "c::defs", "c", 2021, &cfg, changed.as_bytes(), &context).unwrap();
+        assert!(!before.same_as(&after), "removing a child-owned attribute changes its import snapshot");
+        let parent = file_imports("root.rs", ".", "c", "c", 2021, &cfg, b"mod defs;", &context).unwrap();
+        assert!(parent.inner_macro_use.is_empty());
+        assert!(!parent.mod_items[0].1.macro_use);
+    }
 
+
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&PREVIOUS_FILES, std::sync::atomic::AtomicU64::new(0));
+    reset(&WORKER_IMAGES, std::sync::atomic::AtomicU64::new(0));
+    reset(&WORKER_IMAGE_BYTES, std::sync::atomic::AtomicU64::new(0));
+    reset(&WORKER_IMAGES_USED, std::sync::atomic::AtomicU64::new(0));
+    reset(&WORKER_IMAGE_BYTES_USED, std::sync::atomic::AtomicU64::new(0));
+    reset(&PHASE_NS, [const { std::sync::atomic::AtomicU64::new(0) }; 5]);
+    reset(&BY_NAME, Mutex::new(Vec::new()));
+    reset(&WAIT_NS, std::sync::atomic::AtomicU64::new(0));
+    reset(&PUBLISH_NS, std::sync::atomic::AtomicU64::new(0));
+    reset(&PARSE_NS, std::sync::atomic::AtomicU64::new(0));
 }

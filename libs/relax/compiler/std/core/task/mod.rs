@@ -6,11 +6,11 @@ use crate::sync::Arc;
 
 #[must_use]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-#[cfg_attr(not(relax_check), lang = "Poll")]
+#[lang = "Poll"]
 pub enum Poll<T> {
-    #[cfg_attr(not(relax_check), lang = "Ready")]
+    #[lang = "Ready"]
     Ready(T),
-    #[cfg_attr(not(relax_check), lang = "Pending")]
+    #[lang = "Pending"]
     Pending,
 }
 
@@ -58,6 +58,25 @@ impl<T, E> Poll<Result<T, E>> {
         match self {
             Poll::Ready(Ok(t)) => Poll::Ready(Ok(t)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(f(e))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T, E> Poll<Option<Result<T, E>>> {
+    pub fn map_ok<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<Option<Result<U, E>>> {
+        match self {
+            Poll::Ready(Some(Ok(t))) => Poll::Ready(Some(Ok(f(t)))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    pub fn map_err<U, F: FnOnce(E) -> U>(self, f: F) -> Poll<Option<Result<T, U>>> {
+        match self {
+            Poll::Ready(Some(Ok(t))) => Poll::Ready(Some(Ok(t))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(f(e)))),
+            Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -172,7 +191,7 @@ impl fmt::Debug for Waker {
 }
 
 /// The context of an asynchronous task.
-#[cfg_attr(not(relax_check), lang = "Context")]
+#[lang = "Context"]
 pub struct Context<'a> {
     waker: &'a Waker,
 }

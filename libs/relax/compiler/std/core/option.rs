@@ -4,11 +4,11 @@ use crate::ops::{Deref, DerefMut};
 use crate::result::Result::{self, Err, Ok};
 
 #[derive(Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Debug, Hash)]
-#[cfg_attr(not(relax_check), lang = "Option")]
+#[lang = "Option"]
 pub enum Option<T> {
-    #[cfg_attr(not(relax_check), lang = "None")]
+    #[lang = "None"]
     None,
-    #[cfg_attr(not(relax_check), lang = "Some")]
+    #[lang = "Some"]
     Some(T),
 }
 
@@ -139,6 +139,13 @@ impl<T> Option<T> {
         match self {
             Some(t) => f(t),
             None => default(),
+        }
+    }
+    /// rustc 1.98.0 (result_option_map_or_default): maps the value or returns the output type's default.
+    pub const fn map_or_default<U: Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Some(t) => f(t),
+            None => U::default(),
         }
     }
     pub const fn ok_or<E>(self, err: E) -> Result<T, E> {
@@ -487,6 +494,30 @@ impl<A, V: FromIterator<A>> FromIterator<Option<A>> for Option<V> {
         } else {
             Some(v)
         }
+    }
+}
+
+/// rustc iter/traits/accum.rs: the sum of the `Some` values, or `None` at the first `None`.
+impl<T, U> crate::iter::Sum<Option<U>> for Option<T>
+where
+    T: crate::iter::Sum<U>,
+{
+    fn sum<I: Iterator<Item = Option<U>>>(iter: I) -> Option<T> {
+        let mut failed = false;
+        let v: T = T::sum(OptionShunt { iter, failed: &mut failed });
+        if failed { None } else { Some(v) }
+    }
+}
+
+/// rustc iter/traits/accum.rs: the product of the `Some` values, or `None` at the first `None`.
+impl<T, U> crate::iter::Product<Option<U>> for Option<T>
+where
+    T: crate::iter::Product<U>,
+{
+    fn product<I: Iterator<Item = Option<U>>>(iter: I) -> Option<T> {
+        let mut failed = false;
+        let v: T = T::product(OptionShunt { iter, failed: &mut failed });
+        if failed { None } else { Some(v) }
     }
 }
 

@@ -44,6 +44,8 @@ pub struct TcpListener {
     sock: Socket,
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+#[derive(Debug)]
 pub struct Incoming<'a> {
     listener: &'a TcpListener,
 }
@@ -53,7 +55,7 @@ impl TcpStream {
         each_addr(addr, |a| {
             let s = Socket::new(family_of(a), sn::SOCK_STREAM)?;
             let mut buf = sn::zeroed();
-            let len = a.encode(&mut buf);
+            let len = super::addr::encode(a, &mut buf);
             s.connect(&buf, len)?;
             Ok(TcpStream { sock: s })
         })
@@ -61,17 +63,17 @@ impl TcpStream {
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         let s = Socket::new(family_of(addr), sn::SOCK_STREAM)?;
         let mut buf = sn::zeroed();
-        let len = addr.encode(&mut buf);
+        let len = super::addr::encode(addr, &mut buf);
         s.connect_timeout(&buf, len, timeout)?;
         Ok(TcpStream { sock: s })
     }
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         let (buf, _) = self.sock.name(true)?;
-        SocketAddr::decode(&buf)
+        super::addr::decode(&buf)
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         let (buf, _) = self.sock.name(false)?;
-        SocketAddr::decode(&buf)
+        super::addr::decode(&buf)
     }
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.sock.shutdown(how)
@@ -114,6 +116,89 @@ impl TcpStream {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) mod linux_ext {
+    use super::{c_int, sn};
+    use crate::{io, net};
+
+    const TCP_QUICKACK: c_int = 12;
+
+    /// Os-specific extensions for [`TcpStream`]
+    ///
+    /// [`TcpStream`]: net::TcpStream
+    pub trait TcpStreamExt: crate::sealed::Sealed {
+        /// Enable or disable `TCP_QUICKACK`.
+        ///
+        /// This flag causes Linux to eagerly send ACKs rather than delaying them.
+        /// Linux may reset this flag after further operations on the socket.
+        ///
+        /// See [`man 7 tcp`](https://man7.org/linux/man-pages/man7/tcp.7.html) and
+        /// [TCP delayed acknowledgement](https://en.wikipedia.org/wiki/TCP_delayed_acknowledgment)
+        /// for more information.
+        ///
+        /// # Examples
+        ///
+        #[cfg_attr(
+            any(target_os = "linux", target_os = "android", target_os = "cygwin"),
+            doc = "```no_run"
+        )]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "android", target_os = "cygwin")),
+            doc = "```ignore (needs linux)"
+        )]
+        /// use std::net::TcpStream;
+        /// #[cfg(target_os = "linux")]
+        /// use std::os::linux::net::TcpStreamExt;
+        /// #[cfg(target_os = "android")]
+        /// use std::os::android::net::TcpStreamExt;
+        ///
+        /// let stream = TcpStream::connect("127.0.0.1:8080")
+        ///         .expect("Couldn't connect to the server...");
+        /// stream.set_quickack(true).expect("set_quickack call failed");
+        /// ```
+        fn set_quickack(&self, quickack: bool) -> io::Result<()>;
+
+        /// Gets the value of the `TCP_QUICKACK` option on this socket.
+        ///
+        /// For more information about this option, see [`TcpStreamExt::set_quickack`].
+        ///
+        /// # Examples
+        ///
+        #[cfg_attr(
+            any(target_os = "linux", target_os = "android", target_os = "cygwin"),
+            doc = "```no_run"
+        )]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "android", target_os = "cygwin")),
+            doc = "```ignore (needs linux)"
+        )]
+        /// use std::net::TcpStream;
+        /// #[cfg(target_os = "linux")]
+        /// use std::os::linux::net::TcpStreamExt;
+        /// #[cfg(target_os = "android")]
+        /// use std::os::android::net::TcpStreamExt;
+        ///
+        /// let stream = TcpStream::connect("127.0.0.1:8080")
+        ///         .expect("Couldn't connect to the server...");
+        /// stream.set_quickack(true).expect("set_quickack call failed");
+        /// assert_eq!(stream.quickack().unwrap_or(false), true);
+        /// ```
+        fn quickack(&self) -> io::Result<bool>;
+    }
+
+    impl crate::sealed::Sealed for net::TcpStream {}
+
+    impl TcpStreamExt for net::TcpStream {
+        fn set_quickack(&self, quickack: bool) -> io::Result<()> {
+            self.sock.set_int(sn::IPPROTO_TCP, TCP_QUICKACK, quickack as c_int)
+        }
+
+        fn quickack(&self) -> io::Result<bool> {
+            Ok(self.sock.get_int(sn::IPPROTO_TCP, TCP_QUICKACK)? != 0)
+        }
+    }
+}
+
 impl Read for TcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.sock.read(buf)
@@ -128,6 +213,14 @@ impl Write for TcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.sock.write(buf)
     }
+    #[cfg(unix)]
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.sock.write_vectored(bufs)
+    }
+    #[cfg(unix)]
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -135,6 +228,14 @@ impl Write for TcpStream {
 impl Write for &TcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.sock.write(buf)
+    }
+    #[cfg(unix)]
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.sock.write_vectored(bufs)
+    }
+    #[cfg(unix)]
+    fn is_write_vectored(&self) -> bool {
+        true
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -164,7 +265,7 @@ impl TcpListener {
                 s.set_int(sn::SOL_SOCKET, sn::SO_REUSEADDR, 1)?;
             }
             let mut buf = sn::zeroed();
-            let len = a.encode(&mut buf);
+            let len = super::addr::encode(a, &mut buf);
             s.bind(&buf, len)?;
             s.listen(BACKLOG)?;
             Ok(TcpListener { sock: s })
@@ -172,14 +273,14 @@ impl TcpListener {
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         let (buf, _) = self.sock.name(false)?;
-        SocketAddr::decode(&buf)
+        super::addr::decode(&buf)
     }
     pub fn try_clone(&self) -> io::Result<TcpListener> {
         Ok(TcpListener { sock: self.sock.try_clone()? })
     }
     pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let (s, buf, _) = self.sock.accept()?;
-        Ok((TcpStream { sock: s }, SocketAddr::decode(&buf)?))
+        Ok((TcpStream { sock: s }, super::addr::decode(&buf)?))
     }
     pub fn incoming(&self) -> Incoming<'_> {
         Incoming { listener: self }
@@ -189,6 +290,16 @@ impl TcpListener {
     }
     pub fn ttl(&self) -> io::Result<u32> {
         Ok(self.sock.get_int(sn::IPPROTO_IP, sn::IP_TTL)? as u32)
+    }
+    /// rustc 1.9.0 (net2_mutators): Sets the listener's IPV6_V6ONLY socket option.
+    #[deprecated(since = "1.16.0", note = "this option can only be set before the socket is bound")]
+    pub fn set_only_v6(&self, only_v6: bool) -> io::Result<()> {
+        self.sock.set_int(sn::IPPROTO_IPV6, sn::IPV6_V6ONLY, only_v6 as c_int)
+    }
+    /// rustc 1.9.0 (net2_mutators): Returns the listener's IPV6_V6ONLY socket option.
+    #[deprecated(since = "1.16.0", note = "this option can only be set before the socket is bound")]
+    pub fn only_v6(&self) -> io::Result<bool> {
+        Ok(self.sock.get_int(sn::IPPROTO_IPV6, sn::IPV6_V6ONLY)? != 0)
     }
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         self.sock.take_error()
@@ -207,6 +318,8 @@ impl<'a> Iterator for Incoming<'a> {
         })
     }
 }
+
+impl core::iter::FusedIterator for Incoming<'_> {}
 
 impl fmt::Debug for TcpListener {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -272,6 +385,16 @@ mod os_impls {
     impl From<OwnedFd> for TcpStream {
         fn from(fd: OwnedFd) -> TcpStream {
             TcpStream { sock: Socket::from_owned(fd) }
+        }
+    }
+    impl From<TcpListener> for OwnedFd {
+        fn from(s: TcpListener) -> OwnedFd {
+            s.sock.into_owned()
+        }
+    }
+    impl From<OwnedFd> for TcpListener {
+        fn from(fd: OwnedFd) -> TcpListener {
+            TcpListener { sock: Socket::from_owned(fd) }
         }
     }
 }

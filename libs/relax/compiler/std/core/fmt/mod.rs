@@ -10,8 +10,10 @@
 mod builders;
 mod float;
 mod num;
+mod num_buffer;
 
 pub use builders::{DebugList, DebugMap, DebugSet, DebugStruct, DebugTuple};
+pub use num_buffer::{NumBuffer, NumBufferTrait};
 
 use crate::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
 use crate::marker::PhantomData;
@@ -21,6 +23,8 @@ pub type Result = crate::result::Result<(), Error>;
 /// The error type returned by formatting traits (carries no information).
 #[derive(Copy, Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Error;
+
+impl crate::error::Error for Error {}
 
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
@@ -106,7 +110,7 @@ pub mod rt {
 
     /// A type-erased argument: a pointer to the value and its formatting function.
     #[derive(Copy, Clone)]
-    #[cfg_attr(not(relax_check), lang = "format_argument")]
+    #[lang = "format_argument"]
     pub struct Argument<'a> {
         value: *const u8,
         formatter: fn(*const u8, &mut Formatter<'_>) -> Result,
@@ -115,7 +119,7 @@ pub mod rt {
 
     impl<'a> Argument<'a> {
         /// `f` must be the formatting fn of `T`; the value is passed back to it as `&T`.
-        pub fn new<T>(x: &'a T, f: fn(&T, &mut Formatter<'_>) -> Result) -> Argument<'a> {
+        pub const fn new<T>(x: &'a T, f: fn(&T, &mut Formatter<'_>) -> Result) -> Argument<'a> {
             Argument {
                 value: x as *const T as *const u8,
                 formatter: unsafe {
@@ -166,7 +170,7 @@ pub mod rt {
 
 /// A precompiled format string and its arguments.
 #[derive(Copy, Clone)]
-#[cfg_attr(not(relax_check), lang = "format_arguments")]
+#[lang = "format_arguments"]
 pub struct Arguments<'a> {
     pieces: &'a [&'static str],
     /// None = every argument formatted with the default spec, in order
@@ -503,10 +507,6 @@ impl<'a> Formatter<'a> {
         self.buf.write_str(data)
     }
 
-    pub fn write_char(&mut self, c: char) -> Result {
-        self.buf.write_char(c)
-    }
-
     pub fn write_fmt(&mut self, fmt: Arguments<'_>) -> Result {
         if let Some(s) = fmt.as_str() {
             self.buf.write_str(s)
@@ -543,6 +543,13 @@ impl<'a> Formatter<'a> {
     }
     pub fn sign_aware_zero_pad(&self) -> bool {
         self.flags & rt::FLAG_ZERO_PAD != 0
+    }
+    /// library/core/src/fmt/mod.rs: the six flags in their pre-1.87 positions (sign plus 1, sign
+    /// minus 2, alternate 4, zero pad 8, debug lower hex 16, debug upper hex 32), which are the
+    /// positions the flags have here.
+    #[deprecated(since = "1.24.0", note = "use the `sign_plus`, `sign_minus`, `alternate`, or `sign_aware_zero_pad` methods instead")]
+    pub fn flags(&self) -> u32 {
+        self.flags & 0x3F
     }
     pub(crate) fn debug_lower_hex(&self) -> bool {
         self.flags & rt::FLAG_DEBUG_LOWER_HEX != 0
@@ -642,6 +649,26 @@ pub trait LowerExp: crate::marker::PointeeSized {
 }
 pub trait UpperExp: crate::marker::PointeeSized {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result;
+}
+
+/// A value whose Debug and Display call `f` with the formatter (real core's `fmt::from_fn`).
+pub fn from_fn<F: Fn(&mut Formatter<'_>) -> Result>(f: F) -> FromFn<F> {
+    FromFn(f)
+}
+
+/// What `from_fn` returns. As in real core: no bound on the struct, Debug and Display only.
+pub struct FromFn<F>(F);
+
+impl<F: Fn(&mut Formatter<'_>) -> Result> Debug for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        (self.0)(f)
+    }
+}
+
+impl<F: Fn(&mut Formatter<'_>) -> Result> Display for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        (self.0)(f)
+    }
 }
 
 // References forward to the referent.
@@ -778,13 +805,11 @@ impl Debug for () {
     }
 }
 
-#[cfg(not(relax_check))]
 impl Debug for ! {
     fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
         *self
     }
 }
-#[cfg(not(relax_check))]
 impl Display for ! {
     fn fmt(&self, _f: &mut Formatter<'_>) -> Result {
         *self

@@ -4,6 +4,11 @@
 #[path = "../../../../../libs/math/src/deterministic.rs"]
 #[allow(dead_code)]
 mod det;
+#[path = "../../../../../libs/math/src/deterministic_f64.rs"]
+#[allow(dead_code)]
+mod deterministic_f64;
+mod makepad_kernels;
+use makepad_kernels::*;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -825,7 +830,7 @@ fn f32_simd() -> u64 {
     h
 }
 
-/// Vec of 64..160-byte structs copied/moved through Option and pushed (the leap MirrorEntry pattern)
+/// Vec of 64..160-byte structs copied/moved through Option and pushed (a game's MirrorEntry pattern)
 #[derive(Clone)]
 struct Entry {
     id: u64,
@@ -980,13 +985,66 @@ fn match_tokens() -> u64 {
     h ^ ntok
 }
 
-fn main() {
-    let only: Vec<String> = std::env::args().skip(1).collect();
-    if only.iter().any(|o| o == "shape_dump") {
-        shape_dump();
-        return;
+fn median(samples: &[f64]) -> f64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let m = sorted.len() / 2;
+    if sorted.len() % 2 == 0 {
+        (sorted[m - 1] + sorted[m]) * 0.5
+    } else {
+        sorted[m]
     }
-    let all: [(&str, fn() -> u64); 30] = [
+}
+
+fn curve(name: &str, kernel: fn() -> u64, iters: usize) {
+    let mut times = Vec::with_capacity(iters);
+    let mut checksum = None;
+    for _ in 0..iters {
+        let start = std::time::Instant::now();
+        let value = black_box(kernel());
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        if let Some(expected) = checksum {
+            assert_eq!(value, expected, "unstable checksum in {}", name);
+        }
+        checksum = Some(value);
+    }
+    let steady = median(&times[iters.saturating_sub(10)..]);
+    let window = iters.min(3);
+    let calls = times.windows(window).position(|w| median(w) <= 1.25 * steady).map(|i| i + window);
+    // Zero calls denotes a curve that never met the criterion.
+    let elapsed: f64 = calls.map_or(0.0, |n| times[..n].iter().sum());
+    let hitch = times[1..].iter().copied().fold(0.0_f64, f64::max);
+    let first = times[0];
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let percentile = |p: usize| times[(iters * p).div_ceil(100) - 1];
+    println!(
+        "CURVE {} {:.6} {} {:.6} {:.6} {:.6} {:.6} {:.6} {}",
+        name, first, calls.unwrap_or(0), elapsed, steady, percentile(95), percentile(99), hitch, checksum.unwrap()
+    );
+}
+
+fn main() {
+    let mut names = Vec::new();
+    let (mut list, mut legacy, mut warmup) = (false, false, false);
+    let mut iters = 60usize;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--only-legacy" => legacy = true,
+            "--warmup-curve" => warmup = true,
+            "--iters" => {
+                iters = args.next().expect("--iters needs a count").parse().expect("invalid --iters");
+                assert!(iters > 0, "--iters must be positive");
+            }
+            "shape_dump" => {
+                shape_dump();
+                return;
+            }
+            _ => names.push(arg),
+        }
+    }
+    let all: [(&str, fn() -> u64); 36] = [
         ("det_trig", det_trig),
         ("det_explog", det_explog),
         ("hash_bytes", hash_bytes),
@@ -1017,10 +1075,30 @@ fn main() {
         ("f32_simd", f32_simd),
         ("struct_copy", struct_copy),
         ("match_tokens", match_tokens),
+        ("sparse_lu_newton", sparse_lu_newton),
+        ("sdf_dual_contour", sdf_dual_contour),
+        ("audio_dsp_synth", audio_dsp_synth),
+        ("ui_draw_batch", ui_draw_batch),
+        ("crdt_log_fold", crdt_log_fold),
+        ("json_ast_walk", json_ast_walk),
     ];
-    for (n, f) in all.iter() {
-        if only.is_empty() || only.iter().any(|o| o == n) {
-            measure_k(n, *f);
+    let kernels = if legacy { &all[..30] } else { &all[..] };
+    for name in &names {
+        assert!(kernels.iter().any(|(n, _)| *n == name.as_str()), "unknown or excluded kernel: {}", name);
+    }
+    let representative = ["f32_simd", "match_tokens", "shape", "sparse_lu_newton", "sdf_dual_contour", "ui_draw_batch"];
+    for &(n, f) in kernels {
+        if !names.is_empty() && !names.iter().any(|s| s == n) {
+            continue;
+        }
+        if list {
+            println!("{}", n);
+        } else if warmup {
+            if !names.is_empty() || representative.contains(&n) {
+                curve(n, f, iters);
+            }
+        } else {
+            measure_k(n, f);
         }
     }
 }

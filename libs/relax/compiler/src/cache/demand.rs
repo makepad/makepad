@@ -7,7 +7,31 @@ use crate::image::{Reader, Writer};
 use crate::lexer::Tok;
 use std::sync::Arc;
 
-pub(super) struct Images {
+/// The stores one parallel job's crates read, each opened once: every crate's part names the same
+/// run store, and opening one copies its index.
+pub(super) struct OpenStores(relax_session::sync::Mutex<HashMap<String, Arc<Store>>>);
+
+impl OpenStores {
+    pub(super) fn new() -> Self {
+        Self(relax_session::sync::Mutex::new(HashMap::new()))
+    }
+
+    /// The store `name` under `dir` with `key`'s place in its index. A key it lacks may have been
+    /// committed since it was opened: only then is it opened again.
+    fn find(&self, dir: &std::path::Path, name: &str, key: u128) -> Option<(Arc<Store>, usize)> {
+        let at = |st: &Store| st.index.binary_search_by_key(&key, |e| e.key).ok();
+        let mut stores = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = stores.get(name) {
+            if let Some(i) = at(st) { return Some((st.clone(), i)); }
+        }
+        let st = Arc::new(Store::open(&dir.join(name))?);
+        stores.insert(name.to_owned(), st.clone());
+        let i = at(&st)?;
+        Some((st, i))
+    }
+}
+
+pub(super) struct Images<'a> {
     name: String,
     path: PathBuf,
     store: Arc<Store>,
@@ -17,16 +41,16 @@ pub(super) struct Images {
     /// per file image key: the store and entry holding it (the crate store's own, or the run
     /// store its reference names, mapped here: never the process's zone-scoped front mappings)
     main: HashMap<u128, Option<(Arc<Store>, usize)>>,
-    runs: HashMap<String, Option<Arc<Store>>>,
+    runs: &'a OpenStores,
     reused_src: usize,
     written: usize,
 }
 
-impl Images {
-    pub(super) fn open(dir: &std::path::Path, name: String) -> Option<Self> {
+impl<'a> Images<'a> {
+    pub(super) fn open(dir: &std::path::Path, name: String, runs: &'a OpenStores) -> Option<Self> {
         let path = dir.join(&name);
         Some(Self { name, store: Arc::new(Store::open(&path)?), path,
-            pending: Vec::new(), keys: HashSet::new(), definitions: HashMap::new(), main: HashMap::new(), runs: HashMap::new(), reused_src: 0, written: 0 })
+            pending: Vec::new(), keys: HashSet::new(), definitions: HashMap::new(), main: HashMap::new(), runs, reused_src: 0, written: 0 })
     }
 
     fn add(&mut self, key: u128, image: Writer<'_>) {
@@ -42,16 +66,13 @@ impl Images {
     /// names; checksummed.
     fn file_image(&mut self, key: u128) -> Option<(Arc<Store>, usize)> {
         let ix = self.store.index.binary_search_by_key(&key, |e| e.key).ok()?;
-        let (kind, b) = self.store.get_at(ix, key)?;
+        let (kind, b) = self.store.get_mapped_at(ix, key)?;
         let (st, i) = match kind {
             KIND_FRONT => (self.store.clone(), ix),
             KIND_FRONT_REF => {
                 let (name, k) = front_run::decode_ref(b)?;
                 if !crate::store::name_ours(name) { return None; }
-                let dir = self.path.parent()?.to_path_buf();
-                let st = self.runs.entry(name.to_string()).or_insert_with(|| Store::open(&dir.join(name)).map(Arc::new)).clone()?;
-                let i = st.index.binary_search_by_key(&k, |e| e.key).ok()?;
-                (st, i)
+                self.runs.find(self.path.parent()?, name, k)?
             }
             _ => return None,
         };
@@ -67,38 +88,45 @@ impl Images {
     }
 }
 
-impl DemandWriter for Images {
+impl DemandWriter for Images<'_> {
     fn store_name(&self) -> &str { &self.name }
 
     fn surface(&mut self, path: &str, hash: u128, src: &[u8], toks: &[Tok]) -> Option<(DemandSlice, DemandSlice)> {
         // The source is the file's own image's (a crate store reference to it, front_run.rs)
-        // when that holds the same bytes; the scan's tokens are always stored here: a file image
-        // keeps its tokens packed (PackedToks), the planner reads plain `Tok` slices.
+        // when that holds the same bytes. Demand-specific sections are decoded only while
+        // replanning; the main file image stays mappable by normal warm loads.
         let main = Cache::front_key(path, hash);
         if !self.main.contains_key(&main) {
             let found = self.file_image(main);
             self.main.insert(main, found);
         }
-        let same_src = self.main[&main].as_ref().is_some_and(|(st, i)| {
-            let Some((_, b)) = st.get_at(*i, st.index[*i].key) else { return false };
-            // SAFETY: only read here, while `st` (held in self.main) keeps the mapping
+        let matches = self.main[&main].as_ref().and_then(|(st, i)| {
+            let (_, b) = st.get_mapped_at(*i, st.index[*i].key)?;
+            // SAFETY: the readers are dropped here. self.main owns the verified mapping.
             let b: &'static [u8] = unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) };
-            Reader::new(b).and_then(|r| r.slice::<u8>(0, 1)).is_some_and(|s| s.starts_with(src))
+            let r = Reader::new(b)?;
+            let source = r.slice::<u8>(0, 1)?.starts_with(src);
+            let tokens = r.slice::<u32>(1, 2).and_then(crate::packed::PackedToks::mapped)
+                .is_some_and(|packed| packed.len() >= toks.len() && packed.iter().take(toks.len()).eq(toks.iter().copied()));
+            Some((source, tokens))
         });
+        let (same_src, same_toks) = matches.unwrap_or_default();
         let src_hash = crate::crate_image::file_hash("", src);
         let toks_hash = crate::crate_image::demand_token_hash(toks);
         let mut key = Sip128::new();
-        key.str("demand-front-surface-v2"); key.str(path); key.u128(hash);
+        key.str("demand-front-surface-v4"); key.str(&crate::dirs::anchored(path)); key.u128(hash);
+        // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
+        key.u128(crate::dirs::anchors_key());
         key.u128(src_hash); key.u128(toks_hash);
-        key.u8(same_src as u8);
+        key.u8(same_src as u8); key.u8(same_toks as u8);
         let key = key.finish128();
-        let mut part = Writer::default();
-        part.add(1, if same_src { &[] } else { src });
-        part.add(2, toks);
-        self.add(key, part);
+        if !same_src || !same_toks {
+            self.add(key, crate::crate_image::demand_surface_image(
+                if same_src { &[] } else { src }, if same_toks { &[] } else { toks }));
+        }
         if same_src { self.reused_src += src.len(); }
         Some((DemandSlice { image: if same_src { main } else { key }, start: 0, len: src.len(), hash: src_hash },
-            DemandSlice { image: key, start: 0, len: toks.len(), hash: toks_hash }))
+            DemandSlice { image: if same_toks { main } else { key }, start: 0, len: toks.len(), hash: toks_hash }))
     }
 
     fn definition(&mut self, def: &crate::macros::MacroDef) -> Option<(u128, usize)> {
@@ -117,29 +145,72 @@ impl DemandWriter for Images {
     }
 }
 
-/// Each part reader owns its mappings/memo. A retained part names the original
-/// store, not the edited graph's new fingerprint. Missing/pruned images invalidate
-/// that part; stale parts can still be read solely for boundary comparison.
-#[derive(Default)]
-pub(super) struct ReadImages {
-    stores: HashMap<String, Arc<Store>>,
+/// Each part reader owns its memo. A retained part names the original store, not the
+/// edited graph's new fingerprint. Missing/pruned images invalidate that part; stale parts
+/// can still be read solely for boundary comparison.
+pub(super) struct ReadImages<'a> {
+    stores: &'a OpenStores,
     images: HashMap<(String, u128), &'static [u8]>,
 }
-impl ReadImages {
+impl<'a> ReadImages<'a> {
+    pub(super) fn new(stores: &'a OpenStores) -> Self {
+        Self { stores, images: HashMap::new() }
+    }
+
     pub(super) fn get(&mut self, dir: &std::path::Path, name: &str, key: u128) -> Option<&'static [u8]> {
         let id = (name.to_owned(), key);
         if let Some(bytes) = self.images.get(&id) { return Some(*bytes); }
         // The encoded name is a basename, never a path supplied to the filesystem.
         if !name.ends_with(".rcs") || std::path::Path::new(name).components().count() != 1
             || !matches!(std::path::Path::new(name).components().next(), Some(std::path::Component::Normal(_))) { return None; }
-        if !self.stores.contains_key(name) {
-            self.stores.insert(name.to_owned(), Arc::new(Store::open(&dir.join(name))?));
-        }
-        let store = self.stores.get(name)?;
-        let ix = store.index.binary_search_by_key(&key, |e| e.key).ok()?;
+        let (store, ix) = self.stores.find(dir, name, key)?;
         // Do not expose unchecked native token discriminants to a planning worker.
-        let bytes = checked_front_entry(store, ix, key)?;
+        let bytes = checked_front_entry(&store, ix, key)?;
         self.images.insert(id, bytes);
         Some(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One open for a whole job, however many crates ask; a key committed after that open is found.
+    #[test]
+    fn a_store_is_opened_once_and_again_for_a_newer_key() {
+        let dir = std::env::temp_dir().join(format!("relax-open-stores-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "front_run-0123456789abcdef.rcs";
+        let put = |key: u128| crate::store::append(&dir.join(name), vec![NewEntry { key, kind: KIND_FRONT, payload: vec![key as u8; 16] }], false).unwrap();
+        put(1);
+        let stores = OpenStores::new();
+        let (a, _) = stores.find(&dir, name, 1).unwrap();
+        let (b, _) = stores.find(&dir, name, 1).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(stores.find(&dir, name, 2).is_none());
+        put(2);
+        let (c, i) = stores.find(&dir, name, 2).unwrap();
+        assert_eq!(c.get_mapped_at(i, 2).unwrap().1, [2u8; 16]);
+        let path = "src/lib.rs";
+        let src = b"abc def";
+        let toks = [crate::lexer::Tok { kind: crate::lexer::T::Ident, lo: 0, hi: 3 },
+            crate::lexer::Tok { kind: crate::lexer::T::Ident, lo: 4, hi: 7 }];
+        let packed = crate::packed::PackedToks::encode(&toks);
+        let mut main = Writer::default();
+        main.add(1, src);
+        main.add(2, packed.words());
+        let hash = crate::crate_image::file_hash(path, src);
+        let key = Cache::front_key(path, hash);
+        crate::store::append(&dir.join(name), vec![NewEntry { key, kind: KIND_FRONT, payload: main.finish() }], false).unwrap();
+        let mut images = Images::open(&dir, name.into(), &stores).unwrap();
+        let (source, tokens) = images.surface(path, hash, src, &toks[..1]).unwrap();
+        assert_eq!((source.image, tokens.image), (key, key));
+        assert!(images.pending.is_empty(), "both prefixes live in the main image");
+        let (source, tokens) = images.surface(path, hash, src, &toks[1..]).unwrap();
+        assert_eq!(source.image, key);
+        assert_ne!(tokens.image, key, "different tokens use the delta image");
+        drop(images);
+        drop((a, b, c, stores));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

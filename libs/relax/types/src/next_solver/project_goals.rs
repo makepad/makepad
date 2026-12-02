@@ -92,7 +92,8 @@ impl EvalCtxt<'_, '_> {
                 }
                 return self.instantiate_normalizes_to_term(env, p, self.rigid_alias_term(&p.alias));
             }
-            self.delegate.errors.delayed_bug(self.delegate.cause, "missing associated item definition".into());
+            // (rustc: `delay_bug("missing item")`, with no span: one per session, whoever hits it first)
+            self.delegate.errors.delayed_bug(Default::default(), "missing associated item definition".into());
             return self.instantiate_normalizes_to_error(env, p);
         }
         let target = if self.solver.prog.def(item).parent == trait_def { args.clone() } else {
@@ -150,6 +151,7 @@ impl crate::infer::InferCtxt<'_> {
     /// rustc_ty_utils/src/ty.rs:348-400: only a normalized dyn/slice/str
     /// structural tail guarantees unsizedness; ambiguity is intentionally ignored.
     fn impl_self_is_guaranteed_unsized(&self, prog: &crate::program::Program, imp: DefId) -> bool {
+        let _scratch = self.tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::for_item(self.tcx, prog, crate::tcx::TypingMode::non_body_analysis(), imp);
 
         let env = self.tcx.param_env_id(prog, imp);

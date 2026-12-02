@@ -27,10 +27,10 @@ pub trait Visitor<'a>: Sized {
 
 pub fn walk_block<'a, V: Visitor<'a>>(v: &mut V, b: BlockId) {
     let ast = v.ast();
-    let blk = *ast.block(b);
-    v.enter_attrs(blk.attrs);
+    let attrs = ast.block_attrs(b);
+    v.enter_attrs(attrs);
     for s in ast.stmts(b) { v.stmt(s, b); }
-    v.leave_attrs(blk.attrs);
+    v.leave_attrs(attrs);
 }
 
 pub fn walk_stmt<'a, V: Visitor<'a>>(v: &mut V, s: &Stmt) {
@@ -38,13 +38,13 @@ pub fn walk_stmt<'a, V: Visitor<'a>>(v: &mut V, s: &Stmt) {
     match *s {
         Stmt::Let(r) => {
             let l = *ast.row(r);
-            v.enter_attrs(l.attrs);
-            if let Some(x) = l.init { v.expr(x); }
+            v.enter_attrs(l.attrs());
+            if let Some(x) = l.init.get() { v.expr(x); }
             v.pat(l.pat);
-            if let Some(e) = l.else_ { v.block(e); }
-            v.leave_attrs(l.attrs);
+            if let Some(e) = l.else_.get() { v.block(e); }
+            v.leave_attrs(l.attrs());
         }
-        Stmt::Expr(e, _) => {
+        Stmt::Expr(_, e) => {
             let attrs = ast.stmt_attrs(e);
             v.enter_attrs(attrs);
             v.expr(e);
@@ -52,9 +52,9 @@ pub fn walk_stmt<'a, V: Visitor<'a>>(v: &mut V, s: &Stmt) {
         }
         Stmt::Attrs(r) => {
             let a = *ast.row(r);
-            v.enter_attrs(a.attrs);
+            v.enter_attrs(a.attrs());
             v.expr(a.expr);
-            v.leave_attrs(a.attrs);
+            v.leave_attrs(a.attrs());
         }
         Stmt::Item(_) | Stmt::Empty => {}
     }
@@ -63,7 +63,7 @@ pub fn walk_stmt<'a, V: Visitor<'a>>(v: &mut V, s: &Stmt) {
 pub fn walk_arm<'a, V: Visitor<'a>>(v: &mut V, a: &Arm) {
     v.enter_attrs(a.attrs);
     v.pat(a.pat);
-    if let Some(g) = a.guard { v.expr(g); }
+    if let Some(g) = a.guard.get() { v.expr(g); }
     v.expr(a.body);
     v.leave_attrs(a.attrs);
 }
@@ -92,7 +92,7 @@ pub fn walk_expr<'a, V: Visitor<'a>>(v: &mut V, e: ExprId) {
             v.expr(recv);
             walk_exprs(v, ast.row(row).args);
         }
-        ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => v.block(b),
+        ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => v.block(b),
         ExprKind::If(c, then, els) => {
             v.expr(c);
             v.block(then);
@@ -130,10 +130,10 @@ pub fn walk_expr<'a, V: Visitor<'a>>(v: &mut V, e: ExprId) {
         ExprKind::Tuple(xs) | ExprKind::Array(xs) => walk_exprs(v, xs),
         ExprKind::Struct(row) => {
             let s = *ast.row(row);
-            for f in ast.list(s.fields) {
-                v.enter_attrs(f.attrs);
+            for f in ast.list(s.fields()) {
+                v.enter_attrs(f.attrs());
                 v.expr(f.expr);
-                v.leave_attrs(f.attrs);
+                v.leave_attrs(f.attrs());
             }
             if let Some(x) = s.base.get() { v.expr(x); }
         }
@@ -146,8 +146,8 @@ pub fn walk_expr<'a, V: Visitor<'a>>(v: &mut V, e: ExprId) {
             if m.args == NO_MAC_ARGS { return; }
             let args = *ast.mac_arg(m.args);
             walk_exprs(v, args.exprs);
-            if let Some(p) = args.pat { v.pat(p); }
-            if let Some(g) = args.guard { v.expr(g); }
+            if let Some(p) = args.pat.get() { v.pat(p); }
+            if let Some(g) = args.guard.get() { v.expr(g); }
         }
     }
 }
@@ -156,18 +156,19 @@ pub fn walk_pat<'a, V: Visitor<'a>>(v: &mut V, p: PatId) {
     let ast = v.ast();
     match *ast.pat(p) {
         Pat::Wild | Pat::Rest | Pat::Path(_) | Pat::Mac(_) => {}
-        Pat::Ident { sub, .. } => if let Some(s) = sub { v.pat(s) },
+        Pat::Ident { sub, .. } => if let Some(s) = sub.get() { v.pat(s) },
         Pat::Lit(e) => v.expr(e),
         Pat::Range(a, b, _) => {
-            if let Some(x) = a { v.expr(x); }
-            if let Some(x) = b { v.expr(x); }
+            if let Some(x) = a.get() { v.expr(x); }
+            if let Some(x) = b.get() { v.expr(x); }
         }
-        Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for &x in ast.list(ps) { v.pat(x); },
-        Pat::Struct(_, fs, _) => {
-            for f in ast.list(fs) {
-                v.enter_attrs(f.attrs);
+        Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { v.pat(x); },
+        Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for &x in ast.list(ps) { v.pat(x); },
+        Pat::Struct(r) => {
+            for f in ast.list(ast.row(r).fields()) {
+                v.enter_attrs(f.attrs());
                 v.pat(f.pat);
-                v.leave_attrs(f.attrs);
+                v.leave_attrs(f.attrs());
             }
         }
         Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => v.pat(x),

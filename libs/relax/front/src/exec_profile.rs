@@ -1,4 +1,4 @@
-//! File demand census under MAKEPAD_RUN_PROFILE. This measures compilation for a call,
+//! File demand census under RELAX_PROFILE. This measures compilation for a call,
 //! not instruction coverage: inlining and calls to already-installed ahead code
 //! do not enter the lazy stub. Body queries keep those files out of the strict
 //! declaration-only bucket. All state is diagnostic; no load decisions use it.
@@ -110,4 +110,13 @@ pub fn report(first_present: bool) {
         let t = totals[i];
         let _ = writeln!(out, "exec-summary: at={at} group={name} files={} parse_cpu_ns={} lower_cpu_ns={} present_seen={} metric=compile-for-call", t[0], t[1], t[2], u8::from(PRESENT.load(Ordering::Acquire)));
     }
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&PRESENT, AtomicBool::new(false));
+    reset(&REPORTED_PRESENT, AtomicBool::new(false));
+    reset(&REPORTED_EXIT, AtomicBool::new(false));
+    reset(&FILES, Mutex::new(BTreeMap::new()));
 }

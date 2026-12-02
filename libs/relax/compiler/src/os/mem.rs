@@ -13,7 +13,7 @@
 include!("../rt_abi.rs");
 pub use imp::*;
 
-/// no-codegen mode (MAKEPAD_RUN_NO_CODEGEN): reservations get no executable view, and any code
+/// no-codegen mode (RELAX_NO_CODEGEN): reservations get no executable view, and any code
 /// write is an error naming its caller -- the process must run without machine code of its own.
 static NO_CODEGEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -21,7 +21,7 @@ pub fn set_no_codegen() {
     NO_CODEGEN.store(true, std::sync::atomic::Ordering::Release);
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub fn no_codegen() -> bool {
     NO_CODEGEN.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -29,9 +29,11 @@ pub fn no_codegen() -> bool {
 /// The process's executable memory that no loaded image backs (macOS): (start, size, prot) per
 /// region. No-codegen mode checks it is empty when the process ends -- generated code anywhere
 /// in the process (the JIT, a kernel compiler, a library) shows up here.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub fn anonymous_exec_regions() -> Vec<(u64, u64, i32)> {
-    #[repr(C)]
+    // `vm_region_basic_info_64` as the SDK declares it, under `#pragma pack(4)`: 36 bytes, so
+    // `count` is exactly `VM_REGION_BASIC_INFO_COUNT_64` (9).
+    #[repr(C, packed(4))]
     #[derive(Default)]
     struct BasicInfo64 {
         protection: i32,
@@ -43,17 +45,10 @@ pub fn anonymous_exec_regions() -> Vec<(u64, u64, i32)> {
         behavior: i32,
         user_wired_count: u16,
     }
-    #[repr(C)]
-    struct DlInfo {
-        fname: *const std::ffi::c_char,
-        fbase: *mut u8,
-        sname: *const std::ffi::c_char,
-        saddr: *mut u8,
-    }
+    use super::proc::{dladdr, DlInfo};
     extern "C" {
         fn mach_task_self() -> u32;
-        fn mach_vm_region(task: u32, addr: *mut u64, size: *mut u64, flavor: i32, info: *mut BasicInfo64, count: *mut u32, object: *mut u32) -> i32;
-        fn dladdr(addr: *const u8, info: *mut DlInfo) -> i32;
+        fn mach_vm_region(task: u32, addr: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object: *mut u32) -> i32;
     }
     const VM_REGION_BASIC_INFO_64: i32 = 9;
     const VM_PROT_EXECUTE: i32 = 4;
@@ -65,11 +60,11 @@ pub fn anonymous_exec_regions() -> Vec<(u64, u64, i32)> {
             let mut info = BasicInfo64::default();
             let mut count = (std::mem::size_of::<BasicInfo64>() / 4) as u32;
             let mut object = 0u32;
-            if mach_vm_region(mach_task_self(), &mut addr, &mut size, VM_REGION_BASIC_INFO_64, &mut info, &mut count, &mut object) != 0 {
+            if mach_vm_region(mach_task_self(), &mut addr, &mut size, VM_REGION_BASIC_INFO_64, (&mut info as *mut BasicInfo64).cast::<i32>(), &mut count, &mut object) != 0 {
                 break;
             }
             if info.protection & VM_PROT_EXECUTE != 0 {
-                let mut d = DlInfo { fname: std::ptr::null(), fbase: std::ptr::null_mut(), sname: std::ptr::null(), saddr: std::ptr::null_mut() };
+                let mut d = DlInfo::default();
                 // an image's text (or the shared cache) is backed; anything else is generated
                 if dladdr(addr as *const u8, &mut d) == 0 || d.fname.is_null() {
                     out.push((addr, size, info.protection));
@@ -83,9 +78,9 @@ pub fn anonymous_exec_regions() -> Vec<(u64, u64, i32)> {
 
 #[track_caller]
 #[cold]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 fn refuse_code(what: &str, addr: u64, len: usize) -> ! {
-    panic!("makepad run: no-codegen mode: {} of {} bytes at {:#x} (machine code is not allowed in this mode)", what, len, addr)
+    panic!("relax run: no-codegen mode: {} of {} bytes at {:#x} (machine code is not allowed in this mode)", what, len, addr)
 }
 
 /// Replaces the 8 code bytes at `addr` (8-aligned) with one atomic store: a thread executing
@@ -104,6 +99,104 @@ pub unsafe fn patch_code_u32(addr: u64, w: u32) {
     fill_code(addr, 4, |b| (*(b.as_mut_ptr() as *const std::sync::atomic::AtomicU32)).store(w, std::sync::atomic::Ordering::Release));
 }
 
+/// The steps of a trap fill (invalid.rs) for the code pages it overwrites dead code in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transit {
+    /// out of every thread's reach while the fill is written: inaccessible where code is written
+    /// through a read-write alias; read-write without execute where code has one view (the fill
+    /// writes the pages themselves). A fetch or a read faults and waits (jit.rs `transit_retry`).
+    Out,
+    /// readable, not executable: the instruction cache is told of the fill (arm64's cache
+    /// maintenance by address needs the address readable)
+    Read,
+    /// executable again, as the reservation made them
+    Back,
+}
+
+/// Sets code pages [addr, addr + len) (whole pages) to a step of a trap fill (`Transit`). A
+/// failure is fatal: the dead code would stay runnable, or live code out of reach.
+pub fn code_transit(addr: u64, len: usize, step: Transit) {
+    if no_codegen() {
+        return;
+    }
+    let single = single_code_view(addr);
+    #[cfg(unix)]
+    let ok = {
+        const PROT_READ: i32 = 1;
+        match step {
+            Transit::Out => unsafe { unix::mprotect(addr as *mut u8, len, if single { unix::PROT_RW } else { 0 }) == 0 },
+            Transit::Read => unsafe { unix::mprotect(addr as *mut u8, len, if single { unix::PROT_RW } else { PROT_READ }) == 0 },
+            Transit::Back => code_held(addr, len, false),
+        }
+    };
+    #[cfg(windows)]
+    let ok = {
+        use crate::os::win32::*;
+        let prot = match (step, single) {
+            (Transit::Out, false) => PAGE_NOACCESS,
+            (Transit::Read, false) => PAGE_READONLY,
+            (Transit::Out | Transit::Read, true) => PAGE_READWRITE,
+            (Transit::Back, false) => PAGE_EXECUTE_READ,
+            (Transit::Back, true) => PAGE_EXECUTE_READWRITE,
+        };
+        let mut old = 0u32;
+        unsafe { VirtualProtect(addr as *mut u8, len, prot, &mut old) != 0 }
+    };
+    if !ok {
+        eprintln!("relax run: code pages at {:#x} ({} bytes) could not be set to {:?} for a trap fill", addr, len, step);
+        std::process::abort();
+    }
+}
+
+/// The code [addr, addr + len) of a run that ended: nothing can execute it any more, while whatever
+/// still reads it (a thunk's word, a disassembly) can, and a compile still in flight can finish
+/// writing (through the RW alias, which stays). The whole range goes at once, also what no code was
+/// placed in yet. Where code has one read-write-execute view (RELAX_WX=0, the perf map) it
+/// turns read-write. A failure is fatal: the old run would go on.
+pub fn end_code(addr: u64, len: usize) {
+    if no_codegen() {
+        return;
+    }
+    #[cfg(unix)]
+    let ok = {
+        const PROT_READ: i32 = 1;
+        unsafe { unix::mprotect(addr as *mut u8, len, if single_code_view(addr) { unix::PROT_RW } else { PROT_READ }) == 0 }
+    };
+    #[cfg(windows)]
+    let ok = end_code_committed(addr, len);
+    if !ok {
+        eprintln!("relax run: the code of an ended run at {:#x} ({} bytes) could not be made non-executable", addr, len);
+        std::process::abort();
+    }
+}
+
+/// Code memory [addr, addr + len) (whole pages) held back -- inaccessible, a fetch there faults --
+/// or given back as its reservation made it (executable; read-write too where code has one
+/// view). A table that grows into its reservation keeps the part it has not written held
+/// (sandbox.rs: zero bytes are no trap on x86). False: the protection did not change.
+#[cfg(unix)]
+pub fn code_held(addr: u64, len: usize, held: bool) -> bool {
+    const PROT_RX: i32 = 5;
+    const PROT_RWX: i32 = 7;
+    let prot = if held { 0 } else if single_code_view(addr) { PROT_RWX } else { PROT_RX };
+    unsafe { unix::mprotect(addr as *mut u8, len, prot) == 0 }
+}
+
+/// Writes held code (`code_held`) and only then lets it run: [addr, addr + len) is readable (and
+/// writable where code has one view) while `fill` writes it and the instruction cache is told,
+/// then executable. No thread can run the range before it holds what `fill` wrote.
+#[cfg(unix)]
+pub unsafe fn code_unhold_filled(addr: u64, len: usize, fill: impl FnOnce(&mut [u8])) -> bool {
+    const PROT_R: i32 = 1;
+    const PROT_RW: i32 = 3;
+    let prot = if single_code_view(addr) { PROT_RW } else { PROT_R };
+    if unix::mprotect(addr as *mut u8, len, prot) != 0 {
+        return false;
+    }
+    fill_code(addr, len, fill);
+    code_held(addr, len, false)
+}
+
 /// The OS page size (mprotect's granularity): 4 KB on x86-64, 16 KB on Apple arm64.
 pub fn page_size() -> u64 {
     static PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -116,11 +209,11 @@ pub fn page_size() -> u64 {
         extern "C" {
             fn sysconf(name: i32) -> i64;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         const SC_PAGESIZE: i32 = 29;
         #[cfg(target_os = "android")]
         const SC_PAGESIZE: i32 = 0x27;
-        #[cfg(not(any(target_os = "macos", target_os = "android")))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
         const SC_PAGESIZE: i32 = 30;
         let v = unsafe { sysconf(SC_PAGESIZE) };
         if v > 0 { v as u64 } else { 4096 }
@@ -146,7 +239,7 @@ pub fn invalidate_code(addr: u64, len: usize) {
         unsafe { crate::os::win32::VirtualProtect(addr as *mut u8, len, crate::os::win32::PAGE_NOACCESS, &mut old) != 0 }
     };
     if !ok {
-        eprintln!("makepad run: invalidated code at {:#x} ({} bytes) could not be made inaccessible", addr, len);
+        eprintln!("relax run: invalidated code at {:#x} ({} bytes) could not be made inaccessible", addr, len);
         std::process::abort();
     }
 }
@@ -161,7 +254,7 @@ mod unix {
     pub const PROT_RW: i32 = 3;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const MAP_PRIVATE_ANON: i32 = 0x22;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub const MAP_PRIVATE_ANON: i32 = 0x1002;
 
     /// Zeroed read-write pages.
@@ -188,7 +281,7 @@ mod unix {
     pub fn retire(addr: u64, len: usize) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const MAP_FIXED_NORESERVE: i32 = 0x10 | 0x4000;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         const MAP_FIXED_NORESERVE: i32 = 0x10 | 0x40;
         unsafe {
             if mmap(addr as *mut u8, len, 0, MAP_PRIVATE_ANON | MAP_FIXED_NORESERVE, -1, 0) as u64 == addr {
@@ -198,7 +291,7 @@ mod unix {
             if mprotect(addr as *mut u8, len, 0) != 0 {
                 // (a failed MAP_FIXED may already have removed the old mapping: the range could be
                 // handed out again while stale return addresses name it. Never contained: abort)
-                eprintln!("makepad run: retired code memory at {:#x} ({} bytes) could not be made unreachable", addr, len);
+                eprintln!("relax run: retired code memory at {:#x} ({} bytes) could not be made unreachable", addr, len);
                 std::process::abort();
             }
         }
@@ -260,7 +353,7 @@ mod imp {
     // code addresses (what everyone calls and patches by address) and a read-write alias that
     // only `write_code` / `fill_code` write through. No page of the process is writable and
     // executable at once, so a stray write in the program or the JIT cannot become code.
-    // MAKEPAD_RUN_WX=0 (and the perf map, whose JIT symbols perf applies only to anonymous
+    // RELAX_WX=0 (and the perf map, whose JIT symbols perf applies only to anonymous
     // memory) keeps the single read-write-execute view. A program's fork gives the child copies
     // (fork_prepare / fork_child).
 
@@ -270,7 +363,7 @@ mod imp {
         fn close(fd: i32) -> i32;
         fn lseek(fd: i32, off: i64, whence: i32) -> i64;
         fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize;
-        fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+        fn write(fd: i32, buf: *const core::ffi::c_void, n: usize) -> isize;
         fn _exit(code: i32) -> !;
     }
     #[cfg(target_arch = "x86_64")]
@@ -282,11 +375,12 @@ mod imp {
     const PROT_RWX: i32 = 7;
     const MAP_SHARED: i32 = 0x01;
     const MAP_FIXED: i32 = 0x10;
+    const MAP_NORESERVE: i32 = 0x4000;
     const SEEK_DATA: i32 = 3;
     const SEEK_HOLE: i32 = 4;
 
-    /// Code regions: (RX base, size, RW base, memfd); append-only, published by REGIONS_N (a
-    /// released region keeps its entry with size 0).
+    /// Code regions: (RX base, size, RW base, memfd), published by REGIONS_N. A released region's
+    /// slot is emptied (size 0: no lookup or forked child sees it) and reused by the next one.
     const REGIONS_CAP: usize = 4096;
     static REGIONS: [[AtomicU64; 3]; REGIONS_CAP] = [const { [const { AtomicU64::new(0) }; 3] }; REGIONS_CAP];
     static REGION_FD: [AtomicI64; REGIONS_CAP] = [const { AtomicI64::new(-1) }; REGIONS_CAP];
@@ -296,7 +390,7 @@ mod imp {
     /// W^X is on (decided once: before the first reservation).
     fn wx() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| !std::env::var_os("MAKEPAD_RUN_WX").is_some_and(|v| v == "0") && !crate::jit::perf_map_on())
+        *ON.get_or_init(|| !std::env::var_os("RELAX_WX").is_some_and(|v| v == "0") && !crate::jit::perf_map_on())
     }
     static WX_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -308,7 +402,7 @@ mod imp {
     /// rest stays a hole (zero pages). -1: no memfd.
     unsafe fn copy_region(r: &[AtomicU64; 3], old: i32) -> i32 {
         let (size, rw) = (r[1].load(Ordering::Relaxed), r[2].load(Ordering::Relaxed));
-        let fd = syscall(SYS_MEMFD_CREATE, c"makepad-run-jit-code".as_ptr(), MFD_CLOEXEC) as i32;
+        let fd = syscall(SYS_MEMFD_CREATE, c"relax-jit-code".as_ptr(), MFD_CLOEXEC) as i32;
         let mut ok = fd >= 0 && ftruncate(fd, size as i64) == 0;
         let mut at = 0i64;
         while ok && (at as u64) < size {
@@ -335,8 +429,9 @@ mod imp {
     /// Before a program's fork (every code writer paused: jit.rs fork_prepare): each code region
     /// is copied into a memfd of its own for the child. MAP_SHARED views would otherwise share
     /// the parent's code pages with the child, which compiles on (a lazy compile in the child)
-    /// and would write into the parent's code. A fork of the loader's own native code execs at
-    /// once and never writes code: it shares the pages, nothing is copied.
+    /// and would write into the parent's code. A fork for an exec (the program's pre_exec spawn,
+    /// forkexec.rs; the loader's own native code's) never writes code: it shares the pages,
+    /// nothing is copied.
     pub fn fork_prepare() {
         let n = REGIONS_N.load(Ordering::Acquire);
         for (k, (r, fd)) in REGIONS[..n].iter().zip(&REGION_FD[..n]).enumerate() {
@@ -372,8 +467,8 @@ mod imp {
                     && mmap(rx as *mut u8, size as usize, PROT_RX, MAP_SHARED | MAP_FIXED, fd, 0) as u64 == rx
                     && mmap(rw as *mut u8, size as usize, PROT_RW, MAP_SHARED | MAP_FIXED, fd, 0) as u64 == rw;
                 if !ok {
-                    let msg = b"makepad run: the forked child has no copy of its code memory, exiting\n";
-                    write(2, msg.as_ptr(), msg.len());
+                    let msg = b"relax run: the forked child has no copy of its code memory, exiting\n";
+                    write(2, msg.as_ptr().cast(), msg.len());
                     _exit(134);
                 }
                 close(fdc.swap(fd as i64, Ordering::Relaxed) as i32);
@@ -386,13 +481,14 @@ mod imp {
     /// seccomp) -- the caller keeps the single read-write-execute view.
     fn code_views(base: u64, size: usize) -> bool {
         let _g = REGIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // (a region's entry is never reused: code_rw_of reads entries without the lock)
-        let n = REGIONS_N.load(Ordering::Acquire);
+        let used = REGIONS_N.load(Ordering::Acquire);
+        // a slot a released region emptied, else the next one
+        let n = REGIONS[..used].iter().position(|r| r[1].load(Ordering::Acquire) == 0).unwrap_or(used);
         if n == REGIONS_CAP {
             panic!("code memory: more than {} code reservations in this process", REGIONS_CAP);
         }
         unsafe {
-            let fd = syscall(SYS_MEMFD_CREATE, c"makepad-run-jit-code".as_ptr(), MFD_CLOEXEC) as i32;
+            let fd = syscall(SYS_MEMFD_CREATE, c"relax-jit-code".as_ptr(), MFD_CLOEXEC) as i32;
             if fd < 0 {
                 return false;
             }
@@ -409,7 +505,7 @@ mod imp {
                 // MAP_FIXED failing may have unmapped the range: take it back as before
                 munmap(rw, size);
                 close(fd);
-                if mmap(base as *mut u8, size, PROT_RWX, super::unix::MAP_PRIVATE_ANON | MAP_FIXED, -1, 0) as u64 != base {
+                if mmap(base as *mut u8, size, PROT_RWX, super::unix::MAP_PRIVATE_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) as u64 != base {
                     panic!("reservation: code memory lost while mapping its views");
                 }
                 return false;
@@ -417,8 +513,9 @@ mod imp {
             REGIONS[n][0].store(base, Ordering::Relaxed);
             REGIONS[n][2].store(rw as u64, Ordering::Relaxed);
             REGION_FD[n].store(fd as i64, Ordering::Relaxed);
+            // the size last: a slot with a size has its views
             REGIONS[n][1].store(size as u64, Ordering::Release);
-            REGIONS_N.store(n + 1, Ordering::Release);
+            REGIONS_N.store(used.max(n + 1), Ordering::Release);
         }
         true
     }
@@ -450,7 +547,9 @@ mod imp {
         None
     }
 
-    /// The code part of a fresh reservation: W^X views, or (W^X off or unavailable) one RWX view.
+    /// The code part of a fresh reservation: W^X views, or (W^X off or unavailable) one RWX view,
+    /// uncharged as the views are (MAP_NORESERVE: overcommit accounting charges it page by page as
+    /// code lands, never the whole window at once).
     fn make_code(base: u64, code: usize) {
         if code == 0 {
             return;
@@ -460,23 +559,52 @@ mod imp {
                 return;
             }
             WX_FAILED.store(true, Ordering::Relaxed);
-            eprintln!("makepad run: no memfd for W^X code memory here: code pages are read-write-execute");
+            eprintln!("relax run: no memfd for W^X code memory here: code pages are read-write-execute");
         }
-        if unsafe { mprotect(base as *mut u8, code, PROT_RWX) } != 0 {
-            panic!("reservation: mprotect RWX failed");
+        if unsafe { mmap(base as *mut u8, code, PROT_RWX, super::unix::MAP_PRIVATE_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) } as u64 != base {
+            panic!("reservation: the RWX code view failed");
         }
     }
 
+    /// A reservation's addresses, at `at` (MAP_FIXED_NOREPLACE) or anywhere: PROT_NONE, which the
+    /// overcommit accounting does not charge, then its data part read-write, the one part it
+    /// charges. (One writable mapping of the whole of it was charged at once: arm64's 3-GB code
+    /// window and its data, 4 GB, can be refused at start where RAM and swap are less than that,
+    /// a phone or a headset.) 0: `at` is taken.
+    fn reserve_parts(at: Option<u64>, code: usize, rest: usize) -> u64 {
+        const MAP_FIXED_NOREPLACE: i32 = 0x100000;
+        let (hint, flags) = match at {
+            Some(a) => (a as *mut u8, super::unix::MAP_PRIVATE_ANON | MAP_FIXED_NOREPLACE),
+            None => (std::ptr::null_mut(), super::unix::MAP_PRIVATE_ANON),
+        };
+        let p = unsafe { mmap(hint, code + rest, 0, flags, -1, 0) };
+        if p as isize == -1 || p.is_null() || at.is_some_and(|a| p as u64 != a) {
+            if at.is_some() {
+                // (a kernel without MAP_FIXED_NOREPLACE takes `at` as a hint: elsewhere is no use)
+                if p as isize != -1 && !p.is_null() {
+                    unsafe { munmap(p, code + rest) };
+                }
+                return 0;
+            }
+            panic!("reservation: no {} MB of address space", (code + rest) >> 20);
+        }
+        let base = p as u64;
+        if rest != 0 && unsafe { mprotect((base + code as u64) as *mut u8, rest, PROT_RW) } != 0 {
+            panic!("reservation: its {} MB of data cannot be made read-write", rest >> 20);
+        }
+        base
+    }
+
     pub fn reserve(code: usize, rest: usize) -> u64 {
-        let base = alloc_rw(code + rest);
-        crate::memstat::name_mapping(base as usize + code, rest, c"makepad-run-jit-data");
+        let base = reserve_parts(None, code, rest);
+        crate::memstat::name_mapping(base as usize + code, rest, c"relax-jit-data");
         make_code(base, code);
         // perf names samples in anonymous memory from /tmp/perf-<pid>.map, but only for mappings
-        // it sees as anonymous ("//anon"): a prctl-named mapping ("[anon:makepad-run-jit-code]") is a
+        // it sees as anonymous ("//anon"): a prctl-named mapping ("[anon:relax-jit-code]") is a
         // DSO to it, and the JIT's names would never appear. With the perf map on, the code
         // stays unnamed (and W^X is off: a memfd view is a file to perf too).
         if !crate::jit::perf_map_on() && code_rw_of(base).is_none() {
-            crate::memstat::name_mapping(base as usize, code, c"makepad-run-jit-code");
+            crate::memstat::name_mapping(base as usize, code, c"relax-jit-code");
         }
         huge_code_pages(base, code);
         base
@@ -489,11 +617,7 @@ mod imp {
     /// THP `always` but defrag `madvise` the code region stayed all 4-KB pages. A no-op where THP
     /// is off; costs up to one partly used 2-MB page per touched region in RSS. (A W^X memfd is
     /// shmem: its huge pages follow /sys/kernel/mm/transparent_hugepage/shmem_enabled.)
-    /// MAKEPAD_RUN_HUGE_CODE=0 keeps 4-KB pages (A/B).
     fn huge_code_pages(addr: u64, len: usize) {
-        if std::env::var_os("MAKEPAD_RUN_HUGE_CODE").is_some_and(|v| v == "0") {
-            return;
-        }
         extern "C" {
             fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
         }
@@ -503,16 +627,63 @@ mod imp {
 
     /// `reserve` at exactly `at` (the wasm32 web target's window, web32.rs); 0 when the range is
     /// taken.
+    #[cfg(test)]
+    mod tests {
+        /// The bytes of [lo, hi) the overcommit accounting charged (/proc/self/smaps: the
+        /// mappings flagged `ac`) and the bytes mapped there at all.
+        fn charged(lo: u64, hi: u64) -> (u64, u64) {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let (mut charged, mut mapped, mut cur) = (0, 0, None);
+            for line in smaps.lines() {
+                let range = line.split(' ').next().and_then(|r| r.split_once('-')).and_then(|(a, b)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?)));
+                if let Some((a, b)) = range.filter(|_| !line.starts_with("VmFlags")) {
+                    // (its part in [lo, hi): a neighbour of the same kind may be merged with it)
+                    cur = (a < hi && b > lo).then(|| b.min(hi) - a.max(lo));
+                    mapped += cur.unwrap_or(0);
+                } else if let (Some(len), Some(flags)) = (cur, line.strip_prefix("VmFlags:")) {
+                    if flags.split_whitespace().any(|f| f == "ac") {
+                        charged += len;
+                    }
+                }
+            }
+            (charged, mapped)
+        }
+
+        /// A unit's reservation is charged only for its data part, with W^X views and with the
+        /// one RWX view alike, so one larger than the machine's RAM and swap together is taken:
+        /// charged whole at its mmap (arm64's code window and data, 4 GB), the overcommit
+        /// heuristic refuses it where RAM and swap are less (a phone, a headset).
+        #[test]
+        fn a_reservation_charges_only_its_data_part() {
+            isolated_test!(a_reservation_charges_only_its_data_part);
+            let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap();
+            let kb = |key: &str| meminfo.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10;
+            let huge = 2u64 << 20;
+            let code = ((kb("MemTotal:") + kb("SwapTotal:") + (1 << 30) + huge - 1) & !(huge - 1)) as usize;
+            let rest = 64usize << 20;
+            // the addresses as they are taken, before the code part has a view
+            let base = super::reserve_parts(None, code, rest);
+            assert_eq!(charged(base, base + (code + rest) as u64), (rest as u64, (code + rest) as u64), "taken whole, charged for its data part");
+            unsafe { super::munmap(base as *mut u8, code + rest) };
+            for single_view in [false, true] {
+                super::WX_FAILED.store(single_view, std::sync::atomic::Ordering::Relaxed);
+                let base = super::reserve(code, rest);
+                let (charged, mapped) = charged(base, base + (code + rest) as u64);
+                assert_eq!(mapped, (code + rest) as u64, "all of it is taken (single view: {single_view})");
+                assert_eq!(charged, rest as u64, "only the data part is charged (single view: {single_view})");
+                super::release(base, code, rest);
+            }
+        }
+    }
+
     pub fn reserve_at(at: u64, code: usize, rest: usize) -> u64 {
-        const MAP_FIXED_NOREPLACE: i32 = 0x100000;
-        let p = unsafe { super::unix::mmap(at as *mut u8, code + rest, super::unix::PROT_RW, super::unix::MAP_PRIVATE_ANON | MAP_FIXED_NOREPLACE, -1, 0) };
-        if p as isize == -1 || p as u64 != at {
+        if reserve_parts(Some(at), code, rest) == 0 {
             return 0;
         }
-        crate::memstat::name_mapping(at as usize + code, rest, c"makepad-run-jit-data");
+        crate::memstat::name_mapping(at as usize + code, rest, c"relax-jit-data");
         make_code(at, code);
         if code_rw_of(at).is_none() {
-            crate::memstat::name_mapping(at as usize, code, c"makepad-run-jit-code");
+            crate::memstat::name_mapping(at as usize, code, c"relax-jit-code");
         }
         at
     }
@@ -526,6 +697,8 @@ mod imp {
                 if r[0].load(Ordering::Relaxed) == base && r[1].load(Ordering::Relaxed) != 0 {
                     let rw = r[2].load(Ordering::Relaxed);
                     r[1].store(0, Ordering::Release);
+                    // (the alias's addresses are the system's again: an empty slot names none)
+                    r[2].store(0, Ordering::Relaxed);
                     unsafe {
                         munmap(rw as *mut u8, code);
                         close(fd.swap(-1, Ordering::Relaxed) as i32);
@@ -555,6 +728,11 @@ mod imp {
             }
             None => super::unix::prefault(addr, len),
         }
+    }
+
+    /// Whether code at `addr` has one read-write-execute view (written where it runs).
+    pub(super) fn single_code_view(addr: u64) -> bool {
+        code_rw_of(addr).is_none()
     }
 
     /// Where code bytes at `addr` are written: the RW alias, or (single RWX view) the address.
@@ -609,6 +787,19 @@ mod imp {
         std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
     }
 
+    /// `write_code` in two halves, for a write while the code's pages are out of reach (a trap
+    /// fill, invalid.rs): where bytes [addr, addr + len) are written (the RW alias; with one view,
+    /// the address) ...
+    #[track_caller]
+    pub fn code_alias(addr: u64, len: usize) -> u64 {
+        writable(addr, len)
+    }
+
+    /// ... and the instruction cache told of what was written there (`addr` readable).
+    pub unsafe fn flush_code(addr: u64, len: usize) {
+        flush_icache(addr, len);
+    }
+
     /// aarch64 does not keep the instruction cache coherent with data writes (x86-64 does).
     #[inline(always)]
     unsafe fn flush_icache(addr: u64, len: usize) {
@@ -627,7 +818,7 @@ mod imp {
 /// `pthread_jit_write_protect_np(0)` (makepad's compute-kernel JIT writing its MAP_JIT pages)
 /// flips every MAP_JIT page of the thread to non-executable, which faulted the JIT code making
 /// that call.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod imp {
     pub use super::unix::{alloc_rw, commit, free, guard_page, mem_fns, prefault, CODE_TAIL};
     use super::unix::mprotect;
@@ -640,7 +831,7 @@ mod imp {
         #[allow(clippy::too_many_arguments)]
         fn mach_vm_remap(target: u32, addr: *mut u64, size: u64, mask: u64, flags: i32, src_task: u32, src_addr: u64, copy: i32, cur: *mut i32, max: *mut i32, inherit: u32) -> i32;
         fn pthread_atfork(prepare: Option<extern "C" fn()>, parent: Option<extern "C" fn()>, child: Option<extern "C" fn()>) -> i32;
-        fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+        fn write(fd: i32, buf: *const core::ffi::c_void, n: usize) -> isize;
         fn _exit(code: i32) -> !;
     }
 
@@ -669,8 +860,8 @@ mod imp {
                 let mut at = context;
                 let (mut cur, mut max) = (0i32, 0i32);
                 if mach_vm_remap(task, &mut at, size, 0, VM_FLAGS_FIXED, task, rw, 0, &mut cur, &mut max, VM_INHERIT_NONE) != 0 || at != context || mprotect(context as *mut u8, size as usize, 5) != 0 {
-                    let msg = b"makepad: forked child cannot map its code memory, exiting\n";
-                    write(2, msg.as_ptr(), msg.len());
+                    let msg = b"relax: forked child cannot map its code memory, exiting\n";
+                    write(2, msg.as_ptr().cast(), msg.len());
                     _exit(134);
                 }
             }
@@ -727,6 +918,8 @@ mod imp {
             if r[0].load(Ordering::Relaxed) == base && r[1].load(Ordering::Relaxed) != 0 {
                 let rw = r[2].load(Ordering::Relaxed);
                 r[1].store(0, Ordering::Release);
+                // (the alias's addresses are the system's again: an empty slot names none)
+                r[2].store(0, Ordering::Relaxed);
                 // the RW alias is never executed: it goes
                 free(rw, code);
                 break;
@@ -791,6 +984,12 @@ mod imp {
         None
     }
 
+    /// Whether code at `addr` has one read-write-execute view (never here: the RW alias is the
+    /// only way code is written).
+    pub(super) fn single_code_view(_addr: u64) -> bool {
+        false
+    }
+
     /// Writes machine code: copies through the RW view, then invalidates the instruction cache
     /// for the RX range.
     #[track_caller]
@@ -821,6 +1020,21 @@ mod imp {
         fill(std::slice::from_raw_parts_mut(w as *mut u8, len));
         sys_icache_invalidate(addr as *mut u8, len);
     }
+
+    /// `write_code` in two halves, for a write while the code's pages are out of reach (a trap
+    /// fill, invalid.rs): where bytes [addr, addr + len) are written (the RW view) ...
+    #[track_caller]
+    pub fn code_alias(addr: u64, _len: usize) -> u64 {
+        match code_rw_of(addr) {
+            Some(w) => w,
+            None => panic!("code_alias: {:#x} is not code memory", addr),
+        }
+    }
+
+    /// ... and the instruction cache told of what was written there (`addr` readable).
+    pub unsafe fn flush_code(addr: u64, len: usize) {
+        sys_icache_invalidate(addr as *mut u8, len);
+    }
 }
 
 /// Windows: one reservation (MEM_RESERVE) whose pages are committed on demand in 1 MB granules
@@ -838,9 +1052,11 @@ mod imp {
     pub const CODE_TAIL: u64 = 4096;
     const REGIONS: usize = 1024;
     /// (base, code bytes, total bytes, RW alias of the code or 0, section handle) of each
-    /// reservation; append-only (lookups read entries without the lock), a released one keeps
-    /// its entry with total 0
+    /// reservation; lookups read entries without the lock. A released one's slot is emptied
+    /// (total 0: no lookup sees it) and reused by the next reservation.
     static RES: [[AtomicU64; 5]; REGIONS] = [const { [const { AtomicU64::new(0) }; 5] }; REGIONS];
+    /// Per reservation: where its ended code starts (`end_code_committed`), 0: it runs.
+    static ENDED_FROM: [AtomicU64; REGIONS] = [const { AtomicU64::new(0) }; REGIONS];
     static RES_N: AtomicUsize = AtomicUsize::new(0);
 
     // W^X (JITSAFE fix 15): the code part of a reservation is two views of one pagefile-backed
@@ -848,11 +1064,11 @@ mod imp {
     // and a read-write alias elsewhere that only write_code / fill_code / the unwind entry write
     // through. The views replace a placeholder (VirtualAlloc2 / MapViewOfFile3), so the code
     // stays right below the reservation's data. No page is writable and executable at once.
-    // MAKEPAD_RUN_WX=0, or a system without placeholders / sections, keeps one
+    // RELAX_WX=0, or a system without placeholders / sections, keeps one
     // PAGE_EXECUTE_READWRITE view.
     fn wx() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| !std::env::var_os("MAKEPAD_RUN_WX").is_some_and(|v| v == "0"))
+        *ON.get_or_init(|| !std::env::var_os("RELAX_WX").is_some_and(|v| v == "0"))
     }
     static WX_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -920,6 +1136,24 @@ mod imp {
         None
     }
 
+    /// Whether code at `addr` has one read-write-execute view (written where it runs).
+    pub(super) fn single_code_view(addr: u64) -> bool {
+        code_rw_of(addr).is_none()
+    }
+
+    /// `write_code` in two halves, for a write while the code's pages are out of reach (a trap
+    /// fill, invalid.rs): where bytes [addr, addr + len) are written (the RW alias; with one view,
+    /// the address) ...
+    #[track_caller]
+    pub fn code_alias(addr: u64, _len: usize) -> u64 {
+        writable(addr)
+    }
+
+    /// ... and the instruction cache told of what was written there.
+    pub unsafe fn flush_code(addr: u64, len: usize) {
+        FlushInstructionCache(GetCurrentProcess(), addr as *const u8, len);
+    }
+
     /// Where code bytes at `addr` are written: the RW alias, or (single RWX view) the address.
     #[track_caller]
     fn writable(addr: u64) -> u64 {
@@ -932,13 +1166,15 @@ mod imp {
     /// committed granules: one bit each, per reservation (up to 4 GB each)
     static BITS: [[AtomicU64; 64]; REGIONS] = [const { [const { AtomicU64::new(0) }; 64] }; REGIONS];
 
-    /// One RUNTIME_FUNCTION for the whole code area, its UNWIND_INFO describing the frame every
-    /// Relax function has (`push rbp; mov rbp, rsp; ...`): unwinding a JIT frame sets rsp = rbp,
-    /// pops rbp and returns -- exact for rip / rsp / rbp in every function body, so the SEH
-    /// dispatcher, RtlVirtualUnwind and debuggers walk through JIT frames instead of stopping
-    /// at them. Not described: callee-saved registers other than rbp (only a handler that
-    /// resumes in a frame above JIT code would need them; Rust panics never cross JIT frames)
-    /// and the first 4 bytes of each prologue / frameless glue (there the walk skips one frame).
+    /// The code area's function table, a callback (RtlInstallFunctionTableCallback,
+    /// `function_entry`): an asm function's own entry (`add_asm_unwind`), else one
+    /// RUNTIME_FUNCTION for the whole area, its UNWIND_INFO describing the frame every Relax
+    /// function has (`push rbp; mov rbp, rsp; ...`): unwinding a JIT frame sets rsp = rbp, pops
+    /// rbp and returns -- exact for rip / rsp / rbp in every function body, so the SEH
+    /// dispatcher and RtlVirtualUnwind walk through JIT frames instead of stopping at them. Not
+    /// described: callee-saved registers other than rbp (only a handler that resumes in a frame
+    /// above JIT code would need them; Rust panics never cross JIT frames) and the first 4 bytes
+    /// of each prologue / frameless glue (there the walk skips one frame).
     fn register_unwind(base: u64, code: usize) {
         // [RUNTIME_FUNCTION { begin, end, unwind rva }][UNWIND_INFO]: in the last page of the code
         // area, which the unit's code allocator leaves alone (CODE_TAIL)
@@ -962,10 +1198,70 @@ mod imp {
             *ui.add(5) = 3;
             *ui.add(6) = 1;
             *ui.add(7) = (5 << 4) | 0;
-            if RtlAddFunctionTable(at as *const u32, 1, base) == 0 {
-                panic!("RtlAddFunctionTable failed");
+            let len = u32::try_from(code - 4096).expect("a code area of 4 GB or more");
+            if RtlInstallFunctionTableCallback(base | 3, base, len, function_entry, at as *mut u8, std::ptr::null()) == 0 {
+                panic!("RtlInstallFunctionTableCallback failed");
             }
         }
+    }
+
+    /// An asm function's unwind entry (`.seh_proc`, global_asm.rs): its range, and its
+    /// RUNTIME_FUNCTION relative to its code area's base.
+    #[derive(Clone, Copy)]
+    struct AsmEntry {
+        begin: u64,
+        end: u64,
+        rf: [u32; 3],
+    }
+    /// The asm functions' entries, sorted by address. `function_entry` reads them with no lock
+    /// and no allocation (it runs inside exception dispatch and stack walks, on any thread, one
+    /// that faulted holding a lock included): a change publishes a new table, and the old one is
+    /// never freed (a lookup may be reading it; tables change when a unit places its global asm
+    /// or gives its code area back: a few per process).
+    static ASM_UNWIND: std::sync::atomic::AtomicPtr<Vec<AsmEntry>> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    static ASM_UNWIND_LOCK: relax_session::sync::Mutex<()> = relax_session::sync::Mutex::new(());
+
+    /// A code area's function table callback: the entry of the asm function holding `pc`, else
+    /// the area's own (`context`, register_unwind).
+    unsafe extern "system" fn function_entry(pc: u64, context: *mut u8) -> *mut u32 {
+        let t = ASM_UNWIND.load(Ordering::Acquire);
+        if !t.is_null() {
+            let t = &*t;
+            let i = t.partition_point(|e| e.begin <= pc);
+            if i > 0 && pc < t[i - 1].end {
+                return t[i - 1].rf.as_ptr() as *mut u32;
+            }
+        }
+        context as *mut u32
+    }
+
+    fn publish_asm_unwind(change: impl FnOnce(&mut Vec<AsmEntry>)) {
+        let _g = ASM_UNWIND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = ASM_UNWIND.load(Ordering::Acquire);
+        let mut t = if old.is_null() { Vec::new() } else { unsafe { (*old).clone() } };
+        change(&mut t);
+        t.sort_unstable_by_key(|e| e.begin);
+        ASM_UNWIND.store(Box::into_raw(Box::new(t)), Ordering::Release);
+    }
+
+    /// The base of the code area holding `addr`: what its function table's entries are
+    /// relative to.
+    pub fn code_base(addr: u64) -> Option<u64> {
+        let n = RES_N.load(Ordering::Acquire);
+        RES[..n].iter().find(|r| r[2].load(Ordering::Acquire) != 0 && addr >= r[0].load(Ordering::Relaxed) && addr - r[0].load(Ordering::Relaxed) < r[1].load(Ordering::Relaxed)).map(|r| r[0].load(Ordering::Relaxed))
+    }
+
+    /// Asm functions' own unwind entries: (first byte, byte past the last, UNWIND_INFO) each, in
+    /// code memory. Err: one is not, or is out of its code area's reach (RVAs are 32-bit).
+    pub fn add_asm_unwind(entries: &[[u64; 3]]) -> Result<(), String> {
+        let mut add = Vec::with_capacity(entries.len());
+        for &[begin, end, info] in entries {
+            let base = code_base(begin).ok_or_else(|| format!("{:#x} is not code memory", begin))?;
+            let rva = |a: u64| a.checked_sub(base).and_then(|r| u32::try_from(r).ok()).ok_or_else(|| format!("{:#x} is out of reach of its code area at {:#x}", a, base));
+            add.push(AsmEntry { begin, end, rf: [rva(begin)?, rva(end)?, rva(info)?] });
+        }
+        publish_asm_unwind(|t| t.extend(add));
+        Ok(())
     }
 
     /// reserve / release
@@ -979,7 +1275,7 @@ mod imp {
             views = unsafe { reserve_views(code, rest) };
             if views.is_none() {
                 WX_FAILED.store(true, Ordering::Relaxed);
-                eprintln!("makepad run: no placeholder views for W^X code memory here: code pages are read-write-execute");
+                eprintln!("relax run: no placeholder views for W^X code memory here: code pages are read-write-execute");
             }
         }
         let (base, rw, sec) = match views {
@@ -993,22 +1289,28 @@ mod imp {
             }
         };
         let _g = RES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let n = RES_N.load(Ordering::Acquire);
+        let used = RES_N.load(Ordering::Acquire);
+        // a slot a released reservation emptied, else the next one
+        let n = RES[..used].iter().position(|r| r[2].load(Ordering::Acquire) == 0).unwrap_or(used);
         assert!(n < REGIONS, "reservation: more than {} code reservations in this process", REGIONS);
+        for w in &BITS[n] {
+            w.store(0, Ordering::Relaxed);
+        }
+        ENDED_FROM[n].store(0, Ordering::SeqCst);
         RES[n][0].store(base, Ordering::Relaxed);
         RES[n][1].store(code as u64, Ordering::Relaxed);
         RES[n][3].store(rw, Ordering::Relaxed);
         RES[n][4].store(sec, Ordering::Relaxed);
         // the size last: an entry with a size is live
         RES[n][2].store(total as u64, Ordering::Release);
-        RES_N.store(n + 1, Ordering::Release);
+        RES_N.store(used.max(n + 1), Ordering::Release);
         drop(_g);
         register_unwind(base, code);
         base
     }
 
-    /// Gives a reservation back (an auxiliary unit dropped mid-run): its unwind table entry,
-    /// its slot (emptied, reused by the next reservation) and its address space.
+    /// Gives a reservation back (an auxiliary unit dropped mid-run): its function table and asm
+    /// unwind entries, its slot (emptied, reused by the next reservation) and its address space.
     pub fn release(base: u64, code: usize, _rest: usize) {
         let _g = RES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let n = RES_N.load(Ordering::Acquire);
@@ -1018,7 +1320,8 @@ mod imp {
                 let (rw, sec) = (RES[r][3].load(Ordering::Relaxed), RES[r][4].load(Ordering::Relaxed));
                 RES[r][2].store(0, Ordering::Release);
                 unsafe {
-                    RtlDeleteFunctionTable((base + code as u64 - 4096) as *const u32);
+                    RtlDeleteFunctionTable((base | 3) as *const u32);
+                    publish_asm_unwind(|t| t.retain(|e| e.begin < base || e.begin - base >= code as u64));
                     // decommitted, still reserved: its addresses are never handed out again
                     // (see unix::retire); W^X views: the alias goes, the RX view becomes a
                     // placeholder again (reserved, nothing maps there unless asked to)
@@ -1036,6 +1339,35 @@ mod imp {
                 return;
             }
         }
+    }
+
+    /// `super::end_code`: only committed pages can change, the ones committed later come up
+    /// non-executable (`commit`, which reads ENDED_FROM after it sets a granule's bit, as this reads
+    /// the bits after it set ENDED_FROM: one of the two protects each granule).
+    pub(super) fn end_code_committed(addr: u64, len: usize) -> bool {
+        let n = RES_N.load(Ordering::Acquire);
+        for r in 0..n {
+            let (base, code, rw) = (RES[r][0].load(Ordering::Relaxed), RES[r][1].load(Ordering::Relaxed), RES[r][3].load(Ordering::Relaxed));
+            if RES[r][2].load(Ordering::Acquire) == 0 || addr < base || addr - base >= code {
+                continue;
+            }
+            ENDED_FROM[r].store(addr, Ordering::SeqCst);
+            let end = addr + len as u64;
+            let mut g = (addr - base) / GRANULE;
+            while base + g * GRANULE < end {
+                if BITS[r][(g / 64) as usize].load(Ordering::SeqCst) & (1u64 << (g % 64)) != 0 {
+                    let lo = (base + g * GRANULE).max(addr);
+                    let hi = (base + (g + 1) * GRANULE).min(end);
+                    let mut old = 0u32;
+                    if unsafe { VirtualProtect(lo as *mut u8, (hi - lo) as usize, if rw != 0 { PAGE_READONLY } else { PAGE_READWRITE }, &mut old) } == 0 {
+                        return false;
+                    }
+                }
+                g += 1;
+            }
+            return true;
+        }
+        false
     }
 
     /// Committed pages fault in as they are first written (see unix::prefault).
@@ -1079,6 +1411,13 @@ mod imp {
                     panic!("out of memory: committing {:#x} (+{:#x})", at, size);
                 }
                 BITS[r][w].fetch_or(b, Ordering::AcqRel);
+                // the run ended while this was being committed, or before: nothing runs here
+                let from = ENDED_FROM[r].load(Ordering::SeqCst);
+                if from != 0 && csize != 0 && split > from {
+                    let lo = at.max(from);
+                    let mut old = 0u32;
+                    unsafe { VirtualProtect(lo as *mut u8, (split - lo) as usize, if rw != 0 { PAGE_READONLY } else { PAGE_READWRITE }, &mut old) };
+                }
             }
             return;
         }

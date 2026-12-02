@@ -14,7 +14,7 @@ fn push(f: &mut Func, b: u32, i: Inst) {
 
 #[cfg(target_arch = "x86_64")]
 fn run(f: &Func, p: u64) -> u64 {
-    let env = relax_backend::x64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::x64::Env::standalone(true);
     let c = relax_backend::x64::compile(&relax_session::Options::default(), f, &env).unwrap();
     let code = Code::new(&c.code[..c.text_len as usize]).unwrap();
     let g: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
@@ -23,7 +23,7 @@ fn run(f: &Func, p: u64) -> u64 {
 
 #[cfg(target_arch = "aarch64")]
 fn run(f: &Func, p: u64) -> u64 {
-    let env = relax_backend::arm64::Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+    let env = relax_backend::arm64::Env::standalone(true);
     let c = relax_backend::arm64::compile(&relax_session::Options::default(), f, &env).unwrap();
     let code = Code::new(&c.code[..c.text_len as usize]).unwrap();
     let g: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
@@ -95,5 +95,44 @@ fn a_write_of_the_source_or_a_read_of_the_destination_in_between_keeps_the_field
         // the fields after the intervening instruction may still form a run of their own (< 16 bytes here)
         opt::merge_copy_runs(&mut g);
         assert_eq!(copies(&g), 0, "{:?}:\n{}", b, g.dump());
+    }
+}
+
+#[test]
+fn vector_snapshots_read_every_byte_before_writing() {
+    let options = relax_session::Options::default();
+    for (bytes, width) in [(16, 1), (32, 2), (48, 4), (64, 8)] {
+        let mut f = Func::new("snapshot".into(), 0);
+        let (p, idx, base, dst) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params.extend([p, idx, dst]);
+        f.block();
+        push(&mut f, 0, Inst::IBin(IOp::Add, U64, base, p, idx));
+        let mut words = Vec::new();
+        let m = Mem::Int(width, false);
+        for off in (0..bytes).step_by(width as usize) {
+            let v = f.vreg(Cls::I);
+            words.push((off, v));
+            push(&mut f, 0, if off == 0 { Inst::LoadX(m, v, p, idx, 0, off) } else { Inst::Load(m, v, base, off) });
+        }
+        for (off, v) in words {
+            push(&mut f, 0, Inst::Store(m, dst, off, v));
+        }
+        let mut barrier = f.clone();
+        let middle = 1 + (bytes / i32::from(width)) as usize;
+        barrier.blocks[0].insts.insert(middle, Inst::Fence(AtomOrd::SeqCst, true));
+        barrier.blocks[0].pos.insert(middle, 1);
+        assert!(!opt::fold_offset_bases(&options, &mut barrier));
+        assert!(opt::fold_offset_bases(&options, &mut f));
+        let chunks = bytes as usize / 16;
+        let accesses = &f.blocks[0].insts[1..];
+        assert_eq!(accesses.len(), 2 * chunks);
+        for k in 0..chunks {
+            let Inst::VLoad(v, b, o) = accesses[k] else {
+                panic!("load {k}");
+            };
+            assert_eq!((b, o), (base, 16 * k as i32));
+            assert!(matches!(accesses[chunks+k],Inst::VStore(d,off,r) if (d,off,r) == (dst,o,v)));
+        }
+        assert_eq!(f.blocks[0].pos.len(), f.blocks[0].insts.len());
     }
 }

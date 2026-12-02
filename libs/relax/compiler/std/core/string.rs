@@ -10,12 +10,14 @@ use crate::result::Result::{self, Err, Ok};
 use crate::str::pattern::{Pattern, StrSearcher};
 use crate::str::{Chars, StrIndex, Utf8Error};
 
-#[cfg_attr(not(relax_check), lang = "String")]
+#[lang = "String"]
 pub struct String {
     vec: Vec<u8>,
 }
 
 // ---------------------------------------------------------------- errors
+
+pub type ParseError = crate::convert::Infallible;
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct FromUtf8Error {
@@ -46,17 +48,27 @@ impl fmt::Display for FromUtf8Error {
 }
 
 #[derive(Debug)]
-pub struct FromUtf16Error(());
+pub struct FromUtf16Error {
+    kind: FromUtf16ErrorKind,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum FromUtf16ErrorKind {
+    LoneSurrogate,
+    OddBytes,
+}
 
 impl fmt::Display for FromUtf16Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt("invalid utf-16: lone surrogate found", f)
+        let message = match self.kind {
+            FromUtf16ErrorKind::LoneSurrogate => "invalid utf-16: lone surrogate found",
+            FromUtf16ErrorKind::OddBytes => "invalid utf-16: odd number of bytes",
+        };
+        fmt::Display::fmt(message, f)
     }
 }
 
-#[cfg(not(relax_check))]
 impl crate::error::Error for FromUtf8Error {}
-#[cfg(not(relax_check))]
 impl crate::error::Error for FromUtf16Error {}
 
 /// `bytes` with each invalid sequence replaced by U+FFFD (String::from_utf8_lossy's text).
@@ -128,6 +140,12 @@ impl String {
         String { vec: Vec::from_raw_parts(buf, length, capacity) }
     }
 
+    /// rustc 1.93.0 (vec_into_raw_parts): decomposes a string into its allocation pointer, length, and capacity.
+    #[must_use = "losing the pointer will leak memory"]
+    pub fn into_raw_parts(self) -> (*mut u8, usize, usize) {
+        self.vec.into_raw_parts()
+    }
+
     pub fn from_utf8(vec: Vec<u8>) -> Result<String, FromUtf8Error> {
         match crate::str::from_utf8(&vec[..]) {
             Ok(..) => Ok(String { vec }),
@@ -140,12 +158,16 @@ impl String {
     }
 
     pub fn from_utf16(v: &[u16]) -> Result<String, FromUtf16Error> {
-        let mut ret = String::with_capacity(v.len());
-        let mut it = crate::char::decode_utf16(v.iter().cloned());
+        Self::from_utf16_units(v.iter().cloned(), v.len())
+    }
+
+    fn from_utf16_units(units: impl Iterator<Item = u16>, capacity: usize) -> Result<String, FromUtf16Error> {
+        let mut ret = String::with_capacity(capacity);
+        let mut it = crate::char::decode_utf16(units);
         while let Some(c) = it.next() {
             match c {
                 Ok(c) => ret.push(c),
-                Err(_) => return Err(FromUtf16Error(())),
+                Err(_) => return Err(FromUtf16Error { kind: FromUtf16ErrorKind::LoneSurrogate }),
             }
         }
         Ok(ret)
@@ -161,6 +183,62 @@ impl String {
             }
         }
         ret
+    }
+
+    /// rustc 1.98.0 (str_from_utf16_endian): decodes little-endian UTF-16 bytes, returning an error for invalid input.
+    pub fn from_utf16le(v: &[u8]) -> Result<String, FromUtf16Error> {
+        let (chunks, []) = v.as_chunks::<2>() else {
+            return Err(FromUtf16Error { kind: FromUtf16ErrorKind::OddBytes });
+        };
+        match (cfg!(target_endian = "little"), unsafe { v.align_to::<u16>() }) {
+            (true, ([], v, [])) => Self::from_utf16(v),
+            _ => {
+                Self::from_utf16_units(chunks.iter().copied().map(u16::from_le_bytes), chunks.len())
+            }
+        }
+    }
+
+    /// rustc 1.98.0 (str_from_utf16_endian): decodes little-endian UTF-16, replacing invalid units and a trailing byte.
+    pub fn from_utf16le_lossy(v: &[u8]) -> String {
+        match (cfg!(target_endian = "little"), unsafe { v.align_to::<u16>() }) {
+            (true, ([], v, [])) => Self::from_utf16_lossy(v),
+            (true, ([], v, [_remainder])) => Self::from_utf16_lossy(v) + "\u{FFFD}",
+            _ => {
+                let (chunks, remainder) = v.as_chunks::<2>();
+                let string = crate::char::decode_utf16(chunks.iter().copied().map(u16::from_le_bytes))
+                    .map(|r| r.unwrap_or(crate::char::REPLACEMENT_CHARACTER))
+                    .collect();
+                if remainder.is_empty() { string } else { string + "\u{FFFD}" }
+            }
+        }
+    }
+
+    /// rustc 1.98.0 (str_from_utf16_endian): decodes big-endian UTF-16 bytes, returning an error for invalid input.
+    pub fn from_utf16be(v: &[u8]) -> Result<String, FromUtf16Error> {
+        let (chunks, []) = v.as_chunks::<2>() else {
+            return Err(FromUtf16Error { kind: FromUtf16ErrorKind::OddBytes });
+        };
+        match (cfg!(target_endian = "big"), unsafe { v.align_to::<u16>() }) {
+            (true, ([], v, [])) => Self::from_utf16(v),
+            _ => {
+                Self::from_utf16_units(chunks.iter().copied().map(u16::from_be_bytes), chunks.len())
+            }
+        }
+    }
+
+    /// rustc 1.98.0 (str_from_utf16_endian): decodes big-endian UTF-16, replacing invalid units and a trailing byte.
+    pub fn from_utf16be_lossy(v: &[u8]) -> String {
+        match (cfg!(target_endian = "big"), unsafe { v.align_to::<u16>() }) {
+            (true, ([], v, [])) => Self::from_utf16_lossy(v),
+            (true, ([], v, [_remainder])) => Self::from_utf16_lossy(v) + "\u{FFFD}",
+            _ => {
+                let (chunks, remainder) = v.as_chunks::<2>();
+                let string = crate::char::decode_utf16(chunks.iter().copied().map(u16::from_be_bytes))
+                    .map(|r| r.unwrap_or(crate::char::REPLACEMENT_CHARACTER))
+                    .collect();
+                if remainder.is_empty() { string } else { string + "\u{FFFD}" }
+            }
+        }
     }
 
     pub const fn into_bytes(self) -> Vec<u8> {
@@ -344,10 +422,12 @@ impl String {
         &mut self.vec
     }
 
+    #[rustc_no_implicit_autorefs]
     pub const fn len(&self) -> usize {
         self.vec.len()
     }
 
+    #[rustc_no_implicit_autorefs]
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -397,7 +477,6 @@ impl String {
 }
 
 /// `String::from_utf8_lossy` (borrows when the bytes are valid).
-#[cfg(not(relax_check))]
 impl String {
     pub fn from_utf8_lossy(v: &[u8]) -> crate::borrow::Cow<'_, str> {
         let mut iter = crate::str::utf8_chunks(v);
@@ -409,6 +488,16 @@ impl String {
             return crate::borrow::Cow::Borrowed(chunk.valid());
         }
         crate::borrow::Cow::Owned(lossy_string(v))
+    }
+
+    /// rustc 1.99.0 (string_from_utf8_lossy_owned): converts bytes to a string, reusing the allocation for valid UTF-8.
+    #[must_use]
+    pub fn from_utf8_lossy_owned(v: Vec<u8>) -> String {
+        if let crate::borrow::Cow::Owned(string) = Self::from_utf8_lossy(&v) {
+            string
+        } else {
+            unsafe { Self::from_utf8_unchecked(v) }
+        }
     }
 }
 
@@ -763,9 +852,8 @@ impl From<crate::boxed::Box<str>> for String {
 
 impl From<char> for String {
     fn from(c: char) -> String {
-        let mut s = String::new();
-        s.push(c);
-        s
+        // real alloc's `c.to_string()`: the capacity is the encoded length
+        String::from(c.encode_utf8(&mut [0; 4]))
     }
 }
 
@@ -776,8 +864,8 @@ impl From<String> for Vec<u8> {
 }
 
 impl crate::str::FromStr for String {
-    type Err = crate::convert::Infallible;
-    fn from_str(s: &str) -> Result<String, crate::convert::Infallible> {
+    type Err = ParseError;
+    fn from_str(s: &str) -> Result<String, ParseError> {
         Ok(String::from(s))
     }
 }
@@ -858,6 +946,24 @@ impl Extend<String> for String {
     }
 }
 
+// alloc/src/string.rs (Rust 1.45; compact_str's iterators)
+impl<A: crate::heap::Allocator> Extend<crate::boxed::Box<str, A>> for String {
+    fn extend<I: IntoIterator<Item = crate::boxed::Box<str, A>>>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
+        while let Some(s) = it.next() {
+            self.push_str(&s);
+        }
+    }
+}
+
+impl<A: crate::heap::Allocator> FromIterator<crate::boxed::Box<str, A>> for String {
+    fn from_iter<I: IntoIterator<Item = crate::boxed::Box<str, A>>>(iter: I) -> String {
+        let mut buf = String::new();
+        buf.extend(iter);
+        buf
+    }
+}
+
 impl<'a, 'b> Pattern<'a> for &'b String {
     type Searcher = StrSearcher<'a, 'b>;
     fn into_searcher(self, haystack: &'a str) -> StrSearcher<'a, 'b> {
@@ -884,9 +990,11 @@ pub trait ToString {
 }
 
 /// Every Display type gets `to_string` (one of the blanket impls core may write).
-#[cfg(not(relax_check))]
 impl<T: fmt::Display + ?Sized> ToString for T {
     fn to_string(&self) -> String {
+        if let Some(s) = exact_to_string(self) {
+            return s;
+        }
         let mut buf = String::new();
         let mut formatter = fmt::Formatter::new(&mut buf);
         if fmt::Display::fmt(self, &mut formatter).is_err() {
@@ -896,11 +1004,131 @@ impl<T: fmt::Display + ?Sized> ToString for T {
     }
 }
 
-#[cfg(not(relax_check))]
+/// real alloc's SpecToString classes, selected by type identity with lifetimes erased.
+/// A non-generic classifier keeps the comparisons out of each ToString instance; the inliner
+/// folds it for the constant type id of an instance.
+fn spec_class(id: u64) -> u8 {
+    macro_rules! classes {
+        ($($t:ty => $class:expr,)*) => {
+            $(
+                if id == unsafe { crate::intrinsics_mem::type_id::<$t>() } {
+                    return $class;
+                }
+            )*
+        };
+    }
+    classes! {
+        str => 1,
+        &'static str => 2,
+        &&'static str => 3,
+        &&&'static str => 4,
+        &&&&'static str => 5,
+        &&&&&'static str => 6,
+        &&&&&&'static str => 7,
+        &&&&&&&'static str => 8,
+        &&&&&&&&'static str => 9,
+        &&&&&&&&&'static str => 10,
+        &&&&&&&&&&'static str => 11,
+        &&&&&&&&&&&'static str => 12,
+        &&&&&&&&&&&&'static str => 13,
+        String => 14,
+        crate::borrow::Cow<'static, str> => 15,
+        char => 16,
+        bool => 17,
+        u8 => 18,
+        u16 => 19,
+        u32 => 20,
+        u64 => 21,
+        usize => 22,
+        u128 => 23,
+        i8 => 24,
+        i16 => 25,
+        i32 => 26,
+        i64 => 27,
+        isize => 28,
+        i128 => 29,
+        crate::fmt::Arguments<'static> => 30,
+    }
+    0
+}
+
+/// real alloc's SpecToString: preserve each specialized type's allocation capacity.
+fn exact_to_string<T: ?Sized>(v: &T) -> Option<String> {
+    macro_rules! integer {
+        (unsigned $t:ty) => {{
+            let n = unsafe { *(v as *const T as *const $t) };
+            let digits = match n.checked_ilog10() {
+                Some(l) => l as usize + 1,
+                None => 1,
+            };
+            integer!(n, digits)
+        }};
+        (signed $t:ty) => {{
+            let n = unsafe { *(v as *const T as *const $t) };
+            const SIZE: usize = <$t>::MAX.ilog10() as usize + 1;
+            integer!(n, SIZE + (n < 0) as usize)
+        }};
+        ($n:ident, $capacity:expr) => {{
+            let mut s = String::with_capacity($capacity);
+            let _ = fmt::Write::write_fmt(&mut s, format_args!("{}", $n));
+            Some(s)
+        }};
+    }
+
+    match spec_class(unsafe { crate::intrinsics_mem::type_id::<T>() }) {
+        1 => {
+            let s = unsafe { crate::mem::transmute_copy::<&T, &str>(&v) };
+            Some(String::from(s))
+        }
+        class @ 2..=13 => {
+            let mut p = v as *const T as *const u8;
+            let mut remaining = class - 2;
+            while remaining > 0 {
+                p = unsafe { *(p as *const *const u8) };
+                remaining -= 1;
+            }
+            Some(String::from(unsafe { *(p as *const &str) }))
+        }
+        14 => {
+            let s = unsafe { &*(v as *const T as *const String) };
+            Some(String::from(s.as_str()))
+        }
+        15 => {
+            let s = unsafe { &*(v as *const T as *const crate::borrow::Cow<'_, str>) };
+            Some(String::from(&**s))
+        }
+        16 => {
+            let c = unsafe { *(v as *const T as *const char) };
+            Some(String::from(c.encode_utf8(&mut [0; 4])))
+        }
+        17 => {
+            let b = unsafe { *(v as *const T as *const bool) };
+            Some(String::from(if b { "true" } else { "false" }))
+        }
+        18 => integer!(unsigned u8),
+        19 => integer!(unsigned u16),
+        20 => integer!(unsigned u32),
+        21 => integer!(unsigned u64),
+        22 => integer!(unsigned usize),
+        23 => integer!(unsigned u128),
+        24 => integer!(signed i8),
+        25 => integer!(signed i16),
+        26 => integer!(signed i32),
+        27 => integer!(signed i64),
+        28 => integer!(signed isize),
+        29 => integer!(signed i128),
+        30 => {
+            let args = unsafe { *(v as *const T as *const crate::fmt::Arguments<'_>) };
+            Some(crate::fmt::format(args))
+        }
+        _ => None,
+    }
+}
+
 mod borrow_impls {
     use super::String;
     use crate::borrow::{Borrow, BorrowMut, Cow, ToOwned};
-    use crate::ops::Add;
+    use crate::ops::{Add, AddAssign};
 
     impl Borrow<str> for String {
         fn borrow(&self) -> &str {
@@ -1001,6 +1229,45 @@ mod borrow_impls {
         }
     }
 
+    // library/alloc/src/borrow.rs
+    impl<'a> Add<Cow<'a, str>> for Cow<'a, str> {
+        type Output = Cow<'a, str>;
+        fn add(mut self, rhs: Cow<'a, str>) -> Cow<'a, str> {
+            self += rhs;
+            self
+        }
+    }
+
+    impl<'a> AddAssign<&'a str> for Cow<'a, str> {
+        fn add_assign(&mut self, rhs: &'a str) {
+            if self.is_empty() {
+                *self = Cow::Borrowed(rhs)
+            } else if !rhs.is_empty() {
+                if let Cow::Borrowed(lhs) = *self {
+                    let mut s = String::with_capacity(lhs.len() + rhs.len());
+                    s.push_str(lhs);
+                    *self = Cow::Owned(s);
+                }
+                self.to_mut().push_str(rhs);
+            }
+        }
+    }
+
+    impl<'a> AddAssign<Cow<'a, str>> for Cow<'a, str> {
+        fn add_assign(&mut self, rhs: Cow<'a, str>) {
+            if self.is_empty() {
+                *self = rhs
+            } else if !rhs.is_empty() {
+                if let Cow::Borrowed(lhs) = *self {
+                    let mut s = String::with_capacity(lhs.len() + rhs.len());
+                    s.push_str(lhs);
+                    *self = Cow::Owned(s);
+                }
+                self.to_mut().push_str(&rhs);
+            }
+        }
+    }
+
     impl<'a> Extend<Cow<'a, str>> for String {
         fn extend<I: IntoIterator<Item = Cow<'a, str>>>(&mut self, iter: I) {
             let mut it = iter.into_iter();
@@ -1018,39 +1285,28 @@ mod borrow_impls {
         }
     }
 
+    // alloc/src/string.rs (Rust 1.12 / 1.19): a collected Cow<str> is an owned String
+    impl<'a> FromIterator<char> for Cow<'a, str> {
+        fn from_iter<I: IntoIterator<Item = char>>(it: I) -> Cow<'a, str> {
+            Cow::Owned(FromIterator::from_iter(it))
+        }
+    }
+
+    impl<'a, 'b> FromIterator<&'b str> for Cow<'a, str> {
+        fn from_iter<I: IntoIterator<Item = &'b str>>(it: I) -> Cow<'a, str> {
+            Cow::Owned(FromIterator::from_iter(it))
+        }
+    }
+
+    impl<'a> FromIterator<String> for Cow<'a, str> {
+        fn from_iter<I: IntoIterator<Item = String>>(it: I) -> Cow<'a, str> {
+            Cow::Owned(FromIterator::from_iter(it))
+        }
+    }
+
     impl crate::hash::Hash for String {
         fn hash<H: crate::hash::Hasher>(&self, hasher: &mut H) {
             crate::hash::Hash::hash(self.as_str(), hasher)
-        }
-    }
-}
-
-/// rustc shim only: lets tests compare/print this String with real std's.
-#[cfg(relax_check)]
-mod check_bridge {
-    use super::String;
-
-    impl std::fmt::Debug for String {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            std::fmt::Debug::fmt(self.as_str(), f)
-        }
-    }
-
-    impl std::fmt::Display for String {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            std::fmt::Display::fmt(self.as_str(), f)
-        }
-    }
-
-    impl PartialEq<std::string::String> for String {
-        fn eq(&self, other: &std::string::String) -> bool {
-            self.as_str() == other.as_str()
-        }
-    }
-
-    impl PartialEq<String> for std::string::String {
-        fn eq(&self, other: &String) -> bool {
-            self.as_str() == other.as_str()
         }
     }
 }

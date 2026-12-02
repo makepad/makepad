@@ -112,6 +112,8 @@ pub struct UnixListener {
     sock: Socket,
 }
 
+#[derive(Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Incoming<'a> {
     listener: &'a UnixListener,
 }
@@ -131,14 +133,14 @@ impl UnixStream {
     }
     pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
         let mut fds = [0 as c_int; 2];
-        cvt(unsafe { sn::socketpair(sn::AF_UNIX, sn::SOCK_STREAM, 0, fds.as_mut_ptr()) })?;
+        cvt(unsafe { sn::socketpair(sn::AF_UNIX, sn::SOCK_STREAM | sn::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) })?;
         let a = Socket::from_fd(fds[0]);
         let b = Socket::from_fd(fds[1]);
-        unsafe {
-            crate::sys::fcntl(fds[0], crate::sys::F_SETFD, crate::sys::FD_CLOEXEC);
-            crate::sys::fcntl(fds[1], crate::sys::F_SETFD, crate::sys::FD_CLOEXEC);
-        }
-        if cfg!(target_os = "macos") {
+        if cfg!(target_vendor = "apple") {
+            unsafe {
+                crate::sys::fcntl(fds[0], crate::sys::F_SETFD, crate::sys::FD_CLOEXEC);
+                crate::sys::fcntl(fds[1], crate::sys::F_SETFD, crate::sys::FD_CLOEXEC);
+            }
             a.set_int(sn::SOL_SOCKET, sn::SO_NOSIGPIPE, 1)?;
             b.set_int(sn::SOL_SOCKET, sn::SO_NOSIGPIPE, 1)?;
         }
@@ -195,6 +197,12 @@ impl Write for UnixStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.sock.write(buf)
     }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.sock.write_vectored(bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -202,6 +210,12 @@ impl Write for UnixStream {
 impl Write for &UnixStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.sock.write(buf)
+    }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.sock.write_vectored(bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -227,7 +241,7 @@ impl UnixListener {
         let (buf, len) = encode_path(path.as_ref())?;
         let s = Socket::new(sn::AF_UNIX, sn::SOCK_STREAM)?;
         cvt(unsafe { sn::bind(s.raw(), sn::storage_ptr(&buf), len) })?;
-        let backlog = if cfg!(target_os = "macos") { 128 } else { -1 };
+        let backlog = if cfg!(target_vendor = "apple") { 128 } else { -1 };
         cvt(unsafe { sn::listen(s.raw(), backlog) })?;
         Ok(UnixListener { sock: s })
     }
@@ -235,7 +249,7 @@ impl UnixListener {
         let (buf, len) = encode_addr(socket_addr)?;
         let s = Socket::new(sn::AF_UNIX, sn::SOCK_STREAM)?;
         cvt(unsafe { sn::bind(s.raw(), sn::storage_ptr(&buf), len) })?;
-        let backlog = if cfg!(target_os = "macos") { 128 } else { -1 };
+        let backlog = if cfg!(target_vendor = "apple") { 128 } else { -1 };
         cvt(unsafe { sn::listen(s.raw(), backlog) })?;
         Ok(UnixListener { sock: s })
     }
@@ -284,14 +298,14 @@ impl UnixDatagram {
     }
     pub fn pair() -> io::Result<(UnixDatagram, UnixDatagram)> {
         let mut fds = [0 as c_int; 2];
-        cvt(unsafe { sn::socketpair(sn::AF_UNIX, sn::SOCK_DGRAM, 0, fds.as_mut_ptr()) })?;
+        cvt(unsafe { sn::socketpair(sn::AF_UNIX, sn::SOCK_DGRAM | sn::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) })?;
         let a = Socket::from_fd(fds[0]);
         let b = Socket::from_fd(fds[1]);
-        unsafe {
-            crate::sys::fcntl(fds[0], crate::sys::F_SETFD, crate::sys::FD_CLOEXEC);
-            crate::sys::fcntl(fds[1], crate::sys::F_SETFD, crate::sys::FD_CLOEXEC);
-        }
-        if cfg!(target_os = "macos") {
+        if cfg!(target_vendor = "apple") {
+            unsafe {
+                crate::sys::fcntl(fds[0], crate::sys::F_SETFD, crate::sys::FD_CLOEXEC);
+                crate::sys::fcntl(fds[1], crate::sys::F_SETFD, crate::sys::FD_CLOEXEC);
+            }
             a.set_int(sn::SOL_SOCKET, sn::SO_NOSIGPIPE, 1)?;
             b.set_int(sn::SOL_SOCKET, sn::SO_NOSIGPIPE, 1)?;
         }
@@ -407,6 +421,19 @@ impl<'a> Iterator for Incoming<'a> {
             Ok((s, _)) => Ok(s),
             Err(e) => Err(e),
         })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
+}
+
+impl<'a> IntoIterator for &'a UnixListener {
+    type Item = io::Result<UnixStream>;
+    type IntoIter = Incoming<'a>;
+
+    fn into_iter(self) -> Incoming<'a> {
+        self.incoming()
     }
 }
 

@@ -26,6 +26,8 @@ pub struct BorrowckInferCtxt<'tcx> {
     /// A type op of the body failed (custom.rs scrape_region_constraints): the root's potentially
     /// region-dependent goals are re-proven (`check_potentially_region_dependent_goals`).
     pub type_op_failed: std::cell::Cell<bool>,
+    /// What the first failing type op was asked, for the report when no error explains the failure.
+    pub type_op_failure: RefCell<Option<String>>,
     encountered_re_error: std::cell::Cell<bool>,
     pub universal_regions: Option<super::universal_regions::UniversalRegions>,
     pub region_bound_pairs: Vec<(TyId, RegionId)>,
@@ -34,6 +36,10 @@ pub struct BorrowckInferCtxt<'tcx> {
     /// The views of the bodies being checked around the current one (a promoted's parent).
     mir_views_outer: Vec<Option<MirView>>,
     pub reg_var_to_origin: RefCell<HashMap<RegionVid, RegionCtxt>>,
+    /// The typeck root's body being checked (driver.rs check_group sets it): its closures'
+    /// written signatures are read from it, not from the typeck query, which holds no body for a
+    /// dependency check's root (check.rs typeck_unstored) and would type-check it again.
+    pub root_typeck: Option<&'tcx crate::typeck::Body>,
 }
 
 impl<'tcx> BorrowckInferCtxt<'tcx> {
@@ -55,7 +61,7 @@ impl<'tcx> BorrowckInferCtxt<'tcx> {
         for p in &*result.clauses { clauses.push(tcx.instantiate_predicate(prog, def_id, &full, p)); }
         let param_env = ParamEnv { clauses: clauses.into() };
         let param_env_id = std::cell::OnceCell::new();
-        BorrowckInferCtxt { infcx, prog, root_def_id, param_env, param_env_id, tainted_by_errors: std::cell::Cell::new(false), type_op_failed: std::cell::Cell::new(false), encountered_re_error: std::cell::Cell::new(false), universal_regions: None, region_bound_pairs: Vec::new(), mir_view: None, mir_views_outer: Vec::new(), reg_var_to_origin: RefCell::new(HashMap::default()) }
+        BorrowckInferCtxt { infcx, prog, root_def_id, param_env, param_env_id, tainted_by_errors: std::cell::Cell::new(false), type_op_failed: std::cell::Cell::new(false), type_op_failure: RefCell::new(None), encountered_re_error: std::cell::Cell::new(false), universal_regions: None, region_bound_pairs: Vec::new(), mir_view: None, mir_views_outer: Vec::new(), reg_var_to_origin: RefCell::new(HashMap::default()), root_typeck: None }
     }
 
     pub(crate) fn param_env_id(&self) -> crate::tcx::ParamEnvId {
@@ -100,7 +106,7 @@ use crate::lang_items::LangItem;
 use crate::types::{UniverseIndex, AliasTyKind};
 use crate::types::variance::V;
 use crate::next_solver::{Goal, Predicate, PredicateKind, ClauseKind, Term};
-use crate::next_solver::type_op::{Normalize, ProvePredicate, CustomTypeOp, AscribeUserType};
+use crate::next_solver::type_op::{Normalize, NormalizeClauses, ProvePredicate, CustomTypeOp, AscribeUserType};
 
 impl<'tcx> BorrowckInferCtxt<'tcx> {
     /// type_check/mod.rs: the driver supplies the renumbered body's universal
@@ -136,10 +142,14 @@ impl<'tcx> BorrowckInferCtxt<'tcx> {
     }
 
     fn fully_perform_op<Op: TypeOp>(&self, out: &mut MirTypeckRegionConstraints, locations: Locations, category: ConstraintCategory, op: Op) -> Result<Op::Output, NoSolution> {
+        // `TypeOp::try_fast_path` (rustc asks it inside the op's scrape): its answer registers nothing,
+        // constrains no region, opens no universe and touches no opaque type, so the bookkeeping below
+        // has nothing to record for it.
+        if let Some(output) = op.try_fast_path(&self.infcx, self.prog) { return Ok(output); }
         let span = self.locations_span(locations);
         let before = self.infcx.universe();
         let input = op.input();
-        let input_dbg = input.clone();
+        let input_dbg = nosolution_trace().then(|| input.clone());
         let opaques_before = self.infcx.inner.borrow_mut().opaque_types().num_entries();
         let result = super::type_check::canonical::fully_perform_op_raw(self,
             self.universal_regions.as_ref().expect("MIR type ops require universal regions"), &self.region_bound_pairs,
@@ -149,9 +159,20 @@ impl<'tcx> BorrowckInferCtxt<'tcx> {
         if result.is_err() {
             self.tainted_by_errors.set(true);
             self.type_op_failed.set(true);
-            if std::env::var_os("MAKEPAD_RUN_NOSOLUTION_TRACE").is_some() {
+            if self.type_op_failure.borrow().is_none() {
                 let show = |t| crate::typeck::ty_to_string(false, self.prog, &self.tcx, t);
-                let what = match &input_dbg {
+                let what = match &input {
+                    crate::next_solver::type_op::TypeOpInput::Normalize(_, t) => format!("normalize `{}`", show(*t)),
+                    crate::next_solver::type_op::TypeOpInput::ProvePredicate(_, p) => format!("prove {:?}", p.kind),
+                    crate::next_solver::type_op::TypeOpInput::AscribeUserType(_, t, _) => format!("ascribe a user type to `{}`", show(*t)),
+                    crate::next_solver::type_op::TypeOpInput::DropckOutlives(_, t) => format!("the drop outlives of `{}`", show(*t)),
+                    crate::next_solver::type_op::TypeOpInput::Custom => "a relation of the body's types".to_string(),
+                };
+                *self.type_op_failure.borrow_mut() = Some(what);
+            }
+            if let Some(input_dbg) = &input_dbg {
+                let show = |t| crate::typeck::ty_to_string(false, self.prog, &self.tcx, t);
+                let what = match input_dbg {
                     crate::next_solver::type_op::TypeOpInput::Normalize(_, t) => format!("normalize {}", show(*t)),
                     crate::next_solver::type_op::TypeOpInput::ProvePredicate(_, p) => format!("prove {:?}", p.kind),
                     other => format!("{other:?}"),
@@ -220,6 +241,7 @@ impl<'tcx> BorrowckInferCtxt<'tcx> {
 
 impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
     fn universe(&self) -> UniverseIndex { self.infcx.universe() }
+    fn num_region_vars(&self) -> usize { self.infcx.num_region_vars() }
     fn create_next_universe(&mut self) -> UniverseIndex { self.infcx.create_next_universe() }
     fn next_nll_region_var(&mut self, origin: NllRegionVariableOrigin, universe: UniverseIndex) -> RegionId { self.infcx.next_nll_region_var_in_universe(origin, universe) }
     fn to_region_vid(&self, r: RegionId) -> RegionVid {
@@ -236,45 +258,56 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
     }
     fn relate_opaque(&mut self, out: &mut MirTypeckRegionConstraints, a: TyId, variance: V, b: TyId, locations: Locations, category: ConstraintCategory) -> Result<(), NoSolution> {
         let env = self.param_env_id();
-        // The regions relating the value to the opaque's hidden type are the opaque type's constraints (rustc
-        // adds them when it equates each use with the final hidden type, `ConstraintCategory::OpaqueType`),
-        // not those of the assignment that defines it (a returned value is `Return`, not the hidden type).
-        let _ = category;
-        self.fully_perform_op(out, locations, ConstraintCategory::OpaqueType, CustomTypeOp::new(|ocx: &mut crate::next_solver::fulfill::ObligationCtxt<'_, '_>| {
+        // rustc_borrowck/src/type_check/relate_tys.rs `register_goals` proves the goals at the relation's
+        // locations with its category. A call whose result is returned uses `Return`.
+        // At the definition site, `equate_hidden_types` adds `OpaqueType` constraints at every location.
+        self.fully_perform_op(out, locations, category, CustomTypeOp::new(|ocx: &mut crate::next_solver::fulfill::ObligationCtxt<'_, '_>| {
             let goals = ocx.infcx.at(ocx.prog, env).relate(a, variance, b).map_err(|_| NoSolution)?;
             ocx.register_obligations(goals); Ok(())
         }))
     }
     fn prove_trait_ref(&mut self, out: &mut MirTypeckRegionConstraints, trait_: LangItem, args: &[GenericArg], locations: Locations, category: ConstraintCategory) {
-        let def = self.tcx.lang_items.get(trait_).unwrap_or_else(|| panic!("required trait lang item: {trait_:?}"));
+        // A program without core has no `Sized` or `Copy` lang item and nothing of them to prove: sizedness is the
+        // solver's (trait_goals.rs), and building chose each copy without the trait.
+        let Some(def) = self.tcx.lang_items.get(trait_) else { return };
+        // `try_fast_path`'s sizedness rule (prove_predicate.rs:13), asked before the predicate is built
+        if let (LangItem::Sized | LangItem::MetaSized, Some(&GenericArg::Type(ty))) = (trait_, args.first()) {
+            if crate::next_solver::eval_ctxt::fast_path::sizedness_holds(&self.infcx, self.prog, self.param_env_id(), def, trait_ == LangItem::MetaSized, ty) { return; }
+        }
         let op = ProvePredicate { predicate: crate::next_solver::collect::trait_predicate(def, args.to_vec()) };
         let _ = self.fully_perform_op(out, locations, category, ParamEnvAnd { param_env: self.param_env_id(), value: op });
+    }
+    fn type_must_outlive(&mut self, out: &mut MirTypeckRegionConstraints, ty: TyId, region: RegionId, locations: Locations, span: Span,
+        outer: ConstraintCategory, category: ConstraintCategory) {
+        let universals = self.universal_regions.as_ref().expect("MIR type ops require universal regions");
+        super::type_check::constraint_conversion::ConstraintConversion::new(self, universals, &self.region_bound_pairs, &self.param_env.clauses,
+            locations, span, outer, out).convert_type_outlives(ty, region, category);
     }
     fn prove_wf(&mut self, out: &mut MirTypeckRegionConstraints, ty: TyId, locations: Locations, category: ConstraintCategory) {
         let op = ProvePredicate { predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::WellFormed(Term::Ty(ty)))) };
         let _ = self.fully_perform_op(out, locations, category, ParamEnvAnd { param_env: self.param_env_id(), value: op });
     }
     fn normalize_and_prove_instantiated_clauses(&mut self, out: &mut MirTypeckRegionConstraints, owner: ClauseOwner, args: &[GenericArg], locations: Locations) {
+        // canonical.rs:143: each clause is normalized, which defines no opaque type (`NormalizeClauses`), then
+        // proved; proving one relates the body's opaque types like any other relation of the body, so a callee's
+        // `impl Trait` output met by the hidden type typeck gave the call is a use of it, not a failure.
         let def = self.clause_owner(owner); let env = self.param_env_id();
-        // (proving clauses never defines an opaque type: see `NormalizeSignature`)
-        let mode = self.infcx.typing_mode.get();
-        if matches!(mode, crate::tcx::TypingMode::PostTypeckUntilBorrowck { .. }) {
-            self.infcx.typing_mode.set(crate::tcx::TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: Default::default() });
-        }
-        let _ = self.fully_perform_op(out, locations, ConstraintCategory::Predicate(self.locations_span(locations), def), CustomTypeOp::new(|ocx: &mut crate::next_solver::fulfill::ObligationCtxt<'_, '_>| {
-            for p in ocx.infcx.tcx.clauses_of(ocx.prog, def) {
-                let p = ocx.infcx.tcx.instantiate_predicate(ocx.prog, def, args, &p);
-                let predicate = ocx.normalize_predicate(&env, &p);
-                ocx.register_obligation(Goal { param_env: env.clone(), predicate });
-            }
+        let category = ConstraintCategory::Predicate(self.locations_span(locations), def);
+        let clauses = self.tcx.clauses_of(self.prog, def).iter().map(|p| self.tcx.instantiate_predicate(self.prog, def, args, p)).collect();
+        let Ok(clauses) = self.fully_perform_op(out, locations, category, ParamEnvAnd { param_env: env.clone(), value: NormalizeClauses { clauses } }) else { return };
+        let _ = self.fully_perform_op(out, locations, category, CustomTypeOp::new(|ocx: &mut crate::next_solver::fulfill::ObligationCtxt<'_, '_>| {
+            for predicate in clauses { ocx.register_obligation(Goal { param_env: env.clone(), predicate }); }
             Ok(())
         }));
-        self.infcx.typing_mode.set(mode);
     }
     fn normalize(&mut self, out: &mut MirTypeckRegionConstraints, ty: TyId, locations: Locations) -> TyId {
         self.fully_perform_op(out, locations, ConstraintCategory::Boring, ParamEnvAnd { param_env: self.param_env_id(), value: Normalize { value: ty } }).unwrap_or(ty)
     }
     fn deeply_normalize_sig(&mut self, out: &mut MirTypeckRegionConstraints, sig: &FnSig, at: Location) -> Result<FnSig, ()> {
+        // normalize.rs:15 try_fast_path: a signature without aliases is its own normalization, and no
+        // fn pointer type is made for it (normalize_type_op's own fast path, taken before interning).
+        let tys = &self.tcx.tys;
+        if sig.inputs.iter().chain([&sig.output]).all(|&t| !tys.may_project(t) && !tys.has_opaque(t)) { return Ok(sig.clone()); }
         let value = self.tcx.tys.intern(TyKind::FnPtr(self.tcx.tys.mk_list(&sig.inputs), sig.output, sig.header, 0));
         let ty = self.fully_perform_op(out, Locations::Single(at), ConstraintCategory::Boring, ParamEnvAnd { param_env: self.param_env_id(), value: Normalize { value } }).map_err(|_| ())?;
         let TyKind::FnPtr(inputs, output, header, _) = self.tcx.tys.kind(ty) else { unreachable!() };
@@ -323,7 +356,7 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
     /// `FnPtr` binder instantiated with fresh variables.
     fn closure_user_provided_sig(&mut self, body: &Body) -> Option<FnSig> {
         let mir::BodyKind::Closure(expr) = body.source.kind else { return None };
-        let typeck = self.tcx.typeck(self.prog, self.root_def_id);
+        let typeck = self.root_typeck.expect("a closure body is borrow-checked with its typeck root's body (driver.rs check_group)");
         let canonical = typeck.user_provided_sigs.get(&expr)?.clone();
         let sig = crate::next_solver::canonical::user_type::instantiate_user_signature(&self.infcx, &canonical);
         let TyKind::FnPtr(inputs, output, header, bound) = *self.tcx.tys.kind(sig) else { unreachable!("closure signature is a FnPtr") };
@@ -339,10 +372,8 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
     fn fn_def_sig(&self, def: DefId, args: &[TyId], regions: crate::types::RegionArgsId) -> PolyFnSig {
         let args = self.tcx.complete_args(self.prog, def, args, regions);
         let sig = self.tcx.fn_item_sig(self.prog, def).expect("FnDef signature");
-        let ty = self.tcx.tys.intern(TyKind::FnPtr(self.tcx.tys.mk_list(&sig.params), sig.ret, sig.header, sig.bound_regions));
-        let ty = self.tcx.instantiate_ty(self.prog, def, &args, ty);
-        let TyKind::FnPtr(inputs, output, header, bound_regions) = self.tcx.tys.kind(ty) else { unreachable!() };
-        PolyFnSig { sig: FnSig { inputs: self.tcx.tys.list(*inputs).to_vec(), output: *output, header: *header }, bound_regions: *bound_regions }
+        let (inputs, output) = self.tcx.instantiate_sig_tys(self.prog, def, &args, &sig.params, sig.ret);
+        PolyFnSig { sig: FnSig { inputs, output, header: sig.header }, bound_regions: sig.bound_regions }
     }
     fn field_ty(&self, base: PlaceTy, field: FieldIdx) -> Option<TyId> {
         match self.tcx.tys.kind(base.ty) {
@@ -473,7 +504,7 @@ impl BorrowckTypeOps for BorrowckInferCtxt<'_> {
         BorrowckTypeOps::normalize(self, out, ty, locations)
     }
     fn type_is_sized_modulo_regions(&mut self, ty: TyId) -> bool {
-        let def = self.tcx.lang_items.get(LangItem::Sized).expect("Sized lang item");
+        let Some(def) = self.tcx.lang_items.get(LangItem::Sized) else { return true };
         self.infcx.evaluate_obligation(self.prog, Goal { param_env: self.param_env_id(), predicate: crate::next_solver::collect::trait_predicate(def, vec![GenericArg::Type(ty)]) }).must_apply_modulo_regions()
     }
     fn simd_const_arg(&self, def: DefId) -> Option<(usize, &'static str)> {
@@ -628,4 +659,11 @@ impl crate::types::fold::TypeFolder for FreeRegionsVisitor<'_, '_> {
         }
         ty
     }
+}
+
+/// RELAX_NOSOLUTION_TRACE=1: print each failed MIR type op's input. Read once, since
+/// `fully_perform_op` asks for every op and the copy of the input is made only when it is set.
+fn nosolution_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELAX_NOSOLUTION_TRACE").is_some())
 }

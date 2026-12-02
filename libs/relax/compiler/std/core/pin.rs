@@ -20,7 +20,7 @@ unsafe impl<P: PinSafePointer> PinSafePointer for Pin<P> {}
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 #[fundamental]
-#[cfg_attr(not(relax_check), lang = "pin")]
+#[lang = "pin"]
 pub struct Pin<P> {
     pointer: P,
 }
@@ -42,7 +42,7 @@ impl<P: Deref> Pin<P> {
     {
         Pin { pointer }
     }
-    #[cfg_attr(not(relax_check), lang = "new_unchecked")]
+    #[lang = "new_unchecked"]
     pub const unsafe fn new_unchecked(pointer: P) -> Pin<P> {
         Pin { pointer }
     }
@@ -64,6 +64,11 @@ impl<P: DerefMut> Pin<P> {
     pub const fn as_mut(&mut self) -> Pin<&mut P::Target> {
         Pin { pointer: &mut *self.pointer }
     }
+    /// `Pin<&mut Pin<P>>` -> `Pin<&mut P::Target>`, as real core's (tokio's AsyncRead / AsyncWrite
+    /// for `Pin<P>` call it).
+    pub fn as_deref_mut(self: Pin<&mut Pin<P>>) -> Pin<&mut P::Target> {
+        Pin { pointer: &mut *self.pointer.pointer }
+    }
     pub fn set(&mut self, value: P::Target)
     where
         P::Target: Sized,
@@ -76,9 +81,15 @@ impl<'a, T: ?Sized> Pin<&'a T> {
     pub const fn get_ref(self) -> &'a T {
         self.pointer
     }
+    pub unsafe fn map_unchecked<U: ?Sized, F: FnOnce(&T) -> &U>(self, func: F) -> Pin<&'a U> {
+        Pin { pointer: func(self.pointer) }
+    }
 }
 
 impl<'a, T: ?Sized> Pin<&'a mut T> {
+    pub const fn into_ref(self) -> Pin<&'a T> {
+        Pin { pointer: self.pointer }
+    }
     pub const fn get_mut(self) -> &'a mut T
     where
         T: Unpin,
@@ -90,6 +101,22 @@ impl<'a, T: ?Sized> Pin<&'a mut T> {
     }
     pub unsafe fn map_unchecked_mut<U: ?Sized, F: FnOnce(&mut T) -> &mut U>(self, func: F) -> Pin<&'a mut U> {
         Pin { pointer: func(self.pointer) }
+    }
+}
+
+impl<T: ?Sized> Pin<&'static T> {
+    /// rustc 1.61.0 (pin_static_ref): pins a shared reference for its static lifetime.
+    pub const fn static_ref(r: &'static T) -> Pin<&'static T> {
+        // SAFETY: the static borrow keeps the referent in place.
+        unsafe { Pin::new_unchecked(r) }
+    }
+}
+
+impl<T: ?Sized> Pin<&'static mut T> {
+    /// rustc 1.61.0 (pin_static_ref): pins a mutable reference for its static lifetime.
+    pub const fn static_mut(r: &'static mut T) -> Pin<&'static mut T> {
+        // SAFETY: the static borrow keeps the referent in place.
+        unsafe { Pin::new_unchecked(r) }
     }
 }
 

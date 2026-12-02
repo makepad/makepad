@@ -1,0 +1,2127 @@
+//! The unit's construction, layouts, coroutines, vtables and function slots.
+
+use super::*;
+
+// ------------------------------------------------------------ the unit
+
+/// Query-local SCCs: rustc_data_structures/src/graph/scc/mod.rs,
+/// SccsConstruction::walk_unvisited_node. Keep returned provisional members on the stack
+/// until their root completes; every member then has the root's answer. These queries
+/// combine with OR (drop, cycle = false) or AND (Unpin, cycle = true).
+#[derive(Default)]
+pub(super) struct TypeCycle {
+    pub(super) at: crate::fxhash::HashMap<TyId, usize>,
+    pub(super) stack: Vec<(TyId, usize)>, // type, lowlink
+    pub(super) current: Option<usize>,
+}
+
+impl TypeCycle {
+    pub(super) fn query(&mut self, t: TyId, cache: &crate::conc::MemoMap<TyId, bool>, seed: bool, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        if let Some(r) = cache.get(&t) { return r; }
+        if let Some(&at) = self.at.get(&t) {
+            let current = self.current.unwrap();
+            self.stack[current].1 = self.stack[current].1.min(at);
+            return seed;
+        }
+        let depth = self.stack.len();
+        self.at.insert(t, depth);
+        self.stack.push((t, depth));
+        let parent = self.current.replace(depth);
+        let r = f(self);
+        self.current = parent;
+        let low = self.stack[depth].1;
+        if low == depth {
+            for (t, _) in self.stack.drain(depth..) {
+                self.at.remove(&t);
+                cache.insert(t, r);
+            }
+        } else if let Some(parent) = parent {
+            self.stack[parent].1 = self.stack[parent].1.min(low);
+        }
+        r
+    }
+}
+
+/// A unit's data and statics parts of its reservation.
+pub(super) const UNIT_DATA_SIZE: u64 = 768 << 20;
+
+pub(crate) const UNIT_RW_SIZE: u64 = 256 << 20;
+
+/// A unit's code window: all of code's pc-relative reach (x64 rel32: +-2 GB; arm64 adrp: +-4 GB)
+/// that the data, statics and symbol values after it leave, so its first byte still reaches the
+/// last symbol value. Code is never freed: this is what a session can ever install. Address space
+/// only: pages are committed as code lands.
+pub(super) const UNIT_CODE_SIZE: u64 = (if cfg!(target_arch = "aarch64") { 4 << 30 } else { 2 << 30 }) - UNIT_DATA_SIZE - UNIT_RW_SIZE - (crate::syms::SYM_CAP * 8) as u64;
+
+// queries.rs:58-108: evaluate the resolved instance through the registered
+// compiler provider; the final result is independent of its executable storage.
+pub(super) fn const_eval_to_valtree(context: usize, _env: crate::tcx::TypingEnv, def: DefId,
+    args: &[relax_types::consts::GenericArg],
+) -> relax_types::const_eval::EvalToValTreeResult {
+    use relax_types::consts::GenericArg;
+    use relax_types::const_eval::{ErrorHandled, evaluation_error};
+    let u = unsafe { &*(context as *const Unit) };
+    let mut compact = Vec::new();
+    for arg in args {
+        let ty = match *arg {
+            GenericArg::Lifetime(_) => continue,
+            GenericArg::Type(t) => t,
+            GenericArg::Const(c) => u.tcx.tys.intern(TyKind::Const(c)),
+        };
+        if u.tcx.tys.flags(ty).contains(crate::types::TypeFlags::HAS_TY_PARAM) { return Err(ErrorHandled::TooGeneric); }
+        compact.push(ty);
+    }
+    let ty = u.tcx.type_of(&u.prog, def).map_err(|_| evaluation_error())?;
+    let ty = u.tcx.instantiate_ty(&u.prog, def, args, ty);
+    let ty = if u.tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ALIAS) {
+        u.tcx.try_normalize_erasing_regions(&u.prog, crate::tcx::TypingEnv::fully_monomorphized(&u.prog), ty)
+            .map_err(|_| ErrorHandled::Reported(relax_types::const_eval::ValTreeCreationError::NonSupportedType(ty)))?
+    } else {
+        ty
+    };
+    // lowering ahead (off the owner): a constant the owner evaluated, from the shared table (the
+    // take checks it as const_addr_shared's); one nobody evaluated is noted for the owner's
+    // const_drain, and the request below ends the lowering (NeedsUnit) until the next round. A
+    // warm run evaluates none of them on its own (its code comes from the disk cache): every
+    // background build whose body names `[T; N]` with N a constant item bailed for the run (warm
+    // race: 200 O2 builds per session dropped on their own front at this request)
+    if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) {
+        if let Some(addr) = u.front.consts.get(&(def, compact.clone())) {
+            LOWER_AHEAD_IDS.with(|x| x.borrow_mut().consts.push((def, compact.clone(), addr)));
+            return crate::valtrees::const_to_valtree(u, addr, ty);
+        }
+        if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
+            want(Wanted::Const(def, compact.clone()), u.tcx.collect_epoch.load(Ordering::SeqCst));
+        }
+    }
+    // a unit call: the value, and whether this evaluation (not an earlier one of the same
+    // build) deferred -- the flag belongs to the evaluation's own frame
+    let (value, deferred, refused) = owner::call(owner::Class::Job, || {
+        let prev = DEFERRED_ABORT.with(|a| a.replace(false));
+        let refusal = RefusalFrame::enter();
+        let stand_ins = relax_types::cycle::stand_ins();
+        let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let addr = match unsafe { (&mut *u.self_ptr.0).const_addr(def, compact) } {
+                Some(addr) => addr,
+                // evaluated across a cycle: its E0391 is the report (no E0080 beside it)
+                None if relax_types::cycle::stand_ins() != stand_ins => {
+                    return Err(ErrorHandled::Reported(relax_types::const_eval::ValTreeCreationError::CyclicConst));
+                }
+                None => return Err(evaluation_error()),
+            };
+            crate::valtrees::const_to_valtree(u, addr, ty)
+        }));
+        let refused = refusal.refused();
+        drop(refusal);
+        // served nested and blocked by an earlier request: the request is posted again
+        let value = match value {
+            Err(p) if p.is::<crate::preempt::OwnerBusy>() || p.is::<crate::preempt::PublishBail>() => std::panic::resume_unwind(p),
+            v => v,
+        };
+        let deferred = DEFERRED_ABORT.with(|a| a.get());
+        DEFERRED_ABORT.with(|a| a.set(prev || deferred));
+        (value, deferred, refused)
+    });
+    match value {
+        // The initializer needs a module the post-boot loader has not loaded yet: that is no
+        // value and no evaluation error of the program. Nothing may cache or report it, so it
+        // leaves this query (and every query above it) as a cancellation, and the build that
+        // asked fails with DEFERRED_RETRY (build_rir); its outer compile loads and rebuilds.
+        Ok(Err(_)) if deferred && BUILD_DEPTH.with(|d| d.get()) > 0 => std::panic::resume_unwind(Box::new(crate::preempt::NeedsLoad)),
+        // it read a constant whose body has type errors: those are the report (refuses_tainted)
+        Ok(Err(_)) if refused => Err(ErrorHandled::Reported(relax_types::const_eval::ValTreeCreationError::Tainted)),
+        Ok(value) => value,
+        Err(payload) => {
+            if crate::preempt::is_cancelled(&*payload) { std::panic::resume_unwind(payload); }
+            Err(evaluation_error())
+        }
+    }
+}
+
+impl Unit {
+    pub(crate) fn flush_query_errors(&mut self, finished: bool) {
+        if !self.errors.is_empty() { self.query_errors.note_reported_error(); }
+        if finished { self.query_errors.flush_delayed(); }
+        let (errors, warnings) = self.query_errors.drain_reported();
+        for error in errors {
+            let message = if error.cause.body_id == crate::program::NO_DEF { error.message }
+                else { self.prog.record_error(self.prog.def(error.cause.body_id).file, error.cause.span, "typeck", error.message) };
+            self.note_error(message);
+        }
+        for warning in warnings { eprintln!("warning: {}", warning.message); }
+    }
+
+    /// Records a build error (identity state: the message is the program's).
+    pub(crate) fn note_error(&mut self, m: String) {
+        // (a compile job running the program's initializer lost its code: no error of the program)
+        if self.code_ended.load(Ordering::Acquire) {
+            return;
+        }
+        let _k = crate::zone_alloc::kept();
+        let m = m.clone();
+        self.errors.push(m);
+    }
+
+    pub(super) fn new_with(mut prog: Program, tcx: Tcx, core_crate: u32, _once: &'static std::sync::Once) -> Box<Unit> {
+        crate::borrowck::lazy::set_panic_sink(crate::hot_failure::checker_panic);
+        owner::start();
+        let query_errors = tcx.dcx.clone();
+        let sess = prog.session.clone();
+        // Restored files bypass load_file; seed their diagnostic identities too.
+        if sess.runtime.profile {
+            for file in 0..prog.file_paths.len() { prog.exec_profile_file(file as u32); }
+        }
+        let options = &sess.options;
+        // a unit without a core crate (unit tests' programs) is not a web build
+        let web_target = prog.crates.get(core_crate as usize).is_some_and(|c| c.cfg.set.iter().any(|s| s == "relax_web"));
+        if web_target {
+            crate::web::activate().expect("reserve web linear memory");
+        }
+        let _mem = crate::memstat::tag(crate::memstat::Tag::Unit);
+        // One reservation, so code reaches everything of the unit pc-relatively (x64 rel32:
+        // +-2 GB; arm64 adrp: +-4 GB): [code (glue, fns)][data][statics][symbol values]. Only
+        // host / C symbols are outside it. The function slots (thunks, stubs, table words,
+        // tier records) are in segments of their own, reserved as ids reach them: code calls
+        // through full 64-bit addresses.
+        // no-codegen mode: nothing below maps executable memory or writes code (os::mem refuses)
+        let no_codegen = options.no_codegen;
+        if no_codegen {
+            if !cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+                panic!("relax run: RELAX_NO_CODEGEN is supported on arm64 Apple targets only");
+            }
+            os::mem::set_no_codegen();
+        }
+        // at exit: no executable memory that no image backs (anything that generated code);
+        // RELAX_EXEC_CHECK=1 runs the same check in JIT mode (where it must find the JIT)
+        if no_codegen || std::env::var_os("RELAX_EXEC_CHECK").is_some() {
+            EXEC_CHECK.store(true, Ordering::Relaxed);
+            #[cfg(target_vendor = "apple")]
+            {
+                extern "C" fn at_exit_check() {
+                    exec_check();
+                }
+                _once.call_once(|| makepad_core_util::process_end::at_exit(at_exit_check));
+            }
+        }
+        // the wasm32 web target's program: the unit lives in the linear memory's window (web32.rs)
+        let w32 = prog.ptr_bytes == 4;
+        let exec_size: u64 = if w32 { crate::web32::UNIT_CODE } else { UNIT_CODE_SIZE };
+        let data_size: u64 = if w32 { crate::web32::UNIT_DATA } else { UNIT_DATA_SIZE };
+        let rw_size: u64 = UNIT_RW_SIZE;
+        let syms_size = (crate::syms::SYM_CAP * 8) as u64;
+        let exec_base = if w32 {
+            crate::web32::reserve_unit(exec_size as usize, (data_size + rw_size + syms_size) as usize)
+        } else {
+            os::mem::reserve(exec_size as usize, (data_size + rw_size + syms_size) as usize)
+        };
+        let misc = exec_base;
+        let data_base = exec_base + exec_size;
+        let rw_base = data_base + data_size;
+        let syms_base = rw_base + rw_size;
+        // the symbol values are written outside the bump allocators (no-op where the OS overcommits)
+        os::mem::commit(syms_base, syms_size as usize);
+        // identity state below (the provided crates' shims, the slot table, the unit itself) is
+        // built in the kept heap; the compile state (prog, tcx, layouts, front) stays as built
+        let provided = crate::zone_alloc::kept_with(|| crate::provided::take_for(&prog));
+        // before anything is laid out: their types keep rustc's layout in a live session too
+        for (k, _) in &provided {
+            prog.crates[*k as usize].rustc_laid = true;
+        }
+        let (provided_types, opaque_layouts, check_layouts, handles, layout_reasons) = provided_type_tables(&prog, &provided);
+        let provided_types = crate::zone_alloc::kept_clone(&provided_types);
+        let provided_layout_reasons = crate::zone_alloc::kept_clone(&layout_reasons);
+        let provided_offsets = crate::zone_alloc::kept_with(|| handles.iter().filter(|(d, ..)| prog.def(*d).kind == DefKind::Struct).map(|(d, _, _, offs, _)| (*d, *offs)).collect::<HashMap<DefId, &'static [u64]>>());
+        let slots = crate::zone_alloc::kept_with(|| {
+            if no_codegen {
+                Box::new(relax_backend::rir::SlotTable::new(NC_STRIDE as u64, NC_STRIDE as u64, 8, TIER_REC as u64))
+            } else {
+                Box::new(relax_backend::rir::SlotTable::new(THUNK_SIZE as u64, STUB_SIZE as u64, if crate::harness::live::enabled() { 16 } else { 8 }, TIER_REC as u64))
+            }
+        });
+        // no-codegen: segment 0 is a window of the precompiled thunk and stub pools and the
+        // static table (no further segments), taken at the unit's first slot (ensure_slots)
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        if no_codegen {
+            let g = static_glue::glue();
+            relax_codegen::interp::set_static_thunks(g.thunks, NC_STRIDE as u64, static_glue::SLOTS as u64, g.table);
+            // tier-up: the interpreter's count stubs call the hot path directly
+            relax_codegen::interp::set_hot(rt_hot);
+            relax_codegen::interp::set_tls_fn(static_glue::tls_block_c);
+        }
+        let slots_ptr = relax_backend::rir::SlotsPtr(&*slots);
+        let unit = Unit {
+            session: crate::zone_alloc::kept_with(|| prog.session.clone()),
+            prog,
+            tcx,
+            provided_shared: std::sync::OnceLock::new(),
+            routes_allocator: provided.iter().any(|(_, p)| p.runs_in_program()),
+            provided,
+            provided_static_index: std::sync::OnceLock::new(),
+            provided_types,
+            provided_offsets,
+            provided_layout_reasons,
+            provided_std_same: std::sync::OnceLock::new(),
+            lay: { let mut l = crate::layout::Layouts::new(); l.opaque = opaque_layouts; l },
+            fns: crate::conc::AppendVec::new_slots(u32::MAX as usize + 1),
+            reload_slots: Default::default(),
+            reload_rir: None,
+            built_digests: Default::default(),
+            reload_errors: Default::default(),
+            reload_specs: Default::default(),
+            flights: Default::default(),
+            fn_map: crate::conc::MemoMap::new_kept(17),
+            fn_create: Default::default(),
+            consts: Default::default(),
+            const_readers: Default::default(),
+            body_deps: Default::default(),
+            fact_deps: Default::default(),
+            statics: Default::default(),
+            rt_static_initials: Default::default(),
+            const_certs: Default::default(),
+            tls_places: Default::default(),
+            sections: Default::default(),
+            sites: crate::zone_alloc::kept_with(Default::default),
+            site_ix: Default::default(),
+            panic_hook: std::sync::atomic::AtomicUsize::new(0),
+            payload_end: std::sync::atomic::AtomicUsize::new(0),
+            std_default_hook: std::sync::atomic::AtomicUsize::new(0),
+            rs: RtSyms { tls_base: relax_backend::rir::Sym::new(0), coverage_disabled: relax_backend::rir::Sym::new(0), fmt_str: relax_backend::rir::Sym::new(0), fmt_int: relax_backend::rir::Sym::new(0), fmt_float: relax_backend::rir::Sym::new(0), fmt_print: relax_backend::rir::Sym::new(0), panic_site: relax_backend::rir::Sym::new(0), panic_bounds: relax_backend::rir::Sym::new(0), str_eq: relax_backend::rir::Sym::new(0), fmod: relax_backend::rir::Sym::new(0), fmodf: relax_backend::rir::Sym::new(0), panic_impl: relax_backend::rir::Sym::new(0), thread_run: relax_backend::rir::Sym::new(0), catch_panic: relax_backend::rir::Sym::new(0), args: relax_backend::rir::Sym::new(0), memcpy: relax_backend::rir::Sym::new(0), memmove: relax_backend::rir::Sym::new(0), memset: relax_backend::rir::Sym::new(0), fmt_push: relax_backend::rir::Sym::new(0), fmt_pop: relax_backend::rir::Sym::new(0), resume: relax_backend::rir::Sym::new(0), land: relax_backend::rir::Sym::new(0), panicking: relax_backend::rir::Sym::new(0), rethrow: relax_backend::rir::Sym::new(0), ic_record: relax_backend::rir::Sym::new(0) },
+            // the made cells, which the program's code sets (lower.rs note_made): a wasm32 program
+            // addresses them through 32-bit offsets, so they are in its window (as its domain static
+            // blocks and block counters are); a host page above 4 GB read as its low 32 bits was
+            // another place of the window, unmapped (a segfault at the first trait object made) or
+            // the program's own memory
+            syms: crate::syms::Syms::new(syms_base, rw_base, if w32 { crate::web32::alloc(crate::syms::SYM_CAP) } else { alloc_rw(crate::syms::SYM_CAP) }),
+            cache: None,
+            pending_cache_records: Vec::new(),
+            pending_cache_cursor: 0,
+            start_order: Vec::new(),
+            rt: Rt { fmt_str: 0, fmt_int: 0, fmt_float: 0, fmt_print: 0, panic_site: 0, panic_bounds: 0, str_eq: 0, fmod: 0, fmodf: 0, panic_impl: 0, thread_run: 0, catch_panic: 0, args: 0, memcpy: 0, memmove: 0, memset: 0, fmt_push: 0, fmt_pop: 0, resume: 0, land: 0, panicking: 0, rethrow: 0 },
+            bodies: Default::default(),
+            old_bodies: Default::default(),
+            preserve_log: Default::default(),
+            coro_rir: Default::default(),
+            coro_busy: Default::default(),
+            coro_waiting: Default::default(),
+            spec_cached: Default::default(),
+            unwind_drop_cache: Default::default(),
+            rt_note_names: crate::conc::MemoMap::new_kept(16),
+            rt_unnoted: Default::default(),
+            vtables: crate::conc::MemoMap::new_kept(16),
+            vtable_makers: Default::default(),
+            locations: Default::default(),
+            const_failed: std::collections::HashSet::new(),
+            interp_ahead: std::collections::HashMap::new(),
+            core_path_cache: crate::conc::MemoMap::with_bits(8),
+            unpin_cache: Default::default(),
+            query_errors,
+            errors: Vec::new(),
+            core_crate,
+            web_target,
+            exec_base,
+            exec_size,
+            slots,
+            lazy_entry: 0,
+            enter: 0,
+            leave: 0,
+            glue_end: 0,
+            code_ended: crate::zone_alloc::kept_with(|| std::sync::Arc::new(AtomicBool::new(false))),
+            #[cfg(windows)]
+            end_event: unsafe { os::win32::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) },
+            code_next: AtomicU64::new(misc),
+            code_end: exec_base + exec_size - os::mem::CODE_TAIL,
+            window_use: [const { AtomicU64::new(0) }; WIN_KINDS],
+            first_code: AtomicU64::new(0),
+            lean: AtomicBool::new(false),
+            lean_refused: AtomicU64::new(0),
+            lean_report: std::sync::OnceLock::new(),
+            veneers: Default::default(),
+            entry_thunks: Default::default(),
+            code_groups: Default::default(),
+            hot_code: Default::default(),
+            data_next: AtomicU64::new(data_base),
+            lit_data: Default::default(),
+            data_end: data_base + data_size,
+            ro_base: data_base,
+            // the first bytes stay unused: no domain symbol has the offset 0 (0 marks a static that failed)
+            rw_next: AtomicU64::new(rw_base + 64),
+            rw_end: rw_base + rw_size,
+            opt: relax_codegen::opt::OptCfg::from_options(options),
+            env: x64::Env { slots: slots_ptr, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: false, syms: 0, sym_class: 0, near: true },
+            stats: Stats::default(),
+            patch_log: Vec::new(),
+            patch_gen: 0,
+            file_gen: Default::default(),
+            forwards: Default::default(),
+            kept_old: Default::default(),
+            kept_at: Default::default(),
+            layout_groups: Vec::new(),
+            closure_owners: Default::default(),
+            // slot 0 of the block: the thread's domain static block (domain.rs)
+            tls_next: TLS_FIRST_FREE,
+            sandbox: Default::default(),
+            missing_stubs: Default::default(),
+            global_asm: std::sync::OnceLock::new(),
+            tier1: {
+                let t = Tier1Cfg::from_options(options);
+                TIER1_ENABLED.store(t.is_some(), Ordering::Relaxed);
+                t
+            },
+            retired: false,
+            keep_compile_state: false,
+            aux: false,
+            nc_window: std::sync::OnceLock::new(),
+            code: crate::zone_alloc::kept_with(Default::default),
+            kept_users: HashMap::new(),
+            retiers: HashMap::new(),
+            frequency_profiles: HashMap::new(),
+            devirt_unverified: HashMap::new(),
+            hot_entry: 0,
+            front: std::sync::Arc::new(FrontShared::new(&sess)),
+            wasm_export_id: crate::wasm_export::new_unit(),
+            ctfe_fn_bodies: Default::default(),
+            self_ptr: UnitPtr(std::ptr::null_mut()),
+        };
+        let mut u = crate::zone_alloc::kept_with(|| Box::new(unit));
+        #[cfg(unix)]
+        crate::zone_alloc::kept_with(|| fork_locks::register(&u));
+        if no_codegen {
+            #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+            {
+                let g = static_glue::glue();
+                u.lazy_entry = g.lazy_entry;
+                u.hot_entry = g.hot_entry;
+                u.enter = g.enter;
+                u.leave = g.leave;
+                ENDED_LEAVE.store(g.leave, Ordering::Release);
+            }
+        } else {
+            let lazy = x64::lazy_entry(rt_compile as *const () as usize as u64);
+            u.lazy_entry = u.emit_glue(&lazy, "relax::lazy_entry", x64::LAZY_ENTRY_FRAME);
+            let hot = x64::lazy_entry(rt_hot as *const () as usize as u64);
+            u.hot_entry = u.emit_glue(&hot, "relax::hot_entry", x64::LAZY_ENTRY_FRAME);
+            let (el, leave_off) = x64::enter_leave();
+            u.enter = u.emit_glue(&el, "relax::enter_leave", x64::ENTER_FRAME);
+            u.leave = u.enter + leave_off as u64;
+            keep_leave(&el, leave_off);
+            // the entry glue has its pages to itself: they outlive the run's code (`end_code`)
+            let page = os::mem::page_size();
+            u.glue_end = (u.code_next.load(Ordering::Relaxed) + page - 1) & !(page - 1);
+            u.code_next.store(u.glue_end, Ordering::Relaxed);
+        }
+        let ps = panic_tramp(rt_panic_site as *const () as usize as u64);
+        let pb = panic_tramp(rt_panic_bounds as *const () as usize as u64);
+        let pi = panic_tramp(rt_panic_impl as *const () as usize as u64);
+        u.rt = Rt {
+            fmt_str: rt_fmt_str as *const () as usize as u64,
+            fmt_int: rt_fmt_int as *const () as usize as u64,
+            fmt_float: rt_fmt_float as *const () as usize as u64,
+            fmt_print: rt_fmt_print as *const () as usize as u64,
+            panic_site: 0,
+            panic_bounds: 0,
+            str_eq: rt_str_eq as *const () as usize as u64,
+            fmod: rt_fmod as *const () as usize as u64,
+            fmodf: rt_fmodf as *const () as usize as u64,
+            panic_impl: 0,
+            thread_run: rt_thread_run as *const () as usize as u64,
+            catch_panic: rt_catch_panic as *const () as usize as u64,
+            args: rt_args as *const () as usize as u64,
+            memcpy: os::mem::mem_fns().0,
+            memmove: os::mem::mem_fns().1,
+            memset: os::mem::mem_fns().2,
+            fmt_push: rt_fmt_push as *const () as usize as u64,
+            fmt_pop: rt_fmt_pop as *const () as usize as u64,
+            resume: 0,
+            land: 0,
+            panicking: rt_panicking as *const () as usize as u64,
+            rethrow: rt_rethrow as *const () as usize as u64,
+        };
+        if no_codegen {
+            #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+            {
+                let g = static_glue::glue();
+                u.rt.panic_site = g.panic_site;
+                u.rt.panic_bounds = g.panic_bounds;
+                u.rt.panic_impl = g.panic_impl;
+                u.rt.resume = g.resume;
+                u.rt.land = g.land;
+            }
+            let _ = (ps, pb, pi);
+        } else {
+            u.rt.panic_site = u.emit_code(&ps, "relax::panic_site");
+            u.rt.panic_bounds = u.emit_code(&pb, "relax::panic_bounds");
+            u.rt.panic_impl = u.emit_code(&pi, "relax::panic_impl");
+            let rs = panic_tramp(rt_resume_unwind as *const () as usize as u64);
+            u.rt.resume = u.emit_code(&rs, "relax::resume");
+            let ld = x64::land();
+            u.rt.land = u.emit_code(&ld, "relax::land");
+        }
+        if w32 {
+            // the wasm32 program's runtime entries take and return offsets (web32.rs)
+            u.rt.fmt_str = crate::web32::w32_fmt_str as *const () as usize as u64;
+            u.rt.str_eq = crate::web32::w32_str_eq as *const () as usize as u64;
+            u.rt.thread_run = crate::web32::w32_thread_run as *const () as usize as u64;
+            u.rt.catch_panic = crate::web32::w32_catch_panic as *const () as usize as u64;
+            u.rt.args = crate::web32::w32_args as *const () as usize as u64;
+            u.rt.memcpy = crate::web32::w32_memcpy as *const () as usize as u64;
+            u.rt.memmove = crate::web32::w32_memmove as *const () as usize as u64;
+            u.rt.memset = crate::web32::w32_memset as *const () as usize as u64;
+            u.rt.fmt_pop = crate::web32::w32_fmt_pop as *const () as usize as u64;
+            u.rt.panic_impl = u.emit_code(&panic_tramp(crate::web32::w32_panic_impl as *const () as usize as u64), "relax::panic_impl");
+        }
+        u.env.resume = u.rt.resume;
+        #[cfg(not(target_arch = "aarch64"))]
+        if os::fault::NEEDS_HANG_TRAMP {
+            HANG_TRAMP.store(u.emit_code(&x64::hang_tramp(rt_hang as *const () as usize as u64), "relax::hang_tramp"), Ordering::Relaxed);
+        }
+        u.env.syms = u.syms.vals;
+        u.env.sym_class = u.syms.classes;
+        u.rs = RtSyms {
+            fmt_str: u.syms.intern(crate::syms::SymKind::Rt("fmt_str"), u.rt.fmt_str),
+            fmt_int: u.syms.intern(crate::syms::SymKind::Rt("fmt_int"), u.rt.fmt_int),
+            fmt_float: u.syms.intern(crate::syms::SymKind::Rt("fmt_float"), u.rt.fmt_float),
+            fmt_print: u.syms.intern(crate::syms::SymKind::Rt("fmt_print"), u.rt.fmt_print),
+            panic_site: u.syms.intern(crate::syms::SymKind::Rt("panic_site"), u.rt.panic_site),
+            panic_bounds: u.syms.intern(crate::syms::SymKind::Rt("panic_bounds"), u.rt.panic_bounds),
+            str_eq: u.syms.intern(crate::syms::SymKind::Rt("str_eq"), u.rt.str_eq),
+            fmod: u.syms.intern(crate::syms::SymKind::Rt("fmod"), u.rt.fmod),
+            fmodf: u.syms.intern(crate::syms::SymKind::Rt("fmodf"), u.rt.fmodf),
+            panic_impl: u.syms.intern(crate::syms::SymKind::Rt("panic_impl"), u.rt.panic_impl),
+            tls_base: u.syms.intern(crate::syms::SymKind::Rt("tls_base"), 0),
+            coverage_disabled: u.syms.intern(crate::syms::SymKind::Rt("coverage_disabled"), TLS_COVERAGE_DISABLED as u64),
+            thread_run: u.syms.intern(crate::syms::SymKind::Rt("thread_run"), u.rt.thread_run),
+            catch_panic: u.syms.intern(crate::syms::SymKind::Rt("catch_panic"), u.rt.catch_panic),
+            args: u.syms.intern(crate::syms::SymKind::Rt("args"), u.rt.args),
+            memcpy: u.syms.intern(crate::syms::SymKind::Rt("memcpy"), u.rt.memcpy),
+            memmove: u.syms.intern(crate::syms::SymKind::Rt("memmove"), u.rt.memmove),
+            memset: u.syms.intern(crate::syms::SymKind::Rt("memset"), u.rt.memset),
+            fmt_push: u.syms.intern(crate::syms::SymKind::Rt("fmt_push"), u.rt.fmt_push),
+            fmt_pop: u.syms.intern(crate::syms::SymKind::Rt("fmt_pop"), u.rt.fmt_pop),
+            resume: u.syms.intern(crate::syms::SymKind::Rt("resume"), u.rt.resume),
+            land: u.syms.intern(crate::syms::SymKind::Rt("land"), u.rt.land),
+            panicking: u.syms.intern(crate::syms::SymKind::Rt("panicking"), u.rt.panicking),
+            rethrow: u.syms.intern(crate::syms::SymKind::Rt("rethrow"), u.rt.rethrow),
+            ic_record: u.syms.intern(crate::syms::SymKind::Rt("ic_record"), relax_ic_record as *const () as usize as u64),
+        };
+        relax_codegen::opt::set_mem_fns(u.rs.memcpy, u.rs.memmove);
+        relax_codegen::loops::set_memset(u.rs.memset);
+        if w32 {
+            // the shadow stacks' thread-local words, one place for every unit of the run (the
+            // runtime reads them there: web32.rs), and the code transform (relax_codegen::web32)
+            let off = crate::web32::ss_off_or(|| u.tls_alloc(16, 8));
+            let ss = u.syms.intern(crate::syms::SymKind::Rt("w32_ss"), off as u64);
+            let grow = u.syms.intern(crate::syms::SymKind::Rt("w32_stack"), crate::web32::rt_w32_stack as *const () as usize as u64);
+            relax_codegen::web32::configure(relax_codegen::web32::Cfg { syms: u.syms.vals, base: crate::web32::BASE, ss, grow });
+        }
+        // runtime symbols lowering interns on first use: a cached entry may name them before any
+        // function of this run was lowered (the cache links them by name)
+        let _ = u.syms.intern(crate::syms::SymKind::Rt("divrem128"), crate::lower::divrem128_addr());
+        let _ = u.syms.intern(crate::syms::SymKind::Rt("cannot_unwind"), crate::lower::cannot_unwind_addr());
+        let _ = u.syms.intern(crate::syms::SymKind::Rt("made_late"), crate::lower::made_late_addr());
+        for (name, addr) in ["wide_f32", "wide_f64"].into_iter().zip(crate::lower::wide_float_addrs()) {
+            let _ = u.syms.intern(crate::syms::SymKind::Rt(name), addr);
+        }
+        let _ = u.syms.intern(crate::syms::SymKind::Rt("null"), 0);
+        u.init_tls();
+        // RELAX_PERTURB: shift what code must not depend on (syms.rs reloc_sig)
+        let n = crate::syms::perturb(options);
+        if n > 0 {
+            let _ = u.data(&vec![0x5a; (n * 72) as usize], 8, crate::syms::DataKind::Bytes);
+            let _ = u.rw_data(n * 40, 8);
+            for i in 0..n {
+                let _ = u.site(0, i as u32, "perturb");
+                let _ = u.syms.intern(crate::syms::SymKind::Foreign(format!("perturb{}", i)), 0);
+                let _ = u.fn_id(FnKey::Closure(u32::MAX, i as u32, u32::MAX));
+            }
+        }
+        // a call of a panic entry inlined into an invoked call's body unwinds into its pad
+        relax_codegen::opt::set_unwind_hosts(vec![u.rs.panic_site, u.rs.panic_bounds, u.rs.panic_impl]);
+        // layouts normalize projections in field types (`struct P(<P as Flags>::Internal)`)
+        // provided crates' trusted types: Relax's layout must be rustc's, else the type is used
+        // through the crate's fns only (opaque) and the mismatch is reported
+        if !check_layouts.is_empty() {
+            let probe = crate::layout::Layouts::new();
+            let mut demoted = Vec::new();
+            for (d, size, align, path, offs, enum_layout) in check_layouts {
+                let t = u.tcx.tys.intern(TyKind::Adt(d, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY));
+                let l = probe.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t);
+                if let Some(reason) = crate::provided::layout_mismatch(&u.prog, &u.tcx, d, l, size, align, offs, enum_layout) {
+                    eprintln!("relax: provided type {}: rustc lays it out in {} bytes (align {}, field offsets {:?}), Relax in {} (align {}, {:?}): opaque, used through the crate's fns only", path, size, align, offs, l.size, l.align, l.fields);
+                    demoted.push((d, size, align));
+                    crate::zone_alloc::kept_with(|| u.provided_layout_reasons.insert(d, crate::zone_alloc::kept_clone(&reason)));
+                }
+            }
+            for (d, size, align) in demoted {
+                u.lay.opaque.insert(d, (size, align));
+                crate::zone_alloc::kept_with(|| u.provided_types.insert(d, 0));
+            }
+        }
+        u.rustc_laid_handles(&handles);
+        u.self_ptr = UnitPtr(&mut *u as *mut Unit);
+        #[cfg(target_os = "android")]
+        u.slots.set_callable_hook(c_callable_hook, u.self_ptr.0 as usize);
+        u.tcx.const_eval_provider = Some(relax_types::const_eval::ConstEvalProvider {
+            context: u.self_ptr.0 as usize, evaluate: const_eval_to_valtree,
+        });
+        set_shared_front(&mut u, core_crate);
+        u.prog.body_memos.store(true, Ordering::Relaxed);
+        u.tcx.publish_collected();
+        install_ice_hook();
+        ensure_altstack();
+        os::fault::install();
+        u
+    }
+
+    /// The types of the provided crates `ks` whose values cross the boundary (provided::crossing_types).
+    pub(super) fn crossing_of(&self, ks: &[u32]) -> std::collections::HashSet<TyId> {
+        let pt = &self.provided_types;
+        let provided = &self.provided;
+        let opaque = &self.lay.opaque;
+        // A bound fn has a shim under its key, and a key ends in the fn's own name. Only the
+        // fns of those names are keyed, and only the ones a shim names get their signature
+        // worked out (it drags in lifetime resolution): the provided crates have thousands of
+        // fns the shims do not name, and this ran on the first lowering of a provided type.
+        let names: std::collections::HashSet<&str> = provided.iter().filter(|(pk, _)| ks.contains(pk)).flat_map(|(_, pc)| pc.shims.keys()).filter_map(|k| k.rsplit("::").next()).collect();
+        crate::provided::crossing_types(&self.prog, &self.tcx, ks, &|d| {
+            let def = self.prog.def(d);
+            if !names.contains(self.prog.syms.str(def.name)) {
+                return false;
+            }
+            let key = crate::provided::key(&self.prog, &self.tcx, d);
+            provided.iter().any(|(pk, pc)| *pk == def.krate && pc.shims.contains_key(key.as_str()))
+                && crate::provided::unbound_reason(&self.prog, &self.tcx, def.krate, d, &|a| pt.contains_key(&a)).is_none()
+        }, &|d| opaque.contains_key(&d))
+    }
+
+    /// The handle structs and primitive-repr enums among `handles` whose rustc layout is Relax's own
+    /// (provided::same_layout_handles) get it: no longer opaque, JIT-compiled code builds them and
+    /// reads their fields (`provided_rustc_layout`); rustc's drop and trait ops stay theirs.
+    pub(super) fn rustc_laid_handles(&mut self, handles: &HandleLayouts) {
+        let (same, rejected) = {
+            let (opaque, types) = (&self.lay.opaque, &self.provided_types);
+            crate::provided::same_layout_handles_with_reasons(&self.prog, &self.tcx, handles, &|d| opaque.contains_key(&d), &|d| types.contains_key(&d) && !opaque.contains_key(&d))
+        };
+        crate::zone_alloc::kept_with(|| self.provided_layout_reasons.extend(crate::zone_alloc::kept_clone(&rejected)));
+        for d in same {
+            self.lay.opaque.remove(&d);
+        }
+    }
+
+    /// A provided crate's handle laid out as rustc lays it out (rustc_laid_handles): its values
+    /// are the same bytes on both sides.
+    pub(crate) fn provided_rustc_layout(&self, d: DefId) -> bool {
+        self.provided_types.contains_key(&d) && !self.lay.opaque.contains_key(&d)
+    }
+
+    /// Field `fi` (of type `ft`) of a provided crate's opaque handle struct `d`, as JIT-compiled
+    /// code may reach it (lower.rs project): rustc's offset of the field (the handle's entry),
+    /// when the field is the same bytes on both sides (provided::handle_field_same: plain data,
+    /// pointers to the crate's values, a String or Vec of such data when the two stds lay them
+    /// out alike) or is itself a provided handle (a place: what JIT code does with it goes
+    /// through the crate's fns, or through this rule again). None: the field's bytes are rustc's
+    /// alone (its std's HashMap, ..): only the crate's fns read it. (A handle is opaque as a
+    /// whole when any field differs; compute_program's driver sets two bool fields of
+    /// ScriptVmBase, whose HashMap fields keep it opaque; makepad-script-test reads
+    /// ScriptTokenizer's `tokens`.)
+    pub(crate) fn provided_handle_field(&self, d: DefId, fi: u32, ft: TyId) -> Option<u32> {
+        let off = *self.provided_offsets.get(&d)?.get(fi as usize)?;
+        let krate = self.prog.def(d).krate;
+        let handle = matches!(self.tcx.tys.kind(ft), TyKind::Adt(fd, a, _) if a.is_empty() && self.provided_types.contains_key(fd));
+        if handle || crate::provided::trusted(&self.prog, &self.tcx, krate, ft, 0) {
+            return Some(off as u32);
+        }
+        let std_same = *self.provided_std_same.get_or_init(|| crate::provided::std_same(&self.prog, &self.tcx));
+        crate::provided::handle_field_same(&self.prog, &self.tcx, krate, ft, std_same, &|x| self.provided_rustc_layout(x), &|x| self.lay.opaque.contains_key(&x)).then_some(off as u32)
+    }
+
+    /// Does a value of type `t` cross the provided-crate boundary? Worked out for every provided
+    /// crate on the first call: boot needs it for nothing (a misuse of a provided type asks).
+    pub(crate) fn provided_shared_contains(&self, t: TyId) -> bool {
+        self.provided_shared.get_or_init(|| {
+            let ks: Vec<u32> = self.provided.iter().map(|(k, _)| *k).collect();
+            if ks.is_empty() { return Default::default(); }
+            let shared = self.crossing_of(&ks);
+            crate::zone_alloc::kept_clone(&shared)
+        }).contains(&t)
+    }
+}
+
+impl Unit {
+    /// Reserves `size` bytes of every thread's thread-local block (zeroed per thread on
+    /// first use), bytes no other unit's variable has (TLS_NEXT); returns the offset for
+    /// `Inst::TlsAddr`.
+    pub fn tls_alloc(&mut self, size: u32, align: u32) -> u32 {
+        let at = tls_block_alloc(size, align);
+        self.tls_next = self.tls_next.max(at + size);
+        at
+    }
+
+    /// A `#[thread_local]` static's per-thread storage (Reference items/static-items: each thread
+    /// has its own copy, initialised to the static's value, never dropped). Its initializer runs
+    /// as any static's does: the result is the image every thread starts from. It goes in the
+    /// executable's static TLS (os::tls::static_tls: a fixed offset from the thread pointer,
+    /// `Inst::TlsStatic`, as rustc's local-exec model) where the platform has one and it fits,
+    /// otherwise in the thread-local block (`Inst::TlsAddr`); both start as zeros on every
+    /// thread, so a non-zero image is copied in on the thread's first access behind a flag
+    /// byte. None: the initializer failed (reported as its own error).
+    pub fn thread_local_place(&mut self, d: DefId) -> Option<TlsPlace> {
+        if let Some(p) = self.tls_places.get(&d).copied() {
+            // (a front state the settle rebuild made new has none of the places made before it:
+            // published here, as const_addr and static_addr publish theirs again, or a lowering
+            // ahead that reads this static needed the unit for the rest of the run)
+            if self.front.tls.get(&d) != Some(p) {
+                crate::zone_alloc::kept_with(|| self.front.tls.insert(d, p));
+            }
+            return Some(p);
+        }
+        let image = self.static_addr(d);
+        if image == 0 {
+            return None;
+        }
+        let t = self.tcx.const_ty(&self.prog, d)?;
+        let l = self.layout_of(t);
+        let (size, align) = (l.size.max(1) as u32, l.align.max(1) as u32);
+        let zero = unsafe { std::slice::from_raw_parts(image as *const u8, size as usize) }.iter().all(|b| *b == 0);
+        // a non-zero image: the flag byte right after the value
+        let bytes = if zero { size } else { size + 1 };
+        let init = (!zero).then_some(size);
+        let fixed = if self.static_tls_ok() { os::tls::static_tls_alloc(bytes, align) } else { None };
+        let value = match fixed {
+            Some(off) => off as u32 as u64,
+            None => self.tls_alloc(bytes, align) as u64,
+        };
+        let place = TlsPlace { sym: self.syms.intern(crate::syms::SymKind::ThreadLocal(d), value), fixed: fixed.is_some(), init };
+        // RELAX_TLS_TRACE=1: where each `#[thread_local]` static went
+        if tls_trace() {
+            eprintln!("thread_local {}: {} bytes align {}, {} at {:#x}{}", self.prog.def_path(d), size, align, if place.fixed { "static TLS" } else { "block" }, value, if zero { "" } else { ", copied on first access" });
+        }
+        crate::zone_alloc::kept_with(|| {
+            self.tls_places.insert(d, place);
+            // (FrontShared::tls: lowering ahead reads the place there)
+            self.front.tls.insert(d, place);
+        });
+        Some(place)
+    }
+
+    /// thread_local_place from shared lowering (a unit call: placing allocates TLS). Lowering
+    /// ahead reads a placed static from FrontShared::tls (checked at the take, as a constant);
+    /// one nobody placed yet in this run ends the lowering, and a background build's own front
+    /// notes it for the owner (const_drain), as an unevaluated constant.
+    pub fn thread_local_place_shared(&self, d: DefId) -> Option<TlsPlace> {
+        if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) {
+            if let Some(p) = self.front.tls.get(&d) {
+                LOWER_AHEAD_IDS.with(|x| x.borrow_mut().tls.push((d, p)));
+                return Some(p);
+            }
+            if ahead_trace() {
+                eprintln!("ahead-lower: thread_local {} not placed yet", self.prog.def_path(d));
+            }
+            if WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
+                let epoch = self.tcx.collect_epoch.load(Ordering::SeqCst);
+                want(Wanted::Tls(d), epoch);
+            }
+        }
+        owner::call(owner::Class::Job, || unsafe { (&mut *self.self_ptr.0).thread_local_place(d) })
+    }
+
+    /// Code of this unit may address the executable's static TLS (`Inst::TlsStatic`): native
+    /// code generation on a host that has it (RELAX_OPT=-statictls: never).
+    pub(super) fn static_tls_ok(&self) -> bool {
+        !self.prog.session.options.no_codegen && !crate::web32::on() && os::tls::static_tls_base().is_some() && !relax_backend::stats::opt_off(&self.prog.session.options, "-statictls")
+    }
+
+    /// Thread-local blocks: one OS key per process holds each thread's block; compiled code
+    /// reads it through the OS's fast path (os::tls::jit_offset), else calls tls_slow.
+    pub(super) fn init_tls(&mut self) {
+        // no-codegen: no inline TLS fast path and no tls_slow glue; the interpreter asks
+        // tls_block (static_glue::tls_block_c)
+        if self.prog.session.options.no_codegen {
+            self.env.tls_key = 0;
+            self.env.tls_slow = 0;
+            return;
+        }
+        let key = tls_key();
+        os::tls::static_tls_init(&|b| self.emit_code(b, "relax::static_tls"));
+        let off = os::tls::jit_offset(key, &|b| self.emit_code(b, "relax::tls_offset"));
+        self.env.tls_key = off;
+        self.env.tls_slow = self.emit_glue(&x64::tls_slow(rt_tls_block as *const () as usize as u64, off), "relax::tls_slow", x64::TLS_SLOW_FRAME);
+    }
+
+    pub fn site(&self, file: u32, pos: u32, msg: &str) -> u64 {
+        let mut ix = self.site_ix.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (file, pos, msg.to_string());
+        if let Some(&i) = ix.get(&key) {
+            return i;
+        }
+        // identity state (panic sites are read by the program): the strings are the program's
+        let _k = crate::zone_alloc::kept();
+        let key = key.clone();
+        let (path, line, col) = match (self.prog.file_paths.get(file as usize), self.prog.files.get(file as usize)) {
+            (Some(path), Some(src)) => {
+                let (line, col) = src.location(pos);
+                (path.as_str(), line as u32, col as u32)
+            }
+            _ => ("<unknown>", 0, 0),
+        };
+        let file_bytes_with_nul = site_file(path);
+        let mut s = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        s.push(Site { file, pos, msg: msg.to_string(), static_msg: std::sync::OnceLock::new(), file_bytes_with_nul, line, col });
+        let i = s.len() as u64 - 1;
+        ix.insert(key, i);
+        i
+    }
+
+    /// Whether the monomorphic type `t` is Copy (rustc's Copy rules: primitives, shared
+    /// references, raw and fn pointers, tuples / arrays of Copy, ADTs with a Copy impl; a
+    /// closure only without captures here -- false is the safe answer for `is_copy` users).
+    pub fn is_copy(&self, t: TyId) -> bool {
+        let Some(td) = self.tcx.lang_items.get(LangItem::Copy) else { return false; };
+        self.tcx.type_implements_trait(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), TraitRef { def_id: td, args: vec![GenericArg::Type(t)] }).must_apply_modulo_regions()
+    }
+
+    /// Whether the monomorphic type `t` is Unpin and UnsafeUnpin, as rustc asks for a `&mut T` or
+    /// `Box<T>` argument's `noalias` (rustc_middle ty/layout.rs pointee_info_at: `is_unpin &&
+    /// is_unsafe_unpin`): auto traits, every component is, `PhantomPinned` and `UnsafePinned` are
+    /// not. The walk sees no explicit impls: a field-less `PhantomData<T>` counts as Unpin, which
+    /// keeps `Box<T>` and `Pin<Box<T>>` Unpin (rustc's `impl Unpin for Box`) through Unique's
+    /// marker. Uncertain cases (trait objects without `+ Unpin`, opaque types, closures over them)
+    /// answer false: the safe side for noalias.
+    pub fn is_unpin(&self, t: TyId) -> bool {
+        self.is_unpin_inner(t, &mut TypeCycle::default())
+    }
+
+    pub(super) fn is_unpin_inner(&self, t: TyId, cycle: &mut TypeCycle) -> bool {
+        let t = self.tcx.tys.erase_regions(t);
+        // a field's associated-type projection (`<A as Allocator<u8>>::AllocatedMemory`) names
+        // the type it normalises to, as rustc's auto-trait selection sees it
+        let t = self.tcx.try_normalize_erasing_regions(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), t).unwrap_or(t);
+        cycle.query(t, &self.unpin_cache, true, |cycle| {
+            match self.tcx.tys.kind(t).clone() {
+                TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Never | TyKind::Str => true,
+                TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnPtr(..) | TyKind::FnDef(..) => true,
+                TyKind::Tuple(v) => self.tcx.tys.list(v).iter().all(|x| self.is_unpin_inner(*x, cycle)),
+                TyKind::Array(e, _) | TyKind::Slice(e) => self.is_unpin_inner(e, cycle),
+                // an async block / fn body is !Unpin (rustc: it may hold references into itself)
+                TyKind::Closure(file, ce, crate::types::ClosureArgs { tupled_upvars_ty: up, .. }) => !self.tcx.coroutines.contains(&(file, ce)) && self.is_unpin_inner(up, cycle),
+                TyKind::Adt(d, args, _) => {
+                    let a = self.tcx.adts.get(&d);
+                    if self.prog.name(d) == "PhantomPinned" || a.is_some_and(|a| a.is_unsafe_pinned()) {
+                        false
+                    } else {
+                        let fields: Vec<TyId> = match self.tcx.adts.get(&d) {
+                            Some(a) => a.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty)).collect(),
+                            None => Vec::new(),
+                        };
+                        let mut ok = true;
+                        for f in fields {
+                            let ft = self.tcx.tys.subst_erasing_regions(f, self.tcx.tys.list(args));
+                            if !self.is_unpin_inner(ft, cycle) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok
+                    }
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// The program's `#[global_allocator]` static and its type (rustc_metadata creader
+    /// inject_allocator_crate: at most one per program, item_checks reports a second), which the
+    /// allocator shim (intrinsics_rt::rust_alloc & co) calls; None: the default allocator. Files
+    /// with the attribute are global roots of the demand plan (front lazy.rs), so the static is
+    /// loaded before any code allocates.
+    pub fn global_allocator(&self) -> Option<(DefId, TyId)> {
+        let prog = &self.prog;
+        let d = self.global_allocator_static()?;
+        let t = self.tcx.const_ty(prog, d)?;
+        Some((d, self.tcx.normalize_erasing_regions(prog, crate::tcx::TypingEnv::fully_monomorphized(prog), t)))
+    }
+
+    /// The `#[global_allocator]` static (global_allocator without its type).
+    pub fn global_allocator_static(&self) -> Option<DefId> {
+        global_allocator_static_of(&self.prog, self.aux)
+    }
+
+    /// Whether `d` is one of the fns whose bodies call the allocator shim (core::heap's alloc,
+    /// alloc_zeroed, dealloc, realloc, and the loader's entries `__relax_program_alloc` and
+    /// `__relax_program_dealloc`): their code depends on the program's global allocator.
+    pub fn calls_allocator_shim(&self, d: DefId) -> bool {
+        let def = self.prog.def(d);
+        def.krate == self.core_crate && def.kind == DefKind::Fn && matches!(self.prog.name(d), "alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "__relax_program_alloc" | "__relax_program_dealloc")
+            && ["alloc", "alloc_zeroed", "dealloc", "realloc", "__relax_program_alloc", "__relax_program_dealloc"].iter().any(|n| self.core_path(&["heap", n]) == Some(d))
+    }
+
+    /// Deferred diagnostic items and Relax runtime helpers, not language-item identities.
+    pub fn core_path(&self, path: &[&str]) -> Option<DefId> {
+        let key = path.join("::");
+        if let Some(x) = self.core_path_cache.get(&key) {
+            return x;
+        }
+        let prog = &self.prog;
+        let mut cur = Some(prog.mods[prog.crates[self.core_crate as usize].root_mod as usize].def);
+        for p in path {
+            cur = match (cur, prog.syms.get(p)) {
+                (Some(c), Some(s)) => match prog.lookup_in_container(c, s, true) {
+                    Some(d) => Some(d),
+                    None => prog.lookup_in_container(c, s, false),
+                },
+                _ => None,
+            };
+        }
+        self.core_path_cache.insert(key, cur);
+        cur
+    }
+
+    pub fn closure_storage_layout(&self, ty: TyId) -> crate::layout::Layout {
+        self.closure_storage_layout_served(ty).0
+    }
+
+    /// closure_storage_layout, with the coroutines whose layout so far it holds (frame_missing;
+    /// empty: a complete layout). A lowering's frame provenance (lower.rs) reads them here.
+    pub fn closure_storage_layout_served(&self, ty: TyId) -> (crate::layout::Layout, Vec<TyId>) {
+        loop {
+            let lcx = crate::layout::LayoutCx::new(&self.prog);
+            let layout = self.lay.closure_storage_layout(&lcx, &self.tcx, ty);
+            if lcx.missing.borrow().is_empty() {
+                return (layout, Vec::new());
+            }
+            if let Some(served) = self.frame_missing(lcx.missing.into_inner()) {
+                return (layout, served);
+            }
+        }
+    }
+
+    pub fn closure_storage(&self, ty: TyId) -> crate::layout::ClosureStorage {
+        self.lay.closure_storage(&self.prog, &self.tcx, ty)
+    }
+
+    /// `size_of::<t>()` of a type of 4 GiB or more (layout::Layouts::saturated_size); None for any
+    /// other type (its layout holds the size) and for a SizeOverflow.
+    pub fn saturated_size(&self, t: TyId) -> Option<u64> {
+        let t = self.tcx.normalize_erasing_regions(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), t);
+        let lcx = crate::layout::LayoutCx::new(&self.prog);
+        self.lay.saturated_size(&lcx, &self.tcx, t)
+    }
+
+    /// Is `t` 4 GiB or larger (its u32 layout saturated)? Cheap: the layout table.
+    pub fn is_too_big(&self, t: TyId) -> bool {
+        let t = self.tcx.normalize_erasing_regions(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), t);
+        let _ = self.layout_of(t);
+        self.lay.is_too_big(t)
+    }
+
+    /// rustc's `LayoutError::SizeOverflow` for `t` (layout::Layouts::size_overflows).
+    pub fn size_overflows(&self, t: TyId) -> bool {
+        let t = self.tcx.normalize_erasing_regions(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), t);
+        let lcx = crate::layout::LayoutCx::new(&self.prog);
+        self.lay.size_overflows(&lcx, &self.tcx, t)
+    }
+
+    /// The layout of `t`. A coroutine's state area comes from its lowered poll function: the
+    /// coroutines `t` contains whose body was not lowered yet are lowered first (rustc computes
+    /// a coroutine's layout from its optimized MIR the same way, on demand).
+    pub fn layout_of(&self, t: TyId) -> &'static crate::layout::Layout {
+        self.layout_of_served(t).0
+    }
+
+    /// layout_of, with the coroutines whose layout so far it holds (frame_missing; empty: a
+    /// complete layout). A lowering's frame provenance (lower.rs) reads them here.
+    pub fn layout_of_served(&self, t: TyId) -> (&'static crate::layout::Layout, Vec<TyId>) {
+        // rustc_ty_utils/src/layout.rs:63-75 @8d1a764: codegen layouts use
+        // normalized types, including const aliases in static array lengths.
+        let t = self.tcx.normalize_erasing_regions(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), t);
+        loop {
+            let lcx = crate::layout::LayoutCx::new(&self.prog);
+            let l = self.lay.of(&lcx, &self.tcx, t);
+            if lcx.missing.borrow().is_empty() {
+                return (l, Vec::new());
+            }
+            if let Some(served) = self.frame_missing(lcx.missing.into_inner()) {
+                return (l, served);
+            }
+        }
+    }
+
+    /// Finds the frames of the coroutines a layout was missing (coro_frame). Some: only coroutines
+    /// whose poll function is being lowered right now (coro_busy) or whose frame waits for one
+    /// (coro_waiting) are left, and the layout so far answers: their state without the saved
+    /// locals, held in memory (layout.rs). What is built from it is built from an incomplete layout
+    /// (PARTIAL_LAYOUTS counts it; the list names those coroutines), and coro_frame lowers that
+    /// again once every frame is known. None: the layout is to be asked again, the frames found
+    /// are in it now.
+    pub(super) fn frame_missing(&self, missing: Vec<TyId>) -> Option<Vec<TyId>> {
+        let (mut served, mut framed) = (Vec::new(), false);
+        for ct in missing {
+            if self.tcx.coro_frames.get(&ct).is_some() {
+                continue;
+            }
+            let ct = self.tcx.tys.erase_regions(ct);
+            if self.coro_busy.lock().unwrap_or_else(|e| e.into_inner()).contains(&ct) || coro_deferred(self, ct).is_some() {
+                // a lowering ahead on a helper thread meanwhile: the layout so far is the
+                // owner's poll lowering's alone; code made from it (an `async fn` returning
+                // only its state byte, its callers passing 16 bytes) breaks the ABI. The
+                // build is redone on the owner once the frame is known (r_spawn_e: tokio's
+                // yield_now resumed after completion).
+                lower_ahead_needs_unit();
+                if !served.contains(&ct) { served.push(ct); }
+                continue;
+            }
+            // lowering a body changes the unit: a unit call
+            owner::call(owner::Class::Job, || unsafe { (&mut *self.self_ptr.0).coro_frame(ct) });
+            framed = true;
+        }
+        if served.is_empty() || framed {
+            return None;
+        }
+        partial_layout_served(self);
+        Some(served)
+    }
+
+    /// Lowers coroutine `ct`'s poll function (once) and records its saved locals. Always
+    /// records an answer: a body that does not lower gets none (its poll function's build error
+    /// is what runs), a coroutine containing itself is E0733 (lower.rs finish, on the deferral
+    /// graph). A lowering that met a layout so far (a coroutine of the cycle still being lowered:
+    /// frame_missing) gives the frame only when nothing it saves got its storage from one, and
+    /// never the code: the outermost call lowers it again once every frame is known
+    /// (coro_relower). One whose saved storage did waits for those coroutines' frames
+    /// (coro_waiting) and is lowered again as soon as they are known.
+    pub(super) fn coro_frame(&mut self, ct: TyId) {
+        let ct = self.tcx.tys.erase_regions(ct);
+        if self.tcx.coro_frames.get(&ct).is_some() {
+            return;
+        }
+        if self.coro_busy.lock().unwrap_or_else(|e| e.into_inner()).contains(&ct) {
+            return;
+        }
+        let id = match self.closure_fn_id(ct) {
+            Some(id) => id,
+            None => {
+                self.tcx.coro_frames.insert(ct, (0, 1));
+                return;
+            }
+        };
+        // the owner's checked body (the poll function is lowered from it)
+        if let FnKey::Closure(cfile, _, parent) = self.fns[id as usize].key.clone() {
+            if !self.has_body(parent, cfile) {
+                if let FnKey::Inst(d, args) = self.fns[parent as usize].key.clone() {
+                    let _o = crate::clock::origin("coro-owner");
+                    let body = crate::typeck::codegen_body(&self.prog, &self.tcx, d, &args);
+                    if body.errors.is_empty() {
+                        self.put_body(parent, body);
+                    }
+                }
+            }
+        }
+        self.coro_busy.lock().unwrap_or_else(|e| e.into_inner()).push(ct);
+        let up = self as *mut Unit;
+        let scope = CoroScope::enter(up, ct);
+        let partial0 = partial_layouts();
+        let r = {
+            let _ct = CoroTrace::enter(self, id);
+            unsafe { build_rir_lowered(up, id) }
+        };
+        let partial = partial_layouts() != partial0;
+        let u = unsafe { &mut *up };
+        // a cycle that holds itself (lower.rs finish reported E0733 on this lowering): every other
+        // member stops waiting, with no frame and the same error
+        let cycle = CORO_CYCLE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.first() == Some(&ct) { std::mem::take(&mut *c) } else { Vec::new() }
+        });
+        let e0733 = r.is_err() && !cycle.is_empty();
+        let mut cycle_members = Vec::new();
+        if let (Err(e), true) = (&r, e0733) {
+            for m in cycle.into_iter().filter(|m| *m != ct) {
+                cycle_members.push(m);
+                coro_undefer(u, m);
+                if u.tcx.coro_frames.get(&m).is_none() {
+                    u.tcx.coro_frames.insert(m, (0, 1));
+                }
+                if let Some(mid) = u.closure_fn_id(m) {
+                    u.coro_result(mid, Err(e.clone()));
+                }
+            }
+        }
+        if coro_deferred(u, ct).is_some() {
+            // its frame waits for the frames its saved storage came from: nothing is published
+        } else {
+            // a body that did not lower (E0733 included) has no frame, only the stand-in below
+            let failed = match &r {
+                Err(e) if u.tcx.coro_frames.get(&ct).is_none() => Some(e.clone()),
+                _ => None,
+            };
+            match r {
+                // built from a layout so far: its frame stands (lower.rs finish recorded it), its
+                // code (or its error) is the next lowering's
+                _ if partial && !e0733 => CORO_RELOWER.with(|l| l.borrow_mut().push(id)),
+                r => u.coro_result(id, r),
+            }
+            if u.tcx.coro_frames.get(&ct).is_none() {
+                u.tcx.coro_frames.insert(ct, (0, 1));
+            }
+            match failed {
+                // the coroutines waiting for it (or for the other members of its E0733 cycle)
+                // get its error, not a frame built from the stand-in
+                Some(e) => {
+                    let mut down = vec![ct];
+                    down.extend(cycle_members);
+                    u.coro_fail_waiters(down, &e);
+                }
+                // the coroutines whose frames waited for this one and now have every frame they need
+                None => u.coro_wake(),
+            }
+        }
+        let outermost = scope.outermost;
+        drop(scope);
+        if let Some(start) = outermost {
+            u.coro_relower(start);
+        }
+    }
+
+    /// The coroutines whose frames waited (coro_waiting) for one of `failed` (bodies that did not
+    /// lower: a stand-in frame), and those that waited for them: each gets `e` and the stand-in, as
+    /// its build error, not a frame.
+    pub(super) fn coro_fail_waiters(&mut self, mut failed: Vec<TyId>, e: &str) {
+        loop {
+            let next = {
+                let w = self.coro_waiting.lock().unwrap_or_else(|e| e.into_inner());
+                w.iter().find(|(_, blockers)| blockers.iter().any(|b| failed.contains(b))).map(|(t, _)| *t)
+            };
+            let Some(t) = next else { break };
+            coro_undefer(self, t);
+            if self.tcx.coro_frames.get(&t).is_none() {
+                self.tcx.coro_frames.insert(t, (0, 1));
+            }
+            if let Some(id) = self.closure_fn_id(t) {
+                self.coro_result(id, Err(e.to_string()));
+            }
+            failed.push(t);
+        }
+    }
+
+    /// Lowers again each coroutine whose frame waited (coro_waiting) and whose blockers are all
+    /// framed now; each that gets its frame may free others.
+    pub(super) fn coro_wake(&mut self) {
+        loop {
+            let ready = {
+                let w = self.coro_waiting.lock().unwrap_or_else(|e| e.into_inner());
+                w.iter().find(|(_, blockers)| blockers.iter().all(|b| self.tcx.coro_frames.get(b).is_some())).map(|(t, _)| *t)
+            };
+            let Some(t) = ready else { break };
+            coro_undefer(self, t);
+            self.coro_frame(t);
+        }
+    }
+
+    /// The outermost coro_frame's end: every frame of its cycle is known and nothing is busy. The
+    /// poll functions lowered from a layout so far are lowered again, and that lowering's RIR is
+    /// their code; one that still meets a layout so far is an internal error. Slots whose build met
+    /// one (a constant's initializer run meanwhile) lose its RIR: their next use builds them again.
+    /// The layouts-so-far count is back where it was at the outermost entry: a caller outside the
+    /// cycle only ever saw complete layouts.
+    pub(super) fn coro_relower(&mut self, start: u64) {
+        let up = self as *mut Unit;
+        // nothing waits once the outermost lowering is done: each wait ends at a frame found
+        // (coro_wake), at the cycle's E0733 or at a blocker's error (coro_fail_waiters)
+        self.coro_waits_left("its cycle was done");
+        while let Some(id) = CORO_RELOWER.with(|l| l.borrow_mut().pop()) {
+            let partial0 = partial_layouts();
+            let r = {
+                let _ct = CoroTrace::enter(self, id);
+                unsafe { build_rir_lowered(up, id) }
+            };
+            let u = unsafe { &mut *up };
+            let r = match r {
+                Ok(_) if partial_layouts() != partial0 => Err(format!("internal: the poll function {} met a layout so far after its coroutine's cycle was framed", u.fns[id as usize].name)),
+                r => r,
+            };
+            u.coro_result(id, r);
+        }
+        let u = unsafe { &mut *up };
+        // nor does a lowering again, whose frames are all known
+        u.coro_waits_left("its cycle's code was lowered again");
+        u.coro_drop_partial();
+        PARTIAL_LAYOUTS.with(|c| c.set(start));
+    }
+
+    /// coro_relower: coroutines still waiting for a frame (none should) get the stand-in and an
+    /// internal error, so no layout so far is served for them outside coro_frame.
+    pub(super) fn coro_waits_left(&mut self, when: &str) {
+        let left = std::mem::take(&mut *self.coro_waiting.lock().unwrap_or_else(|e| e.into_inner()));
+        for (t, _) in left {
+            if self.tcx.coro_frames.get(&t).is_none() {
+                self.tcx.coro_frames.insert(t, (0, 1));
+            }
+            if let Some(id) = self.closure_fn_id(t) {
+                self.coro_result(id, Err(format!("internal: the frame of {} still waited for another coroutine's when {}", self.fns[id as usize].name, when)));
+            }
+        }
+    }
+
+    /// What a layout so far built is dropped (coro_relower, or an outermost coro_frame unwinding):
+    /// the RIR of the slots built from one, the queue of poll functions to lower again (they have
+    /// no `coro_rir` and are lowered at their build), the waits (an unwinding lowering leaves them:
+    /// those coroutines are framed at their next use).
+    pub(super) fn coro_drop_partial(&mut self) {
+        for id in CORO_STALE.with(|l| std::mem::take(&mut *l.borrow_mut())) {
+            let f = &mut self.fns[id as usize];
+            f.rir = None;
+            f.lowering = None;
+        }
+        CORO_RELOWER.with(|l| l.borrow_mut().clear());
+        self.coro_waiting.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        CORO_CYCLE.with(|c| c.borrow_mut().clear());
+    }
+
+    /// A coroutine poll function's lowering for its frame (coro_frame): its RIR is the slot's code,
+    /// or its error the slot's build error.
+    pub(super) fn coro_result(&mut self, id: u32, r: Result<relax_backend::rir::Func, String>) {
+        match r {
+            Ok(f) => self.coro_rir.insert(id, f),
+            Err(e) => {
+                if self.fns[id as usize].build_err.is_none() {
+                    // its compile error surfaces when the body is first polled; say it now
+                    // (verbose): a frame without a layout is where a body's error is first met
+                    if crate::run::VERBOSE.load(Ordering::Relaxed) {
+                        eprintln!("relax: coroutine frame of {} not built: {}", self.fns[id as usize].name, e.lines().next().unwrap_or(""));
+                    }
+                    self.reload_errors.insert(id);
+                    self.fns[id as usize].build_err = Some(crate::zone_alloc::slots_with(|| Box::from(e.as_str())));
+                }
+            }
+        }
+    }
+
+    /// Whether a `t` needs drop glue (the language's needs_drop query).
+    pub fn needs_drop_glue(&self, t: TyId) -> bool {
+        self.tcx.needs_drop(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), t)
+    }
+
+    /// Whether dropping a `t` can unwind: some Drop impl in it outside Relax's std (core /
+    /// alloc / std), or a trait object (its vtable's drop is unknown). std's Drop impls are
+    /// approximated as freeing memory and dropping their type arguments: a Vec<String> drop
+    /// cannot unwind, a Vec<UserType> drop can if UserType's Drop is user code. A drop that
+    /// cannot unwind is a plain call (no cleanup pad behind it).
+    pub fn drop_may_unwind(&self, t: TyId) -> bool {
+        self.drop_may_unwind_inner(t, &mut TypeCycle::default())
+    }
+
+    pub(super) fn owns_code(&self, pc: u64) -> bool {
+        (pc >= self.exec_base && pc - self.exec_base < self.exec_size)
+            || self.slots.find(0, pc).is_some()
+    }
+
+    pub(super) fn drop_may_unwind_inner(&self, t: TyId, cycle: &mut TypeCycle) -> bool {
+        let t = self.tcx.tys.erase_regions(t);
+        cycle.query(t, &self.unwind_drop_cache, false, |cycle| {
+            // rustc_middle/src/ty/util.rs: Ty::needs_drop / needs_drop_components;
+            // rustc_mir_transform/src/shim.rs: build_drop_shim keeps unwind edges for
+            // destructor calls and field drops. Std destructor bodies are approximated below.
+            if !self.tcx.needs_drop(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), t) {
+                return false;
+            }
+            let k = self.tcx.tys.kind(t).clone();
+            match k {
+                TyKind::Adt(d, args, _) => {
+                    let imp = self.tcx.adt_destructor(d).map(|dtor| self.prog.def(dtor.did).parent);
+                    let user_impl = match imp {
+                        Some(i) if i != crate::program::NO_DEF => {
+                            let kr = self.prog.def(i).krate as usize;
+                            let name = self.prog.syms.str(self.prog.crates[kr].name);
+                            !matches!(name, "core" | "alloc" | "std")
+                        }
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if user_impl {
+                        true
+                    } else {
+                        let mut any = false;
+                        if imp.is_some() {
+                            // Approximate std Drop through owned type arguments. This misses
+                            // callbacks: library/alloc/src/io/buffered/bufwriter.rs,
+                            // BufWriter::drop / flush_buf can unwind in Write::write.
+                            for a in self.tcx.tys.list(args.clone()).iter().copied() {
+                                if self.drop_may_unwind_inner(a, cycle) {
+                                    any = true;
+                                }
+                            }
+                        }
+                        if let Some(adt) = self.tcx.adts.get(&d) {
+                            if !adt.is_union {
+                                for (vi, v) in adt.variants.iter().enumerate() {
+                                    for fi in 0..v.fields.len() {
+                                        let ft = self.tcx.field_ty(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), d, vi as u32, fi as u32, self.tcx.tys.list(args));
+                                        if self.drop_may_unwind_inner(ft, cycle) {
+                                            any = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        any
+                    }
+                }
+                TyKind::Tuple(v) => {
+                    let mut any = false;
+                    for x in self.tcx.tys.list(v).iter().copied() {
+                        if self.drop_may_unwind_inner(x, cycle) {
+                            any = true;
+                        }
+                    }
+                    any
+                }
+                TyKind::Array(e, n) => n.try_to_target_usize(&self.tcx.tys) != Some(0) && self.drop_may_unwind_inner(e, cycle),
+                TyKind::Closure(_, _, crate::types::ClosureArgs { tupled_upvars_ty: up, .. }) => self.drop_may_unwind_inner(up, cycle),
+                _ => true,
+            }
+        })
+    }
+
+    /// The slot `instance` resolves to for a value of type `t` (the closure itself, a reference
+    /// or pointer to it, or a `Pin` of one: a call's receiver, a vtable's or a fn pointer's
+    /// source): a closure's is the one its type names (closure_fn_id), as the code that made the
+    /// value names it. A live edit retargets the closure's def to the new text (commit_version),
+    /// so the def (instance_fn_id) names the closure as written now; code built from an earlier
+    /// version after the patch (a kept closure that never ran, a generic instance over an old
+    /// closure type) holds values of that version's closures, whose captures and body are the
+    /// old ones. An `async fn`'s body stays with the def: the fn's own slot makes it, which
+    /// follows the def to the current text (and a caller's view of its type may name an older
+    /// version, Instance::resolve_closure).
+    pub fn instance_fn_id_for(&self, instance: Instance, t: TyId) -> u32 {
+        if let InstanceKind::Item(d) = instance.def {
+            if self.prog.def(d).kind == DefKind::Closure {
+                let c = self.closure_in(t).filter(|&c| matches!(self.tcx.tys.kind(c), TyKind::Closure(_, ce, _) if ce & crate::tcx::ASYNC_FN_BODY == 0));
+                if let Some(id) = c.and_then(|c| self.closure_fn_id(c)) {
+                    return id;
+                }
+            }
+        }
+        self.instance_fn_id(instance)
+    }
+
+    /// The closure type `t` is, or refers to (through references, pointers and a `Pin`).
+    pub(super) fn closure_in(&self, mut t: TyId) -> Option<TyId> {
+        let pin = self.tcx.lang_items.get(LangItem::Pin);
+        loop {
+            match self.tcx.tys.kind(t) {
+                TyKind::Closure(..) => return Some(t),
+                TyKind::Ref(_, inner, _) | TyKind::Ptr(_, inner) => t = *inner,
+                TyKind::Adt(d, args, _) if Some(*d) == pin => t = *self.tcx.tys.list(*args).first()?,
+                _ => return None,
+            }
+        }
+    }
+
+    /// The function of a closure type (its body is lowered from the owner instance's).
+    pub fn closure_fn_id(&self, t: TyId) -> Option<u32> {
+        if let TyKind::Closure(file, ce, crate::types::ClosureArgs { parent_args: owner, .. }) = self.tcx.tys.kind(t).clone() {
+            if let TyKind::FnDef(d, args, _) = self.tcx.tys.kind(owner).clone() {
+                let parent = self.fn_id(FnKey::Inst(d, self.tcx.tys.list(args).to_vec()));
+                return Some(self.fn_id(FnKey::Closure(file, ce, parent)));
+            }
+        }
+        None
+    }
+
+    /// size_of::<usize>() of the program's target (4 on wasm32).
+    pub fn ptr_bytes(&self) -> u32 {
+        self.tcx.tys.ptr_bytes
+    }
+
+    /// A pointer or usize word as the program stores it: `ptr_bytes` little-endian bytes (an
+    /// address in the wasm32 window as its offset, its low 32 bits).
+    pub fn ptr_word(&self, v: u64) -> Vec<u8> {
+        if self.ptr_bytes() == 4 { (v as u32).to_le_bytes().to_vec() } else { v.to_le_bytes().to_vec() }
+    }
+
+    /// Slot `slot`'s code makes trait objects with the vtable at `addr` (Unit::vtable_makers).
+    pub(crate) fn note_vtable_maker(&self, addr: u64, slot: u32) {
+        let mut g = self.vtable_makers.lock().unwrap_or_else(|e| e.into_inner());
+        let _k = crate::zone_alloc::kept();
+        let v = g.entry(addr).or_default();
+        if !v.contains(&slot) {
+            v.push(slot);
+        }
+    }
+
+    /// vtable of `src` as `dy` (built once): [drop, size, align, methods...]
+    /// `vtable` from shared lowering. None: a background build's front, which notes it for the
+    /// owner (its entries take the addresses of slots only the owner makes, one per method) and
+    /// lowers on without it (want_in_front).
+    pub fn vtable_shared(&self, src: TyId, dy: TyId) -> Result<Option<u64>, String> {
+        let (src, dy) = (self.tcx.tys.erase_regions(src), self.tcx.tys.erase_regions(dy));
+        if let Some(a) = self.vtables.get(&(src, dy)) {
+            return Ok(Some(a));
+        }
+        if want_in_front(self, None, |_| Wanted::Vtable(src, dy)) {
+            return Ok(None);
+        }
+        self.vtable(src, dy).map(Some)
+    }
+
+    pub fn vtable(&self, src: TyId, dy: TyId) -> Result<u64, String> {
+        let src = self.tcx.tys.erase_regions(src);
+        let dy = self.tcx.tys.erase_regions(dy);
+        if let Some(a) = self.vtables.get(&(src, dy)) {
+            return Ok(a);
+        }
+        let (td, targs) = match self.tcx.tys.kind(dy).clone() {
+            TyKind::Dyn(td, targs, _, _, _, _, _) => (td, targs),
+            _ => return Err("vtable for a non-dyn type".to_string()),
+        };
+        let partial0 = partial_layouts();
+        let l = self.layout_of(src);
+        let mut words: Vec<u64> = Vec::new();
+        // per word: the symbol of a pointer (thunks, supertrait vtables), None for integers
+        let mut wsyms: Vec<Option<relax_backend::rir::Sym>> = Vec::new();
+        let drop = if self.needs_drop_glue(src) {
+            let id = self.fn_id(FnKey::Glue(GLUE_DROP, src));
+            self.entry(id)
+        } else {
+            0
+        };
+        words.push(drop);
+        wsyms.push(self.thunk_slot(drop).map(|id| self.syms.intern(crate::syms::SymKind::Thunk(id), drop)));
+        words.push(crate::layout::round_up(l.size, l.align) as u64);
+        words.push(l.align as u64);
+        wsyms.push(None);
+        wsyms.push(None);
+        // rustc_trait_selection/src/traits/vtable.rs:199-298.
+        use relax_types::next_solver::vtable::VtblSegment;
+        let mut keys = Vec::new();
+        let segments = if rt_has_principal(self, td) {
+            let mut compact = vec![src];
+            compact.extend_from_slice(self.tcx.tys.list(targs));
+            let regions = self.tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; self.tcx.generic_indices_of(&self.prog, td).lifetimes.len()]);
+            // rustc_middle/src/ty/fold.rs:321-326 @8d1a764: the object's
+            // principal binder is instantiated before requesting vtable entries.
+            let tr = self.tcx.instantiate_bound_regions_with_erased(TraitRef { def_id: td, args: self.tcx.complete_args(&self.prog, td, &compact, regions) });
+            self.tcx.prepare_vtable_segments(&self.prog, tr)
+        } else {
+            keys.push("-".to_string());
+            Vec::new()
+        };
+        for segment in segments {
+            let VtblSegment::TraitOwnEntries { trait_ref, emit_vptr } = segment else { continue };
+            for method in self.tcx.own_existential_vtable_entries(&self.prog, trait_ref.def_id) {
+                let indices = self.tcx.generic_indices_of(&self.prog, method);
+                let mut args = trait_ref.args.clone();
+                for arg in &indices.identity_args(&self.tcx.tys)[args.len()..] {
+                    match arg {
+                        relax_types::consts::GenericArg::Lifetime(_) => args.push(relax_types::consts::GenericArg::Lifetime(crate::types::RegionId::ERASED)),
+                        _ => panic!("generic vtable method"),
+                    }
+                }
+                if self.tcx.instantiate_and_check_impossible_clauses(&self.prog, method, &args) {
+                    words.push(0); wsyms.push(None); continue;
+                }
+                let args = Instance::new_raw(method, args).compact_args(&self.tcx);
+                let instance = Instance::expect_resolve_for_vtable(&self.tcx, &self.prog, method, &args);
+                let id = self.instance_fn_id_for(instance, src);
+                words.push(self.entry(id));
+                wsyms.push(Some(self.syms.intern(crate::syms::SymKind::Thunk(id), self.entry(id))));
+            }
+            let args = Instance::new_raw(trait_ref.def_id, trait_ref.args).compact_args(&self.tcx);
+            if emit_vptr {
+                let super_dyn = self.tcx.tys.intern(TyKind::Dyn(trait_ref.def_id, self.tcx.tys.mk_list(&args[1..]), crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY, crate::types::RegionId::ERASED, 0, crate::types::List::EMPTY));
+                let address = self.vtable(src, super_dyn)?;
+                words.push(address); wsyms.push(Some(self.data_sym(address)));
+            } else {
+                // An upcast to this segment keeps the vtable pointer.
+                let key = rt_trait_ref_key(self, trait_ref.def_id, &args[1..]);
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let pb = self.ptr_bytes();
+        let mut bytes = Vec::with_capacity(words.len() * pb as usize);
+        for w in &words {
+            bytes.extend_from_slice(&self.ptr_word(*w));
+        }
+        let a = self.data(&bytes, pb as u64, crate::syms::DataKind::Words(wsyms));
+        // made from a layout so far: for the lowering that asked alone (it is lowered again, and
+        // that lowering's vtable is the one kept)
+        if partial_layouts() != partial0 {
+            return Ok(a);
+        }
+        // (named: one of a trait-object type real-time code calls through is compiled after the
+        // current request, realtime_vtable)
+        let mut name = format!("{}{}:{}", crate::syms::VTABLE_NAME, crate::syms::stable_ty(self, src), crate::syms::stable_ty(self, dy));
+        for key in keys {
+            name.push(crate::syms::VTABLE_KEY_SEP);
+            name.push_str(&key);
+        }
+        self.syms.set_data_name(a, name);
+        // a racing builder of the same vtable: everyone uses the first (one symbol per vtable)
+        Ok(self.vtables.insert_first((src, dy), a))
+    }
+
+    /// The reload index, built from the slots made so far on first use.
+    pub(super) fn reload_index(&self) -> relax_session::sync::MutexGuard<'_, Option<ReloadSlots>> {
+        // fn_create first (fn_id's order): no slot is made while the index is built, and fn_id
+        // indexes the slots it makes once the index exists
+        let _create = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.reload_slots.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            let mut index = ReloadSlots::default();
+            for id in 0..self.fns.len() {
+                index.insert(&self.fns[id].key, id as u32);
+            }
+            *g = Some(index);
+        }
+        g
+    }
+
+    /// Round 23: the instance kind determines the permanent slot identity.
+    pub fn instance_fn_id(&self, instance: Instance) -> u32 {
+        let args = instance.compact_args(&self.tcx);
+        match instance.def {
+            InstanceKind::Item(d) if self.prog.def(d).kind == DefKind::Closure => {
+                let (file, node) = self.prog.def_id_to_node_id[&d];
+                let expr = match node {
+                    crate::def_collector::NodeId::Closure(e) => e.0,
+                    crate::def_collector::NodeId::AsyncBody(item) => {
+                        let block = self.prog.fn_body(file, item).expect("coroutine body").expect("coroutine block");
+                        crate::tcx::ASYNC_FN_BODY | block.0
+                    }
+                    _ => panic!("closure definition node"),
+                };
+                let mut owner = self.prog.def(d).parent;
+                while self.prog.def(owner).kind == DefKind::Closure { owner = self.prog.def(owner).parent; }
+                let parent_count = self.tcx.generic_indices_of(&self.prog, owner).types_consts.len();
+                let parent = self.fn_id(FnKey::Inst(owner, args[..parent_count].to_vec()));
+                self.fn_id(FnKey::Closure(file, expr, parent))
+            }
+            InstanceKind::Item(d) => self.fn_id(FnKey::Inst(d, args)),
+            InstanceKind::Intrinsic(_) | InstanceKind::Virtual(..) => panic!("instance is lowered at its call site"),
+            InstanceKind::Shim(ShimKind::DropGlue(_, _)) => self.fn_id(FnKey::Glue(GLUE_DROP, args[0])),
+            InstanceKind::Shim(ShimKind::Clone(_, ty)) => self.fn_id(FnKey::Glue(GLUE_CLONE, ty)),
+            InstanceKind::Shim(kind) => self.fn_id(FnKey::Shim(ShimInstance { kind, args })),
+        }
+    }
+
+    /// Slot of a function instance (created with a lazy stub on first use).
+    pub(crate) fn slots_of_defs(&self, defs: impl IntoIterator<Item = DefId>) -> Vec<u32> {
+        let g = self.reload_index();
+        let Some(index) = g.as_ref() else { return Vec::new() };
+        let mut slots: Vec<_> = defs.into_iter().flat_map(|d| index.defs.get(&d).into_iter().flatten().copied()).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    pub(crate) fn closures_of_slots(&self, parents: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let g = self.reload_index();
+        let Some(index) = g.as_ref() else { return Vec::new() };
+        let mut slots: Vec<_> = parents.into_iter().flat_map(|p| index.parents.get(&p).into_iter().flatten().copied()).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    pub(crate) fn closures_of_files(&self, files: &[u32]) -> Vec<u32> {
+        let g = self.reload_index();
+        let Some(index) = g.as_ref() else { return Vec::new() };
+        files.iter().flat_map(|f| index.files.get(f).into_iter().flatten().copied()).collect()
+    }
+
+    /// A key as slots are keyed: all instance/glue identities (including O3 keys) use codegen types.
+    pub(super) fn slot_key_form(&self, mut key: FnKey) -> FnKey {
+        match &mut key {
+            FnKey::Shim(shim) => {
+                for ty in &mut shim.args { *ty = self.tcx.tys.erase_regions(*ty); }
+                match &mut shim.kind {
+                    ShimKind::FnPtr(_, ty) | ShimKind::FnPtrAsPtr(_, ty) | ShimKind::FnPtrFromPtr(_, ty) => *ty = self.tcx.tys.erase_regions(*ty),
+                    _ => {}
+                }
+            }
+            FnKey::Inst(_, args) => args.iter_mut().for_each(|t| *t = self.tcx.tys.erase_regions(*t)),
+            FnKey::Glue(_, t) => *t = self.tcx.tys.erase_regions(*t),
+            FnKey::Closure(..) | FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_) => {}
+        }
+        key
+    }
+
+    pub fn fn_id(&self, key: FnKey) -> u32 {
+        let key = self.slot_key_form(key);
+        if let Some(id) = lower_ahead_fn_id(self, &key) {
+            return id;
+        }
+        if let Some(id) = self.fn_map.get(&key) {
+            return id;
+        }
+        // a tuple constructor as a fn item (`let f = Some; f(1)`, reified ctors): the
+        // constructor shim, keyed by its fn pointer type
+        if let FnKey::Inst(d, args) = &key {
+            let k = self.prog.def(*d).kind;
+            if matches!(k, crate::program::DefKind::Struct | crate::program::DefKind::Variant) {
+                if let Some(sig) = self.tcx.ctor_sigs.get(d) {
+                    // (instantiated and normalized like any fn signature: field types declared
+                    // through projections are their concrete types)
+                    let ps: Vec<TyId> = sig.params.iter().map(|p| self.tcx.normalize_erasing_late_bound_regions(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), self.tcx.tys.subst(*p, args))).collect();
+                    let r = self.tcx.normalize_erasing_late_bound_regions(&self.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.prog), self.tcx.tys.subst(sig.ret, args));
+                    let fp = self.tcx.tys.intern(TyKind::FnPtr(self.tcx.tys.mk_list(&ps), r, sig.header, 0));
+                    let vi = if k == crate::program::DefKind::Variant { self.prog.def(*d).sub } else { 0 };
+                    let id = self.fn_id(FnKey::Glue(GLUE_CTOR + vi, fp));
+                    self.fn_map.insert(crate::zone_alloc::kept_clone(&key), id);
+                    return id;
+                }
+            }
+        }
+        if let Some(id) = self.fn_map.get(&key) {
+            return id;
+        }
+        // fn_create is a leaf lock: nothing under it waits for a query, the owner or a pump
+        // (owner::Leaf). The slot's name is made before it, its ahead work queued after it
+        // (is_cold_def reads the signature: a query).
+        let name = {
+            let _k = crate::zone_alloc::kept();
+            fn_name(self, &key)
+        };
+        let id = {
+            let _g = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
+            let _leaf = crate::owner::Leaf::enter();
+            if let Some(id) = self.fn_map.get(&key) {
+                return id;
+            }
+            self.fn_create_locked(&key, name)
+        };
+        self.slot_ahead(id, &key);
+        id
+    }
+
+    /// The call table names a loader entry in a live session; replacements update its body
+    /// word. Both cached Reloc::Slot calls and the permanent thunk take this same path.
+    pub(super) unsafe fn init_slot_target(&self, id: u32, target: u64) {
+        let table = self.slots.table(id);
+        let body = self.slots.body(id);
+        *(body as *mut u64) = target;
+        if table != body {
+            *(table as *mut u64) = if !self.aux {
+                self.marked_thunk(id, body)
+            } else {
+                self.entry_thunk(id, &x64::thunk(body), false)
+            };
+        }
+    }
+
+    pub(super) fn marked_thunk(&self, id: u32, body: u64) -> u64 {
+        crate::harness::reach::slot(id);
+        let code = x64::entry_thunk(id, crate::harness::reach::TLS_ENTERED, self.env.tls_key, self.env.tls_slow, body);
+        self.entry_thunk(id, &code, true)
+    }
+
+    /// Emits slot `id`'s entry thunk `code` and keeps where it lies (`entry_thunk_at`).
+    pub(super) fn entry_thunk(&self, id: u32, code: &[u8], marked: bool) -> u64 {
+        let at = self.emit_code(code, if marked { "relax::entry_mark" } else { "relax::entry" });
+        let _k = crate::zone_alloc::kept();
+        let mut v = self.entry_thunks.lock().unwrap_or_else(|e| e.into_inner());
+        let k = v.partition_point(|e| e.0 < at);
+        v.insert(k, (at, code.len() as u32, id, marked));
+        at
+    }
+
+    /// The entry thunk holding `pc`: (slot, thunk start, marked: the live harness's entry mark).
+    /// None while a slot's thunk is being recorded (a fault report does not wait).
+    pub(crate) fn entry_thunk_at(&self, pc: u64) -> Option<(u32, u64, bool)> {
+        let v = self.entry_thunks.try_lock().ok()?;
+        let k = v.partition_point(|e| e.0 <= pc);
+        v.get(k.wrapping_sub(1)).filter(|e| pc < e.0 + e.1 as u64).map(|e| (e.2, e.0, e.3))
+    }
+
+    /// Interpreted calls can stay on the interpreter stack, bypassing native entry thunks.
+    pub(super) fn mark_interpreted(&self, id: u32, at: u64) {
+        if crate::harness::live::enabled() && !self.aux && relax_codegen::interp::is_entry(at) {
+            crate::harness::reach::slot(id);
+            relax_codegen::interp::set_entry_mark(at, crate::harness::reach::TLS_ENTERED, id);
+        }
+    }
+
+    /// fn_id's new slot `id` for `key` (the caller holds fn_create).
+    pub(super) fn fn_create_locked(&self, key: &FnKey, name: String) -> u32 {
+        let id = self.fns.len() as u32;
+        self.ensure_slots(id, 1);
+        let map_key = crate::zone_alloc::kept_clone(key);
+        let file = self.key_file(key);
+        let stub_addr = self.slots.stub(id);
+        let stub = x64::stub(id, self.lazy_entry);
+        let slot_addr = self.slots.table(id);
+        unsafe {
+            // (no-codegen: the precompiled pools already hold slot `id`'s thunk and stub)
+            if !self.prog.session.options.no_codegen {
+                let thunk = x64::thunk(slot_addr);
+                os::mem::write_code(stub_addr, &stub);
+                os::mem::write_code(self.slots.thunk(id), &thunk);
+            }
+            self.init_slot_target(id, stub_addr);
+        }
+        self.slot_named(id, key);
+        self.fns.push(Self::new_entry(key, &name, file, stub_addr, stub.len() as u32));
+        if main_compile_log() { slot_note(&SLOT_BORN, id, |t| *t = wall_ns()); }
+        if let Some(index) = self.reload_slots.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            index.insert(key, id);
+        }
+        self.fn_map.insert(map_key, id);
+        id
+    }
+
+    pub(super) fn exec_context(&self, demand: bool) -> relax_codegen::exec_census::Context {
+        relax_codegen::exec_census::Context::new(self.front.census_id, demand)
+    }
+
+    pub(super) fn exec_event(&self, id: u32, event: &str) {
+        relax_codegen::exec_census::note(self.front.census_id, id, event);
+    }
+
+    /// Body ownership follows FnEntry::file (including closures), never the
+    /// call site's file. Synthesized glue has no authored body.
+    pub(super) fn exec_note(&self, id: u32, bit: u32) {
+        if !self.prog.session.runtime.profile { return; }
+        let f = &self.fns[id as usize];
+        match &f.key {
+            FnKey::Inst(d, _) if matches!(self.prog.def(*d).kind,
+                DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static) => {}
+            FnKey::Closure(..) => {}
+            // Foreign declarations and synthesized constructors/glue have no
+            // authored executable body in this file.
+            _ => return,
+        }
+        if let Some(file) = self.prog.exec_profile_file(f.file) { file.note(bit); }
+    }
+
+    /// The source file of a slot keyed `key` (0: none).
+    pub(crate) fn key_file(&self, key: &FnKey) -> u32 {
+        match key {
+            FnKey::Inst(d, _) => self.prog.def(*d).file,
+            FnKey::Closure(f, _, _) => *f,
+            FnKey::Shim(_) | FnKey::Glue(..) => 0,
+            FnKey::Sandbox(b) if *b == u32::MAX => 0,
+            FnKey::Sandbox(b) => self.fns[*b as usize].file,
+            FnKey::Plain(b) | FnKey::Ctfe(b) => self.fns[*b as usize].file,
+        }
+    }
+
+    /// A live session can patch slot `id`'s body: its source is a file the session watches (an
+    /// own type's drop glue: the type's file).
+    pub(super) fn patchable(&self, id: u32) -> bool {
+        let file = match &self.fns[id as usize].key {
+            FnKey::Glue(_, t) => match self.tcx.tys.kind(*t) {
+                TyKind::Adt(d, _, _) => self.prog.def(*d).file,
+                _ => return false,
+            },
+            FnKey::Shim(_) => return false,
+            k => self.key_file(k),
+        };
+        crate::reload::own_source_file(&self.prog, file)
+    }
+
+    /// A new slot's entry: no code yet (its table word points at its lazy stub `stub_addr`).
+    pub(super) fn new_entry(key: &FnKey, name: &str, file: u32, stub_addr: u64, stub_len: u32) -> FnEntry {
+        // Generated glue and sandbox entries are conservatively not local-linkage. A
+        // definition's own entry/export markers are read only by single_ref (declared_entry):
+        // most slots (the startup image's thousands) are never asked.
+        let entry_ref = matches!(key, FnKey::Shim(_) | FnKey::Glue(..) | FnKey::Sandbox(_) | FnKey::Plain(_) | FnKey::Ctfe(_)) && !matches!(key, FnKey::Glue(GLUE_UNNAMED, _));
+        // Copy explicitly: converting an existing String can keep its old allocation.
+        // Clone also copies both Inst's and Shim's owned type arguments.
+        let (key, name) = crate::zone_alloc::slots_with(|| (key.clone(), Box::<str>::from(name)));
+        FnEntry { key, name, code: stub_addr, first_code_ns: AtomicU64::new(0), first_by_call: AtomicBool::new(false), code_len: stub_len, pc_map: PcMap::default(), file, history: None, compiled: false, patch_gen: 0, rir: None, refs: u32::from(entry_ref), rir_refs: Box::default(), entry_ref: AtomicBool::new(entry_ref), entry_ref_counted: entry_ref, building: false, build_err: None, build_ns: 0, cg_ns: 0, version: 0, inflight: false, spec: None, spec_state: 0, spec_depth: u8::MAX, baseline_hint: AtomicBool::new(false), hot_hint: AtomicBool::new(false), cached_o2: AtomicBool::new(false), o3: AtomicBool::new(false), base_code: AtomicBool::new(false), unverified: AtomicBool::new(false), d3_lowered: AtomicBool::new(false), ran_before: AtomicBool::new(false), twin_ran: AtomicBool::new(false), patched: AtomicBool::new(false), borrowed: false, rir_from: RIR_OWN, normal_rir: None, lowering: None, calls: Box::default() }
+    }
+
+    /// Slot `id` has its key: the front's slot keys and its ahead check (before the slot is
+    /// pushed or renamed: the ahead helpers read the key by id), the demand trace.
+    pub(super) fn slot_named(&self, id: u32, key: &FnKey) {
+        if relax_codegen::exec_census::active() {
+            let mut owner = key;
+            while let FnKey::Closure(_, _, parent) | FnKey::Sandbox(parent) | FnKey::Plain(parent) | FnKey::Ctfe(parent) = owner {
+                if *parent as usize >= self.fns.len() { break; }
+                owner = &self.fns[*parent as usize].key;
+            }
+            let mut meta = if let FnKey::Inst(d, _) = owner {
+                exec_metadata(&self.prog, *d, format!("{} [slot={id}]", fn_name(self, key)))
+            } else {
+                relax_codegen::exec_census::Metadata { name: fn_name(self, key), krate: "<generated>".into(), module: "<generated>".into(), initializer: "" }
+            };
+            if !matches!(key, FnKey::Inst(..)) { meta.initializer = ""; }
+            let instance = match key { FnKey::Inst(d, a) => Some((d.0, a.iter().map(|t| t.0).collect())), _ => None };
+            relax_codegen::exec_census::register(self.front.census_id, Some(id), instance, meta);
+        }
+        if crate::why::enabled() {
+            if let FnKey::Inst(d, _) = key {
+                let cause = self.prog.why_def(*d, "fn-demand");
+                crate::why::event("fn-demand", &cause.file, cause.line, &cause.symbol, None);
+            }
+        }
+        self.front.slot_keys.insert(id, key.clone());
+    }
+
+    /// Slot `id` (named `key`, pushed) goes to the lowering-ahead helpers' queue. Not under
+    /// fn_create: is_cold_def reads the signature (a query, which may wait).
+    pub(super) fn slot_ahead(&self, id: u32, key: &FnKey) {
+        if matches!(key, FnKey::Ctfe(_)) { return; }
+        // after the first present only the slots the program's own builds make (their callees),
+        // not a speculative or tier-up build's, and no cold callee (panics, formatting): what
+        // the UI thread's next calls most likely meet
+        // (a start that links cached code checks nothing ahead: ahead_helper's rule; nor does a
+        // program that never presents once its startup is over: ahead_phase)
+        if self.front.linked_start.load(Ordering::Relaxed) && crate::reload::edited_crates().is_empty() { return; }
+        if self.front.ahead_enabled && (startup_phase() || ahead_phase() && ahead_policy().ahead_after_present && ahead_foreground() && !match key {
+            FnKey::Inst(d, _) => is_cold_def(&self.prog, &self.tcx, *d) || is_cold_name(&self.prog.def_path(*d)),
+            _ => true,
+        }) {
+            queue::ahead(self.front.clone(), id);
+        }
+    }
+
+    /// No-codegen mode: the unit's window of the precompiled slot pools, (first global slot,
+    /// slots), installed as its segment 0 at the first call (an auxiliary unit -- the proc-macro
+    /// world -- takes NC_AUX_SLOTS, a program's unit the largest free range less that), so units live at the
+    /// same time (a macro world rebuilt under a running program) never share a slot's word.
+    pub(super) fn nc_window(&self) -> (u32, u32) {
+        *self.nc_window.get_or_init(|| {
+            #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+            {
+                let (off, len) = nc_window_take(self.aux).unwrap_or_else(|| panic!("relax run: no-codegen mode: no free window of the precompiled thunk pool for a {} unit", if self.aux { "macro world" } else { "program" }));
+                let g = static_glue::glue();
+                let tier = os::mem::alloc_rw(len as usize * TIER_REC);
+                let at = |base: u64| base + off as u64 * NC_STRIDE as u64;
+                self.slots.install(0, at(g.thunks), at(g.stubs), g.table + off as u64 * 8, tier);
+                nc_window_owner(off, self as *const Unit as usize);
+                if crate::run::VERBOSE.load(Ordering::Relaxed) {
+                    eprintln!("relax no-codegen: {} unit takes slots {}..{} of the precompiled pool", if self.aux { "macro world" } else { "program" }, off, off + len);
+                }
+                (off, len)
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+            unreachable!("no-codegen mode is arm64 Apple only")
+        })
+    }
+
+    /// Makes slots `first..first + n` usable (the caller holds `fn_create`): reserves the
+    /// segments that do not exist yet, and commits their entries' memory where the OS commits on
+    /// demand (Windows). The ids are u32; the only limit below that is address space.
+    pub(super) fn ensure_slots(&self, first: u32, n: usize) {
+        let last = first as u64 + n as u64 - 1;
+        if last > u32::MAX as u64 {
+            panic!("more than 4 billion function instances");
+        }
+        let (last_seg, _) = relax_backend::rir::SlotTable::locate(last as u32);
+        // no-codegen: segment 0 is the unit's window of the precompiled pools
+        if self.prog.session.options.no_codegen {
+            let (_, len) = self.nc_window();
+            if last_seg > 0 || last >= len as u64 {
+                panic!("relax run: no-codegen mode: more than {} function slots (this unit's window of the precompiled thunk pool)", len);
+            }
+            return;
+        }
+        for seg in 0..=last_seg {
+            if self.slots.has_seg(seg) {
+                continue;
+            }
+            let count = relax_backend::rir::SlotTable::seg_slots(seg);
+            let (thunk, stub, table) = if self.prog.ptr_bytes == 4 {
+                // the 32-bit web target: thunks are what function pointers name, so thunks, stubs,
+                // table words and tier records all live in the program's 4 GB window
+                let code = count * (THUNK_SIZE + STUB_SIZE);
+                let base = crate::web32::reserve_slots(code, count * (self.slots.table_stride() as usize + TIER_REC));
+                (base, base + (count * THUNK_SIZE) as u64, base + code as u64)
+            } else {
+                // the thunks are in the unit's code area, so calls reach them with a direct branch
+                // and their heads reach the code (calls.DESIGN.md); the lazy stubs, table words and
+                // tier records are a reservation of their own
+                let thunk = self.code_bump(WIN_THUNKS, (count * THUNK_SIZE) as u64, 1 << 16);
+                if perf_map_on() {
+                    perf_map(thunk, count * THUNK_SIZE, &format!("relax::thunks (segment {})", seg));
+                }
+                let code = count * STUB_SIZE;
+                let stub = os::mem::reserve(code, count * (self.slots.table_stride() as usize + TIER_REC));
+                (thunk, stub, stub + code as u64)
+            };
+            let tier = table + count as u64 * self.slots.table_stride();
+            self.slots.install(seg, thunk, stub, table, tier);
+        }
+        let mut id = first as u64;
+        while id <= last {
+            let (seg, ix) = relax_backend::rir::SlotTable::locate(id as u32);
+            let run = (relax_backend::rir::SlotTable::seg_slots(seg) - ix).min((last - id + 1) as usize) as u64;
+            let id32 = id as u32;
+            os::mem::commit(self.slots.thunk(id32), (run * THUNK_SIZE as u64) as usize);
+            os::mem::commit(self.slots.stub(id32), (run * STUB_SIZE as u64) as usize);
+            os::mem::commit(self.slots.table(id32), (run * self.slots.table_stride()) as usize);
+            os::mem::commit(self.slots.tier(id32), (run * TIER_REC as u64) as usize);
+            id += run;
+        }
+    }
+
+    /// `n` new slots in one go, ids `first..first + n` (the startup image's, cache/image.rs):
+    /// lazy stubs, no identity yet (GLUE_UNNAMED until `name_slot`, for good when the key does not decode). Returns `first`.
+    pub(crate) fn new_slots(&self, n: usize) -> u32 {
+        let _g = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
+        let first = self.fns.len() as u32;
+        if n == 0 {
+            return first;
+        }
+        self.ensure_slots(first, n);
+        let unnamed = FnKey::Glue(GLUE_UNNAMED, TyId(0));
+        let stub_len = x64::stub(first, self.lazy_entry).len();
+        if !self.prog.session.options.no_codegen { unsafe {
+            // a run per segment: its slots are contiguous
+            let mut id = first as usize;
+            while id < first as usize + n {
+                let (seg, ix) = relax_backend::rir::SlotTable::locate(id as u32);
+                let run = (relax_backend::rir::SlotTable::seg_slots(seg) - ix).min(first as usize + n - id);
+                let id0 = id as u32;
+                os::mem::fill_code(self.slots.stub(id0), run * STUB_SIZE, |buf| {
+                    for i in 0..run {
+                        let b = x64::stub(id0 + i as u32, self.lazy_entry);
+                        buf[i * STUB_SIZE..i * STUB_SIZE + b.len()].copy_from_slice(&b);
+                    }
+                });
+                os::mem::fill_code(self.slots.thunk(id0), run * THUNK_SIZE, |buf| {
+                    for i in 0..run {
+                        let b = x64::thunk(self.slots.table(id0 + i as u32));
+                        buf[i * THUNK_SIZE..(i + 1) * THUNK_SIZE].copy_from_slice(&b);
+                    }
+                });
+                id += run;
+            }
+        } }
+        // (the entries' memory mapped in one go: thousands of them)
+        self.fns.reserve(first as usize + n, |p, len| os::mem::prefault(p as u64, len));
+        for i in 0..n as u32 {
+            let id = first + i;
+            let stub_addr = self.slots.stub(id);
+            unsafe { self.init_slot_target(id, stub_addr) };
+            self.fns.push(Self::new_entry(&unnamed, "", 0, stub_addr, stub_len as u32));
+        }
+        first
+    }
+
+    /// Names slot `id` (made by `new_slots`) `key` (on the owner thread): its name, file, the map.
+    /// False when another slot has that key already: this one keeps it as a second slot of the
+    /// function (its code and callers stay; the reload index finds both), the map the first.
+    pub(crate) fn name_slot(&mut self, id: u32, key: FnKey) -> bool {
+        let key = self.slot_key_form(key);
+        let name = fn_name(self, &key);
+        let name = crate::zone_alloc::slots_with(|| Box::<str>::from(name.as_str()));
+        let file = self.key_file(&key);
+        self.slot_named(id, &key);
+        self.slot_ahead(id, &key);
+        let f = &mut self.fns[id as usize];
+        f.key = crate::zone_alloc::slots_with(|| key.clone());
+        f.name = name;
+        f.file = file;
+        if let Some(index) = self.reload_slots.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            index.insert(&key, id);
+        }
+        let _g = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
+        if self.fn_map.get(&key).is_some() {
+            return false;
+        }
+        self.fn_map.insert(crate::zone_alloc::kept_clone(&key), id);
+        true
+    }
+
+    /// Key `k` names a closed instance (no type parameter in its types): one a lowering of
+    /// monomorphic code names (Wanted::Entry).
+    pub(super) fn closed_key(&self, k: &FnKey) -> bool {
+        let open = |t: &TyId| self.tcx.tys.flags(*t).contains(crate::types::TypeFlags::HAS_TY_PARAM);
+        match k {
+            FnKey::Inst(_, args) => !args.iter().any(open),
+            FnKey::Glue(_, t) => !open(t),
+            _ => false,
+        }
+    }
+
+    /// Permanent callable address of a slot (survives patching).
+    #[track_caller]
+    pub fn entry(&self, id: u32) -> u64 {
+        // Includes vtables, runtime callbacks, exports, main/tests and cached thunk
+        // symbols. Conservatively count even an address requested only for inspection.
+        // lowering ahead (off the owner): a temporary callee identity has no address yet, and an
+        // embedder's callable hook may make one (unit state). A real slot's first escape is the
+        // atomic flag alone: single_ref reads it, and the owner counts it into `refs`
+        // (sync_entry_ref) when the lowering's RIR is set. (Every vtable naming a method no one
+        // had taken the address of -- Result::unwrap's `&dyn Debug`, the hash map's -- bailed the
+        // lowering, and its O3 candidates were left out.)
+        if id as usize >= self.fns.len() || !self.fns[id as usize].entry_ref.load(Ordering::Relaxed) && self.slots.has_callable_hook() {
+            // a background build's front: the owner makes the slot and takes its address between
+            // two requests (const_drain), and the take's next round finds it (a warm run's code comes
+            // from the disk cache, so no lowering of this run named it: vtables of `dyn` methods
+            // dropped ~90 warm O2 builds of Code per session). Only a closed key: a lowering ahead
+            // that names an open generic instance (a type parameter left in it) is not one the
+            // owner's lowering makes, and stays a bail
+            if LOWERING_AHEAD.try_with(|a| a.get()).unwrap_or(false) && WANT_CONSTS.try_with(|w| w.get()).unwrap_or(false) {
+                let key = if (id as usize) < self.fns.len() { Some(self.fns[id as usize].key.clone()) } else { lower_ahead_fn_key(id) };
+                if let Some(key) = key.filter(|k| self.closed_key(k)) {
+                    want(Wanted::Entry(key), self.tcx.collect_epoch.load(Ordering::SeqCst));
+                }
+            }
+            lower_ahead_needs_unit();
+        }
+        self.fns[id as usize].entry_ref.store(true, Ordering::Relaxed);
+        self.slots.callable(id)
+    }
+
+    /// The slot's own thunk, never a stub: what a host that calls a function itself (not through
+    /// a C library) is given, e.g. the JNI natives (run --exports).
+    pub fn entry_direct(&self, id: u32) -> u64 {
+        self.entry(id);
+        self.slots.thunk(id)
+    }
+
+    pub(super) fn sync_entry_ref(&mut self, id: u32) {
+        let f = &mut self.fns[id as usize];
+        if !f.entry_ref_counted && f.entry_ref.load(Ordering::Relaxed) {
+            f.refs = f.refs.saturating_add(1);
+            f.entry_ref_counted = true;
+        }
+    }
+
+    /// All O1 RIR installations, including sandbox twins, pass through here.
+    pub(super) fn set_rir(&mut self, id: u32, mut func: relax_backend::rir::Func) {
+        // These twins install their transformed source lowering directly under the twin's slot.
+        if matches!(self.fns[id as usize].key, FnKey::Sandbox(_) | FnKey::Ctfe(_)) {
+            crate::lower::rt_check_notes(self, id, &func);
+        }
+        func.patch_flag = patch_flag(self, id);
+        shrink_rir(&mut func);
+        let lowering = func.lowering.take();
+        // a normal body built while the RIR is an O2 build's full body (for callers below O2): kept
+        // beside it, once; the full body stays the RIR
+        if beside_full(self.fns[id as usize].rir.as_deref(), &func) {
+            let f = &mut self.fns[id as usize];
+            if f.normal_rir.is_none() {
+                f.normal_rir = Some(std::sync::Arc::new(func));
+            }
+            return;
+        }
+        // the normal RIR a full body replaces is kept beside it; any other RIR drops what was kept
+        let keep = match self.fns[id as usize].rir.as_ref() {
+            Some(r) if func.full && r.full => self.fns[id as usize].normal_rir.take(),
+            Some(r) if func.full && !upgradable(r) => Some(r.clone()),
+            _ => None,
+        };
+        if !self.aux { crate::harness::reach::note(id, func.inl_slots.iter().copied()); }
+        if func.cabi.is_some() {
+            self.fns[id as usize].entry_ref.store(true, Ordering::Relaxed);
+        }
+        let mut fn_addrs: HashMap<relax_backend::rir::VReg, Vec<u32>> = HashMap::new();
+        for i in func.blocks.iter().flat_map(|b| &b.insts) {
+            if let relax_backend::rir::Inst::FnAddr(v, c) = i { fn_addrs.entry(*v).or_default().push(*c); }
+        }
+        if !fn_addrs.is_empty() {
+            let escape = |v| {
+                if let Some(cs) = fn_addrs.get(&v) {
+                    for c in cs { self.fns[*c as usize].entry_ref.store(true, Ordering::Relaxed); }
+                }
+            };
+            let mut term_uses = Vec::new();
+            for b in &func.blocks {
+                for i in &b.insts {
+                    // A local indirect call only uses the existing FnAddr site.
+                    // Passing/storing/returning its value escapes; untracked aliases
+                    // (including moves) conservatively escape too.
+                    let local_call = match i {
+                        relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Indirect(v), args, _) if !args.contains(v) => Some(*v),
+                        _ => None,
+                    };
+                    relax_backend::regalloc::for_uses(i, |v| {
+                        if Some(v) != local_call { escape(v); }
+                    });
+                }
+                term_uses.clear();
+                relax_backend::regalloc::term_uses(&b.term, &mut term_uses);
+                for v in &term_uses { escape(*v); }
+            }
+        }
+        for i in func.blocks.iter().flat_map(|b| &b.insts) {
+            let escaped = match i {
+                relax_backend::rir::Inst::Addr(_, s) => match self.syms.kind(s.id) {
+                    Some(crate::syms::SymKind::Thunk(c)) => Some(c),
+                    _ => None,
+                },
+                // C ABI references cannot be represented by the direct-Rust-call
+                // oracle; conservatively give their slots an extra reference.
+                relax_backend::rir::Inst::Call(relax_backend::rir::Callee::CFn(c, _), _, _) => Some(*c),
+                _ => None,
+            };
+            if let Some(c) = escaped {
+                self.fns[c as usize].entry_ref.store(true, Ordering::Relaxed);
+                self.sync_entry_ref(c);
+            }
+        }
+        let refs = crate::zone_alloc::slots_with(|| func.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i {
+            relax_backend::rir::Inst::Call(relax_backend::rir::Callee::Fn(c), _, _) | relax_backend::rir::Inst::FnAddr(_, c) => Some(*c),
+            _ => None,
+        }).collect::<Vec<_>>().into_boxed_slice());
+        // SPEC-V: calls to twins its lowering did not make (in bodies it inlined) are recorded as
+        // the lowering's are, so a twin's install finds every caller in TWIN_USERS (twin_callers)
+        if func.plain_calls {
+            for &c in refs.iter() {
+                if c != id && matches!(self.fns[c as usize].key, FnKey::Plain(_)) {
+                    note_twin_user(self, id, c);
+                }
+            }
+        }
+        let old = std::mem::replace(&mut self.fns[id as usize].rir_refs, refs);
+        for c in old {
+            let n = &mut self.fns[c as usize].refs;
+            // Once saturated, stay conservative even after a rebuild.
+            if *n != u32::MAX { *n -= 1; }
+        }
+        for i in 0..self.fns[id as usize].rir_refs.len() {
+            let c = self.fns[id as usize].rir_refs[i];
+            self.sync_entry_ref(c);
+            self.fns[c as usize].refs = self.fns[c as usize].refs.saturating_add(1);
+        }
+        self.sync_entry_ref(id);
+        if self.fns[id as usize].rir.is_none() {
+            if let Some(changed) = &mut self.reload_rir { changed.insert(id); }
+        }
+        self.fns[id as usize].rir = Some(std::sync::Arc::new(func));
+        self.fns[id as usize].normal_rir = keep;
+        self.fns[id as usize].lowering = lowering;
+        if let FnKey::Closure(_, _, parent) = self.fns[id as usize].key {
+            drop_completed_body(self, parent);
+        }
+    }
+
+    pub(super) fn single_ref(&self, id: u32) -> bool {
+        let f = &self.fns[id as usize];
+        // Check the atomic too: a lowering thread may have just published an escape.
+        f.refs == 1 && !f.entry_ref.load(Ordering::Relaxed) && !self.declared_entry(id)
+    }
+
+    /// Whether slot `id`'s definition is an entry by declaration (main, a foreign fn, a non-Rust
+    /// ABI, an entry/export attribute): its address can be taken before any reference to it.
+    pub(super) fn declared_entry(&self, id: u32) -> bool {
+        let FnKey::Inst(d, _) = &self.fns[id as usize].key else { return false };
+        let def = self.prog.def(*d);
+        let f = &self.prog.files[def.file as usize];
+        self.prog.name(*d) == "main" || def.kind == DefKind::ForeignFn
+            || self.tcx.fn_abi(&self.prog, *d).map_or(false, |abi| abi != crate::types::Abi::Rust)
+            || f.ast.list(f.ast.item(def.item).attrs).iter().any(|a| {
+                (a.toks.lo..a.toks.hi).any(|t| matches!(f.tok_text(t), "no_mangle" | "export_name" | "test" | "bench" | "start"))
+            })
+    }
+
+    pub(super) fn recursive_fn(&self, id: u32) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut work = self.fns[id as usize].calls.to_vec();
+        while let Some(c) = work.pop() {
+            if c == id { return true; }
+            if seen.insert(c) { work.extend_from_slice(&self.fns[c as usize].calls); }
+        }
+        false
+    }
+
+    /// The slot whose code (current, earlier or retired) holds `pc` (no unit call needed).
+    pub fn find_fn(&self, pc: u64) -> Option<u32> {
+        self.code.read().unwrap_or_else(|e| e.into_inner()).slot_at(pc)
+    }
+}

@@ -3,7 +3,7 @@
 
 use crate::intrinsics_mem as im;
 use crate::ops::{Bound, Index, IndexMut, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
-use crate::panicking::{panic_bounds, panic_str, slice_end_index_len_fail, slice_index_order_fail, slice_start_index_len_fail};
+use crate::panicking::{panic_bounds, slice_end_index_len_fail, slice_index_order_fail, slice_start_index_len_fail};
 
 pub trait SliceIndex<T: ?Sized> {
     type Output: ?Sized;
@@ -17,7 +17,6 @@ pub trait SliceIndex<T: ?Sized> {
     fn index_mut(self, slice: &mut T) -> &mut Self::Output;
 }
 
-#[cfg(not(relax_check))]
 impl<T, I: SliceIndex<[T]>> Index<I> for [T] {
     type Output = I::Output;
     #[track_caller]
@@ -26,7 +25,6 @@ impl<T, I: SliceIndex<[T]>> Index<I> for [T] {
     }
 }
 
-#[cfg(not(relax_check))]
 impl<T, I: SliceIndex<[T]>> IndexMut<I> for [T] {
     #[track_caller]
     fn index_mut(&mut self, index: I) -> &mut I::Output {
@@ -34,7 +32,6 @@ impl<T, I: SliceIndex<[T]>> IndexMut<I> for [T] {
     }
 }
 
-#[cfg(not(relax_check))]
 impl<T, I: SliceIndex<[T]>, const N: usize> Index<I> for [T; N] {
     type Output = I::Output;
     #[track_caller]
@@ -43,7 +40,6 @@ impl<T, I: SliceIndex<[T]>, const N: usize> Index<I> for [T; N] {
     }
 }
 
-#[cfg(not(relax_check))]
 impl<T, I: SliceIndex<[T]>, const N: usize> IndexMut<I> for [T; N] {
     #[track_caller]
     fn index_mut(&mut self, index: I) -> &mut I::Output {
@@ -229,20 +225,23 @@ impl<T> SliceIndex<[T]> for RangeFull {
     }
 }
 
-/// (start, exclusive end) of a RangeInclusive whose end is not usize::MAX; an exhausted
-/// range is empty at its end (as core's into_slice_range).
+/// rustc's `RangeInclusive::into_slice_range` as (start, exclusive end); the caller checks the end
+/// is below the length.
 fn incl_parts(r: &RangeInclusive<usize>) -> (usize, usize) {
-    let s = *r.start();
-    let e = *r.end();
-    let exclusive_end = e + 1;
-    let exhausted = r.is_empty() && s <= e;
-    (if exhausted { exclusive_end } else { s }, exclusive_end)
+    // If we're not exhausted, we want to simply slice `start..end + 1`.
+    // If we are exhausted, then slicing with `end + 1..end + 1` gives us an
+    // empty range that is still subject to bounds-checks for that endpoint.
+    let exclusive_end = r.end + 1;
+    let start = if r.exhausted { exclusive_end } else { r.start };
+    (start, exclusive_end)
 }
 
+/// rustc 1.26.0 (inclusive_range): indexes the slice by the inclusive range, as rustc 1.100's
+/// impl (an end at or past the length is reported as it was given).
 impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
     type Output = [T];
     fn get(self, slice: &[T]) -> Option<&[T]> {
-        if *self.end() == usize::MAX {
+        if *self.end() >= slice.len() {
             None
         } else {
             let (s, e) = incl_parts(&self);
@@ -250,7 +249,7 @@ impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
         }
     }
     fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
-        if *self.end() == usize::MAX {
+        if *self.end() >= slice.len() {
             None
         } else {
             let (s, e) = incl_parts(&self);
@@ -267,19 +266,31 @@ impl<T> SliceIndex<[T]> for RangeInclusive<usize> {
     }
     #[track_caller]
     fn index(self, slice: &[T]) -> &[T] {
-        if *self.end() == usize::MAX {
-            panic_str("attempted to index slice up to maximum usize");
+        let RangeInclusive { mut start, mut end, exhausted } = self;
+        let len = slice.len();
+        if end < len {
+            end = end + 1;
+            start = if exhausted { end } else { start };
+            if usize::checked_sub(end, start).is_some() {
+                // `self` is checked to be valid and in bounds above.
+                return unsafe { &*(start..end).get_unchecked(slice) };
+            }
         }
-        let (s, e) = incl_parts(&self);
-        (s..e).index(slice)
+        slice_index_fail(start, end, slice.len())
     }
     #[track_caller]
     fn index_mut(self, slice: &mut [T]) -> &mut [T] {
-        if *self.end() == usize::MAX {
-            panic_str("attempted to index slice up to maximum usize");
+        let RangeInclusive { mut start, mut end, exhausted } = self;
+        let len = slice.len();
+        if end < len {
+            end = end + 1;
+            start = if exhausted { end } else { start };
+            if usize::checked_sub(end, start).is_some() {
+                // `self` is checked to be valid and in bounds above.
+                return unsafe { &mut *(start..end).get_unchecked_mut(slice) };
+            }
         }
-        let (s, e) = incl_parts(&self);
-        (s..e).index_mut(slice)
+        slice_index_fail(start, end, slice.len())
     }
 }
 
@@ -307,6 +318,162 @@ impl<T> SliceIndex<[T]> for RangeToInclusive<usize> {
     }
 }
 
+/// rustc 1.96.0 (new_range_api): indexes a slice with a `Range`.
+impl<T> SliceIndex<[T]> for crate::range::Range<usize> {
+    type Output = [T];
+    fn get(self, slice: &[T]) -> Option<&[T]> {
+        Range::from(self).get(slice)
+    }
+    fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
+        Range::from(self).get_mut(slice)
+    }
+    unsafe fn get_unchecked(self, slice: *const [T]) -> *const [T] {
+        unsafe { Range::from(self).get_unchecked(slice) }
+    }
+    unsafe fn get_unchecked_mut(self, slice: *mut [T]) -> *mut [T] {
+        unsafe { Range::from(self).get_unchecked_mut(slice) }
+    }
+    #[track_caller]
+    fn index(self, slice: &[T]) -> &[T] {
+        let len = slice.len();
+        match Range::from(self).get(slice) {
+            Some(part) => part,
+            None => slice_index_fail(self.start, self.end, len),
+        }
+    }
+    #[track_caller]
+    fn index_mut(self, slice: &mut [T]) -> &mut [T] {
+        let len = slice.len();
+        match Range::from(self).get_mut(slice) {
+            Some(part) => part,
+            None => slice_index_fail(self.start, self.end, len),
+        }
+    }
+}
+
+/// rustc 1.95.0 (new_range_inclusive_api): indexes a slice with a `RangeInclusive`.
+impl<T> SliceIndex<[T]> for crate::range::RangeInclusive<usize> {
+    type Output = [T];
+    fn get(self, slice: &[T]) -> Option<&[T]> {
+        RangeInclusive::from(self).get(slice)
+    }
+    fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
+        RangeInclusive::from(self).get_mut(slice)
+    }
+    unsafe fn get_unchecked(self, slice: *const [T]) -> *const [T] {
+        unsafe { RangeInclusive::from(self).get_unchecked(slice) }
+    }
+    unsafe fn get_unchecked_mut(self, slice: *mut [T]) -> *mut [T] {
+        unsafe { RangeInclusive::from(self).get_unchecked_mut(slice) }
+    }
+    #[track_caller]
+    fn index(self, slice: &[T]) -> &[T] {
+        RangeInclusive::from(self).index(slice)
+    }
+    #[track_caller]
+    fn index_mut(self, slice: &mut [T]) -> &mut [T] {
+        RangeInclusive::from(self).index_mut(slice)
+    }
+}
+
+/// rustc 1.96.0 (new_range_from_api): indexes a slice with a `RangeFrom`.
+impl<T> SliceIndex<[T]> for crate::range::RangeFrom<usize> {
+    type Output = [T];
+    fn get(self, slice: &[T]) -> Option<&[T]> {
+        RangeFrom::from(self).get(slice)
+    }
+    fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
+        RangeFrom::from(self).get_mut(slice)
+    }
+    unsafe fn get_unchecked(self, slice: *const [T]) -> *const [T] {
+        unsafe { RangeFrom::from(self).get_unchecked(slice) }
+    }
+    unsafe fn get_unchecked_mut(self, slice: *mut [T]) -> *mut [T] {
+        unsafe { RangeFrom::from(self).get_unchecked_mut(slice) }
+    }
+    #[track_caller]
+    fn index(self, slice: &[T]) -> &[T] {
+        RangeFrom::from(self).index(slice)
+    }
+    #[track_caller]
+    fn index_mut(self, slice: &mut [T]) -> &mut [T] {
+        RangeFrom::from(self).index_mut(slice)
+    }
+}
+
+/// rustc 1.96.0 (new_range_to_inclusive_api): indexes a slice with a `RangeToInclusive`.
+impl<T> SliceIndex<[T]> for crate::range::RangeToInclusive<usize> {
+    type Output = [T];
+    fn get(self, slice: &[T]) -> Option<&[T]> {
+        (0..=self.last).get(slice)
+    }
+    fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
+        (0..=self.last).get_mut(slice)
+    }
+    unsafe fn get_unchecked(self, slice: *const [T]) -> *const [T] {
+        unsafe { (0..=self.last).get_unchecked(slice) }
+    }
+    unsafe fn get_unchecked_mut(self, slice: *mut [T]) -> *mut [T] {
+        unsafe { (0..=self.last).get_unchecked_mut(slice) }
+    }
+    #[track_caller]
+    fn index(self, slice: &[T]) -> &[T] {
+        crate::range::RangeInclusive { start: 0, last: self.last }.index(slice)
+    }
+    #[track_caller]
+    fn index_mut(self, slice: &mut [T]) -> &mut [T] {
+        crate::range::RangeInclusive { start: 0, last: self.last }.index_mut(slice)
+    }
+}
+
+/// The range a bound pair names in a slice of `len`, or the (start, end) its failure reports
+/// (core slice/index.rs try_into_slice_range): the end first, then the start against it.
+pub(crate) fn try_into_slice_range(len: usize, (start, end): (Bound<usize>, Bound<usize>)) -> Result<Range<usize>, (usize, usize)> {
+    let end = match end {
+        Bound::Included(end) if end >= len => return Err((0, end)),
+        // (`end < len`: no overflow)
+        Bound::Included(end) => end + 1,
+        Bound::Excluded(end) if end > len => return Err((0, end)),
+        Bound::Excluded(end) => end,
+        Bound::Unbounded => len,
+    };
+    let start = match start {
+        Bound::Excluded(start) if start >= end => return Err((start, end)),
+        // (`start < end`: no overflow)
+        Bound::Excluded(start) => start + 1,
+        Bound::Included(start) if start > end => return Err((start, end)),
+        Bound::Included(start) => start,
+        Bound::Unbounded => 0,
+    };
+    Ok(start..end)
+}
+
+/// `try_into_slice_range`'s range, or its failure's panic (core into_slice_range).
+#[track_caller]
+pub(crate) fn into_slice_range(len: usize, bounds: (Bound<usize>, Bound<usize>)) -> Range<usize> {
+    match try_into_slice_range(len, bounds) {
+        Ok(range) => range,
+        Err((start, end)) => slice_index_fail(start, end, len),
+    }
+}
+
+/// core slice/index.rs slice_index_fail: a start past the length, else an end past it, else the
+/// order, else the end (one the length reaches: `(Unbounded, Included(len))`, or an excluded
+/// start at the end: `(Excluded(3), Excluded(3))`), as rustc 1.99's messages are.
+#[track_caller]
+fn slice_index_fail(start: usize, end: usize, len: usize) -> ! {
+    if start > len {
+        slice_start_index_len_fail(start, len)
+    }
+    if end > len {
+        slice_end_index_len_fail(end, len)
+    }
+    if start > end {
+        slice_index_order_fail(start, end)
+    }
+    slice_end_index_len_fail(end, len)
+}
+
 fn bounds_to_range(b: (Bound<usize>, Bound<usize>), len: usize) -> Range<usize> {
     let (s, e) = crate::slice::range(&b, len);
     s..e
@@ -315,30 +482,10 @@ fn bounds_to_range(b: (Bound<usize>, Bound<usize>), len: usize) -> Range<usize> 
 impl<T> SliceIndex<[T]> for (Bound<usize>, Bound<usize>) {
     type Output = [T];
     fn get(self, slice: &[T]) -> Option<&[T]> {
-        let start = match self.0 {
-            Bound::Included(s) => s,
-            Bound::Excluded(s) => s.checked_add(1)?,
-            Bound::Unbounded => 0,
-        };
-        let end = match self.1 {
-            Bound::Included(e) => e.checked_add(1)?,
-            Bound::Excluded(e) => e,
-            Bound::Unbounded => slice.len(),
-        };
-        (start..end).get(slice)
+        try_into_slice_range(slice.len(), self).ok()?.get(slice)
     }
     fn get_mut(self, slice: &mut [T]) -> Option<&mut [T]> {
-        let start = match self.0 {
-            Bound::Included(s) => s,
-            Bound::Excluded(s) => s.checked_add(1)?,
-            Bound::Unbounded => 0,
-        };
-        let end = match self.1 {
-            Bound::Included(e) => e.checked_add(1)?,
-            Bound::Excluded(e) => e,
-            Bound::Unbounded => slice.len(),
-        };
-        (start..end).get_mut(slice)
+        try_into_slice_range(slice.len(), self).ok()?.get_mut(slice)
     }
     unsafe fn get_unchecked(self, slice: *const [T]) -> *const [T] {
         bounds_to_range(self, (*slice).len()).get_unchecked(slice)
@@ -348,11 +495,11 @@ impl<T> SliceIndex<[T]> for (Bound<usize>, Bound<usize>) {
     }
     #[track_caller]
     fn index(self, slice: &[T]) -> &[T] {
-        bounds_to_range(self, slice.len()).index(slice)
+        into_slice_range(slice.len(), self).index(slice)
     }
     #[track_caller]
     fn index_mut(self, slice: &mut [T]) -> &mut [T] {
         let len = slice.len();
-        bounds_to_range(self, len).index_mut(slice)
+        into_slice_range(len, self).index_mut(slice)
     }
 }

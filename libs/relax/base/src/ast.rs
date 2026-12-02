@@ -15,7 +15,7 @@ pub struct PatId(pub u32);
 pub struct TyId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemId(pub u32);
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockId(pub u32);
 
 /// ExprKind::Async capture modes: by use, all by value, and an async closure's body (the
@@ -38,14 +38,65 @@ pub struct Attr {
     pub toks: TokRange,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum Vis {
+/// Visibility kind returned by `Vis::kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisKind {
     Private,
     Pub,
     Crate,
     Super,
     SelfMod,
     In(Row<Path>),
+}
+
+const VIS_PRIVATE: u32  = 0x7FFF_FFFF;
+const VIS_PUB: u32      = 0x7FFF_FFFE;
+const VIS_CRATE: u32    = 0x7FFF_FFFD;
+const VIS_SUPER: u32    = 0x7FFF_FFFC;
+const VIS_SELF_MOD: u32 = 0x7FFF_FFFB;
+const VIS_MAX_PATH: u32 = 0x7FFF_FFFA;
+const ITEM_DEFAULT_BIT: u32 = 1 << 31;
+
+/// 4-byte visibility (uses low 31 bits so `Item` can pack `default_` in bit 31).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Vis(u32);
+
+impl Vis {
+    pub const PRIVATE: Vis = Vis(VIS_PRIVATE);
+    pub const PUB: Vis = Vis(VIS_PUB);
+    pub const CRATE: Vis = Vis(VIS_CRATE);
+    pub const SUPER: Vis = Vis(VIS_SUPER);
+    pub const SELF_MOD: Vis = Vis(VIS_SELF_MOD);
+
+    #[inline]
+    pub const fn in_path(r: Row<Path>) -> Vis {
+        assert!(r.id <= VIS_MAX_PATH, "Vis::in_path row id out of range");
+        Vis(r.id)
+    }
+    #[inline]
+    pub fn kind(self) -> VisKind {
+        match self.0 {
+            VIS_PRIVATE => VisKind::Private,
+            VIS_PUB => VisKind::Pub,
+            VIS_CRATE => VisKind::Crate,
+            VIS_SUPER => VisKind::Super,
+            VIS_SELF_MOD => VisKind::SelfMod,
+            id => VisKind::In(Row::new(id)),
+        }
+    }
+    #[inline]
+    pub fn is_pub(self) -> bool { self.0 == VIS_PUB }
+    #[inline]
+    pub fn is_private(self) -> bool { self.0 == VIS_PRIVATE }
+    #[inline]
+    pub(crate) fn raw(self) -> u32 { self.0 }
+}
+
+impl std::fmt::Debug for Vis {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.kind().fmt(f)
+    }
 }
 
 /// `len` consecutive entries of one of its tree's flat arrays from `lo` (Ast::list): the
@@ -59,7 +110,7 @@ pub struct List<T> {
 impl<T> List<T> {
     pub const EMPTY: List<T> = List { lo: 0, len: 0, _t: std::marker::PhantomData };
     #[inline]
-    pub fn new(lo: u32, len: u32) -> List<T> {
+    pub const fn new(lo: u32, len: u32) -> List<T> {
         List { lo, len, _t: std::marker::PhantomData }
     }
     #[inline]
@@ -88,10 +139,30 @@ impl<T> PartialEq for List<T> {
         self.lo == o.lo && self.len == o.len
     }
 }
+impl<T> Eq for List<T> {}
 impl<T> std::fmt::Debug for List<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "List({}+{})", self.lo, self.len)
     }
+}
+
+const LIST_FLAG_BIT: u32 = 1 << 31;
+const LIST_LEN_MASK: u32 = !LIST_FLAG_BIT;
+
+#[inline]
+const fn pack_list_flag<T>(l: List<T>, flag: bool) -> (u32, u32) {
+    assert!(l.len <= LIST_LEN_MASK, "AST list length exceeds 2^31 - 1");
+    (l.lo, l.len | if flag { LIST_FLAG_BIT } else { 0 })
+}
+
+#[inline]
+fn unpack_list<T>(lo: u32, len_flag: u32) -> List<T> {
+    List::new(lo, len_flag & LIST_LEN_MASK)
+}
+
+#[inline]
+fn unpack_flag(len_flag: u32) -> bool {
+    len_flag & LIST_FLAG_BIT != 0
 }
 
 /// One entry of one of its tree's row arrays (Ast::row): the big, rare payload of a node kept
@@ -103,7 +174,7 @@ pub struct Row<T> {
 
 impl<T> Row<T> {
     #[inline]
-    pub fn new(id: u32) -> Row<T> {
+    pub const fn new(id: u32) -> Row<T> {
         Row { id, _t: std::marker::PhantomData }
     }
 }
@@ -502,6 +573,66 @@ impl FlatArray<Path> for Ast {
     }
 }
 
+impl FlatArray<GenericBindingRow> for Ast {
+    const BASE: usize = 49;
+    fn array(a: &Ast) -> &[GenericBindingRow] {
+        &a.generic_bindings
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<GenericBindingRow> {
+        a.generic_bindings.vec_mut()
+    }
+}
+
+impl FlatArray<GenericConstraintRow> for Ast {
+    const BASE: usize = 50;
+    fn array(a: &Ast) -> &[GenericConstraintRow] {
+        &a.generic_constraints
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<GenericConstraintRow> {
+        a.generic_constraints.vec_mut()
+    }
+}
+
+impl FlatArray<ParenArgsRow> for Ast {
+    const BASE: usize = 51;
+    fn array(a: &Ast) -> &[ParenArgsRow] {
+        &a.paren_args
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<ParenArgsRow> {
+        a.paren_args.vec_mut()
+    }
+}
+
+impl FlatArray<TupleStructPatRow> for Ast {
+    const BASE: usize = 53;
+    fn array(a: &Ast) -> &[TupleStructPatRow] {
+        &a.tuple_struct_pats
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<TupleStructPatRow> {
+        a.tuple_struct_pats.vec_mut()
+    }
+}
+
+impl FlatArray<StructPatRow> for Ast {
+    const BASE: usize = 54;
+    fn array(a: &Ast) -> &[StructPatRow] {
+        &a.struct_pats
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<StructPatRow> {
+        a.struct_pats.vec_mut()
+    }
+}
+
+impl FlatArray<PathSegOverflow> for Ast {
+    const BASE: usize = 55;
+    fn array(a: &Ast) -> &[PathSegOverflow] {
+        &a.path_seg_overflow
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<PathSegOverflow> {
+        a.path_seg_overflow.vec_mut()
+    }
+}
+
 impl FlatArray<WherePred> for Ast {
     const BASE: usize = 30;
     fn array(a: &Ast) -> &[WherePred] {
@@ -567,73 +698,58 @@ impl SegList {
     }
 }
 
-/// An optional expression in 4 bytes (u32::MAX: none) -- keeps ExprKind at 32 bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OptExprId(pub u32);
+macro_rules! opt_id {
+    ($(#[$m:meta])* $name:ident, $id:ident) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $name(pub u32);
 
-impl OptExprId {
-    pub const NONE: OptExprId = OptExprId(u32::MAX);
-    #[inline]
-    pub fn get(self) -> Option<ExprId> {
-        if self.0 == u32::MAX {
-            None
-        } else {
-            Some(ExprId(self.0))
+        impl $name {
+            pub const NONE: $name = $name(u32::MAX);
+            #[inline]
+            pub fn get(self) -> Option<$id> {
+                if self.0 == u32::MAX { None } else { Some($id(self.0)) }
+            }
+            #[inline]
+            pub fn from(v: Option<$id>) -> $name {
+                v.map_or($name::NONE, |v| $name(v.0))
+            }
+            #[inline]
+            pub fn is_some(self) -> bool {
+                self.0 != u32::MAX
+            }
+            #[inline]
+            pub fn is_none(self) -> bool {
+                self.0 == u32::MAX
+            }
+            #[inline]
+            pub fn map<U>(self, f: impl FnOnce($id) -> U) -> Option<U> {
+                self.get().map(f)
+            }
+            #[inline]
+            pub fn map_or<U>(self, d: U, f: impl FnOnce($id) -> U) -> U {
+                self.get().map_or(d, f)
+            }
         }
-    }
-    #[inline]
-    pub fn from(e: Option<ExprId>) -> OptExprId {
-        e.map_or(OptExprId::NONE, |e| OptExprId(e.0))
-    }
-    #[inline]
-    pub fn is_some(self) -> bool {
-        self.0 != u32::MAX
-    }
-    #[inline]
-    pub fn is_none(self) -> bool {
-        self.0 == u32::MAX
-    }
-    #[inline]
-    pub fn map<U>(self, f: impl FnOnce(ExprId) -> U) -> Option<U> {
-        self.get().map(f)
-    }
-    #[inline]
-    pub fn map_or<U>(self, d: U, f: impl FnOnce(ExprId) -> U) -> U {
-        self.get().map_or(d, f)
-    }
+    };
 }
 
-/// An optional type in 4 bytes (u32::MAX: none).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OptTyId(pub u32);
-
-impl OptTyId {
-    pub const NONE: OptTyId = OptTyId(u32::MAX);
-    #[inline]
-    pub fn get(self) -> Option<TyId> {
-        if self.0 == u32::MAX {
-            None
-        } else {
-            Some(TyId(self.0))
-        }
-    }
-    #[inline]
-    pub fn from(t: Option<TyId>) -> OptTyId {
-        t.map_or(OptTyId::NONE, |t| OptTyId(t.0))
-    }
-    #[inline]
-    pub fn is_some(self) -> bool {
-        self.0 != u32::MAX
-    }
-    #[inline]
-    pub fn is_none(self) -> bool {
-        self.0 == u32::MAX
-    }
-    #[inline]
-    pub fn map<U>(self, f: impl FnOnce(TyId) -> U) -> Option<U> {
-        self.get().map(f)
-    }
-}
+opt_id!(
+    /// An optional expression in 4 bytes (u32::MAX: none) -- keeps ExprKind at 32 bytes.
+    OptExprId, ExprId
+);
+opt_id!(
+    /// An optional type in 4 bytes (u32::MAX: none).
+    OptTyId, TyId
+);
+opt_id!(
+    /// An optional pattern in 4 bytes (u32::MAX: none).
+    OptPatId, PatId
+);
+opt_id!(
+    /// An optional block in 4 bytes (u32::MAX: none).
+    OptBlockId, BlockId
+);
 
 /// An optional name (a label) in 8 bytes (lo == u32::MAX: none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -663,6 +779,116 @@ impl OptIdent {
     }
     #[inline]
     pub fn map<U>(self, f: impl FnOnce(Ident) -> U) -> Option<U> {
+        self.get().map(f)
+    }
+}
+
+/// A fn's or fn pointer type's ABI in 8 bytes: no `extern` (`get`: None), `extern` alone
+/// (Some(None)) or `extern "abi"` (Some(Some(the string's span))).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptAbi(Ident);
+
+impl OptAbi {
+    /// no `extern`
+    pub const NONE: OptAbi = OptAbi(Ident { lo: u32::MAX, hi: u32::MAX });
+    /// `extern` without an ABI string
+    pub const EXTERN: OptAbi = OptAbi(Ident { lo: u32::MAX, hi: 0 });
+    #[inline]
+    pub fn get(self) -> Option<Option<Ident>> {
+        if self.0.lo != u32::MAX {
+            Some(Some(self.0))
+        } else if self.0.hi == 0 {
+            Some(None)
+        } else {
+            None
+        }
+    }
+    #[inline]
+    pub fn from(a: Option<Option<Ident>>) -> OptAbi {
+        match a {
+            None => OptAbi::NONE,
+            Some(None) => OptAbi::EXTERN,
+            Some(Some(s)) => OptAbi(s),
+        }
+    }
+    /// an `extern`, with or without a string
+    #[inline]
+    pub fn is_some(self) -> bool {
+        self != OptAbi::NONE
+    }
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self == OptAbi::NONE
+    }
+}
+
+/// An optional token range in 8 bytes (lo == u32::MAX: none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptTokRange(TokRange);
+
+impl OptTokRange {
+    pub const NONE: OptTokRange = OptTokRange(TokRange { lo: u32::MAX, hi: u32::MAX });
+    #[inline]
+    pub fn get(self) -> Option<TokRange> {
+        if self.0.lo == u32::MAX { None } else { Some(self.0) }
+    }
+    #[inline]
+    pub fn from(v: Option<TokRange>) -> OptTokRange {
+        v.map_or(OptTokRange::NONE, OptTokRange)
+    }
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.0.lo == u32::MAX
+    }
+    #[inline]
+    pub fn is_some(self) -> bool {
+        self.0.lo != u32::MAX
+    }
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(TokRange) -> U) -> Option<U> {
+        self.get().map(f)
+    }
+    #[inline]
+    pub fn map_or<U>(self, d: U, f: impl FnOnce(TokRange) -> U) -> U {
+        self.get().map_or(d, f)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<OptTokRange>() == 8);
+
+/// An optional compound value for same-build Pod tree rows, allowing niche optimization
+/// (e.g. `Opt<SelfParam>` stays 12 bytes instead of 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opt<T> {
+    None,
+    Some(T),
+}
+
+impl<T: Copy> Opt<T> {
+    #[inline]
+    pub fn get(self) -> Option<T> {
+        match self {
+            Opt::None => None,
+            Opt::Some(v) => Some(v),
+        }
+    }
+    #[inline]
+    pub fn from(v: Option<T>) -> Opt<T> {
+        match v {
+            None => Opt::None,
+            Some(v) => Opt::Some(v),
+        }
+    }
+    #[inline]
+    pub fn is_some(self) -> bool {
+        matches!(self, Opt::Some(_))
+    }
+    #[inline]
+    pub fn is_none(self) -> bool {
+        matches!(self, Opt::None)
+    }
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Option<U> {
         self.get().map(f)
     }
 }
@@ -710,12 +936,48 @@ impl Path {
 
 const _: () = assert!(std::mem::size_of::<Path>() == 12);
 
+/// An optional `Path` in 12 bytes (lo == u32::MAX: none).
+#[derive(Debug, Clone, Copy)]
+pub struct OptPath(Path);
+
+impl OptPath {
+    pub const NONE: OptPath = OptPath(Path { segs: SegList { lo: 0, n: 0 }, lo: u32::MAX });
+    #[inline]
+    pub fn get(self) -> Option<Path> {
+        if self.0.lo == u32::MAX { None } else { Some(self.0) }
+    }
+    #[inline]
+    pub fn from(v: Option<Path>) -> OptPath {
+        v.map_or(OptPath::NONE, OptPath)
+    }
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.0.lo == u32::MAX
+    }
+    #[inline]
+    pub fn is_some(self) -> bool {
+        self.0.lo != u32::MAX
+    }
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(Path) -> U) -> Option<U> {
+        self.get().map(f)
+    }
+    #[inline]
+    pub fn map_or<U>(self, d: U, f: impl FnOnce(Path) -> U) -> U {
+        self.get().map_or(d, f)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<OptPath>() == 12);
+
 #[derive(Debug, Clone, Copy)]
 pub struct QSelf {
     pub ty: TyId,
     /// `<T as Trait>`: the trait path; number of segments of `segs` belonging to it
-    pub trait_path: Option<Path>,
+    pub trait_path: OptPath,
 }
+
+const _: () = assert!(std::mem::size_of::<QSelf>() == 16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -756,71 +1018,251 @@ pub struct FnSigId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UseTreeId(pub u32);
 
-/// One path segment in 12 bytes: the name and, in one word, the segment kind (top 3 bits) and
-/// the generic arguments id (low 29 bits, all ones: none). A qualified path's placeholder
-/// segment (SegList::has_qself) keeps its QSelf id in the id bits.
-#[derive(Clone, Copy)]
-pub struct PathSeg {
+const SEG_KIND_SHIFT: u32 = 29;
+const SEG_LEN_SHIFT: u32 = 21;
+const SEG_LEN_MASK: u32 = 0xFF;
+const SEG_ID_BITS: u32 = 21;
+const SEG_ID_NONE: u32 = (1 << SEG_ID_BITS) - 1; // 0x1F_FFFF (2,097,151)
+const SEG_OVERFLOW: u32 = 7;
+
+/// Overflow row for rare `PathSeg`s where `name.hi < name.lo`, `name.hi - name.lo > 255`,
+/// or `args >= 0x1F_FFFF` (and `args != u32::MAX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct PathSegOverflow {
     pub name: Ident,
-    kind_args: u32,
+    pub kind_args: u32,   // top 3 bits = SegKind (0..=4), low 29 bits = args (0x1FFF_FFFF = NONE)
 }
 
-const SEG_ID_BITS: u32 = 29;
-const SEG_ID_NONE: u32 = (1 << SEG_ID_BITS) - 1;
+/// 8-byte path segment:
+/// - Inline (`meta >> 29 != 7`, ordinary case):
+///   `lo` = `name.lo`, `meta` = `(kind: 3b << 29) | (name_len: 8b << 21) | (args_or_none: 21b)`.
+/// - Overflow (`meta >> 29 == 7`):
+///   `lo` = global index in `Ast::path_seg_overflow` (`base[55] + idx`), `meta = SEG_OVERFLOW << 29`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct PathSeg {
+    lo: u32,
+    meta: u32,
+}
 
 impl PathSeg {
     #[inline]
-    pub fn new(kind: SegKind, name: Ident, args: GenericArgsId) -> PathSeg {
-        let id = if args.0 == u32::MAX { SEG_ID_NONE } else { args.0 };
-        assert!(id < SEG_ID_NONE || args.0 == u32::MAX, "path segment: generic args id out of range");
-        PathSeg { name, kind_args: (kind as u32) << SEG_ID_BITS | id }
+    pub fn try_inline(kind: SegKind, name: Ident, args: GenericArgsId) -> Option<PathSeg> {
+        let len = name.hi.checked_sub(name.lo)?;
+        if len > 255 { return None; }
+        let id = if args.0 == u32::MAX {
+            SEG_ID_NONE
+        } else if args.0 < SEG_ID_NONE {
+            args.0
+        } else {
+            return None;
+        };
+        Some(PathSeg {
+            lo: name.lo,
+            meta: ((kind as u32) << SEG_KIND_SHIFT) | (len << SEG_LEN_SHIFT) | id,
+        })
     }
+
     #[inline]
-    pub fn kind(&self) -> SegKind {
-        match self.kind_args >> SEG_ID_BITS {
-            0 => SegKind::Ident,
-            1 => SegKind::SelfValue,
-            2 => SegKind::SelfType,
-            3 => SegKind::Super,
-            _ => SegKind::Crate,
+    pub fn is_overflow(self) -> bool {
+        (self.meta >> SEG_KIND_SHIFT) == SEG_OVERFLOW
+    }
+
+    #[inline]
+    pub(crate) fn overflow_index(self) -> u32 {
+        debug_assert!(self.is_overflow());
+        self.lo
+    }
+
+    #[inline]
+    pub(crate) fn from_overflow(idx: u32) -> PathSeg {
+        PathSeg { lo: idx, meta: SEG_OVERFLOW << SEG_KIND_SHIFT }
+    }
+
+    #[inline]
+    pub fn inline_name(self) -> Option<Ident> {
+        if self.is_overflow() { return None; }
+        let len = (self.meta >> SEG_LEN_SHIFT) & SEG_LEN_MASK;
+        Some(Ident { lo: self.lo, hi: self.lo + len })
+    }
+
+    #[inline]
+    pub fn inline_kind(self) -> Option<SegKind> {
+        match self.meta >> SEG_KIND_SHIFT {
+            0 => Some(SegKind::Ident),
+            1 => Some(SegKind::SelfValue),
+            2 => Some(SegKind::SelfType),
+            3 => Some(SegKind::Super),
+            4 => Some(SegKind::Crate),
+            _ => None,
         }
     }
+
     #[inline]
-    pub fn args(&self) -> GenericArgsId {
-        let id = self.kind_args & SEG_ID_NONE;
-        GenericArgsId(if id == SEG_ID_NONE { u32::MAX } else { id })
-    }
-    #[inline]
-    pub fn set_args(&mut self, args: GenericArgsId) {
-        *self = PathSeg::new(self.kind(), self.name, args);
+    pub fn inline_args(self) -> Option<GenericArgsId> {
+        if self.is_overflow() { return None; }
+        let id = self.meta & SEG_ID_NONE;
+        Some(GenericArgsId(if id == SEG_ID_NONE { u32::MAX } else { id }))
     }
 }
 
-impl std::fmt::Debug for PathSeg {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.debug_struct("PathSeg").field("kind", &self.kind()).field("name", &self.name).field("args", &self.args()).finish()
-    }
-}
-
-const _: () = assert!(std::mem::size_of::<PathSeg>() == 12);
+const _: () = assert!(std::mem::size_of::<PathSeg>() == 8);
+const _: () = assert!(std::mem::size_of::<PathSegOverflow>() == 12);
+const _: () = assert!(std::mem::size_of::<UseTree>() == 20);
+const _: () = assert!(std::mem::size_of::<UseItem>() == 24);
+const _: () = assert!(std::mem::size_of::<MethodCallRow>() == 16);
 
 #[derive(Debug, Clone, Copy)]
-pub enum GenericArgs {
+#[repr(C)]
+pub struct GenericBindingRow {
+    pub name: Ident,
+    pub args: GenericArgsId,
+    pub ty: TyId,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct GenericConstraintRow {
+    pub name: Ident,
+    pub args: GenericArgsId,
+    pub bounds: List<Bound>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct ParenArgsRow {
+    pub inputs: List<TyId>,
+    pub ret: OptTyId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenericArgsKind {
     Angle(List<GenericArg>),
     /// `Fn(A, B) -> C`
-    Paren(List<TyId>, Option<TyId>),
+    Paren(Row<ParenArgsRow>),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum GenericArg {
+/// An angle list, or a parenthesized argument row tagged in the list length's high bit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct GenericArgs {
+    a: u32,
+    b: u32,
+}
+
+impl GenericArgs {
+    #[inline]
+    pub const fn angle(list: List<GenericArg>) -> Self {
+        let (a, b) = pack_list_flag(list, false);
+        Self { a, b }
+    }
+    #[inline]
+    pub const fn paren(row: Row<ParenArgsRow>) -> Self {
+        Self { a: row.id, b: LIST_FLAG_BIT }
+    }
+    #[inline]
+    pub fn kind(self) -> GenericArgsKind {
+        if unpack_flag(self.b) {
+            GenericArgsKind::Paren(Row::new(self.a))
+        } else {
+            GenericArgsKind::Angle(unpack_list(self.a, self.b))
+        }
+    }
+}
+
+impl std::fmt::Debug for GenericArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.kind().fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenericArgKind {
     Lifetime(Ident),
     Type(TyId),
     Const(ExprId),
-    /// `Item = T`
-    Binding(Ident, GenericArgsId, TyId),
-    /// `Item: Bound`
-    Constraint(Ident, GenericArgsId, List<Bound>),
+    Binding(Row<GenericBindingRow>),
+    Constraint(Row<GenericConstraintRow>),
 }
+
+const GARG_LIFETIME: u32 = 0;
+const GARG_TYPE: u32 = 1;
+const GARG_CONST: u32 = 2;
+const GARG_BINDING: u32 = 3;
+const GARG_CONSTRAINT: u32 = 4;
+
+/// Image representation. Single-word payloads always clear the second word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct GenericArg {
+    tag: u32,
+    a: u32,
+    b: u32,
+}
+
+impl GenericArg {
+    pub fn assoc_name(self, ast: &Ast) -> Option<Ident> {
+        match self.kind() {
+            GenericArgKind::Binding(row) => Some(ast.row(row).name),
+            GenericArgKind::Constraint(row) => Some(ast.row(row).name),
+            _ => None,
+        }
+    }
+
+    /// The type written directly or as the right-hand side of an associated type binding.
+    pub fn type_or_binding(self, ast: &Ast) -> Option<TyId> {
+        match self.kind() {
+            GenericArgKind::Type(ty) => Some(ty),
+            GenericArgKind::Binding(row) => Some(ast.row(row).ty),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn lifetime(id: Ident) -> Self {
+        Self { tag: GARG_LIFETIME, a: id.lo, b: id.hi }
+    }
+    #[inline]
+    pub const fn ty(id: TyId) -> Self {
+        Self { tag: GARG_TYPE, a: id.0, b: 0 }
+    }
+    #[inline]
+    pub const fn const_(id: ExprId) -> Self {
+        Self { tag: GARG_CONST, a: id.0, b: 0 }
+    }
+    #[inline]
+    pub const fn binding(row: Row<GenericBindingRow>) -> Self {
+        Self { tag: GARG_BINDING, a: row.id, b: 0 }
+    }
+    #[inline]
+    pub const fn constraint(row: Row<GenericConstraintRow>) -> Self {
+        Self { tag: GARG_CONSTRAINT, a: row.id, b: 0 }
+    }
+    #[inline]
+    pub fn kind(self) -> GenericArgKind {
+        match self.tag {
+            GARG_LIFETIME => GenericArgKind::Lifetime(Ident { lo: self.a, hi: self.b }),
+            GARG_TYPE => GenericArgKind::Type(TyId(self.a)),
+            GARG_CONST => GenericArgKind::Const(ExprId(self.a)),
+            GARG_BINDING => GenericArgKind::Binding(Row::new(self.a)),
+            GARG_CONSTRAINT => GenericArgKind::Constraint(Row::new(self.a)),
+            t => unreachable!("invalid GenericArg tag {t}"),
+        }
+    }
+}
+
+impl std::fmt::Debug for GenericArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.kind().fmt(f)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<GenericBindingRow>() == 16);
+const _: () = assert!(std::mem::size_of::<GenericConstraintRow>() == 20);
+const _: () = assert!(std::mem::size_of::<ParenArgsRow>() == 12);
+const _: () = assert!(std::mem::size_of::<GenericArgs>() == 8);
+const _: () = assert!(std::mem::size_of::<GenericArg>() == 12);
 
 #[derive(Debug, Clone, Copy)]
 pub enum Bound {
@@ -847,8 +1289,8 @@ pub struct GenericParam {
 #[derive(Debug, Clone, Copy)]
 pub enum GenericParamKind {
     Lifetime(List<Ident>),
-    Type(List<Bound>, Option<TyId>),
-    Const(TyId, Option<ExprId>),
+    Type(List<Bound>, OptTyId),
+    Const(TyId, OptExprId),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -872,7 +1314,7 @@ pub enum WherePred {
 #[derive(Debug, Clone, Copy)]
 pub enum Ty {
     Path(Path),
-    Ref(Option<Ident>, bool, TyId),
+    Ref(bool, OptIdent, TyId),
     Ptr(bool, TyId),
     Slice(TyId),
     Array(TyId, ExprId),
@@ -889,18 +1331,20 @@ pub enum Ty {
     CVarArgs,
 }
 
-// Ty was 36 bytes, Pat 36: their macro calls (32 bytes inline) are rows.
-const _: () = assert!(std::mem::size_of::<Ty>() == 20);
-const _: () = assert!(std::mem::size_of::<Pat>() == 24);
+// Macro calls and the two constructor pattern payloads live in row arenas.
+const _: () = assert!(std::mem::size_of::<Ty>() == 16);
+const _: () = assert!(std::mem::size_of::<Pat>() == 16);
+const _: () = assert!(std::mem::size_of::<TupleStructPatRow>() == 20);
+const _: () = assert!(std::mem::size_of::<StructPatRow>() == 20);
 
 #[derive(Debug, Clone, Copy)]
 pub struct FnPtr {
     pub hrtb: List<GenericParam>,
     pub unsafe_: bool,
     /// `extern` / `extern "abi"`: Some(abi string, if written)
-    pub abi: Option<Option<Ident>>,
+    pub abi: OptAbi,
     pub params: List<TyId>,
-    pub ret: Option<TyId>,
+    pub ret: OptTyId,
     pub variadic: bool,
 }
 
@@ -914,13 +1358,13 @@ pub enum Pat {
         by_ref: bool,
         mutbl: bool,
         name: Ident,
-        sub: Option<PatId>,
+        sub: OptPatId,
     },
     Lit(ExprId),
-    Range(Option<ExprId>, Option<ExprId>, bool),
+    Range(OptExprId, OptExprId, bool),
     Path(Path),
-    TupleStruct(Path, List<PatId>),
-    Struct(Path, List<FieldPat>, bool),
+    TupleStruct(Row<TupleStructPatRow>),
+    Struct(Row<StructPatRow>),
     Tuple(List<PatId>),
     Slice(List<PatId>),
     Ref(bool, PatId),
@@ -931,12 +1375,73 @@ pub enum Pat {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct TupleStructPatRow {
+    pub path: Path,
+    pub fields: List<PatId>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct StructPatRow {
+    pub path: Path,
+    fields_lo: u32,
+    fields_len_rest: u32, // bit 31 = `rest`
+}
+
+impl StructPatRow {
+    #[inline]
+    pub const fn new(rest: bool, path: Path, fields: List<FieldPat>) -> StructPatRow {
+        let (fields_lo, fields_len_rest) = pack_list_flag(fields, rest);
+        StructPatRow { path, fields_lo, fields_len_rest }
+    }
+    #[inline] pub fn fields(&self) -> List<FieldPat> { unpack_list(self.fields_lo, self.fields_len_rest) }
+    #[inline] pub fn rest(&self) -> bool { unpack_flag(self.fields_len_rest) }
+    #[inline]
+    pub fn set_fields(&mut self, fields: List<FieldPat>) {
+        let (lo, len_rest) = pack_list_flag(fields, self.rest());
+        self.fields_lo = lo;
+        self.fields_len_rest = len_rest;
+    }
+}
+
+impl std::fmt::Debug for StructPatRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("StructPatRow")
+            .field("path", &self.path)
+            .field("fields", &self.fields())
+            .field("rest", &self.rest())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub struct FieldPat {
-    pub attrs: List<Attr>,
+    attrs_lo: u32,
+    attrs_len_shorthand: u32, // bit 31 = `shorthand`
     pub name: Ident,
-    /// None: shorthand `x` / `ref mut x`
     pub pat: PatId,
-    pub shorthand: bool,
+}
+impl FieldPat {
+    #[inline]
+    pub const fn new(attrs: List<Attr>, name: Ident, pat: PatId, shorthand: bool) -> FieldPat {
+        let (attrs_lo, attrs_len_shorthand) = pack_list_flag(attrs, shorthand);
+        FieldPat { attrs_lo, attrs_len_shorthand, name, pat }
+    }
+    #[inline] pub fn attrs(&self) -> List<Attr> { unpack_list(self.attrs_lo, self.attrs_len_shorthand) }
+    #[inline] pub fn is_shorthand(&self) -> bool { unpack_flag(self.attrs_len_shorthand) }
+}
+
+impl std::fmt::Debug for FieldPat {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("FieldPat")
+            .field("attrs", &self.attrs())
+            .field("name", &self.name)
+            .field("pat", &self.pat)
+            .field("shorthand", &self.is_shorthand())
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------- expressions
@@ -1002,10 +1507,10 @@ pub struct MacArgs {
     /// `vec![x; n]`
     pub repeat: bool,
     /// `matches!(e, pat if guard)`
-    pub pat: Option<PatId>,
-    pub guard: Option<ExprId>,
+    pub pat: OptPatId,
+    pub guard: OptExprId,
     /// `asm!`: the operands and options; the template strings are `exprs[..asm.templates]`
-    pub asm: Option<AsmArgs>,
+    pub asm: Opt<AsmArgs>,
 }
 
 /// Operands of an `asm!` (Reference inline-assembly.md [asm.syntax]).
@@ -1045,50 +1550,73 @@ pub enum AsmDir {
     InLateOut,
     Const,
     Sym,
+    /// `label <block>`: the block runs when the template jumps to this operand
+    Label,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct AsmOp {
     /// `name = ...`
-    pub name: Option<Ident>,
+    pub name: OptIdent,
     pub dir: AsmDir,
     /// the register class (`reg`) or, when `explicit`, the register's string literal token
     pub reg: Ident,
     pub explicit: bool,
     /// in / inout input / const value / sym path expression
-    pub input: Option<ExprId>,
+    pub input: OptExprId,
     /// out / inout output place; None for `_`
-    pub output: Option<ExprId>,
+    pub output: OptExprId,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Arm {
     pub attrs: List<Attr>,
     pub pat: PatId,
-    pub guard: Option<ExprId>,
+    pub guard: OptExprId,
     pub body: ExprId,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub struct FieldExpr {
-    pub attrs: List<Attr>,
+    attrs_lo: u32,
+    attrs_len_shorthand: u32, // bit 31 = `shorthand`
     pub name: Ident,
     pub expr: ExprId,
-    pub shorthand: bool,
+}
+impl FieldExpr {
+    #[inline]
+    pub const fn new(attrs: List<Attr>, name: Ident, expr: ExprId, shorthand: bool) -> FieldExpr {
+        let (attrs_lo, attrs_len_shorthand) = pack_list_flag(attrs, shorthand);
+        FieldExpr { attrs_lo, attrs_len_shorthand, name, expr }
+    }
+    #[inline] pub fn attrs(&self) -> List<Attr> { unpack_list(self.attrs_lo, self.attrs_len_shorthand) }
+    #[inline] pub fn is_shorthand(&self) -> bool { unpack_flag(self.attrs_len_shorthand) }
+}
+
+impl std::fmt::Debug for FieldExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("FieldExpr")
+            .field("attrs", &self.attrs())
+            .field("name", &self.name)
+            .field("expr", &self.expr)
+            .field("shorthand", &self.is_shorthand())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ClosureParam {
     pub attrs: List<Attr>,
     pub pat: PatId,
-    pub ty: Option<TyId>,
+    pub ty: OptTyId,
 }
 
 /// `recv.name::<turbofish>(args)` without the receiver.
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
 pub struct MethodCallRow {
-    pub name: Ident,
-    pub turbofish: GenericArgsId,
+    pub seg: PathSeg,
     pub args: List<ExprId>,
 }
 
@@ -1097,7 +1625,7 @@ pub struct MethodCallRow {
 pub struct WhileRow {
     pub cond: ExprId,
     pub body: BlockId,
-    pub label: Option<Ident>,
+    pub label: OptIdent,
 }
 
 /// `'label: for pat in iter body`
@@ -1106,7 +1634,7 @@ pub struct ForRow {
     pub pat: PatId,
     pub iter: ExprId,
     pub body: BlockId,
-    pub label: Option<Ident>,
+    pub label: OptIdent,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1116,18 +1644,47 @@ pub struct ClosureRow {
     /// `static || ..` (coroutine syntax)
     pub is_static: bool,
     pub params: List<ClosureParam>,
-    pub ret: Option<TyId>,
+    pub ret: OptTyId,
     pub body: ExprId,
+    /// `#[rustc_inherit_overflow_checks]` on the closure: its body checks overflow as the program does
+    pub inherit_overflow_checks: bool,
 }
 
 /// `S { fields, ..base }`; `rest`: a bare `..` (rustc default_field_values: the omitted fields
 /// take their declared defaults)
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub struct StructRow {
     pub path: Path,
-    pub fields: List<FieldExpr>,
+    fields_lo: u32,
+    fields_len_rest: u32, // bit 31 = `rest`
     pub base: OptExprId,
-    pub rest: bool,
+}
+impl StructRow {
+    #[inline]
+    pub const fn new(path: Path, fields: List<FieldExpr>, base: OptExprId, rest: bool) -> StructRow {
+        let (fields_lo, fields_len_rest) = pack_list_flag(fields, rest);
+        StructRow { path, fields_lo, fields_len_rest, base }
+    }
+    #[inline] pub fn fields(&self) -> List<FieldExpr> { unpack_list(self.fields_lo, self.fields_len_rest) }
+    #[inline] pub fn rest(&self) -> bool { unpack_flag(self.fields_len_rest) }
+    #[inline]
+    pub fn set_fields(&mut self, fields: List<FieldExpr>) {
+        let (lo, len_rest) = pack_list_flag(fields, self.rest());
+        self.fields_lo = lo;
+        self.fields_len_rest = len_rest;
+    }
+}
+
+impl std::fmt::Debug for StructRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("StructRow")
+            .field("path", &self.path)
+            .field("fields", &self.fields())
+            .field("base", &self.base)
+            .field("rest", &self.rest())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1151,6 +1708,9 @@ pub enum ExprKind {
     /// `async { }` / `async move { }` / an async closure's body (ASYNC_*)
     Async(u8, BlockId),
     ConstBlock(BlockId),
+    /// `try { }` (feature `try_blocks`): its `?`s go to it, and its value is `Try::from_output` of
+    /// the block's
+    TryBlock(BlockId),
     If(ExprId, BlockId, OptExprId),
     Let(PatId, ExprId),
     Match(ExprId, List<Arm>),
@@ -1187,21 +1747,65 @@ const _: () = assert!(std::mem::size_of::<ExprKind>() == 16);
 const _: () = assert!(std::mem::size_of::<Expr>() == 24);
 
 /// `let pat: ty = init else { else_ };`
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub struct LetStmt {
-    pub attrs: List<Attr>,
+    attrs_lo: u32,
+    attrs_len_super: u32, // bit 31 = `super_`
     pub pat: PatId,
-    pub ty: Option<TyId>,
-    pub init: Option<ExprId>,
-    pub else_: Option<BlockId>,
+    pub ty: OptTyId,
+    pub init: OptExprId,
+    pub else_: OptBlockId,
+}
+impl LetStmt {
+    #[inline]
+    pub const fn new(attrs: List<Attr>, pat: PatId, ty: OptTyId, init: OptExprId, else_: OptBlockId, super_: bool) -> LetStmt {
+        let (attrs_lo, attrs_len_super) = pack_list_flag(attrs, super_);
+        LetStmt { attrs_lo, attrs_len_super, pat, ty, init, else_ }
+    }
+    #[inline] pub fn attrs(&self) -> List<Attr> { unpack_list(self.attrs_lo, self.attrs_len_super) }
+    #[inline] pub fn is_super(&self) -> bool { unpack_flag(self.attrs_len_super) }
+}
+
+impl std::fmt::Debug for LetStmt {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("LetStmt")
+            .field("attrs", &self.attrs())
+            .field("pat", &self.pat)
+            .field("ty", &self.ty)
+            .field("init", &self.init)
+            .field("else_", &self.else_)
+            .field("super_", &self.is_super())
+            .finish()
+    }
 }
 
 /// An expression statement with outer attributes (`Stmt::Attrs`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub struct AttrsStmt {
-    pub attrs: List<Attr>,
+    attrs_lo: u32,
+    attrs_len_semi: u32, // bit 31 = `semi`
     pub expr: ExprId,
-    pub semi: bool,
+}
+impl AttrsStmt {
+    #[inline]
+    pub const fn new(attrs: List<Attr>, expr: ExprId, semi: bool) -> AttrsStmt {
+        let (attrs_lo, attrs_len_semi) = pack_list_flag(attrs, semi);
+        AttrsStmt { attrs_lo, attrs_len_semi, expr }
+    }
+    #[inline] pub fn attrs(&self) -> List<Attr> { unpack_list(self.attrs_lo, self.attrs_len_semi) }
+    #[inline] pub fn semi(&self) -> bool { unpack_flag(self.attrs_len_semi) }
+}
+
+impl std::fmt::Debug for AttrsStmt {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("AttrsStmt")
+            .field("attrs", &self.attrs())
+            .field("expr", &self.expr)
+            .field("semi", &self.semi())
+            .finish()
+    }
 }
 
 /// 8 bytes: a `let` and an attributed expression statement are rows (Stmt used to be 36).
@@ -1209,8 +1813,8 @@ pub struct AttrsStmt {
 pub enum Stmt {
     Let(Row<LetStmt>),
     Item(ItemId),
-    Expr(ExprId, bool),
-    /// an expression statement (`Stmt::Expr(expr, semi)`) with outer attributes; program
+    Expr(bool, ExprId),
+    /// an expression statement (`Stmt::Expr(semi, expr)`) with outer attributes; program
     /// loading strips it by its `#[cfg]` (keeping the statement or dropping it), so later
     /// passes never see it
     Attrs(Row<AttrsStmt>),
@@ -1219,32 +1823,113 @@ pub enum Stmt {
 
 const _: () = assert!(std::mem::size_of::<Stmt>() == 8);
 
-#[derive(Debug, Clone, Copy)]
-pub struct Block {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct BlockAttrsRow {
+    pub block: BlockId,
     pub attrs: List<Attr>,
-    pub stmts: List<Stmt>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Block {
+    stmts_lo: u32,
+    stmts_len_attrs: u32, // bit 31 = `has_attrs`, bits 30..0 = `stmts.len`
     pub lo: u32,
     pub hi: u32,
 }
 
+impl Block {
+    #[inline]
+    pub const fn new(stmts: List<Stmt>, has_attrs: bool, lo: u32, hi: u32) -> Block {
+        let (stmts_lo, stmts_len_attrs) = pack_list_flag(stmts, has_attrs);
+        Block { stmts_lo, stmts_len_attrs, lo, hi }
+    }
+    #[inline] pub fn stmts(&self) -> List<Stmt> { unpack_list(self.stmts_lo, self.stmts_len_attrs) }
+    #[inline] pub fn has_attrs(&self) -> bool { unpack_flag(self.stmts_len_attrs) }
+    #[inline]
+    pub fn set_stmts(&mut self, stmts: List<Stmt>) {
+        let (lo, lf) = pack_list_flag(stmts, self.has_attrs());
+        self.stmts_lo = lo;
+        self.stmts_len_attrs = lf;
+    }
+}
+
+impl std::fmt::Debug for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Block")
+            .field("stmts", &self.stmts())
+            .field("has_attrs", &self.has_attrs())
+            .field("lo", &self.lo)
+            .field("hi", &self.hi)
+            .finish()
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Block>() == 16);
+const _: () = assert!(std::mem::size_of::<BlockAttrsRow>() == 12);
+
 // ---------------------------------------------------------------- items
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Item {
-    /// The specialization keyword, retained until collection rejects E0658.
-    pub default_: bool,
     /// arena ranges [expr_lo, expr_hi, pat_lo, pat_hi) covering everything parsed for this item
     pub ranges: [u32; 4],
     pub attrs: List<Attr>,
-    pub vis: Vis,
+    /// Low 31 bits: `Vis`; bit 31: `default_` specialization keyword.
+    vis_flags: u32,
     pub name: Ident,
     pub kind: ItemKind,
     pub lo: u32,
     pub hi: u32,
 }
 
-// Item used to be 168 bytes, before its owned children moved into flat arrays.
-const _: () = assert!(std::mem::size_of::<Item>() <= 68);
+impl Item {
+    #[inline]
+    pub fn new(
+        default_: bool,
+        ranges: [u32; 4],
+        attrs: List<Attr>,
+        vis: Vis,
+        name: Ident,
+        kind: ItemKind,
+        lo: u32,
+        hi: u32,
+    ) -> Item {
+        Item {
+            ranges,
+            attrs,
+            vis_flags: vis.raw() | if default_ { ITEM_DEFAULT_BIT } else { 0 },
+            name,
+            kind,
+            lo,
+            hi,
+        }
+    }
+    #[inline]
+    pub fn vis(&self) -> Vis { Vis(self.vis_flags & !ITEM_DEFAULT_BIT) }
+    #[inline]
+    pub fn is_default(&self) -> bool { self.vis_flags & ITEM_DEFAULT_BIT != 0 }
+}
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Item")
+            .field("default_", &self.is_default())
+            .field("ranges", &self.ranges)
+            .field("attrs", &self.attrs)
+            .field("vis", &self.vis())
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("lo", &self.lo)
+            .field("hi", &self.hi)
+            .finish()
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Vis>() == 4);
+const _: () = assert!(std::mem::size_of::<Item>() == 60);
+const _: () = assert!(std::mem::size_of::<FieldDef>() == 36);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Param {
@@ -1256,7 +1941,7 @@ pub struct Param {
 #[derive(Debug, Clone, Copy)]
 pub enum SelfParam {
     Value(bool),                // self / mut self
-    Ref(Option<Ident>, bool),   // &'a mut self
+    Ref(OptIdent, bool),   // &'a mut self
     Typed(bool, TyId),          // mut self: Box<Self>
 }
 
@@ -1265,24 +1950,27 @@ pub struct FnSig {
     pub konst: bool,
     pub asyncness: bool,
     pub unsafe_: bool,
-    pub abi: Option<Option<Ident>>, // extern / extern "C"
+    pub abi: OptAbi, // extern / extern "C"
     pub generics: Generics,
-    pub self_param: Option<SelfParam>,
+    pub self_param: Opt<SelfParam>,
     pub self_param_pos: u32, // receiver token position (0 when absent)
     pub params: List<Param>,
     pub variadic: bool,
-    pub ret: Option<TyId>,
+    pub ret: OptTyId,
     /// lazy-body parse mode: the unparsed body's token range (inside the braces)
-    pub lazy_body: Option<TokRange>,
+    pub lazy_body: OptTokRange,
 }
+
+const _: () = assert!(std::mem::size_of::<Opt<SelfParam>>() == 12);
+const _: () = assert!(std::mem::size_of::<FnSig>() == 64);
 
 #[derive(Debug, Clone, Copy)]
 pub struct FieldDef {
     pub attrs: List<Attr>,
     pub vis: Vis,
-    pub name: Option<Ident>,
+    pub name: OptIdent,
     pub ty: TyId,
-    pub default: Option<ExprId>,
+    pub default: OptExprId,
     /// source range of the field's type (the default's anonymous const is written with it)
     pub ty_span: (u32, u32),
 }
@@ -1299,13 +1987,13 @@ pub struct Variant {
     pub attrs: List<Attr>,
     pub name: Ident,
     pub data: VariantData,
-    pub disc: Option<ExprId>,
+    pub disc: OptExprId,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum UseTree {
     Path(PathSeg, UseTreeId),
-    Name(PathSeg, Option<Ident>), // rename; `as _` -> Some(ident "_")
+    Name(PathSeg, OptIdent), // rename; `as _` -> Some(ident "_")
     Glob,
     Group(List<UseTree>),
 }
@@ -1339,7 +2027,7 @@ pub struct EnumItem {
 pub struct TypeAliasItem {
     pub generics: Generics,
     pub bounds: List<Bound>,
-    pub ty: Option<TyId>,
+    pub ty: OptTyId,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1360,17 +2048,19 @@ pub struct TraitAliasItem {
 #[derive(Debug, Clone, Copy)]
 pub struct ImplItem {
     pub unsafe_: bool,
+    /// the `unsafe impl TrivialClone` the front's builtin derive(Clone) makes for a Copy type
+    pub builtin_derive: bool,
     pub default_: bool,
     pub generics: Generics,
     pub negative: bool,
-    pub trait_: Option<Path>,
+    pub trait_: OptPath,
     pub self_ty: TyId,
     pub items: List<ItemId>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ForeignModItem {
-    pub abi: Option<Ident>,
+    pub abi: OptIdent,
     pub items: List<ItemId>,
     /// `unsafe extern { .. }` (a u32 keeps the row free of padding: it is a Pod image row)
     pub unsafe_: u32,
@@ -1381,8 +2071,8 @@ pub struct ForeignModItem {
 #[derive(Debug, Clone, Copy)]
 pub enum ItemKind {
     Use(Row<UseItem>),
-    ExternCrate(Option<Ident>),
-    Fn(FnSigId, Option<BlockId>, bool), // bool: `default fn`
+    ExternCrate(OptIdent),
+    Fn(FnSigId, OptBlockId, bool), // bool: `default fn`
     Struct(Row<StructItem>),
     Union(Row<UnionItem>),
     Enum(Row<EnumItem>),
@@ -1392,7 +2082,7 @@ pub enum ItemKind {
     Trait(Row<TraitItem>),
     TraitAlias(Row<TraitAliasItem>),
     Impl(Row<ImplItem>),
-    Mod(Option<List<ItemId>>),
+    Mod(Opt<List<ItemId>>),
     ForeignMod(Row<ForeignModItem>),
     MacroRules(TokRange),
     Mac(Row<MacCall>),
@@ -1400,8 +2090,28 @@ pub enum ItemKind {
 
 const _: () = assert!(std::mem::size_of::<ItemKind>() == 16);
 
+const _: () = assert!(std::mem::size_of::<LetStmt>() == 24);
+const _: () = assert!(std::mem::size_of::<FieldExpr>() == 20);
+const _: () = assert!(std::mem::size_of::<FieldPat>() == 20);
+const _: () = assert!(std::mem::size_of::<AttrsStmt>() == 12);
+const _: () = assert!(std::mem::size_of::<StructRow>() == 24);
+const _: () = assert!(std::mem::size_of::<ImplItem>() == 44);
+
 /// Number of id ranges a tree has (Ast::base / Ast::ends).
-pub const ARENAS: usize = 49;
+pub const ARENAS: usize = 56;
+
+/// The features whose syntax the parser records in `Ast::gated_syntax`.
+pub const GATED_SYNTAX: &[&str] = &["default_field_values", "async_trait_bounds", "stmt_expr_attributes", "closure_track_caller", "coroutines"];
+
+/// Where a tree being built stood (Ast::mark), for Ast::undo_to.
+#[derive(Debug, Clone, Copy)]
+pub struct AstMark {
+    ends: [u32; ARENAS],
+    root_attrs: usize,
+    root_items: usize,
+    stmt_attrs: usize,
+    gated_syntax: usize,
+}
 
 /// Ast::base (an array of more than 32 entries has no Default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1456,7 +2166,7 @@ pub struct Ast {
     pub field_pats: crate::arena::Arena<FieldPat>,
     /// the `<T as Trait>` parts of paths (Ast::qself: the id sits in the placeholder segment before the path's segments)
     pub qselfs: crate::arena::Arena<QSelf>,
-    /// generic arguments of path segments and method calls (PathSeg::args, GenericArgsId)
+    /// generic arguments of path segments and method calls (Ast::seg_args, GenericArgsId)
     pub generic_args: crate::arena::Arena<GenericArgs>,
     /// fn pointer types' signatures (Ty::Fn)
     pub fn_ptrs: crate::arena::Arena<FnPtr>,
@@ -1498,11 +2208,19 @@ pub struct Ast {
     pub impl_items: crate::arena::Arena<ImplItem>,
     pub foreign_mods: crate::arena::Arena<ForeignModItem>,
     pub vis_paths: crate::arena::Arena<Path>,
+    pub generic_bindings: crate::arena::Arena<GenericBindingRow>,
+    pub generic_constraints: crate::arena::Arena<GenericConstraintRow>,
+    pub paren_args: crate::arena::Arena<ParenArgsRow>,
+    pub block_attrs: crate::arena::Arena<BlockAttrsRow>,
+    pub tuple_struct_pats: crate::arena::Arena<TupleStructPatRow>,
+    pub struct_pats: crate::arena::Arena<StructPatRow>,
+    pub path_seg_overflow: crate::arena::Arena<PathSegOverflow>,
     /// lint-level attributes (`#[allow(..)]` ..) of expression statements: cfg stripping drops the
     /// statement wrapper, this keeps the attributes for the lint passes (expression -> attributes)
-    pub stmt_attrs: Vec<(ExprId, List<Attr>)>,
+    pub stmt_attrs: crate::arena::Arena<AttrsStmt>,
     /// syntax the parser met that a feature gates, wherever it is written (cfg'd-out code and
-    /// macro arguments included; rustc ParseSess::gated_spans): (feature, position)
+    /// macro arguments included; rustc ParseSess::gated_spans): (feature, position). The
+    /// feature is one of `GATED_SYNTAX` (a front image stores its index).
     pub gated_syntax: Vec<(&'static str, u32)>,
     /// first id of each arena (in `ends` order): 0 for a file's tree; a file's lazily parsed
     /// fn bodies (`part`) continue its ids
@@ -1541,11 +2259,49 @@ impl Ast {
             None => self.part_or_panic("item", id.0).item(id),
         }
     }
+    /// Whether this tree holds item `id`: in its own arrays, or in a lazily parsed part that is
+    /// present. A reader that may come before the part's parse asks first.
+    pub fn has_item(&self, id: ItemId) -> bool {
+        if (id.0.wrapping_sub(self.base[23]) as usize) < self.items.len() {
+            return true;
+        }
+        self.part.get().is_some_and(|p| p.has_item(id))
+    }
     #[inline]
     pub fn block(&self, id: BlockId) -> &Block {
         match self.blocks.get(id.0.wrapping_sub(self.base[3]) as usize) {
             Some(x) => x,
             None => self.part_or_panic("block", id.0).block(id),
+        }
+    }
+    pub fn push_block(&mut self, attrs: List<Attr>, stmts: List<Stmt>, lo: u32, hi: u32) -> BlockId {
+        let id = BlockId(self.base[3] + self.blocks.len() as u32);
+        let has_attrs = !attrs.is_empty();
+        self.blocks.push(Block::new(stmts, has_attrs, lo, hi));
+        if has_attrs {
+            self.block_attrs.push(BlockAttrsRow { block: id, attrs });
+        }
+        id
+    }
+
+    #[inline]
+    pub fn block_attrs(&self, id: BlockId) -> List<Attr> {
+        if !self.block(id).has_attrs() {
+            return List::EMPTY;
+        }
+        self.block_attrs_slow(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn block_attrs_slow(&self, id: BlockId) -> List<Attr> {
+        if (id.0.wrapping_sub(self.base[3]) as usize) < self.blocks.len() {
+            let i = self.block_attrs
+                .binary_search_by_key(&id.0, |r| r.block.0)
+                .expect("Block with has_attrs missing from Ast::block_attrs");
+            self.block_attrs[i].attrs
+        } else {
+            self.part_or_panic("block_attrs", id.0).block_attrs_slow(id)
         }
     }
     /// A built-in macro's parsed arguments (MacCall::args).
@@ -1556,6 +2312,93 @@ impl Ast {
             None => self.part_or_panic("mac_args", i).mac_arg(i),
         }
     }
+    #[inline]
+    pub fn mk_path_seg(&mut self, kind: SegKind, name: Ident, args: GenericArgsId) -> PathSeg {
+        if let Some(seg) = PathSeg::try_inline(kind, name, args) {
+            return seg;
+        }
+        self.push_path_seg_overflow(kind, name, args)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_path_seg_overflow(&mut self, kind: SegKind, name: Ident, args: GenericArgsId) -> PathSeg {
+        const FULL_NONE: u32 = (1 << 29) - 1;
+        let id = if args.0 == u32::MAX { FULL_NONE } else { args.0 };
+        assert!(id < FULL_NONE || args.0 == u32::MAX, "path segment: generic args id out of range");
+        let idx = self.base[55] + self.path_seg_overflow.len() as u32;
+        self.path_seg_overflow.push(PathSegOverflow {
+            name,
+            kind_args: ((kind as u32) << 29) | id,
+        });
+        PathSeg::from_overflow(idx)
+    }
+
+    #[inline]
+    pub fn set_path_seg_args(&mut self, seg: &mut PathSeg, args: GenericArgsId) {
+        let kind = self.seg_kind(*seg);
+        let name = self.seg_name(*seg);
+        if let Some(inline) = PathSeg::try_inline(kind, name, args) {
+            *seg = inline;
+            return;
+        }
+        if seg.is_overflow() {
+            let local = seg.overflow_index().wrapping_sub(self.base[55]) as usize;
+            if let Some(slot) = self.path_seg_overflow.vec_mut().get_mut(local) {
+                const FULL_NONE: u32 = (1 << 29) - 1;
+                let id = if args.0 == u32::MAX { FULL_NONE } else { args.0 };
+                assert!(id < FULL_NONE || args.0 == u32::MAX, "path segment: generic args id out of range");
+                slot.kind_args = ((kind as u32) << 29) | id;
+                return;
+            }
+        }
+        *seg = self.push_path_seg_overflow(kind, name, args);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn seg_overflow(&self, idx: u32) -> &PathSegOverflow {
+        match self.path_seg_overflow.get(idx.wrapping_sub(self.base[55]) as usize) {
+            Some(x) => x,
+            None => self.part_or_panic("path_seg_overflow", idx).seg_overflow(idx),
+        }
+    }
+
+    #[inline]
+    pub fn seg_name(&self, seg: PathSeg) -> Ident {
+        match seg.inline_name() {
+            Some(id) => id,
+            None => self.seg_overflow(seg.overflow_index()).name,
+        }
+    }
+
+    #[inline]
+    pub fn seg_kind(&self, seg: PathSeg) -> SegKind {
+        match seg.inline_kind() {
+            Some(k) => k,
+            None => match self.seg_overflow(seg.overflow_index()).kind_args >> 29 {
+                0 => SegKind::Ident,
+                1 => SegKind::SelfValue,
+                2 => SegKind::SelfType,
+                3 => SegKind::Super,
+                _ => SegKind::Crate,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn seg_args(&self, seg: PathSeg) -> GenericArgsId {
+        match seg.inline_args() {
+            Some(a) => a,
+            None => {
+                const FULL_NONE: u32 = (1 << 29) - 1;
+                let id = self.seg_overflow(seg.overflow_index()).kind_args & FULL_NONE;
+                GenericArgsId(if id == FULL_NONE { u32::MAX } else { id })
+            }
+        }
+    }
+
+
     /// A path's segments (in this tree or its lazily parsed part).
     #[inline]
     pub fn segs(&self, l: SegList) -> &[PathSeg] {
@@ -1574,7 +2417,7 @@ impl Ast {
         if p.no_qself() {
             return None;
         }
-        let q = self.segs(SegList::new(p.segs.lo - 1, 1, false))[0].args().0;
+        let q = self.seg_args(self.segs(SegList::new(p.segs.lo - 1, 1, false))[0]).0;
         match self.qselfs.get(q.wrapping_sub(self.base[14]) as usize) {
             Some(q) => Some(q),
             None => self.part_or_panic("qself", q).qself(p),
@@ -1590,6 +2433,10 @@ impl Ast {
             Some(g) => Some(g),
             None => self.part_or_panic("generic args", id.0).gargs(id),
         }
+    }
+    #[inline]
+    pub fn gargs_kind(&self, id: GenericArgsId) -> Option<GenericArgsKind> {
+        self.gargs(id).map(|g| g.kind())
     }
     /// A fn pointer type's signature (in this tree or its lazily parsed part).
     #[inline]
@@ -1652,14 +2499,6 @@ impl Ast {
             None => self.part_or_panic("list", l.lo).list(l),
         }
     }
-    /// The `Use` payload of an item kind.
-    #[inline]
-    pub fn as_use(&self, k: &ItemKind) -> Option<&UseItem> {
-        match k {
-            ItemKind::Use(r) => Some(self.row(*r)),
-            _ => None,
-        }
-    }
     /// The `Struct` payload of an item kind.
     #[inline]
     pub fn as_struct(&self, k: &ItemKind) -> Option<&StructItem> {
@@ -1700,27 +2539,11 @@ impl Ast {
             _ => None,
         }
     }
-    /// The `TraitAlias` payload of an item kind.
-    #[inline]
-    pub fn as_trait_alias(&self, k: &ItemKind) -> Option<&TraitAliasItem> {
-        match k {
-            ItemKind::TraitAlias(r) => Some(self.row(*r)),
-            _ => None,
-        }
-    }
     /// The `Impl` payload of an item kind.
     #[inline]
     pub fn as_impl(&self, k: &ItemKind) -> Option<&ImplItem> {
         match k {
             ItemKind::Impl(r) => Some(self.row(*r)),
-            _ => None,
-        }
-    }
-    /// The `ForeignMod` payload of an item kind.
-    #[inline]
-    pub fn as_foreign_mod(&self, k: &ItemKind) -> Option<&ForeignModItem> {
-        match k {
-            ItemKind::ForeignMod(r) => Some(self.row(*r)),
             _ => None,
         }
     }
@@ -1787,17 +2610,17 @@ impl Ast {
     #[inline]
     pub fn stmt_expr(&self, s: &Stmt) -> Option<(ExprId, bool)> {
         match s {
-            Stmt::Expr(e, semi) => Some((*e, *semi)),
+            Stmt::Expr(semi, e) => Some((*e, *semi)),
             Stmt::Attrs(r) => {
                 let a = self.row(*r);
-                Some((a.expr, a.semi))
+                Some((a.expr, a.semi()))
             }
             _ => None,
         }
     }
     /// The lint-level attributes an expression statement was written with.
     pub fn stmt_attrs(&self, e: ExprId) -> List<Attr> {
-        if let Some((_, l)) = self.stmt_attrs.iter().find(|(x, _)| *x == e) { return *l; }
+        if let Some(s) = self.stmt_attrs.iter().find(|s| s.expr == e) { return s.attrs(); }
         match self.part.get() {
             Some(p) => p.stmt_attrs(e),
             None => List::EMPTY,
@@ -1806,7 +2629,7 @@ impl Ast {
     /// A block's statements.
     #[inline]
     pub fn stmts(&self, b: BlockId) -> &[Stmt] {
-        self.list(self.block(b).stmts)
+        self.list(self.block(b).stmts())
     }
     /// The expression exists (in this tree or its lazily parsed part).
     pub fn has_expr(&self, id: ExprId) -> bool {
@@ -1867,14 +2690,104 @@ impl Ast {
             self.base[46] + self.impl_items.len() as u32,
             self.base[47] + self.foreign_mods.len() as u32,
             self.base[48] + self.vis_paths.len() as u32,
+            self.base[49] + self.generic_bindings.len() as u32,
+            self.base[50] + self.generic_constraints.len() as u32,
+            self.base[51] + self.paren_args.len() as u32,
+            self.base[52] + self.block_attrs.len() as u32,
+            self.base[53] + self.tuple_struct_pats.len() as u32,
+            self.base[54] + self.struct_pats.len() as u32,
+            self.base[55] + self.path_seg_overflow.len() as u32,
         ]
+    }
+    /// Where this tree stands while it is built: a look-ahead parse is undone to it (undo_to).
+    pub fn mark(&self) -> AstMark {
+        AstMark { ends: self.ends(), root_attrs: self.root_attrs.len(), root_items: self.root_items.len(), stmt_attrs: self.stmt_attrs.len(), gated_syntax: self.gated_syntax.len() }
+    }
+    /// Takes away everything added since `m` (a parse that must leave no trace): every arena
+    /// ends where it ended then, so what is parsed next gets the ids it would have had.
+    pub fn undo_to(&mut self, m: &AstMark) {
+        let mut n = [0usize; ARENAS];
+        for (i, k) in n.iter_mut().enumerate() { *k = (m.ends[i] - self.base[i]) as usize; }
+        // every field by name, no `..`: a field added to the tree does not compile here until it
+        // says how a look-ahead's additions to it go (the ids are Ast::ends order)
+        let Ast {
+            exprs, pats, tys, items, blocks, root_attrs, root_items, mac_args, path_segs, stmts, expr_lists,
+            pat_lists, ty_lists, field_exprs, arms, closure_params, field_pats, qselfs, generic_args,
+            fn_ptrs, generic_arg_lists, bounds, generic_params, ident_lists, attrs, asm_ops, fn_sigs, params,
+            field_defs, variants, use_trees, item_lists, where_preds, method_calls, for_exprs, closure_exprs,
+            struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items,
+            union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods,
+            vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, path_seg_overflow, stmt_attrs, gated_syntax, base: _, part: _,
+        } = self;
+        // (the bases name where this tree's ids start; the lazily parsed part is made after the tree)
+        exprs.truncate(n[0]);
+        pats.truncate(n[1]);
+        tys.truncate(n[2]);
+        blocks.truncate(n[3]);
+        mac_args.truncate(n[4]);
+        path_segs.truncate(n[5]);
+        stmts.truncate(n[6]);
+        expr_lists.truncate(n[7]);
+        pat_lists.truncate(n[8]);
+        ty_lists.truncate(n[9]);
+        field_exprs.truncate(n[10]);
+        arms.truncate(n[11]);
+        closure_params.truncate(n[12]);
+        field_pats.truncate(n[13]);
+        qselfs.truncate(n[14]);
+        generic_args.truncate(n[15]);
+        fn_ptrs.truncate(n[16]);
+        generic_arg_lists.truncate(n[17]);
+        bounds.truncate(n[18]);
+        generic_params.truncate(n[19]);
+        ident_lists.truncate(n[20]);
+        attrs.truncate(n[21]);
+        asm_ops.truncate(n[22]);
+        items.truncate(n[23]);
+        fn_sigs.truncate(n[24]);
+        params.truncate(n[25]);
+        field_defs.truncate(n[26]);
+        variants.truncate(n[27]);
+        use_trees.truncate(n[28]);
+        item_lists.truncate(n[29]);
+        where_preds.truncate(n[30]);
+        method_calls.truncate(n[31]);
+        for_exprs.truncate(n[32]);
+        closure_exprs.truncate(n[33]);
+        struct_exprs.truncate(n[34]);
+        mac_calls.truncate(n[35]);
+        while_exprs.truncate(n[36]);
+        let_stmts.truncate(n[37]);
+        attrs_stmts.truncate(n[38]);
+        use_items.truncate(n[39]);
+        struct_items.truncate(n[40]);
+        union_items.truncate(n[41]);
+        enum_items.truncate(n[42]);
+        alias_items.truncate(n[43]);
+        trait_items.truncate(n[44]);
+        trait_alias_items.truncate(n[45]);
+        impl_items.truncate(n[46]);
+        foreign_mods.truncate(n[47]);
+        vis_paths.truncate(n[48]);
+        generic_bindings.truncate(n[49]);
+        generic_constraints.truncate(n[50]);
+        paren_args.truncate(n[51]);
+        block_attrs.truncate(n[52]);
+        tuple_struct_pats.truncate(n[53]);
+        struct_pats.truncate(n[54]);
+        path_seg_overflow.truncate(n[55]);
+        root_attrs.truncate(m.root_attrs);
+        root_items.truncate(m.root_items);
+        stmt_attrs.truncate(m.stmt_attrs);
+        gated_syntax.truncate(m.gated_syntax);
+        assert_eq!(self.ends(), m.ends, "Ast::undo_to: an arena not taken back");
     }
     #[cold]
     #[inline(never)]
     fn part_or_panic(&self, what: &str, id: u32) -> &Ast {
         match self.part.get() {
             Some(p) => p,
-            None => panic!("makepad: {} {} is outside the parsed tree (its lazily parsed body part is missing)", what, id),
+            None => panic!("relax: {} {} is outside the parsed tree (its lazily parsed body part is missing)", what, id),
         }
     }
     /// Drops the arrays' growth slack (a parsed tree is not appended to again).
@@ -1905,6 +2818,7 @@ impl Ast {
         self.ident_lists.shrink_to_fit();
         self.attrs.shrink_to_fit();
         self.asm_ops.shrink_to_fit();
+        self.stmt_attrs.shrink_to_fit();
         self.fn_sigs.shrink_to_fit();
         self.params.shrink_to_fit();
         self.field_defs.shrink_to_fit();
@@ -1930,6 +2844,13 @@ impl Ast {
         self.impl_items.shrink_to_fit();
         self.foreign_mods.shrink_to_fit();
         self.vis_paths.shrink_to_fit();
+        self.generic_bindings.shrink_to_fit();
+        self.generic_constraints.shrink_to_fit();
+        self.paren_args.shrink_to_fit();
+        self.block_attrs.shrink_to_fit();
+        self.tuple_struct_pats.shrink_to_fit();
+        self.struct_pats.shrink_to_fit();
+        self.path_seg_overflow.shrink_to_fit();
     }
     /// Mutable block (cfg stripping of a tree being built).
     pub fn block_mut(&mut self, id: BlockId) -> &mut Block {
@@ -1946,4 +2867,210 @@ pub fn tuple_index(text: &str) -> Option<u32> {
         return None;
     }
     text.parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Const evaluation rejects any uninitialized byte, including an unused variant word.
+    macro_rules! image_bytes {
+        ($ty:ty, $n:expr, $value:expr) => {
+            const _: [u8; $n] = unsafe { std::mem::transmute::<$ty, [u8; $n]>($value) };
+        };
+    }
+
+    #[test]
+    fn path_seg_inline_and_overflow_bounds() {
+        const SEG: PathSeg = PathSeg { lo: 3, meta: (1 << SEG_LEN_SHIFT) | SEG_ID_NONE };
+        image_bytes!(PathSeg, 8, SEG);
+        image_bytes!(PathSegOverflow, 12, PathSegOverflow { name: Ident { lo: 7, hi: 307 }, kind_args: 1 });
+        image_bytes!(MethodCallRow, 16, MethodCallRow { seg: SEG, args: List::new(1, 2) });
+        assert_eq!(std::mem::size_of::<PathSeg>(), 8);
+        assert_eq!(std::mem::size_of::<PathSegOverflow>(), 12);
+        assert_eq!(std::mem::size_of::<UseTree>(), 20);
+        assert_eq!(std::mem::size_of::<UseItem>(), 24);
+        assert_eq!(std::mem::size_of::<MethodCallRow>(), 16);
+
+        let mut ast = Ast::default();
+        for kind in [SegKind::Ident, SegKind::SelfValue, SegKind::SelfType, SegKind::Super, SegKind::Crate] {
+            for len in [0, 1, 254, 255] {
+                let name = Ident { lo: u32::MAX - len, hi: u32::MAX };
+                for args in [GenericArgsId::NONE, GenericArgsId(0), GenericArgsId(0x1F_FFFE)] {
+                    let seg = ast.mk_path_seg(kind, name, args);
+                    assert!(!seg.is_overflow());
+                    assert_eq!((ast.seg_name(seg), ast.seg_kind(seg), ast.seg_args(seg)), (name, kind, args));
+                }
+            }
+        }
+        assert!(ast.path_seg_overflow.is_empty());
+
+        let long = Ident { lo: 100, hi: 356 };
+        let main = ast.mk_path_seg(SegKind::Super, long, GenericArgsId::NONE);
+        assert!(main.is_overflow());
+        assert_eq!(ast.seg_args(main), GenericArgsId::NONE);
+        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
+        assert_eq!(part.base[55], 1);
+        let inverted = Ident { lo: 100, hi: 50 };
+        let mut lazy = part.mk_path_seg(SegKind::Crate, inverted, GenericArgsId(2));
+        let mark = part.mark();
+        let short = Ident { lo: 5, hi: 6 };
+        let mut seg = part.mk_path_seg(SegKind::SelfType, short, GenericArgsId::NONE);
+        let first_overflow_id = GenericArgsId(0x1F_FFFF);
+        part.set_path_seg_args(&mut seg, first_overflow_id);
+        assert!(seg.is_overflow());
+        assert_eq!((part.seg_name(seg), part.seg_kind(seg), part.seg_args(seg)), (short, SegKind::SelfType, first_overflow_id));
+        part.set_path_seg_args(&mut seg, GenericArgsId(0x1F_FFFE));
+        assert!(!seg.is_overflow());
+        assert_eq!(part.seg_args(seg), GenericArgsId(0x1F_FFFE));
+        part.undo_to(&mark);
+        assert_eq!(part.path_seg_overflow.len(), 1);
+        let index = lazy.overflow_index();
+        part.set_path_seg_args(&mut lazy, first_overflow_id);
+        assert_eq!(lazy.overflow_index(), index, "updating a long name reuses its overflow row");
+        assert_eq!(part.path_seg_overflow.len(), 1);
+        ast.part.set(Box::new(part)).ok().unwrap();
+        assert_eq!((ast.seg_name(main), ast.seg_kind(main), ast.seg_args(main)), (long, SegKind::Super, GenericArgsId::NONE));
+        assert_eq!((ast.seg_name(lazy), ast.seg_kind(lazy), ast.seg_args(lazy)), (inverted, SegKind::Crate, first_overflow_id));
+    }
+
+    #[test]
+    fn pat_is_16_bytes_and_struct_pat_row_strips_cfg() {
+        const PATH: Path = Path { segs: SegList { lo: 2, n: 1 }, lo: 7 };
+        const TUPLE: TupleStructPatRow = TupleStructPatRow { path: PATH, fields: List::new(1, 2) };
+        const STRUCT: StructPatRow = StructPatRow::new(true, PATH, List::new(3, LIST_LEN_MASK));
+        image_bytes!(TupleStructPatRow, 20, TUPLE);
+        image_bytes!(StructPatRow, 20, STRUCT);
+        assert_eq!(std::mem::size_of::<Pat>(), 16);
+        assert_eq!(std::mem::size_of::<TupleStructPatRow>(), 20);
+        assert_eq!(std::mem::size_of::<StructPatRow>(), 20);
+
+        let mut ast = Ast::default();
+        let main_tuple = ast.push_row(TUPLE);
+        let main_struct = ast.push_row(STRUCT);
+        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
+        let mark = part.mark();
+        let tuple = part.push_row(TUPLE);
+        let named = part.push_row(STRUCT);
+        part.undo_to(&mark);
+        assert_eq!(part.ends(), ast.ends());
+        assert_eq!(part.push_row(TupleStructPatRow { fields: List::EMPTY, ..TUPLE }), tuple);
+        assert_eq!(part.push_row(StructPatRow::new(false, PATH, List::EMPTY)), named);
+
+        for (row, rest) in [(ast.row_mut(main_struct), true), (part.row_mut(named), false)] {
+            row.set_fields(List::new(9, 1));
+            assert_eq!((row.fields(), row.rest()), (List::new(9, 1), rest));
+        }
+        ast.part.set(Box::new(part)).unwrap();
+        assert_eq!(ast.row(main_tuple).fields, TUPLE.fields);
+        assert_eq!(ast.row(tuple).fields, List::EMPTY);
+        assert!(ast.row(main_struct).rest());
+        assert!(!ast.row(named).rest());
+    }
+
+    #[test]
+    fn slice_5c1a_layouts_and_bit_packing_round_trip() {
+        const NAME: Ident = Ident { lo: 7, hi: 11 };
+        const ATTRS: List<Attr> = List::new(4, 3);
+        const PATH: Path = Path { segs: SegList { lo: 5, n: 1 }, lo: 7 };
+        const BINDING: GenericBindingRow = GenericBindingRow { name: NAME, args: GenericArgsId(9), ty: TyId(2) };
+        const CONSTRAINT: GenericConstraintRow = GenericConstraintRow { name: NAME, args: GenericArgsId(4), bounds: List::new(3, 5) };
+        const PAREN: ParenArgsRow = ParenArgsRow { inputs: List::new(2, 1), ret: OptTyId(8) };
+
+        image_bytes!(Vis, 4, Vis::PRIVATE);
+        image_bytes!(Vis, 4, Vis::in_path(Row::new(VIS_MAX_PATH)));
+        image_bytes!(GenericArgs, 8, GenericArgs::angle(List::new(2, 3)));
+        image_bytes!(GenericArgs, 8, GenericArgs::paren(Row::new(7)));
+        image_bytes!(GenericArg, 12, GenericArg::lifetime(NAME));
+        image_bytes!(GenericArg, 12, GenericArg::ty(TyId(3)));
+        image_bytes!(GenericArg, 12, GenericArg::const_(ExprId(5)));
+        image_bytes!(GenericArg, 12, GenericArg::binding(Row::new(4)));
+        image_bytes!(GenericArg, 12, GenericArg::constraint(Row::new(6)));
+        image_bytes!(GenericBindingRow, 16, BINDING);
+        image_bytes!(GenericConstraintRow, 20, CONSTRAINT);
+        image_bytes!(ParenArgsRow, 12, PAREN);
+        image_bytes!(LetStmt, 24, LetStmt::new(ATTRS, PatId(6), OptTyId(1), OptExprId(2), OptBlockId(3), true));
+        image_bytes!(FieldExpr, 20, FieldExpr::new(ATTRS, NAME, ExprId(7), true));
+        image_bytes!(FieldPat, 20, FieldPat::new(ATTRS, NAME, PatId(7), false));
+        image_bytes!(AttrsStmt, 12, AttrsStmt::new(ATTRS, ExprId(1), true));
+        image_bytes!(StructRow, 24, StructRow::new(PATH, List::EMPTY, OptExprId::NONE, true));
+        image_bytes!(Block, 16, Block::new(List::new(1, 3), true, 1, 9));
+        image_bytes!(BlockAttrsRow, 12, BlockAttrsRow { block: BlockId(3), attrs: ATTRS });
+        image_bytes!(FieldDef, 36, FieldDef { attrs: ATTRS, vis: Vis::PUB, name: OptIdent::NONE, ty: TyId(2), default: OptExprId::NONE, ty_span: (1, 2) });
+        image_bytes!(ImplItem, 44, ImplItem {
+            unsafe_: false, builtin_derive: false, default_: true, negative: false, trait_: OptPath::NONE,
+            generics: Generics { params: List::EMPTY, where_: List::EMPTY }, self_ty: TyId(2), items: List::EMPTY,
+        });
+        assert_eq!(std::mem::size_of::<Item>(), 60);
+        for (vis, kind) in [
+            (Vis::PRIVATE, VisKind::Private), (Vis::PUB, VisKind::Pub), (Vis::CRATE, VisKind::Crate),
+            (Vis::SUPER, VisKind::Super), (Vis::SELF_MOD, VisKind::SelfMod),
+            (Vis::in_path(Row::new(0)), VisKind::In(Row::new(0))),
+            (Vis::in_path(Row::new(VIS_MAX_PATH)), VisKind::In(Row::new(VIS_MAX_PATH))),
+        ] {
+            assert_eq!(vis.kind(), kind);
+            assert_eq!(vis.is_private(), vis == Vis::PRIVATE);
+            assert_eq!(vis.is_pub(), vis == Vis::PUB);
+            for flag in [false, true] {
+                let item = Item::new(flag, [1, 2, 3, 4], ATTRS, vis, NAME, ItemKind::Mod(Opt::None), 0, 9);
+                assert_eq!((item.vis(), item.is_default()), (vis, flag));
+            }
+        }
+        for flag in [false, true] {
+            let stmt = LetStmt::new(ATTRS, PatId(1), OptTyId(2), OptExprId(3), OptBlockId(4), flag);
+            let expr = FieldExpr::new(ATTRS, NAME, ExprId(3), flag);
+            let pat = FieldPat::new(ATTRS, NAME, PatId(6), flag);
+            let attr_stmt = AttrsStmt::new(ATTRS, ExprId(2), flag);
+            assert_eq!((stmt.attrs(), stmt.is_super()), (ATTRS, flag));
+            assert_eq!((expr.attrs(), expr.is_shorthand()), (ATTRS, flag));
+            assert_eq!((pat.attrs(), pat.is_shorthand()), (ATTRS, flag));
+            assert_eq!((attr_stmt.attrs(), attr_stmt.semi()), (ATTRS, flag));
+            let mut row = StructRow::new(PATH, List::new(9, LIST_LEN_MASK), OptExprId(4), flag);
+            assert_eq!((row.fields(), row.rest()), (List::new(9, LIST_LEN_MASK), flag));
+            row.set_fields(List::new(5, 6));
+            assert_eq!((row.fields(), row.rest()), (List::new(5, 6), flag));
+        }
+
+        let mut ast = Ast::default();
+        let empty = ast.push_block(List::EMPTY, List::EMPTY, 0, 1);
+        let main = ast.push_block(ATTRS, List::EMPTY, 0, 9);
+        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
+        let mark = part.mark();
+        let discarded = part.push_block(ATTRS, List::EMPTY, 11, 12);
+        part.push_row(BINDING);
+        part.push_row(CONSTRAINT);
+        part.push_row(PAREN);
+        part.undo_to(&mark);
+        assert!(part.block_attrs.is_empty());
+        assert_eq!(part.ends(), ast.ends());
+        let bare = part.push_block(List::EMPTY, List::EMPTY, 11, 14);
+        assert_eq!(bare, discarded);
+        let attrs = List::new(9, 2);
+        let inner = part.push_block(attrs, List::new(2, 1), 15, 20);
+        part.block_mut(inner).set_stmts(List::new(4, 2));
+        let binding = part.push_row(BINDING);
+        let constraint = part.push_row(CONSTRAINT);
+        let paren = part.push_row(PAREN);
+        ast.part.set(Box::new(part)).unwrap();
+        assert_eq!(ast.block_attrs(main), ATTRS);
+        assert_eq!(ast.block_attrs(inner), attrs);
+        assert_eq!(ast.block(inner).stmts(), List::new(4, 2));
+        assert_eq!(ast.block_attrs(bare), List::EMPTY);
+        assert_eq!(ast.block_attrs(empty), List::EMPTY);
+        assert_eq!(ast.row(binding).ty, BINDING.ty);
+        assert_eq!(ast.row(constraint).bounds, CONSTRAINT.bounds);
+        assert_eq!(ast.row(paren).inputs, PAREN.inputs);
+        for (arg, kind) in [
+            (GenericArg::lifetime(NAME), GenericArgKind::Lifetime(NAME)),
+            (GenericArg::ty(TyId(2)), GenericArgKind::Type(TyId(2))),
+            (GenericArg::const_(ExprId(3)), GenericArgKind::Const(ExprId(3))),
+            (GenericArg::binding(binding), GenericArgKind::Binding(binding)),
+            (GenericArg::constraint(constraint), GenericArgKind::Constraint(constraint)),
+        ] {
+            assert_eq!(arg.kind(), kind);
+        }
+        let args = List::new(3, LIST_LEN_MASK);
+        assert_eq!(GenericArgs::angle(args).kind(), GenericArgsKind::Angle(args));
+        assert_eq!(GenericArgs::paren(paren).kind(), GenericArgsKind::Paren(paren));
+    }
 }

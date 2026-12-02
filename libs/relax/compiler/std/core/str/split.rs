@@ -4,6 +4,7 @@
 
 use super::pattern::{DoubleEndedSearcher, IsWhitespace, Pattern, ReverseSearcher, Searcher};
 use super::sub;
+use crate::fmt;
 use crate::iter::{DoubleEndedIterator, FusedIterator, Iterator};
 use crate::option::Option::{self, None, Some};
 
@@ -27,6 +28,21 @@ where
             allow_trailing_empty: self.allow_trailing_empty,
             finished: self.finished,
         }
+    }
+}
+
+impl<'a, P: Pattern<'a>> fmt::Debug for SplitInternal<'a, P>
+where
+    P::Searcher: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitInternal")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("matcher", &self.matcher)
+            .field("allow_trailing_empty", &self.allow_trailing_empty)
+            .field("finished", &self.finished)
+            .finish()
     }
 }
 
@@ -241,6 +257,14 @@ impl<'a, P: Pattern<'a>> SplitTerminator<'a, P> {
         self.0.remainder()
     }
 }
+impl<'a, P: Pattern<'a>> Clone for SplitTerminator<'a, P>
+where
+    P::Searcher: Clone,
+{
+    fn clone(&self) -> SplitTerminator<'a, P> {
+        SplitTerminator(self.0.clone())
+    }
+}
 
 impl<'a, P: Pattern<'a>> Iterator for RSplitTerminator<'a, P>
 where
@@ -257,6 +281,14 @@ where
 {
     fn next_back(&mut self) -> Option<&'a str> {
         self.0.next()
+    }
+}
+impl<'a, P: Pattern<'a>> Clone for RSplitTerminator<'a, P>
+where
+    P::Searcher: Clone,
+{
+    fn clone(&self) -> RSplitTerminator<'a, P> {
+        RSplitTerminator(self.0.clone())
     }
 }
 
@@ -286,6 +318,15 @@ where
 {
     fn clone(&self) -> SplitInclusive<'a, P> {
         SplitInclusive(self.0.clone())
+    }
+}
+
+impl<'a, P: Pattern<'a>> fmt::Debug for SplitInclusive<'a, P>
+where
+    P::Searcher: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitInclusive").field("0", &self.0).finish()
     }
 }
 
@@ -323,6 +364,14 @@ impl<'a, P: Pattern<'a>> SplitN<'a, P> {
         self.iter.remainder()
     }
 }
+impl<'a, P: Pattern<'a>> Clone for SplitN<'a, P>
+where
+    P::Searcher: Clone,
+{
+    fn clone(&self) -> SplitN<'a, P> {
+        SplitN { iter: self.iter.clone(), count: self.count }
+    }
+}
 
 impl<'a, P: Pattern<'a>> Iterator for RSplitN<'a, P>
 where
@@ -346,6 +395,14 @@ where
 impl<'a, P: Pattern<'a>> RSplitN<'a, P> {
     pub fn remainder(&self) -> Option<&'a str> {
         self.iter.remainder()
+    }
+}
+impl<'a, P: Pattern<'a>> Clone for RSplitN<'a, P>
+where
+    P::Searcher: Clone,
+{
+    fn clone(&self) -> RSplitN<'a, P> {
+        RSplitN { iter: self.iter.clone(), count: self.count }
     }
 }
 
@@ -376,6 +433,14 @@ where
         }
     }
 }
+impl<'a, P: Pattern<'a>> Clone for MatchIndices<'a, P>
+where
+    P::Searcher: Clone,
+{
+    fn clone(&self) -> MatchIndices<'a, P> {
+        MatchIndices(self.0.clone())
+    }
+}
 
 impl<'a, P: Pattern<'a>> Iterator for RMatchIndices<'a, P>
 where
@@ -400,6 +465,14 @@ where
         }
     }
 }
+impl<'a, P: Pattern<'a>> Clone for RMatchIndices<'a, P>
+where
+    P::Searcher: Clone,
+{
+    fn clone(&self) -> RMatchIndices<'a, P> {
+        RMatchIndices(self.0.clone())
+    }
+}
 
 impl<'a, P: Pattern<'a>> Iterator for Matches<'a, P> {
     type Item = &'a str;
@@ -419,6 +492,14 @@ where
             Some((a, b)) => Some(unsafe { sub(self.0.haystack(), a, b) }),
             None => None,
         }
+    }
+}
+impl<'a, P: Pattern<'a>> Clone for Matches<'a, P>
+where
+    P::Searcher: Clone,
+{
+    fn clone(&self) -> Matches<'a, P> {
+        Matches(self.0.clone())
     }
 }
 
@@ -445,12 +526,55 @@ where
         }
     }
 }
+impl<'a, P: Pattern<'a>> Clone for RMatches<'a, P>
+where
+    P::Searcher: Clone,
+{
+    fn clone(&self) -> RMatches<'a, P> {
+        RMatches(self.0.clone())
+    }
+}
 
 // ---------------------------------------------------------------- lines / whitespace
 
 /// `str::lines`: split_inclusive('\n') with one trailing "\n" or "\r\n" removed per line.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Lines<'a>(pub(crate) SplitInclusive<'a, char>);
+
+impl<'a> fmt::Debug for Lines<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Lines").field(&self.0.clone().map(strip_line_end)).finish()
+    }
+}
+
+/// rustc 1.0.0 (rust1): the line iterator returned by `str::lines_any`.
+#[deprecated(since = "1.4.0", note = "use lines()/Lines instead now")]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+#[derive(Clone, Debug)]
+#[allow(deprecated)]
+pub struct LinesAny<'a>(pub(super) Lines<'a>);
+
+#[allow(deprecated)]
+impl<'a> Iterator for LinesAny<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        self.0.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+#[allow(deprecated)]
+impl<'a> DoubleEndedIterator for LinesAny<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        self.0.next_back()
+    }
+}
+
+#[allow(deprecated)]
+impl<'a> FusedIterator for LinesAny<'a> {}
 
 fn strip_line_end(line: &str) -> &str {
     let b = line.as_bytes();

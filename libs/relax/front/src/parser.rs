@@ -5,7 +5,7 @@
 use crate::ast::*;
 use crate::lexer::{T, Tok};
 use crate::source::{SourceSpan, TokenOrigin, SourceRegistry};
-use crate::origin_table::{Table, OSeg, OSegRef, Regions, Maps, Origins};
+use crate::origin_table::{Table, OSeg, OSegRef, Regions, Rules, Maps, Origins};
 
 #[path = "fmtmac.rs"]
 mod fmtmac;
@@ -27,6 +27,12 @@ const NO_STRUCT: u8 = 1;
 /// rustc `Restrictions::ALLOW_LET`: set for `if`/`while` conditions and match guards, kept across
 /// binary operators and parentheses, cleared by every other primary expression
 const ALLOW_LET: u8 = 2;
+/// what ends a list element by itself (Parser::list_elem_at): a `,` or a closing delimiter; a `,`
+/// only (the first element after a `(`: a `)` makes it a parenthesized expression); a `,`, a `;` or a
+/// closing delimiter (a built-in `vec!`'s element)
+const ELEM_LIST: u8 = 0;
+const ELEM_PAREN_FIRST: u8 = 1;
+const ELEM_MAC_ARG: u8 = 2;
 
 #[derive(Clone, Copy)]
 enum BodyOutline {
@@ -43,11 +49,11 @@ const STD_PRELUDE_MACROS: &[&str] = &[
     "eprint", "eprintln", "format", "print", "println", "thread_local", "vec", "panic",
 ];
 
-/// MAKEPAD_RUN_VERIFY_TOKENS: every macro_rules expansion's transcribed tokens are compared with the
+/// RELAX_VERIFY_TOKENS: every macro_rules expansion's transcribed tokens are compared with the
 /// lexed text.
 pub(crate) fn verify_tokens() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("MAKEPAD_RUN_VERIFY_TOKENS").is_some())
+    *V.get_or_init(|| std::env::var_os("RELAX_VERIFY_TOKENS").is_some())
 }
 
 /// Text with the tokens over it, built piece by piece (no lexing).
@@ -86,6 +92,11 @@ pub struct Parser<'a> {
     pub lazy_auto: bool,
     /// parsing a file's skipped bodies (ParsedFile::part): macros resolve to built-ins only
     lazy_part: bool,
+    /// parsing a hole body (sip LATE_HOLE): the literals it reads belong only to its crate's check
+    hole_body: bool,
+    /// expanding an item-position macro call: the late inputs it reads reach other crates only
+    /// through the items it expands to
+    item_macro: bool,
     /// inline `mod` stacks of skipped bodies inside inline modules: (body's first token, names)
     lazy_mods: Vec<(u32, Vec<String>)>,
     /// `macro_rules!` definitions visible to this file (None: no expansion, e.g. discovery)
@@ -105,29 +116,50 @@ pub struct Parser<'a> {
     pub token_input: bool,
     pub sources: Option<std::sync::Arc<SourceRegistry>>,
     exp_depth: u32,
+    /// inside the expansion of a built-in formatting macro (fmtmac), whose text may hold `super let`
+    builtin_exp: u32,
     /// the file's written `#![recursion_limit]`, read on the first macro call
     rec_limit: std::cell::Cell<Option<Option<u32>>>,
+    /// every `use` of the tokens so far, for `name_imported`'s quick answer
+    import_summary: std::cell::RefCell<ImportSummary>,
     /// macro_rules expansions: (text lo, text hi, the macro's definition position in this
     /// file; 0 when defined elsewhere) -- the hygiene marks (ParsedFile::hyg_ctxt)
-    pub rules_exp: OSeg<'a, Regions>,
+    pub rules_exp: OSeg<'a, Rules>,
     /// macro_rules body tokens -> their position in the definition: (expansion position,
     /// definition position, length), ascending
     pub body_origin: OSeg<'a, Maps>,
+    /// fragments other than a `tt` a macro_rules transcription substituted (same file only) ->
+    /// the position of their `$x` in the definition, where rustc reports a parse or match error
+    /// on them: (expansion position, `$` position, length), ascending
+    pub meta_origin: OSeg<'a, Maps>,
+    /// proc-macro output tokens the macro made (spanned at its call site): (text lo, text hi,
+    /// the macro crate's edition), ascending; every such range (edition_of reads the edition,
+    /// ParsedFile::made_by_proc_macro that the macro made them)
+    pub pm_editions: OSeg<'a, Regions>,
     /// compound tokens split by the grammar, with their old value
     pub tok_undo: Vec<(u32, Tok)>,
     /// opaque macro fragments a transcription forwarded (start of the first token -> end of the
     /// last): a `$t:tt` matches one whole (rustc's interpolated nonterminal tokens)
     pub frag_groups: crate::fxhash::HashMap<u32, u32>,
+    /// `vis` fragments a transcription forwarded that matched nothing (the start of the token
+    /// they stand before -> how many): rustc forwards each as an empty invisible group, which
+    /// `$v:vis` takes where it is matched again
+    pub(crate) empty_vis: crate::fxhash::HashMap<u32, u32>,
     /// starts of the `$t:ty` substitutions of expansion text (not a trait where a bound is expected)
-    ty_frags: crate::fxhash::HashSet<u32>,
+    pub(crate) ty_frags: crate::fxhash::HashSet<u32>,
     /// starts of the `$p:path` substitutions (type-mode arguments even in expressions/patterns)
-    path_frags: crate::fxhash::HashSet<u32>,
+    pub(crate) path_frags: crate::fxhash::HashSet<u32>,
     /// starts of the `$e:expr` / `$l:literal` substitutions of expansion text (check only): the kind
-    meta_frags: crate::fxhash::HashMap<u32, &'static str>,
+    pub(crate) meta_frags: crate::fxhash::HashMap<u32, &'static str>,
     /// starts of the `$b:block` substitutions of expansion text (check only)
-    block_frags: crate::fxhash::HashSet<u32>,
+    pub(crate) block_frags: crate::fxhash::HashSet<u32>,
+    /// Starts of opaque statement fragments; their complete extent is in frag_groups.
+    pub(crate) stmt_frags: crate::fxhash::HashSet<u32>,
     /// Offsets of the parens a transcription added around multi-token `$e:expr` fragments.
-    synth_parens: crate::fxhash::HashSet<u32>,
+    pub(super) synth_parens: crate::fxhash::HashSet<u32>,
+    /// Every start the sets above ever held (never removed): one lookup that rules out a written
+    /// token before `forwarded_kind` looks at each kind, in the macro matcher's inner loop.
+    pub(super) fwd_starts: crate::fxhash::HashSet<u32>,
     /// file context for built-in macros (file!, module_path!, env!, cfg of derive inputs)
     pub bctx: Option<std::rc::Rc<crate::builtins::FileCtx>>,
     /// names of the inline `mod x { }` blocks being parsed (module_path!)
@@ -141,6 +173,9 @@ pub struct Parser<'a> {
     next_scope: u32,
     /// (definition position, scope id) of the macro_rules! this file's written code defines
     rule_scopes: Vec<(u32, u32)>,
+    /// expansions of another crate's macro_rules!: (text lo, text hi, that crate), ascending
+    /// (`dollar_crate_of`)
+    foreign_rules: Vec<(u32, u32, String)>,
     /// token index -> expression of a `T::Interp` token
     interp: crate::fxhash::HashMap<u32, ExprId>,
     /// items generated after the last parsed item (derive expansions), for its container
@@ -158,14 +193,32 @@ pub struct Parser<'a> {
     stmt_ctx: bool,
     /// the token ranges of the `cfg_select!` arms the last expansion did not choose (check only)
     pub cfg_select_rest: std::cell::RefCell<Vec<(usize, usize)>>,
+    /// where the name of the last macro call stands that names an import of the crate out of the
+    /// calling module's scope (rules_macro_inner; u32::MAX: none): rustc's "cannot find macro"
+    macro_scope_miss: std::cell::Cell<u32>,
+    /// the unbraced arms (`pred => expr,`) of the `cfg_select!` about to be expanded: (first token, end)
+    pub cfg_select_ends: std::cell::RefCell<Vec<(usize, usize)>>,
     /// the `include!` being expanded is an expression or statement: its file keeps a leading `#!`
     pub include_as_expr: bool,
     foreign_abi: Option<Option<Ident>>,
     /// inside a cfg'd-out item (parse_cfg_out): nothing is generated
     cfg_out: u32,
+    /// the file's literal errors rustc reports where it lowers a literal (a suffix, an integer's
+    /// size: lexer validate_file), by position; a cfg-stripped construct drops those inside it
+    /// (lift_lit_errs), and the first one left is the file's error once it parsed (relax issue 125)
+    lit_errs: Vec<(u32, String)>,
     /// the statement macro whose expansion is being parsed was called with a `;` after it: its
     /// last statement gets that `;` (rustc add_trailing_semicolon), so it is not a trailing macro
     expansion_semi: bool,
+    /// the list element being parsed (`list_elem`, `mac_list_elem`): where it starts (u32::MAX:
+    /// none), and which tokens end it (ELEM_LIST, ELEM_PAREN_FIRST, ELEM_MAC_ARG)
+    list_elem_at: (u32, u8),
+    /// the expression a macro call expands to is a list element by itself or a method call's
+    /// receiver: its outer attributes are not gated (taken by the expansion's first `expr_bp`)
+    expn_attrs_ungated: bool,
+    /// the closure about to be parsed is marked #[rustc_inherit_overflow_checks] (closure_attrs; taken
+    /// by `closure` when it starts, before any closure in its body)
+    closure_inherit: bool,
     /// attributes whose shape is checked once their item is known to be configured in (check only)
     pending_shape: Vec<(TokRange, Option<PErr>)>,
 }
@@ -197,6 +250,8 @@ impl<'a> Parser<'a> {
             lazy_bodies: false,
             lazy_auto: false,
             lazy_part: false,
+            hole_body: false,
+            item_macro: false,
             lazy_mods: Vec::new(),
             macros: None,
             krate: String::new(),
@@ -207,16 +262,24 @@ impl<'a> Parser<'a> {
             token_input: false,
             sources: None,
             exp_depth: 0,
+            builtin_exp: 0,
             rec_limit: std::cell::Cell::new(None),
+            import_summary: Default::default(),
             rules_exp: Default::default(),
             body_origin: Default::default(),
+            meta_origin: Default::default(),
+            pm_editions: Default::default(),
+            foreign_rules: Vec::new(),
             tok_undo: Vec::new(),
             frag_groups: Default::default(),
+            empty_vis: Default::default(),
             ty_frags: Default::default(),
             path_frags: Default::default(),
             meta_frags: Default::default(),
             block_frags: Default::default(),
+            stmt_frags: Default::default(),
             synth_parens: Default::default(),
+            fwd_starts: Default::default(),
             bctx: None,
             mod_stack: Vec::new(),
             scope_stack: Vec::new(),
@@ -232,10 +295,16 @@ impl<'a> Parser<'a> {
             in_trait: false,
             stmt_ctx: false,
             cfg_select_rest: Default::default(),
+            macro_scope_miss: std::cell::Cell::new(u32::MAX),
+            cfg_select_ends: Default::default(),
             include_as_expr: false,
             foreign_abi: None,
             cfg_out: 0,
+            lit_errs: Vec::new(),
             expansion_semi: false,
+            list_elem_at: (u32::MAX, ELEM_LIST),
+            expn_attrs_ungated: false,
+            closure_inherit: false,
             pending_shape: Vec::new(),
         }
     }
@@ -299,7 +368,7 @@ impl<'a> Parser<'a> {
     /// rustc_span `Ident::is_reserved` of a lifetime/label name (without its quote): the special
     /// identifiers (`_`), the keywords used always or reserved always, and the edition keywords
     /// (`async`/`await`/`dyn`/`try` from 2018, `gen` from 2024).
-    fn reserved_name(name: &[u8], edition: u16) -> bool {
+    pub(crate) fn reserved_name(name: &[u8], edition: u16) -> bool {
         match name {
             b"_" | b"as" | b"break" | b"const" | b"continue" | b"crate" | b"else" | b"enum" | b"extern" | b"false"
             | b"fn" | b"for" | b"if" | b"impl" | b"in" | b"let" | b"loop" | b"match" | b"mod" | b"move" | b"mut"
@@ -386,6 +455,7 @@ impl<'a> Parser<'a> {
     }
 
     fn ident_tok(&mut self) -> PResult<Ident> {
+        if self.at_stmt_frag() { return self.stmt_frag_err("identifier"); }
         match self.kind() {
             T::Ident | T::RawIdent => {
                 let t = self.tok();
@@ -586,10 +656,21 @@ impl<'a> Parser<'a> {
         let mut i = self.pos + 1;
         while i < self.toks.len() {
             let k = self.toks.kind_at(i);
-            // parse_part has no invisible type/path-fragment boundaries (rustc_parse
-            // parser/{ty,path}.rs: parse_ty_common/parse_path); consume these with their expansion.
+            // parse_part has no invisible type/path/statement boundaries (rustc_parse
+            // interpolated nonterminals): consume these while their expansion's metadata is live.
+            // Nor a one-token expression or literal fragment (meta_frags), which is one invisible
+            // group as well (builtins.rs group_fragments).
             if (!self.ty_frags.is_empty() && self.ty_frags.contains(&{ self.toks.at(i).lo }))
-                || (!self.path_frags.is_empty() && self.path_frags.contains(&{ self.toks.at(i).lo })) {
+                || (!self.path_frags.is_empty() && self.path_frags.contains(&{ self.toks.at(i).lo }))
+                || (!self.stmt_frags.is_empty() && self.stmt_frags.contains(&{ self.toks.at(i).lo }))
+                || (!self.meta_frags.is_empty() && self.meta_frags.contains_key(&{ self.toks.at(i).lo })) {
+                return BodyOutline::Eager(5);
+            }
+            // Nor the invisible parentheses of an expression fragment (synth_parens): there a false
+            // `#[cfg]` at the fragment's start would leave `()` for the list element it removes
+            // (list_elem), stringify! would print the parentheses, and a fragment written after
+            // an expression would be its call arguments.
+            if k == T::OpenParen && !self.synth_parens.is_empty() && self.synth_parens.contains(&{ self.toks.at(i).lo }) {
                 return BodyOutline::Eager(5);
             }
             match k {
@@ -604,6 +685,9 @@ impl<'a> Parser<'a> {
                         // just as when delim_tt scanned a second time after it.
                         return match mismatched {
                             Some(pos) => BodyOutline::Mismatched(pos),
+                            // (a literal error in it is reported unless a cfg-stripped part of
+                            // it holds it: that takes its parse)
+                            None if self.lit_err_in(self.lo(), self.toks.at(i).lo) => BodyOutline::Eager(8),
                             None => BodyOutline::Deferred(TokRange { lo: self.pos as u32 + 1, hi: i as u32 }),
                         };
                     }
@@ -632,7 +716,7 @@ impl<'a> Parser<'a> {
                         return BodyOutline::Eager(3);
                     }
                     let is_std_qual = i >= 2 && self.toks.kind_at(i - 2) == T::PathSep;
-                    let bdef = if is_std_qual || (STD_PRELUDE_MACROS.contains(&name) && !self.name_imported(name)) {
+                    let bdef = if is_std_qual || (STD_PRELUDE_MACROS.contains(&name) && !self.name_imported(name, i - 1)) {
                         crate::builtins::builtin_macro_def(name)
                     } else {
                         crate::builtins::macro_def_for(&self.krate, name)
@@ -698,17 +782,15 @@ impl<'a> Parser<'a> {
 
     fn mac_args(&mut self, path: &Path, toks: TokRange) -> u32 {
         let name = match self.ast.segs(path.segs).last() {
-            Some(s) => self.bytes(s.name.lo, s.name.hi).to_vec(),
+            Some(s) => self.seg_bytes(*s).to_vec(),
             None => return NO_MAC_ARGS,
         };
-        let known = matches!(
-            name.as_slice(),
-            b"format" | b"print" | b"println" | b"eprint" | b"eprintln" | b"write" | b"writeln" | b"panic" | b"format_args"
-                | b"vec" | b"assert" | b"assert_eq" | b"assert_ne" | b"debug_assert" | b"debug_assert_eq" | b"debug_assert_ne"
-                | b"matches" | b"assert_matches" | b"debug_assert_matches" | b"unreachable" | b"todo" | b"unimplemented" | b"dbg" | b"asm"
-                | b"global_asm" | b"naked_asm"
-        );
-        if !known {
+        if !args_in_place(&name) {
+            return NO_MAC_ARGS;
+        }
+        // a qualified call is the built-in only where its path reaches it: `not_a_crate::vec!` is
+        // rustc's E0433, never `vec!`
+        if (path.segs.len() > 1 || path.global()) && !self.path_reaches_builtin(path) {
             return NO_MAC_ARGS;
         }
         let is_matches = matches!(name.as_slice(), b"matches" | b"assert_matches" | b"debug_assert_matches");
@@ -728,14 +810,14 @@ impl<'a> Parser<'a> {
     }
 
     fn mac_args_inner(&mut self, is_matches: bool, has_msg: bool, is_vec: bool, hi: usize) -> PResult<MacArgs> {
-        let mut a = MacArgs { exprs: List::EMPTY, repeat: false, pat: None, guard: None, asm: None };
+        let mut a = MacArgs { exprs: List::EMPTY, repeat: false, pat: OptPatId::NONE, guard: OptExprId::NONE, asm: Opt::None };
         let mut exprs = Vec::new();
         if is_matches {
             exprs.push(self.expr()?);
             self.expect(T::Comma)?;
-            a.pat = Some(self.pat_top()?);
+            a.pat = OptPatId::from(Some(self.pat_top()?));
             if self.eat(T::KwIf) {
-                a.guard = Some(self.expr()?);
+                a.guard = OptExprId::from(Some(self.expr()?));
             }
             // `assert_matches!(e, pat if guard, "message {}", args)`: the format arguments follow
             if self.eat(T::Comma) && has_msg {
@@ -769,7 +851,7 @@ impl<'a> Parser<'a> {
     /// `asm!(templates.., operands.., options(..), clobber_abi(..))` (Reference
     /// inline-assembly.md [asm.syntax]); template strings become the leading `exprs`.
     fn asm_args(&mut self, hi: usize) -> PResult<MacArgs> {
-        let mut a = MacArgs { exprs: List::EMPTY, repeat: false, pat: None, guard: None, asm: None };
+        let mut a = MacArgs { exprs: List::EMPTY, repeat: false, pat: OptPatId::NONE, guard: OptExprId::NONE, asm: Opt::None };
         let mut spec = AsmArgs { templates: 0, ops: List::EMPTY, options: 0 };
         let mut exprs = Vec::new();
         let mut ops = Vec::new();
@@ -804,7 +886,7 @@ impl<'a> Parser<'a> {
                     };
                     // rustc_builtin_macros asm.rs validate_asm_args: an option given twice (in one
                     // `options(..)` or across several)
-                    if spec.options & option != 0 && crate::lexer::validation_enabled() {
+                    if spec.options & option != 0 {
                         let name = String::from_utf8_lossy(self.text_of(t)).into_owned();
                         return Err(PErr { pos: t.lo, msg: format!("the `{}` option was already provided", name) });
                     }
@@ -843,14 +925,19 @@ impl<'a> Parser<'a> {
                         b"inout" => AsmDir::InOut,
                         b"inlateout" => AsmDir::InLateOut,
                         b"sym" => AsmDir::Sym,
+                        b"label" => AsmDir::Label,
                         _ => return self.err("expected an asm! operand"),
                     },
                     _ => return self.err("expected an asm! operand"),
                 };
                 self.pos += 1;
-                let mut op = AsmOp { name, dir, reg: Ident { lo: 0, hi: 0 }, explicit: false, input: None, output: None };
+                let mut op = AsmOp { name: OptIdent::from(name), dir, reg: Ident { lo: 0, hi: 0 }, explicit: false, input: OptExprId::NONE, output: OptExprId::NONE };
                 match dir {
-                    AsmDir::Const | AsmDir::Sym => op.input = Some(self.expr()?),
+                    AsmDir::Const | AsmDir::Sym => op.input = OptExprId::from(Some(self.expr()?)),
+                    AsmDir::Label => {
+                        if self.kind() != T::OpenBrace { return self.err("expected a block after `label`"); }
+                        op.input = OptExprId::from(Some(self.expr()?));
+                    }
                     _ => {
                         self.expect(T::OpenParen)?;
                         op.explicit = self.kind() == T::Str;
@@ -859,36 +946,36 @@ impl<'a> Parser<'a> {
                         self.expect(T::CloseParen)?;
                         let underscore = |p: &Self| p.is_word(0, b"_") && matches!(p.nth(1), T::Comma | T::CloseParen | T::Eof) ;
                         match dir {
-                            AsmDir::In => op.input = Some(self.expr()?),
+                            AsmDir::In => op.input = OptExprId::from(Some(self.expr()?)),
                             AsmDir::Out | AsmDir::LateOut => {
                                 if underscore(self) || (self.is_word(0, b"_") && self.pos + 1 >= hi) {
                                     self.pos += 1;
                                 } else {
-                                    op.output = Some(self.expr()?);
+                                    op.output = OptExprId::from(Some(self.expr()?));
                                 }
                             }
                             _ => {
                                 let x = self.expr()?;
                                 if self.eat(T::FatArrow) {
-                                    op.input = Some(x);
+                                    op.input = OptExprId::from(Some(x));
                                     if self.is_word(0, b"_") && (self.pos + 1 >= hi || matches!(self.nth(1), T::Comma)) {
                                         self.pos += 1;
                                     } else {
-                                        op.output = Some(self.expr()?);
+                                        op.output = OptExprId::from(Some(self.expr()?));
                                     }
                                 } else {
-                                    op.input = Some(x);
-                                    op.output = Some(x);
+                                    op.input = OptExprId::from(Some(x));
+                                    op.output = OptExprId::from(Some(x));
                                 }
                             }
                         }
                     }
                 }
-                if let Some(x) = op.input {
+                if let Some(x) = op.input.get() {
                     exprs.push(x);
                 }
-                if let Some(x) = op.output {
-                    if Some(x) != op.input {
+                if let Some(x) = op.output.get() {
+                    if Some(x) != op.input.get() {
                         exprs.push(x);
                     }
                 }
@@ -903,7 +990,7 @@ impl<'a> Parser<'a> {
         }
         a.exprs = self.ast.push_list(exprs);
         spec.ops = self.ast.push_list(ops);
-        a.asm = Some(spec);
+        a.asm = Opt::Some(spec);
         Ok(a)
     }
 
@@ -915,18 +1002,50 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let (_, toks) = self.delim_tt()?;
             self.unraw_attr(toks);
-            if crate::lexer::validation_enabled() { self.meta_frags_in_attr(toks)?; self.attr_shape_now_or_later(toks)?; }
+            self.meta_frags_in_attr(toks)?;
+            self.attr_shape_now_or_later(toks)?;
             v.push(Attr { inner: false, toks });
         }
         Ok(self.expand_cfg_attrs(v))
+    }
+
+    /// After proc attributes have consumed the original paths, record builtin test
+    /// attributes by their final token for the normal test harness stripping pass.
+    fn normalize_builtin_test_attrs(&self, attrs: &mut [Attr]) {
+        let Some(scope) = &self.macros else { return; };
+        for a in attrs {
+            let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
+            if hi <= lo + 1 || hi > self.toks.len() { continue; }
+            let mut path = Vec::new();
+            for i in lo..hi {
+                match self.toks.at(i).kind {
+                    T::Ident | T::RawIdent | T::KwCrate | T::KwSelfValue | T::KwSuper => path.push(String::from_utf8_lossy(self.tok_text(self.toks.at(i))).trim_start_matches("r#").to_string()),
+                    T::PathSep => { if i == lo { path.push(String::new()); } }
+                    _ => { path.clear(); break; }
+                }
+            }
+            if scope.builtin_test_path(&self.krate, &self.cur_module(), &path) { a.toks.lo = a.toks.hi - 1; }
+        }
+    }
+
+    fn test_fn_active(&self, attrs: &[Attr]) -> bool {
+        let Some(ctx) = &self.bctx else { return true; };
+        if ctx.cfg.set.iter().any(|s| s == "test") { return true; }
+        let view = lazy_bodies::TokView::new(self.src, &self.toks, &self.ext);
+        !crate::cfg::is_test(view.src(), attrs)
     }
 
     /// The shape of `cfg`, `cfg_attr` and `derive` attributes (rustc_attr_parsing cfg.rs
     /// `parse_cfg_entry`, `parse_cfg_attr`): a cfg predicate is `name`, `name = "str"`,
     /// `all(..)`, `any(..)`, `not(..)` or a boolean.
     /// `cfg` / `cfg_attr` are read (and so checked) while the configuration is evaluated; the other
-    /// attributes only once their item is known to be configured in.
+    /// attributes only once their item is known to be configured in. Inside code that is already
+    /// configured out nothing is evaluated, so nothing is checked: rustc's StripUnconfigured never
+    /// visits a stripped node's attributes (`#[cfg(any())] { #[cfg(version("1.76"))] .. }`), and
+    /// rustc expands nothing there (`#[link_section = concat!(dep::name!(..))]`, whose call only
+    /// configured-in code resolves).
     fn attr_shape_now_or_later(&mut self, toks: TokRange) -> PResult<()> {
+        if self.cfg_out > 0 { return Ok(()); }
         let first = if (toks.lo as usize) < self.toks.len() { self.tok_text(self.toks.at(toks.lo as usize)) } else { b"" };
         if first == b"cfg" || first == b"cfg_attr" {
             return self.check_attr_shape(toks);
@@ -939,7 +1058,7 @@ impl<'a> Parser<'a> {
     /// rustc_attr_parsing parser.rs: expr_to_lit checks the expanded value.
     fn attr_value_macro(&mut self, toks: TokRange) -> PResult<()> {
         let (lo, hi) = (toks.lo as usize, toks.hi as usize);
-        if !crate::lexer::validation_enabled() || hi <= lo + 3 || hi > self.toks.len() { return Ok(()); }
+        if hi <= lo + 3 || hi > self.toks.len() { return Ok(()); }
         // the attribute's path, then `=`, then its expression
         let mut i = lo;
         while i < hi && matches!(self.toks.at(i).kind, T::Ident | T::RawIdent | T::PathSep) { i += 1; }
@@ -956,7 +1075,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let seg = self.ast.segs(path.segs).last().unwrap();
-        let name = String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)).into_owned();
+        let name = String::from_utf8_lossy(self.seg_bytes(*seg)).into_owned();
         if name == "compile_error" && i + 4 < hi && self.toks.at(i + 4).kind == T::Str {
             let msg = crate::lit::unescape_str(&String::from_utf8_lossy(self.tok_text(self.toks.at(i + 4))));
             return Err(PErr { pos: err_pos, msg });
@@ -964,7 +1083,7 @@ impl<'a> Parser<'a> {
         if self.macros.is_none() || self.lazy_part {
             if crate::builtins::builtin_macro_def(&name).is_none() { return Ok(()); }
         } else if self.rules_macro(&path).is_none() {
-            if self.name_imported(&name) || crate::program::BUILTIN_MACROS.contains(&name.as_str()) || fmtmac::is_builtin(name.as_bytes()) { return Ok(()); }
+            if self.name_imported(&name, self.pos) || crate::program::BUILTIN_MACROS.contains(&name.as_str()) || fmtmac::is_builtin(name.as_bytes()) { return Ok(()); }
             return Err(PErr { pos: err_pos, msg: format!("cannot find macro `{name}` in this scope") });
         }
         let value = self.eager_macro_arg(TokRange { lo: (i + 1) as u32, hi: hi as u32 })?;
@@ -1164,7 +1283,8 @@ impl<'a> Parser<'a> {
             self.pos += 2;
             let (_, toks) = self.delim_tt()?;
             self.unraw_attr(toks);
-            if crate::lexer::validation_enabled() { self.meta_frags_in_attr(toks)?; self.attr_shape_now_or_later(toks)?; }
+            self.meta_frags_in_attr(toks)?;
+            self.attr_shape_now_or_later(toks)?;
             new.push(Attr { inner: true, toks });
         }
         v.extend(self.expand_cfg_attrs(new));
@@ -1218,6 +1338,7 @@ impl<'a> Parser<'a> {
         // config.rs): nothing in it is parsed or expanded
         if !self.cfg_active(&attrs) {
             self.ast.root_attrs = attrs.into();
+            self.lit_errs.clear();
             return Ok(());
         }
         self.ast.root_attrs = attrs.into();
@@ -1230,29 +1351,73 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------ macro_rules!
 
     /// Registers a `macro_rules! name { .. }` definition (tokens in `toks`).
-    fn define_rules(&mut self, name: Ident, toks: TokRange, exported: bool, local_inner: bool) -> PResult<()> {
+    fn define_rules(&mut self, definition: u32, name: Ident, toks: TokRange, exported: bool, local_inner: bool) -> PResult<()> {
         if self.macros.is_none() {
             return Ok(());
         }
-        if crate::lexer::validation_enabled() { self.macro_rules_syntax(toks)?; }
+        self.macro_rules_syntax(toks)?;
         // a raw identifier names the same macro (`macro_rules! r#try` is `try!`)
         let n = String::from_utf8_lossy(self.bytes(name.lo, name.hi)).trim_start_matches("r#").to_string();
         let mt = crate::macros::mtoks(self, &self.toks.range(toks.lo as usize, toks.hi as usize));
         let file = self.bctx.as_ref().map_or("", |c| c.path.as_str());
-        let edition = self.edition;
+        // a macro_rules! written by an expansion has the edition of the tokens that wrote it
+        let edition = self.edition_at(definition);
         let rule_scope = self.scope_stack.last().copied().unwrap_or(0);
         self.rule_scopes.push((name.lo, rule_scope));
-        // the module it is written in (an expansion's position is not a source position: unknown)
-        let def_mod = if (name.lo as usize) < self.src.len() { self.cur_module() } else { String::new() };
+        // Expansion offsets are synthetic, but an item still belongs to its invocation's
+        // module. Losing that owner exposes generated macros to unrelated sibling modules.
+        let def_mod = self.cur_module();
+        let mut invocation = name.lo;
+        while invocation as usize >= self.src.len() {
+            let Some(call) = region_of(self.exp_map.view(), invocation).filter(|&call| call < invocation) else { break; };
+            invocation = call;
+        }
+        let scope_pos = (invocation != name.lo).then_some(invocation);
+        // (the macro is still this crate's: only its `$crate` is the other's, named here as a
+        // transcription names it)
+        let mt = match self.dollar_crate_of(name.lo) {
+            Some(krate) => crate::macros::name_dollar_crate(mt, krate),
+            None => mt,
+        };
         let scope = self.macros.as_mut().unwrap();
-        scope.define_tokens(&n, &self.krate, self.edition, file, &def_mod, name.lo, exported, local_inner, &mt)
+        scope.define_tokens(&n, &self.krate, edition, file, &def_mod, name.lo, scope_pos, exported, local_inner, &mt)
             .map_err(|msg| PErr { pos: name.lo, msg })?;
-        if crate::lexer::validation_enabled() {
-            if let Some(d) = scope.local.last() {
-                crate::macros::check_rules(d, edition).map_err(|msg| PErr { pos: name.lo, msg })?;
-            }
+        if let Some(d) = scope.local.last() {
+            crate::macros::check_rules(d, edition).map_err(|msg| PErr { pos: name.lo, msg })?;
         }
         Ok(())
+    }
+
+    /// The crate `$crate` names in a `macro_rules!` that a proc macro wrote at `pos`, when it is
+    /// not this one. A proc macro's tokens are spanned at its call (rustc: `Span::call_site()`),
+    /// so a `$crate` it writes has the call's hygiene: called inside the expansion of another
+    /// crate's `macro_rules!`, it names that crate. proc-macro-hack rests on this: its exported
+    /// `macro_rules!` derives on an enum, the derive writes `macro_rules! proc_macro_call` with
+    /// the macro's output, and that output says `$crate::..` for the crate that exports the macro
+    /// (`unic_langid::langid!`: `$crate::subtags::Language`). A `macro_rules!` that a
+    /// `macro_rules!` expansion wrote itself has no `$crate` left to name (transcription named
+    /// it), or has the caller's own tokens: this crate's. (A lazily parsed body runs built-in
+    /// macros only, and its parse sees no `foreign_rules` of the load: no proc macro writes a
+    /// definition there.)
+    fn dollar_crate_of(&self, mut pos: u32) -> Option<&str> {
+        let src = self.src.len() as u32;
+        let mut called = false;
+        for _ in 0..64 {
+            if pos < src {
+                return None;
+            }
+            if self.rules_exp.floor(pos).is_some_and(|(_, r)| pos < r.1) {
+                if !called {
+                    return None;
+                }
+                let i = self.foreign_rules.partition_point(|r| r.0 <= pos);
+                return self.foreign_rules[..i].last().filter(|r| pos < r.1).map(|r| r.2.as_str());
+            }
+            // a proc macro's (or a built-in's) output: on to where it was called
+            pos = region_of(self.exp_map.view(), pos).filter(|&call| call < pos)?;
+            called = true;
+        }
+        None
     }
 
     /// rustc_expand `compile_declarative_macro`: the rules are `(matcher) => {body}` separated by
@@ -1291,43 +1456,103 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Whether the prescan read this file: its module is in its crate's tree (CrateMods::mods),
+    /// which holds the file's `use` items. A module a macro declares (`decl!(leaf)` expanding to
+    /// `mod leaf;`) is not, and its file's imports reach a macro lookup only as this parse
+    /// records them (relax issue 183: `use crate::macros::h3;` in such a file, then `h3!()`: "macro
+    /// `h3!` is not supported"). A crate the prescan has no tree of is taken as read.
+    fn file_prescanned(&self) -> bool {
+        let (Some(m), Some(c)) = (self.macros.as_ref(), self.bctx.as_ref()) else { return true };
+        m.table.crates.get(&self.krate).is_none_or(|t| t.mods.contains(&c.module_path))
+    }
+
+    pub(super) fn use_vis(&self, vis: Vis) -> crate::macros::UseVis {
+        use crate::macros::UseVis;
+        if self.scope_stack.len() > self.mod_stack.len() || self.lazy_part {
+            return UseVis::Private;
+        }
+        match vis.kind() {
+            VisKind::Private | VisKind::SelfMod => UseVis::Private,
+            VisKind::Pub => UseVis::Pub,
+            VisKind::Crate => UseVis::Crate,
+            VisKind::Super => UseVis::Super,
+            VisKind::In(row) => {
+                let path = self.ast.row(row);
+                let mut segs = Vec::new();
+                if path.global() { segs.push(String::new()); }
+                for sg in self.ast.segs(path.segs) { segs.push(self.seg_text(sg)); }
+                if segs.len() >= 2 && segs[0].is_empty() && segs[1].starts_with("__relax_crate_") {
+                    segs.remove(0);
+                }
+                if segs.first().and_then(|s| s.strip_prefix("__relax_crate_")) == Some(self.krate.as_str()) {
+                    segs[0] = "crate".to_string();
+                }
+                match segs.as_slice() {
+                    [s] if s == "crate" => UseVis::Crate,
+                    [s] if s == "self" => UseVis::Private,
+                    [s] if s == "super" => UseVis::Super,
+                    _ => UseVis::In(segs),
+                }
+            }
+        }
+    }
+
     /// A `use` item's bindings for macro lookups in this parse (MacroScope::add_use).
-    fn record_use(&self, global: bool, tree: &UseTree) {
+    fn record_use(&self, global: bool, tree: &UseTree, vis: crate::macros::UseVis) {
         let Some(m) = self.macros.as_ref() else { return };
         let module = self.cur_module();
         let mut prefix: Vec<String> = Vec::new();
         if global {
             prefix.push(String::new());
         }
-        self.record_use_tree(m, &module, &mut prefix, tree);
+        self.record_use_tree(m, &module, &mut prefix, tree, &vis);
+    }
+
+    /// Whether the qualified macro path `path` reaches a built-in (MacroScope::reaches_builtin); with
+    /// no macro table, as the name says.
+    fn path_reaches_builtin(&self, path: &Path) -> bool {
+        let Some(m) = self.macros.as_ref() else { return true };
+        let mut full: Vec<String> = Vec::new();
+        if path.global() { full.push(String::new()); }
+        full.extend(self.ast.segs(path.segs).iter().map(|s| self.seg_text(s)));
+        // `::__relax_crate_x::m!` is `$crate::m!` of crate x
+        if full.len() >= 2 && full[0].is_empty() && full[1].starts_with("__relax_crate_") {
+            full.remove(0);
+        }
+        m.reaches_builtin(&self.krate, &self.cur_module(), &full)
+    }
+
+    pub(super) fn seg_bytes(&self, seg: PathSeg) -> &[u8] {
+        let name = self.ast.seg_name(seg);
+        self.bytes(name.lo, name.hi)
     }
 
     fn seg_text(&self, sg: &PathSeg) -> String {
-        match sg.kind() {
+        match self.ast.seg_kind(*sg) {
             SegKind::Crate => "crate".to_string(),
             SegKind::Super => "super".to_string(),
             SegKind::SelfValue => "self".to_string(),
-            _ => String::from_utf8_lossy(self.bytes(sg.name.lo, sg.name.hi)).trim_start_matches("r#").to_string(),
+            _ => String::from_utf8_lossy(self.seg_bytes(*sg)).trim_start_matches("r#").to_string(),
         }
     }
 
-    fn record_use_tree(&self, m: &crate::macros::MacroScope, module: &str, prefix: &mut Vec<String>, tree: &UseTree) {
+    fn record_use_tree(&self, m: &crate::macros::MacroScope, module: &str, prefix: &mut Vec<String>, tree: &UseTree, vis: &crate::macros::UseVis) {
         match tree {
             UseTree::Path(sg, rest) => {
                 let s = self.seg_text(sg);
                 if prefix.len() == 1 && prefix[0].is_empty() && s.starts_with("__relax_crate_") {
                     prefix[0] = s;
-                    self.record_use_tree(m, module, prefix, self.ast.use_tree(*rest));
+                    self.record_use_tree(m, module, prefix, self.ast.use_tree(*rest), vis);
                     prefix[0] = String::new();
                 } else {
                     prefix.push(s);
-                    self.record_use_tree(m, module, prefix, self.ast.use_tree(*rest));
+                    self.record_use_tree(m, module, prefix, self.ast.use_tree(*rest), vis);
                     prefix.pop();
                 }
             }
             UseTree::Name(sg, rename) => {
                 let name = self.seg_text(sg);
-                let bind = match rename {
+                let bind = match rename.get() {
                     Some(r) => String::from_utf8_lossy(self.bytes(r.lo, r.hi)).trim_start_matches("r#").to_string(),
                     None => name.clone(),
                 };
@@ -1336,18 +1561,34 @@ impl<'a> Parser<'a> {
                 }
                 let mut p = prefix.clone();
                 p.push(name);
-                m.add_use(module, bind, p);
+                m.add_use(module, bind, p, vis.clone());
             }
-            UseTree::Glob => m.add_glob_use(module, prefix.clone()),
+            UseTree::Glob => m.add_glob_use(module, prefix.clone(), vis.clone()),
             UseTree::Group(v) => {
                 for t in self.ast.list(*v) {
-                    self.record_use_tree(m, module, prefix, t);
+                    self.record_use_tree(m, module, prefix, t, vis);
                 }
             }
         }
     }
 
     /// The module the parser is in (`module_path!` form: the file's module and inline `mod`s).
+    /// Whether a macro path's module part names the crate root from the current module.
+    fn names_crate_root(&self, mpath: &[String]) -> bool {
+        let module = self.cur_module();
+        let mut depth = module.split("::").count() - 1;
+        for s in mpath {
+            match s.as_str() {
+                "" | "crate" => depth = 0,
+                "self" => {}
+                "super" => depth = depth.saturating_sub(1),
+                s if s.strip_prefix("__relax_crate_") == Some(self.krate.as_str()) => depth = 0,
+                _ => return false,
+            }
+        }
+        depth == 0
+    }
+
     pub fn cur_module(&self) -> String {
         let mut m = match &self.bctx {
             Some(c) => c.module_path.clone(),
@@ -1360,29 +1601,56 @@ impl<'a> Parser<'a> {
         m
     }
 
-    /// The `macro_rules!` macro a call path names, if any.
-    /// Is `name` mentioned in a `use` item of this file (a macro can be imported by path)?
-    fn name_imported(&self, name: &str) -> bool {
-        let nb = name.as_bytes();
+    /// Is `name` bound by an import in an enclosing item scope?
+    fn name_imported(&self, name: &str, at: usize) -> bool {
+        let module = self.cur_module();
+        if !self.may_import(name, &module, crate::macro_reg::Kind::Bang) { return false; }
+        let Some(scopes) = crate::builtins::scoped_imports(self, at) else { return false };
+        scopes.iter().any(|uses| uses.iter().any(|u| u.bind.as_deref() == Some(name))
+            || self.macros.as_ref().is_some_and(|m| m.proc_macro_import(&self.krate, &module, uses, name, crate::macro_reg::Kind::Bang).is_some()))
+    }
+
+    /// Can any `use` of this parser's tokens (the file and its expansions so far, active or
+    /// not) bind `name`, by name or through a glob that names a proc macro `name` of `kind`?
+    /// The imports in scope anywhere are a subset of these, so `false` is exact and spares the
+    /// scope walk (`builtins::scoped_imports`) of every macro call and attribute.
+    pub(crate) fn may_import(&self, name: &str, module: &str, kind: crate::macro_reg::Kind) -> bool {
+        let mut summary = self.import_summary.borrow_mut();
+        let s = &mut *summary;
         let n = self.toks.len();
-        let mut i = 0;
-        while i < n {
-            if self.toks.at(i).kind == T::KwUse {
-                i += 1;
-                while i < n && self.toks.at(i).kind != T::Semi {
-                    let t = self.toks.at(i);
-                    if matches!(t.kind, T::Ident | T::RawIdent) {
-                        let s = self.tok_text(t);
-                        if s.strip_prefix(b"r#").unwrap_or(s) == nb {
-                            return true;
-                        }
+        if s.scanned < n {
+            let mut uses = Vec::new();
+            let mut i = s.scanned;
+            while i < n {
+                if self.toks.at(i).kind == T::KwUse {
+                    if let Some(stop) = (i + 1..n).find(|&j| self.toks.at(j).kind == T::Semi) {
+                        let toks = self.toks.range(i + 1, stop);
+                        let text = |k: usize| String::from_utf8_lossy(self.tok_text(toks[k])).trim_start_matches("r#").to_string();
+                        crate::preload::use_tree(&text, &toks, 0, toks.len(), &[], module, &crate::macros::UseVis::Private, &mut uses);
+                        i = stop;
                     }
-                    i += 1;
+                }
+                i += 1;
+            }
+            s.scanned = n;
+            for u in uses {
+                match u.bind {
+                    Some(b) => { s.binds.insert(b); }
+                    None if !s.globs.contains(&u.path) => { s.globs.push(u.path); s.glob_hits.clear(); }
+                    None => {}
                 }
             }
-            i += 1;
         }
-        false
+        if s.binds.contains(name) { return true; }
+        if s.globs.is_empty() { return false; }
+        let key = (module.to_string(), name.to_string(), kind as u8);
+        if let Some(&hit) = s.glob_hits.get(&key) { return hit; }
+        let hit = self.macros.as_ref().is_some_and(|m| {
+            let globs: Vec<_> = s.globs.iter().map(|path| crate::macros::UseItem { module: module.to_string(), path: path.clone(), bind: None, vis: crate::macros::UseVis::Private }).collect();
+            m.proc_macro_import(&self.krate, module, &globs, name, kind).is_some()
+        });
+        s.glob_hits.insert(key, hit);
+        hit
     }
 
     /// rustc_resolve: the positions that take only non-macro attributes (struct-pattern fields,
@@ -1409,8 +1677,8 @@ impl<'a> Parser<'a> {
             [seg] if !path.global() => seg,
             _ => return false,
         };
-        if self.no_prelude == 0 || self.edition < 2018 || !crate::lexer::validation_enabled() || (seg.name.lo as usize) >= self.src.len()
-            || !STD_PRELUDE_MACROS.contains(&name) || self.name_imported(name) {
+        if self.no_prelude == 0 || self.edition < 2018 || (self.ast.seg_name(*seg).lo as usize) >= self.src.len()
+            || !STD_PRELUDE_MACROS.contains(&name) || self.name_imported(name, self.pos) {
             return false;
         }
         !m.table.defs.get(name).into_iter().flatten().chain(m.local.iter()).any(|x| x.name == name && x.builtin == 0 && !matches!(x.krate.as_str(), "std" | "core" | "alloc"))
@@ -1428,23 +1696,67 @@ impl<'a> Parser<'a> {
         let Some(last) = segs.last() else { return false };
         let ok_path = match segs.len() {
             1 => !path.global(),
-            2 => matches!(self.bytes(segs[0].name.lo, segs[0].name.hi), b"std" | b"core" | b"alloc" | b"smallvec"),
+            2 => matches!(self.seg_bytes(segs[0]), b"std" | b"core" | b"alloc" | b"smallvec"),
             _ => false,
         };
-        let name = String::from_utf8_lossy(self.bytes(last.name.lo, last.name.hi)).trim_start_matches("r#").to_string();
+        let name = String::from_utf8_lossy(self.seg_bytes(*last)).trim_start_matches("r#").to_string();
         ok_path && EXPR_MACROS.contains(&name.as_str()) && self.rules_macro(path).map_or(true, |d| d.builtin != 0)
-            && !self.name_imported(&name)
+            && !self.name_imported(&name, self.pos)
+    }
+
+    /// Where each unbraced arm (`pred => expr,`) of the `cfg_select!` in tokens `[lo, hi)` ends. rustc
+    /// parses the arm as an expression (cfg_select.rs `parse_token_tree`), so a comma inside it (generic
+    /// arguments, closure parameters) does not end the arm. An arm that does not parse is left out: the
+    /// expansion then reads it up to its first comma and the parse of that reports the error.
+    fn cfg_select_arm_ends(&mut self, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut i = lo;
+        while i < hi {
+            while i < hi && self.toks.at(i).kind != T::FatArrow { i += 1; }
+            i += 1;
+            if i >= hi { break; }
+            if self.toks.at(i).kind == T::OpenBrace {
+                match self.tok_close_of(i, hi) {
+                    Some(c) => i = c + 1,
+                    None => break,
+                }
+            } else {
+                // a look ahead: the measuring parse leaves nothing behind (its AST nodes, the items
+                // and scopes a macro call in the arm would add, the `>>` it splits)
+                let at = i;
+                let (ok, end) = self.look_ahead(|p| {
+                    p.pos = at;
+                    let ok = p.parse_stripped(|p| p.expr().map(|_| ())).is_ok();
+                    (ok, p.pos)
+                });
+                if !ok || end <= i || end > hi { break; }
+                out.push((i, end));
+                i = end;
+            }
+            if i < hi && self.toks.at(i).kind == T::Comma { i += 1; }
+        }
+        out
     }
 
     /// The arms of a `cfg_select!` that were not chosen are parsed as the chosen one is (rustc cfg_select.rs):
-    /// their syntax errors are reported. `how`: 0 an expression, 1 statements, 2 items.
+    /// their syntax errors are reported. `how`: 0 an expression, 1 statements, 2 items. An arm
+    /// written without braces (`pred => expr,`) is one expression, ended by its comma or the call's
+    /// end wherever the call stands (rustc parses it with `parse_expr` before it knows the position;
+    /// parsed as statements it ran into the comma: relax issue 121); anything after it is an error.
     fn parse_cfg_select_rest(&mut self, rest: Vec<(usize, usize)>, how: u8) -> PResult<()> {
-        if rest.is_empty() || !crate::lexer::validation_enabled() || self.cfg_out > 0 { return Ok(()); }
+        if rest.is_empty() || self.cfg_out > 0 { return Ok(()); }
         for (lo, hi) in rest {
             let save = self.pos;
+            let unbraced = lo > 0 && self.toks.at(lo - 1).kind == T::FatArrow;
             self.pos = lo;
             let r = self.parse_stripped(|p| {
                 match how {
+                    _ if unbraced => {
+                        if lo < hi {
+                            p.expr()?;
+                            if p.pos < hi { return p.err("expected `,` after a `cfg_select!` arm's expression"); }
+                        }
+                    }
                     0 => { p.expr()?; }
                     1 => { let mut v = Vec::new(); while p.pos < hi { p.block_stmts_step(&mut v)?; } }
                     _ => { p.items_until(T::CloseBrace)?; }
@@ -1464,15 +1776,41 @@ impl<'a> Parser<'a> {
         id
     }
 
-    /// rustc legacy scope: is the written `macro_rules!` `d` of this file in scope at the cursor
+    /// rustc legacy scope: is the written `macro_rules!` `d` in scope at the cursor
     /// (its enclosing block / module without `#[macro_use]` still open)? Anything not known to be
     /// out of scope counts as in scope.
-    fn rules_in_textual_scope(&self, d: &crate::macros::MacroDef, at: u32) -> bool {
-        if d.builtin != 0 || d.exported || (d.def_pos as usize) >= self.src.len() || !self.bctx.as_ref().is_some_and(|c| c.path == d.def_file) {
+    fn rules_in_textual_scope(&self, d: &crate::macros::MacroDef, mut at: u32) -> bool {
+        if d.builtin != 0 || d.exported { return true; }
+        if self.bctx.as_ref().is_some_and(|c| c.path != d.def_file) {
+            // A macro handed out of a file module enters the parent only after
+            // its `mod` declaration. Definition offsets belong to the child;
+            // use the module boundaries and this call's authored position.
+            let mut invocation = at;
+            while invocation as usize >= self.src.len() {
+                let Some(call) = region_of(self.exp_map.view(), invocation).filter(|&call| call < invocation) else { break; };
+                invocation = call;
+            }
+            return self.macros.as_ref().and_then(|m| m.table.crates.get(&self.krate))
+                .map_or(true, |c| c.in_textual_scope(d, &self.cur_module(),
+                    ((invocation as usize) < self.src.len()).then_some(invocation)));
+        }
+        // Expansion text is appended after the source, not after every written
+        // definition in lexical scope. Compare a written definition against the
+        // expansion's invocation (following nested expansions), otherwise a later
+        // block-local macro can capture an earlier expanded call of the same name.
+        // Definitions made by expansions retain their synthetic ordering below.
+        if (d.def_pos as usize) < self.src.len() {
+            while at as usize >= self.src.len() {
+                let Some(call) = region_of(self.exp_map.view(), at).filter(|&call| call < at) else { break; };
+                at = call;
+            }
+        }
+        let pos = if (at as usize) < self.src.len() { d.scope_pos.unwrap_or(d.def_pos) } else { d.def_pos };
+        if (pos as usize) >= self.src.len() || !self.bctx.as_ref().is_some_and(|c| c.path == d.def_file) {
             return true;
         }
         // defined further down: not in scope yet
-        if d.def_pos > at {
+        if pos > at {
             return false;
         }
         match self.rule_scopes.iter().rev().find(|r| r.0 == d.def_pos) {
@@ -1483,13 +1821,13 @@ impl<'a> Parser<'a> {
 
     fn rules_macro(&self, path: &Path) -> Option<crate::macros::MacroRef> {
         let r = self.rules_macro_inner(path);
-        // MAKEPAD_RUN_TRACE=macnone:<name>: every unresolved call of a macro whose name contains <name>
+        // RELAX_TRACE=macnone:<name>: every unresolved call of a macro whose name contains <name>
         if r.is_none() {
             if let Some(want) = crate::preload::relax_trace().and_then(|t| t.split(',').find_map(|x| x.strip_prefix("macnone:"))) {
                 if let Some(seg) = self.ast.segs(path.segs).last() {
-                    let name = String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)).to_string();
+                    let name = String::from_utf8_lossy(self.seg_bytes(*seg)).to_string();
                     if name.contains(want) {
-                        let segs: Vec<String> = self.ast.segs(path.segs).iter().map(|s| String::from_utf8_lossy(self.bytes(s.name.lo, s.name.hi)).to_string()).collect();
+                        let segs: Vec<String> = self.ast.segs(path.segs).iter().map(|s| String::from_utf8_lossy(self.seg_bytes(*s)).to_string()).collect();
                         let externs = self.macros.as_ref().and_then(|m| m.table.crates.get(&self.krate).map(|c| c.externs.iter().filter(|(k, _)| k.contains("futures")).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>()));
                         eprintln!("macnone {}! path {:?} global {} crate {} lazy_part {} macros {} in_world {} builder {} externs {:?} bang(futures_util) {:?}", name, segs, path.global(), self.krate, self.lazy_part, self.macros.is_some(),
                             crate::macro_reg::in_world(), crate::macro_reg::world_builder(), externs, crate::macro_reg::bang_index_for("futures_util", &name));
@@ -1502,10 +1840,10 @@ impl<'a> Parser<'a> {
 
     fn rules_macro_inner(&self, path: &Path) -> Option<crate::macros::MacroRef> {
         let m = self.macros.as_ref()?;
-        let seg = self.ast.segs(path.segs).last()?;
-        let name = String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)).trim_start_matches("r#").to_string();
-        if path.segs.len() == 1 && !path.global() && (seg.name.lo as usize) < self.src.len() {
-            if let Some(c) = self.bctx.as_ref() { crate::macros::uses::plain_macro_call(&c.path, seg.name.lo, &name); }
+        let seg = self.ast.seg_name(*self.ast.segs(path.segs).last()?);
+        let name = String::from_utf8_lossy(self.bytes(seg.lo, seg.hi)).trim_start_matches("r#").to_string();
+        if path.segs.len() == 1 && !path.global() && (seg.lo as usize) < self.src.len() {
+            if let Some(c) = self.bctx.as_ref() { crate::macros::uses::plain_macro_call(&c.path, seg.lo, &name); }
         }
         // a skipped body calls only built-ins (body_outline checked each call where it was)
         if self.lazy_part {
@@ -1522,11 +1860,11 @@ impl<'a> Parser<'a> {
             mpath.push(String::new());
         }
         for f in &self.ast.segs(path.segs)[..path.segs.len() - 1] {
-            mpath.push(match f.kind() {
+            mpath.push(match self.ast.seg_kind(*f) {
                 SegKind::Crate => "crate".to_string(),
                 SegKind::Super => "super".to_string(),
                 SegKind::SelfValue => "self".to_string(),
-                _ => String::from_utf8_lossy(self.bytes(f.name.lo, f.name.hi)).trim_start_matches("r#").to_string(),
+                _ => String::from_utf8_lossy(self.seg_bytes(*f)).trim_start_matches("r#").to_string(),
             });
         }
         // `::__relax_crate_x::m!` is `$crate::m!` of crate x
@@ -1540,54 +1878,104 @@ impl<'a> Parser<'a> {
             return None;
         }
         let mut r = m.lookup(&name, &self.krate, &mpath, &module);
+        // A macro imported from another module keeps its path-based binding after
+        // that module's textual scope closes. Only textual candidates participate
+        // in the block-scope fallback below.
+        let textual = |d: &crate::macros::MacroDef| m.table.crates.get(&self.krate)
+            .map_or(true, |c| c.in_textual_scope(d, &module, None));
         // rustc legacy scope: a plain-name call sees the innermost macro_rules! of the name whose block or
         // module is still open; the lookup returns the latest definition, which may be one a closed block
         // (or a later definition) shadowed it with
-        if qual.is_none() && !path.global() && r.as_ref().is_some_and(|d| d.krate == self.krate && !self.rules_in_textual_scope(d, seg.name.lo)) {
+        if qual.is_none() && !path.global() && r.as_ref().is_some_and(|d| d.krate == self.krate && textual(d) && !self.rules_in_textual_scope(d, seg.lo)) {
             let all = m.table.defs.get(&name).into_iter().flatten().chain(m.local.iter());
-            let seen: Vec<_> = all.filter(|x| x.name == name && x.krate == self.krate).collect();
-            if let Some(x) = seen.iter().rev().find(|x| self.rules_in_textual_scope(x, seg.name.lo)) {
-                r = Some((*x).clone());
-            }
+            let seen: Vec<_> = all.filter(|x| x.name == name && x.krate == self.krate && textual(x)).collect();
+            r = seen.iter().rev().find(|x| self.rules_in_textual_scope(x, seg.lo)).map(|x| (*x).clone())
+                .or_else(|| m.lookup_after_textual(&name, &self.krate, &module));
         }
         // textual scope (`macro_rules!` is visible only after its definition): a plain-name call of a
         // macro this file defines further down is not in scope (check only; the call must be written
         // code, not an expansion)
         let out_of_scope = r.as_ref().is_some_and(|d| {
-            let written = qual.is_none() && d.builtin == 0 && !d.exported && crate::lexer::validation_enabled() && (seg.name.lo as usize) < self.src.len();
+            let written = qual.is_none() && d.builtin == 0 && !d.exported && textual(d) && (seg.lo as usize) < self.src.len();
             // defined further down in this file (textual scope: only after its definition)
-            let later = written && self.bctx.as_ref().is_some_and(|c| c.path == d.def_file) && seg.name.lo < d.def_pos && (d.def_pos as usize) < self.src.len();
+            let pos = d.scope_pos.unwrap_or(d.def_pos);
+            let later = written && self.bctx.as_ref().is_some_and(|c| c.path == d.def_file) && seg.lo < pos && (pos as usize) < self.src.len();
             // its block or module closed (rustc legacy scope) and no other one of the name is in scope
-            let closed = written && !self.rules_in_textual_scope(d, seg.name.lo)
-                && !m.table.defs.get(&name).into_iter().flatten().chain(m.local.iter()).any(|x| x.name == name && self.rules_in_textual_scope(x, seg.name.lo));
-            (later || closed) && !self.name_imported(&name)
+            let closed = written && !self.rules_in_textual_scope(d, seg.lo)
+                && !m.table.defs.get(&name).into_iter().flatten().chain(m.local.iter()).any(|x| x.name == name && textual(x) && self.rules_in_textual_scope(x, seg.lo));
+            (later || closed) && !self.name_imported(&name, self.pos)
         });
         if out_of_scope {
             r = None;
+        }
+        // Parser-local definitions are preferred by the position-free lookup.
+        // A later file module can nevertheless shadow one of them. Compare only
+        // its known textual bindings here; keep same-file/generated precedence
+        // and qualified or imported bindings on their existing paths.
+        if qual.is_none() && !path.global() {
+            if let (Some(selected), Some(context), Some(modules)) =
+                (r.as_ref(), self.bctx.as_ref(), m.table.crates.get(&self.krate))
+            {
+                if selected.name == name && selected.krate == self.krate && textual(selected) && self.rules_in_textual_scope(selected, seg.lo) {
+                    let mut best = selected.clone();
+                    let mut key = None;
+                    for candidate in m.table.defs.get(&name).into_iter().flatten().chain(m.local.iter()).rev() {
+                        if candidate.name != name || candidate.krate != self.krate || candidate.def_file == context.path
+                            || !textual(candidate) || !self.rules_in_textual_scope(candidate, seg.lo) { continue; }
+                        if let Some(next) = modules.textual_binding_key(candidate, &module) {
+                            // Allocate position chains only for an actual foreign
+                            // comparison. An unknown selected binding keeps precedence.
+                            if key.is_none() { key = modules.textual_binding_key(&best, &module); }
+                            let Some(previous) = key.as_ref() else { break; };
+                            if next > *previous { key = Some(next); best = candidate.clone(); }
+                        }
+                    }
+                    r = Some(best);
+                }
+            }
         }
         // a module-relative path (`crate::m!`, `self::m!`, `::k::m!`) to this crate's `#[macro_export]` macro:
         // a macro-expanded one is the lint macro_expanded_macro_exports_accessed_by_absolute_paths (lint_early)
         if qual.is_some() || path.global() {
             if let (Some(d), Some(c)) = (r.as_ref(), self.bctx.as_ref()) {
-                if d.builtin == 0 && d.exported && d.krate == self.krate {
-                    crate::macros::uses::abs_path_macro_call(&c.path, seg.name.lo, d);
+                // (rustc: the binding found in the module is the macro's own, in the crate root; a path
+                // through an import of it finds the import)
+                if d.builtin == 0 && d.exported && d.krate == self.krate && d.name == name && self.names_crate_root(&mpath) {
+                    crate::macros::uses::abs_path_macro_call(&c.path, seg.lo, d);
                 }
             }
         }
         // Relax's built-in macros (builtins.rs) when no macro_rules! of that name is visible
+        let mut full_path = mpath.clone();
+        full_path.push(name.clone());
+        let qualified = qual.is_some() || path.global();
         let prelude_shadowed = STD_PRELUDE_MACROS.contains(&name.as_str())
-            && (matches!(qual.as_deref(), Some("std" | "core" | "alloc"))
-                || (qual.is_none() && !path.global() && self.no_prelude == 0 && !self.name_imported(&name)));
+            && (m.builtin_macro(&self.krate, &module, &full_path).is_some()
+                || (!qualified && self.no_prelude == 0 && !self.name_imported(&name, self.pos)));
         let bdef = if prelude_shadowed {
             crate::builtins::builtin_macro_def(&name)
+        } else if qualified && crate::builtins::builtin_macro_def(&name).is_some() {
+            m.reaches_builtin(&self.krate, &module, &full_path)
+                .then(|| crate::builtins::builtin_macro_def(&name))
+                .flatten()
         } else {
             let scope_krate = qual.as_deref()
                 .filter(|&q| !matches!(q, "crate" | "self" | "super" | "std" | "core" | "alloc"))
                 .and_then(|q| m.table.crates.get(&self.krate).and_then(|c| c.externs.get(q)).map(|s| s.as_str()).or(Some(q)))
                 .unwrap_or(&self.krate);
-            crate::builtins::macro_def_for(scope_krate, &name)
+            // A path names a proc macro through the imports it crosses, a rename among them
+            // (rustc resolves a macro path as any other): `time::serde::format_description!` is
+            // `pub use time_macros::serde_format_description as format_description;`, not the
+            // `format_description` time_macros also has ("unexpected token: ,"). A path the
+            // imports do not lead through keeps the macro of that name the crate can see. (Only
+            // for a call no macro_rules! answered: the walk is per call.)
+            let renamed = (r.is_none() && qual.is_some() && crate::builtins::builtin_macro_def(&name).is_none())
+                .then(|| m.proc_macro_path(&self.krate, &module, &full_path, crate::macro_reg::Kind::Bang, &mut Default::default())).flatten()
+                .filter(|entry| entry.fname != name)
+                .and_then(|entry| crate::builtins::hosted_macro_def(&entry));
+            renamed.or_else(|| crate::builtins::macro_def_for(scope_krate, &name))
         };
-        // MAKEPAD_RUN_TRACE=macmiss: a qualified macro path that resolves to nothing (the call stays
+        // RELAX_TRACE=macmiss: a qualified macro path that resolves to nothing (the call stays
         // unexpanded and its body's check reports it as not supported)
         if r.is_none() && bdef.is_none() && qual.is_some() && crate::preload::relax_trace().is_some_and(|t| t.split(',').any(|x| x == "macmiss")) {
             eprintln!("macmiss {}! in crate {} module {:?} path {:?} lazy_part {} externs {:?}", name, self.krate, module, mpath, self.lazy_part,
@@ -1599,6 +1987,28 @@ impl<'a> Parser<'a> {
                 // a macro this crate imported under another name (`use std::{eprintln as log_error}`)
                 let own = matches!(qual.as_deref(), None | Some("crate") | Some("self") | Some("super")) || qual.as_deref() == Some(self.krate.as_str());
                 let (q, target) = if own { m.table.alias(&self.krate, &name)?.clone() } else { return None };
+                // the aliases are the crate's, from every module's imports: the import must be one
+                // the calling module sees in the module the path names (its own for a plain
+                // name). A macro the crate root re-exports is not in scope in a module that does
+                // not import it: rustc says "cannot find macro" there.
+                if !m.import_binds(&self.krate, &module, &mpath, &name) {
+                    // RELAX_TRACE=macscope: each call the crate's import of the name does not reach
+                    if (seg.lo as usize) < self.src.len() && crate::preload::relax_trace().is_some_and(|t| t.split(',').any(|x| x == "macscope")) {
+                        let line = self.src[..seg.lo as usize].iter().filter(|&&b| b == b'\n').count() + 1;
+                        eprintln!("macscope {}:{}: {}! in module {} of crate {}: its import is not in scope here", self.bctx.as_ref().map_or("?", |c| c.path.as_str()), line, name, module, self.krate);
+                    }
+                    // A path names its module: the import there may be one an expansion of a file
+                    // the load has not read yet writes (`crate::made::inner::seven!()` before
+                    // `made`'s `pub(crate) use seven_inner as seven;`). That call is a lookup that
+                    // found nothing, left for the load's parse with the crate outline, as
+                    // `made::inner::seven!()` is; a plain name's scope is the module's own.
+                    // A prelude macro's name the crate imports in another module (`use
+                    // input::ime_config as cfg;`, a module in its own namespace) is still the
+                    // prelude's macro here, as rustc resolves it: no miss for it.
+                    let prelude = self.no_prelude == 0 && STD_PRELUDE_MACROS.contains(&name.as_str());
+                    if qual.is_none() && !path.global() && !prelude { self.macro_scope_miss.set(seg.lo); }
+                    return None;
+                }
                 let q2 = match q.as_str() {
                     "std" | "core" | "alloc" | "" => None,
                     "crate" | "self" | "super" => Some("crate"),
@@ -1651,9 +2061,35 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn strip_synth_paren_wrap(&self, mut toks: TokRange) -> TokRange {
+        while toks.hi >= toks.lo + 2
+            && self.toks.kind_at(toks.lo as usize) == T::OpenParen
+            && self.toks.kind_at(toks.hi as usize - 1) == T::CloseParen
+            && self.synth_parens.contains(&{ self.toks.at(toks.lo as usize).lo })
+        {
+            let mut depth = 0i32;
+            let mut wraps_all = true;
+            for i in toks.lo as usize..toks.hi as usize - 1 {
+                match self.toks.kind_at(i) {
+                    T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+                    T::CloseParen | T::CloseBracket | T::CloseBrace => {
+                        depth -= 1;
+                        if depth == 0 { wraps_all = false; break; }
+                    }
+                    _ => {}
+                }
+            }
+            if !wraps_all || depth != 1 { break; }
+            toks.lo += 1;
+            toks.hi -= 1;
+        }
+        toks
+    }
+
     /// rustc_builtin_macros util.rs: get_exprs_from_tts / expr_to_spanned_string fully expand
     /// each expression before inspecting its literal. stringify! keeps its input unexpanded.
     fn eager_macro_arg(&mut self, toks: TokRange) -> PResult<TokRange> {
+        let toks = self.strip_synth_paren_wrap(toks);
         let save = self.pos;
         self.pos = toks.lo as usize;
         let r = (|| {
@@ -1666,7 +2102,7 @@ impl<'a> Parser<'a> {
             let def = self.rules_macro(&path).or_else(|| {
                 if self.macros.is_some() { return None; }
                 let seg = self.ast.segs(path.segs).last()?;
-                crate::builtins::builtin_macro_def(&String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)))
+                crate::builtins::builtin_macro_def(&String::from_utf8_lossy(self.seg_bytes(*seg)))
             });
             let Some(def) = def else { return Ok(toks); };
             let save_expr = self.include_as_expr;
@@ -1727,6 +2163,13 @@ impl<'a> Parser<'a> {
     }
 
     /// Expands a call: appends the expansion's tokens (ending in Eof) and returns their start.
+    /// The position bits of a late input read now (sip LATE_HOLE, LATE_ITEMS; none: interface).
+    /// `literal`: the read becomes a literal (include_str!, include_bytes!, env!), which defines no
+    /// item; an `include!` in a hole body could (an impl other crates see), so it is no hole read.
+    pub(crate) fn late_flags(&self, literal: bool) -> u8 {
+        if self.hole_body && literal { crate::sip::LATE_HOLE } else if self.item_macro { crate::sip::LATE_ITEMS } else { 0 }
+    }
+
     fn expand_call(&mut self, def: &crate::macros::MacroDef, toks: TokRange, call_lo: u32) -> PResult<usize> {
         self.expand_call_inner(def, toks, call_lo)
     }
@@ -1765,6 +2208,10 @@ impl<'a> Parser<'a> {
         if def.builtin != 0 {
             // built-in / hosted proc macro: tokens (its output is not re-lexed)
             let b = def.builtin;
+            if b < crate::builtins::HOSTED && crate::builtins::from_id(b) == B::CfgSelect {
+                let ends = self.cfg_select_arm_ends(toks.lo as usize, toks.hi as usize);
+                *self.cfg_select_ends.borrow_mut() = ends;
+            }
             let x = match crate::preload::timed_named(4, &def.name, || crate::builtins::expand(self, b, toks.lo as usize, toks.hi as usize, call_lo, call_hi)) {
                 Ok(x) => x,
                 // the error stays at the call (`compile_error!`): an expression's with the fn
@@ -1774,7 +2221,7 @@ impl<'a> Parser<'a> {
                     crate::builtins::Expansion::from_buf(crate::tokbuf::TokBuf::compile_error(self.edition, &format!("`{}!`: {}", def.name, m), !semi.is_empty()))
                 }
             };
-            // MAKEPAD_RUN_TRACE=expand:<macro name> prints expansions (debugger-free macro debugging)
+            // RELAX_TRACE=expand:<macro name> prints expansions (debugger-free macro debugging)
             if trace {
                 eprintln!("expand {}! => {}", def.name, x.text);
             }
@@ -1785,14 +2232,21 @@ impl<'a> Parser<'a> {
         }
         let _profile = crate::load_profile::span(self.session.runtime.profile, "macro-rules-output", &def.name);
         let key = crate::parse_work::rules_key(self, def, call_lo, self.toks.at(toks.hi as usize).hi);
-        let (text, rtoks, origins, bodies, groups) = if let Some(x) = crate::parse_work::get_rules(&key).filter(|_| !crate::macros::uses::recording()) { x } else {
+        let (text, rtoks, origins, bodies, groups, metas) = if let Some(x) = crate::parse_work::get_rules(&key).filter(|_| !crate::macros::uses::recording()) { x } else {
             if crate::macros::uses::recording() { crate::macros::uses::synth_clear(); }
-            let x = crate::preload::timed_named(2, &def.name, || self.expand_rules(def, toks.lo as usize, toks.hi as usize)).map_err(|m| PErr { pos: call_lo, msg: m })?;
+            let x = crate::preload::timed_named(2, &def.name, || self.expand_rules(def, toks.lo as usize, toks.hi as usize)).map_err(|e| {
+                if trace {
+                    eprintln!("expand {}! failed in {} using {}:{} module {}: {}", def.name, self.cur_module(), def.def_file, def.def_pos, def.def_mod, e.msg);
+                    eprintln!("expand input: {}", self.toks.range(toks.lo as usize, toks.hi as usize).iter().map(|t| String::from_utf8_lossy(self.tok_text(*t)).into_owned()).collect::<Vec<_>>().join(" "));
+                }
+                // at the input token no arm matched (rustc failed_to_match_macro), else the call
+                PErr { pos: e.at.unwrap_or(call_lo), msg: e.msg }
+            })?;
             crate::parse_work::put_rules(key, &x);
             x
         };
         if trace {
-            // MAKEPAD_RUN_TRACE=expand:<macro name>: the expansion, where it was called, at what depth and
+            // RELAX_TRACE=expand:<macro name>: the expansion, where it was called, at what depth and
             // on which thread; `bt` among the trace words adds a backtrace (which pass expands it)
             let thr = std::thread::current();
             eprintln!("expand {}! @{} base={} depth={} thr={} => {}", def.name, call_lo, self.src.len() + self.ext.len(), self.exp_depth, thr.name().unwrap_or("?"), text);
@@ -1805,13 +2259,24 @@ impl<'a> Parser<'a> {
         let base = (self.src.len() + self.ext.len()) as u32;
         if crate::macros::uses::recording() {
             let offs = crate::macros::uses::synth_take();
-            for &off in &offs { self.synth_parens.insert(base + off); }
+            for &off in &offs {
+                self.synth_parens.insert(base + off);
+                self.fwd_starts.insert(base + off);
+            }
             crate::macros::uses::synth_flush(self.bctx.as_ref().map_or("", |c| c.path.as_str()), base, offs);
         }
         for (off, o, n) in origins {
             self.tok_origin.push((base + off, o, n));
         }
         for (a, b) in groups {
+            if b & crate::macros::EMPTY_VIS != 0 {
+                *self.empty_vis.entry(base + a).or_insert(0) += 1;
+                continue;
+            }
+            const FORWARDED: u32 = crate::macros::TY_FRAG | crate::macros::PATH_FRAG | crate::macros::BLOCK_FRAG | crate::macros::STMT_FRAG | crate::macros::WRAP_PAREN;
+            if b & FORWARDED != 0 {
+                self.fwd_starts.insert(base + a);
+            }
             // Nested groups with the same start are emitted inner first; keep the outer kind.
             if b & crate::macros::TY_FRAG != 0 {
                 self.ty_frags.insert(base + a);
@@ -1821,10 +2286,12 @@ impl<'a> Parser<'a> {
                 self.path_frags.insert(base + a);
                 self.ty_frags.remove(&(base + a));
             }
-            if b & crate::macros::BLOCK_FRAG != 0 && crate::lexer::validation_enabled() {
+            if b & crate::macros::BLOCK_FRAG != 0 {
                 self.block_frags.insert(base + a);
             }
-            if b & (crate::macros::EXPR_FRAG | crate::macros::LIT_FRAG) != 0 && crate::lexer::validation_enabled() {
+            if b & crate::macros::STMT_FRAG == crate::macros::STMT_FRAG {
+                self.stmt_frags.insert(base + a);
+            } else if b & (crate::macros::EXPR_FRAG | crate::macros::LIT_FRAG) != 0 {
                 self.meta_frags.insert(base + a, if b & crate::macros::EXPR_FRAG != 0 { "expr" } else { "literal" });
             }
             if b & crate::macros::WRAP_PAREN != 0 {
@@ -1837,12 +2304,20 @@ impl<'a> Parser<'a> {
         let here = self.bctx.as_ref().map(|c| c.path.as_str()).unwrap_or("");
         let same_file = !def.def_file.is_empty() && def.def_file == here;
         let def_pos = if same_file { def.def_pos } else { u32::MAX };
-        self.rules_exp.push((base, base + text.len() as u32, def_pos));
+        // the definition's edition (rustc ExpnData::edition); a built-in has none of its own
+        let edition = if def.edition == 0 { self.edition } else { def.edition };
+        self.rules_exp.push((base, base + text.len() as u32, def_pos, edition));
+        if def.builtin == 0 && !def.krate.is_empty() && def.krate != self.krate {
+            self.foreign_rules.push((base, base + text.len() as u32, def.krate.clone()));
+        }
         // a body token's position in the definition (same file only): its own context is the
         // parent of the expansion's mark (macros defined by macros)
         if same_file {
             for (off, bp, n) in bodies {
                 self.body_origin.push((base + off, bp, n));
+            }
+            for (off, var, n) in metas {
+                self.meta_origin.push((base + off, var, n));
             }
         }
         if verify_tokens() {
@@ -1876,7 +2351,7 @@ impl<'a> Parser<'a> {
 
     /// Parses an expansion that starts at token `start`; it must consume it all.
     fn in_expansion<X>(&mut self, start: usize, f: impl FnOnce(&mut Self) -> PResult<X>) -> PResult<X> {
-        let rules = self.session.runtime.profile && self.rules_exp.last().map_or(false, |(lo, hi, _)| lo <= self.toks.at(start).lo && self.toks.at(start).lo < hi);
+        let rules = self.session.runtime.profile && self.rules_exp.last().map_or(false, |(lo, hi, _, _)| lo <= self.toks.at(start).lo && self.toks.at(start).lo < hi);
         let _profile = crate::load_profile::span(rules, "macro-rules-parse", self.bctx.as_ref().map_or("", |c| c.path.as_str()));
         let save = self.pos;
         self.pos = start;
@@ -1921,37 +2396,33 @@ impl<'a> Parser<'a> {
         }
         let trailing = delim != b'{' && (self.kind() == T::CloseBrace || (self.kind() == T::Eof && !self.expansion_semi));
         // rustc_parse `parse_stmt_mac`: a call ending its block without `;` is an expression statement,
-        // expanded as one expression (an `Eof` after it is the end of an enclosing expansion: a statement)
-        let tail_expr = delim != b'{' && self.kind() == T::CloseBrace && def.builtin == 0 && crate::lexer::validation_enabled() && (lo as usize) < self.src.len();
+        // expanded as one expression (an `Eof` after it is the end of an enclosing expansion: a statement),
+        // in a run as in a check: the block's value is the expression's
+        let tail_expr = delim != b'{' && self.kind() == T::CloseBrace && def.builtin == 0 && (lo as usize) < self.src.len();
         let had_semi = self.eat(T::Semi);
         self.include_as_expr = as_expr;
+        self.item_macro = !as_expr;
         self.cfg_select_rest.borrow_mut().clear();
         let start = self.expand_call(&def, toks, lo);
         self.include_as_expr = false;
+        self.item_macro = false;
         let start = start?;
         let rest = std::mem::take(&mut *self.cfg_select_rest.borrow_mut());
         let include = def.builtin < crate::builtins::HOSTED && crate::builtins::from_id(def.builtin) == crate::builtins::Builtin::Include;
         if trailing && def.builtin == 0 && crate::macros::uses::recording() {
             // a macro call ending a block is an expression (rustc_expand flat_map_stmt
             // `is_trailing_mac`): its expansion's `;` after the one expression is linted
-            let save = self.pos;
-            self.pos = start;
             // the shape of the expansion only, without expanding the calls in it (rustc's
             // is_trailing_mac parse does not either): with macros on, every nested call of the
             // expansion was expanded here and again by the statement parse below, 3^depth
             // expansions for statement macros nested through blocks (nom's alt_trait_inner! /
             // succ! chains of depth 21 took every byte of memory under `makepad check`)
             let macros = self.macros.take();
-            let undo = self.tok_undo.len();
-            let one_expr = self.outer_attrs().is_ok() && self.expr().is_ok() && self.kind() == T::Semi && self.nth(1) == T::Eof;
+            let (one_expr, semi) = self.look_ahead(|p| {
+                p.pos = start;
+                (p.outer_attrs().is_ok() && p.expr().is_ok() && p.kind() == T::Semi && p.nth(1) == T::Eof, p.lo())
+            });
             self.macros = macros;
-            let semi = self.lo();
-            self.pos = save;
-            // the `>>` / `>=` this look-ahead split are whole again for the real parse below
-            while self.tok_undo.len() > undo {
-                let (k, t) = self.tok_undo.pop().unwrap();
-                self.toks.edit(k as usize, |x| *x = t);
-            }
             if one_expr {
                 let file = self.bctx.as_ref().map_or("", |c| c.path.as_str()).to_string();
                 crate::macros::uses::trailing_semi(&file, semi, lo, &def.def_file);
@@ -1963,6 +2434,86 @@ impl<'a> Parser<'a> {
         let r = r?;
         self.parse_cfg_select_rest(rest, if as_expr { 1 } else { 2 })?;
         Ok(Some(r))
+    }
+
+    /// A parse that leaves no trace (a lint's look at a construct's shape): the cursor, the
+    /// tokens it split, the tree and the parser's stacks, lists and flags are as they were
+    /// before it, whatever it parsed or wherever it failed. The tree above all: what a look
+    /// parsed stayed in the arenas, so a load that records lints (`makepad check` / `test`)
+    /// numbered every later node of the file differently from a run's (a trailing macro call's
+    /// expansion parsed twice: 707 exprs against 356 for std's io/error/repr_bitpacked.rs), with
+    /// a second copy of every item the expansion holds. It runs on this parser, not a scratch
+    /// one: it reads the token array as split so far, the fragment and interpolation tables
+    /// keyed by token index, the edition and origin tables and the file's cfg context. A test
+    /// build compares the whole parser (Parser::trace) before and after each look.
+    fn look_ahead<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        #[cfg(test)]
+        let before = self.trace();
+        let (pos, undo, mark) = (self.pos, self.tok_undo.len(), self.ast.mark());
+        let lens = (self.item_start.len(), self.lazy_mods.len(), self.mod_stack.len(), self.scope_stack.len(), self.rule_scopes.len(), self.extra_items.len(), self.extra_assoc_items.len(), self.pending_shape.len());
+        let flags = (self.next_scope, self.no_prelude, self.in_assoc, self.in_trait, self.stmt_ctx, self.range_dots, self.include_as_expr, self.foreign_abi, self.cfg_out, self.expansion_semi, self.exp_depth, self.list_elem_at, self.expn_attrs_ungated, self.closure_inherit);
+        let (pending_inner, cfg_select_rest, cfg_select_ends) = (self.pending_inner.clone(), self.cfg_select_rest.borrow().clone(), self.cfg_select_ends.borrow().clone());
+        let macro_scope_miss = self.macro_scope_miss.get();
+        let lit_errs = (!self.lit_errs.is_empty()).then(|| self.lit_errs.clone());
+        let r = f(self);
+        if let Some(v) = lit_errs { self.lit_errs = v; }
+        self.pos = pos;
+        // the `>>` / `>=` it split are whole again
+        while self.tok_undo.len() > undo {
+            let (k, t) = self.tok_undo.pop().unwrap();
+            self.toks.edit(k as usize, |x| *x = t);
+        }
+        self.ast.undo_to(&mark);
+        self.item_start.truncate(lens.0);
+        self.lazy_mods.truncate(lens.1);
+        self.mod_stack.truncate(lens.2);
+        self.scope_stack.truncate(lens.3);
+        self.rule_scopes.truncate(lens.4);
+        self.extra_items.truncate(lens.5);
+        self.extra_assoc_items.truncate(lens.6);
+        self.pending_shape.truncate(lens.7);
+        (self.next_scope, self.no_prelude, self.in_assoc, self.in_trait, self.stmt_ctx, self.range_dots, self.include_as_expr, self.foreign_abi, self.cfg_out, self.expansion_semi, self.exp_depth, self.list_elem_at, self.expn_attrs_ungated, self.closure_inherit) = flags;
+        self.pending_inner = pending_inner;
+        *self.cfg_select_rest.borrow_mut() = cfg_select_rest;
+        *self.cfg_select_ends.borrow_mut() = cfg_select_ends;
+        self.macro_scope_miss.set(macro_scope_miss);
+        #[cfg(test)]
+        assert_eq!(before, self.trace(), "Parser::look_ahead left a trace");
+        r
+    }
+
+    /// The whole parser as text, for a test's look at whether a parse left a trace (look_ahead).
+    /// Every field by name, no `..`: a field added to the parser does not compile here until it
+    /// says what it shows.
+    #[cfg(test)]
+    fn trace(&self) -> String {
+        let Parser {
+            // shared and read only: the session, the file's text, its source snapshots and context
+            session: _, src: _, sources: _, bctx: _,
+            // caches of answers that do not change once found: the recursion limit, the token scan
+            // of the file's imports
+            rec_limit: _, import_summary: _,
+            toks, pos, edition, ast, item_start, lazy_bodies, lazy_auto, lazy_part, hole_body, item_macro, lazy_mods, macros, krate,
+            ext, exp_map, tok_origin, token_origins, token_input, exp_depth, rules_exp, body_origin, meta_origin,
+            pm_editions, tok_undo, frag_groups, empty_vis, ty_frags, path_frags, meta_frags, block_frags, stmt_frags, synth_parens, fwd_starts,
+            mod_stack, scope_stack, no_prelude, range_dots, next_scope, rule_scopes, foreign_rules, interp, extra_items,
+            extra_assoc_items, pending_inner, in_assoc, in_trait, stmt_ctx, cfg_select_rest,
+            include_as_expr, foreign_abi, cfg_out, lit_errs, expansion_semi, list_elem_at, expn_attrs_ungated, closure_inherit, pending_shape, macro_scope_miss,
+            cfg_select_ends, builtin_exp,
+        } = self;
+        fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> { v.sort(); v }
+        let toks: Vec<Tok> = (0..toks.len()).map(|i| toks.at(i)).collect();
+        let frags = (sorted(frag_groups.iter().collect::<Vec<_>>()), sorted(ty_frags.iter().collect::<Vec<_>>()), sorted(path_frags.iter().collect::<Vec<_>>()),
+            sorted(meta_frags.iter().collect::<Vec<_>>()), sorted(block_frags.iter().collect::<Vec<_>>()), sorted(stmt_frags.iter().collect::<Vec<_>>()), sorted(synth_parens.iter().collect::<Vec<_>>()), sorted(fwd_starts.iter().collect::<Vec<_>>()), sorted(empty_vis.iter().collect::<Vec<_>>()));
+        let interp = sorted(interp.iter().map(|(k, e)| (*k, e.0)).collect::<Vec<_>>());
+        let tables = (ext.len(), exp_map.len(), tok_origin.len(), token_origins.len(), rules_exp.len(), body_origin.len(), meta_origin.len(), pm_editions.len(), foreign_rules.len());
+        let shapes: Vec<_> = pending_shape.iter().map(|(r, e)| (*r, e.as_ref().map(|e| (e.pos, e.msg.clone())))).collect();
+        format!("toks {toks:?}\npos {pos} edition {edition} lazy {lazy_bodies} {lazy_auto} {lazy_part} {lazy_mods:?} hole {hole_body} {item_macro} macros {} krate {krate}\n\
+            tables {tables:?} token_input {token_input} exp_depth {exp_depth} builtin_exp {builtin_exp} tok_undo {tok_undo:?} frags {frags:?} interp {interp:?}\n\
+            mods {mod_stack:?} scopes {scope_stack:?} {next_scope} {rule_scopes:?} no_prelude {no_prelude} range_dots {range_dots}\n\
+            items {item_start:?} {extra_items:?} {extra_assoc_items:?} {pending_inner:?} {in_assoc} {in_trait} {foreign_abi:?}\n\
+            stmt {stmt_ctx} {include_as_expr} {expansion_semi} {list_elem_at:?} {expn_attrs_ungated} {closure_inherit} cfg {cfg_out} {:?} {:?} {lit_errs:?} shapes {shapes:?} macro_scope_miss {}\nast {ast:?}",
+            macros.is_some(), cfg_select_rest.borrow(), cfg_select_ends.borrow(), macro_scope_miss.get())
     }
 
     /// After the one expression of an `include!` in expression position: tokens left are the
@@ -1983,9 +2534,35 @@ impl<'a> Parser<'a> {
 
     /// One statement of a block, or all statements of a statement-position macro call.
     fn block_stmts_step(&mut self, stmts: &mut Vec<Stmt>) -> PResult<()> {
+        if !self.at_stmt_frag() { return self.block_stmts_inner(stmts, false); }
+        let lo = self.lo();
+        // rustc_parse returns an interpolated NtStmt without extending it with the next
+        // statement's tokens. Reparse its exact extent, as ty_inner does for NtTy. Keep a
+        // statement-position macro's full statement list, including empty expansions.
+        let Some(&hi) = self.frag_groups.get(&lo) else { return self.err("statement fragment without its extent"); };
+        let Some(last) = (self.pos..self.toks.len()).find(|&i| self.toks.at(i).hi == hi) else {
+            return self.err("incomplete statement fragment");
+        };
+        let end = last + 1;
+        if end >= self.toks.len() { return self.err("incomplete statement fragment"); }
+        let next = self.toks.at(end);
+        self.toks.edit(end, |t| *t = Tok { kind: T::Eof, lo: hi, hi });
+        self.stmt_frags.remove(&lo);
+        let result = self.block_stmts_inner(stmts, true);
+        let complete = self.pos == end;
+        self.toks.edit(end, |t| *t = next);
+        self.stmt_frags.insert(lo);
+        result?;
+        if !complete { return self.err("unexpected token in statement fragment"); }
+        // A written `;` after NtStmt is a separate empty statement, not permission to
+        // discard its value (rustc_parse parse_full_stmt). Leave it to the next step.
+        Ok(())
+    }
+
+    fn block_stmts_inner(&mut self, stmts: &mut Vec<Stmt>, interpolated: bool) -> PResult<()> {
         if self.macros.is_some() && self.mac_ahead() {
             let save = self.pos;
-            if self.stmt_macro(stmts)? {
+            if self.stmt_macro(stmts, interpolated)? {
                 return Ok(());
             }
             self.pos = save;
@@ -2012,7 +2589,7 @@ impl<'a> Parser<'a> {
                     } else {
                         self.pos = at;
                         self.record_mac_call_attrs(&attrs);
-                        if self.stmt_macro(stmts)? {
+                        if self.stmt_macro(stmts, interpolated)? {
                             return Ok(());
                         }
                     }
@@ -2021,7 +2598,7 @@ impl<'a> Parser<'a> {
             self.pending_shape.truncate(pend0);
             self.pos = save;
         }
-        let s = self.stmt()?;
+        let s = self.stmt(interpolated)?;
         // generated items go before the statement (item order does not matter in a block; a
         // tail expression must stay last)
         for id in std::mem::take(&mut self.extra_items) {
@@ -2048,22 +2625,12 @@ impl<'a> Parser<'a> {
     /// A statement-position `macro_rules!` call at the cursor: its statements splice into the
     /// block (a `;` after the call ends a tail expression). False (cursor unspecified) when it
     /// is not one.
-    fn stmt_macro(&mut self, stmts: &mut Vec<Stmt>) -> PResult<bool> {
+    fn stmt_macro(&mut self, stmts: &mut Vec<Stmt>, interpolated: bool) -> PResult<bool> {
         self.stmt_ctx = true;
         let r = self.try_expand_rules(|p, include, tail_expr| {
             let mut v = Vec::new();
-            if tail_expr {
-                // rustc_expand `ParserAnyMacro::make` / `ensure_complete_parse`: one expression, and a `;` after it
-                if p.kind() == T::Eof {
-                    return Err(PErr { pos: p.lo(), msg: "macro expansion ends with an incomplete expression: expected expression".to_string() });
-                }
-                let e = p.expr()?;
-                p.eat(T::Semi);
-                if p.kind() != T::Eof {
-                    let t = String::from_utf8_lossy(p.tok_text(p.tok())).into_owned();
-                    return Err(PErr { pos: p.lo(), msg: format!("macro expansion ignores `{t}` and any tokens following") });
-                }
-                return Ok(vec![Stmt::Expr(e, false)]);
+            if tail_expr && !interpolated {
+                return p.tail_expansion();
             }
             // `include!` in statement position is an expression: its first one, the rest of the
             // file is ignored (rustc_expand base.rs `ExpandInclude::make_expr`, lint incomplete_include)
@@ -2071,7 +2638,7 @@ impl<'a> Parser<'a> {
                 let e = p.expr()?;
                 p.incomplete_include_check();
                 p.skip_to_eof();
-                return Ok(vec![Stmt::Expr(e, false)]);
+                return Ok(vec![Stmt::Expr(false, e)]);
             }
             while p.kind() != T::Eof {
                 // statements of the expansion may be macro calls themselves
@@ -2084,7 +2651,11 @@ impl<'a> Parser<'a> {
                 let had_semi = self.pos > 0 && self.toks.kind_at(self.pos - 1) == T::Semi;
                 if had_semi {
                     match v.last_mut() {
-                        Some(Stmt::Expr(_, semi)) => *semi = true,
+                        Some(Stmt::Expr(semi, _)) => *semi = true,
+                        Some(Stmt::Attrs(r)) => {
+                            let row = self.ast.row_mut(*r);
+                            *row = AttrsStmt::new(row.attrs(), row.expr, true);
+                        }
                         // rustc_expand `flat_map_stmt`: a call with a trailing `;` that expands to
                         // nothing leaves an empty statement (a block's tail stays what it was)
                         None => v.push(Stmt::Empty),
@@ -2096,6 +2667,55 @@ impl<'a> Parser<'a> {
             }
             None => Ok(false),
         }
+    }
+
+    /// The expansion of a macro call that ends a block without `;`: one expression, and a `;`
+    /// after it (rustc_expand `ParserAnyMacro::make` / `ensure_complete_parse`).
+    fn tail_expansion(&mut self) -> PResult<Vec<Stmt>> {
+        if self.kind() == T::Eof {
+            return Err(PErr { pos: self.lo(), msg: "macro expansion ends with an incomplete expression: expected expression".to_string() });
+        }
+        // the expression's outer attributes are configured as a statement's (rustc_expand
+        // flat_map_stmt -> filter_map_expr: a false `#[cfg]` removes the expression and the
+        // block has no tail; the attributes are not gated as expression attributes): parsed
+        // as `stmt` parses them, a disabled expression without expanding or resolving the
+        // macro calls in it, and kept as `Stmt::Attrs` for the cfg strip at load
+        let pend0 = self.pending_shape.len();
+        let attrs = if self.kind() == T::Pound && self.nth(1) == T::OpenBracket { self.outer_attrs()? } else { Vec::new() };
+        // an expansion that is one `macro_rules` call: that call's expression can be configured
+        // away too (filter_map_expr gives its invocation the OptExpr kind of this one), so it
+        // expands as this call did (`warn!(..)` -> `log!(..)` -> `#[cfg(..)] { .. }`)
+        if attrs.is_empty() && self.rules_call_to_end() {
+            self.stmt_ctx = true;
+            if let Some(v) = self.try_expand_rules(|p, _, _| p.tail_expansion())? {
+                return Ok(v);
+            }
+        }
+        let active = attrs.is_empty() || self.cfg_active(&attrs);
+        if active && !self.pending_shape.is_empty() { self.check_pending_attrs()?; }
+        let e = self.with_cfg_active(active, pend0, |p| p.expr())?;
+        self.eat(T::Semi);
+        if self.kind() != T::Eof {
+            let t = String::from_utf8_lossy(self.tok_text(self.tok())).into_owned();
+            return Err(PErr { pos: self.lo(), msg: format!("macro expansion ignores `{t}` and any tokens following") });
+        }
+        if attrs.is_empty() {
+            return Ok(vec![Stmt::Expr(false, e)]);
+        }
+        let attrs = self.ast.push_list(attrs);
+        let r = self.ast.push_row(AttrsStmt::new(attrs, e, false));
+        Ok(vec![Stmt::Attrs(r)])
+    }
+
+    /// At a `macro_rules` macro's call that is the rest of the expansion, a `;` after it at most.
+    fn rules_call_to_end(&mut self) -> bool {
+        self.mac_ahead() && self.look_ahead(|p| {
+            let Ok(path) = p.path(true) else { return false };
+            if !p.rules_macro(&path).is_some_and(|d| d.builtin == 0) || !p.eat(T::Not) || p.delim_tt().is_err() {
+                return false;
+            }
+            p.kind() == T::Eof || p.kind() == T::Semi && p.nth(1) == T::Eof
+        })
     }
 
     /// rustc_parse parser/stmt.rs: parse_stmt_nonterminal/parse_stmt_without_recovery:
@@ -2123,6 +2743,20 @@ impl<'a> Parser<'a> {
         if self.at_item_start() {
             self.item(attrs)?;
             self.extra_items.clear();
+            return Ok(());
+        }
+        if self.path_frags.contains(&{ self.tok().lo }) && self.mac_ahead() {
+            let lo = self.lo();
+            let path = self.path(true)?;
+            self.expect(T::Not)?;
+            let (delim, toks) = self.delim_tt()?;
+            let args = self.mac_args(&path, toks);
+            let m = self.ast.push_row(MacCall { path, delim, toks, args });
+            let e = self.mk_expr(ExprKind::Mac(m), lo);
+            if delim != b'{' || matches!(self.kind(), T::Dot | T::Question) {
+                let e = self.postfix(e, lo)?;
+                self.expr_continue(e, 0, 0, lo)?;
+            }
             return Ok(());
         }
         self.expr().map(|_| ())
@@ -2174,7 +2808,7 @@ impl<'a> Parser<'a> {
             }
             let item_tok = self.pos;
             let pend0 = self.pending_shape.len();
-            let attrs = self.outer_attrs()?;
+            let mut attrs = self.outer_attrs()?;
             if self.kind() == end && !attrs.is_empty() {
                 // trailing attrs (e.g. cfg'd out tail) are not valid Rust; be strict
                 return self.err("attributes without item");
@@ -2197,7 +2831,8 @@ impl<'a> Parser<'a> {
             // an attribute macro (`#[proc_macro_attribute]` of the graph) replaces the item with
             // its output: the item is parsed for its extent only (no expansion), then dropped
             if !attrs.is_empty() && self.macros.is_some() && self.cfg_out == 0 {
-                if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs) {
+                let mut hints = Vec::new();
+                if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs, &mut hints) {
                     let head = self.pos;
                     self.parse_cfg_out(attrs.clone())?;
                     let x = crate::builtins::expand_attr_macro(self, &attrs, k, &entry, item_tok, head, self.pos).map_err(|(pos, msg)| PErr { pos, msg })?;
@@ -2207,7 +2842,14 @@ impl<'a> Parser<'a> {
                     items.extend(v);
                     continue;
                 }
+                crate::item_hints::mark(self, &mut attrs, &hints)?;
             }
+            // an expansion's items end at a `stmt` fragment, which is no item (rustc
+            // parse_ast_fragment: parse_item gives None, then ensure_complete_parse)
+            if end == T::Eof && self.exp_depth > 0 && attrs.is_empty() && self.at_stmt_frag() {
+                return Err(PErr { pos: self.lo(), msg: "macro expansion ignores `stmt` metavariable and any tokens following".into() });
+            }
+            self.normalize_builtin_test_attrs(&mut attrs);
             let dattrs = if attrs.is_empty() || self.macros.is_none() { Vec::new() } else { attrs.clone() };
             match self.item(attrs)? {
                 Some(id) => {
@@ -2266,14 +2908,73 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Where a cfg-stripped construct that starts at the current token begins: the attributes and
+    /// doc comments right before it (`#[..]`, `#![..]`) go with it.
+    fn stripped_from(&self) -> u32 {
+        if self.lit_errs.is_empty() {
+            return 0;
+        }
+        let mut i = self.pos;
+        loop {
+            if i > 0 && self.toks.kind_at(i - 1) == T::DocComment {
+                i -= 1;
+                continue;
+            }
+            if i > 0 && self.toks.kind_at(i - 1) == T::CloseBracket {
+                let mut depth = 0i32;
+                let mut j = i - 1;
+                let open = loop {
+                    match self.toks.kind_at(j) {
+                        T::CloseParen | T::CloseBracket | T::CloseBrace => depth += 1,
+                        T::OpenParen | T::OpenBracket | T::OpenBrace => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 { break Some(j); }
+                    if j == 0 { break None; }
+                    j -= 1;
+                };
+                if let Some(j) = open {
+                    if j >= 1 && self.toks.kind_at(j - 1) == T::Pound {
+                        i = j - 1;
+                        continue;
+                    }
+                    if j >= 2 && self.toks.kind_at(j - 1) == T::Not && self.toks.kind_at(j - 2) == T::Pound {
+                        i = j - 2;
+                        continue;
+                    }
+                }
+            }
+            return self.toks.at(i).lo;
+        }
+    }
+
+    /// A cfg-stripped construct, from `from` to the current token, is never lowered: rustc reports
+    /// none of its literals' suffix or size errors (lit_errs; `#[cfg(any())] compile_error!("a "b"
+    /// c")` holds the string `"a "b` with the suffix `b`, relax issue 125).
+    fn lift_lit_errs(&mut self, from: u32) {
+        if self.lit_errs.is_empty() {
+            return;
+        }
+        let to = self.lo();
+        self.lit_errs.retain(|e| e.0 < from || e.0 >= to);
+    }
+
+    /// Whether a literal error of lit_errs stands in [lo, hi).
+    fn lit_err_in(&self, lo: u32, hi: u32) -> bool {
+        let k = self.lit_errs.partition_point(|e| e.0 < lo);
+        self.lit_errs.get(k).is_some_and(|e| e.0 < hi)
+    }
+
     fn with_cfg_active<R>(&mut self, active: bool, pend0: usize, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
         if active {
             return f(self);
         }
+        let from = self.stripped_from();
         let macros = self.macros.take();
         self.cfg_out += 1;
         let r = f(self);
         self.cfg_out -= 1;
+        self.lift_lit_errs(from);
         self.macros = macros;
         self.pending_shape.truncate(pend0);
         r
@@ -2284,16 +2985,21 @@ impl<'a> Parser<'a> {
     fn parse_stripped<R>(&mut self, parse: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
         let lens = (self.ast.exprs.len(), self.ast.pats.len(), self.ast.tys.len(), self.ast.items.len(), self.ast.blocks.len(), self.ast.mac_args.len(), self.extra_items.len());
         let ends = self.ast.ends();
+        let from = self.stripped_from();
         let macros = self.macros.take();
         self.cfg_out += 1;
         let r = parse(self);
         self.cfg_out -= 1;
+        self.lift_lit_errs(from);
         self.macros = macros;
         self.ast.exprs.truncate(lens.0);
         self.ast.pats.truncate(lens.1);
+        self.ast.tuple_struct_pats.truncate((ends[53] - self.ast.base[53]) as usize);
+        self.ast.struct_pats.truncate((ends[54] - self.ast.base[54]) as usize);
         self.ast.tys.truncate(lens.2);
         self.ast.items.truncate(lens.3);
         self.ast.blocks.truncate(lens.4);
+        self.ast.block_attrs.truncate((ends[52] - self.ast.base[52]) as usize);
         self.ast.mac_args.truncate(lens.5);
         self.ast.fn_sigs.truncate((ends[24] - self.ast.base[24]) as usize);
         self.ast.params.truncate((ends[25] - self.ast.base[25]) as usize);
@@ -2318,6 +3024,7 @@ impl<'a> Parser<'a> {
         self.ast.impl_items.truncate((ends[46] - self.ast.base[46]) as usize);
         self.ast.foreign_mods.truncate((ends[47] - self.ast.base[47]) as usize);
         self.ast.vis_paths.truncate((ends[48] - self.ast.base[48]) as usize);
+        // path_seg_overflow stays with the retained path_segs.
         // let_stmts / attrs_stmts stay: the statement lists (never truncated here) keep the
         // cfg'd-out bodies' statements, which point at them
         self.extra_items.truncate(lens.6);
@@ -2331,36 +3038,36 @@ impl<'a> Parser<'a> {
             // `crate` visibility (old nightly); treat as pub
             if matches!(self.nth(1), T::KwFn | T::KwStruct | T::KwEnum | T::KwMod | T::KwUse) {
                 self.pos += 1;
-                return Ok(Vis::Crate);
+                return Ok(Vis::CRATE);
             }
         }
         if !self.eat(T::KwPub) {
-            return Ok(Vis::Private);
+            return Ok(Vis::PRIVATE);
         }
         if self.kind() == T::OpenParen {
             match (self.nth(1), self.nth(2)) {
                 (T::KwCrate, T::CloseParen) => {
                     self.pos += 3;
-                    return Ok(Vis::Crate);
+                    return Ok(Vis::CRATE);
                 }
                 (T::KwSuper, T::CloseParen) => {
                     self.pos += 3;
-                    return Ok(Vis::Super);
+                    return Ok(Vis::SUPER);
                 }
                 (T::KwSelfValue, T::CloseParen) => {
                     self.pos += 3;
-                    return Ok(Vis::SelfMod);
+                    return Ok(Vis::SELF_MOD);
                 }
                 (T::KwIn, _) => {
                     self.pos += 2;
                     let p = self.path(false)?;
                     self.expect(T::CloseParen)?;
-                    return Ok(Vis::In(self.ast.push_row(p)));
+                    return Ok(Vis::in_path(self.ast.push_row(p)));
                 }
                 _ => {}
             }
         }
-        Ok(Vis::Pub)
+        Ok(Vis::PUB)
     }
 
     // ------------------------------------------------------------ items
@@ -2390,9 +3097,45 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Code generation reads linkage attributes from the published tree, so keep the
+    /// expanded string, not the name of the macro which produced it.
+    fn expand_linkage_attrs(&mut self, attrs: &mut [Attr]) -> PResult<()> {
+        if self.cfg_out != 0 || self.macros.is_none() || !self.cfg_active(attrs) { return Ok(()); }
+        for attr in attrs {
+            let (lo, hi) = (attr.toks.lo as usize, attr.toks.hi as usize);
+            if hi <= lo + 3 || self.toks.kind_at(lo + 1) != T::Eq { continue; }
+            let name = String::from_utf8_lossy(self.tok_text(self.toks.at(lo))).into_owned();
+            if !matches!(name.as_str(), "link_name" | "export_name" | "link_section") { continue; }
+            let written = TokRange { lo: (lo + 2) as u32, hi: hi as u32 };
+            let value = self.eager_macro_arg(written)?;
+            if value == written { continue; }
+            let (text, string) = crate::builtins::eval_lit_range(self, value.lo as usize, value.hi as usize)
+                .map_err(|msg| PErr { pos: self.toks.at(lo).lo, msg })?;
+            if !string { return Err(PErr { pos: self.toks.at(lo).lo, msg: format!("`{name}` requires a string literal") }); }
+            let mut w = TokText::default();
+            w.word(T::Ident, &name);
+            w.word(T::Eq, "=");
+            w.word(T::Str, &format!("{text:?}"));
+            let start = self.expand_toks(&w.s, &w.toks, self.toks.at(lo).lo);
+            attr.toks = TokRange { lo: start as u32, hi: (self.toks.len() - 1) as u32 };
+        }
+        Ok(())
+    }
+
+    /// An item, also one inside a fn body: its own text is not the body's (an impl or a const in
+    /// a hole body is seen by other crates), so it is no hole until a fn of its own says so.
     fn item(&mut self, attrs: Vec<Attr>) -> PResult<Option<ItemId>> {
+        if self.at_stmt_frag() { return self.stmt_frag_err("item"); }
+        let outer = std::mem::replace(&mut self.hole_body, false);
+        let r = self.item_here(attrs);
+        self.hole_body = outer;
+        r
+    }
+
+    fn item_here(&mut self, mut attrs: Vec<Attr>) -> PResult<Option<ItemId>> {
+        self.expand_linkage_attrs(&mut attrs)?;
         // rustc_passes check_attr `check_doc_inline`: `doc(inline)` and `doc(no_inline)` on one item conflict
-        if self.cfg_out == 0 && attrs.len() > 1 && crate::lexer::validation_enabled() {
+        if self.cfg_out == 0 && attrs.len() > 1 {
             let (mut inline, mut no_inline) = (false, false);
             for a in &attrs {
                 let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
@@ -2447,9 +3190,10 @@ impl<'a> Parser<'a> {
                 let global = self.eat(T::PathSep) || self.at_dollar_crate();
                 let tree = self.use_tree()?;
                 self.expect(T::Semi)?;
-                // imports a macro expansion wrote (the file's own are in the prescan's tree)
-                if self.macros.is_some() && use_lo as usize >= self.src.len() {
-                    self.record_use(global, &tree);
+                // imports a macro expansion wrote, and those of a file the prescan did not read
+                // (the file's own are in the prescan's tree otherwise)
+                if self.macros.is_some() && (use_lo as usize >= self.src.len() || !self.file_prescanned()) {
+                    self.record_use(global, &tree, self.use_vis(vis));
                 }
                 ItemKind::Use(self.ast.push_row(UseItem { global, tree }))
             }
@@ -2472,40 +3216,42 @@ impl<'a> Parser<'a> {
                     let crate_name = String::from_utf8_lossy(self.bytes(name.lo, name.hi)).trim_start_matches("r#").to_string();
                     let bind = rename.map_or(crate_name.clone(), |r| String::from_utf8_lossy(self.bytes(r.lo, r.hi)).trim_start_matches("r#").to_string());
                     if bind != "_" {
-                        m.add_use(&self.cur_module(), bind, vec![String::new(), crate_name]);
+                        m.add_use(&self.cur_module(), bind, vec![String::new(), crate_name], self.use_vis(vis));
                     }
                 }
-                ItemKind::ExternCrate(rename)
+                ItemKind::ExternCrate(OptIdent::from(rename))
             }
             T::KwExtern if matches!(self.nth(1), T::OpenBrace) || (self.nth(2) == T::OpenBrace && is_str(self.nth(1))) => {
                 self.pos += 1;
                 let abi = self.abi()?;
                 let items = self.foreign_items(abi)?;
-                ItemKind::ForeignMod(self.ast.push_row(ForeignModItem { abi, items, unsafe_: 0 }))
+                ItemKind::ForeignMod(self.ast.push_row(ForeignModItem { abi: OptIdent::from(abi), items, unsafe_: 0 }))
             }
             T::KwUnsafe if self.nth(1) == T::KwExtern && (self.nth(2) == T::OpenBrace || (is_str(self.nth(2)) && self.nth(3) == T::OpenBrace)) => {
                 self.pos += 2;
                 let abi = self.abi()?;
                 let items = self.foreign_items(abi)?;
-                ItemKind::ForeignMod(self.ast.push_row(ForeignModItem { abi, items, unsafe_: 1 }))
+                ItemKind::ForeignMod(self.ast.push_row(ForeignModItem { abi: OptIdent::from(abi), items, unsafe_: 1 }))
             }
             T::KwFn | T::KwConst | T::KwAsync | T::KwUnsafe | T::KwExtern
                 if self.fn_ahead() =>
             {
-                let (n, mut sig, body) = self.fn_item()?;
+                // rustc's builtin test expansion removes this function in normal
+                // builds before expanding macros in its signature or body.
+                let (n, mut sig, body) = self.with_cfg_active(self.test_fn_active(&attrs), self.pending_shape.len(), |p| p.fn_item())?;
                 if let Some(abi) = self.foreign_abi {
-                    sig.abi = Some(abi);
+                    sig.abi = OptAbi::from(Some(abi));
                     sig.unsafe_ = true;
                 }
                 name = n;
-                ItemKind::Fn(self.ast.push_fn_sig(sig), body, default_)
+                ItemKind::Fn(self.ast.push_fn_sig(sig), OptBlockId::from(body), default_)
             }
             T::Ident if (self.is_word(0, b"safe")) && self.fn_ahead_from(1) => {
                 self.pos += 1;
-                let (n, mut sig, body) = self.fn_item()?;
-                if let Some(abi) = self.foreign_abi { sig.abi = Some(abi); }
+                let (n, mut sig, body) = self.with_cfg_active(self.test_fn_active(&attrs), self.pending_shape.len(), |p| p.fn_item())?;
+                if let Some(abi) = self.foreign_abi { sig.abi = OptAbi::from(Some(abi)); }
                 name = n;
-                ItemKind::Fn(self.ast.push_fn_sig(sig), body, default_)
+                ItemKind::Fn(self.ast.push_fn_sig(sig), OptBlockId::from(body), default_)
             }
             T::KwStruct => {
                 self.pos += 1;
@@ -2555,7 +3301,7 @@ impl<'a> Parser<'a> {
                         _ => VariantData::Unit,
                     };
                     let disc = if self.eat(T::Eq) { Some(self.expr()?) } else { None };
-                    vars.push(Variant { attrs: self.ast.push_list(attrs), name: vname, data, disc });
+                    vars.push(Variant { attrs: self.ast.push_list(attrs), name: vname, data, disc: OptExprId::from(disc) });
                     if !self.eat(T::Comma) {
                         break;
                     }
@@ -2601,7 +3347,7 @@ impl<'a> Parser<'a> {
                 }
                 self.where_clause(&mut generics)?;
                 self.expect(T::Semi)?;
-                ItemKind::TypeAlias(self.ast.push_row(TypeAliasItem { generics, bounds, ty }))
+                ItemKind::TypeAlias(self.ast.push_row(TypeAliasItem { generics, bounds, ty: OptTyId::from(ty) }))
             }
             T::KwConst => {
                 self.pos += 1;
@@ -2626,12 +3372,13 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 name = self.ident_tok()?;
                 if self.eat(T::Semi) {
-                    ItemKind::Mod(None)
+                    ItemKind::Mod(Opt::None)
                 } else {
                     self.expect(T::OpenBrace)?;
                     let mut inner = Vec::new();
                     self.inner_attrs(&mut inner)?;
                     let active = self.cfg_active(&inner);
+                    let from = self.stripped_from();
                     let macros = if !active {
                         self.cfg_out += 1;
                         self.macros.take()
@@ -2648,7 +3395,7 @@ impl<'a> Parser<'a> {
                     if no_prelude { self.no_prelude -= 1; }
                     self.scope_stack.truncate(scope_depth);
                     // `#[macro_use]` on the module: its macros stay in scope after it
-                    let escape = attrs.iter().any(|a| a.toks.hi > a.toks.lo && self.tok_text(self.toks.at(a.toks.lo as usize)) == b"macro_use");
+                    let escape = attrs.iter().chain(inner.iter()).any(|a| a.toks.hi > a.toks.lo && self.tok_text(self.toks.at(a.toks.lo as usize)) == b"macro_use");
                     if escape {
                         let outer = self.scope_stack.last().copied().unwrap_or(0);
                         for r in self.rule_scopes.iter_mut().filter(|r| r.1 == scope) { r.1 = outer; }
@@ -2656,6 +3403,7 @@ impl<'a> Parser<'a> {
                     self.mod_stack.pop();
                     if !active {
                         self.cfg_out -= 1;
+                        self.lift_lit_errs(from);
                         self.macros = macros;
                     }
                     let items = items?;
@@ -2664,13 +3412,14 @@ impl<'a> Parser<'a> {
                     attrs.extend(inner);
                     let attrs = self.ast.push_list(attrs);
                     let items = self.ast.push_list(items);
-                    return Ok(Some(self.push_item(Item { ranges: [0; 4], default_, attrs, vis, name, kind: ItemKind::Mod(Some(items)), lo, hi: self.prev_hi() })));
+                    return Ok(Some(self.push_item(Item::new(default_, [0; 4], attrs, vis, name, ItemKind::Mod(Opt::Some(items)), lo, self.prev_hi()))));
                 }
             }
             T::Ident if self.is_word(0, b"macro_rules") && self.nth(1) == T::Not => {
-                if !matches!(vis, Vis::Private) {
+                if !vis.is_private() {
                     return Err(PErr { pos: self.tok().lo, msg: "can't qualify macro_rules invocation with `pub`".into() });
                 }
+                let definition = self.tok().lo;
                 self.pos += 2;
                 name = self.ident_tok()?;
                 let (d, toks) = self.delim_tt()?;
@@ -2682,7 +3431,7 @@ impl<'a> Parser<'a> {
                 }
                 let exported = attrs.iter().any(|a| a.toks.hi > a.toks.lo && self.tok_text(self.toks.at(a.toks.lo as usize)) == b"macro_export");
                 let local_inner = attrs.iter().any(|a| a.toks.hi > a.toks.lo && self.tok_text(self.toks.at(a.toks.lo as usize)) == b"macro_export" && (a.toks.lo..a.toks.hi).any(|k| self.tok_text(self.toks.at(k as usize)) == b"local_inner_macros"));
-                self.define_rules(name, toks, exported, local_inner)?;
+                self.define_rules(definition, name, toks, exported, local_inner)?;
                 ItemKind::MacroRules(toks)
             }
             // rustc_parse `parse_item_decl_macro`: `macro name(args) { body }` or
@@ -2703,12 +3452,12 @@ impl<'a> Parser<'a> {
                 let path_lo = self.lo();
                 let path = self.path(true)?;
                 self.expect(T::Not)?;
-                if !matches!(vis, Vis::Private) {
+                if !vis.is_private() {
                     return Err(PErr { pos: path_lo, msg: "can't qualify macro invocation with `pub`".into() });
                 }
                 // `name! ident { }` (macro 2.0 style) not supported
                 // rustc_expand: an expression macro of the std prelude does not expand to items
-                if self.macros.is_some() && self.cfg_out == 0 && crate::lexer::validation_enabled() && (path_lo as usize) < self.src.len() && self.no_item_macro(&path) {
+                if self.macros.is_some() && self.cfg_out == 0 && (path_lo as usize) < self.src.len() && self.no_item_macro(&path) {
                     return Err(PErr { pos: path_lo, msg: "expected one of `!` or `::`, found `(`: this macro does not expand to items".into() });
                 }
                 let (delim, toks) = self.delim_tt()?;
@@ -2719,7 +3468,7 @@ impl<'a> Parser<'a> {
                 ItemKind::Mac(self.ast.push_row(MacCall { path, delim, toks, args }))
             }
             _ => {
-                if matches!(vis, Vis::Private) && attrs.is_empty() && !default_ {
+                if vis.is_private() && attrs.is_empty() && !default_ {
                     return Ok(None);
                 }
                 return self.err("expected item after attributes/visibility");
@@ -2729,7 +3478,7 @@ impl<'a> Parser<'a> {
         let mut attrs = attrs;
         attrs.extend(std::mem::take(&mut self.pending_inner));
         let attrs = self.ast.push_list(attrs);
-        Ok(Some(self.push_item(Item { ranges: [0; 4], default_, attrs, vis, name, kind, lo, hi })))
+        Ok(Some(self.push_item(Item::new(default_, [0; 4], attrs, vis, name, kind, lo, hi))))
     }
 
     fn push_item(&mut self, mut it: Item) -> ItemId {
@@ -2850,12 +3599,17 @@ impl<'a> Parser<'a> {
         let name = self.ident_tok()?;
         let mut generics = self.generics()?;
         let (self_param, params, variadic) = self.fn_params()?;
+        let ret_at = self.pos;
         let ret = if self.eat(T::RArrow) { Some(self.ty_noplus_ret()?) } else { None };
         self.where_clause(&mut generics)?;
+        // a hole body (no other crate's check sees it): not const, not async, no `impl` from the
+        // return arrow to the body (ParsedFile::returns_impl, as cache/items.rs reads it)
+        let hole = !konst && !asyncness && !(ret.is_some() && (ret_at..self.pos).any(|i| self.toks.kind_at(i) == T::KwImpl));
         let mut lazy_body = None;
         let body = if self.eat(T::Semi) {
             None
-        } else if self.lazy_bodies && self.kind() == T::OpenBrace {
+        } else if self.lazy_bodies && self.kind() == T::OpenBrace && !self.lit_err_in(self.lo(), u32::MAX) {
+            // (with a literal error ahead the bodies parse: a cfg-stripped part of one may hold it)
             let (_, r) = self.delim_tt()?;
             lazy_body = Some(r);
             None
@@ -2888,19 +3642,23 @@ impl<'a> Parser<'a> {
                     4 => "parse-body-array-length",
                     5 => "parse-body-fragment",
                     6 => "parse-body-other-macro",
+                    8 => "parse-body-literal-error",
                     _ => "parse-body-no-scope",
                 };
                 let _profile = crate::load_profile::span(profile, phase, self.bctx.as_ref().map_or("", |c| c.path.as_str()));
-                if stats {
+                let outer = std::mem::replace(&mut self.hole_body, hole);
+                let b = if stats {
                     let mps = crate::memstat::peak_start();
-                    let b = crate::preload::timed(0, || self.block())?;
+                    let b = crate::preload::timed(0, || self.block());
                     let bytes = crate::memstat::peak_end(mps);
                     LAZY_STATS[why as usize * 2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     LAZY_STATS[why as usize * 2 + 1].fetch_add(bytes.max(0) as u64, std::sync::atomic::Ordering::Relaxed);
-                    Some(b)
+                    b
                 } else {
-                    Some(crate::preload::timed(0, || self.block())?)
-                }
+                    crate::preload::timed(0, || self.block())
+                };
+                self.hole_body = outer;
+                Some(b?)
             }
         };
         Ok((
@@ -2909,14 +3667,14 @@ impl<'a> Parser<'a> {
                 konst,
                 asyncness,
                 unsafe_,
-                abi,
+                abi: OptAbi::from(abi),
                 generics,
-                self_param: self_param.map(|(param, _)| param),
+                self_param: Opt::from(self_param.map(|(param, _)| param)),
                 self_param_pos: self_param.map_or(0, |(_, pos)| pos),
                 params: self.ast.push_list(params),
                 variadic,
-                ret,
-                lazy_body,
+                ret: OptTyId::from(ret),
+                lazy_body: OptTokRange::from(lazy_body),
             },
             body,
         ))
@@ -3049,7 +3807,7 @@ impl<'a> Parser<'a> {
                         }
                         None => None,
                     };
-                    Ok(Some((SelfParam::Ref(lt, m), pos)))
+                    Ok(Some((SelfParam::Ref(OptIdent::from(lt), m), pos)))
                 } else {
                     Ok(None)
                 }
@@ -3067,7 +3825,7 @@ impl<'a> Parser<'a> {
             let ty_lo = self.lo();
             let ty = self.ty_plus()?;
             let ty_span = (ty_lo, self.prev_hi());
-            v.push(FieldDef { attrs: self.ast.push_list(attrs), vis, name: None, ty, default: None, ty_span });
+            v.push(FieldDef { attrs: self.ast.push_list(attrs), vis, name: OptIdent::NONE, ty, default: OptExprId::NONE, ty_span });
             if !self.eat(T::Comma) {
                 break;
             }
@@ -3087,8 +3845,12 @@ impl<'a> Parser<'a> {
             let ty_lo = self.lo();
             let ty = self.ty_plus()?;
             let ty_span = (ty_lo, self.prev_hi());
-            let default = if self.eat(T::Eq) { Some(self.expr()?) } else { None };
-            v.push(FieldDef { attrs: self.ast.push_list(attrs), vis, name: Some(name), ty, default, ty_span });
+            let default = if self.kind() == T::Eq {
+                self.ast.gated_syntax.push(("default_field_values", self.tok().lo));
+                self.pos += 1;
+                Some(self.expr()?)
+            } else { None };
+            v.push(FieldDef { attrs: self.ast.push_list(attrs), vis, name: OptIdent::from(Some(name)), ty, default: OptExprId::from(default), ty_span });
             if self.kind() == T::Comma && self.doc_before() {
                 return self.err("E0585: found a documentation comment that doesn't document anything");
             }
@@ -3116,7 +3878,7 @@ impl<'a> Parser<'a> {
         let mut more = Vec::new();
         for w in self.ast.list(generics.where_) {
             if let WherePred::Bound { ty, bounds, hrtb } = w {
-                if hrtb.is_empty() && matches!(self.ast.ty(*ty), Ty::Path(p) if p.no_qself() && matches!(self.ast.segs(p.segs), [s] if s.kind() == SegKind::SelfType && s.args().is_none())) {
+                if hrtb.is_empty() && matches!(self.ast.ty(*ty), Ty::Path(p) if p.no_qself() && matches!(self.ast.segs(p.segs), [s] if self.ast.seg_kind(*s) == SegKind::SelfType && self.ast.seg_args(*s).is_none())) {
                     more.extend_from_slice(self.ast.list(*bounds));
                 }
             }
@@ -3219,12 +3981,12 @@ impl<'a> Parser<'a> {
         let items = self.assoc_items();
         self.in_trait = outer_trait;
         let items = items?;
-        Ok(ItemKind::Impl(self.ast.push_row(ImplItem { unsafe_, default_, generics, negative, trait_, self_ty, items })))
+        Ok(ItemKind::Impl(self.ast.push_row(ImplItem { unsafe_, builtin_derive: false, default_, generics, negative, trait_: OptPath::from(trait_), self_ty, items })))
     }
 
     fn ty_impl_header(&mut self) -> PResult<TyId> {
-        // bare trait path in 2015 may be `impl Trait + Send`; rare. dyn handled by ty().
-        self.ty()
+        // An impl's self type allows `+` bounds, including bare trait objects before 2021.
+        self.ty_plus()
     }
 
     // ------------------------------------------------------------ use trees
@@ -3260,20 +4022,21 @@ impl<'a> Parser<'a> {
                     return self.err("expected identifier, found reserved identifier `_`");
                 }
                 let seg = self.path_seg_name()?;
+                let kind = self.ast.seg_kind(seg);
                 if self.eat(T::PathSep) {
-                    let rest = self.use_tree_in(Some(seg.kind()), false)?;
+                    let rest = self.use_tree_in(Some(kind), false)?;
                     Ok(UseTree::Path(seg, self.ast.push_use_tree(rest)))
                 } else {
                     let rename = if self.eat(T::KwAs) { Some(self.ident_or_underscore()?) } else { None };
                     // rustc_resolve: importing a path keyword without renaming it
-                    if rename.is_none() && crate::lexer::validation_enabled() && self.cfg_out == 0 {
-                        let named = if seg.kind() == SegKind::SelfValue && (in_group || prefix.is_some()) { prefix.unwrap_or(seg.kind()) } else { seg.kind() };
+                    if rename.is_none() && self.cfg_out == 0 {
+                        let named = if kind == SegKind::SelfValue && (in_group || prefix.is_some()) { prefix.unwrap_or(kind) } else { kind };
                         if matches!(named, SegKind::SelfValue | SegKind::Super | SegKind::Crate) {
-                            let e = PErr { pos: seg.name.lo, msg: "imports need to be explicitly named".to_string() };
+                            let e = PErr { pos: self.ast.seg_name(seg).lo, msg: "imports need to be explicitly named".to_string() };
                             self.pending_shape.push((TokRange { lo: 0, hi: 0 }, Some(e)));
                         }
                     }
-                    Ok(UseTree::Name(seg, rename))
+                    Ok(UseTree::Name(seg, OptIdent::from(rename)))
                 }
             }
         }
@@ -3293,7 +4056,7 @@ impl<'a> Parser<'a> {
             _ => return self.err("expected path segment"),
         };
         self.pos += 1;
-        Ok(PathSeg::new(kind, Ident { lo: t.lo, hi: t.hi }, GenericArgsId::NONE))
+        Ok(self.ast.mk_path_seg(kind, Ident { lo: t.lo, hi: t.hi }, GenericArgsId::NONE))
     }
 
     // ------------------------------------------------------------ generics
@@ -3329,12 +4092,12 @@ impl<'a> Parser<'a> {
                 self.expect(T::Colon)?;
                 let ty = self.ty()?;
                 let def = if self.eat(T::Eq) { Some(self.const_arg()?) } else { None };
-                params.push(GenericParam { attrs, name, kind: GenericParamKind::Const(ty, def) });
+                params.push(GenericParam { attrs, name, kind: GenericParamKind::Const(ty, OptExprId::from(def)) });
             } else {
                 let name = self.ident_tok()?;
                 let bounds = if self.eat(T::Colon) { self.bounds()? } else { List::EMPTY };
                 let def = if self.eat(T::Eq) { Some(self.ty_plus()?) } else { None };
-                params.push(GenericParam { attrs, name, kind: GenericParamKind::Type(bounds, def) });
+                params.push(GenericParam { attrs, name, kind: GenericParamKind::Type(bounds, OptTyId::from(def)) });
             }
             if !self.eat(T::Comma) {
                 self.expect_gt()?;
@@ -3515,7 +4278,7 @@ impl<'a> Parser<'a> {
             let trait_path = if self.eat(T::KwAs) { Some(self.path(false)?) } else { None };
             self.expect_gt()?;
             qself = QSelfId(self.ast.base[14] + self.ast.qselfs.len() as u32);
-            self.ast.qselfs.push(QSelf { ty, trait_path });
+            self.ast.qselfs.push(QSelf { ty, trait_path: OptPath::from(trait_path) });
             self.expect(T::PathSep)?;
         } else if self.eat(T::PathSep) {
             global = true;
@@ -3526,15 +4289,17 @@ impl<'a> Parser<'a> {
             if expr {
                 if self.kind() == T::PathSep && matches!(self.nth(1), T::Lt | T::Shl | T::LArrow) {
                     self.pos += 1;
-                    seg.set_args(self.generic_args_angle()?);
+                    let args = self.generic_args_angle()?;
+                    self.ast.set_path_seg_args(&mut seg, args);
                 }
             } else {
                 if self.kind() == T::PathSep && matches!(self.nth(1), T::Lt | T::Shl | T::LArrow) {
                     self.pos += 1;
                 }
                 if matches!(self.kind(), T::Lt | T::Shl | T::LArrow) {
-                    seg.set_args(self.generic_args_angle()?);
-                } else if self.kind() == T::OpenParen && seg.kind() == SegKind::Ident {
+                    let args = self.generic_args_angle()?;
+                    self.ast.set_path_seg_args(&mut seg, args);
+                } else if self.kind() == T::OpenParen && self.ast.seg_kind(seg) == SegKind::Ident {
                     // Fn(A, B) -> C sugar
                     self.pos += 1;
                     let mut tys = Vec::new();
@@ -3547,7 +4312,9 @@ impl<'a> Parser<'a> {
                     self.expect(T::CloseParen)?;
                     let ret = if self.eat(T::RArrow) { Some(self.ty()?) } else { None };
                     let tys = self.ast.push_list(tys);
-                    seg.set_args(self.ast.push_gargs(GenericArgs::Paren(tys, ret)));
+                    let row = self.ast.push_row(ParenArgsRow { inputs: tys, ret: OptTyId::from(ret) });
+                    let args = self.ast.push_gargs(GenericArgs::paren(row));
+                    self.ast.set_path_seg_args(&mut seg, args);
                 }
             }
             segs.push(seg);
@@ -3570,7 +4337,8 @@ impl<'a> Parser<'a> {
     /// just before them (Ast::qself).
     pub fn mk_segs_q(&mut self, v: Vec<PathSeg>, global: bool, qself: QSelfId) -> SegList {
         if qself.is_some() {
-            self.ast.path_segs.push(PathSeg::new(SegKind::Ident, Ident::default(), GenericArgsId(qself.0)));
+            let seg = self.ast.mk_path_seg(SegKind::Ident, Ident::default(), GenericArgsId(qself.0));
+            self.ast.path_segs.push(seg);
         }
         let lo = self.ast.base[5] + self.ast.path_segs.len() as u32;
         let len = v.len() as u32;
@@ -3583,24 +4351,26 @@ impl<'a> Parser<'a> {
         if !self.eat_lt() {
             return self.err("expected `<`");
         }
-        let mut v = Vec::new();
+        let mut v: Vec<GenericArg> = Vec::new();
         loop {
             if self.eat_gt() {
                 break;
             }
             let arg = match self.kind() {
                 T::Lifetime => {
-                    GenericArg::Lifetime(self.lifetime_tok()?)
+                    GenericArg::lifetime(self.lifetime_tok()?)
                 }
                 T::Ident | T::RawIdent if self.nth(1) == T::Eq => {
                     let name = self.ident_tok()?;
                     self.pos += 1;
-                    GenericArg::Binding(name, GenericArgsId::NONE, self.ty_plus()?)
+                    let ty = self.ty_plus()?;
+                    GenericArg::binding(self.ast.push_row(GenericBindingRow { name, args: GenericArgsId::NONE, ty }))
                 }
                 T::Ident | T::RawIdent if self.nth(1) == T::Colon => {
                     let name = self.ident_tok()?;
                     self.pos += 1;
-                    GenericArg::Constraint(name, GenericArgsId::NONE, self.bounds()?)
+                    let bounds = self.bounds()?;
+                    GenericArg::constraint(self.ast.push_row(GenericConstraintRow { name, args: GenericArgsId::NONE, bounds }))
                 }
                 // `Item<'a> = T` / `Item<'a>: Bound`; a path segment's `::<` form too
                 // (rustc_parse parser/path.rs: parse_angle_arg reads a type, then reinterprets a one-segment path
@@ -3611,21 +4381,22 @@ impl<'a> Parser<'a> {
                     self.eat(T::PathSep);
                     let ga = self.generic_args_angle()?;
                     if self.eat(T::Colon) {
-                        GenericArg::Constraint(name, ga, self.bounds()?)
+                        let bounds = self.bounds()?;
+                        GenericArg::constraint(self.ast.push_row(GenericConstraintRow { name, args: ga, bounds }))
                     } else {
                         self.expect(T::Eq)?;
-                        GenericArg::Binding(name, ga, self.ty_plus()?)
+                        let ty = self.ty_plus()?;
+                        GenericArg::binding(self.ast.push_row(GenericBindingRow { name, args: ga, ty }))
                     }
                 }
                 T::OpenBrace | T::Int | T::Float | T::Str | T::Char | T::Byte | T::KwTrue | T::KwFalse | T::Minus => {
-                    GenericArg::Const(self.const_arg()?)
+                    GenericArg::const_(self.const_arg()?)
                 }
-                _ => GenericArg::Type(self.ty_plus()?),
+                _ => GenericArg::ty(self.ty_plus()?),
             };
             // rustc_ast_passes: generic arguments come before the first constraint
-            if crate::lexer::validation_enabled()
-                && !matches!(arg, GenericArg::Binding(..) | GenericArg::Constraint(..))
-                && v.iter().any(|a| matches!(a, GenericArg::Binding(..) | GenericArg::Constraint(..)))
+            if !matches!(arg.kind(), GenericArgKind::Binding(_) | GenericArgKind::Constraint(_))
+                && v.iter().any(|a| matches!(a.kind(), GenericArgKind::Binding(_) | GenericArgKind::Constraint(_)))
             {
                 // an AST validation error: only reported once the enclosing item is configured in
                 if self.cfg_out == 0 {
@@ -3640,7 +4411,7 @@ impl<'a> Parser<'a> {
             }
         }
         let v = self.ast.push_list(v);
-        Ok(self.ast.push_gargs(GenericArgs::Angle(v)))
+        Ok(self.ast.push_gargs(GenericArgs::angle(v)))
     }
 
     fn gat_binding_ahead(&self) -> bool {
@@ -3685,7 +4456,24 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A const generic argument: a constant's body (`anon_const`).
     fn const_arg(&mut self) -> PResult<ExprId> {
+        self.anon_const(Self::const_arg_here)
+    }
+
+    /// `f` parsing a constant's body: an array length, a repeat count, an inline `const` block, a
+    /// const generic argument. Inside a fn body it is evaluated apart from the body (a generic
+    /// fn's inline const where the fn is instantiated, in whichever crate), so the late inputs it
+    /// reads are no hole reads (sip LATE_HOLE), as an item's are not (`item`): they stay in the
+    /// check verdict keys of the crates above.
+    fn anon_const<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
+        let outer = std::mem::replace(&mut self.hole_body, false);
+        let r = f(self);
+        self.hole_body = outer;
+        r
+    }
+
+    fn const_arg_here(&mut self) -> PResult<ExprId> {
         let lo = self.lo();
         match self.kind() {
             T::OpenBrace => {
@@ -3721,10 +4509,15 @@ impl<'a> Parser<'a> {
             _ => return self.err("expected literal"),
         };
         // a literal of an expansion was not cooked by the file's token validation (it was a macro
-        // argument): rustc reports its suffix when the parser consumes it
-        if self.exp_depth > 0 && matches!(k, LitKind::Int | LitKind::Float) {
+        // argument): rustc reports its suffix where it lowers it, which cfg-stripped code is not
+        if self.exp_depth > 0 && self.cfg_out == 0 {
             let t = self.tok();
-            if let Err(msg) = crate::lexer::validate_number(self.tok_text(t), k == LitKind::Float) {
+            let cooked = match k {
+                LitKind::Int | LitKind::Float => crate::lexer::validate_number(self.tok_text(t), k == LitKind::Float),
+                LitKind::Bool(_) => Ok(()),
+                _ => crate::lexer::validate_quoted(self.tok_text(t)),
+            };
+            if let Err(msg) = cooked {
                 return Err(PErr { pos: t.lo, msg });
             }
         }
@@ -3737,8 +4530,21 @@ impl<'a> Parser<'a> {
     pub fn ty(&mut self) -> PResult<TyId> {
         self.ty_inner(false)
     }
-    fn ty_plus(&mut self) -> PResult<TyId> {
+    /// rustc parse_ty: a type where `+` bounds may follow (a `$t:ty` fragment, a generic argument)
+    pub(crate) fn ty_plus(&mut self) -> PResult<TyId> {
         self.ty_inner(true)
+    }
+
+    /// The cursor is at the start of a `$s:stmt` fragment (rustc's `MetaVarKind::Stmt` invisible
+    /// group): only a statement parses there.
+    fn at_stmt_frag(&self) -> bool {
+        !self.stmt_frags.is_empty() && self.stmt_frags.contains(&self.lo())
+    }
+
+    /// rustc's error for a `stmt` fragment where `what` is expected (token_descr names the
+    /// fragment: "expected item, found `stmt` metavariable").
+    fn stmt_frag_err<X>(&self, what: &str) -> PResult<X> {
+        Err(PErr { pos: self.lo(), msg: format!("expected {what}, found `stmt` metavariable") })
     }
 
     pub(super) fn ty_fragment_end(&self, lo: u32) -> Option<u32> {
@@ -3755,6 +4561,7 @@ impl<'a> Parser<'a> {
         if self.ty_frags.contains(&lo) { flags |= crate::macros::TY_FRAG; }
         if self.path_frags.contains(&lo) { flags |= crate::macros::PATH_FRAG; }
         if self.block_frags.contains(&lo) { flags |= crate::macros::BLOCK_FRAG; }
+        if self.stmt_frags.contains(&lo) { flags |= crate::macros::STMT_FRAG; }
         match self.meta_frags.get(&lo) {
             Some(&"expr") => flags |= crate::macros::EXPR_FRAG,
             Some(&"literal") => flags |= crate::macros::LIT_FRAG,
@@ -3764,6 +4571,7 @@ impl<'a> Parser<'a> {
     }
 
     fn ty_inner(&mut self, plus: bool) -> PResult<TyId> {
+        if self.at_stmt_frag() { return self.stmt_frag_err("type"); }
         // rustc_parse parser/ty.rs: parse_ty_common; parser/mod.rs: eat_metavar_seq.
         // Reparse a captured type inside invisible delimiters (`as $t << n`).
         if let Some(hi) = self.ty_fragment_end(self.tok().lo) {
@@ -3821,7 +4629,7 @@ impl<'a> Parser<'a> {
                 };
                 let m = self.eat(T::KwMut);
                 let inner = self.ty_inner(false)?;
-                Ty::Ref(lt, m, inner)
+                Ty::Ref(m, OptIdent::from(lt), inner)
             }
             T::Star => {
                 self.pos += 1;
@@ -3838,7 +4646,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let elem = self.ty_plus()?;
                 if self.eat(T::Semi) {
-                    let n = self.expr()?;
+                    let n = self.anon_const(Self::expr)?;
                     self.expect(T::CloseBracket)?;
                     Ty::Array(elem, n)
                 } else {
@@ -3903,14 +4711,15 @@ impl<'a> Parser<'a> {
                     { let m = self.ast.push_row(MacCall { path, delim, toks, args }); Ty::Mac(m) }
                 } else {
                     let path = self.path(false)?;
-                    if plus && self.kind() == T::Plus && matches!(self.nth(1), T::Lifetime | T::Ident | T::PathSep | T::Question) {
-                        // bare trait object `Trait + Send` (pre-2021)
+                    if plus && self.eat_plus() {
+                        // rustc parse_remaining_bounds: a path followed by `+` is a bare trait
+                        // object (even a trailing `+`); its edition is checked when lowering.
                         let mut b = vec![Bound::Trait { hrtb: List::EMPTY, maybe: false, konst: false, async_: false, path }];
-                        while self.eat(T::Plus) {
-                            if !self.at_bound_start() {
+                        while self.at_bound_start() {
+                            b.push(self.bound()?);
+                            if !self.eat_plus() {
                                 break;
                             }
-                            b.push(self.bound()?);
                         }
                         Ty::DynTrait(self.ast.push_list(b), false)
                     } else {
@@ -3959,7 +4768,7 @@ impl<'a> Parser<'a> {
         self.expect(T::CloseParen)?;
         let ret = if self.eat(T::RArrow) { Some(self.ty()?) } else { None };
         let params = self.ast.push_list(params);
-        Ok(Ty::Fn(self.ast.push_fn_ptr(FnPtr { hrtb, unsafe_, abi, params, ret, variadic })))
+        Ok(Ty::Fn(self.ast.push_fn_ptr(FnPtr { hrtb, unsafe_, abi: OptAbi::from(abi), params, ret: OptTyId::from(ret), variadic })))
     }
 
     // ------------------------------------------------------------ patterns
@@ -4010,17 +4819,17 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let end = self.pat_range_end()?;
                 self.range_dots = dots;
-                Ok(Some(Pat::Range(Some(start), Some(end), true)))
+                Ok(Some(Pat::Range(OptExprId::from(Some(start)), OptExprId::from(Some(end)), true)))
             }
             T::DotDot => {
                 self.pos += 1;
                 if self.pat_range_end_start() {
                     let end = self.pat_range_end()?;
                     self.range_dots = false;
-                    Ok(Some(Pat::Range(Some(start), Some(end), false)))
+                    Ok(Some(Pat::Range(OptExprId::from(Some(start)), OptExprId::from(Some(end)), false)))
                 } else {
                     self.range_dots = false;
-                    Ok(Some(Pat::Range(Some(start), None, false)))
+                    Ok(Some(Pat::Range(OptExprId::from(Some(start)), OptExprId::NONE, false)))
                 }
             }
             _ => Ok(None),
@@ -4054,7 +4863,8 @@ impl<'a> Parser<'a> {
     }
 
     pub fn pat_no_or(&mut self) -> PResult<PatId> {
-        if self.exp_depth > 0 && crate::lexer::validation_enabled() && (!self.meta_frags.is_empty() || self.kind() == T::OpenParen) {
+        if self.at_stmt_frag() { return self.stmt_frag_err("pattern"); }
+        if self.exp_depth > 0 && (!self.meta_frags.is_empty() || self.kind() == T::OpenParen) {
             self.expr_fragment_pat()?;
         }
         let p = match self.kind() {
@@ -4068,7 +4878,7 @@ impl<'a> Parser<'a> {
                 if self.pat_range_end_start() {
                     let end = self.pat_range_end()?;
                     self.range_dots = false;
-                    Pat::Range(None, Some(end), false)
+                    Pat::Range(OptExprId::NONE, OptExprId::from(Some(end)), false)
                 } else {
                     Pat::Rest
                 }
@@ -4077,7 +4887,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let end = self.pat_range_end()?;
                 self.range_dots = false;
-                Pat::Range(None, Some(end), true)
+                Pat::Range(OptExprId::NONE, OptExprId::from(Some(end)), true)
             }
             T::And | T::AndAnd => {
                 self.eat_amp();
@@ -4127,7 +4937,7 @@ impl<'a> Parser<'a> {
                 let mutbl = self.eat(T::KwMut);
                 let name = self.ident_tok_or_self()?;
                 let sub = if self.eat(T::At) { Some(self.pat_no_or()?) } else { None };
-                Pat::Ident { by_ref, mutbl, name, sub }
+                Pat::Ident { by_ref, mutbl, name, sub: OptPatId::from(sub) }
             }
             T::KwBox => {
                 self.pos += 1;
@@ -4166,7 +4976,7 @@ impl<'a> Parser<'a> {
                     if simple && !matches!(self.nth(1), T::DotDot | T::DotDotEq | T::DotDotDot) {
                         let name = self.ident_tok()?;
                         let sub = if self.eat(T::At) { Some(self.pat_no_or()?) } else { None };
-                        Pat::Ident { by_ref: false, mutbl: false, name, sub }
+                        Pat::Ident { by_ref: false, mutbl: false, name, sub: OptPatId::from(sub) }
                     } else {
                         let path = self.path(true)?;
                         match self.kind() {
@@ -4180,7 +4990,8 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                                 self.expect(T::CloseParen)?;
-                                                Pat::TupleStruct(path, self.ast.push_list(v))
+                                let fields = self.ast.push_list(v);
+                                Pat::TupleStruct(self.ast.push_row(TupleStructPatRow { path, fields }))
                             }
                             T::OpenBrace => self.struct_pat(path)?,
                             T::DotDot | T::DotDotEq | T::DotDotDot => {
@@ -4226,17 +5037,17 @@ impl<'a> Parser<'a> {
                 let t = self.bump();
                 self.pos += 1;
                 let pat = self.pat_top()?;
-                fields.push(FieldPat { attrs, name: Ident { lo: t.lo, hi: t.hi }, pat, shorthand: false });
+                fields.push(FieldPat::new(attrs, Ident { lo: t.lo, hi: t.hi }, pat, false));
             } else {
                 let is_box = self.eat(T::KwBox);
                 let by_ref = self.eat(T::KwRef);
                 let mutbl = self.eat(T::KwMut);
                 let name = self.ident_tok()?;
-                let mut pat = self.mk_pat(Pat::Ident { by_ref, mutbl, name, sub: None });
+                let mut pat = self.mk_pat(Pat::Ident { by_ref, mutbl, name, sub: OptPatId::NONE });
                 if is_box {
                     pat = self.mk_pat(Pat::Box(pat));
                 }
-                fields.push(FieldPat { attrs, name, pat, shorthand: true });
+                fields.push(FieldPat::new(attrs, name, pat, true));
             }
             if !self.eat(T::Comma) {
                 break;
@@ -4244,7 +5055,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(T::CloseBrace)?;
         let fields = self.ast.push_list(fields);
-        Ok(Pat::Struct(path, fields, rest))
+        Ok(Pat::Struct(self.ast.push_row(StructPatRow::new(rest, path, fields))))
     }
 
     // ------------------------------------------------------------ blocks & statements
@@ -4281,11 +5092,10 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let stmts = self.ast.push_list(stmts);
         let attrs = self.ast.push_list(attrs);
-        self.ast.blocks.push(Block { attrs, stmts, lo, hi: self.prev_hi() });
-        Ok(BlockId(self.ast.base[3] + self.ast.blocks.len() as u32 - 1))
+        Ok(self.ast.push_block(attrs, stmts, lo, self.prev_hi()))
     }
 
-    fn stmt(&mut self) -> PResult<Stmt> {
+    fn stmt(&mut self, interpolated: bool) -> PResult<Stmt> {
         if self.kind() == T::Semi && self.doc_before() {
             return self.err("E0585: found a documentation comment that doesn't document anything");
         }
@@ -4294,7 +5104,7 @@ impl<'a> Parser<'a> {
         }
         let item_tok = self.pos;
         let pend0 = self.pending_shape.len();
-        let attrs = self.outer_attrs()?;
+        let mut attrs = self.outer_attrs()?;
         let active = attrs.is_empty() || self.cfg_active(&attrs);
         if !active && self.at_item_start() {
             self.parse_cfg_out(attrs)?;
@@ -4303,7 +5113,8 @@ impl<'a> Parser<'a> {
         }
         if active && !self.pending_shape.is_empty() { self.check_pending_attrs()?; }
         if active && self.at_item_start() && self.macros.is_some() && self.cfg_out == 0 {
-            if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs) {
+            let mut hints = Vec::new();
+            if let Some((k, entry)) = crate::builtins::attr_macro_at(self, &attrs, &mut hints) {
                 let head = self.pos;
                 self.parse_cfg_out(attrs.clone())?;
                 let x = crate::builtins::expand_attr_macro(self, &attrs, k, &entry, item_tok, head, self.pos).map_err(|(pos, msg)| PErr { pos, msg })?;
@@ -4315,8 +5126,10 @@ impl<'a> Parser<'a> {
                 self.extra_items.extend(items?);
                 return Ok(Stmt::Empty);
             }
+            crate::item_hints::mark(self, &mut attrs, &hints)?;
         }
-        let s = self.with_cfg_active(active, pend0, |p| p.stmt_after_attrs(attrs.clone(), item_tok))?;
+        self.normalize_builtin_test_attrs(&mut attrs);
+        let s = self.with_cfg_active(active, pend0, |p| p.stmt_after_attrs(attrs.clone(), interpolated))?;
         if matches!(s, Stmt::Item(_)) {
             if !active {
                 self.pending_shape.truncate(pend0);
@@ -4325,19 +5138,25 @@ impl<'a> Parser<'a> {
             let items = self.hosted_derives(&attrs, item_tok)?;
             self.extra_items.extend(items);
         }
-        if let Stmt::Expr(e, semi) = s {
+        if let Stmt::Expr(semi, e) = s {
             if !attrs.is_empty() {
                 // kept for cfg stripping at load
                 let attrs = self.ast.push_list(attrs);
-                let r = self.ast.push_row(AttrsStmt { attrs, expr: e, semi });
+                let r = self.ast.push_row(AttrsStmt::new(attrs, e, semi));
                 return Ok(Stmt::Attrs(r));
             }
         }
         Ok(s)
     }
 
-    /// `start`: the token the statement's attributes began at.
-    fn stmt_after_attrs(&mut self, attrs: Vec<Attr>, start: usize) -> PResult<Stmt> {
+    /// Interpolated statements already carry their boundary, including a let without `;`.
+    fn stmt_after_attrs(&mut self, attrs: Vec<Attr>, interpolated: bool) -> PResult<Stmt> {
+        // `super let`: only the expansion of a built-in formatting macro writes one (rustc's
+        // format_args! lowering); in written code it stays unstable syntax rustc gates
+        let super_ = self.builtin_exp > 0 && self.kind() == T::KwSuper && self.nth(1) == T::KwLet;
+        if super_ {
+            self.pos += 1;
+        }
         if self.kind() == T::KwLet {
             self.pos += 1;
             let pat = self.pat_top()?;
@@ -4360,13 +5179,11 @@ impl<'a> Parser<'a> {
                 (None, None)
             };
             // a `$s:stmt` fragment forwarded into a block is a whole statement, its `;` not part of it
-            let start_lo = self.toks.at(start).lo;
-            let interpolated = self.frag_groups.get(&start_lo).is_some_and(|&end| end == self.prev_hi());
             if !interpolated {
                 self.expect(T::Semi)?;
             }
             let attrs = self.ast.push_list(attrs);
-            let r = self.ast.push_row(LetStmt { attrs, pat, ty, init, else_ });
+            let r = self.ast.push_row(LetStmt::new(attrs, pat, OptTyId::from(ty), OptExprId::from(init), OptBlockId::from(else_), super_));
             return Ok(Stmt::Let(r));
         }
         if self.at_item_start() {
@@ -4379,12 +5196,16 @@ impl<'a> Parser<'a> {
         }
         if !attrs.is_empty() { self.closure_attrs(&attrs)?; }
         let lo = self.lo();
-        // statement-level brace macro: `m! { }` ends the statement
+        // statement-level brace macro (`m! { }` ends the statement) or `$p:path!(..)`
+        // (rustc_parse stmt.rs: parse_stmt_without_recovery parses StmtKind::MacCall before
+        // parse_expr_bottom, where MetaVarKind::Path does not extend to `!`).
         if self.mac_ahead() {
+            let path_frag = self.path_frags.contains(&{ self.tok().lo });
             let save = self.pos;
             let path = self.path(true)?;
             self.expect(T::Not)?;
-            if self.kind() == T::OpenBrace {
+            let brace = self.kind() == T::OpenBrace;
+            if brace || (path_frag && matches!(self.kind(), T::OpenParen | T::OpenBracket)) {
                 let (delim, toks) = self.delim_tt()?;
                 let e = if let Some(def) = self.rules_macro(&path) {
                     self.include_as_expr = true;
@@ -4409,14 +5230,25 @@ impl<'a> Parser<'a> {
                     let m = self.ast.push_row(MacCall { path, delim, toks, args });
                     self.mk_expr(ExprKind::Mac(m), lo)
                 };
+                if !brace {
+                    let e = self.postfix(e, lo)?;
+                    let e = self.expr_continue(e, 0, 0, lo)?;
+                    if self.eat(T::Semi) {
+                        return Ok(Stmt::Expr(true, e));
+                    }
+                    if matches!(self.kind(), T::CloseBrace | T::Eof) {
+                        return Ok(Stmt::Expr(false, e));
+                    }
+                    return self.err("expected `;` or `}` after expression");
+                }
                 if matches!(self.kind(), T::Dot | T::Question) {
                     let e = self.postfix(e, lo)?;
                     let e = self.expr_continue(e, 0, 0, lo)?;
                     let semi = self.eat(T::Semi);
-                    return Ok(Stmt::Expr(e, semi));
+                    return Ok(Stmt::Expr(semi, e));
                 }
                 let semi = self.eat(T::Semi);
-                return Ok(Stmt::Expr(e, semi));
+                return Ok(Stmt::Expr(semi, e));
             }
             self.pos = save;
         }
@@ -4429,17 +5261,31 @@ impl<'a> Parser<'a> {
                 if !semi && !matches!(self.kind(), T::CloseBrace | T::Eof) {
                     return self.err("expected `;`");
                 }
-                return Ok(Stmt::Expr(e, semi));
+                return Ok(Stmt::Expr(semi, e));
             }
             let semi = self.eat(T::Semi);
-            return Ok(Stmt::Expr(e, semi));
+            return Ok(Stmt::Expr(semi, e));
         }
-        let e = self.expr()?;
+        // rustc_parse parser/stmt.rs: parse_stmt_path_start accepts a struct
+        // literal after a captured path here. In expression-fragment position
+        // parse_expr_bottom returns the path alone instead.
+        let e = if self.at_path_frag() {
+            let path = self.path(true)?;
+            let e = if self.kind() == T::OpenBrace {
+                self.struct_expr(path, lo)?
+            } else {
+                self.mk_expr(ExprKind::Path(path), lo)
+            };
+            let e = self.postfix(e, lo)?;
+            self.expr_continue(e, 0, 0, lo)?
+        } else {
+            self.expr()?
+        };
         if self.eat(T::Semi) {
-            return Ok(Stmt::Expr(e, true));
+            return Ok(Stmt::Expr(true, e));
         }
         if matches!(self.kind(), T::CloseBrace | T::Eof) {
-            return Ok(Stmt::Expr(e, false));
+            return Ok(Stmt::Expr(false, e));
         }
         self.err("expected `;` or `}` after expression")
     }
@@ -4449,6 +5295,7 @@ impl<'a> Parser<'a> {
             T::OpenBrace | T::KwIf | T::KwMatch | T::KwLoop | T::KwWhile | T::KwFor => true,
             T::KwUnsafe => self.nth(1) == T::OpenBrace,
             T::KwConst => self.nth(1) == T::OpenBrace,
+            T::KwTry => self.nth(1) == T::OpenBrace,
             T::KwAsync => self.nth(1) == T::OpenBrace || (self.nth(1) == T::KwMove && self.nth(2) == T::OpenBrace),
             T::Lifetime => self.nth(1) == T::Colon,
             _ => false,
@@ -4490,12 +5337,23 @@ impl<'a> Parser<'a> {
     fn expr_bp(&mut self, min: u8, r: u8) -> PResult<ExprId> {
         let lo = self.lo();
         // attributes on expressions
-        if self.kind() == T::Pound {
+        if self.kind() != T::Pound {
+            self.expn_attrs_ungated = false;
+        } else {
             let at = self.tok().lo;
             // (rustc gates these when the expression is configured, not while a macro fragment is matched)
             let real = self.macros.is_some();
+            let ungated = std::mem::take(&mut self.expn_attrs_ungated);
             let attrs = self.outer_attrs()?;
-            if !attrs.is_empty() && real { self.ast.gated_syntax.push(("stmt_expr_attributes", at)); }
+            if !attrs.is_empty() && real && !ungated { self.ast.gated_syntax.push(("stmt_expr_attributes", at)); }
+            // rustc_expand expand.rs (InvocationCollectorNode for P<Expr>, expand_cfg_false): only a
+            // statement or a list element (`list_elem`) can be configured away; anywhere else a false
+            // `#[cfg]` is RemoveExprNotSupported at the attribute
+            if real && !attrs.is_empty() && !self.cfg_present(&attrs) {
+                let a = attrs.iter().find(|a| a.toks.lo >= 2 && !self.cfg_present(std::slice::from_ref(*a))).unwrap_or(&attrs[0]);
+                let pos = if a.toks.lo >= 2 { self.toks.at(a.toks.lo as usize - 2).lo } else { at };
+                return Err(PErr { pos, msg: "removing an expression is not supported in this position".to_string() });
+            }
             self.closure_attrs(&attrs)?;
         }
         let lhs = self.unary(r)?;
@@ -4723,7 +5581,8 @@ impl<'a> Parser<'a> {
                 if self.kind() == T::OpenParen {
                     let args = self.call_args()?;
                     let args = self.ast.push_list(args);
-                    let row = self.ast.push_row(MethodCallRow { name, turbofish, args });
+                    let seg = self.ast.mk_path_seg(SegKind::Ident, name, turbofish);
+                    let row = self.ast.push_row(MethodCallRow { seg, args });
                     e = self.mk_expr(ExprKind::MethodCall(e, row), lo);
                 } else {
                     e = self.mk_expr(ExprKind::Field(e, name), lo);
@@ -4803,7 +5662,7 @@ impl<'a> Parser<'a> {
         self.expect(T::OpenParen)?;
         let mut v = Vec::new();
         while self.kind() != T::CloseParen {
-            if let Some(e) = self.list_elem(0)? {
+            if let Some(e) = self.list_elem(0, false)? {
                 v.push(e);
             }
             if !self.eat(T::Comma) {
@@ -4842,6 +5701,7 @@ impl<'a> Parser<'a> {
                 match (single, self.tok_text(self.toks.at(alo))) {
                     (true, b"target_feature") => return Err(PErr { pos: self.toks.at(alo).lo, msg: "`#[target_feature]` attribute cannot be used on closures".into() }),
                     (true, b"track_caller") => self.ast.gated_syntax.push(("closure_track_caller", self.toks.at(alo).lo)),
+                    (true, b"rustc_inherit_overflow_checks") => self.closure_inherit = true,
                     _ => {}
                 }
             }
@@ -4851,8 +5711,9 @@ impl<'a> Parser<'a> {
 
     /// An element of an array / tuple / call-argument list: None when a `#[cfg(..)]` on it is false
     /// (the element is removed; Reference expressions.md [expr.attr.restriction] and
-    /// conditional-compilation.md [cfg.attr]; rustc_expand config.rs configure_expr).
-    fn list_elem(&mut self, r: u8) -> PResult<Option<ExprId>> {
+    /// conditional-compilation.md [cfg.attr]; rustc_expand config.rs configure_expr). `paren`: the
+    /// first element after a `(`, which a `)` right after it makes a parenthesized expression.
+    fn list_elem(&mut self, r: u8, paren: bool) -> PResult<Option<ExprId>> {
         let pend0 = self.pending_shape.len();
         let attrs = if self.kind() == T::Pound && self.nth(1) == T::OpenBracket { self.outer_attrs()? } else { Vec::new() };
         if !attrs.is_empty() && !self.cfg_present(&attrs) {
@@ -4860,9 +5721,67 @@ impl<'a> Parser<'a> {
             self.pending_shape.truncate(pend0);
             return Ok(None);
         }
+        // An `$e:expr` fragment keeps the attributes it was matched with (rustc_parse nonterminal.rs
+        // matches it with parse_expr_force_collect, attributes included), so a false `#[cfg]` at its
+        // start removes the element it is transcribed as: `&[$($scope,)+]` over
+        // `#[cfg(a)] Scope::A, #[cfg(not(a))] Scope::B`. Each transcription put the fragment in
+        // invisible parentheses (one pair per macro it was forwarded through); a true `#[cfg]` is
+        // left to the parenthesised expression.
+        let mut depth = 0;
+        while attrs.is_empty() && self.nth(depth) == T::OpenParen && self.synth_parens.contains(&{ self.toks.at(self.pos + depth).lo }) { depth += 1; }
+        if depth > 0 && self.nth(depth) == T::Pound && self.nth(depth + 1) == T::OpenBracket && self.nth(depth + 2) != T::Eof
+            && matches!(self.tok_text(self.toks.at(self.pos + depth + 2)), b"cfg" | b"cfg_attr")
+        {
+            // the fragment is the whole element: its outermost `)` ends the element
+            let end = self.tok_close_of(self.pos, self.toks.len()).filter(|&close| matches!(self.nth(close + 1 - self.pos), T::Comma | T::CloseParen | T::CloseBracket));
+            if let Some(end) = end {
+                let start = self.pos;
+                self.pos += depth;
+                let inner = self.outer_attrs()?;
+                if !self.cfg_present(&inner) {
+                    self.parse_stripped(|p| p.expr_bp(0, r))?;
+                    if self.pos + depth == end + 1 && (0..depth).all(|i| self.nth(i) == T::CloseParen) {
+                        self.pos = end + 1;
+                        self.pending_shape.truncate(pend0);
+                        return Ok(None);
+                    }
+                }
+                self.pos = start;
+                self.pending_shape.truncate(pend0);
+            }
+        }
         self.closure_attrs(&attrs)?;
-        let e = self.expr_bp(0, r)?;
-        Ok(Some(e))
+        let at = self.lo();
+        let outer = std::mem::replace(&mut self.list_elem_at, (at, if paren { ELEM_PAREN_FIRST } else { ELEM_LIST }));
+        let e = self.expr_bp(0, r);
+        self.list_elem_at = outer;
+        Ok(Some(e?))
+    }
+
+    /// An element of a built-in `vec!` / `smallvec!`: rustc's expansion makes it an array's element
+    /// or a call's argument (`from_elem(elem, n)`), a list element either way.
+    fn mac_list_elem(&mut self) -> PResult<ExprId> {
+        let at = self.lo();
+        let outer = std::mem::replace(&mut self.list_elem_at, (at, ELEM_MAC_ARG));
+        let e = self.expr();
+        self.list_elem_at = outer;
+        e
+    }
+
+    /// An element of a built-in `vec!`: None when a `#[cfg(..)]` on it is false. The `$x:expr`
+    /// fragment takes the attributes along into `box_new([$($x),+])` / `from_elem($elem, $n)`,
+    /// where the element is configured away as any list element is (`list_elem`; rustc_expand
+    /// expand.rs filter_map_expr).
+    fn vec_elem(&mut self) -> PResult<Option<ExprId>> {
+        let pend0 = self.pending_shape.len();
+        let attrs = if self.kind() == T::Pound && self.nth(1) == T::OpenBracket { self.outer_attrs()? } else { Vec::new() };
+        if !attrs.is_empty() && !self.cfg_present(&attrs) {
+            self.parse_stripped(|p| p.expr())?;
+            self.pending_shape.truncate(pend0);
+            return Ok(None);
+        }
+        self.closure_attrs(&attrs)?;
+        self.mac_list_elem().map(Some)
     }
 
     /// rustc_parse parse_expr_block: a labeled or unsafe block, or a closure body after its return
@@ -4883,11 +5802,19 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The cursor starts a forwarded `$p:path`. An expression a built-in macro spliced in
+    /// (`T::Interp`, e.g. an `assert_eq!` operand) keeps its authored span, which can be such a
+    /// start, but it is parsed already: it is no path syntax.
+    fn at_path_frag(&self) -> bool {
+        self.kind() != T::Interp && self.path_frags.contains(&{ self.tok().lo })
+    }
+
     fn primary(&mut self, r: u8) -> PResult<ExprId> {
+        if self.at_stmt_frag() { return self.stmt_frag_err("expression"); }
         let lo = self.lo();
         // rustc_parse parser/expr.rs: parse_expr_bottom returns a Path expression
         // for MetaVarKind::Path; calls follow, but `{ .. }` and `::` do not extend it.
-        if self.path_frags.contains(&{ self.tok().lo }) {
+        if self.at_path_frag() {
             let path = self.path(true)?;
             return Ok(self.mk_expr(ExprKind::Path(path), lo));
         }
@@ -4911,7 +5838,7 @@ impl<'a> Parser<'a> {
                 if self.eat(T::CloseParen) {
                     return Ok(self.mk_expr(ExprKind::Tuple(List::EMPTY), lo));
                 }
-                let first = self.list_elem(r & ALLOW_LET)?;
+                let first = self.list_elem(r & ALLOW_LET, true)?;
                 if let Some(f) = first {
                     if self.eat(T::CloseParen) {
                         return Ok(self.mk_expr(ExprKind::Paren(f), lo));
@@ -4922,7 +5849,7 @@ impl<'a> Parser<'a> {
                     if self.kind() == T::CloseParen {
                         break;
                     }
-                    if let Some(e) = self.list_elem(r & ALLOW_LET)? {
+                    if let Some(e) = self.list_elem(r & ALLOW_LET, false)? {
                         v.push(e);
                     }
                 }
@@ -4935,10 +5862,10 @@ impl<'a> Parser<'a> {
                 if self.eat(T::CloseBracket) {
                     return Ok(self.mk_expr(ExprKind::Array(List::EMPTY), lo));
                 }
-                let first = self.list_elem(0)?;
+                let first = self.list_elem(0, false)?;
                 if let Some(f) = first {
                     if self.eat(T::Semi) {
-                        let n = self.expr()?;
+                        let n = self.anon_const(Self::expr)?;
                         self.expect(T::CloseBracket)?;
                         return Ok(self.mk_expr(ExprKind::Repeat(f, n), lo));
                     }
@@ -4948,7 +5875,7 @@ impl<'a> Parser<'a> {
                     if self.kind() == T::CloseBracket {
                         break;
                     }
-                    if let Some(e) = self.list_elem(0)? {
+                    if let Some(e) = self.list_elem(0, false)? {
                         v.push(e);
                     }
                 }
@@ -4968,13 +5895,15 @@ impl<'a> Parser<'a> {
             }
             T::KwConst if self.nth(1) == T::OpenBrace => {
                 self.pos += 1;
-                let b = self.block()?;
+                let b = self.anon_const(Self::block)?;
                 Ok(self.mk_expr(ExprKind::ConstBlock(b), lo))
             }
-            T::KwTry if self.nth(1) == T::OpenBrace && self.cfg_out > 0 => {
+            // (`try` is a keyword from 2018 on; feature_gate.rs gates the block)
+            T::KwTry if self.nth(1) == T::OpenBrace => {
                 self.pos += 1;
+                self.no_block_frag()?;
                 let b = self.block()?;
-                Ok(self.mk_expr(ExprKind::Block(b, OptIdent::NONE), lo))
+                Ok(self.mk_expr(ExprKind::TryBlock(b), lo))
             }
             T::Lifetime => {
                 let label = self.label()?;
@@ -5036,7 +5965,7 @@ impl<'a> Parser<'a> {
                         Ok((pat, guard, body))
                     })?;
                     let attrs = self.ast.push_list(attrs);
-                    arms.push(Arm { attrs, pat, guard, body });
+                    arms.push(Arm { attrs, pat, guard: OptExprId::from(guard), body });
                 }
                 self.pos += 1;
                 let arms = self.ast.push_list(arms);
@@ -5108,12 +6037,24 @@ impl<'a> Parser<'a> {
                 let path = self.path(true)?;
                 if self.kind() == T::Not && matches!(self.nth(1), T::OpenParen | T::OpenBracket | T::OpenBrace) {
                     // rustc_parse expr.rs parse_expr_path_start: MacroInvocationWithQualifiedPath
-                    if !path.no_qself() && crate::lexer::validation_enabled() {
+                    if !path.no_qself() {
                         return Err(PErr { pos: lo, msg: "macros cannot use qualified paths".to_string() });
                     }
                     self.pos += 1;
                     let (delim, toks) = self.delim_tt()?;
+                    self.macro_scope_miss.set(u32::MAX);
                     if let Some(def) = self.rules_macro(&path) {
+                        // rustc_expand InvocationCollector: the expression's outer attributes are
+                        // gated (visit_expr), except where the call is a list element by itself
+                        // (filter_map_expr: an array's, a tuple's, a call's) or a method call's
+                        // receiver (visit_method_receiver_expr)
+                        let elem = self.list_elem_at.0 == lo && match self.kind() {
+                            T::Comma => true,
+                            T::CloseParen | T::CloseBracket | T::CloseBrace => self.list_elem_at.1 != ELEM_PAREN_FIRST,
+                            T::Semi => self.list_elem_at.1 == ELEM_MAC_ARG,
+                            _ => false,
+                        };
+                        let receiver = self.kind() == T::Dot && matches!(self.nth(1), T::Ident | T::RawIdent) && matches!(self.nth(2), T::OpenParen | T::PathSep);
                         self.include_as_expr = true;
                         self.cfg_select_rest.borrow_mut().clear();
                         let start = self.expand_call(&def, toks, lo);
@@ -5122,6 +6063,7 @@ impl<'a> Parser<'a> {
                         let rest = std::mem::take(&mut *self.cfg_select_rest.borrow_mut());
                         let include = def.builtin < crate::builtins::HOSTED && crate::builtins::from_id(def.builtin) == crate::builtins::Builtin::Include;
                         let e = self.in_expansion(start, |p| {
+                            p.expn_attrs_ungated = elem || receiver;
                             let e = p.expr()?;
                             if p.kind() == T::Semi && def.builtin == 0 && crate::macros::uses::recording() {
                                 let file = p.bctx.as_ref().map_or("", |c| c.path.as_str()).to_string();
@@ -5136,6 +6078,12 @@ impl<'a> Parser<'a> {
                     }
                     if let Some(e) = self.builtin_mac_expr(&path, toks, lo)? {
                         return Ok(e);
+                    }
+                    // a macro the crate imports elsewhere, which no import of this module reaches
+                    // (rules_macro_inner): rustc's resolve error, not a call left unexpanded
+                    if let Some(seg) = self.ast.segs(path.segs).last().filter(|s| self.ast.seg_name(**s).lo == self.macro_scope_miss.get()) {
+                        let name = String::from_utf8_lossy(self.seg_bytes(*seg)).trim_start_matches("r#").to_string();
+                        return Err(PErr { pos: self.ast.seg_name(*seg).lo, msg: format!("cannot find macro `{name}` in this scope") });
                     }
                     let args = self.mac_args(&path, toks);
                     return Ok({ let m = self.ast.push_row(MacCall { path, delim, toks, args }); self.mk_expr(ExprKind::Mac(m), lo) });
@@ -5176,13 +6124,14 @@ impl<'a> Parser<'a> {
             let name = Ident { lo: t.lo, hi: t.hi };
             if self.eat(T::Colon) {
                 let e = self.with_cfg_active(active, pend0, |p| p.expr())?;
-                fields.push(FieldExpr { attrs, name, expr: e, shorthand: false });
+                fields.push(FieldExpr::new(attrs, name, e, false));
             } else {
                 if !active { self.pending_shape.truncate(pend0); }
-                let segs = self.mk_segs(vec![PathSeg::new(SegKind::Ident, name, GenericArgsId::NONE)], false);
+                let seg = self.ast.mk_path_seg(SegKind::Ident, name, GenericArgsId::NONE);
+                let segs = self.mk_segs(vec![seg], false);
                 let p = Path { segs, lo: t.lo };
                 let e = self.mk_expr(ExprKind::Path(p), t.lo);
-                fields.push(FieldExpr { attrs, name, expr: e, shorthand: true });
+                fields.push(FieldExpr::new(attrs, name, e, true));
             }
             if !self.eat(T::Comma) {
                 break;
@@ -5190,11 +6139,12 @@ impl<'a> Parser<'a> {
         }
         self.expect(T::CloseBrace)?;
         let fields = self.ast.push_list(fields);
-        let row = self.ast.push_row(StructRow { path, fields, base: OptExprId::from(base), rest });
+        let row = self.ast.push_row(StructRow::new(path, fields, OptExprId::from(base), rest));
         Ok(self.mk_expr(ExprKind::Struct(row), lo))
     }
 
     fn closure(&mut self, is_async: bool, is_static: bool, r: u8, lo: u32) -> PResult<ExprId> {
+        let inherit_overflow_checks = std::mem::take(&mut self.closure_inherit);
         let is_move = self.eat(T::KwMove);
         let mut params = Vec::new();
         if !self.eat(T::OrOr) {
@@ -5206,7 +6156,7 @@ impl<'a> Parser<'a> {
                 let attrs = self.ast.push_list(attrs);
                 let pat = self.pat_no_or()?;
                 let ty = if self.eat(T::Colon) { Some(self.ty()?) } else { None };
-                params.push(ClosureParam { attrs, pat, ty });
+                params.push(ClosureParam { attrs, pat, ty: OptTyId::from(ty) });
                 if !self.eat(T::Comma) {
                     break;
                 }
@@ -5233,25 +6183,25 @@ impl<'a> Parser<'a> {
             let blo = self.ast.expr(body).lo;
             let stmts = match ret {
                 Some(t) => {
-                    let pat = self.mk_pat(Pat::Ident { by_ref: false, mutbl: false, name, sub: None });
-                    let segs = self.mk_segs(vec![PathSeg::new(SegKind::Ident, name, GenericArgsId::NONE)], false);
+                    let pat = self.mk_pat(Pat::Ident { by_ref: false, mutbl: false, name, sub: OptPatId::NONE });
+                    let seg = self.ast.mk_path_seg(SegKind::Ident, name, GenericArgsId::NONE);
+                    let segs = self.mk_segs(vec![seg], false);
                     let path = Path { segs, lo: blo };
                     let tail = self.mk_expr(ExprKind::Path(path), blo);
-                    let r = self.ast.push_row(LetStmt { attrs: List::EMPTY, pat, ty: Some(t), init: Some(body), else_: None });
-                    vec![Stmt::Let(r), Stmt::Expr(tail, false)]
+                    let r = self.ast.push_row(LetStmt::new(List::EMPTY, pat, OptTyId::from(Some(t)), OptExprId::from(Some(body)), OptBlockId::NONE, false));
+                    vec![Stmt::Let(r), Stmt::Expr(false, tail)]
                 }
-                None => vec![Stmt::Expr(body, false)],
+                None => vec![Stmt::Expr(false, body)],
             };
             let stmts = self.ast.push_list(stmts);
-            self.ast.blocks.push(Block { attrs: List::EMPTY, stmts, lo: blo, hi: self.prev_hi() });
-            let b = BlockId(self.ast.base[3] + self.ast.blocks.len() as u32 - 1);
+            let b = self.ast.push_block(List::EMPTY, stmts, blo, self.prev_hi());
             let fut = self.mk_expr(ExprKind::Async(crate::ast::ASYNC_CLOSURE_BODY, b), blo);
             let params = self.ast.push_list(params);
-            let row = self.ast.push_row(ClosureRow { is_move, is_async, is_static, params, ret: None, body: fut });
+            let row = self.ast.push_row(ClosureRow { is_move, is_async, is_static, params, ret: OptTyId::NONE, body: fut, inherit_overflow_checks });
             return Ok(self.mk_expr(ExprKind::Closure(row), lo));
         }
         let params = self.ast.push_list(params);
-        let row = self.ast.push_row(ClosureRow { is_move, is_async, is_static, params, ret, body });
+        let row = self.ast.push_row(ClosureRow { is_move, is_async, is_static, params, ret: OptTyId::from(ret), body, inherit_overflow_checks });
         Ok(self.mk_expr(ExprKind::Closure(row), lo))
     }
 
@@ -5298,7 +6248,7 @@ impl<'a> Parser<'a> {
         self.cond_check(c, true)?;
         let b = self.block()?;
         self.no_loop_else("while")?;
-        let row = self.ast.push_row(WhileRow { cond: c, body: b, label });
+        let row = self.ast.push_row(WhileRow { cond: c, body: b, label: OptIdent::from(label) });
         Ok(self.mk_expr(ExprKind::While(row), lo))
     }
     fn for_expr(&mut self, label: Option<Ident>, lo: u32) -> PResult<ExprId> {
@@ -5308,7 +6258,7 @@ impl<'a> Parser<'a> {
         let it = self.expr_ns()?;
         let b = self.block()?;
         self.no_loop_else("for")?;
-        let row = self.ast.push_row(ForRow { pat: p, iter: it, body: b, label });
+        let row = self.ast.push_row(ForRow { pat: p, iter: it, body: b, label: OptIdent::from(label) });
         Ok(self.mk_expr(ExprKind::For(row), lo))
     }
 }
@@ -5336,10 +6286,14 @@ pub fn parse_source<'a>(sess: &'a std::sync::Arc<crate::Session>, src: &'a [u8],
 pub fn parse_source_mode<'a>(sess: &'a std::sync::Arc<crate::Session>, src: &'a [u8], edition: u16, lazy: bool) -> Result<Parser<'a>, (u32, String)> {
     let mut toks = Vec::with_capacity(src.len() / 4);
     crate::lexer::lex(src, edition, &mut toks).map_err(|e| (e.pos, e.msg.to_string()))?;
-    crate::lexer::validate_file(src, &toks, edition).map_err(|e| (e.pos, e.msg.to_string()))?;
+    let lowers = crate::lexer::validate_file(src, &toks, edition).map_err(|e| (e.pos, e.msg.to_string()))?;
     let mut p = Parser::new(sess, src, toks, edition);
+    p.lit_errs = lowers.into_iter().map(|e| (e.pos, e.msg.into_owned())).collect();
     p.lazy_bodies = lazy;
     p.parse_file().map_err(|e| (e.pos, e.msg))?;
+    if let Some((pos, msg)) = p.lit_errs.first() {
+        return Err((*pos, msg.clone()));
+    }
     Ok(p)
 }
 
@@ -5351,6 +6305,68 @@ fn origin_of<'t>(tok_origin: impl Into<OSegRef<'t, Maps>>, pos: u32) -> Option<u
     }
 }
 
+/// The `use` items of a parser's tokens, scanned as they grow (`Parser::may_import`).
+#[derive(Default)]
+struct ImportSummary {
+    scanned: usize,
+    binds: crate::fxhash::HashSet<String>,
+    globs: Vec<Vec<String>>,
+    /// (module, name, kind): does a glob of `globs` name a proc macro `name` of that kind
+    glob_hits: crate::fxhash::HashMap<(String, String, u8), bool>,
+}
+
+/// The edition of the token at `pos` (rustc `Span::edition`: the ExpnData edition of its
+/// context's outer expansion, hygiene.rs): the file's for its own text and for fragments
+/// substituted from it, a `macro_rules!` definition's for the tokens its body wrote, a proc
+/// macro's crate's for the tokens it made (pm_editions), and the invoking text's for the rest of
+/// built-in, derive and proc-macro output. `tables` gives the origin, rules, call-site and
+/// made-token tables that hold `pos` (a lazily parsed body has its own).
+fn edition_of<'a>(edition: u16, src_len: u32, mut pos: u32,
+    tables: impl Fn(u32) -> (OSegRef<'a, Maps>, OSegRef<'a, Rules>, OSegRef<'a, Regions>, OSegRef<'a, Regions>)) -> u16 {
+    for _ in 0..4096 {
+        if pos < src_len { return edition; }
+        let (origins, rules, calls, made) = tables(pos);
+        if let Some((_, r)) = made.floor(pos) {
+            if pos < r.1 { return r.2 as u16; }
+        }
+        if let Some(origin) = origin_of(origins, pos).filter(|&o| o != pos) { pos = origin; continue; }
+        if let Some((_, r)) = rules.floor(pos) {
+            if pos < r.1 { return r.3; }
+        }
+        match region_of(calls, pos).filter(|&call| call != pos) {
+            Some(call) => pos = call,
+            None => break,
+        }
+    }
+    edition
+}
+
+/// `ParsedFile::diagnostic_pos` for positions asked mostly in rising order: the first lookup in
+/// a position's expansion table walks forward from the last one (origin_table.rs FloorCursor).
+pub struct DiagnosticPositions<'a> {
+    file: &'a ParsedFile,
+    /// the table walked (the file's, or a lazily parsed part's) and its cursor
+    regions: Option<(&'a Table<Regions>, crate::origin_table::FloorCursor<'a, Regions>)>,
+}
+
+impl DiagnosticPositions<'_> {
+    /// `diagnostic_pos(pos)`.
+    pub fn at(&mut self, pos: u32) -> u32 {
+        let file = self.file;
+        if file.token_input || pos < file.src_len { return file.diagnostic_pos(pos); }
+        let table = file.tables(pos).1;
+        if self.regions.as_ref().is_none_or(|(t, _)| !std::ptr::eq(*t, table)) {
+            self.regions = Some((table, OSegRef::from(table).floor_cursor()));
+        }
+        let (_, cursor) = self.regions.as_mut().expect("the cursor just set");
+        match cursor.floor(pos) {
+            // (the rest of the chain is call sites: no rising run)
+            Some((_, r)) if pos <= r.1 && r.2 != pos => file.diagnostic_pos(r.2),
+            _ => file.src_len,
+        }
+    }
+}
+
 /// The call site of the expansion whose text contains `pos` (regions ascending, disjoint).
 fn region_of<'t>(exp_map: impl Into<OSegRef<'t, Regions>>, pos: u32) -> Option<u32> {
     let (_, r) = exp_map.into().floor(pos)?;
@@ -5359,6 +6375,55 @@ fn region_of<'t>(exp_map: impl Into<OSegRef<'t, Regions>>, pos: u32) -> Option<u
     } else {
         None
     }
+}
+
+/// The expansion tables `authored_pos` reads at a position: fragment origins (tok_origin), call
+/// sites (exp_map), macro_rules regions (rules_exp), body tokens' definition positions
+/// (body_origin), and, while the file parses, fragments' `$x` positions (meta_origin).
+struct AuthoredTables<'t> {
+    tok_origin: OSegRef<'t, Maps>,
+    exp_map: OSegRef<'t, Regions>,
+    rules_exp: OSegRef<'t, Rules>,
+    body_origin: OSegRef<'t, Maps>,
+    meta_origin: Option<OSegRef<'t, Maps>>,
+}
+
+/// Where rustc reports a diagnostic about the token at `pos`: its emitter keeps the spans a
+/// `macro_rules!` of this crate wrote and walks the others back to their call sites. In order:
+/// the file's own text is itself; with `meta_origin` (a parse or match error), a fragment other
+/// than a `tt` substituted for `$x` is at that `$x` (rustc transcribe_pnr: an invisible group
+/// spanned there); a substituted fragment token is at its argument; a token a macro_rules of
+/// this file wrote is at its place in the definition; anything else is at its expansion's call
+/// site. Each step continues from where it lands (a fragment forwarded through two macros, a
+/// macro defined by a macro).
+fn authored_pos<'t>(mut pos: u32, src_len: u32, tables: impl Fn(u32) -> AuthoredTables<'t>) -> u32 {
+    for _ in 0..4096 {
+        if pos < src_len { return pos; }
+        let t = tables(pos);
+        if let Some((_, (at, var, n))) = t.meta_origin.and_then(|m| m.floor_exact(pos)) {
+            if pos < at + n && var != pos {
+                pos = var;
+                continue;
+            }
+        }
+        if let Some(o) = origin_of(t.tok_origin, pos) {
+            pos = o;
+            continue;
+        }
+        if let Some((_, r)) = t.rules_exp.floor(pos) {
+            if pos < r.1 {
+                if let Some(d) = origin_of(t.body_origin, pos) {
+                    pos = d;
+                    continue;
+                }
+            }
+        }
+        match region_of(t.exp_map, pos) {
+            Some(c) if c != pos => pos = c,
+            _ => break,
+        }
+    }
+    pos.min(src_len)
 }
 
 /// Resolve macro positions before interpreting a source span. A full origin is terminal:
@@ -5382,6 +6447,15 @@ fn source_origin<'a>(mut pos: u32, exact: bool, src_len: u32,
 }
 
 impl Parser<'_> {
+    /// Where rustc reports a parse or match error at `pos` (authored_pos with the fragments'
+    /// `$x` positions; the tables hold a lazily parsed part's rows over its file's).
+    fn parse_error_pos(&self, pos: u32) -> u32 {
+        authored_pos(pos, self.src.len() as u32, |_| AuthoredTables {
+            tok_origin: self.tok_origin.view(), exp_map: self.exp_map.view(), rules_exp: self.rules_exp.view(),
+            body_origin: self.body_origin.view(), meta_origin: Some(self.meta_origin.view()),
+        })
+    }
+
     pub fn source_span(&self, pos: u32) -> SourceSpan {
         match source_origin(pos, true, self.src.len() as u32, |_| (self.tok_origin.view(), self.exp_map.view(), self.token_origins.view())) {
             Ok(span) => span,
@@ -5391,6 +6465,11 @@ impl Parser<'_> {
                 SourceSpan { file: 0, lo, hi }
             }
         }
+    }
+
+    /// The edition of the token at `pos` while parsing (ParsedFile::edition_at once published).
+    pub fn edition_at(&self, pos: u32) -> u16 {
+        edition_of(self.edition, self.src.len() as u32, pos, |_| (self.tok_origin.view(), self.rules_exp.view(), self.exp_map.view(), self.pm_editions.view()))
     }
 
     /// Source spans for nested proc-macro inputs. Ordinary Rust retains its parser offsets
@@ -5408,6 +6487,12 @@ impl Parser<'_> {
 
     fn append_origins(&mut self, expansion: &crate::builtins::Expansion, call: u32) {
         let base = (self.src.len() + self.ext.len()) as u32;
+        // the tokens a proc macro made have its crate's edition, and are the macro's own code
+        // (lints are not reported in them): a row for each run of them, also where the call
+        // site gives the same edition
+        for &(lo, hi, edition) in &expansion.editions {
+            self.pm_editions.push((base + lo, base + hi, edition as u32));
+        }
         if expansion.origins.is_empty() {
             let source = self.source_span(call);
             self.token_origins.extend(expansion.toks.iter().map(|t| TokenOrigin { lo: base + t.lo, hi: base + t.hi, source }));
@@ -5445,7 +6530,7 @@ pub enum ExpnKind { Root, LocalRules, ExternalRules, Builtin }
 /// A parsed file that owns its source, tokens and tree.
 pub struct ParsedFile {
     /// the file's source followed by the text of its macro expansions
-    pub src: crate::arena::Arena<u8>,
+    pub src: FileSrc,
     pub toks: crate::packed::PackedToks,
     pub ast: Ast,
     pub edition: u16,
@@ -5457,6 +6542,8 @@ pub struct ParsedFile {
     pub src_len: u32,
     /// Cached path/source identity, shared by file metadata and front-image lookups.
     pub source_hash: std::sync::OnceLock<(String, u128)>,
+    /// How this parse numbers the file (ParsedFile::numbering): on its first use, or its image's.
+    pub numbering: std::sync::OnceLock<u128>,
     /// substituted fragment tokens -> their origin (Parser::tok_origin)
     pub tok_origin: Table<Maps>,
     pub token_origins: Table<Origins>,
@@ -5464,10 +6551,15 @@ pub struct ParsedFile {
     pub token_input: bool,
     pub sources: Option<std::sync::Arc<SourceRegistry>>,
     /// macro_rules expansion regions with their macro's definition position (Parser::rules_exp;
-    /// u32::MAX: defined in another file)
-    pub rules_exp: Table<Regions>,
+    /// u32::MAX: defined in another file) and the definition's edition
+    pub rules_exp: Table<Rules>,
     /// macro_rules body tokens -> definition positions (Parser::body_origin)
     pub body_origin: Table<Maps>,
+    /// substituted fragments -> their `$x` (Parser::meta_origin; a lazily parsed body's parse
+    /// errors read it, and the part keeps none: its parse is the only reader)
+    pub meta_origin: Table<Maps>,
+    /// tokens a proc macro made, with its crate's edition (Parser::pm_editions)
+    pub pm_editions: Table<Regions>,
     /// the fn bodies this parse skipped (FnSig::lazy_body) and what parsing them later needs
     pub lazy: FileLazy,
     /// Immutable body segments, published when their owners are demanded.
@@ -5478,6 +6570,33 @@ pub struct ParsedFile {
     pub image: Option<ImageLoc>,
     /// Writes this file's lazily parsed part as an image (ImageSink::part) before it is published.
     pub sink: Option<std::sync::Arc<dyn ImageSink>>,
+    /// The regions of the text whose lines count from another text (LineOrigins::locate).
+    pub line_origins: LineOrigins,
+}
+
+/// The regions of a file's text that were copied from another text and count their lines from
+/// there. A save that holds items back for a restart (reload's hold_back) puts their running text
+/// past the end of the saved text: line!(), column!() and the locations its code passes and panics
+/// with name its line in the running file, as fns of it compiled before the save do. Per region,
+/// in order: its start in this text (a line start), and the line and column the region's first
+/// byte has in the text it came from. A region runs to the next one, or the end of the text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineOrigins(pub Vec<(u32, u32, u32)>);
+
+impl LineOrigins {
+    /// Where the first region starts: the text before it is the file's own.
+    pub fn start(&self) -> Option<u32> {
+        self.0.first().map(|r| r.0)
+    }
+
+    /// The line and column of position `pos` (`here`: its line and column in this text), counted
+    /// from where its region came from. `line_of` is a position's line in this text.
+    pub fn locate(&self, pos: u32, here: (usize, usize), line_of: impl Fn(u32) -> usize) -> (usize, usize) {
+        let i = self.0.partition_point(|r| r.0 <= pos);
+        let Some(&(at, line, col)) = i.checked_sub(1).map(|i| &self.0[i]) else { return here };
+        let first = line_of(at);
+        if here.0 <= first { (line as usize, col as usize + here.1 - 1) } else { (line as usize + here.0 - first, here.1) }
+    }
 }
 
 /// A written front image: the compiler's image store (its file name) and the entry's key.
@@ -5492,10 +6611,11 @@ pub struct ImageLoc {
 /// lazily parsed part before ParsedFile::part publishes it. Both are no-ops when the arrays do not
 /// qualify or the write fails (they stay on the heap).
 pub trait ImageSink: Send + Sync {
-    /// true: `pf`'s arrays are mapped now (`pf.image` set)
-    fn file(&self, path: &str, pf: &mut ParsedFile) -> bool;
-    /// `part`/`ast`: the file's first lazily parsed part, not yet published
-    fn part(&self, pf: &ParsedFile, part: &mut FilePart, ast: &mut Ast);
+    /// Some(the image's bytes): `pf`'s arrays are mapped now (`pf.image` set)
+    fn file(&self, path: &str, pf: &mut ParsedFile) -> Option<usize>;
+    /// `part`/`ast`: the file's first lazily parsed part, not yet published; the bytes of the image
+    /// written for it (0: none)
+    fn part(&self, pf: &ParsedFile, part: &mut FilePart, ast: &mut Ast) -> usize;
 }
 
 /// A file's LazyCtx (None: the load skipped no body). A restored collected image keeps it
@@ -5514,14 +6634,16 @@ impl FileLazy {
     /// An encoded `Option<Box<LazyCtx>>` in a checksummed image.
     pub fn mapped(bytes: &'static [u8]) -> Self { Self { bytes: Some(bytes), value: std::sync::OnceLock::new() } }
     pub fn as_ref(&self) -> Option<&LazyCtx> {
-        self.value.get_or_init(|| crate::crate_image::decode(self.bytes.expect("mapped LazyCtx"))
-            .expect("checksummed collected LazyCtx")).as_deref()
+        self.value.get_or_init(|| {
+            let mut r = crate::crate_image::Decode::new(self.bytes.expect("mapped LazyCtx"));
+            crate::crate_image::read_lazy(&mut r).filter(|_| r.bytes.is_empty()).expect("checksummed collected LazyCtx")
+        }).as_deref()
     }
     pub fn is_some(&self) -> bool {
         match (self.value.get(), self.bytes) {
             (Some(v), _) => v.is_some(),
-            // Option's encoding: a 1 byte, then the value
-            (None, Some(b)) => b.first() == Some(&1),
+            // Both plain and compressed tags represent a present context.
+            (None, Some(b)) => matches!(b.first(), Some(1 | 2)),
             (None, None) => false,
         }
     }
@@ -5542,6 +6664,344 @@ pub struct LazyCtx {
     pub s2_fmt: bool,
 }
 
+/// File source bytes (`0..src_len` authored source followed by `src_len..` macro expansion text).
+/// Cold parses start as `Plain(Arena::Owned(Vec<u8>))`. Mapped images store either raw
+/// `Plain(Arena::Mapped)` (tiny/incompressible files) or `Deferred(Arc<DeferredSrc>)`
+/// (LZ4-compressed or immutable-disk-backed, decoded lazily on first read).
+#[derive(Clone)]
+pub struct FileSrc(FileSrcStorage);
+
+#[derive(Clone)]
+enum FileSrcStorage {
+    Plain(crate::arena::Arena<u8>),
+    Deferred(std::sync::Arc<DeferredSrc>),
+}
+
+/// Backing representation for a deferred mapped `FileSrc`.
+pub enum SrcBacking {
+    /// Whole `authored ++ ext` LZ4 frame mapped in `front_run` (`S_SRC_LZ4`).
+    Lz4(&'static [u8]),
+    /// Authored `0..src_len` lives at an immutable disk path (`S_SRC_DISK`), verified against
+    /// `hash`; expansion tail `src_len..` is raw mapped or LZ4-framed in `front_run`.
+    Disk {
+        path: Box<str>,
+        hash: u128,
+        ext_len: usize,
+        ext_lz4: bool,
+        ext_bytes: &'static [u8],
+    },
+}
+
+struct DeferredSrc {
+    src_len: usize,
+    total_len: usize,
+    backing: SrcBacking,
+    materialized: std::sync::OnceLock<std::sync::Arc<Vec<u8>>>,
+}
+
+impl DeferredSrc {
+    fn materialize(&self) -> &[u8] {
+        self.materialized.get_or_init(|| match &self.backing {
+            SrcBacking::Lz4(frame) => {
+                let bytes = crate::lz4::decompress_framed(frame, self.total_len)
+                    .expect("validated front source LZ4 frame");
+                assert_eq!(bytes.len(), self.total_len);
+                std::sync::Arc::new(bytes)
+            }
+            SrcBacking::Disk { path, hash, ext_len, ext_lz4, ext_bytes } => {
+                let mut bytes = std::fs::read(path.as_ref())
+                    .unwrap_or_else(|e| panic!("cached immutable source file vanished: {path}: {e}"));
+                assert!(
+                    bytes.len() == self.src_len && crate::crate_image::file_hash(path, &bytes) == *hash,
+                    "cached immutable source file changed: {path}"
+                );
+                if *ext_len > 0 {
+                    bytes.reserve_exact(*ext_len);
+                    if *ext_lz4 {
+                        let tail = crate::lz4::decompress_framed(ext_bytes, *ext_len)
+                            .expect("validated front source disk expansion tail");
+                        assert_eq!(tail.len(), *ext_len);
+                        bytes.extend_from_slice(&tail);
+                    } else {
+                        bytes.extend_from_slice(ext_bytes);
+                    }
+                }
+                assert_eq!(bytes.len(), self.total_len);
+                std::sync::Arc::new(bytes)
+            }
+        })
+    }
+}
+
+impl Default for FileSrc {
+    fn default() -> Self { Self(FileSrcStorage::Plain(Default::default())) }
+}
+
+impl From<Vec<u8>> for FileSrc {
+    fn from(v: Vec<u8>) -> Self { Self(FileSrcStorage::Plain(v.into())) }
+}
+
+impl From<crate::arena::Arena<u8>> for FileSrc {
+    fn from(a: crate::arena::Arena<u8>) -> Self { Self(FileSrcStorage::Plain(a)) }
+}
+
+impl std::ops::Deref for FileSrc {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => a,
+            FileSrcStorage::Deferred(d) => d.materialize(),
+        }
+    }
+}
+
+impl FileSrc {
+    pub fn mapped(bytes: &'static [u8]) -> Self {
+        Self(FileSrcStorage::Plain(crate::arena::Arena::Mapped(bytes)))
+    }
+
+    pub fn lz4(frame: &'static [u8], src_len: usize, total_len: usize, cold: Option<Vec<u8>>) -> Self {
+        let materialized = match cold {
+            Some(v) => std::sync::OnceLock::from(std::sync::Arc::new(v)),
+            None => std::sync::OnceLock::new(),
+        };
+        Self(FileSrcStorage::Deferred(std::sync::Arc::new(DeferredSrc {
+            src_len,
+            total_len,
+            backing: SrcBacking::Lz4(frame),
+            materialized,
+        })))
+    }
+
+    pub fn disk(
+        path: &str,
+        hash: u128,
+        src_len: usize,
+        ext_len: usize,
+        ext_lz4: bool,
+        ext_bytes: &'static [u8],
+        cold: Option<Vec<u8>>,
+    ) -> Self {
+        let materialized = match cold {
+            Some(v) => std::sync::OnceLock::from(std::sync::Arc::new(v)),
+            None => std::sync::OnceLock::new(),
+        };
+        Self(FileSrcStorage::Deferred(std::sync::Arc::new(DeferredSrc {
+            src_len,
+            total_len: src_len + ext_len,
+            backing: SrcBacking::Disk {
+                path: path.into(),
+                hash,
+                ext_len,
+                ext_lz4,
+                ext_bytes,
+            },
+            materialized,
+        })))
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => a.len(),
+            FileSrcStorage::Deferred(d) => d.total_len,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => a.is_mapped(),
+            FileSrcStorage::Deferred(_) => true,
+        }
+    }
+
+    #[inline]
+    pub fn is_materialized(&self) -> bool {
+        match &self.0 {
+            FileSrcStorage::Plain(_) => true,
+            FileSrcStorage::Deferred(d) => d.materialized.get().is_some(),
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => a.heap_bytes(),
+            FileSrcStorage::Deferred(d) => d.materialized.get().map_or(0, |a| a.capacity()),
+        }
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        if let FileSrcStorage::Plain(a) = &mut self.0 {
+            a.shrink_to_fit();
+        }
+    }
+
+    pub fn extend_from_slice(&mut self, x: &[u8]) {
+        match &mut self.0 {
+            FileSrcStorage::Plain(a) => a.extend_from_slice(x),
+            FileSrcStorage::Deferred(d) => {
+                let mut v = d.materialize().to_vec();
+                v.extend_from_slice(x);
+                self.0 = FileSrcStorage::Plain(v.into());
+            }
+        }
+    }
+
+    pub fn take_owned_vec(&mut self) -> Option<Vec<u8>> {
+        match &mut self.0 {
+            FileSrcStorage::Plain(crate::arena::Arena::Owned(v)) => Some(std::mem::take(v)),
+            _ => None,
+        }
+    }
+
+    /// Pre-populates a deferred `FileSrc`'s shared `OnceLock` with an already-owned cold buffer,
+    /// avoiding redundant decompression/reads during cold check while sharing the `Arc` with both
+    /// `CompactTokProvider` and `SourceRegistry`.
+    pub fn populate_cold(&self, cold: Vec<u8>) {
+        if let FileSrcStorage::Deferred(d) = &self.0 {
+            let _ = d.materialized.set(std::sync::Arc::new(cold));
+        }
+    }
+
+    pub fn lz4_frame(&self) -> Option<&'static [u8]> {
+        match &self.0 {
+            FileSrcStorage::Deferred(d) => match &d.backing {
+                SrcBacking::Lz4(f) => Some(*f),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn disk_backing(&self) -> Option<(&str, u128, usize, bool, &'static [u8])> {
+        match &self.0 {
+            FileSrcStorage::Deferred(d) => match &d.backing {
+                SrcBacking::Disk { path, hash, ext_len, ext_lz4, ext_bytes } => {
+                    Some((path, *hash, *ext_len, *ext_lz4, *ext_bytes))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Reads the authored prefix `0..src_len` without permanently materializing a deferred `FileSrc`.
+    pub fn with_authored<R>(&self, src_len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => f(&a[..src_len.min(a.len())]),
+            FileSrcStorage::Deferred(d) => {
+                if let Some(full) = d.materialized.get() {
+                    return f(&full[..src_len.min(full.len())]);
+                }
+                match &d.backing {
+                    SrcBacking::Lz4(frame) => {
+                        let tmp = crate::lz4::decompress_framed_prefix(frame, src_len)
+                            .expect("validated front source prefix");
+                        f(&tmp)
+                    }
+                    SrcBacking::Disk { path, hash, .. } => {
+                        let tmp = std::fs::read(path.as_ref())
+                            .unwrap_or_else(|e| panic!("cached immutable source file vanished: {path}: {e}"));
+                        assert!(
+                            tmp.len() == src_len && crate::crate_image::file_hash(path, &tmp) == *hash,
+                            "cached immutable source file changed: {path}"
+                        );
+                        f(&tmp)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Authored prefix as `SourceBytes` when backed by a mapped slice or materialized shared buffer.
+    pub fn to_source_bytes(&self, src_len: usize) -> Option<crate::source::SourceBytes> {
+        match &self.0 {
+            FileSrcStorage::Plain(crate::arena::Arena::Mapped(s)) => {
+                Some(crate::source::SourceBytes::Mapped(&s[..src_len.min(s.len())]))
+            }
+            FileSrcStorage::Deferred(d) => d
+                .materialized
+                .get()
+                .map(|a| crate::source::SourceBytes::SharedPrefix(a.clone(), src_len.min(a.len()))),
+            FileSrcStorage::Plain(crate::arena::Arena::Owned(_)) => None,
+        }
+    }
+
+    /// Consumes `self` and returns its `0..src_len` authored bytes as an owned `Vec<u8>`.
+    pub fn into_authored_vec(self, src_len: usize) -> Vec<u8> {
+        match self.0 {
+            FileSrcStorage::Plain(crate::arena::Arena::Owned(mut v)) => {
+                v.truncate(src_len);
+                v
+            }
+            FileSrcStorage::Plain(crate::arena::Arena::Mapped(s)) => s[..src_len.min(s.len())].to_vec(),
+            FileSrcStorage::Deferred(_) => self.with_authored(src_len, |b| b.to_vec()),
+        }
+    }
+}
+
+/// Expansion text of a body part. Most restored parts only need their offsets.
+pub struct PartText(PartTextStorage);
+
+enum PartTextStorage {
+    Plain(crate::arena::Arena<u8>),
+    Framed(Box<FramedText>),
+}
+
+struct FramedText {
+    bytes: &'static [u8],
+    len: usize,
+    text: std::sync::OnceLock<crate::arena::Arena<u8>>,
+}
+
+impl From<Vec<u8>> for PartText {
+    fn from(text: Vec<u8>) -> Self { Self(PartTextStorage::Plain(text.into())) }
+}
+
+impl PartText {
+    pub fn mapped(text: &'static [u8]) -> Self {
+        Self(PartTextStorage::Plain(crate::arena::Arena::Mapped(text)))
+    }
+
+    pub fn framed(bytes: &'static [u8], max_len: usize) -> Option<Self> {
+        let len = crate::lz4::validated_len(bytes, max_len)?;
+        Some(Self(PartTextStorage::Framed(Box::new(FramedText { bytes, len, text: Default::default() }))))
+    }
+
+    pub fn frame(&self) -> Option<&'static [u8]> {
+        match &self.0 {
+            PartTextStorage::Plain(_) => None,
+            PartTextStorage::Framed(f) => Some(f.bytes),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            PartTextStorage::Plain(text) => text.len(),
+            PartTextStorage::Framed(f) => f.len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
+impl std::ops::Deref for PartText {
+    type Target = crate::arena::Arena<u8>;
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            PartTextStorage::Plain(text) => text,
+            PartTextStorage::Framed(f) => f.text.get_or_init(|| {
+                crate::lz4::decompress_framed(f.bytes, f.len).expect("validated body expansion text").into()
+            }),
+        }
+    }
+}
+
 /// A file's lazily parsed fn bodies: their nodes continue the file's arena ids (in
 /// `ast.part`), their macro expansions its positions (from `src.len()`) and token indices
 /// (from `toks.len()`). The default policy batches ordinary bodies in item order;
@@ -5551,10 +7011,11 @@ pub struct FilePart {
     pub src_base: u32,
     pub tok_base: u32,
     pub rules_base: u32,
-    pub rules_exp: Table<Regions>,
+    pub rules_exp: Table<Rules>,
     pub body_origin: Table<Maps>,
+    pub pm_editions: Table<Regions>,
     pub next: std::sync::OnceLock<Box<FilePart>>,
-    pub ext: crate::arena::Arena<u8>,
+    pub ext: PartText,
     pub toks: crate::packed::PackedToks,
     pub exp_map: Table<Regions>,
     pub tok_origin: Table<Maps>,
@@ -5608,6 +7069,55 @@ impl std::fmt::Debug for PartBodies {
 pub type BodyResult = Result<(BlockId, [u32; 4]), String>;
 
 impl ParsedFile {
+    /// Whether the fn item at `item_lo` with its body at `body_lo` returns an `impl Trait`.
+    pub fn returns_impl(&self, item_lo: u32, body_lo: u32) -> bool {
+        // `impl Trait` in the return type: callers' types are the body's. (In an argument the
+        // fn is generic: an instance is a slot of its own, keyed by this body.) An `impl` after
+        // the first `->` outside brackets: an arrow inside the generics (`F: Fn() -> u32`)
+        // comes first and only makes an argument's `impl` count as the return's.
+        if body_lo <= item_lo {
+            return false;
+        }
+        #[inline]
+        fn scan(iter: impl Iterator<Item = Tok>) -> bool {
+            let mut depth = 0i32;
+            let mut ret = false;
+            for t in iter {
+                match t.kind {
+                    T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+                    T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
+                    T::RArrow if depth <= 0 => ret = true,
+                    _ => {}
+                }
+                if ret && t.kind == T::KwImpl {
+                    return true;
+                }
+            }
+            false
+        }
+        // Fast path for sparse tokens: check the fn header bytes `item_lo..body_lo` (~40 B)
+        // directly when they lie in one contiguous segment, skipping ~99.5% of functions with
+        // no `->` or `impl` in ~3 ns and avoiding both allocation and full-file materialization.
+        if self.toks.is_sparse() && !self.token_input {
+            let same_seg = body_lo <= self.src_len
+                || (item_lo >= self.src_len && (body_lo as usize) <= self.src.len());
+            if same_seg {
+                let slice = self.bytes(item_lo, body_lo);
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    if !s.contains("->") || !s.contains("impl") {
+                        return false;
+                    }
+                }
+                let mut toks = Vec::new();
+                if crate::lexer::lex(slice, self.edition, &mut toks).is_ok() {
+                    return scan(toks.into_iter());
+                }
+            }
+        }
+        let t0 = self.toks.partition_point(|t| t.lo < item_lo);
+        scan(self.toks.iter_from(t0).take_while(move |t| t.lo < body_lo))
+    }
+
     /// One file-aware diagnostic lookup. Rust retains macro invocation blame; token-file
     /// input follows copied fragments and full spans, regardless of the file extension.
     pub fn source_span(&self, pos: u32) -> SourceSpan {
@@ -5651,6 +7161,7 @@ impl ParsedFile {
             let src = old.get(id)?;
             ids.insert(id, match &src.src {
                 crate::source::SourceBytes::Shared(bytes) => sources.register(&src.path, bytes.clone())?,
+                crate::source::SourceBytes::SharedPrefix(_, _) => sources.register_bytes(&src.path, src.src.clone())?,
                 crate::source::SourceBytes::Mapped(bytes) => sources.register_mapped(&src.path, bytes)?,
             });
         }
@@ -5661,14 +7172,51 @@ impl ParsedFile {
             part = p.next.get_mut();
         }
         // Include the current source for nested macros in bodies parsed after restoration.
-        if self.token_input { sources.register(path, self.src[..self.src_len as usize].into())?; }
+        if self.token_input {
+            let authored = self.src.with_authored(self.src_len as usize, |b| std::sync::Arc::<[u8]>::from(b));
+            sources.register(path, authored)?;
+        }
         self.sources = Some(sources.clone());
         Ok(())
     }
 
     pub fn source_hash(&self, path: &str) -> u128 {
-        let (cached_path, hash) = self.source_hash.get_or_init(|| (path.to_string(), crate::crate_image::file_hash(path, &self.src[..self.src_len as usize])));
-        if cached_path == path { *hash } else { crate::crate_image::file_hash(path, &self.src[..self.src_len as usize]) }
+        let (cached_path, hash) = self.source_hash.get_or_init(|| {
+            (path.to_string(), self.src.with_authored(self.src_len as usize, |b| crate::crate_image::file_hash(path, b)))
+        });
+        if cached_path == path {
+            *hash
+        } else {
+            self.src.with_authored(self.src_len as usize, |b| crate::crate_image::file_hash(path, b))
+        }
+    }
+
+    /// How this parse numbered the file's expressions, patterns, blocks and the rest (the ids a
+    /// closure slot, a site or a type names): the arena ends of its tree, the fn bodies it
+    /// skipped, and what parsing those (ParsedFile::part) takes besides the file and its crate:
+    /// the part numbers them after the tree's ends, in source order. The same text is not
+    /// always parsed the same way: which macro calls a load expands into the tree and which
+    /// bodies it skips depend on the load (a demand load's outline, the macro names in scope),
+    /// so two programs can number one text differently. An id is only meaningful with the
+    /// numbering it was made in.
+    pub fn numbering(&self) -> u128 {
+        *self.numbering.get_or_init(|| {
+            let mut h = crate::sip::Sip128::new();
+            h.str("parse-numbering");
+            for end in self.ast.ends() { h.u32(end); }
+            for it in self.ast.items.iter() {
+                if let ItemKind::Fn(sig, body, _) = it.kind {
+                    if body.is_none() {
+                        if let Some(r) = self.ast.fn_sig(sig).lazy_body.get() { h.u32(r.lo); h.u32(r.hi); }
+                    }
+                }
+            }
+            match self.lazy.as_ref() {
+                Some(ctx) => { h.u8(1); h.u8(ctx.s2_fmt as u8); }
+                None => h.u8(0),
+            }
+            h.finish128()
+        })
     }
 
     /// An impl item's header text (up to its first item, whitespace dropped) and its ordinal
@@ -5703,6 +7251,18 @@ impl ParsedFile {
         pos
     }
 
+    /// Whether a position is in `lo..hi` or comes from a macro call written there.
+    pub fn expands_within(&self, mut pos: u32, lo: u32, hi: u32) -> bool {
+        for _ in 0..4096 {
+            if pos >= lo && pos < hi { return true; }
+            match region_of(self.tables(pos).1, pos) {
+                Some(p) if p != pos => pos = p,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Parse a file's skipped ordinary bodies together, on the first need of any of them, in
     /// source order: their expression/pattern IDs are a function of the file alone, so IDs that
     /// outlive a run (closure slot keys in the code cache) mean the same expression in the next
@@ -5728,7 +7288,7 @@ impl ParsedFile {
     /// None: the item has no skipped body.
     pub fn lazy_body(&self, item: ItemId, cfg: &crate::cfg::CfgSet) -> Option<Result<(BlockId, [u32; 4]), String>> {
         match &self.ast.item(item).kind {
-            ItemKind::Fn(sig, None, _) if self.ast.fn_sig(*sig).lazy_body.is_some() => {}
+            ItemKind::Fn(sig, body, _) if body.is_none() && self.ast.fn_sig(*sig).lazy_body.is_some() => {}
             _ => return None,
         }
 
@@ -5862,6 +7422,17 @@ impl ParsedFile {
         ExpnKind::Root
     }
 
+    /// The edition of the token at `pos` (edition_of).
+    pub fn edition_at(&self, pos: u32) -> u16 {
+        edition_of(self.edition, self.src_len, pos, |pos| {
+            let (origins, calls) = self.tables(pos);
+            let part = self.part_at(pos);
+            let rules = part.map_or(&self.rules_exp, |p| &p.rules_exp);
+            let made = part.map_or(&self.pm_editions, |p| &p.pm_editions);
+            (origins.into(), rules.into(), calls.into(), made.into())
+        })
+    }
+
     /// An identity for the expansion whose text holds `pos`: 0 for the file's own text, the start
     /// of the `macro_rules!` output region for a rules expansion, 1 for derive / attribute /
     /// built-in output.
@@ -5872,6 +7443,31 @@ impl ParsedFile {
             if pos < r.1 { return r.0.max(2); }
         }
         1
+    }
+
+    /// Whether the token at `pos` is one a proc macro made (spanned at its call: rustc's
+    /// `Span::call_site()`, `mixed_site()` and `def_site()`), or comes from one through a
+    /// substitution. rustc gives such a token the macro's expansion as its context, and
+    /// `Span::in_external_macro` holds for every proc macro's expansion (a derive, an attribute
+    /// or a function-like one): lints are not reported there. The token may still map to the
+    /// call site for its hygiene (append_origins), which expansion_kind follows.
+    pub fn made_by_proc_macro(&self, mut pos: u32) -> bool {
+        for _ in 0..4096 {
+            if pos < self.src_len {
+                return false;
+            }
+            let made = self.part_at(pos).map_or(&self.pm_editions, |p| &p.pm_editions);
+            if let Some((_, r)) = OSegRef::from(made).floor(pos) {
+                if pos < r.1 {
+                    return true;
+                }
+            }
+            match origin_of(self.tables(pos).0, pos) {
+                Some(o) => pos = o,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// Which kind of expansion's text holds position `pos` (not following the origin of a token
@@ -5892,30 +7488,19 @@ impl ParsedFile {
     /// `macro_rules!` defined in this file stays at its place in the definition, a substituted
     /// fragment is at the call's argument, anything else maps to the call site as in
     /// `diagnostic_pos`.
-    pub fn lint_pos(&self, mut pos: u32) -> u32 {
-        for _ in 0..4096 {
-            if pos < self.src_len { return pos; }
+    pub fn lint_pos(&self, pos: u32) -> u32 {
+        authored_pos(pos, self.src_len, |pos| {
             let (to, em) = self.tables(pos);
-            if let Some(o) = origin_of(to, pos) {
-                pos = o;
-                continue;
-            }
-            let part = self.part_at(pos);
-            let (rules, bodies) = part.map_or((&self.rules_exp, &self.body_origin), |p| (&p.rules_exp, &p.body_origin));
-            if let Some((_, r)) = OSegRef::from(rules).floor(pos) {
-                if pos < r.1 {
-                    if let Some(d) = origin_of(bodies, pos) {
-                        pos = d;
-                        continue;
-                    }
-                }
-            }
-            match region_of(em, pos) {
-                Some(c) if c != pos => pos = c,
-                _ => break,
-            }
-        }
-        pos.min(self.src_len)
+            let (rules, bodies) = self.part_at(pos).map_or((&self.rules_exp, &self.body_origin), |p| (&p.rules_exp, &p.body_origin));
+            AuthoredTables { tok_origin: to.into(), exp_map: em.into(), rules_exp: rules.into(), body_origin: bodies.into(), meta_origin: None }
+        })
+    }
+
+    /// The line and column where rustc reports a diagnostic at `pos` (lint_pos; a whole-file
+    /// token input's own origins name its authored text): for the printers that make their own
+    /// `path:L:C` line.
+    pub fn error_line_col(&self, pos: u32) -> (usize, usize) {
+        self.line_col(if self.token_input { pos } else { self.lint_pos(pos) })
     }
 
     /// The definition position of mark `m`'s macro (u32::MAX: another file).
@@ -5926,6 +7511,20 @@ impl ParsedFile {
     /// Whether position `a` comes before `b` in the program text: positions in the same
     /// expansion compare directly, else the source positions they stand for.
     pub fn pos_before(&self, a: u32, b: u32) -> bool {
+        // Forwarded fragments keep their written order in the enclosing expansion.
+        // Comparing their forwarding invocations instead can collapse both positions
+        // onto one outer call and hide a local from a nested macro's definition.
+        let original = |mut pos: u32| {
+            for _ in 0..4096 {
+                if pos < self.src_len { break; }
+                match origin_of(self.tables(pos).0, pos) {
+                    Some(o) if o != pos => pos = o,
+                    _ => break,
+                }
+            }
+            pos
+        };
+        let (a, b) = (original(a), original(b));
         let reg = |p: u32| -> Option<(usize, bool)> {
             if p < self.src_len {
                 return None;
@@ -5968,6 +7567,9 @@ impl ParsedFile {
         pos.min(self.src_len)
     }
 
+    /// `diagnostic_pos` for many positions asked in rising order (a file's tokens in order).
+    pub fn diagnostic_positions(&self) -> DiagnosticPositions<'_> { DiagnosticPositions { file: self, regions: None } }
+
     pub fn diagnostic_span(&self, pos: u32) -> (u32, u32) {
         let span = self.source_span(pos);
         (span.lo, span.hi)
@@ -5975,6 +7577,35 @@ impl ParsedFile {
 
     fn legacy_diagnostic_span(&self, pos: u32) -> (u32, u32) {
         let lo = if self.token_input { pos.min(self.src_len) } else { self.diagnostic_pos(pos) };
+        if self.toks.is_sparse() && !self.token_input {
+            if lo < self.src_len {
+                let auth = &self.src[..self.src_len as usize];
+                let idx = lo as usize;
+                let line_lo = auth[..idx].iter().rposition(|&b| b == b'\n').map_or(0, |k| k + 1);
+                let line_hi = auth[idx..].iter().position(|&b| b == b'\n').map_or(auth.len(), |k| idx + k);
+                // Only take the single-line lex fast path when no block comment or raw-string
+                // delimiter appears on the line (which could span across line boundaries).
+                let line = &auth[line_lo..line_hi];
+                let simple = !line.windows(2).any(|w| w == b"/*" || w == b"*/")
+                    && !line.contains(&b'"');
+                if simple {
+                    let mut toks = Vec::new();
+                    if crate::lexer::lex(line, self.edition, &mut toks).is_ok() {
+                        let rel = (idx - line_lo) as u32;
+                        let i = toks.partition_point(|t| t.lo <= rel);
+                        if let Some(t) = i.checked_sub(1).and_then(|i| toks.get(i)) {
+                            if t.kind != T::Eof && rel < t.hi {
+                                let hi = (line_lo as u32 + t.hi).min(self.src_len);
+                                return (lo, hi);
+                            }
+                        }
+                        return (lo, lo);
+                    }
+                }
+            } else {
+                return (lo, lo);
+            }
+        }
         // the token holding lo: the last one starting at or before it (tokens are in position
         // order and do not overlap; a scan of every token per lookup made each warm closure
         // identity check linear in its file)
@@ -5984,7 +7615,8 @@ impl ParsedFile {
         }
     }
 
-    /// Line and column of a position; positions inside macro expansions map to the call site.
+    /// Line and column of a position; positions inside macro expansions map to the call site
+    /// (line!() and locations; a diagnostic maps its position first: lint_pos).
     pub fn line_col(&self, pos: u32) -> (usize, usize) {
         if self.token_input {
             let span = self.source_span(pos);
@@ -5994,15 +7626,7 @@ impl ParsedFile {
         }
         let pos = self.diagnostic_pos(pos);
         // binary search over line starts (errors are reported by the thousand on a cold graph)
-        let starts = self.line_starts.get_or_init(|| {
-            let mut v = vec![0u32];
-            for (i, &c) in self.src[..self.src_len as usize].iter().enumerate() {
-                if c == b'\n' {
-                    v.push(i as u32 + 1);
-                }
-            }
-            v
-        });
+        let starts = self.line_starts.get_or_init(|| crate::source::line_starts(&self.src[..self.src_len as usize]));
         let pos = pos.min(self.src_len);
         let line = match starts.binary_search(&pos) {
             Ok(i) => i,
@@ -6011,11 +7635,24 @@ impl ParsedFile {
         (line + 1, (pos - starts[line]) as usize + 1)
     }
 
+    /// The line and column that line!() and the locations code passes and panics with name for a
+    /// position: line_col, counted in a region copied from another text from where it came from
+    /// (LineOrigins). Diagnostics stay at line_col, which names the text that was parsed.
+    pub fn location(&self, pos: u32) -> (usize, usize) {
+        let here = self.line_col(pos);
+        if self.line_origins.0.is_empty() || self.token_input { return here; }
+        self.line_origins.locate(self.diagnostic_pos(pos).min(self.src_len), here, |p| self.line_col(p).0)
+    }
+
     #[inline]
     /// An identifier's name: a raw identifier without its `r#` (`r#in` names `in`, as in rustc).
     pub fn text(&self, id: Ident) -> &str {
         let s = std::str::from_utf8(self.bytes(id.lo, id.hi)).unwrap_or("?");
         s.strip_prefix("r#").unwrap_or(s)
+    }
+    #[inline]
+    pub fn seg_text(&self, seg: PathSeg) -> &str {
+        self.text(self.ast.seg_name(seg))
     }
     /// A lifetime's name: a raw lifetime `'r#a` names `'a` (rustc_ast Ident: the raw flag is not part
     /// of the name; `'r#static` is `'static`).
@@ -6027,6 +7664,11 @@ impl ParsedFile {
         }
     }
     pub fn tok_text(&self, i: u32) -> &str {
+        if !self.src.is_materialized() && (i as usize) < self.toks.len() {
+            if let Some(s) = self.toks.attr_head_text(i as usize) {
+                return s;
+            }
+        }
         let t = self.tok(i);
         std::str::from_utf8(self.bytes(t.lo, t.hi)).unwrap_or("?")
     }
@@ -6085,7 +7727,8 @@ pub(crate) fn parse_owned_input(sess: &std::sync::Arc<crate::Session>, mut src: 
     let sources = Some(sources.unwrap_or_default());
     let src_len = src.len() as u32;
     let token_input = input.is_some();
-    let (toks, ast, ext, exp_map, tok_origin, token_origins, rules_exp, body_origin, used, lazy) = {
+    let line_origins = bctx.as_ref().map(|c| c.line_origins.clone()).unwrap_or_default();
+    let (toks, ast, ext, exp_map, tok_origin, token_origins, rules_exp, body_origin, meta_origin, pm_editions, used, lazy) = {
         let toks = if token_input { Vec::new() } else { match pre {
             Some(t) => t,
             None => {
@@ -6095,10 +7738,11 @@ pub(crate) fn parse_owned_input(sess: &std::sync::Arc<crate::Session>, mut src: 
                 toks
             }
         }};
-        if !token_input {
-            crate::lexer::validate_file(&src, &toks, edition).map_err(|e| (SourceSpan { file: 0, lo: e.pos, hi: e.pos }, e.msg.to_string()))?;
-        }
+        let lowers = if token_input { Vec::new() } else {
+            crate::lexer::validate_file(&src, &toks, edition).map_err(|e| (SourceSpan { file: 0, lo: e.pos, hi: e.pos }, e.msg.to_string()))?
+        };
         let mut p = Parser::new(sess, &src, toks, edition);
+        p.lit_errs = lowers.into_iter().map(|e| (e.pos, e.msg.into_owned())).collect();
         if let Some(input) = input {
             p.ext = input.text.into_bytes().into();
             p.toks = input.toks.into_iter().map(|t| Tok { kind: t.kind, lo: t.lo + src_len, hi: t.hi + src_len }).collect::<Vec<_>>().into();
@@ -6119,46 +7763,51 @@ pub(crate) fn parse_owned_input(sess: &std::sync::Arc<crate::Session>, mut src: 
         let parsed = { let _timing = crate::parse_work::time(1); p.parse_file() };
         if let Err(e) = parsed {
             if token_input { return Err((p.source_span(e.pos), e.msg)); }
-            // an error inside an expansion is reported at its call site
-            let mut pos = e.pos;
-            for _ in 0..4096 {
-                if pos < src_len { break; }
-                let next = region_of(p.exp_map.view(),pos);
-                match next { Some(at) if at != pos => pos = at, _ => break }
+            // rustc pairs up a file's delimiters before anything parses: where this parser ran out
+            // of tokens says nothing about where the brace went
+            if let Some((pos, msg)) = crate::delims::delimiter_error(&src, (0..p.toks.len()).map(|i| p.toks.at(i))) {
+                return Err((SourceSpan { file: 0, lo: pos, hi: pos }, msg));
             }
+            // an error inside an expansion is reported where rustc does (authored_pos), and the
+            // file's own end is none, though the first expansion's text starts at that same position
+            let at_end = e.pos == src_len && p.toks.at(p.pos).kind == T::Eof && p.toks.at(p.pos).lo == src_len;
+            let pos = if at_end { e.pos } else { p.parse_error_pos(e.pos) };
             return Err((SourceSpan { file: 0, lo: pos, hi: pos }, e.msg));
         }
+        if let Some(&(pos, ref msg)) = p.lit_errs.first() {
+            return Err((SourceSpan { file: 0, lo: pos, hi: pos }, msg.clone()));
+        }
         let s2_fmt = p.macros.as_ref().map_or(false, |m| m.table.s2_fmt);
-        let skipped = p.ast.items.iter().any(|it| matches!(&it.kind, ItemKind::Fn(sig, None, _) if p.ast.fn_sig(*sig).lazy_body.is_some()));
+        let skipped = p.ast.items.iter().any(|it| matches!(&it.kind, ItemKind::Fn(sig, body, _) if body.is_none() && p.ast.fn_sig(*sig).lazy_body.is_some()));
         let lazy = match lazy_ctx {
             Some((krate, path, module_path)) if (p.lazy_auto && skipped) => Some(Box::new(LazyCtx { krate, path, module_path, mods: std::mem::take(&mut p.lazy_mods), s2_fmt })),
             _ => None,
         };
-        (p.toks.into_own(), p.ast, p.ext.into_own(), p.exp_map.into_own(), p.tok_origin.into_own(), p.token_origins.into_own(), p.rules_exp.into_own(), p.body_origin.into_own(), p.macros.map(|m| m.finish()), lazy)
+        (p.toks.into_own(), p.ast, p.ext.into_own(), p.exp_map.into_own(), p.tok_origin.into_own(), p.token_origins.into_own(), p.rules_exp.into_own(), p.body_origin.into_own(), p.meta_origin.into_own(), p.pm_editions.into_own(), p.macros.map(|m| m.finish()), lazy)
     };
     src.reserve_exact(ext.len());
     src.extend_from_slice(&ext);
-    let mut pf = ParsedFile { src: src.into(), toks: toks.into(), ast, edition, exp_map: Table::from_rows(&exp_map), line_starts: std::sync::OnceLock::new(), src_len, source_hash: Default::default(), tok_origin: Table::from_rows(&tok_origin), token_origins: Table::from_rows(&token_origins), token_input, sources, rules_exp: Table::from_rows(&rules_exp), body_origin: Table::from_rows(&body_origin), lazy: lazy.into(), part: std::sync::OnceLock::new(), impl_heads: std::sync::OnceLock::new(), image: None, sink: None };
+    let mut pf = ParsedFile { src: src.into(), toks: toks.into(), ast, edition, exp_map: Table::from_rows(&exp_map), line_starts: std::sync::OnceLock::new(), src_len, source_hash: Default::default(), numbering: Default::default(), tok_origin: Table::from_rows(&tok_origin), token_origins: Table::from_rows(&token_origins), token_input, sources, rules_exp: Table::from_rows(&rules_exp), body_origin: Table::from_rows(&body_origin), meta_origin: Table::from_rows(&meta_origin), pm_editions: Table::from_rows(&pm_editions), lazy: lazy.into(), part: std::sync::OnceLock::new(), impl_heads: std::sync::OnceLock::new(), image: None, sink: None, line_origins };
     pf.shrink();
     Ok((pf, used))
 }
 
-/// MAKEPAD_RUN_LAZY_STATS=1 (measurement): per fn body parsed, whether a lazy parse could skip it;
+/// RELAX_LAZY_STATS=1 (measurement): per fn body parsed, whether a lazy parse could skip it;
 /// [n, arena bytes, nested bytes] for skippable bodies, then for the others
-pub static LAZY_STATS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
-/// MAKEPAD_RUN_LAZY_STATS: the macros that kept bodies eager (`other macro`), by name
+pub static LAZY_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+/// RELAX_LAZY_STATS: the macros that kept bodies eager (`other macro`), by name
 pub static LAZY_MACROS: relax_session::sync::Mutex<std::collections::BTreeMap<String, u64>> = relax_session::sync::Mutex::new(std::collections::BTreeMap::new());
-/// MAKEPAD_RUN_LAZY_STATS: what made a file's skipped bodies parse (type-check origin, thread)
+/// RELAX_LAZY_STATS: what made a file's skipped bodies parse (type-check origin, thread)
 pub static LAZY_WHY_PARSED: relax_session::sync::Mutex<std::collections::BTreeMap<String, u64>> = relax_session::sync::Mutex::new(std::collections::BTreeMap::new());
 /// why a body is parsed at load (Parser::body_outline)
-pub const LAZY_WHY: [&str; 8] = ["skippable", "macro output", "item inside", "macro_rules call", "array length", "fragment", "other macro", "no macro scope"];
+pub const LAZY_WHY: [&str; 9] = ["skippable", "macro output", "item inside", "macro_rules call", "array length", "fragment", "other macro", "no macro scope", "literal error"];
 
 fn lazy_stats_on() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var_os("MAKEPAD_RUN_LAZY_STATS").is_some())
+    *E.get_or_init(|| std::env::var_os("RELAX_LAZY_STATS").is_some())
 }
 
-/// MAKEPAD_RUN_LAZY_BODIES (default on for `makepad run`; 0: off): fn bodies a later parse can do
+/// RELAX_LAZY_BODIES (default on for `makepad run`; 0: off): fn bodies a later parse can do
 /// alone are skipped at load and parsed on the first need (ParsedFile::part). Set by the run
 /// driver before loading.
 pub static LAZY_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -6190,6 +7839,8 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
     p.token_origins = OSeg::on(&pf.token_origins);
     p.rules_exp = OSeg::on(&pf.rules_exp);
     p.body_origin = OSeg::on(&pf.body_origin);
+    p.meta_origin = OSeg::on(&pf.meta_origin);
+    p.pm_editions = OSeg::on(&pf.pm_editions);
     let mut table = crate::macros::MacroTable::default();
     table.s2_fmt = ctx.s2_fmt;
     p.macros = Some(crate::macros::MacroScope::new(std::sync::Arc::new(table)));
@@ -6203,17 +7854,17 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
     p.ast.base = ast_tail.ends().into();
     let (n_ext, n_toks, n_rules) = (pf.src.len() - n_src, pf.toks.len(), pf.rules_exp.len());
     p.krate = ctx.krate.clone();
-    p.bctx = Some(std::rc::Rc::new(crate::builtins::FileCtx::new(&ctx.krate, &ctx.path, &ctx.module_path, cfg)));
+    let mut bctx = crate::builtins::FileCtx::new(&ctx.krate, &ctx.path, &ctx.module_path, cfg);
+    bctx.line_origins = pf.line_origins.clone();
+    p.bctx = Some(std::rc::Rc::new(bctx));
     let mut bodies = Vec::new();
     let mut roots = Vec::new();
     for (ii, it) in pf.ast.items.iter().enumerate() {
-        let r = match &it.kind {
-            ItemKind::Fn(sig, None, _) => match pf.ast.fn_sig(*sig).lazy_body {
-                Some(r) => r,
-                None => continue,
-            },
+        let s = match &it.kind {
+            ItemKind::Fn(sig, body, _) if body.is_none() => pf.ast.fn_sig(*sig),
             _ => continue,
         };
+        let Some(r) = s.lazy_body.get() else { continue };
         if bodies.is_empty() { crate::why::event("parse-bodies", &ctx.path, 0, "", None); }
         if crate::why::enabled() {
             let name = String::from_utf8_lossy(pf.bytes(it.name.lo, it.name.hi));
@@ -6222,6 +7873,7 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
         p.mod_stack = ctx.mods.iter().find(|m| m.0 == r.lo).map(|m| m.1.clone()).unwrap_or_default();
         p.pos = r.lo as usize - 1;
         let e0 = p.ast.ends();
+        p.hole_body = !s.konst && !s.asyncness && !pf.returns_impl(it.lo, pf.tok(r.lo - 1).lo);
         let res = match p.block() {
             Ok(b) => {
                 let e1 = p.ast.ends();
@@ -6237,17 +7889,19 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
                     let (l, c) = source.line_col(span.lo);
                     Err(format!("{}:{}:{}: {}", source.path, l, c, e.msg))
                 } else {
-                    let (l, c) = pf.line_col(e.pos.min(pf.src_len.saturating_sub(1)));
+                    // through the part's own expansions too (pf's tables do not hold them yet)
+                    let (l, c) = pf.line_col(p.parse_error_pos(e.pos).min(pf.src_len.saturating_sub(1)));
                     Err(format!("{}:{}:{}: {}", ctx.path, l, c, e.msg))
                 }
             }
         };
         bodies.push((ii as u32, res));
     }
+    p.hole_body = false;
     if !p.ast.items.is_empty() {
         // body_outline let an item through: every body of the file fails loudly instead of
         // compiling against an item list that misses it
-        let msg = format!("{}: a lazily parsed fn body defined an item (makepad run bug; MAKEPAD_RUN_LAZY_BODIES=0 works around it)", ctx.path);
+        let msg = format!("{}: a lazily parsed fn body defined an item (Relax bug; RELAX_LAZY_BODIES=0 works around it)", ctx.path);
         for b in bodies.iter_mut() {
             b.1 = Err(msg.clone());
         }
@@ -6264,8 +7918,8 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
     // what the part appended, exactly sized (it is never appended to again)
     fn exact<T>(mut v: Vec<T>) -> Vec<T> { v.shrink_to_fit(); v }
     let (toks, ext) = (exact(p.toks.into_own()), exact(p.ext.into_own()));
-    let (exp_map, tok_origin, token_origins, rules_exp, body_origin) = (Table::from_rows(p.exp_map.own()), Table::from_rows(p.tok_origin.own()),
-        Table::from_rows(p.token_origins.own()), Table::from_rows(p.rules_exp.own()), Table::from_rows(p.body_origin.own()));
+    let (exp_map, tok_origin, token_origins, rules_exp, body_origin, pm_editions) = (Table::from_rows(p.exp_map.own()), Table::from_rows(p.tok_origin.own()),
+        Table::from_rows(p.token_origins.own()), Table::from_rows(p.rules_exp.own()), Table::from_rows(p.body_origin.own()), Table::from_rows(p.pm_editions.own()));
     ast.shrink();
     if lazy_stats_on() {
         let why = crate::clock::TYS_ORIGIN.with(|o| o.get());
@@ -6277,16 +7931,32 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
     }
     LAZY_PARSED[1].fetch_add(bodies.len() as u64, std::sync::atomic::Ordering::Relaxed);
     (FilePart { src_base: (n_src + n_ext) as u32, tok_base: n_toks as u32, rules_base: n_rules as u32,
-        rules_exp, body_origin,
+        rules_exp, body_origin, pm_editions,
         next: Default::default(), ext: ext.into(), toks: toks.into(), exp_map, tok_origin, token_origins, bodies: PartBodies::Parsed(bodies), image: None }, ast)
 }
 
-/// MAKEPAD_RUN_LAZY_MACRO_OUTPUT=0: fn bodies in macro output (derives) stay eager.
+/// RELAX_LAZY_MACRO_OUTPUT=0: fn bodies in macro output (derives) stay eager.
 
 
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn file_lazy_presence_and_reencoding_leave_the_context_deferred() {
+        use crate::crate_image::{decode, encode};
+        let ctx = LazyCtx { krate: "test".into(), path: "module.rs".into(), module_path: "module".into(),
+            mods: vec![(3, vec!["submodule".repeat(100)])], s2_fmt: true };
+        let bytes = encode(&FileLazy::from(Some(Box::new(ctx))));
+        assert_eq!(bytes[0], 2);
+        assert!(decode::<FileLazy>(&bytes[..bytes.len()-1]).is_none());
+        let mapped = FileLazy::mapped(Box::leak(bytes.clone().into_boxed_slice()));
+        assert!(mapped.is_some());
+        assert_eq!(encode(&mapped), bytes);
+        assert!(mapped.value.get().is_none());
+        assert_eq!(mapped.as_ref().unwrap().mods[0].1[0], "submodule".repeat(100));
+        assert!(FileLazy::mapped(&[0]).is_none());
+    }
 
     #[test]
     fn token_file_parse_errors_keep_authored_file_and_entire_span() {
@@ -6319,4 +7989,193 @@ mod diagnostic_tests {
         let result = parse_owned_ctx(sess, source,None,2021,Some(crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()))),"test",None,false);
         match result { Err((pos,_)) => assert_eq!(pos,call), Ok(_) => panic!("expected a parse error") }
     }
+
+    /// relax issue 111: a cfg predicate inside configured-out code is never evaluated, so its
+    /// shape is not checked either (rustc only needs the stripped code to parse).
+    #[test]
+    fn cfg_predicates_inside_configured_out_code_are_not_checked() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", "/fake/cfg_out.rs", "test", &crate::cfg::CfgSet::host(sess, &[])));
+        let parse = |src: &str| {
+            let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+            parse_owned_ctx(sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "test", Some(ctx.clone()), false).map(|_| ()).map_err(|(_, msg)| msg)
+        };
+        let stripped = "fn main() {\n    #[cfg(any())]\n    {\n        #[cfg(version(\"1.76\"))]\n        let unused = 1;\n    }\n}\n#[cfg(any())]\nfn gone() { #[cfg(version(\"1.76\"))] let unused = 1; }\n";
+        assert_eq!(parse(stripped), Ok(()), "a predicate in stripped code");
+        let live = "fn main() {\n    #[cfg(all())]\n    {\n        #[cfg(version(\"1.76\"))]\n        let unused = 1;\n    }\n}\n";
+        let msg = parse(live).expect_err("a predicate in configured-in code is still checked");
+        assert!(msg.contains("invalid predicate"), "{msg}");
+    }
+
+    /// relax issue 112: an attribute's value in configured-out code is not expanded (no macro
+    /// resolves there): a built-in around a macro call stopped the load with "expected a literal".
+    #[test]
+    fn attribute_values_inside_configured_out_code_are_not_expanded() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", "/fake/cfg_out_value.rs", "test", &crate::cfg::CfgSet::host(sess, &[])));
+        let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+        let src = "macro_rules! name { () => { \".data.relax\" } }\n#[cfg(any())]\nmod gone {\n    #[link_section = concat!(name!())]\n    static S: u32 = 0;\n}\n#[link_section = concat!(name!())]\nstatic LIVE: u32 = 0;\n";
+        let r = parse_owned_ctx(sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "test", Some(ctx), false).map(|_| ()).map_err(|(_, msg)| msg);
+        assert_eq!(r, Ok(()), "a value macro in a configured-out module");
+    }
+
+    /// `diagnostic_positions` answers as `diagnostic_pos` for every token of a file with nested
+    /// expansions and substituted fragments, the positions asked in the file's order, backwards
+    /// and out of order.
+    #[test]
+    fn rising_diagnostic_positions_are_diagnostic_pos() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+        let mut src = String::from("macro_rules! leaf { ($n:ident, $e:expr) => { fn $n() -> u32 { 1 + $e } } }\n\
+            macro_rules! pair { ($a:ident, $b:ident) => { leaf!($a, 1); leaf!($b, { let x = 2; x }); } }\n");
+        for i in 0..60 { src.push_str(&format!("pair!(a{i}, b{i});\nfn plain{i}() -> u32 {{ a{i}() }}\n")); }
+        let (file, _) = parse_owned_ctx(sess, src.into_bytes(), None, 2021, Some(scope), "test", None, false).map_err(|(_, m)| m).expect("parses");
+        let positions: Vec<u32> = file.toks.iter().filter(|t| t.kind != T::Eof).map(|t| t.lo).collect();
+        assert!(positions.iter().filter(|&&p| p >= file.src_len && file.diagnostic_pos(p) < file.src_len).count() > 1000, "the file has expansions");
+        let n = positions.len();
+        let orders: [Vec<usize>; 3] = [(0..n).collect(), (0..n).rev().collect(), (0..n).map(|i| i * 7919 % n).collect()];
+        for order in orders {
+            let mut rising = file.diagnostic_positions();
+            for i in order {
+                assert_eq!(rising.at(positions[i]), file.diagnostic_pos(positions[i]), "token {i} at {}", positions[i]);
+            }
+        }
+    }
+
+    fn parse_error_with_macros(source: &str) -> (usize, usize, String) {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+        match parse_owned_ctx(sess, source.as_bytes().to_vec(), None, 2021, Some(scope), "test", None, false) {
+            Err((pos, msg)) => {
+                let (l, c) = crate::source::line_col(source.as_bytes(), &crate::source::line_starts(source.as_bytes()), pos);
+                (l, c, msg)
+            }
+            Ok(_) => panic!("expected a parse error"),
+        }
+    }
+
+    /// A lost brace, an expansion earlier in the file: the file's end is at the position of the
+    /// first expansion's text, and the error went to that expansion's call.
+    #[test]
+    fn a_lost_brace_is_reported_where_it_is_not_at_the_files_first_expansion() {
+        let (l, c, msg) = parse_error_with_macros("macro_rules! m { () => { struct A; } }\nm!();\nmod tests {\n    fn lost() {\n        if a {\n    }\n}\n");
+        assert_eq!((l, c), (5, 14), "{msg}");
+        assert!(msg.starts_with("this file contains an unclosed delimiter"), "{msg}");
+    }
+
+    /// The same for a file that pairs up and ends too soon.
+    #[test]
+    fn an_error_at_the_files_end_is_reported_there_not_at_the_files_first_expansion() {
+        let (l, _, msg) = parse_error_with_macros("macro_rules! m { () => { struct A; } }\nm!();\nstruct B\n");
+        assert_eq!(l, 4, "{msg}");
+    }
+
+    /// The first expansion's own first token keeps going to its call.
+    #[test]
+    fn an_error_at_the_first_expansions_first_token_stays_at_its_call() {
+        let (l, _, msg) = parse_error_with_macros("macro_rules! m { () => { = } }\nstruct A;\nm!();\n");
+        assert_eq!(l, 3, "{msg}");
+    }
+
+    /// Parse and match errors about a `macro_rules!` of the file are where rustc reports them (its
+    /// emitter keeps a local macro's spans): a token the body wrote at its place in the
+    /// definition, a substituted fragment at its `$x`, a failed match at the input token no arm
+    /// took, an unexpected end just after the input's last token. (The macros above have no file: another
+    /// file's, at the call.) A lazily parsed body in an expansion reports its error the same way,
+    /// not at the file's last byte.
+    #[test]
+    fn macro_parse_errors_are_where_rustc_reports_them() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(sess, &[]);
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", "/fake/macro_errors.rs", "test", &cfg));
+        let parse = |src: &str, lazy: bool| {
+            let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+            parse_owned_ctx(sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "test", Some(ctx.clone()), lazy)
+        };
+        // (each with rustc's line and column)
+        for (src, want) in [
+            // a token the body wrote, and the first expansion's first token
+            ("macro_rules! m { () => { fn f() { let x = ; } } }\nm!();\n", (1, 43)),
+            ("macro_rules! m { () => { = } }\nstruct A;\nm!();\n", (1, 26)),
+            ("macro_rules! m { ($i:ident) => { fn f() { let $i = ; } } }\nm!(x);\n", (1, 52)),
+            // a fragment where its kind cannot go: its `$x`
+            ("macro_rules! m { ($t:ty) => { fn f() { let v = $t; } } }\nm!(u32);\n", (1, 48)),
+            ("macro_rules! as_item { ($s:stmt) => { $s }; }\nas_item!(const VALUE: u32 = 7;);\n", (1, 39)),
+            // the input token no arm took; the end of the input: just after its last token, an
+            // empty input at the call
+            ("macro_rules! m { ($a:literal) => {} }\nfn f() { m!(1 2); }\n", (2, 15)),
+            ("macro_rules! m { ($a:expr, $b:expr) => {} }\nfn f() { m!(1,  ); }\n", (2, 15)),
+            ("macro_rules! m { ($a:expr, $b:expr) => {} }\nfn f() { m!(  ); }\n", (2, 10)),
+            // a fragment forwarded through two macros, refused by the innermost: the last `$e`
+            ("macro_rules! inner { ($i:ident) => { 0 } }\nmacro_rules! mid { ($e:expr) => { inner!($e) } }\nmacro_rules! outer { ($e:expr) => { mid!($e) } }\nfn f() -> i32 { outer!(x) }\n", (2, 42)),
+        ] {
+            let (pos, msg) = match parse(src, false) { Err(e) => e, Ok(_) => panic!("expected a parse error: {src}") };
+            let (l, c) = crate::source::line_col(src.as_bytes(), &crate::source::line_starts(src.as_bytes()), pos);
+            assert_eq!((l, c), want, "{msg}: {src}");
+        }
+        let src = "macro_rules! m { () => { fn f() { let x = ; } } }\nm!();\n";
+        let (pf, _) = parse(src, true).unwrap_or_else(|(_, msg)| panic!("the load skips the body: {msg}"));
+        let body = (0..pf.ast.items.len() as u32).find_map(|i| pf.lazy_body(ItemId(i), &cfg)).expect("a lazily parsed body");
+        let err = body.expect_err("the body does not parse");
+        assert!(err.starts_with("/fake/macro_errors.rs:1:43: "), "{err}");
+    }
+
+    #[test]
+    fn a_load_that_records_lints_numbers_a_file_as_a_run_does() {
+        // std's io/error/repr_bitpacked.rs kind_from_prim: a block ending in a call of a body-local
+        // macro whose expansion holds an item. A load that records lints (`makepad check` / `test`)
+        // first looks at the expansion's shape (the trailing-semicolon lint). What that look parsed
+        // stayed in the tree: the file numbered differently from a run's (707 exprs against 356),
+        // its cached code was another program's numbering, and the expansion's item was there twice.
+        // (In a test build the look itself checks the whole parser before and after: look_ahead.)
+        let src = b"fn kind(k: u32) -> Option<u32> {\n    let k = k + 0;\n    macro_rules! pick {\n        ($($v:literal),*) => {{\n            const _: fn(u32) = |x| match x { $($v => (),)* _ => () };\n            match k { $(n if n == $v => Some($v),)* _ => None }\n        }};\n    }\n    pick!(1, 2, 3)\n}\n";
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let parse = || match parse_owned_ctx(sess, src.to_vec(), None, 2021, Some(crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()))), "test", None, false) {
+            Ok((pf, _)) => pf,
+            Err((at, m)) => panic!("parse error at {at}: {m}"),
+        };
+        crate::macros::uses::record(true);
+        let linted = parse();
+        crate::macros::uses::record(false);
+        let run = parse();
+        let consts = |pf: &ParsedFile| pf.ast.items.iter().filter(|it| matches!(it.kind, ItemKind::Const(..))).count();
+        assert_eq!((consts(&linted), consts(&run)), (1, 1), "the expansion's const item, once");
+        assert_eq!(linted.ast.ends(), run.ast.ends());
+        assert_eq!(linted.numbering(), run.numbering());
+    }
+
+    #[test]
+    #[should_panic(expected = "Parser::look_ahead left a trace")]
+    fn a_look_ahead_that_leaves_any_field_changed_fails() {
+        // the whole-parser check a test build makes around every look: a field look_ahead does not
+        // take back (a parse without expansion adds no fragment) changed inside it
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let src = b"fn f() {}\n".to_vec();
+        let mut toks = Vec::new();
+        assert!(crate::lexer::lex(&src, 2021, &mut toks).is_ok());
+        let mut p = Parser::new(sess, &src, toks, 2021);
+        p.look_ahead(|p| { p.ty_frags.insert(7); });
+    }
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&LAZY_STATS, [const { std::sync::atomic::AtomicU64::new(0) }; 18]);
+    reset(&LAZY_MACROS, relax_session::sync::Mutex::new(std::collections::BTreeMap::new()));
+    reset(&LAZY_WHY_PARSED, relax_session::sync::Mutex::new(std::collections::BTreeMap::new()));
+    reset(&LAZY_AUTO, std::sync::atomic::AtomicBool::new(false));
+    reset(&LAZY_PARSED, [const { std::sync::atomic::AtomicU64::new(0) }; 2]);
+}
+
+/// The built-in macros whose arguments the parser reads in place (MacArgs): a call of another name
+/// that no macro resolved keeps no arguments, and is no macro of its scope.
+pub fn args_in_place(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"format" | b"print" | b"println" | b"eprint" | b"eprintln" | b"write" | b"writeln" | b"panic" | b"format_args"
+            | b"vec" | b"assert" | b"assert_eq" | b"assert_ne" | b"debug_assert" | b"debug_assert_eq" | b"debug_assert_ne"
+            | b"matches" | b"assert_matches" | b"debug_assert_matches" | b"unreachable" | b"todo" | b"unimplemented" | b"dbg" | b"asm"
+            | b"global_asm" | b"naked_asm"
+    )
 }

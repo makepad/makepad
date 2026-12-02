@@ -1,13 +1,18 @@
 //! Generated code as tokens: the builder every built-in expansion writes (format macros, text
 //! built-ins, builtin derives). Each token is pushed with its kind over a backing text (the
 //! bytes the spans point into, like `Transcript` for `macro_rules!`); nothing is ever lexed.
-//! `MAKEPAD_RUN_VERIFY_TOKENS=1` lexes the text of every buffer and compares it with the tokens.
+//! `RELAX_VERIFY_TOKENS=1` lexes the text of every buffer and compares it with the tokens.
 //!
 //! Templates are written with `tg!`: Rust tokens are the generated tokens, `#method(args)`
 //! calls a builder method for the dynamic parts.
 //!
-//! ```ignore
-//! tg!(g; fn #word(&name) ( & self ) -> #core() :: fmt :: Result { #body(x) });
+//! ```
+//! use relax_base::{tg, tokbuf::TokBuf};
+//! let mut g = TokBuf::new(2021);
+//! let name = "fmt";
+//! tg!(&mut g; fn #word(name) ( & self ) -> #core() :: fmt :: Result { Ok(()) });
+//! assert_eq!(g.s, " fn fmt ( & self ) -> :: __relax_crate_core :: fmt :: Result { Ok ( ( ) ) }");
+//! g.verify("the template"); // the text lexes to exactly these tokens
 //! ```
 
 use crate::ast::ExprId;
@@ -28,7 +33,7 @@ pub struct TokBuf {
 
 /// A verification failure: a panic in a macro worker is swallowed and hangs the run, so say it and stop.
 pub fn verify_fail(msg: &str) -> ! {
-    eprintln!("MAKEPAD_RUN_VERIFY_TOKENS: {}", msg);
+    eprintln!("RELAX_VERIFY_TOKENS: {}", msg);
     std::process::abort();
 }
 
@@ -243,6 +248,17 @@ impl TokBuf {
         self.origins.push((t.lo, origin, text.len() as u32));
     }
 
+    /// An identifier, never a keyword, that stands for the source token at `origin`, as rustc's
+    /// `expr_ident` builds one from a name (format.rs: a format string's implicit capture): a
+    /// keyword name is spelled raw (`loop` is `r#loop`); the path keywords `self`, `Self`,
+    /// `super` and `crate`, which have no raw form, stay themselves.
+    pub fn ident_at(&mut self, text: &str, origin: u32) {
+        match crate::lexer::keyword(text.as_bytes(), self.edition) {
+            None | Some(T::KwSelfValue | T::KwSelfType | T::KwSuper | T::KwCrate) => self.word_at(text, origin),
+            Some(_) => self.word_at(&format!("r#{}", text), origin),
+        }
+    }
+
     /// A token copied from the source token at `origin`: it stands for that token (its position
     /// and hygiene are the source's).
     pub fn put_at(&mut self, kind: T, text: &str, origin: u32) {
@@ -274,7 +290,7 @@ impl TokBuf {
             let at = lexed.iter().zip(&self.toks).position(|(a, b)| !(a.lo == b.lo && a.hi == b.hi && a.kind == b.kind)).unwrap_or(lexed.len().min(self.toks.len()));
             let near = |t: Option<&Tok>| t.map(|t| (t.kind, t.lo, t.hi));
             // (a panic in a macro worker is swallowed and hangs the run: say it and stop)
-            eprintln!("MAKEPAD_RUN_VERIFY_TOKENS: generated tokens of `{}` differ from the lexed text at token {} (lexed {} tokens, generated {}): lexed {:?} generated {:?} in `{}`", what, at, lexed.len(), self.toks.len(), near(lexed.get(at)), near(self.toks.get(at)), self.s);
+            eprintln!("RELAX_VERIFY_TOKENS: generated tokens of `{}` differ from the lexed text at token {} (lexed {} tokens, generated {}): lexed {:?} generated {:?} in `{}`", what, at, lexed.len(), self.toks.len(), near(lexed.get(at)), near(self.toks.get(at)), self.s);
             std::process::abort();
         }
     }

@@ -54,6 +54,10 @@ workspace.members = [
     "libs/stack",
     # === makepad run: the app-VM host (tools/run, package makepad-run, binary makepad)
     # and its host crates; Relax's Rust JIT library crates live in libs/relax ===
+    "tools/run/fixture/diffpkg/ed2015",
+    "tools/run/fixture/diffpkg/tables",
+    "tools/run/android_exe",
+    "tools/run/android_host/fixture",
     # Relax run-time benchmark: real-world workloads (rustc --release vs makepad run)
     # Send feedback: caption icon + panel (Amp, Scope)
     # === tests ===

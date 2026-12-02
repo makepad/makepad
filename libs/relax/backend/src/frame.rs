@@ -42,8 +42,12 @@ pub fn slot_colors_used(f: &Func, min: u32, addressed: &[bool]) -> Option<Vec<u3
     // into another and dead after can share its storage (the copy then copies a slot onto
     // itself, which changes nothing) -- the chains of temporaries a value is moved through.
     let exact = slot_addr_vregs(f);
-    // which slot an exact address is the address of
+    // one walk for two facts. Which slot an exact address is the address of. And how often a
+    // result buffer is passed: a result buffer (`Slot::ret`) passed as one to one call only,
+    // by its own address, is that of the call lowering made it for, which writes the whole value
+    // (its type is the slot's), so the slot's earlier contents are dead before it
     let mut exact_slot = vec![u32::MAX; f.vregs.len()];
+    let mut sret_uses = vec![0u32; ns];
     for b in &f.blocks {
         for i in &b.insts {
             if let Inst::SlotAddr(d, sl) = i {
@@ -51,14 +55,6 @@ pub fn slot_colors_used(f: &Func, min: u32, addressed: &[bool]) -> Option<Vec<u3
                     exact_slot[d.0 as usize] = *sl;
                 }
             }
-        }
-    }
-    // A result buffer (`Slot::ret`) passed as one to one call only, by its own address: that
-    // is the call lowering made it for, which writes the whole value (its type is the slot's),
-    // so the slot's earlier contents are dead before it
-    let mut sret_uses = vec![0u32; ns];
-    for b in &f.blocks {
-        for i in &b.insts {
             if let Inst::Call(Callee::Fn(id), args, _) = i {
                 if f.sret_callees.contains(id) {
                     if let Some(a) = args.first() {
@@ -179,9 +175,9 @@ pub fn slot_colors_used(f: &Func, min: u32, addressed: &[bool]) -> Option<Vec<u3
     } else {
         slot_live_intervals(f, &cand, &der, &acc, &ent, &ext)
     };
-    // MAKEPAD_RUN_COLOR_TRACE=<name substring>: each slot of the matching fns, escaping or not
+    // RELAX_COLOR_TRACE=<name substring>: each slot of the matching fns, escaping or not
     static TRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if let Some(w) = relax_session::phase::env_once(&TRACE, "MAKEPAD_RUN_COLOR_TRACE") {
+    if let Some(w) = relax_session::phase::env_once(&TRACE, "RELAX_COLOR_TRACE") {
         if f.name.contains(w) {
             for s in 0..ns {
                 if f.slots[s].size >= min && addressed[s] {
@@ -235,7 +231,7 @@ pub fn slot_colors_used(f: &Func, min: u32, addressed: &[bool]) -> Option<Vec<u3
 /// Positions for a straight-line body, including chains of unconditional jumps.
 /// Require every block in the chain; all other CFGs keep the full lifetime analysis.
 pub fn slot_linear_positions(f: &Func) -> Option<Vec<u32>> {
-    if f.blocks.is_empty() || f.blocks.iter().any(|b| matches!(b.term, Term::Branch(..) | Term::Invoke(..))) {
+    if f.blocks.is_empty() || f.blocks.iter().any(|b| matches!(b.term, Term::Branch(..) | Term::BranchCmp(..) | Term::Invoke(..))) {
         return None;
     }
     let mut positions = vec![u32::MAX; f.blocks.len()];
@@ -250,7 +246,7 @@ pub fn slot_linear_positions(f: &Func) -> Option<Vec<u32>> {
         match f.blocks[b].term {
             Term::Jump(next) => b = next as usize,
             Term::Ret(_) | Term::Unreachable | Term::Resume => return (seen == f.blocks.len()).then_some(positions),
-            Term::Branch(..) | Term::Switch(..) | Term::Invoke(..) => return None,
+            Term::Branch(..) | Term::BranchCmp(..) | Term::Switch(..) | Term::Invoke(..) => return None,
         }
     }
 }
@@ -258,13 +254,6 @@ pub fn slot_linear_positions(f: &Func) -> Option<Vec<u32>> {
 pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Vec<(u32, u32, u32)>], ent: &[Vec<Option<bool>>], ext: &[Vec<bool>]) -> Vec<Vec<(u32, u32, u32)>> {
     let nb = f.blocks.len();
     let nc = cand.len();
-    // predecessors
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); nb];
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for s in b.term.succs() {
-            preds[s as usize].push(bi as u32);
-        }
-    }
     // Live intervals per candidate, (block, first, last position) in block order: where the
     // slot may hold a value (W: forward from its accesses, ended by an argument copy's
     // consuming call -- the callee owns the copy, the caller never reads it) that may still be
@@ -302,14 +291,36 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
     let mut r_in = r_gen.clone();
     let mut r_out = vec![0u64; nb * w];
     let order = block_rpo(f);
+    // without a loop (every edge goes later in the order) one sweep per direction is the fixed
+    // point; with one, sweeps run until nothing changes
+    let loops = has_back_edge(f, &order);
+    // predecessors: block b's are preds[preds_at[b]..preds_at[b + 1]]
+    let mut preds_at = vec![0u32; nb + 1];
+    for b in &f.blocks {
+        for s in b.term.succs() {
+            preds_at[s as usize + 1] += 1;
+        }
+    }
+    for b in 0..nb {
+        preds_at[b + 1] += preds_at[b];
+    }
+    let mut preds = vec![0u32; preds_at[nb] as usize];
+    let mut fill = preds_at.clone();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for s in b.term.succs() {
+            preds[fill[s as usize] as usize] = bi as u32;
+            fill[s as usize] += 1;
+        }
+    }
     let mut changed = true;
     while changed {
         changed = false;
         for &b in &order {
             let b = b as usize;
+            let into = &preds[preds_at[b] as usize..preds_at[b + 1] as usize];
             for j in 0..w {
                 let mut x = 0u64;
-                for &pb in &preds[b] {
+                for &pb in into {
                     x |= w_out[pb as usize * w + j];
                 }
                 let o = b * w + j;
@@ -321,26 +332,30 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
                 }
             }
         }
+        changed &= loops;
     }
     changed = true;
     while changed {
         changed = false;
         for &b in order.iter().rev() {
             let b = b as usize;
-            for j in 0..w {
-                let mut x = 0u64;
-                for s in f.blocks[b].term.succs() {
-                    x |= r_in[s as usize * w + j];
-                }
-                let o = b * w + j;
-                let y = r_gen[o] | (x & (!has[o] | r_pass[o]));
-                if x != r_out[o] || y != r_in[o] {
-                    r_out[o] = x;
-                    r_in[o] = y;
-                    changed = true;
+            let at = b * w;
+            for s in f.blocks[b].term.succs() {
+                for j in 0..w {
+                    // (r_out only grows: successors' sets only do)
+                    let x = r_out[at + j] | r_in[s as usize * w + j];
+                    changed |= x != r_out[at + j];
+                    r_out[at + j] = x;
                 }
             }
+            for j in 0..w {
+                let o = at + j;
+                let y = r_gen[o] | (r_out[o] & (!has[o] | r_pass[o]));
+                changed |= y != r_in[o];
+                r_in[o] = y;
+            }
         }
+        changed &= loops;
     }
     // intervals, in block order: within a block from its entry when live there, else from the
     // first access, to its end when live there, else to the last access
@@ -378,7 +393,7 @@ pub fn slot_live_intervals(f: &Func, cand: &[usize], der: &[Vec<u32>], acc: &[Ve
     // the whole loop). Passes move, sink and duplicate SlotAddrs (and inlined bodies come
     // optimised), so this holds only for `Slot::born` slots of a baseline body.
     if f.baseline && cand.iter().any(|&s| f.slots[s].born) {
-        born_liveness(f, cand, der, &mut live);
+        born_liveness_in(f, cand, der, &mut live, &order, loops);
     }
     live
 }
@@ -455,7 +470,7 @@ pub fn slot_addr_positions(f: &Func, at: &[i64]) -> Vec<i64> {
 /// `Copy(dst, src, n)` with both addresses at known frame positions (`slot_addr_positions`) whose
 /// byte ranges overlap but are not the same bytes: `dst - src` in bytes, else 0. Copy is memcpy
 /// (no pass may make such a copy: rir `overlapping_copy`), but the frame layout shares storage
-/// too, so the backends check the final layout: under MAKEPAD_RUN_VERIFY_PASSES such a copy fails
+/// too, so the backends check the final layout: under RELAX_VERIFY_PASSES such a copy fails
 /// the build, elsewhere it is emitted in memmove order -- a correct copy, never a wrong one.
 pub fn copy_overlap(pos: &[i64], dst: VReg, src: VReg, n: u32) -> i64 {
     let (Some(&pd), Some(&ps)) = (pos.get(dst.0 as usize), pos.get(src.0 as usize)) else { return 0 };
@@ -535,11 +550,28 @@ pub fn block_rpo(f: &Func) -> Vec<u32> {
     post
 }
 
+/// Whether some edge goes to a block no later in `order` (`block_rpo`'s): without one every
+/// block's predecessors come before it, and one sweep settles a dataflow in that order.
+fn has_back_edge(f: &Func, order: &[u32]) -> bool {
+    let mut at = vec![0u32; f.blocks.len()];
+    for (k, &b) in order.iter().enumerate() {
+        at[b as usize] = k as u32;
+    }
+    f.blocks.iter().enumerate().any(|(b, blk)| blk.term.succs().any(|s| at[s as usize] <= at[b]))
+}
+
 /// `slot_colors` for the `Slot::born` candidates of a baseline body: their intervals narrowed
 /// to where a value derived from their address is live (backward liveness of those values;
 /// within a block from the entry when one is live in, else from its first reference, to the
 /// end when one is live out, else to its last reference).
 pub fn born_liveness(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec<(u32, u32, u32)>]) {
+    let order = block_rpo(f);
+    let loops = has_back_edge(f, &order);
+    born_liveness_in(f, cand, der, live, &order, loops)
+}
+
+/// `born_liveness` with the block order and whether `f` has a loop.
+fn born_liveness_in(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec<(u32, u32, u32)>], order: &[u32], loops: bool) {
     let nb = f.blocks.len();
     let ns = f.slots.len();
     let nc = cand.len();
@@ -562,62 +594,94 @@ pub fn born_liveness(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec
         return;
     }
     let nx = vals.len();
-    let w = (nx + 63) / 64;
-    let has = |set: &[u64], x: usize| set[x / 64] & (1 << (x % 64)) != 0;
-    // per block: values used before any def (gen), defined (kill)
-    let mut gen = vec![0u64; nb * w];
-    let mut kill = vec![0u64; nb * w];
+    // their references in code order, (value << 1 | defines, position): block b's are
+    // refs[refs_at[b]..refs_at[b + 1]]. A value is live between blocks only if some block
+    // reads it before defining it there; the others (`across` u32::MAX) take no part in the
+    // dataflow, the rest are numbered for it
+    let mut refs: Vec<(u32, u32)> = Vec::new();
+    let mut refs_at: Vec<u32> = Vec::with_capacity(nb + 1);
+    let mut defined_in = vec![u32::MAX; nx];
+    let mut across = vec![u32::MAX; nx];
+    let mut na = 0u32;
     let mut tu = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        let (g, k) = (&mut gen[bi * w..(bi + 1) * w], &mut kill[bi * w..(bi + 1) * w]);
-        let use_v = |x: usize, g: &mut [u64], k: &[u64]| {
-            if k[x / 64] & (1 << (x % 64)) == 0 {
-                g[x / 64] |= 1 << (x % 64);
+        refs_at.push(refs.len() as u32);
+        let mut read = |v: VReg, p: u32, refs: &mut Vec<(u32, u32)>, defined_in: &[u32]| {
+            let x = idx[v.0 as usize];
+            if x != u32::MAX {
+                if defined_in[x as usize] != bi as u32 && across[x as usize] == u32::MAX {
+                    across[x as usize] = na;
+                    na += 1;
+                }
+                refs.push((x << 1, p));
             }
         };
-        for i in &b.insts {
-            for_uses(i, |v| {
-                let x = idx[v.0 as usize];
-                if x != u32::MAX {
-                    use_v(x as usize, g, k);
-                }
-            });
+        for (ii, i) in b.insts.iter().enumerate() {
+            // positions as slot_colors' (a reference takes both of its instruction's)
+            let p = 2 * ii as u32;
+            for_uses(i, |v| read(v, p, &mut refs, &defined_in));
             for_defs(i, |v| {
                 let x = idx[v.0 as usize];
                 if x != u32::MAX {
-                    k[x as usize / 64] |= 1 << (x % 64);
+                    defined_in[x as usize] = bi as u32;
+                    refs.push((x << 1 | 1, p));
                 }
             });
         }
         term_uses(&b.term, &mut tu);
         for v in &tu {
-            let x = idx[v.0 as usize];
-            if x != u32::MAX {
-                use_v(x as usize, g, k);
-            }
+            read(*v, 2 * b.insts.len() as u32, &mut refs, &defined_in);
         }
     }
+    refs_at.push(refs.len() as u32);
+    let w = (na as usize + 63) / 64;
     // live_in = gen | (live_out & !kill), live_out = union of the successors' live_in
     let mut lin = vec![0u64; nb * w];
     let mut lout = vec![0u64; nb * w];
-    let order = block_rpo(f);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &bi in order.iter().rev() {
-            let bi = bi as usize;
-            for j in 0..w {
-                let mut o = 0u64;
-                for s in f.blocks[bi].term.succs() {
-                    o |= lin[s as usize * w + j];
+    let mut value_of = vec![0u32; na as usize];
+    if w > 0 {
+        for (x, &a) in across.iter().enumerate() {
+            if a != u32::MAX {
+                value_of[a as usize] = x as u32;
+            }
+        }
+        // per block: values used before any def (gen), defined (kill)
+        let mut gen = vec![0u64; nb * w];
+        let mut kill = vec![0u64; nb * w];
+        for bi in 0..nb {
+            for &(r, _) in &refs[refs_at[bi] as usize..refs_at[bi + 1] as usize] {
+                let a = across[(r >> 1) as usize];
+                if a == u32::MAX {
+                    continue;
                 }
-                let i = gen[bi * w + j] | (o & !kill[bi * w + j]);
-                if o != lout[bi * w + j] || i != lin[bi * w + j] {
-                    lout[bi * w + j] = o;
-                    lin[bi * w + j] = i;
-                    changed = true;
+                let (o, bit) = (bi * w + a as usize / 64, 1u64 << (a % 64));
+                if r & 1 != 0 {
+                    kill[o] |= bit;
+                } else if kill[o] & bit == 0 {
+                    gen[o] |= bit;
                 }
             }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &bi in order.iter().rev() {
+                let bi = bi as usize;
+                let at = bi * w;
+                for s in f.blocks[bi].term.succs() {
+                    for j in 0..w {
+                        let o = lout[at + j] | lin[s as usize * w + j];
+                        changed |= o != lout[at + j];
+                        lout[at + j] = o;
+                    }
+                }
+                for j in 0..w {
+                    let i = gen[at + j] | (lout[at + j] & !kill[at + j]);
+                    changed |= i != lin[at + j];
+                    lin[at + j] = i;
+                }
+            }
+            changed &= loops;
         }
     }
     // per block: each present value's interval, then each born candidate's (their hull)
@@ -626,37 +690,25 @@ pub fn born_liveness(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec
     let mut last = vec![0u32; nx];
     let mut touched: Vec<usize> = Vec::new();
     let mut present: Vec<usize> = Vec::new();
+    let has = |set: &[u64], a: u32| a != u32::MAX && set[a as usize / 64] & (1 << (a % 64)) != 0;
     for (bi, b) in f.blocks.iter().enumerate() {
         touched.clear();
-        let mut note = |v: VReg, lo: u32, hi: u32, touched: &mut Vec<usize>| {
-            let x = idx[v.0 as usize];
-            if x != u32::MAX {
-                let x = x as usize;
-                if first[x] == u32::MAX {
-                    first[x] = lo;
-                    touched.push(x);
-                }
-                last[x] = hi;
+        for &(r, p) in &refs[refs_at[bi] as usize..refs_at[bi + 1] as usize] {
+            let x = (r >> 1) as usize;
+            if first[x] == u32::MAX {
+                first[x] = p;
+                touched.push(x);
             }
-        };
-        for (ii, i) in b.insts.iter().enumerate() {
-            // positions as slot_colors' (a reference takes both of its instruction's)
-            let p = 2 * ii as u32;
-            for_uses(i, |v| note(v, p, p + 1, &mut touched));
-            for_defs(i, |v| note(v, p, p + 1, &mut touched));
+            last[x] = p + 1;
         }
         let end = 2 * b.insts.len() as u32 + 1;
-        term_uses(&b.term, &mut tu);
-        for v in &tu {
-            note(*v, end - 1, end, &mut touched);
-        }
         let (li, lo) = (&lin[bi * w..(bi + 1) * w], &lout[bi * w..(bi + 1) * w]);
         present.clear();
         present.extend_from_slice(&touched);
         for j in 0..w {
             let mut m = li[j] | lo[j];
             while m != 0 {
-                let x = j * 64 + m.trailing_zeros() as usize;
+                let x = value_of[j * 64 + m.trailing_zeros() as usize] as usize;
                 m &= m - 1;
                 if first[x] == u32::MAX {
                     present.push(x);
@@ -664,8 +716,8 @@ pub fn born_liveness(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec
             }
         }
         for &x in &present {
-            let a = if has(li, x) || first[x] == u32::MAX { 0 } else { first[x] };
-            let z = if has(lo, x) || first[x] == u32::MAX { end } else { last[x] };
+            let a = if has(li, across[x]) || first[x] == u32::MAX { 0 } else { first[x] };
+            let z = if has(lo, across[x]) || first[x] == u32::MAX { end } else { last[x] };
             for &s in &der[vals[x] as usize] {
                 let k = ci[s as usize];
                 if k == usize::MAX {
@@ -707,22 +759,39 @@ pub fn born_liveness(f: &Func, cand: &[usize], der: &[Vec<u32>], live: &mut [Vec
     }
 }
 
+/// The alignment of the base a frame's slots are laid out below (x64's rbp, arm64's fp, wasm's
+/// frame pointer): a slot aligned beyond it is not aligned by its offset alone.
+pub const FRAME_BASE_ALIGN: u32 = 16;
+
 /// The frame offsets of a function's stack slots: `off` is where the slot area starts (bytes
 /// below the frame's base); each slot something addresses gets the end of its storage
 /// (offset of its lowest byte below the base, its alignment respected), slots sharing storage
-/// (`slot_colors`) the same; unaddressed slots take no space. Returns the offsets and the new
-/// end of the area. `share` false (MAKEPAD_RUN_OPT=-slotcolor): every slot keeps its own storage.
-pub fn slot_layout(f: &Func, off: i64, share: bool) -> (Vec<i64>, i64) {
-    slot_layout_aligned(f, off, share, |_| 1)
+/// (`slot_colors`) the same; unaddressed slots take no space. Returns the offsets, the new end
+/// of the area, and per slot its storage's alignment when that is above FRAME_BASE_ALIGN (else
+/// 0). `share` false (RELAX_OPT=-slotcolor): every slot keeps its own storage. `pad_over`: such
+/// a storage gets room to be aligned at run time (its offset 16-aligned, align - 16 bytes more:
+/// the native backends keep its aligned address in a frame cell); without it its offset is
+/// aligned, and the frame's base must be (wasm aligns its frame pointer).
+pub fn slot_layout(f: &Func, off: i64, share: bool, pad_over: bool) -> (Vec<i64>, i64, Vec<u32>) {
+    slot_layout_aligned(f, off, share, |_| 1, pad_over)
+}
+
+/// One storage of `size` bytes aligned to `al` below `off` (slot_layout): its offset, and its
+/// alignment when that is above the base's
+fn place_storage(off: &mut i64, size: u32, al: u32, pad_over: bool) -> (i64, u32) {
+    let (al, base) = (al.max(1) as i64, FRAME_BASE_ALIGN as i64);
+    let (need, to) = if al <= base { (size as i64, al) } else if pad_over { (size as i64 + al - base, base) } else { (size as i64, al) };
+    *off = (*off + need + to - 1) / to * to;
+    (*off, if al > base { al as u32 } else { 0 })
 }
 
 /// `slot_layout` with each storage aligned to at least `min_align(size)` (arm64: 8-byte and
 /// 16-byte aggregates on 8 / 16, so their 8-byte fields and q pairs take scaled immediate
 /// offsets instead of an offset register)
-pub fn slot_layout_aligned(f: &Func, mut off: i64, share: bool, min_align: fn(u32) -> u32) -> (Vec<i64>, i64) {
+pub fn slot_layout_aligned(f: &Func, mut off: i64, share: bool, min_align: fn(u32) -> u32, pad_over: bool) -> (Vec<i64>, i64, Vec<u32>) {
     let ns = f.slots.len();
     if ns == 0 {
-        return (Vec::new(), off);
+        return (Vec::new(), off, Vec::new());
     }
     let used = crate::rir::used_slots(f);
     // Small baseline frames do not repay the address/lifetime analysis. Keep
@@ -730,16 +799,14 @@ pub fn slot_layout_aligned(f: &Func, mut off: i64, share: bool, min_align: fn(u3
     let share = share && (!f.baseline || ns >= 8 && f.slots.iter().map(|s| s.size as u64).sum::<u64>() >= SLOT_SHARE_MIN_BYTES);
     let to = if share { slot_colors_used(f, SLOT_SHARE_MIN, &used) } else { None };
     let mut at = vec![off; ns];
+    let mut over = vec![0u32; ns];
     let Some(to) = to else {
         for (s, slot) in f.slots.iter().enumerate() {
             if used[s] {
-                let al = slot.align.max(min_align(slot.size)).max(1) as i64;
-                off += slot.size as i64;
-                off = (off + al - 1) / al * al;
-                at[s] = off;
+                (at[s], over[s]) = place_storage(&mut off, slot.size, slot.align.max(min_align(slot.size)), pad_over);
             }
         }
-        return (at, off);
+        return (at, off, over);
     };
     // a shared storage's size and alignment: its members' largest
     let mut size: Vec<u32> = f.slots.iter().map(|s| s.size).collect();
@@ -755,17 +822,15 @@ pub fn slot_layout_aligned(f: &Func, mut off: i64, share: bool, min_align: fn(u3
         if !used[s] || to[s] as usize != s {
             continue;
         }
-        let al = align[s].max(min_align(size[s])) as i64;
-        off += size[s] as i64;
-        off = (off + al - 1) / al * al;
-        at[s] = off;
+        (at[s], over[s]) = place_storage(&mut off, size[s], align[s].max(min_align(size[s])), pad_over);
     }
     for s in 0..ns {
         if to[s] as usize != s {
             at[s] = at[to[s] as usize];
+            over[s] = over[to[s] as usize];
         }
     }
-    (at, off)
+    (at, off, over)
 }
 
 /// slots from this size up share storage when their lifetimes cannot overlap (slot_layout)
@@ -788,9 +853,13 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
     let mut changed = true;
     let mut rounds = 0;
     let mut src: Vec<u32> = Vec::new();
+    // per value: the last round that read its set. A round in which no set grew after it was
+    // read is the fixed point: the next one would change nothing
+    let mut read_in = vec![0u8; nv];
     while changed && rounds < 16 {
         changed = false;
         rounds += 1;
+        let mut stale = false;
         for b in &f.blocks {
             for i in &b.insts {
                 src.clear();
@@ -804,10 +873,12 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                             continue;
                         }
                         if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
+                            read_in[v.0 as usize] = rounds;
                             src.extend(der[v.0 as usize].iter().copied());
                         }
                         let sret = matches!(c, Callee::Fn(id) if f.sret_callees.contains(id));
                         for (k, a) in args.iter().enumerate() {
+                            read_in[a.0 as usize] = rounds;
                             let d = &der[a.0 as usize];
                             if (sret && k == 0) || matches!(d.as_slice(), [x] if f.slots[*x as usize].arg) {
                                 continue;
@@ -826,6 +897,7 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                             continue;
                         }
                         for_uses(i, |v| {
+                            read_in[v.0 as usize] = rounds;
                             for &d in &der[v.0 as usize] {
                                 if !src.contains(&d) {
                                     src.push(d);
@@ -843,6 +915,7 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
                         if !cur.contains(&s) {
                             cur.push(s);
                             changed = true;
+                            stale |= read_in[d.0 as usize] == rounds;
                         }
                     }
                 });
@@ -851,11 +924,16 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
         // sets too big: their slots escape, the sets stop growing
         for v in der.iter_mut() {
             if v.len() > SLOT_SET_MAX {
+                stale = true;
                 for &s in v.iter() {
                     esc[s as usize] = true;
                 }
                 v.truncate(SLOT_SET_MAX);
             }
+        }
+        // (the last round allowed still counts as unsettled when it changed a set)
+        if !stale && rounds < 16 {
+            changed = false;
         }
     }
     if changed {
@@ -866,15 +944,35 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
             esc[s as usize] = true;
         }
     };
+    // one walk: addresses stored or returned escape; constants and definition counts (below);
+    // the calls; and what disqualifies an argument copy
+    let mut konst = vec![false; nv];
+    let mut ndef = vec![0u32; nv];
+    for p in &f.params {
+        ndef[p.0 as usize] += 1;
+    }
+    let mut arg_ok: Vec<bool> = f.slots.iter().map(|s| s.arg).collect();
+    let any_arg = arg_ok.iter().any(|x| *x);
+    let mut calls: Vec<&Inst> = Vec::new();
     for b in &f.blocks {
         for i in &b.insts {
+            for_defs(i, |d| ndef[d.0 as usize] += 1);
             match i {
                 Inst::Store(_, _, _, v) | Inst::StoreX(_, _, _, _, _, v) | Inst::AtomicStore(_, _, _, v) | Inst::AtomicRmw(_, _, _, _, _, v) => mark(*v, &mut esc),
                 Inst::AtomicCas(_, _, _, _, _, e, n) => {
                     mark(*e, &mut esc);
                     mark(*n, &mut esc);
                 }
+                Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::FnAddr(d, _) => konst[d.0 as usize] = true,
+                Inst::Call(..) => calls.push(i),
                 _ => {}
+            }
+            if any_arg {
+                if let Inst::Load(_, _, a, _) | Inst::LoadX(_, _, a, ..) | Inst::VLoad(_, a, _) | Inst::VLoadX(_, a, ..) | Inst::VGather(_, a, _) | Inst::VTbl(_, a, _, _) | Inst::AtomicLoad(_, _, _, a) | Inst::AtomicRmw(_, _, _, _, a, _) | Inst::AtomicCas(_, _, _, _, a, _, _) | Inst::Copy(_, a, _) = i {
+                    for &d in &der[a.0 as usize] {
+                        arg_ok[d as usize] = false;
+                    }
+                }
             }
         }
         if let Term::Ret(vs) = &b.term {
@@ -889,19 +987,6 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
     // memory are loads, invisible to `der` -- the slot escapes. Only constants are known not to
     // point anywhere. (deflate's radix_sort_symbols: `offsets` was coloured onto `hist`, dead by
     // `der` after the adapter call while the loop still read it through the adapter.)
-    let mut konst = vec![false; nv];
-    let mut ndef = vec![0u32; nv];
-    for p in &f.params {
-        ndef[p.0 as usize] += 1;
-    }
-    for b in &f.blocks {
-        for i in &b.insts {
-            for_defs(i, |d| ndef[d.0 as usize] += 1);
-            if let Inst::Iconst(d, _) | Inst::Fconst(d, _, _) | Inst::FnAddr(d, _) = i {
-                konst[d.0 as usize] = true;
-            }
-        }
-    }
     // The call's own memory does not escape through it: a result buffer (the first argument of
     // a call returning in memory: `sret_callees`) and a by-value argument copy (`Slot::arg`) --
     // the callee writes the result / owns the copy and keeps no pointer to either past the call
@@ -911,46 +996,34 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
     // is not, when nothing reads it (the callee owns it). A copy counts as one only while it is
     // what lowering made: handed to one call, as one argument, never read, nor mixed with other
     // slots' addresses (passes such as destination forwarding may give it other uses).
-    let mut arg_ok: Vec<bool> = f.slots.iter().map(|s| s.arg).collect();
-    if arg_ok.iter().any(|x| *x) {
-        let mut calls = vec![0u32; ns];
+    if any_arg {
+        let mut handed = vec![0u32; ns];
         let one = |v: VReg| -> Option<usize> {
             match der[v.0 as usize].as_slice() {
                 [s] => Some(*s as usize),
                 _ => None,
             }
         };
-        for b in &f.blocks {
-            for i in &b.insts {
-                match i {
-                    Inst::Call(c, args, _) => {
-                        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
-                            for &d in &der[v.0 as usize] {
-                                arg_ok[d as usize] = false;
-                            }
-                        }
-                        for a in args {
-                            match one(*a) {
-                                Some(d) => calls[d] += 1,
-                                None => {
-                                    for &d in &der[a.0 as usize] {
-                                        arg_ok[d as usize] = false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Inst::Load(_, _, a, _) | Inst::LoadX(_, _, a, ..) | Inst::VLoad(_, a, _) | Inst::VLoadX(_, a, ..) | Inst::VGather(_, a, _) | Inst::VTbl(_, a, _, _) | Inst::AtomicLoad(_, _, _, a) | Inst::AtomicRmw(_, _, _, _, a, _) | Inst::AtomicCas(_, _, _, _, a, _, _) | Inst::Copy(_, a, _) => {
+        for i in &calls {
+            let Inst::Call(c, args, _) = i else { continue };
+            if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
+                for &d in &der[v.0 as usize] {
+                    arg_ok[d as usize] = false;
+                }
+            }
+            for a in args {
+                match one(*a) {
+                    Some(d) => handed[d] += 1,
+                    None => {
                         for &d in &der[a.0 as usize] {
                             arg_ok[d as usize] = false;
                         }
                     }
-                    _ => {}
                 }
             }
         }
         for d in 0..ns {
-            if calls[d] != 1 {
+            if handed[d] != 1 {
                 arg_ok[d] = false;
             }
             // the derivation above left its call results out
@@ -959,24 +1032,22 @@ pub fn slot_sets(f: &Func) -> Option<(Vec<Vec<u32>>, Vec<bool>, Vec<bool>)> {
             }
         }
     }
-    for b in &f.blocks {
-        for i in &b.insts {
-            if let Inst::Call(c, args, _) = i {
-                if args.iter().any(|a| !der[a.0 as usize].is_empty()) {
-                    let sret = matches!(c, Callee::Fn(id) if f.sret_callees.contains(id));
-                    let copy = |a: VReg| matches!(der[a.0 as usize].as_slice(), [d] if arg_ok[*d as usize]);
-                    // arguments that may point to memory the callee can store an address into
-                    let pointerish = |a: VReg| !(konst[a.0 as usize] && ndef[a.0 as usize] == 1) && !copy(a);
-                    let n = args.iter().filter(|a| pointerish(**a)).count();
-                    for (k, a) in args.iter().enumerate() {
-                        if (sret && k == 0) || copy(*a) {
-                            continue;
-                        }
-                        if n > pointerish(*a) as usize {
-                            mark(*a, &mut esc);
-                        }
-                    }
-                }
+    for i in &calls {
+        let Inst::Call(c, args, _) = i else { continue };
+        if !args.iter().any(|a| !der[a.0 as usize].is_empty()) {
+            continue;
+        }
+        let sret = matches!(c, Callee::Fn(id) if f.sret_callees.contains(id));
+        let copy = |a: VReg| matches!(der[a.0 as usize].as_slice(), [d] if arg_ok[*d as usize]);
+        // arguments that may point to memory the callee can store an address into
+        let pointerish = |a: VReg| !(konst[a.0 as usize] && ndef[a.0 as usize] == 1) && !copy(a);
+        let n = args.iter().filter(|a| pointerish(**a)).count();
+        for (k, a) in args.iter().enumerate() {
+            if (sret && k == 0) || copy(*a) {
+                continue;
+            }
+            if n > pointerish(*a) as usize {
+                mark(*a, &mut esc);
             }
         }
     }

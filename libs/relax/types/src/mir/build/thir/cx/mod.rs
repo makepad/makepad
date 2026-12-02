@@ -26,7 +26,7 @@ use crate::mir::build::{BuildError, BuildResult, BuildRoot, UnsupportedReason};
 use crate::mir::{BindingMode, ByRef, Mutability, Span};
 use crate::program::{DefId, DefKind, Program};
 use crate::region_scope::{Node, ScopeData, ScopeId};
-use crate::tcx::Tcx;
+use crate::tcx::{Tcx, TypingEnv, TypingMode};
 use crate::typeck;
 use crate::types::{RegionArgsId, RegionId, TyId, TyKind, TypeFlags};
 
@@ -41,7 +41,8 @@ pub(crate) mod tests;
 pub(super) struct Breakable {
     pub label: Option<ast::Ident>,
     pub scope: ScopeId,
-    /// A labeled block: only a labeled `break` reaches it.
+    /// A labeled block: only a labeled `break` reaches it. Without a label, a `try` block: only
+    /// its `?`s leave to it.
     pub is_block: bool,
 }
 
@@ -99,8 +100,8 @@ impl<'a> Cx<'a> {
         Span { file: self.tb().file, lo, hi }
     }
     pub(super) fn espan(&self, e: ast::ExprId) -> Span {
-        let ex = self.ast().expr(e);
-        self.span(ex.lo, ex.hi)
+        let (lo, hi) = self.root.scope_tree.expr_span(self.ast(), e);
+        self.span(lo, hi)
     }
     pub(super) fn unit_ty(&self) -> TyId {
         self.tcx().tys.unit
@@ -135,6 +136,7 @@ impl<'a> Cx<'a> {
 
     // ---- scopes
     pub(super) fn scope_of(&self, node: Node, data: ScopeData) -> Option<ScopeId> {
+        let node = match node { Node::Expr(e) => Node::Expr(strip_paren(self.ast(), ast::ExprId(e)).0), _ => node };
         self.root.scope_tree.scope(node, data)
     }
     pub(super) fn node_scope(&self, node: Node, span: Span) -> BuildResult<ScopeId> {
@@ -146,6 +148,7 @@ impl<'a> Cx<'a> {
     /// rustc `temp_scope_id`, resolved through the scope tree: the scope the temporaries of `e` die in
     /// (None: static extension).
     pub(super) fn temp_scope(&self, e: ast::ExprId) -> Option<ScopeId> {
+        let e = strip_paren(self.ast(), e);
         self.scope_of(Node::Expr(e.0), ScopeData::Node)?;
         self.root.scope_tree.temporary_scope(e)
     }
@@ -153,6 +156,7 @@ impl<'a> Cx<'a> {
     /// The scope `e`'s temporaries die in from edition 2024, when that differs (the lint
     /// `tail_expr_drop_order`).
     pub(super) fn bid_scope(&self, e: ast::ExprId) -> Option<ScopeId> {
+        let e = strip_paren(self.ast(), e);
         self.scope_of(Node::Expr(e.0), ScopeData::Node)?;
         self.root.scope_tree.temp_lifetime(e).1
     }
@@ -225,12 +229,24 @@ impl<'a> Cx<'a> {
     /// it), as the borrow checker's universal regions have it.
     fn declared_output(&self, def: crate::program::DefId) -> Option<TyId> {
         let tcx = self.tcx();
-        let sig = tcx.fn_item_sig(self.prog(), def)?;
-        // (only an `impl Trait` output differs from the typeck's own, normalized signature)
-        if !tcx.tys.has_opaque(sig.ret) { return None; }
+        let prog = self.prog();
+        let sig = tcx.fn_item_sig(prog, def)?;
+        // (only an `impl Trait` output differs from the typeck's own, normalized signature: an opaque type, or in a
+        // trait's default body its own RPITIT projection, which normalizes to that RPITIT's opaque there)
+        let own_rpitits = prog.def(prog.def(def).parent).kind == crate::program::DefKind::Trait
+            && prog.associated_types_for_impl_traits.get(&def).is_some_and(|a| !a.is_empty());
+        if !tcx.tys.has_opaque(sig.ret) && !own_rpitits { return None; }
         let late = |v: crate::types::BoundVar| tcx.tys.intern_region(crate::types::RegionKind::ReLateParam(crate::types::RegionScope::Item(def), crate::types::LateParamKind::Anon(v.0)));
         let mut f = crate::types::fold::BoundVarReplacer::new(late, |_| panic!("signature bound type"));
-        Some(f.instantiate(&tcx.tys, sig.ret))
+        let ret = f.instantiate(&tcx.tys, sig.ret);
+        let ret = if own_rpitits { tcx.own_rpitit_projections_as_opaques(prog, def, ret) } else { ret };
+        // rustc takes the return place from the writeback-normalized liberated signature, keeping its opaques.
+        // The builder's defining set would reveal their hidden types, so empty it as NormalizeSignature does.
+        let env = TypingEnv {
+            mode: TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: Default::default() },
+            ..self.root.cx.env
+        };
+        Some(tcx.try_normalize_erasing_regions(prog, env, ret).unwrap_or(ret))
     }
 
     // ---- bodies
@@ -428,7 +444,7 @@ impl<'a> Cx<'a> {
         let (tb, ast) = (self.tb(), self.ast());
         let mut out = Vec::new();
         let mut next_param = 0usize;
-        if let Some(self_param) = sig.self_param {
+        if let Some(self_param) = sig.self_param.get() {
             let Some(index) = tb.locals.iter().position(|l| l.pat == u32::MAX) else {
                 return self.unresolved(self.span(0, 0), "self parameter local");
             };

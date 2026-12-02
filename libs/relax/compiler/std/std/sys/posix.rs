@@ -57,6 +57,8 @@ extern "C" {
     // io
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
+    // `iov`: an array of `struct iovec`, which `io::IoSlice` is on unix (io/mod.rs IoBuf)
+    pub fn writev(fd: c_int, iov: *const c_void, iovcnt: c_int) -> ssize_t;
     pub fn pread(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> ssize_t;
     pub fn pwrite(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> ssize_t;
     pub fn close(fd: c_int) -> c_int;
@@ -79,15 +81,21 @@ extern "C" {
     pub fn rename(old: *const c_char, new: *const c_char) -> c_int;
     pub fn symlink(target: *const c_char, link: *const c_char) -> c_int;
     pub fn link(old: *const c_char, new: *const c_char) -> c_int;
+    pub fn linkat(olddirfd: c_int, old: *const c_char, newdirfd: c_int, new: *const c_char, flags: c_int) -> c_int;
     pub fn readlink(path: *const c_char, buf: *mut c_char, size: size_t) -> ssize_t;
     pub fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
     pub fn chmod(path: *const c_char, mode: mode_t) -> c_int;
     pub fn fchmod(fd: c_int, mode: mode_t) -> c_int;
+    pub fn chown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int;
+    pub fn lchown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int;
+    pub fn fchown(fd: c_int, owner: uid_t, group: gid_t) -> c_int;
     pub fn access(path: *const c_char, mode: c_int) -> c_int;
     pub fn opendir(path: *const c_char) -> *mut c_void;
     pub fn closedir(dir: *mut c_void) -> c_int;
     pub fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char;
     pub fn chdir(path: *const c_char) -> c_int;
+    #[cfg(not(target_os = "fuchsia"))]
+    pub fn chroot(path: *const c_char) -> c_int;
     // env / process
     pub fn getenv(name: *const c_char) -> *mut c_char;
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
@@ -179,6 +187,24 @@ pub fn thread_yield() {
     }
 }
 
+/// A thread's name cut as real std cuts it before naming the thread (sys/thread/unix.rs
+/// `truncate_cstr`): its first `N - 1` bytes and a NUL, `N` the OS's buffer with its NUL. The OS
+/// refuses a longer name (glibc and bionic: ERANGE past 15 bytes; macOS: ENAMETOOLONG past 63),
+/// and the thread kept its creator's name.
+pub fn cut_thread_name<const N: usize>(name: *const c_char) -> [c_char; N] {
+    let mut cut = [0 as c_char; N];
+    let mut n = 0;
+    while n + 1 < N {
+        let c = unsafe { *name.add(n) };
+        if c == 0 {
+            break;
+        }
+        cut[n] = c;
+        n += 1;
+    }
+    cut
+}
+
 /// Real std's (sys/thread/unix.rs): on Linux and Android the CPUs of the affinity mask, capped by
 /// the cgroup CPU quota; on Apple targets (no affinity masks) the online CPUs. 0: unknown.
 pub fn available_parallelism() -> usize {
@@ -220,60 +246,17 @@ impl NativeThread {
     }
 }
 
-struct StartArg {
-    f: fn(*mut u8),
-    arg: *mut u8,
-    /// the starting thread's domain static block (relax domain.rs): the new thread runs in it
-    domain: u64,
-    token: u64,
-}
-
 extern "C" {
-    fn __relax_on_program_stack(f: extern "C" fn(*mut u8), arg: *mut u8);
-    fn __relax_domain_base() -> u64;
-    fn __relax_domain_enter(base: u64, token: u64);
-    fn __relax_domain_reserve(base: u64) -> u64;
-    fn __relax_domain_failed(base: u64, token: u64);
-}
-
-extern "C" fn posix_thread_start(p: *mut c_void) -> *mut c_void {
-    // first, before anything that may name a static
-    unsafe { __relax_domain_enter((*(p as *const StartArg)).domain, (*(p as *const StartArg)).token) };
-    // the thread's body runs on a program stack (a large lazily committed reservation with a guard;
-    // relax_base::stack::on_program_stack)
-    unsafe { __relax_on_program_stack(start_body, p as *mut u8) };
-    core::ptr::null_mut()
-}
-
-extern "C" fn start_body(p: *mut u8) {
-    let a = unsafe { alloc::boxed::Box::from_raw(p as *mut StartArg) };
-    (a.f)(a.arg);
+    fn __relax_thread_spawn(out: *mut pthread_t, stack_size: usize, f: fn(*mut u8), arg: *mut u8) -> i32;
 }
 
 /// Starts a thread running `f(arg)` with a stack of at least `stack_size` bytes; Err(os error).
+/// (The runtime starts it: its native code runs around the thread's JIT code.)
 pub fn spawn_thread(stack_size: usize, f: fn(*mut u8), arg: *mut u8) -> Result<NativeThread, i32> {
-    let domain = unsafe { __relax_domain_base() };
-    let token = unsafe { __relax_domain_reserve(domain) };
-    let start = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(StartArg { f, arg, domain, token })) as *mut c_void;
     let mut native: pthread_t = 0;
-    let mut attr = pthread_attr_t { storage: [0; 8] };
-    unsafe {
-        let r = pthread_attr_init(&mut attr as *mut pthread_attr_t);
-        if r != 0 {
-            drop(alloc::boxed::Box::from_raw(start as *mut StartArg));
-            __relax_domain_failed(domain, token);
-            return Err(r);
-        }
-        let page = 16 * 1024;
-        let size = (stack_size + page - 1) / page * page;
-        pthread_attr_setstacksize(&mut attr as *mut pthread_attr_t, size);
-        let r = pthread_create(&mut native as *mut pthread_t, &attr as *const pthread_attr_t, posix_thread_start, start);
-        pthread_attr_destroy(&mut attr as *mut pthread_attr_t);
-        if r != 0 {
-            drop(alloc::boxed::Box::from_raw(start as *mut StartArg));
-            __relax_domain_failed(domain, token);
-            return Err(r);
-        }
+    let r = unsafe { __relax_thread_spawn(&mut native as *mut pthread_t, stack_size, f, arg) };
+    if r != 0 {
+        return Err(r);
     }
     Ok(NativeThread(native))
 }

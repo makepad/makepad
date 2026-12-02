@@ -4,12 +4,14 @@ use super::sub;
 use super::validations::{decode_at, decode_before};
 use crate::char::{EscapeDebug as CharEscapeDebug, EscapeDebugArgs};
 use crate::fmt;
+use crate::fmt::Write as _;
 use crate::iter::{DoubleEndedIterator, ExactSizeIterator, FusedIterator, Iterator};
 use crate::option::Option::{self, None, Some};
 
 // ---------------------------------------------------------------- Chars
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Chars<'a> {
     s: &'a str,
     front: usize,
@@ -86,6 +88,7 @@ impl<'a> fmt::Debug for Chars<'a> {
 // ---------------------------------------------------------------- CharIndices
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct CharIndices<'a> {
     iter: Chars<'a>,
 }
@@ -144,6 +147,7 @@ impl<'a> FusedIterator for CharIndices<'a> {}
 
 // ---------------------------------------------------------------- Bytes
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone, Debug)]
 pub struct Bytes<'a> {
     b: &'a [u8],
@@ -190,6 +194,12 @@ impl<'a> Iterator for Bytes<'a> {
             None
         }
     }
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn __iterator_get_unchecked(&mut self, idx: usize) -> u8 {
+        // SAFETY: idx is below the bytes left where Zip took the iterator, so front + idx < back
+        unsafe { *self.b.get_unchecked(self.front + idx) }
+    }
 }
 
 impl<'a> DoubleEndedIterator for Bytes<'a> {
@@ -214,6 +224,10 @@ impl<'a> DoubleEndedIterator for Bytes<'a> {
 
 impl<'a> ExactSizeIterator for Bytes<'a> {}
 impl<'a> FusedIterator for Bytes<'a> {}
+unsafe impl<'a> crate::iter::TrustedRandomAccess for Bytes<'a> {}
+unsafe impl<'a> crate::iter::TrustedRandomAccessNoCoerce for Bytes<'a> {
+    const MAY_HAVE_SIDE_EFFECT: bool = false;
+}
 
 // ---------------------------------------------------------------- EncodeUtf16
 
@@ -330,7 +344,7 @@ impl<'a> Iterator for EscapeDefault<'a> {
                 self.cur = None;
             }
             let c = self.chars.next()?;
-            self.cur = Some(crate::char::escape_default(c));
+            self.cur = Some(crate::char::methods::escape_default(c));
         }
     }
 }
@@ -368,7 +382,7 @@ impl<'a> Iterator for EscapeUnicode<'a> {
                 self.cur = None;
             }
             let c = self.chars.next()?;
-            self.cur = Some(crate::char::escape_unicode(c));
+            self.cur = Some(crate::char::methods::escape_unicode(c));
         }
     }
 }

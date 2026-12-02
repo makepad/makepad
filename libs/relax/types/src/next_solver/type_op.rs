@@ -11,6 +11,7 @@
 // performed directly in the caller's inference context under scrape_region_constraints.
 // Region assumptions (-Zhigher-ranked-assumptions) and error_info (diagnostics) are cut.
 use super::*;
+use super::eval_ctxt::fast_path::{sizedness_fast_path, trivially_wf};
 use super::fulfill::ObligationCtxt;
 use crate::types::TyKind;
 use crate::borrowck::constraints::ConstraintCategory;
@@ -44,6 +45,12 @@ pub struct TypeOpOutput<R> { pub output: R, pub constraints: Option<QueryRegionC
 
 pub trait TypeOp: Sized {
     type Output;
+    /// rustc `QueryTypeOp::try_fast_path` (type_op/mod.rs:70): the answer of an op that registers
+    /// nothing and constrains no region, known without running it. rustc asks it at the head of
+    /// `fully_perform_into`, inside the scrape; an answer here has no obligations and no region
+    /// constraints, so the scrape around it is empty and callers may ask before the scrape and their
+    /// own bookkeeping (the MIR type check's `fully_perform_op` does). Ops without one return None.
+    fn try_fast_path(&self, _infcx: &InferCtxt<'_>, _prog: &Program) -> Option<Self::Output> { None }
     fn fully_perform(self, infcx: &InferCtxt<'_>, prog: &Program) -> Result<TypeOpOutput<Self::Output>, NoSolution>;
     /// rustc `TypeOp::fully_perform` keeps the canonical query input for `error_info`
     /// (diagnostics rerun the query to blame a span for a higher-ranked failure). The input
@@ -74,13 +81,21 @@ pub struct Normalize { pub value: TyId }
 pub struct NormalizeSignature { pub value: TyId }
 #[derive(Clone, Debug)]
 pub struct ProvePredicate { pub predicate: Predicate }
+/// A callee's instantiated clauses, normalized before they are proved: see `normalize_clauses_without_defining`.
+#[derive(Clone, Debug)]
+pub struct NormalizeClauses { pub clauses: Vec<Predicate> }
 
 /// normalize.rs:14 try_fast_path; rustc_traits type_op.rs:41 type_op_normalize with the
 /// next solver's deep normalization (at.query_normalize).
 fn normalize_type_op(infcx: &InferCtxt<'_>, prog: &Program, param_env: ParamEnvId, ty: TyId) -> Result<TypeOpOutput<TyId>, NoSolution> {
-    let tys = &infcx.tcx.tys;
-    if !tys.may_project(ty) && !tys.has_opaque(ty) { return Ok(TypeOpOutput { output: ty, constraints: None }); }
+    if let Some(ty) = no_aliases(infcx, ty) { return Ok(TypeOpOutput { output: ty, constraints: None }); }
     scrape_region_constraints(infcx, prog, |ocx| ocx.deeply_normalize_ty(&param_env, ty))
+}
+/// normalize.rs:15 try_fast_path: a type with no alias to project and no opaque type is its own
+/// normalization.
+fn no_aliases(infcx: &InferCtxt<'_>, ty: TyId) -> Option<TyId> {
+    let tys = &infcx.tcx.tys;
+    (!tys.may_project(ty) && !tys.has_opaque(ty)).then_some(ty)
 }
 /// Normalization never defines an opaque type (the default solver does not touch opaques there; only relating
 /// one to its hidden type does): the opaques the body may define are not defining while it runs. Their
@@ -98,23 +113,52 @@ fn normalize_without_defining(infcx: &InferCtxt<'_>, prog: &Program, param_env: 
 }
 impl TypeOp for ParamEnvAnd<Normalize> {
     type Output = TyId;
+    /// normalize.rs:15: a value without aliases is its own normalization (`normalize_type_op`'s check).
+    fn try_fast_path(&self, infcx: &InferCtxt<'_>, _prog: &Program) -> Option<TyId> { no_aliases(infcx, self.value.value) }
     fn fully_perform(self, infcx: &InferCtxt<'_>, prog: &Program) -> Result<TypeOpOutput<TyId>, NoSolution> {
         normalize_without_defining(infcx, prog, self.param_env, self.value.value, false)
     }
     fn input(&self) -> TypeOpInput { TypeOpInput::Normalize(self.param_env, self.value.value) }
 }
+impl TypeOp for ParamEnvAnd<NormalizeClauses> {
+    type Output = Vec<Predicate>;
+    /// normalize.rs:15, as for `Normalize`: clauses without an alias are their own normalization.
+    fn try_fast_path(&self, infcx: &InferCtxt<'_>, _prog: &Program) -> Option<Vec<Predicate>> {
+        let aliases = crate::types::TypeFlags::HAS_ALIAS.bits() | crate::types::TypeFlags::HAS_TY_PROJECTION.bits() | crate::types::TypeFlags::HAS_TY_OPAQUE.bits();
+        self.value.clauses.iter().all(|p| p.flags(&infcx.tcx.tys) & aliases == 0).then(|| self.value.clauses.clone())
+    }
+    fn fully_perform(self, infcx: &InferCtxt<'_>, prog: &Program) -> Result<TypeOpOutput<Vec<Predicate>>, NoSolution> {
+        normalize_clauses_without_defining(infcx, prog, self.param_env, self.value.clauses)
+    }
+}
 impl TypeOp for ParamEnvAnd<NormalizeSignature> {
     type Output = TyId;
+    /// normalize.rs:15, as for `Normalize`.
+    fn try_fast_path(&self, infcx: &InferCtxt<'_>, _prog: &Program) -> Option<TyId> { no_aliases(infcx, self.value.value) }
     fn fully_perform(self, infcx: &InferCtxt<'_>, prog: &Program) -> Result<TypeOpOutput<TyId>, NoSolution> {
         normalize_without_defining(infcx, prog, self.param_env, self.value.value, true)
     }
     fn input(&self) -> TypeOpInput { TypeOpInput::Normalize(self.param_env, self.value.value) }
 }
-/// prove_predicate.rs:10 (the WF fast path; sizedness has no Relax fast path here) and
-/// type_op_prove_predicate_with_cause.
+/// prove_predicate.rs:10: trivial sizedness and WF are answered by `try_fast_path`; otherwise the
+/// predicate is registered as in `type_op_prove_predicate_with_cause`.
 impl TypeOp for ParamEnvAnd<ProvePredicate> {
     type Output = ();
+    /// prove_predicate.rs:13 `QueryTypeOp::try_fast_path`: rustc's `sizedness_fast_path`, or a WF
+    /// type that is trivially well-formed, on the predicate as given (unresolved).
+    fn try_fast_path(&self, infcx: &InferCtxt<'_>, prog: &Program) -> Option<()> {
+        match &self.value.predicate.kind {
+            PredicateKind::Clause(ClauseKind::Trait(p)) => {
+                let GenericArg::Type(ty) = p.trait_ref.args[0] else { unreachable!() };
+                sizedness_fast_path(infcx, prog, self.param_env, p, ty).then_some(())
+            }
+            PredicateKind::Clause(ClauseKind::WellFormed(Term::Ty(t))) if trivially_wf(infcx, prog, *t) => Some(()),
+            _ => None,
+        }
+    }
     fn fully_perform(self, infcx: &InferCtxt<'_>, prog: &Program) -> Result<TypeOpOutput<()>, NoSolution> {
+        // (the fast path's answer registers nothing, so the empty scrape around it is skipped)
+        if let Some(()) = self.try_fast_path(infcx, prog) { return Ok(TypeOpOutput { output: (), constraints: None }); }
         // (proving a predicate never defines an opaque type either: see `NormalizeSignature`)
         let mode = infcx.typing_mode.get();
         if matches!(mode, crate::tcx::TypingMode::PostTypeckUntilBorrowck { .. }) {
@@ -277,19 +321,37 @@ pub fn make_query_region_constraints(outlives_obligations: Vec<(TyId, RegionId)>
 
 
 /// `set_aliases_to_non_rigid` for the opaque aliases `defining` only.
-fn unrigid_opaques(tcx: &crate::tcx::Tcx, ty: TyId, defining: &[crate::program::DefId]) -> TyId {
-    use crate::types::fold::{TypeFolder, super_fold_ty};
-    struct F<'a>(&'a [crate::program::DefId]);
-    impl TypeFolder for F<'_> {
-        fn fold_ty(&mut self, tys: &crate::types::Types, ty: TyId, depth: u32) -> TyId {
-            if !tys.has_opaque(ty) { return ty; }
-            let ty = super_fold_ty(tys, ty, self, depth);
-            match tys.kind(ty) {
-                TyKind::Alias(crate::consts::IsRigid::Yes, alias) if matches!(alias.kind, crate::types::AliasTyKind::Opaque { def_id } if self.0.contains(&def_id)) =>
-                    tys.intern(TyKind::Alias(crate::consts::IsRigid::No, alias.clone())),
-                _ => ty,
-            }
+struct Unrigid<'a>(&'a [crate::program::DefId]);
+impl crate::types::fold::TypeFolder for Unrigid<'_> {
+    fn fold_ty(&mut self, tys: &crate::types::Types, ty: TyId, depth: u32) -> TyId {
+        if !tys.has_opaque(ty) { return ty; }
+        let ty = crate::types::fold::super_fold_ty(tys, ty, self, depth);
+        match tys.kind(ty) {
+            TyKind::Alias(crate::consts::IsRigid::Yes, alias) if matches!(alias.kind, crate::types::AliasTyKind::Opaque { def_id } if self.0.contains(&def_id)) =>
+                tys.intern(TyKind::Alias(crate::consts::IsRigid::No, alias.clone())),
+            _ => ty,
         }
     }
-    F(defining).fold_ty(&tcx.tys, ty, 0)
+}
+fn unrigid_opaques(tcx: &crate::tcx::Tcx, ty: TyId, defining: &[crate::program::DefId]) -> TyId {
+    use crate::types::fold::TypeFolder;
+    Unrigid(defining).fold_ty(&tcx.tys, ty, 0)
+}
+
+/// `Normalize` of instantiated clauses (rustc normalizes each with `normalize_with_category` before it proves
+/// it): normalizing defines no opaque type, and the occurrences of the body's own opaque types it leaves rigid
+/// go back to the opaque, to be defined by whatever proving the clause relates them to.
+pub fn normalize_clauses_without_defining(infcx: &InferCtxt<'_>, prog: &Program, param_env: ParamEnvId, clauses: Vec<Predicate>) -> Result<TypeOpOutput<Vec<Predicate>>, NoSolution> {
+    let mode = infcx.typing_mode.get();
+    let crate::tcx::TypingMode::PostTypeckUntilBorrowck { defining_opaque_types } = mode else {
+        return scrape_region_constraints(infcx, prog, |ocx| clauses.iter().map(|p| ocx.deeply_normalize_predicate(&param_env, p)).collect());
+    };
+    infcx.typing_mode.set(crate::tcx::TypingMode::PostTypeckUntilBorrowck { defining_opaque_types: Default::default() });
+    let result = scrape_region_constraints(infcx, prog, |ocx| clauses.iter().map(|p| ocx.deeply_normalize_predicate(&param_env, p)).collect::<Result<Vec<_>, _>>());
+    infcx.typing_mode.set(mode);
+    let defining = infcx.tcx.defining_opaques(defining_opaque_types);
+    result.map(|mut out| {
+        for p in &mut out.output { *p = super::fold::fold_predicate(&infcx.tcx.tys, p, &mut Unrigid(defining)); }
+        out
+    })
 }

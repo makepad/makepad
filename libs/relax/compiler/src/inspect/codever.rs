@@ -9,13 +9,13 @@
 //! Also here: finding the code that holds a fn's or a line's source *as inlined copies* in
 //! other slots' code (their pc maps), `versions <fn>` and `tier <fn> o1|o3|auto`.
 
-use super::{json_str, short, Out, Req};
+use super::{json_str, short};
 use crate::jit::{CodeKind, FnKey, PcMap, Unit};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Source lines a slot's own fn spans: (file, first line, last line). Closures and twins are
 /// their parent's / base's fn (a closure's source lies inside its parent fn).
-pub(crate) fn fn_lines(u: &Unit, id: u32) -> Option<(u32, u32, u32)> {
+pub fn fn_lines(u: &Unit, id: u32) -> Option<(u32, u32, u32)> {
     fn_lines_depth(u, id, 0)
 }
 
@@ -25,14 +25,14 @@ fn fn_lines_depth(u: &Unit, id: u32, depth: u32) -> Option<(u32, u32, u32)> {
     }
     match &u.fns[id as usize].key {
         FnKey::Inst(d, _) => def_lines(u, *d),
-        FnKey::Plain(b) | FnKey::Sandbox(b) => fn_lines_depth(u, *b, depth + 1),
+        FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => fn_lines_depth(u, *b, depth + 1),
         FnKey::Closure(_, _, p) => fn_lines_depth(u, *p, depth + 1),
         _ => None,
     }
 }
 
 /// The lines of fn item `d` (None: not a fn with a body in a loaded file).
-pub(crate) fn def_lines(u: &Unit, d: crate::program::DefId) -> Option<(u32, u32, u32)> {
+pub fn def_lines(u: &Unit, d: crate::program::DefId) -> Option<(u32, u32, u32)> {
     let def = u.prog.def(d);
     let file = u.prog.files.get(def.file as usize)?;
     let item = file.ast.item(def.item);
@@ -43,7 +43,7 @@ pub(crate) fn def_lines(u: &Unit, d: crate::program::DefId) -> Option<(u32, u32,
 }
 
 /// (file, line) of a RIR / pc-map position.
-pub(crate) fn pos_line(u: &Unit, p: u64) -> Option<(u32, u32)> {
+pub fn pos_line(u: &Unit, p: u64) -> Option<(u32, u32)> {
     if p == 0 {
         return None;
     }
@@ -53,13 +53,13 @@ pub(crate) fn pos_line(u: &Unit, p: u64) -> Option<(u32, u32)> {
 }
 
 /// Same source file (any loaded version of the path).
-pub(crate) fn same_file(u: &Unit, a: u32, b: u32) -> bool {
+pub fn same_file(u: &Unit, a: u32, b: u32) -> bool {
     a == b || matches!((u.prog.file_paths.get(a as usize), u.prog.file_paths.get(b as usize)), (Some(x), Some(y)) if x == y)
 }
 
 /// A source range code is looked for in: a fn's lines or one line.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Lines {
+pub struct Lines {
     pub file: u32,
     pub lo: u32,
     pub hi: u32,
@@ -72,7 +72,7 @@ impl Lines {
 }
 
 /// Whether a code body's pc map has an instruction in `lines`.
-pub(crate) fn map_holds(u: &Unit, map: &PcMap, lines: &[Lines]) -> bool {
+pub fn map_holds(u: &Unit, map: &PcMap, lines: &[Lines]) -> bool {
     let mut hit = false;
     map.each(|o, p| {
         // (the variable table's entries hold no positions)
@@ -86,7 +86,7 @@ pub(crate) fn map_holds(u: &Unit, map: &PcMap, lines: &[Lines]) -> bool {
 }
 
 /// One code body of a slot.
-pub(crate) struct Body<'a> {
+pub struct Body<'a> {
     pub start: u64,
     pub len: u32,
     pub map: &'a PcMap,
@@ -97,7 +97,7 @@ pub(crate) struct Body<'a> {
 }
 
 /// Every code body of slot `id`: its code now first, then the replaced and retired ones.
-pub(crate) fn bodies(u: &Unit, id: u32) -> Vec<Body<'_>> {
+pub fn bodies(u: &Unit, id: u32) -> Vec<Body<'_>> {
     let f = &u.fns[id as usize];
     let mut v = Vec::new();
     if f.compiled && f.code_len > 0 {
@@ -108,7 +108,7 @@ pub(crate) fn bodies(u: &Unit, id: u32) -> Vec<Body<'_>> {
             v.push(Body { start: *c, len: *l, map: m, state: "replaced", gen: *g });
         }
     }
-    for (c, l, m) in f.history().retired.iter().rev() {
+    for (c, l, m, _) in f.history().retired.iter().rev() {
         if *l > 0 && *c != f.code {
             v.push(Body { start: *c, len: *l, map: m, state: "retired", gen: 0 });
         }
@@ -117,17 +117,17 @@ pub(crate) fn bodies(u: &Unit, id: u32) -> Vec<Body<'_>> {
 }
 
 /// The kind of the code body at `start` (the code tables: a leaf lock).
-pub(crate) fn kind_at(u: &Unit, start: u64) -> CodeKind {
+pub fn kind_at(u: &Unit, start: u64) -> CodeKind {
     u.code.read().unwrap_or_else(|e| e.into_inner()).kind_of(start)
 }
 
 /// A short label of a code version: "O3 warm-cache", "O1 fresh", "instrumented inspect".
-pub(crate) fn label(k: CodeKind) -> String {
+pub fn label(k: CodeKind) -> String {
     format!("{} {}", k.tier_name(), k.origin_name())
 }
 
 /// One code body as a JSON object: slot, fn, tier, origin, address range, state, patch generation.
-pub(crate) fn body_json(u: &Unit, id: u32, start: u64, len: u32, state: &str, gen: u32) -> String {
+pub fn body_json(u: &Unit, id: u32, start: u64, len: u32, state: &str, gen: u32) -> String {
     let k = kind_at(u, start);
     let f = &u.fns[id as usize];
     let mut s = format!(
@@ -151,7 +151,7 @@ pub(crate) fn body_json(u: &Unit, id: u32, start: u64, len: u32, state: &str, ge
 }
 
 /// The installed code of slot `id` as JSON (`body_json` of its code now; "none" when it has none).
-pub(crate) fn installed_json(u: &Unit, id: u32) -> String {
+pub fn installed_json(u: &Unit, id: u32) -> String {
     let f = &u.fns[id as usize];
     if f.borrowed && !f.compiled {
         // SPEC-V: it runs its twin's code until its own build (background) is installed
@@ -165,18 +165,18 @@ pub(crate) fn installed_json(u: &Unit, id: u32) -> String {
 }
 
 /// Slot `id`'s installed code before a change: its JSON and kind.
-pub(crate) fn snapshot(u: &Unit, id: u32) -> (String, Option<CodeKind>) {
+pub fn snapshot(u: &Unit, id: u32) -> (String, Option<CodeKind>) {
     let f = &u.fns[id as usize];
     (installed_json(u, id), (f.compiled && f.code_len > 0).then(|| kind_at(u, f.code)))
 }
 
 /// The fields of an answer row about a slot inspect rebuilt: the code it replaced, the code now,
 /// and what that means for the diagnosis.
-pub(crate) fn patched_row(u: &Unit, id: u32, before: &(String, Option<CodeKind>), r: &Result<bool, String>) -> String {
+pub fn patched_row(u: &Unit, id: u32, before: &(String, Option<CodeKind>), r: &Result<bool, String>) -> String {
     use crate::jit::tier;
     let now = installed_json(u, id);
     let mut s = format!("\"replaced\":{},\"now\":{}", before.0, now);
-    let o3 = |t: u8| t == tier::O3 || t == tier::GUARDED || t == tier::INSTRUMENTED_O3;
+    let o3 = |t: u8| t == tier::O3 || t == tier::INSTRUMENTED_O3;
     if let (Ok(true), Some(k)) = (r, before.1) {
         let new = kind_at(u, u.fns[id as usize].code);
         if (o3(k.tier) && !o3(new.tier)) || (k.tier == tier::O2 && !o3(new.tier) && new.tier != tier::O2) {
@@ -198,7 +198,7 @@ pub(crate) fn patched_row(u: &Unit, id: u32, before: &(String, Option<CodeKind>)
 }
 
 /// The lines a target covers: a fn's (None) or one line of its file.
-pub(crate) fn target_lines(u: &Unit, targets: &[(u32, Option<u32>)]) -> Vec<Lines> {
+pub fn target_lines(u: &Unit, targets: &[(u32, Option<u32>)]) -> Vec<Lines> {
     let mut v: Vec<Lines> = Vec::new();
     for &(id, line) in targets {
         if let Some((file, lo, hi)) = fn_lines(u, id) {
@@ -218,7 +218,7 @@ pub(crate) fn target_lines(u: &Unit, targets: &[(u32, Option<u32>)]) -> Vec<Line
 /// for `owner`: without inlining (probes, counters, breakpoints: they then call the instrumented
 /// code) or, `pin`, at O1 (the pinned fn runs at O1 in them too). Later installs with a copy are
 /// watched (patches::code_installed). On the owner. Returns one answer row per inliner.
-pub(crate) unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner, targets: &[(u32, Option<u32>)], pin: bool) -> Vec<String> {
+pub unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner, targets: &[(u32, Option<u32>)], pin: bool) -> Vec<String> {
     let u = &*up;
     let ids: Vec<u32> = targets.iter().map(|t| t.0).collect();
     let lines = target_lines(u, targets);
@@ -264,7 +264,7 @@ pub(crate) unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner,
 
 /// What a JIT pc is in: its slot's code version and, when its source position lies outside the
 /// slot's own fn, the fn whose inlined copy it is.
-pub(crate) struct PcCode {
+pub struct PcCode {
     pub slot: u32,
     pub start: u64,
     pub len: u32,
@@ -275,10 +275,13 @@ pub(crate) struct PcCode {
     pub at: String,
     /// the inlined fn, when the pc's position lies outside the slot's own fn
     pub inlined: Option<Inlined>,
+    /// the pc lies in a split body's patched path (relax_codegen::patched): its frame left the
+    /// fast code at an exit after a patch of a fn the build inlined
+    pub patched: bool,
 }
 
 /// The fn an inlined copy comes from.
-pub(crate) struct Inlined {
+pub struct Inlined {
     /// its slot, when the code's inlined slots name it
     pub slot: Option<u32>,
     pub name: String,
@@ -292,7 +295,7 @@ pub(crate) struct Inlined {
 
 /// Finds which fn an inlined position belongs to: the slots the code inlined (O3 bodies record
 /// them; O1 code its slot's body_deps), else any fn item of the file spanning the line.
-pub(crate) struct Resolver {
+pub struct Resolver {
     by_file: std::collections::HashMap<u32, Vec<(u32, u32, crate::program::DefId)>>,
     /// a file's fn items by byte span (lo, hi, def)
     by_file_bytes: std::collections::HashMap<u32, Vec<(u32, u32, crate::program::DefId)>>,
@@ -304,20 +307,12 @@ impl Resolver {
     }
 
     fn file_fns(&mut self, u: &Unit, file: u32) -> &[(u32, u32, crate::program::DefId)] {
-        self.by_file.entry(file).or_insert_with(|| {
-            // every fn item of the file (a fn that only runs inlined into code from the disk
-            // cache has no slot of its own)
-            let mut v = Vec::new();
-            for &d in u.prog.defs_in_file(file) {
-                let d = crate::program::DefId(d);
-                if matches!(u.prog.def(d).kind, crate::program::DefKind::Fn | crate::program::DefKind::AssocFn) {
-                    if let Some((_, lo, hi)) = def_lines(u, d) {
-                        v.push((lo, hi, d));
-                    }
-                }
-            }
-            v
-        })
+        if !self.by_file.contains_key(&file) {
+            let spans = u.prog.files.get(file as usize).map(|f| self.file_fn_bytes(u, file).iter()
+                .map(|&(lo, hi, d)| (f.line_col(lo).0 as u32, f.line_col(hi).0 as u32, d)).collect()).unwrap_or_default();
+            self.by_file.insert(file, spans);
+        }
+        &self.by_file[&file]
     }
 
     /// Every fn item of a file by its byte span (expansions included: their bytes follow the source).
@@ -334,6 +329,19 @@ impl Resolver {
                     let item = f.ast.item(def.item);
                     if matches!(item.kind, crate::ast::ItemKind::Fn(..)) {
                         v.push((item.lo, item.hi, d));
+                    }
+                }
+            }
+            // An edit retargets a surviving def to the new file. Its old AST and item_defs
+            // entry still identify the exact function at a byte of that version.
+            if !u.prog.is_current_version(file) {
+                if let Some(f) = u.prog.files.get(file as usize) {
+                    for (i, item) in f.ast.items.iter().enumerate() {
+                        if matches!(item.kind, crate::ast::ItemKind::Fn(..)) {
+                            if let Some(&d) = u.prog.item_defs.get(&(file, i as u32)) {
+                                if u.prog.def(d).file != file { v.push((item.lo, item.hi, d)); }
+                            }
+                        }
                     }
                 }
             }
@@ -414,7 +422,7 @@ impl Resolver {
         let plain: Vec<String> = pick.iter().map(|&d| super::asm_plain(&crate::lower::display_path(&u.prog, d))).collect();
         let ty = plain[0].rsplit_once("::").map_or(plain[0].as_str(), |x| x.0).rsplit("::").next().unwrap_or("").to_string();
         let mut fns: Vec<&str> = plain.iter().map(|n| n.rsplit("::").next().unwrap_or(n)).collect();
-        fns.sort();
+        fns.sort_unstable();
         fns.dedup();
         (None, Some(format!("{}::{{{}}} (derived, not resolved)", ty, fns.join("|"))))
     }
@@ -474,7 +482,7 @@ impl Resolver {
             if same_file(u, f, pf) && pl >= lo && pl <= hi {
                 return None;
             }
-        } else if !matches!(u.fns[id as usize].key, FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Plain(..)) {
+        } else if !matches!(u.fns[id as usize].key, FnKey::Inst(..) | FnKey::Closure(..) | FnKey::Plain(..) | FnKey::Ctfe(..)) {
             // glue and shims: generated code, positions of what they forward to
             return None;
         }
@@ -522,9 +530,12 @@ impl Resolver {
 }
 
 /// What JIT pc `pc` is in (on the owner or with the unit otherwise stable: reads slots).
-pub(crate) fn describe_pc(u: &Unit, r: &mut Resolver, pc: u64) -> Option<PcCode> {
-    let (start, len, id) = u.code.read().unwrap_or_else(|e| e.into_inner()).entry_at(pc)?;
-    let kind = kind_at(u, start);
+pub fn describe_pc(u: &Unit, r: &mut Resolver, pc: u64) -> Option<PcCode> {
+    let (start, len, id, kind, part) = {
+        let t = u.code.read().unwrap_or_else(|e| e.into_inner());
+        let (start, len, id) = t.entry_at(pc)?;
+        (start, len, id, t.kind_of(start), t.function_base(start, pc) != start)
+    };
     let all = bodies(u, id);
     let b = all.iter().find(|b| b.start == start);
     let (state, gen, map) = match b {
@@ -538,11 +549,22 @@ pub(crate) fn describe_pc(u: &Unit, r: &mut Resolver, pc: u64) -> Option<PcCode>
     };
     // the line table's inline stack, else (older code) the fn whose span holds the position
     let inlined = pos.and_then(|p| map.and_then(|m| r.inline_stack(u, id, start, m, p)).or_else(|| r.inlined_fn(u, id, start, p)));
-    Some(PcCode { slot: id, start, len, kind, state, gen, at, inlined })
+    let patched = part || pos.is_some_and(relax_backend::rir::pos_patched);
+    Some(PcCode { slot: id, start, len, kind, state, gen, at, inlined, patched })
+}
+
+/// Whether pc `pc` of slot `id`'s code body at `start` lies in a split body's patched path.
+pub fn in_patched_path(u: &Unit, id: u32, start: u64, pc: u64) -> bool {
+    {
+        let t = u.code.read().unwrap_or_else(|e| e.into_inner());
+        if !t.entry_at(pc).is_some_and(|(s, _, slot)| s == start && slot == id) { return false; }
+        if t.function_base(start, pc) != start { return true; }
+    }
+    bodies(u, id).iter().find(|b| b.start == start).and_then(|b| b.map.lookup((pc - start) as u32)).is_some_and(relax_backend::rir::pos_patched)
 }
 
 /// The frame fields of a described pc: (fn name, file:line:col, module label, code JSON).
-pub(crate) fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, String) {
+pub fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, String) {
     let slot_name = super::display_name(u, c.slot, 0);
     let mut module = format!("jit/{}", label(c.kind));
     if c.state != "installed" {
@@ -564,12 +586,16 @@ pub(crate) fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, Str
         code.push_str(&format!(",\"build\":{}", json_str(crate::jit::PROVENANCE)));
     }
     if super::patches::active(c.slot) {
-        code.push_str(",\"inspect\":\"instrumented or pinned by makepad inspect (probes)\"");
+        code.push_str(&format!(",\"inspect\":\"instrumented or pinned by {tool} inspect (probes)\"", tool = crate::tool_name()));
     }
     // code made inaccessible for good (invalid.rs): a frame in it parks at its next instruction
     if let Some(r) = crate::stale::lookup(c.start) {
         module.push_str(" INVALIDATED");
         code.push_str(&format!(",\"invalidated\":{}", json_str(&r.reason)));
+    }
+    if c.patched {
+        module.push_str(&format!(" patched path of {}", short(&slot_name, 80)));
+        code.push_str(&format!(",\"patched_path\":{}", json_str(&format!("runs the patched path of `{}`: it left the fast code at an exit after a patch of a fn the build inlined, and its copies call their fns", short(&slot_name, 140)))));
     }
     let name = match &c.inlined {
         Some(i) => {
@@ -599,7 +625,7 @@ pub(crate) fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, Str
 }
 
 /// Without the owner (it is busy): the code tables still name the version.
-pub(crate) fn frame_fields_no_owner(u: &Unit, pc: u64) -> Option<(String, String, String, String)> {
+pub fn frame_fields_no_owner(u: &Unit, pc: u64) -> Option<(String, String, String, String)> {
     let t = u.code.try_read().ok()?;
     let (start, len, id) = t.entry_at(pc)?;
     let k = t.kind_of(start);
@@ -611,10 +637,29 @@ pub(crate) fn frame_fields_no_owner(u: &Unit, pc: u64) -> Option<(String, String
     ))
 }
 
-/// JIT code that is no fn body: a slot's thunk (what calls branch to), its lazy stub, or a veneer
+/// A report uses the slot's stored diagnostic name; resolving its display name needs the owner.
+pub fn report_name(u: &Unit, pc: u64) -> Option<String> {
+    let t = u.code.try_read().ok()?;
+    let Some((start, _, id)) = t.entry_at(pc) else {
+        return t.glue_at(pc).map(|(_, name)| name.to_string());
+    };
+    let name = crate::jit::slot_name(id)?;
+    Some(format!("{name} (slot#{id}+{:#x})", pc - start))
+}
+
+/// JIT code that is no fn body: a shared runtime entry, a slot's thunk, its lazy stub, or a veneer
 /// (a branch to a host function or a far target): (name, module label). A profile sample on one
 /// is the cost of reaching the callee (a fetch of a thunk line that is not in the i-cache).
-pub(crate) fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
+pub fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
+    if let Some((_, name)) = u.code.read().unwrap_or_else(|e| e.into_inner()).glue_at(pc) {
+        return Some((name.to_string(), "jit/glue"));
+    }
+    // the hop between a slot's table word and its body word: the live harness's entry mark, or
+    // an aux unit's plain thunk
+    if let Some((id, _, marked)) = u.entry_thunk_at(pc).filter(|e| (e.0 as usize) < u.fns.len()) {
+        let name = super::display_name(u, id, 0);
+        return Some(if marked { (format!("[entry mark of {}]", name), "jit/glue entry mark") } else { (format!("[entry thunk of {}]", name), "jit/glue entry") });
+    }
     for (kind, what, module) in [(0usize, "thunk of", "jit/glue thunk"), (1, "lazy stub of", "jit/glue stub")] {
         if let Some((id, _)) = u.slots.find(kind, pc).filter(|(id, _)| (*id as usize) < u.fns.len()) {
             return Some((format!("[{} {}]", what, super::display_name(u, id, 0)), module));
@@ -650,7 +695,7 @@ pub(crate) fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
 
 /// Slots (other than `skip`) whose code holds an instruction of `lines` (their installed code;
 /// also an older body a thread may still run, when `all` is set): (slot, body start, state).
-pub(crate) fn holders(u: &Unit, lines: &[Lines], skip: &[u32], all: bool) -> Vec<(u32, u64, &'static str)> {
+pub fn holders(u: &Unit, lines: &[Lines], skip: &[u32], all: bool) -> Vec<(u32, u64, &'static str)> {
     let mut out = Vec::new();
     if lines.is_empty() {
         return out;
@@ -679,14 +724,14 @@ pub(crate) fn holders(u: &Unit, lines: &[Lines], skip: &[u32], all: bool) -> Vec
 
 /// The slots that are the target fn itself for `lines` of a fn query: the target slots and their
 /// twins and closures (whose source is inside the fn).
-pub(crate) fn own_slot(u: &Unit, id: u32, targets: &[u32]) -> bool {
+pub fn own_slot(u: &Unit, id: u32, targets: &[u32]) -> bool {
     let mut s = id;
     for _ in 0..8 {
         if targets.contains(&s) {
             return true;
         }
         s = match u.fns[s as usize].key {
-            FnKey::Plain(b) | FnKey::Sandbox(b) => b,
+            FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => b,
             FnKey::Closure(_, _, p) => p,
             _ => return false,
         };
@@ -694,368 +739,19 @@ pub(crate) fn own_slot(u: &Unit, id: u32, targets: &[u32]) -> bool {
     false
 }
 
-// ------------------------------------------------------------------ versions <fn>
-
-/// `versions <fn|file:line>`: every code version of the fn's slots (installed, replaced, retired:
-/// tier, origin, address, patch generation, cache key), which thread runs in which, and the
-/// slots whose code holds an inlined copy of it (with their versions and threads).
-/// `code [n=<top>]`: JIT code growth. Code is append-only (no version is ever freed), so this is
-/// where growth shows: bytes and installs by source, then the fns with the most versions.
-pub fn cmd_code(req: &Req, out: &mut Out) {
-    use std::sync::atomic::Ordering;
-    let n = req.num("n", 10) as usize;
-    let total: u64 = crate::jit::CODE_GROWTH.iter().map(|c| c.load(Ordering::Relaxed)).sum();
-    let mut by = Vec::new();
-    for k in 0..crate::jit::GROW_NAMES.len() {
-        by.push(format!("{} {:.2} MB / {} installs", crate::jit::GROW_NAMES[k], crate::jit::CODE_GROWTH[k].load(Ordering::Relaxed) as f64 / 1048576.0, crate::jit::CODE_INSTALLS[k].load(Ordering::Relaxed)));
-    }
-    out.line(&format!("code installed {:.2} MB (append-only, never freed): {}", total as f64 / 1048576.0, by.join(", ")));
-    out.line(&crate::invalid::stats_line());
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return;
-    }
-    let r = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || {
-        let u = unsafe { &*up };
-        let mut v: Vec<(u32, u32, &str)> = u.fns.iter().filter(|f| f.version > 1).map(|f| (f.version, f.code_len, &*f.name)).collect();
-        v.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        v.iter().take(n).map(|(ver, len, name)| format!("  {} versions  {} B now  {}", ver, len, name)).collect::<Vec<_>>()
-    });
-    match r {
-        Some(lines) if lines.is_empty() => out.line("no fn has more than one version"),
-        Some(lines) => {
-            out.line(&format!("top fns by versions:"));
-            for l in lines {
-                out.line(&l);
-            }
-        }
-        None => out.line("(top fns: the owner is busy; counts above are current)"),
-    }
-}
-
-pub fn cmd_versions(req: &Req, out: &mut Out) {
-    let Some(q) = req.pos.first().cloned() else {
-        out.err("usage: versions <fn|file:line>");
-        return;
-    };
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return out.err("no running unit");
-    }
-    // every thread's stack, captured now (no owner): which code each one is in
-    let caps = super::capture_all(&|_| true).unwrap_or_default();
-    let stacks: Vec<(String, Vec<u64>)> = caps
-        .iter()
-        .map(|c| (format!("{} ({})", if c.t.name.is_empty() { "-" } else { &c.t.name }, super::tid_label(c.t.os_id)), c.frames.iter().enumerate().map(|(i, &pc)| if i == 0 { pc } else { pc.wrapping_sub(1) }).collect()))
-        .collect();
-    let r = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || -> Result<Vec<String>, String> {
-        let u = unsafe { &mut *up };
-        let found = super::instrument::find_all(u, &q, 32);
-        if found.is_empty() {
-            return Err(format!("no fn or line matches `{}`{}", q, super::instrument::closest(u, &q)));
-        }
-        let threads_in = |start: u64, len: u32| -> Vec<String> {
-            stacks
-                .iter()
-                .filter_map(|(n, pcs)| pcs.iter().position(|&pc| pc >= start && pc < start + len as u64).map(|d| if d == 0 { n.clone() } else { format!("{} (frame {})", n, d) }))
-                .collect()
-        };
-        let mut rows = Vec::new();
-        let mut lines = Vec::new();
-        let mut targets = Vec::new();
-        for (id, line, _) in &found {
-            targets.push(*id);
-            let cache_key = {
-                let mut c = u.cache.take();
-                let k = c.as_mut().and_then(|c| c.inspect_key(u, *id));
-                u.cache = c;
-                k
-            };
-            let f = &u.fns[*id as usize];
-            let word = crate::jit::slot_word(u, *id);
-            let key = match &f.key {
-                FnKey::Inst(..) => "fn".to_string(),
-                FnKey::Closure(..) => "closure".to_string(),
-                FnKey::Plain(b) => format!("SPEC-V unverified twin of slot {}", b),
-                FnKey::Sandbox(b) => format!("sandboxed twin of slot {}", b),
-                FnKey::Glue(..) => "glue".to_string(),
-                FnKey::Shim(..) => "shim".to_string(),
-            };
-            let pin = pin_of(*id);
-            rows.push(format!(
-                "{{\"slot\":{},\"fn\":{},\"kind\":{},\"compiled\":{},\"version\":{},\"table_word\":\"{:#x}\",\"runs\":{},\"o3_mark\":{},\"unverified\":{},\"cache_key\":{},\"build\":{}{}{}}}",
-                id,
-                json_str(&short(&super::display_name(u, *id, 0), 160)),
-                json_str(&key),
-                f.compiled,
-                f.version,
-                word,
-                json_str(&if !f.compiled { "nothing yet (lazy stub: compiled on its next call)".to_string() } else if word == f.code { format!("{:#x} (its installed code)", f.code) } else { format!("{:#x} (a stub in front of {:#x}: tier-up counter or replay)", word, f.code) }),
-                f.o3.load(Relaxed),
-                f.unverified.load(Relaxed),
-                cache_key.map_or("null".to_string(), |k| format!("\"{:032x}\"", k)),
-                json_str(crate::jit::PROVENANCE),
-                line.map_or(String::new(), |l| format!(",\"line\":{}", l)),
-                pin.map_or(String::new(), |p| format!(",\"pinned\":{}", json_str(&p))),
-            ));
-            // why it is (not) at O3, one line (`why-tier` has the evidence)
-            rows.push(format!("{{\"tier_why\":{},\"verdict\":{}}}", id, json_str(&crate::jit::tier_explain(u, *id).0)));
-            for b in bodies(u, *id) {
-                let mut j = body_json(u, *id, b.start, b.len, b.state, b.gen);
-                j.pop();
-                let inl = u.code.read().unwrap_or_else(|e| e.into_inner()).inlined_at(b.start).map(|s| s.to_vec());
-                if let Some(inl) = inl {
-                    let names: Vec<String> = inl.iter().take(24).map(|c| json_str(&short(&u.fns[*c as usize].name, 100))).collect();
-                    j.push_str(&format!(",\"inlined\":[{}]{}", names.join(","), if inl.len() > 24 { format!(",\"inlined_more\":{}", inl.len() - 24) } else { String::new() }));
-                }
-                let th = threads_in(b.start, b.len);
-                j.push_str(&format!(",\"threads\":[{}]}}", th.iter().map(|t| json_str(t)).collect::<Vec<_>>().join(",")));
-                rows.push(format!("{{\"version\":{}}}", j));
-            }
-            match line {
-                Some(l) => {
-                    if let Some((file, _, _)) = fn_lines(u, *id) {
-                        lines.push(Lines { file, lo: *l, hi: *l });
-                    }
-                }
-                None => {
-                    if let Some((file, lo, hi)) = fn_lines(u, *id) {
-                        lines.push(Lines { file, lo, hi });
-                    }
-                }
-            }
-        }
-        // inlined copies: every slot whose code (installed, or an older body a thread runs) holds
-        // the fn's lines
-        let mut n = 0;
-        for (c, start, state) in holders(u, &lines, &[], true) {
-            if own_slot(u, c, &targets) {
-                continue;
-            }
-            let th = threads_in(start, u.fns[c as usize].code_len.max(1));
-            if state != "installed" && th.is_empty() {
-                continue;
-            }
-            n += 1;
-            if n > 64 {
-                continue;
-            }
-            let len = bodies(u, c).iter().find(|b| b.start == start).map_or(0, |b| b.len);
-            let th = threads_in(start, len);
-            let mut j = body_json(u, c, start, len, state, 0);
-            j.pop();
-            j.push_str(&format!(",\"threads\":[{}]}}", th.iter().map(|t| json_str(t)).collect::<Vec<_>>().join(",")));
-            rows.push(format!("{{\"inlined_into\":{}}}", j));
-        }
-        if n > 64 {
-            rows.push(format!("{{\"inlined_into_more\":{}}}", n - 64));
-        }
-        rows.push(format!("{{\"inliners\":{},\"more\":[{},{},{}]}}", n, json_str(&format!("tier {} o1", q)), json_str(&format!("tier {} o3", q)), json_str(&format!("count {}", q))));
-        Ok(rows)
-    });
-    match r.unwrap_or_else(|| Err(format!("the owner did not answer in 10 s ({})", crate::owner::serving_note()))) {
-        Ok(rows) => {
-            out.measured("code versions", "code tables + slot history (owner) + stacks (os)", &[]);
-            for l in rows {
-                out.line(&l);
-            }
-        }
-        Err(e) => out.err(&e),
-    }
-}
-
 // ------------------------------------------------------------------ tier <fn> o1|o3|auto
 
 /// The `tier` pins: (pin, query, tier asked, target slots).
-static PINS: relax_session::sync::Mutex<Vec<(u32, String, &'static str, Vec<u32>)>> = relax_session::sync::Mutex::new(Vec::new());
-static NEXT_PIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-
+pub static PINS: relax_session::sync::Mutex<Vec<(u32, String, &'static str, Vec<u32>)>> = relax_session::sync::Mutex::new(Vec::new());
 
 /// The pin a slot is under: "o1 (pin<n>)" / "o3 (pin<n>)".
-pub(crate) fn pin_of(id: u32) -> Option<String> {
+pub fn pin_of(id: u32) -> Option<String> {
     PINS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.3.contains(&id)).map(|p| format!("{} (pin{}: tier {} {})", p.2, p.0, p.1, p.2))
 }
 
 /// The live pins as owners (`probes` lists their slots).
-pub(crate) fn pin_owners() -> Vec<(super::patches::Owner, String)> {
+pub fn pin_owners() -> Vec<(super::patches::Owner, String)> {
     PINS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| p.2 == "o1").map(|p| (super::patches::Owner::Pin(p.0), format!("tier {} o1", p.1))).collect()
-}
-
-/// `tier <fn|file:line> o1|o3|auto [fresh=1]` | `tier` (the pins): runs a fn -- and every slot whose
-/// code holds an inlined copy of it -- at one tier, in the live process, to A/B a suspected
-/// miscompile. o1: O1 code generation of their O1 RIR, kept (no O2 / O3 install replaces it, no new
-/// build inlines the fn). o3: the o1 pin goes (the code from before it comes back) and every one of
-/// them not running O3 code -- all of them with fresh=1 -- gets an O3 build now (fresh: compiled in
-/// this run, never from the disk cache). auto: the pins go.
-pub fn cmd_tier(req: &Req, out: &mut Out) {
-    let (Some(q), Some(level)) = (req.pos.first().cloned(), req.pos.get(1).cloned()) else {
-        let pins = PINS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        out.measured(&format!("{} tier pin(s)", pins.len()), "inspect pins", &[]);
-        for (n, q, t, slots) in pins {
-            out.line(&format!("{{\"pin\":\"pin{}\",\"fn\":{},\"tier\":\"{}\",\"slots\":{:?}}}", n, json_str(&q), t, slots));
-        }
-        out.line("{\"usage\":\"tier <fn|file:line> o1|o3|auto [fresh=1]\"}");
-        return;
-    };
-    let level: &'static str = match level.to_ascii_lowercase().as_str() {
-        "o1" => "o1",
-        "o3" => "o3",
-        "auto" | "off" | "rm" => "auto",
-        l => return out.err(&format!("tier {}: o1 | o3 | auto", l)),
-    };
-    let fresh = req.get("fresh") == Some("1");
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return out.err("no running unit");
-    }
-    let qq = q.clone();
-    // on the owner: the targets, the old pins gone, the o1 pin's rebuilds; for o3 the slots to build
-    let r = crate::owner::call_within(crate::owner::Class::Program, 30_000, move || -> Result<(Vec<String>, Vec<u32>), String> {
-        let _kept = crate::zone_alloc::kept();
-        let u = unsafe { &mut *up };
-        let mut found: Vec<(u32, Option<u32>)> = super::instrument::find_all(u, &qq, 16).into_iter().map(|x| (x.0, x.1)).collect();
-        if found.is_empty() {
-            return Err(format!("no fn or line matches `{}`{}", qq, super::instrument::closest(u, &qq)));
-        }
-        // a slot's SPEC-V twin runs the same fn
-        for k in 0..found.len() {
-            let (id, line) = found[k];
-            let sib = match u.fns[id as usize].key {
-                FnKey::Plain(b) => Some(b),
-                FnKey::Inst(..) | FnKey::Closure(..) => u.plain_twin_of(id),
-                _ => None,
-            };
-            if let Some(s) = sib.filter(|&s| u.fns[s as usize].compiled && !found.iter().any(|f| f.0 == s)) {
-                found.push((s, line));
-            }
-        }
-        let ids: Vec<u32> = found.iter().map(|x| x.0).collect();
-        let mut rows = Vec::new();
-        // earlier pins of these slots go first (their code from before the pin comes back)
-        let old: Vec<(u32, String)> = {
-            let mut p = PINS.lock().unwrap_or_else(|e| e.into_inner());
-            let (gone, keep): (Vec<_>, Vec<_>) = p.drain(..).partition(|x| x.3.iter().any(|s| ids.contains(s)));
-            *p = keep;
-            gone.into_iter().map(|x| (x.0, format!("tier {} {}", x.1, x.2))).collect()
-        };
-        for (n, what) in old {
-            let owner = super::patches::Owner::Pin(n);
-            let slots = super::patches::owner_slots(owner);
-            unsafe { super::patches::remove_owner(up, owner) };
-            let u = unsafe { &*up };
-            rows.push(format!("{{\"unpinned\":\"pin{}\",\"was\":{},\"slots\":[{}]}}", n, json_str(&what), slots.iter().map(|s| installed_json(u, s.0)).collect::<Vec<_>>().join(",")));
-        }
-        let u = unsafe { &*up };
-        match level {
-            "auto" => {
-                for &id in &ids {
-                    rows.push(format!("{{\"slot\":{},\"now\":{}}}", id, installed_json(u, id)));
-                }
-                Ok((rows, Vec::new()))
-            }
-            "o1" => {
-                let n = NEXT_PIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let owner = super::patches::Owner::Pin(n);
-                for &(id, _) in &found {
-                    let before = snapshot(unsafe { &*up }, id);
-                    let r = unsafe { super::patches::add(up, id, owner, super::patches::Edit::Pin) };
-                    let u = unsafe { &*up };
-                    rows.push(format!("{{\"pinned\":{},\"slot\":{},\"ok\":{},{}}}", json_str(&short(&super::display_name(u, id, 0), 160)), id, matches!(r, Ok(true)), patched_row(u, id, &before, &r)));
-                    if let Err(e) = r {
-                        rows.push(format!("{{\"slot\":{},\"error\":{}}}", id, json_str(&e)));
-                    }
-                }
-                rows.extend(unsafe { cover_inliners(up, owner, &found, true) });
-                let mut slots = super::patches::owner_slots(owner).into_iter().map(|s| s.0).collect::<Vec<u32>>();
-                slots.extend(ids.iter().copied());
-                slots.sort_unstable();
-                slots.dedup();
-                let _k = crate::zone_alloc::kept();
-                PINS.lock().unwrap_or_else(|e| e.into_inner()).push((n, qq.as_str().to_string(), "o1", slots.as_slice().to_vec()));
-                rows.push(format!("{{\"pin\":\"pin{}\",\"tier\":\"o1\",\"more\":[{},{},{}]}}", n, json_str(&format!("tier {} o3", qq)), json_str(&format!("tier {} auto", qq)), json_str(&format!("versions {}", qq))));
-                Ok((rows, Vec::new()))
-            }
-            _ => {
-                if u.tier1.is_none() {
-                    return Err("O3 is off in this run (no tier-up): nothing to build at o3".into());
-                }
-                let lines = target_lines(u, &found);
-                let mut build: Vec<u32> = ids.clone();
-                for (c, _, _) in holders(u, &lines, &[], false) {
-                    if !build.contains(&c) {
-                        build.push(c);
-                    }
-                }
-                let build: Vec<u32> = build
-                    .into_iter()
-                    .filter(|&id| {
-                        let f = &u.fns[id as usize];
-                        if !f.compiled {
-                            return false;
-                        }
-                        let k = kind_at(u, f.code);
-                        fresh || !(k.tier == crate::jit::tier::O3 || k.tier == crate::jit::tier::GUARDED)
-                    })
-                    .collect();
-                for &id in &ids {
-                    if !build.contains(&id) {
-                        rows.push(format!("{{\"slot\":{},\"kept\":true,\"why\":{},\"now\":{}}}", id, json_str(if u.fns[id as usize].compiled { "it runs O3 code already (fresh=1 builds it again in this run)" } else { "it has no code of its own (it runs inlined)" }), installed_json(u, id)));
-                    }
-                }
-                Ok((rows, build))
-            }
-        }
-    });
-    let (mut rows, build) = match r.unwrap_or_else(|| Err(format!("the owner did not take the request in 30 s ({})", crate::owner::serving_note()))) {
-        Ok(x) => x,
-        Err(e) => return out.err(&e),
-    };
-    if level == "o3" {
-        // O3 builds run off the owner, as the tier-up threads run them
-        let n = NEXT_PIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
-        let list = build.clone();
-        // (the unit's address crosses to the build thread as a number)
-        let upv = up as usize;
-        let spawned = {
-            let _k = crate::zone_alloc::kept();
-            std::thread::Builder::new().name("run-inspect-tier".into()).spawn(move || {
-                super::heap::exclude_this_thread();
-                let up = upv as *mut Unit;
-                let mut rows = Vec::new();
-                for id in list {
-                    let before = crate::owner::call(crate::owner::Class::Program, || snapshot(unsafe { &*up }, id));
-                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { crate::jit::compile_tier1(up, id) })).unwrap_or(false);
-                    let row = crate::owner::call(crate::owner::Class::Program, || {
-                        let u = unsafe { &*up };
-                        let r: Result<bool, String> = if ok { Ok(true) } else { Err("the O3 build was dropped (not verified, instrumented by a probe, outdated, or failed: MAKEPAD_RUN_TIER1_TRACE=1 says why)".into()) };
-                        let mut s = format!("{{\"o3\":{},\"slot\":{},\"installed\":{},{}", json_str(&short(&super::display_name(u, id, 0), 160)), id, ok, patched_row(u, id, &before, &r));
-                        if !ok {
-                            s.push_str(&format!(",\"why\":{}", json_str(r.as_ref().err().unwrap())));
-                        }
-                        s.push('}');
-                        s
-                    });
-                    rows.push(row);
-                }
-                let _ = tx.send(rows);
-            })
-        };
-        if spawned.is_err() {
-            return out.err("cannot start the O3 build thread");
-        }
-        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
-            Ok(r) => rows.extend(r),
-            Err(_) => rows.push("{\"o3\":\"still building after 120 s: `versions` shows what is installed\"}".into()),
-        }
-        let _k = crate::zone_alloc::kept();
-        PINS.lock().unwrap_or_else(|e| e.into_inner()).push((n, q.as_str().to_string(), "o3", build.as_slice().to_vec()));
-        rows.push(format!("{{\"pin\":\"pin{}\",\"tier\":\"o3\",\"note\":\"O3 code stays until a live patch or a pin replaces it\",\"more\":[{},{}]}}", n, json_str(&format!("tier {} o1", q)), json_str(&format!("versions {}", q))));
-    }
-    out.measured(&format!("tier {} {}", q, level), "owner: pins and rebuilds", &[]);
-    for r in rows {
-        out.line(&r);
-    }
 }
 
 // ------------------------------------------------------------------ probes: where each one is
@@ -1063,7 +759,7 @@ pub fn cmd_tier(req: &Req, out: &mut Out) {
 /// `probes`: per probe / group / pin, the code versions it is on -- every slot it rebuilt (the fn
 /// itself, inliners rebuilt to call it, pinned inliners), the code there now and the code it
 /// replaced. Asks the owner briefly (2 s); None when it is busy.
-pub(crate) fn owner_rows(owners: Vec<(super::patches::Owner, String)>) -> Option<Vec<String>> {
+pub fn owner_rows(owners: Vec<(super::patches::Owner, String)>) -> Option<Vec<String>> {
     if owners.is_empty() {
         return Some(Vec::new());
     }
@@ -1098,55 +794,175 @@ pub(crate) fn owner_rows(owners: Vec<(super::patches::Owner, String)>) -> Option
     })
 }
 
-/// `cache`: where this session's code came from -- the warm cache's lookups by outcome (misses by
-/// reason), the startup image, and the installed code by tier and origin (fresh = compiled in this
-/// run). Markdown, answer first.
-pub fn cmd_cache(_req: &Req, out: &mut Out) {
-    let up = crate::jit::current_unit();
-    if up.is_null() {
-        return out.err("no running unit");
+/// The fn item slot `id` runs: an instance's own, a twin's base's, a closure's enclosing fn's.
+fn slot_def(u: &Unit, id: u32) -> Option<crate::program::DefId> {
+    let mut s = id;
+    for _ in 0..8 {
+        if s as usize >= u.fns.len() {
+            return None;
+        }
+        match &u.fns[s as usize].key {
+            FnKey::Inst(d, _) => return Some(*d),
+            FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => s = *b,
+            FnKey::Closure(_, _, p) => s = *p,
+            _ => return None,
+        }
     }
-    let r = crate::owner::call_within(crate::owner::Class::Job, 10_000, move || -> Vec<String> {
-        let u = unsafe { &*up };
-        // installed code by (origin, tier)
-        let mut by: std::collections::BTreeMap<(u8, u8), u64> = Default::default();
-        let mut tiers: std::collections::BTreeSet<u8> = Default::default();
-        for id in 0..u.fns.len() as u32 {
-            let f = &u.fns[id as usize];
-            if f.compiled && f.code_len > 0 {
-                let k = kind_at(u, f.code);
-                *by.entry((k.origin, k.tier)).or_default() += 1;
-                tiers.insert(k.tier);
-            }
+    None
+}
+
+/// What `cache verify` found in the code of a set of slots.
+#[derive(Default)]
+pub struct CopyCheck {
+    /// slots with installed code
+    pub checked: u64,
+    /// inlined copies their line tables name (one per inlined fn per slot)
+    pub copies: u64,
+    /// copies no edit of their fn rebuilds: an edit leaves them running the old text
+    pub untracked: u64,
+    /// of those, the ones no patch flag of the fn guards
+    pub unguarded: u64,
+    /// of those, the ones the inputs the code was recorded with miss (a later session's edit
+    /// leaves the entry valid)
+    pub unrecorded: u64,
+    /// inline levels without a source position (generated code: glue, shims) and levels whose
+    /// position no fn item spans
+    pub positionless: u64,
+    pub unresolved: u64,
+    /// levels in fns no slot runs (a trait's declaration a call shim forwards through)
+    pub unmapped: u64,
+    /// bodies with inline positions but no inline table (code from before the tables)
+    pub no_table: u64,
+    /// untracked copies by the host code's tier and origin
+    pub by_code: std::collections::BTreeMap<String, u64>,
+    /// the first `n` untracked copies: (host slot, the inlined fn items, guarded, recorded)
+    pub rows: Vec<(u32, Vec<crate::program::DefId>, bool, bool)>,
+}
+
+/// The inlined copies in the installed code of `targets` that no edit of the inlined fn
+/// rebuilds (see cmd_cache_verify), the first `n` of them listed. On the owner.
+pub fn check_copies(u: &Unit, targets: &[u32], n: usize) -> CopyCheck {
+    let mut by_def: std::collections::HashMap<crate::program::DefId, Vec<u32>> = Default::default();
+    // the reload's host walk the other way round: per slot, the slots an edit of which builds
+    // it again -- those whose `inlined_into` names it, and the base of a twin (reload: a
+    // rebuilt slot's hosts and twins, transitively)
+    let mut took: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+    for c in 0..u.fns.len() as u32 {
+        if let Some(d) = slot_def(u, c) {
+            by_def.entry(d).or_default().push(c);
         }
-        let mut rows = vec![crate::cache::warm_summary()];
-        rows.push(String::new());
-        let mut head = vec!["installed code from".to_string()];
-        head.extend(tiers.iter().map(|t| crate::jit::CodeKind::new(*t, 0).tier_name().to_string()));
-        head.push("all".into());
-        rows.push(format!("| {} |", head.join(" | ")));
-        rows.push(format!("|{}", "---|".repeat(head.len())));
-        let origins: std::collections::BTreeSet<u8> = by.keys().map(|k| k.0).collect();
-        for o in origins {
-            let mut row = vec![crate::jit::CodeKind::new(0, o).origin_name().to_string()];
-            let mut all = 0;
-            for t in &tiers {
-                let n = by.get(&(o, *t)).copied().unwrap_or(0);
-                all += n;
-                row.push(n.to_string());
-            }
-            row.push(all.to_string());
-            rows.push(format!("| {} |", row.join(" | ")));
+        let f = &u.fns[c as usize];
+        for &h in &f.history().inlined_into {
+            took.entry(h).or_default().push(c);
         }
-        rows
-    });
-    match r {
-        Some(rows) => {
-            for l in rows {
-                out.line(&l);
-            }
-            out.always("more: pf jit  versions <fn>  why-tier <fn>");
+        if let FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) = f.key {
+            took.entry(c).or_default().push(b);
         }
-        None => out.err(&format!("the owner did not answer in 10 s ({})", crate::owner::serving_note())),
     }
+    let mut r = Resolver::new();
+    let mut fns_at: std::collections::HashMap<u64, Vec<crate::program::DefId>> = Default::default();
+    let mut out = CopyCheck::default();
+    for &x in targets {
+        let f = &u.fns[x as usize];
+        if !f.compiled || f.code_len == 0 {
+            continue;
+        }
+        out.checked += 1;
+        let start = f.code;
+        let own = slot_def(u, x);
+        // the line table's inline levels (call, anchor) and, per level, a position inside it
+        let mut table: Vec<u64> = Vec::new();
+        let mut inside: std::collections::HashMap<u64, u64> = Default::default();
+        f.pc_map.each(|o, p| {
+            if o == u32::MAX {
+                table.push(p);
+            } else if o != relax_backend::dbgloc::PC_VARS {
+                let c = relax_backend::rir::pos_ctx(p);
+                if c != 0 && c != relax_backend::rir::POS_CTX_LOST {
+                    inside.entry(c).or_insert(p);
+                }
+            }
+            true
+        });
+        if table.is_empty() {
+            out.no_table += !inside.is_empty() as u64;
+            continue;
+        }
+        // per level the fn items it can be (one; several where they share a span: derived impls)
+        let mut levels: Vec<Vec<crate::program::DefId>> = Vec::new();
+        for c in 1..=(table.len() / 2) as u64 {
+            let at: Vec<u64> = [Some(table[(c as usize - 1) * 2 + 1]), inside.get(&c).copied()].into_iter().flatten().filter(|&p| p as u32 != 0).collect();
+            if at.is_empty() {
+                out.positionless += 1;
+                continue;
+            }
+            let mut ds = Vec::new();
+            for p in at {
+                ds = fns_at.entry(p).or_insert_with(|| r.fns_at(u, p)).clone();
+                if !ds.is_empty() {
+                    break;
+                }
+            }
+            if ds.is_empty() {
+                out.unresolved += 1;
+            } else if !ds.iter().any(|d| Some(*d) == own) {
+                ds.sort_unstable();
+                levels.push(ds);
+            }
+        }
+        levels.sort_unstable();
+        levels.dedup();
+        if levels.is_empty() {
+            continue;
+        }
+        // the slots an edit of which rebuilds this code, and the inputs its entry recorded (what
+        // it inlined and, transitively, their body deps)
+        let mut reach: std::collections::HashSet<u32> = Default::default();
+        let mut work = vec![x];
+        while let Some(s) = work.pop() {
+            if reach.insert(s) {
+                if let Some(v) = took.get(&s) {
+                    work.extend(v.iter().copied());
+                }
+            }
+        }
+        let mut rec: std::collections::HashSet<u32> = Default::default();
+        let mut work: Vec<u32> = u.code.read().unwrap_or_else(|e| e.into_inner()).inlined_at(start).map_or_else(Vec::new, |s| s.to_vec());
+        work.push(x);
+        while let Some(s) = work.pop() {
+            if (s as usize) < u.fns.len() && rec.insert(s) {
+                if let Some(d) = u.body_deps.get(&s) {
+                    work.extend(d.iter().copied());
+                }
+            }
+        }
+        let kind = kind_at(u, start);
+        for ds in levels {
+            out.copies += 1;
+            let slots: Vec<u32> = ds.iter().flat_map(|d| by_def.get(d).into_iter().flatten().copied()).collect();
+            if slots.is_empty() {
+                out.unmapped += 1;
+                continue;
+            }
+            if slots.iter().any(|s| reach.contains(s)) {
+                continue;
+            }
+            out.untracked += 1;
+            let guarded = slots.iter().any(|&s| u.fns[s as usize].history().copy_hosts.binary_search(&x).is_ok());
+            let recorded = slots.iter().any(|s| rec.contains(s));
+            out.unguarded += !guarded as u64;
+            out.unrecorded += !recorded as u64;
+            *out.by_code.entry(label(kind)).or_default() += 1;
+            if out.rows.len() < n {
+                out.rows.push((x, ds, guarded, recorded));
+            }
+        }
+    }
+    out
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&PINS, relax_session::sync::Mutex::new(Vec::new()));
 }

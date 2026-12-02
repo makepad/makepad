@@ -1,4 +1,4 @@
-//! The loader's build: MAKEPAD_RUN_PROVENANCE (build_stamp.rs: content hashes of the packages this
+//! The loader's build: RELAX_PROVENANCE (build_stamp.rs: content hashes of the packages this
 //! binary compiles, never git state) and the source identity of each provided crate.
 use std::path::PathBuf;
 
@@ -22,6 +22,7 @@ const PROVIDED: &[&str] = &[
     "makepad-script-compute",
     "makepad-shader",
     "makepad-tween-script",
+    "makepad-cpu-budget",
     "makepad-script-audio-aot",
     "makepad-hal",
 ];
@@ -32,14 +33,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             println!("cargo:rustc-link-arg-bins=/STACK:8388608");
-        } else if std::env::var("CARGO_ENCODED_RUSTFLAGS").is_ok_and(|f| f.contains("linker-flavor=ld.lld")) {
-            // Rust's LLD called directly in MinGW mode (the Makepad Builder's GNU toolchain)
-            println!("cargo:rustc-link-arg-bins=--stack=8388608");
         } else {
             println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608");
+            // the #[relax_api] entries (relax-api) are reached only through the table's
+            // bounds, and `#[used]` is no GC root on COFF outside MSVC: GNU ld's gc would drop
+            // every object's entries that nothing else references
+            println!("cargo:rustc-link-arg-bins=-Wl,--no-gc-sections");
         }
     }
-    // ELF: the #[relax_api] entries (makepad-relax-api) sit in the `relax_api` section, reached
+    // ELF: the #[relax_api] entries (relax-api) sit in the `relax_api` section, reached
     // only through __start_/__stop_relax_api; LLD's default start-stop-gc would drop every
     // object's section that nothing else references
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -53,8 +55,8 @@ fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let g = build_stamp::graph(&dir);
     // the loader's closure holds the provided crates' closures: their files are watched here
-    println!("cargo:rustc-env=MAKEPAD_RUN_PROVENANCE={}", g.provenance(&[&dir.join("../../libs/relax"), &dir], ""));
-    // MAKEPAD_RUN_SRC_<crate>: the source identity (srchash.rs) of each provided crate as this build
+    println!("cargo:rustc-env=RELAX_PROVENANCE={}", g.provenance(&[&dir.join("../../libs/relax"), &dir], ""));
+    // RELAX_SRC_<crate>: the source identity (srchash.rs) of each provided crate as this build
     // compiles it (its resolved features and dependencies)
     for name in PROVIDED {
         let root = g.pkgs.iter().position(|p| p.name == *name).unwrap_or_else(|| panic!("{} is not a dependency", name));
@@ -64,8 +66,9 @@ fn main() {
         for i in g.closure(root) {
             let p = &g.pkgs[i];
             if p.dir.contains("/.cargo/registry/") || p.dir.contains("/.cargo/git/") { continue; }
-            // Directory watches catch additions, including an initially absent build.rs.
-            println!("cargo:rerun-if-changed={}", p.dir);
+            // Source-directory watches catch additions without watching unrelated root files.
+            let src = PathBuf::from(&p.dir).join("src");
+            if src.is_dir() { println!("cargo:rerun-if-changed={}", src.display()); }
             let key = format!("{}@{}", p.name.replace('-', "_"), p.version);
             for ((package, path), _) in &manifest {
                 if (package == &key || package == &format!("host:{key}")) && !path.starts_with('\0') {
@@ -73,6 +76,6 @@ fn main() {
                 }
             }
         }
-        println!("cargo:rustc-env=MAKEPAD_RUN_SRC_{}={:016x}", name.replace('-', "_"), srchash::manifest_hash(&manifest));
+        println!("cargo:rustc-env=RELAX_SRC_{}={:016x}", name.replace('-', "_"), srchash::manifest_hash(&manifest));
     }
 }

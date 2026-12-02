@@ -9,7 +9,7 @@
 //! - rustc_passes check_attr.rs `check_proc_macro`: the function's signature is
 //!   `fn(TokenStream) -> TokenStream` (two inputs for an attribute macro), safe, Rust ABI.
 
-use crate::ast::{Attr, ItemKind, Vis};
+use crate::ast::{Attr, ItemKind};
 use crate::lint::{self, Lint};
 use crate::program::{DefId, DefKind, Program};
 use crate::tcx::Tcx;
@@ -119,7 +119,7 @@ fn check_crate(prog: &Program, tcx: &Tcx, k: u32, errors: &mut Vec<String>) {
         }
         if dup { continue; }
         let Some((attr, path)) = found else {
-            if is_pm && in_root && matches!(item.vis, Vis::Pub) && !matches!(item.kind, ItemKind::Impl(..) | ItemKind::Mac(..) | ItemKind::ForeignMod(..)) {
+            if is_pm && in_root && item.vis().is_pub() && !matches!(item.kind, ItemKind::Impl(..) | ItemKind::Mac(..) | ItemKind::ForeignMod(..)) {
                 errors.push(prog.record_error(def.file, item.lo, "resolve", "`proc-macro` crate types currently cannot export any items other than functions tagged with `#[proc_macro]`, `#[proc_macro_derive]`, or `#[proc_macro_attribute]`".to_string()));
             }
             continue;
@@ -146,7 +146,7 @@ fn check_crate(prog: &Program, tcx: &Tcx, k: u32, errors: &mut Vec<String>) {
         } else {
             stubs.push((def.parent, macro_name));
         }
-        if !(in_root && matches!(item.vis, Vis::Pub)) {
+        if !(in_root && item.vis().is_pub()) {
             let msg = if !in_root {
                 format!("functions tagged with `#[{}]` must currently reside in the root of the crate", name)
             } else {

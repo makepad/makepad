@@ -37,10 +37,15 @@ mod layout;
 mod ring;
 mod text;
 
-use document::{Program, ERROR_BAND, FIELD, GLYPH, ICON, PIPE_BANK_SIZE};
+use document::{Program, BAKE, ERROR_BAND, FIELD, GLYPH, ICON, LATTICE, PIPE_BANK_SIZE, STARS};
+use gpu::{DrawSite, InstanceBuffer, InstanceBuffers};
 pub use groups::order as order_diagnostics;
 pub use icon::Icon;
-pub use ring::{summary as ring_summary, Alert as RingAlert, Want as RingWant};
+pub use ring::{
+    ai_tip_text as ring_ai_tip, append_ai_note as ring_append_ai,
+    format_elapsed as ring_format_elapsed, summary as ring_summary, AiState as RingAiState,
+    AiStatus as RingAiStatus, Alert as RingAlert, Want as RingWant,
+};
 pub use layer::Want as LayerWant;
 use makepad_hal::{
     backend_id, buffer_kind, clock_ns, dialect, event_tag, format, info_flags, input, lifecycle,
@@ -126,8 +131,15 @@ pub enum Event {
     Text(String),
     Input(RawEvent, Vec<u8>),
     DocumentErrors(Vec<Diagnostic>),
-    /// A click on the JIT ring's Update ready notice.
-    RestartAsked,
+    /// A click on the JIT ring's dot (what the program is stopped on, or waits for): the run acts
+    /// on the alert it shows. Only a press that began on the dot itself, once it showed fully,
+    /// is one (the HAL gives the app a press while another that began elsewhere is down, a drag).
+    RingPressed {
+        /// the remote endpoint fed it (`input::MOD_INJECTED`), no person did
+        injected: bool,
+        /// how long the dot had shown
+        shown: Duration,
+    },
 }
 
 pub fn diagnostic_text(diagnostic: &Diagnostic) -> String {
@@ -214,6 +226,7 @@ struct Renderer {
     presented_scroll: f32,
     field: field::Field,
     layer: layer::Layer,
+    instances: InstanceBuffers,
 }
 
 pub struct Boot {
@@ -232,19 +245,47 @@ pub struct Boot {
     latencies: Option<Vec<(u16, u64)>>,
     /// the last turn: ns its pump took beyond the asked timeout, ns its present took
     turn_parts: (u64, u64),
+    /// the last turn drew the window's frame
+    turn_drew: bool,
     dump: Option<dump::Dump>,
-    /// the app has the window: the field is drawn offscreen (a dump with `MAKEPAD_RUN_BOOT_HOLD`)
+    /// the app has the window: the field is drawn offscreen (a dump with `RELAX_BOOT_HOLD`)
     offscreen: bool,
-    /// `MAKEPAD_RUN_BOOT_STATS=1`: the HAL's GPU time of the boot session's frames, printed as it goes
+    /// `RELAX_BOOT_STATS=1`: the HAL's GPU time of the boot session's frames, printed as it goes
     gpu: bool,
+    /// (frames, ns) of the boot session's GPU time at the last print
+    gpu_last: (u64, u64),
     /// the backend composes a window layer over a lent window (`info_flags::WINDOW_LAYERS`)
     layers: bool,
     /// the window system composites badges over the window (`info_flags::WINDOW_BADGES`)
     badges: bool,
+    /// the window system paces the window's frames (`info_flags::DISPLAY_CLOCK`)
+    display_clock: bool,
+    /// the window is lent to the app (as of the last turn)
+    lent: bool,
+    /// the window's display beats so far (its `FrameReady`s, asked for by `ask_beat`), and when
+    /// the next one was asked for; the last turn brought a beat
+    beats: u64,
+    beat_asked: Option<Instant>,
+    beat_fresh: bool,
+    /// the soonest the window's next frame (`present`) draws while paced
+    layer_next: Instant,
+    /// the beat the start screen over the app (`veil`) last drew on
+    veil_beat: u64,
+    /// a badge frame that may show with the app's frame (it rides it), until its `FrameDone`:
+    /// the beats go on until it showed
+    unshown: Option<u64>,
     /// the JIT ring in the running app's caption
     ring: ring::Ring,
-    /// the ring's badge takes a click (`window_style::BADGE_PRESS`)
+    /// the ring's badge takes a click (`window_style::BADGE_PRESS`): while a dot shows fully
+    /// (`Ring::takes_press`)
     ring_button: bool,
+    /// this run goes on from the start screen of the run before it (`continues_start_screen`)
+    continues: bool,
+    /// the start screen over the app in the window's badge layer, at this opacity (`veil`)
+    veil: Option<f32>,
+    veil_next: Instant,
+    /// this run's restart has begun (`start_screen_anew`): the only time the start screen says so
+    restart_begun: bool,
     /// the window's chrome as the platform reports it: the caption strip follows it
     chrome: caption::Chrome,
     /// the window has focus (the caption's traffic lights grey without it)
@@ -253,17 +294,29 @@ pub struct Boot {
     caption_look: Option<makepad_hal::HostCaption>,
     /// the title the app gave its window (the lent window's), once it did
     app_title: Option<String>,
+    /// the backend replaces a lost GPU device (`info_flags::DEVICE_RESET`): a loss is waited out
+    recovers: bool,
+    /// the GPU device is lost and not replaced yet: nothing is drawn until the HAL's
+    /// `DeviceReset`, as an app draws nothing then (`Cx::gpu_device_lost`)
+    device_lost: bool,
+    /// the window's icon (`icon`), uploaded again on a new device
+    icon: Option<Icon>,
+    /// the program whose `ignition_lattice` filled the noise lattice (`LATTICE_TEXTURE`) on this
+    /// device (its pipe's id): none, it is filled before the next frame's draws
+    lattice: Option<Id>,
 }
 
 impl Boot {
-    /// `exact`: `geometry` is a launch size (`MAKEPAD_WINDOW`) the window system keeps as it
-    /// is, not fitted to the displays.
+    /// An `exact` launch size (`MAKEPAD_WINDOW`) bypasses display fitting and fixes the rect
+    /// through adoption. A `remembered` rect stands unless the app requests a position and size.
+    /// With the default rect, the app can request a size alone or both a position and a size.
     pub fn new(
         info: HalInfo,
         document: Document,
         state: State,
         geometry: [f32; 4],
         exact: bool,
+        remembered: bool,
     ) -> Result<Self, String> {
         let mut boot = Self {
             window: None,
@@ -282,13 +335,27 @@ impl Boot {
             environment: Environment::default(),
             latencies: None,
             turn_parts: (0, 0),
+            turn_drew: false,
             dump: dump::Dump::from_env(),
             offscreen: false,
-            gpu: std::env::var_os("MAKEPAD_RUN_BOOT_STATS").is_some(),
+            gpu: std::env::var_os("RELAX_BOOT_STATS").is_some(),
+            gpu_last: (0, 0),
             layers: info.flags & info_flags::WINDOW_LAYERS != 0,
             badges: info.flags & info_flags::WINDOW_BADGES != 0,
+            display_clock: info.flags & info_flags::DISPLAY_CLOCK != 0,
+            lent: false,
+            beats: 0,
+            beat_asked: None,
+            beat_fresh: false,
+            layer_next: Instant::now(),
+            veil_beat: 0,
+            unshown: None,
             ring: ring::Ring::new(),
             ring_button: false,
+            continues: false,
+            veil: None,
+            veil_next: Instant::now(),
+            restart_begun: false,
             chrome: caption::Chrome {
                 client: info.flags & info_flags::CLIENT_CHROME != 0,
                 // under a makepad WM the window's controls are its family's, as the app's caption
@@ -300,6 +367,10 @@ impl Boot {
             focused: true,
             caption_look: None,
             app_title: None,
+            recovers: info.flags & info_flags::DEVICE_RESET != 0,
+            device_lost: false,
+            icon: None,
+            lattice: None,
         };
         if let Some(chrome) = boot.dump.as_ref().and_then(|d| d.chrome) {
             boot.chrome = chrome;
@@ -330,34 +401,37 @@ impl Boot {
                 }
             };
         let hal = Hal::global();
-        let window = hal.with_world(|world| world.host_window(geometry));
+        use makepad_hal::session::HostGeom;
+        let host_geom = if exact { HostGeom::Fixed } else if remembered { HostGeom::Remembered } else { HostGeom::Open };
+        let window = hal.with_world(|world| world.host_window(geometry, host_geom));
         let mut writer = CmdWriter::new(HOST);
         let style = if exact { window_style::EXACT_SIZE } else { 0 };
         writer.window_create(window, window_kind::NORMAL | style, Id::NONE, geometry, false);
         writer.str_def(1, boot.state.app.as_bytes());
         writer.window_title(window, 1);
-        let vertices: Vec<u8> = [0.0_f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let indices: Vec<u8> = [0_u32, 1, 2, 0, 2, 3]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let (vertices, indices) = quad();
         writer.buffer_create(
             gpu::VERTICES,
             buffer_kind::VERTEX,
             vertices.len() as u64,
             Attr::default(),
         );
-        writer.buffer_update(gpu::VERTICES, 0, &vertices);
         writer.buffer_create(
             gpu::INDICES,
             buffer_kind::INDEX,
             indices.len() as u64,
             Attr::default(),
         );
-        writer.buffer_update(gpu::INDICES, 0, &indices);
+        upload_quad(&mut writer);
+        writer.texture_create(
+            LATTICE_TEXTURE,
+            usage::RENDER_TARGET | usage::SAMPLED,
+            format::R16F,
+            LATTICE_SIZE,
+            LATTICE_SIZE,
+            [1, 1],
+            Attr::default(),
+        );
         let text = text::Text::new(&mut writer)?;
         program.create(&mut writer, info.dialect);
         hal.submit(&writer.buf());
@@ -386,6 +460,7 @@ impl Boot {
             presented_scroll: 0.0,
             field: field::Field::new(),
             layer: layer::Layer::new(),
+            instances: InstanceBuffers::new(),
         });
         Ok(boot)
     }
@@ -393,6 +468,46 @@ impl Boot {
     pub fn window(&self) -> Option<Id> {
         self.window
     }
+
+    /// The window goes and the run stays: its `Closed` is no longer this window's and ends nothing.
+    /// False for a WM's tile, which stays: the WM ends the process with its tile (`Kill`).
+    pub fn close_window(&mut self) -> bool {
+        if self.chrome.hosted.is_some() {
+            return false;
+        }
+        self.layer(None, 0, false);
+        let Some(window) = self.window.take() else { return true };
+        let mut writer = CmdWriter::new(HOST);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.field.release(&mut writer);
+        }
+        if let Some(badge) = self.ring.window.take() {
+            writer.window_close(badge);
+            self.ring.hovered = None;
+        }
+        writer.window_close(window);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.instances.release(&mut writer);
+        }
+        Hal::global().submit(&writer.buf());
+        true
+    }
+
+    /// Hides the window, or shows it again: a WM's tile the run keeps for a tray app (`close_window`
+    /// cannot close it), which the WM shows as a minimised tile while it is hidden.
+    pub fn hide_window(&mut self, hidden: bool) {
+        if hidden {
+            self.layer(None, 0, false);
+        }
+        let Some(window) = self.window else { return };
+        let mut writer = CmdWriter::new(HOST);
+        if let (true, Some(renderer)) = (hidden, &mut self.renderer) {
+            renderer.field.release(&mut writer);
+        }
+        writer.window_state(window, if hidden { window_state::HIDE } else { window_state::SHOW });
+        Hal::global().submit(&writer.buf());
+    }
+
     pub fn events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }
@@ -416,7 +531,35 @@ impl Boot {
             renderer.icon_aspect = Some(icon.aspect());
             renderer.dirty = true;
             Hal::global().submit(&writer.buf());
+            self.icon = Some(icon);
         }
+    }
+
+    /// `DeviceReset`: the HAL made a new GPU device and kept every id (it rebuilt the pipelines
+    /// and restored the glyph atlas); what this session uploaded is gone, so it is uploaded
+    /// again and the window paints again, as an app's session does (`Cx::hal_device_reset`).
+    fn device_reset(&mut self, generation: u32) {
+        eprintln!("relax: GPU device {generation} is up; the run window uploads and paints again");
+        self.device_lost = false;
+        let Some(renderer) = &mut self.renderer else { return };
+        let mut writer = CmdWriter::new(HOST);
+        upload_quad(&mut writer);
+        renderer.instances.restore(&mut writer);
+        if let Some(icon) = &self.icon {
+            icon.fill(&mut writer);
+        }
+        // the field's instances are written again from nothing by its next frame, the lattice
+        // filled again before it
+        renderer.field.device_reset();
+        self.lattice = None;
+        renderer.layer.blurred = None;
+        renderer.dirty = true;
+        renderer.redraw = true;
+        Hal::global().submit(&writer.buf());
+        let now = Instant::now();
+        self.layer_next = now;
+        self.veil_next = now;
+        self.ring.next_frame = now;
     }
 
     pub fn layout_revision(&self) -> u64 {
@@ -596,7 +739,7 @@ impl Boot {
         }
         if let Some(renderer) = &mut self.renderer {
             if state.elapsed < self.state.elapsed {
-                renderer.began = Instant::now();
+                renderer.began = Instant::now() - if self.continues { field::WARP } else { Duration::ZERO };
                 renderer.scroll = 0.0;
                 renderer.field.reset();
             }
@@ -722,6 +865,12 @@ impl Boot {
             }
         }
         let hal = Hal::global();
+        // paced by the display: the window's frame draws on a beat, the first once it is due
+        let paced = self.paced();
+        if present && paced && self.presents().is_some() && Instant::now() >= self.layer_next {
+            self.ask_beat();
+        }
+        let beats = self.beats;
         // Pump backend completions, then take session 0's owned queue. A zero-cap
         // pump leaves the events queued. Taking the arena avoids truncating large
         // diagnostics/pastes at an arbitrary EventStore capacity.
@@ -739,6 +888,7 @@ impl Boot {
         );
         let over = (pumped.elapsed().as_nanos() as u64).saturating_sub(timeout_ns);
         self.turn_parts = (over, 0);
+        self.turn_drew = false;
         let mut queue = std::mem::take(&mut self.queue);
         let live = hal.with_world(|world| {
             let Some(session) = world.session_mut(HOST) else {
@@ -748,10 +898,11 @@ impl Boot {
             true
         });
         if !live {
-            eprintln!("makepad-run: the boot window ends: its HAL session is gone");
+            eprintln!("relax: the boot window ends: its HAL session is gone");
             return false;
         }
         let mut alive = true;
+        let mut reset = None;
         let mut drag_queries = Vec::new();
         let window = self.window;
         let mut latencies = self.latencies.take();
@@ -771,8 +922,8 @@ impl Boot {
                 match renderer.text.event(&event) {
                     Ok(changed) => renderer.redraw |= changed,
                     Err(error) => {
-                        eprintln!("makepad-run: {error}");
-                        eprintln!("makepad-run: the boot window ends: its text renderer failed");
+                        eprintln!("relax: {error}");
+                        eprintln!("relax: the boot window ends: its text renderer failed");
                         alive = false;
                     }
                 }
@@ -799,8 +950,15 @@ impl Boot {
                     }
                     self.events.push(Event::Input(raw, payload.to_vec()));
                 }
-                HalEvent::MouseDown { window, .. } if Some(window) == self.ring.window => {
-                    self.events.push(Event::RestartAsked)
+                HalEvent::MouseDown { window, x, y, mods, .. } if Some(window) == self.ring.window => {
+                    // the ring answers the click in its next frame, now
+                    self.ring.next_frame = Instant::now();
+                    if ring::Ring::on_dot(self.ring.placed, [x as f32, y as f32]) {
+                        let shown = self.ring.dot_age().unwrap_or_default();
+                        self.events.push(Event::RingPressed { injected: mods & input::MOD_INJECTED != 0, shown })
+                    } else {
+                        eprintln!("relax: a press beside the ring's dot, not on it: nothing happens");
+                    }
                 }
                 HalEvent::MouseMove { window, .. } | HalEvent::MouseLeave { window, .. }
                     if Some(window) == self.ring.window =>
@@ -848,7 +1006,7 @@ impl Boot {
                     let fixed = self.dump.as_ref().is_some_and(|d| d.chrome.is_some());
                     if self.chrome.native != native && !fixed {
                         if self.dump.is_some() {
-                            eprintln!("makepad-run: boot window chrome: native window buttons at {native:?}");
+                            eprintln!("relax: boot window chrome: native window buttons at {native:?}");
                         }
                         self.chrome.native = native;
                         if let Some(renderer) = &mut self.renderer {
@@ -897,7 +1055,7 @@ impl Boot {
                         )]));
                         if renderer.active.is_none() {
                             if renderer.bundled {
-                                eprintln!("makepad-run: the boot window ends: its own document's pipeline failed ({})", String::from_utf8_lossy(log));
+                                eprintln!("relax: the boot window ends: its own document's pipeline failed ({})", String::from_utf8_lossy(log));
                                 alive = false;
                             } else {
                                 self.replace_document(Document::bundled(), false);
@@ -905,39 +1063,61 @@ impl Boot {
                         }
                     }
                 }
-                HalEvent::Readback { req, rect, pixels, .. } => {
+                HalEvent::Readback { req, rect, lease, .. } => {
+                    // SAFETY: this process pumped the event and takes its lease once.
+                    let pixels = unsafe { makepad_hal::lease::Held::from_payload(lease) };
                     if let Some(dump) = &mut self.dump {
-                        dump.ready(req, rect, pixels);
+                        dump.ready(req, rect, pixels.as_deref().unwrap_or(&[]));
+                    }
+                }
+                HalEvent::FrameReady { window, .. } if Some(window) == self.window => {
+                    self.beats += 1;
+                    self.beat_asked = None;
+                }
+                HalEvent::FrameDone { window, frame, .. } if Some(window) == self.window => {
+                    if self.unshown.is_some_and(|serial| frame >= serial) {
+                        self.unshown = None;
                     }
                 }
                 HalEvent::CloseRequested { window } if Some(window) == self.window => {
-                    eprintln!("makepad-run: the boot window ends: the window was asked to close");
+                    eprintln!("relax: the boot window ends: the window was asked to close");
                     alive = false
                 }
                 HalEvent::Closed { window } if Some(window) == self.window => {
-                    eprintln!("makepad-run: the boot window ends: the window was closed");
+                    eprintln!("relax: the boot window ends: the window was closed");
                     alive = false
                 }
                 HalEvent::Lifecycle {
                     kind: lifecycle::QUIT_REQUESTED,
                 } => {
-                    eprintln!("makepad-run: the boot window ends: the system asked the app to quit");
+                    eprintln!("relax: the boot window ends: the system asked the app to quit");
                     alive = false
+                }
+                // a backend that replaces a lost device (a driver reset, a GPU hang recovery) gives
+                // the run a new one: the window waits for it, drawing nothing, as the app does
+                HalEvent::DeviceLost { generation, .. } if self.recovers => {
+                    if !std::mem::replace(&mut self.device_lost, true) {
+                        eprintln!("relax: GPU device {generation} was lost; the run waits for the HAL to replace it");
+                    }
                 }
                 HalEvent::DeviceLost { .. } => {
-                    eprintln!("makepad-run: the boot window ends: the graphics device was lost");
+                    eprintln!("relax: the boot window ends: the graphics device was lost, and this backend cannot replace it");
                     alive = false
                 }
+                HalEvent::DeviceReset { generation } => reset = Some(generation),
                 _ => {}
             }
         });
         self.queue = queue;
         self.latencies = latencies;
+        if let Some(generation) = reset {
+            self.device_reset(generation);
+        }
         if !drag_queries.is_empty() {
             // answered at once: the window system starts the move only while the button is down
             let mut writer = CmdWriter::new(HOST);
             for &(window, point, _) in &drag_queries {
-                writer.drag_reply(window, input::reply::QUERY, self.drag_answer(point));
+                writer.drag_reply(window, input::reply::QUERY, self.drag_answer(point), false);
             }
             hal.submit(&writer.buf());
             if let Some(latencies) = &mut self.latencies {
@@ -964,12 +1144,69 @@ impl Boot {
                 }
             }
         }
-        if present {
+        self.lent = self.window.is_some_and(|window| hal.with_world(|w| w.lent_to(window).is_some()));
+        self.beat_fresh = self.beats != beats;
+        // (paced: on a beat this turn brought, once the frame is due)
+        let due = !paced || (self.beat_fresh && Instant::now() >= self.layer_next);
+        if present && due {
             let presented = Instant::now();
+            if paced && self.presents().is_some() {
+                self.layer_next = presented + Duration::from_nanos(self.frame_period_ns());
+            }
             self.present();
             self.turn_parts.1 = presented.elapsed().as_nanos() as u64;
+            self.turn_drew = true;
         }
         true
+    }
+
+    /// The last turn drew the window's frame (`present`).
+    pub fn turn_drew(&self) -> bool {
+        self.turn_drew
+    }
+
+    /// Session 0's frames of the window are paced by its display: it is lent to the app and on a
+    /// display (not drawn offscreen). The ring, the start screen over the app and the window's
+    /// layer then draw on the display's beats (`FrameReady`, the ones the app draws with), not
+    /// on a clock of their own; a badge frame then shows with the app's frame of the beat.
+    pub fn paced(&self) -> bool {
+        self.display_clock && self.lent && !self.offscreen
+    }
+
+    /// Paced: a badge frame (the ring's, the start screen's over the app) draws now. On a new
+    /// beat (`drew`: the beat it last drew on) unless the last one waits to ride the app's frame;
+    /// or as soon as the last one showed, when the next rides the app's next frame: it is drawn
+    /// a frame ahead of the app's, so the two show together (`World::badge_rides`).
+    fn badge_due(&self, drew: u64) -> bool {
+        let Some(window) = self.window else { return false };
+        let (rides, waits) = Hal::global().with_world(|w| {
+            let waits = w.session(HOST).and_then(|s| s.windows.get(HOST, window).ok()).is_some_and(|w| w.val.ride.is_some());
+            (w.badge_rides(window), waits)
+        });
+        (self.beat_fresh && drew != self.beats && !waits) || (self.unshown.is_none() && rides)
+    }
+
+    /// The window's next display beat is asked for: once, and again when none came for
+    /// `REASK` (as the app asks again).
+    fn ask_beat(&mut self) {
+        let Some(window) = self.window else { return };
+        if self.beat_asked.is_some_and(|at| at.elapsed() < REASK) {
+            return;
+        }
+        let mut writer = CmdWriter::new(HOST);
+        writer.frame_request(window);
+        Hal::global().submit(&writer.buf());
+        self.beat_asked = Some(Instant::now());
+    }
+
+    /// Paced: how long until the window's next frame wants its beat asked for (`None`: it
+    /// wants none). Once asked, the beat wakes the run; `REASK` bounds the wait.
+    pub fn frame_wait(&self) -> Option<Duration> {
+        if !self.paced() || self.presents().is_none() {
+            return None;
+        }
+        let wait = self.layer_next.saturating_duration_since(Instant::now());
+        Some(if wait.is_zero() { REASK } else { wait })
     }
 
     /// The last turn: how long its pump took beyond the asked timeout and its present took (ns).
@@ -977,36 +1214,46 @@ impl Boot {
         self.turn_parts
     }
 
-    fn present(&mut self) {
-        if !self.geometry[2..].iter().all(|v| v.is_finite() && *v > 0.0) {
-            return;
+    /// What a frame of the window (`present`) draws now: the field (it moves, every frame),
+    /// the halted view (when something changed: it never animates, the field is frozen) or
+    /// nothing.
+    fn presents(&self) -> Option<Presents> {
+        if self.device_lost || !self.geometry[2..].iter().all(|v| v.is_finite() && *v > 0.0) {
+            return None;
         }
-        let Some(window) = self.window else { return };
+        self.window?;
         if self.offscreen && !self.field_mode() {
-            return;
+            return None;
         }
-        let halted_caption = self.caption();
-        let Some(renderer) = &mut self.renderer else {
-            return;
-        };
-        if renderer.active.is_none() {
-            return;
+        let renderer = self.renderer.as_ref()?;
+        renderer.active.as_ref()?;
+        // (the start screen over the app draws at its own pace: `veil`)
+        if self.veil.is_some() {
+            return None;
         }
         if renderer.layer.on && !renderer.layer.paused() {
-            self.present_field();
-            return;
+            return Some(Presents::Field);
         }
         if self.state.mode == Mode::Boot
             && self.state.diagnostics.is_empty()
             && self.state.parked.is_none()
         {
+            return Some(Presents::Field);
+        }
+        (renderer.redraw || renderer.dirty).then_some(Presents::View)
+    }
+
+    fn present(&mut self) {
+        let Some(presents) = self.presents() else { return };
+        if presents == Presents::Field {
             self.present_field();
             return;
         }
-        // the halted view: drawn when something changed, never animated (the field is frozen)
-        if !renderer.redraw && !renderer.dirty {
+        let Some(window) = self.window else { return };
+        let halted_caption = self.caption();
+        let Some(renderer) = &mut self.renderer else {
             return;
-        }
+        };
         let caption = halted_caption;
         let focus = self.focused as u8 as f32;
         if renderer.dirty {
@@ -1029,17 +1276,19 @@ impl Boot {
         let mut writer = CmdWriter::new(HOST);
         let viewport = [self.geometry[2], self.geometry[3]];
         let dpi = self.dpi;
+        let pixels = makepad_hal::window_pixels(viewport.map(f64::from), dpi as f64).map(|n| n as f32);
         let time = renderer.began.elapsed().as_secs_f32();
         let field = renderer.field.frame(
             &mut writer,
             &program.pipes[FIELD],
+            &program.pipes[STARS],
             &self.state,
             time,
             renderer.layout.galaxy,
             self.environment.reduce_motion,
             true,
             -1.0,
-            false,
+            dpi,
         );
         let max_scroll = (renderer.layout.content_height - renderer.layout.clip[3]).max(0.0);
         renderer.scroll = renderer.scroll.min(max_scroll);
@@ -1138,6 +1387,7 @@ impl Boot {
                     (id!(view), &field.view),
                     (id!(field_params), &field.params),
                     (id!(field_fall), &field.fall),
+                    (id!(field_stars), &field.stars),
                     (id!(field_frame), &field_frame),
                     (id!(field_fault), &fault),
                     (id!(radius), &[sdf.radius]),
@@ -1154,17 +1404,17 @@ impl Boot {
                 ..Default::default()
             },
         );
+        fill_lattice(&mut writer, program, &mut self.lattice, renderer.instances.get(DrawSite::Lattice));
         writer.pass(Pass {
             load: [pass_load::CLEAR; 5],
             clear: [[0.0; 4]; 4],
-            viewport: [0.0, 0.0, viewport[0] * dpi, viewport[1] * dpi],
+            viewport: [0.0, 0.0, pixels[0], pixels[1]],
             dpi,
             ..Default::default()
         });
         let scissor = frame.map(|v| v * dpi);
         // the paused app under the view: its last frame, dimmed (the HAL copied it into APP at
         // this frame's start); the field stays away
-        let mut kept: Vec<Vec<f32>> = Vec::new();
         let app_pipe = program.layer.map(|i| &program.pipes[i]).filter(|_| paused_layer);
         if let Some(pipe) = app_pipe {
             let mut app_uniforms = Vec::new();
@@ -1178,31 +1428,34 @@ impl Boot {
                 ],
                 &mut app_data,
             );
-            pipe.draw(&mut writer, &app_data, &app_uniforms, renderer.layer.texture(layer::APP), scissor);
-            kept.push(app_data);
-            kept.push(app_uniforms);
+            pipe.draw(&mut writer, renderer.instances.get(DrawSite::PausedApp), &app_data, &app_uniforms, &[renderer.layer.texture(layer::APP)], scissor);
         } else {
             program.pipes[FIELD].draw_buffer(
                 &mut writer,
-                field::INSTANCES,
+                field.instances,
                 field.count,
                 &uniforms[FIELD],
+                &[LATTICE_TEXTURE; 3],
                 scissor,
             );
+            for (buffer, first, count) in field.live {
+                program.pipes[STARS].draw_range(&mut writer, buffer, first, count, &uniforms[STARS], &[], scissor);
+            }
         }
-        for i in [ERROR_BAND, ICON, GLYPH] {
+        for (i, site) in [(ERROR_BAND, DrawSite::ViewBand), (ICON, DrawSite::ViewIcon), (GLYPH, DrawSite::ViewGlyphs)] {
             if i == ICON && !program.icon {
                 continue;
             }
             program.pipes[i].draw(
                 &mut writer,
+                renderer.instances.get(site),
                 &data[i],
                 &uniforms[i],
-                if i == ICON {
+                &[if i == ICON {
                     icon::TEXTURE
                 } else {
                     renderer.text.atlas()
-                },
+                }],
                 scissor,
             );
         }
@@ -1231,6 +1484,28 @@ impl Boot {
             && self.renderer.as_ref().is_some_and(|r| r.active.is_some())
     }
 
+    /// What the boot window's first frame waits for, by the state `present` stops at; `None` once
+    /// a frame was drawn (whether the window system presented it is the window's count).
+    pub fn first_frame_waits(&self) -> Option<&'static str> {
+        if self.window.is_none() {
+            return Some("it has no window");
+        }
+        if !self.geometry[2..].iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Some("its size is not known");
+        }
+        let Some(renderer) = &self.renderer else { return Some("it has no renderer") };
+        if self.device_lost {
+            return Some("its GPU device is lost: it waits for the HAL to replace it");
+        }
+        if renderer.active.is_none() {
+            return Some("its shaders are compiling");
+        }
+        if let Some(waits) = renderer.text.waits() {
+            return Some(waits);
+        }
+        (self.frame == 0).then_some("it has drawn no frame")
+    }
+
     /// Whether a dump keeps the field going after the app has the window.
     pub fn hold(&self) -> bool {
         self.dump.as_ref().is_some_and(|d| d.hold)
@@ -1240,14 +1515,19 @@ impl Boot {
         self.offscreen = offscreen;
     }
 
+    fn frame_period_ns_field(&self) -> Duration {
+        Duration::from_nanos(33_333_333)
+    }
+
     /// The time between the window's frames: the field animates at 30 fps at most.
     pub fn frame_period_ns(&self) -> u64 {
         let over_app = self.renderer.as_ref().is_some_and(|r| {
             r.layer.on && !matches!(r.layer.want(), None | Some(LayerWant::Boot))
         });
         if over_app {
-            // the fades over the app, and the app's own frames shown through us
-            16_666_667
+            // the fades over the app, and the app's own frames shown through us: on every beat
+            // of the display (paced), as the app draws
+            if self.paced() { 0 } else { 16_666_667 }
         } else if self.field_mode() {
             33_333_333
         } else {
@@ -1255,7 +1535,7 @@ impl Boot {
         }
     }
 
-    /// Whether the window layer is on (the field over the running app).
+    /// Whether the window layer is on (the field or the paused view over the app).
     pub fn layer_on(&self) -> bool {
         self.renderer.as_ref().is_some_and(|r| r.layer.on)
     }
@@ -1271,8 +1551,10 @@ impl Boot {
     }
 
     /// The run's wish for the window layer this turn, and the app's presented frames so far (a
-    /// new one is blurred again). `None` takes the layer away at once.
-    pub fn layer(&mut self, want: Option<LayerWant>, app_frames: u64) {
+    /// new one is blurred again). `None` fades a UI wait's look out; other layers go at once.
+    /// `behind`: the layer composed by the HAL has not taken the app's newest frame yet (it was
+    /// still with the window system): the layer is drawn again, which takes it, and blurs it again.
+    pub fn layer(&mut self, want: Option<LayerWant>, app_frames: u64, behind: bool) {
         // the paused view replaces a panel (the HAL keeps one overlay per window); the boot
         // field's layer never does
         let want = want.filter(|w| self.layers() && (self.overlay.is_none() || *w == LayerWant::Paused));
@@ -1295,7 +1577,12 @@ impl Boot {
             renderer.dirty = true;
         }
         renderer.layer.set(want);
+        let want = renderer.layer.want();
         renderer.layer.app_frames = app_frames;
+        if behind && renderer.layer.on {
+            renderer.redraw = true;
+            renderer.layer.blurred = None;
+        }
         let mut writer = CmdWriter::new(HOST);
         if paused {
             // the layer takes the panel's place without a removal in between
@@ -1306,6 +1593,8 @@ impl Boot {
             None if renderer.layer.on => {
                 writer.window_overlay(window, false, [0.0; 4], Id::NONE, false);
                 layer_textures(&mut writer, &renderer.layer, None);
+                // the field is put away with the layer
+                renderer.field.release(&mut writer);
                 renderer.layer.on = false;
                 renderer.layer.size = [0; 2];
                 renderer.dirty = true;
@@ -1346,7 +1635,7 @@ impl Boot {
         Hal::global().submit(&writer.buf());
     }
 
-    /// Whether frames are dumped (`MAKEPAD_RUN_BOOT_DUMP`): the run looks in at the dump's pace.
+    /// Whether frames are dumped (`RELAX_BOOT_DUMP`): the run looks in at the dump's pace.
     pub fn dumping(&self) -> bool {
         self.dump.is_some()
     }
@@ -1382,7 +1671,20 @@ impl Boot {
     /// fades out, then goes) and what the program is stopped on. Draws the ring's frame (and the
     /// tooltip's while the pointer rests on it) when one is due; returns how long until the next
     /// (`None`: no ring).
-    pub fn ring(&mut self, want: Option<RingWant>, alert: Option<RingAlert>) -> Option<Duration> {
+    pub fn ring(&mut self, want: Option<RingWant>, alert: Option<RingAlert>, detail: Option<&str>) -> Option<Duration> {
+        self.ring_with_ai(want, alert, None, detail)
+    }
+
+    /// Same as [`Self::ring`], additionally accepting optional AI task status shown
+    /// as a glowing 4-point AI star when no critical JIT alert or foreground JIT UI
+    /// block owns the caption orb.
+    pub fn ring_with_ai(
+        &mut self,
+        want: Option<RingWant>,
+        alert: Option<RingAlert>,
+        ai: Option<RingAiStatus>,
+        detail: Option<&str>,
+    ) -> Option<Duration> {
         let shows = self.badges();
         let window = self.window?;
         // a dump may show the dot and the tooltip (a hidden run has no stop or pointer to show)
@@ -1390,10 +1692,19 @@ impl Boot {
         if self.dump.as_ref().is_some_and(|d| d.ring_hover) && self.ring.window.is_some() {
             self.ring.hovered.get_or_insert_with(|| Instant::now() - Duration::from_secs(1));
         }
-        self.ring.set(want.filter(|_| shows), alert.filter(|_| shows));
-        // the notice takes a click, any other ring leaves input with the app: its badge is made anew
-        let button = alert == Some(RingAlert::UpdateReady) && shows;
-        if let Some(badge) = self.ring.window.filter(|_| self.ring_button != button) {
+        self.ring.set_with_ai(
+            want.filter(|_| shows),
+            alert.filter(|_| shows),
+            ai.filter(|_| shows),
+        );
+        // a dot takes a click (the run acts on what it shows), and so does the ring of a restart
+        // on its way (the repeat click does nothing, and never reaches the caption under it); a
+        // busy ring leaves input with the app: its badge is made anew, and the ring goes on in the
+        // new one (a dot that goes fades out in it; its layer is cleared once faded, never left
+        // drawn without a badge)
+        let button = self.ring.takes_press(want.is_some_and(|w| w.restart_asked)) && shows;
+        let remade = self.ring.window.is_some() && self.ring_button != button;
+        if let Some(badge) = self.ring.window.filter(|_| remade) {
             let mut writer = CmdWriter::new(HOST);
             writer.window_close(badge);
             Hal::global().submit(&writer.buf());
@@ -1404,6 +1715,10 @@ impl Boot {
         let size = [self.geometry[2], self.geometry[3]];
         let caption = self.app_caption();
         let place = ring::Ring::place(size, caption);
+        // a badge that takes presses takes them on the dot alone: the caption around it stays the
+        // app's (a drag begun beside the dot moves the window); one that takes none sees the
+        // pointer over the whole ring for its tooltip
+        let input = if button { ring::Ring::dot_rect(place) } else { place };
         let mut writer = CmdWriter::new(HOST);
         match self.ring.window {
             Some(badge) if self.ring.done() || !shows => {
@@ -1426,26 +1741,74 @@ impl Boot {
             }
             Some(badge) => {
                 if self.ring.placed != place {
-                    writer.window_geom(badge, place);
+                    writer.window_geom(badge, input);
                     self.ring.placed = place;
                 }
             }
-            None if self.ring.wanted() => {
+            None if shows && (self.ring.wanted() || (remade && !self.ring.done())) => {
                 // the ring's place for the pointer's hover; its pixels are the window's badge layer
                 let badge = next_badge(&mut self.ring.slot);
-                writer.window_create(badge, window_kind::BADGE | window_style::BADGE_HOVER | if button { window_style::BADGE_PRESS } else { 0 }, window, place, false);
+                writer.window_create(badge, window_kind::BADGE | window_style::BADGE_HOVER | if button { window_style::BADGE_PRESS } else { 0 }, window, input, false);
                 self.ring.window = Some(badge);
                 self.ring.placed = place;
             }
-            None => return None,
+            None => {
+                // the badge went above with the ring's last frame in the window's badge layer
+                // (a dot that went while the run stopped showing rings): that frame goes too
+                if remade {
+                    if self.badges {
+                        badge_frame(&mut writer, &mut self.frame, self.dump.as_mut(), window, self.dpi, size, |_| {});
+                        Hal::global().submit(&writer.buf());
+                    }
+                    if std::mem::take(&mut self.ring.tip) {
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.text.unpin();
+                        }
+                    }
+                }
+                return None;
+            }
         }
         // the tooltip while the pointer rests on the ring
         let tip = match (self.ring.tip_shown(), self.renderer.as_mut()) {
             (true, Some(renderer)) => {
-                let run = renderer.text.shape(&self.ring.tip_text(), ring::TIP_FONT, 1.0e4, ring::TIP_H);
-                self.ring.tip_placed = ring::Ring::place_tip(place, run.width, size);
+                let text = match detail {
+                    Some(detail) => detail.to_string(),
+                    None => self.ring.tip_text(),
+                };
+                // Render leading `"✦ "` via the GPU mini-star inside `jit_tip_px`
+                // so the bundled text font never draws a missing-glyph box.
+                let (star_lead, mut body) = match text.strip_prefix("\u{2726} ") {
+                    Some(rest) => (true, rest.to_string()),
+                    None => (false, text.clone()),
+                };
+                let lead_w = if star_lead { ring::TIP_STAR_LEAD } else { 0.0 };
+                let max_text_w = ((size[0] - 8.0).max(40.0).min(ring::TIP_MAX_W)
+                    - 2.0 * ring::TIP_PAD
+                    - lead_w)
+                    .max(24.0);
+                let mut run = renderer.text.shape(&body, ring::TIP_FONT, 1.0e4, ring::TIP_H);
+                if run.width > max_text_w && body.chars().count() > 4 {
+                    // Trim cleanly to fit the plate width with an ellipsis.
+                    let chars: Vec<char> = body.chars().collect();
+                    let mut hi = chars.len() - 1;
+                    let mut lo = 1usize;
+                    while lo < hi {
+                        let mid = (lo + hi + 1) / 2;
+                        let candidate = format!("{}\u{2026}", chars[..mid].iter().collect::<String>().trim_end());
+                        let r = renderer.text.shape(&candidate, ring::TIP_FONT, 1.0e4, ring::TIP_H);
+                        if r.width <= max_text_w {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    body = format!("{}\u{2026}", chars[..lo].iter().collect::<String>().trim_end());
+                    run = renderer.text.shape(&body, ring::TIP_FONT, 1.0e4, ring::TIP_H);
+                }
+                self.ring.tip_placed = ring::Ring::place_tip(place, run.width + lead_w, size);
                 self.ring.tip = true;
-                Some(run)
+                Some((run, text, star_lead))
             }
             _ => {
                 if self.ring.tip {
@@ -1459,8 +1822,25 @@ impl Boot {
         };
         Hal::global().submit(&writer.buf());
         let now = Instant::now();
+        let dark = caption.map_or(self.environment.dark.unwrap_or(true), |c| c.dark);
+        if self.paced() {
+            // on the display's beats: a frame on a new beat when it shows something new, or one
+            // for the app's next frame as soon as the last showed (`badge_due`). The next beat is
+            // asked for while the ring moves (its head turns, it fades), while what it would show
+            // is not what it showed (a hover, a new look), and until its last frame showed (it
+            // may ride the app's frame)
+            let text = tip.as_ref().map(|(_, text, _)| text.clone());
+            if self.badge_due(self.ring.beat) {
+                self.ring.beat = self.beats;
+                self.ring.moving = self.present_ring(window, tip, dark);
+            }
+            let shows = self.ring_shows(text, dark).map(|(_, shown)| shown);
+            if self.ring.moving || self.unshown.is_some() || shows != self.ring.shown {
+                self.ask_beat();
+            }
+            return Some(self.ring.tip_due().map_or(REASK, |due| due.min(REASK)));
+        }
         if now >= self.ring.next_frame {
-            let dark = caption.map_or(self.environment.dark.unwrap_or(true), |c| c.dark);
             self.present_ring(window, tip, dark);
             self.ring.next_frame = now + ring::FRAME;
         }
@@ -1468,8 +1848,88 @@ impl Boot {
         Some(self.ring.tip_due().map_or(wait, |due| wait.min(due)))
     }
 
-    /// The pointer hovering the ring's badge (session 0 sees its moves over it and its leave;
-    /// a press, a scroll or a drag there is the app's): the tooltip's hover.
+    /// This run goes on from the start screen the run before it faded to (a restart the person
+    /// asked for): the galaxy is there from the first frame, no dust warps into it.
+    pub fn continues_start_screen(&mut self) {
+        self.continues = true;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.began -= field::WARP;
+        }
+    }
+
+    /// The start screen begins again in this run (it fades to it for a restart): the same picture
+    /// the next run goes on from (`continues_start_screen`), not this run's field of long ago.
+    pub fn start_screen_anew(&mut self) {
+        self.restart_begun = true;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.began = Instant::now() - field::WARP;
+            renderer.field.reset();
+        }
+    }
+
+    /// The start screen over the app's frames, at `opacity`, in the window's badge layer: the
+    /// restart begins (the app fades to it) or the new run's first frame came (the app fades in
+    /// from it). The layer is what every backend composes over a lent window, also over the last
+    /// frame of an app that no longer draws; the ring's badge gives way to it. `None`: the layer
+    /// ends. How soon its next frame is due while it shows.
+    pub fn veil(&mut self, opacity: Option<f32>) -> Option<Duration> {
+        let window = self.window?;
+        let Some(opacity) = opacity else {
+            if self.veil.take().is_some() {
+                let size = [self.geometry[2], self.geometry[3]];
+                let mut writer = CmdWriter::new(HOST);
+                badge_frame(&mut writer, &mut self.frame, self.dump.as_mut(), window, self.dpi, size, |_| {});
+                Hal::global().submit(&writer.buf());
+            }
+            return None;
+        };
+        if !self.badges() {
+            self.veil = None;
+            return None;
+        }
+        if let Some(badge) = self.ring.window.take() {
+            let mut writer = CmdWriter::new(HOST);
+            writer.window_close(badge);
+            Hal::global().submit(&writer.buf());
+            self.ring.hovered = None;
+            if std::mem::take(&mut self.ring.tip) {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.text.unpin();
+                }
+            }
+        }
+        self.veil = Some(opacity);
+        let now = Instant::now();
+        // paced: a fade on every beat of the display (`badge_due`)
+        let paced = self.paced();
+        let beat = !paced || self.badge_due(self.veil_beat);
+        if now >= self.veil_next && beat && self.renderer.as_ref().is_some_and(|r| r.active.is_some()) {
+            self.present_field();
+            self.veil_beat = self.beats;
+            // (a still start screen is the field at its own pace)
+            self.veil_next = match (opacity >= 1.0, paced) {
+                (true, _) => now + self.frame_period_ns_field(),
+                (false, true) => now,
+                (false, false) => now + VEIL_FRAME,
+            };
+        }
+        let wait = self.veil_next.saturating_duration_since(Instant::now());
+        if paced && (wait.is_zero() || self.unshown.is_some()) {
+            // (the beat wakes the run)
+            self.ask_beat();
+            return Some(if wait.is_zero() { REASK } else { wait.min(REASK) });
+        }
+        Some(wait)
+    }
+
+    /// Where the ring's badge is in the window (points), while there is one.
+    pub fn ring_place(&self) -> Option<[f32; 4]> {
+        self.ring.window.map(|_| self.ring.placed)
+    }
+
+    /// The pointer hovering the ring's badge (session 0 sees its moves over it and its leave; a
+    /// press there is the run's while a dot shows, else the app's, as a scroll or a drag): the
+    /// tooltip's hover.
     fn ring_pointer(&mut self, event: &HalEvent) {
         let rect = [0.0, 0.0, ring::SIDE, ring::SIDE];
         let placed = self.ring.placed;
@@ -1485,20 +1945,43 @@ impl Boot {
         self.ring.next_frame = Instant::now();
     }
 
-    /// One frame of the ring (one quad), and of its tooltip (a plate and its line) when it
-    /// shows, in `window`'s badge layer. `dark`: the caption under them is dark.
-    fn present_ring(&mut self, window: Id, tip: Option<Arc<text::Shaped>>, dark: bool) {
+    /// What a frame of the ring would show now (its look eased to now), with the tooltip's
+    /// line `tip`; `None`: no ring.
+    fn ring_shows(&mut self, tip: Option<String>, dark: bool) -> Option<(ring::Look, ring::Shown)> {
+        let badge = self.ring.window?;
+        let look = self.ring.look(self.environment.reduce_motion);
+        let shown = ring::Shown {
+            badge,
+            look: look.pixels(),
+            ring: self.ring.placed,
+            tip: tip.map(|text| (text, self.ring.tip_placed)),
+            dark,
+            dpi: self.dpi,
+            viewport: [self.geometry[2], self.geometry[3]],
+        };
+        Some((look, shown))
+    }
+
+    /// One frame of the ring (one quad), and of its tooltip (a plate and its line, with the
+    /// line's text) when it shows, in `window`'s badge layer. `dark`: the caption under them is
+    /// dark. A frame that would show what the badge's last one showed is not drawn: a still dot
+    /// (or a ring faded in all the way and hovered alike) presents the window once, not at the
+    /// ring's frame rate. True: it drew one.
+    fn present_ring(&mut self, window: Id, tip: Option<(Arc<text::Shaped>, String, bool)>, dark: bool) -> bool {
+        if self.device_lost {
+            return false;
+        }
         let reduce_motion = self.environment.reduce_motion;
         let dpi = self.dpi;
-        let look = self.ring.look(reduce_motion);
+        let Some((look, mut shown)) = self.ring_shows(tip.as_ref().map(|(_, text, _)| text.clone()), dark) else { return false };
         let tip_rect = self.ring.tip_placed;
         let ring_rect = self.ring.placed;
         let viewport = [self.geometry[2], self.geometry[3]];
-        let Some(renderer) = self.renderer.as_mut() else { return };
-        let Some(program) = renderer.active.as_ref() else { return };
+        let Some(renderer) = self.renderer.as_mut() else { return false };
+        let Some(program) = renderer.active.as_ref() else { return false };
         let ink = dark as u8 as f32;
         let band = &program.pipes[ERROR_BAND];
-        let quad = |rect: [f32; 4], accent: f32| {
+        let quad = |rect: [f32; 4], accent: f32, selected: f32| {
             let mut uniforms = Vec::new();
             band.uniforms.write(
                 &[(id!(viewport), &viewport), (id!(dpi), &[dpi]), (id!(reduce_motion), &[reduce_motion as u8 as f32])],
@@ -1509,7 +1992,7 @@ impl Boot {
                 &[
                     (id!(rect), &rect),
                     (id!(accent), &[accent]),
-                    (id!(selected), &[look.fill]),
+                    (id!(selected), &[selected]),
                     (id!(block), &[look.mode]),
                     (id!(pressed), &[look.opacity]),
                     (id!(action), &[look.spin]),
@@ -1524,22 +2007,32 @@ impl Boot {
         // the tooltip's line, its glyphs pinned (the HAL draws the layer again over app frames)
         let mut glyphs = Vec::new();
         let mut tip_ready = false;
-        if let Some(run) = &tip {
+        let mut tip_star_lead = false;
+        if let Some((run, _, star_lead)) = &tip {
+            tip_star_lead = *star_lead;
             renderer.text.begin_pinned();
             let mut requests = Vec::new();
             let color = if dark { [0.925, 0.902, 1.0, look.opacity] } else { [0.165, 0.149, 0.22, look.opacity] };
             let style = document::Line { role: document::Role::Hints, size: ring::TIP_FONT, height: ring::TIP_H, gap: 0.0, color, align: 0.0 };
             let baseline = (ring::TIP_H * 0.5 + ring::TIP_FONT * 0.36).round();
-            let position = [tip_rect[0] + ring::TIP_PAD, tip_rect[1] + baseline - renderer.text.ascender(ring::TIP_FONT)];
+            let lead_x = if *star_lead { ring::TIP_STAR_LEAD } else { 0.0 };
+            let position = [tip_rect[0] + ring::TIP_PAD + lead_x, tip_rect[1] + baseline - renderer.text.ascender(ring::TIP_FONT)];
             let line = TextLine { run: run.clone(), position, style, fixed: true };
             renderer.text.glyph_instances(program, &line, line.position[1], tip_rect, dpi, &mut requests, &mut glyphs);
             let mut writer = CmdWriter::new(HOST);
             tip_ready = renderer.text.finish_pinned(&mut writer, &requests);
             Hal::global().submit(&writer.buf());
         }
-        let (ring_uniforms, ring_data) = quad(ring_rect, RING);
+        // (the tooltip's line draws once its glyphs are in: that frame shows something new)
+        if !tip_ready {
+            shown.tip = None;
+        }
+        if self.ring.shown.as_ref() == Some(&shown) {
+            return false;
+        }
+        let (ring_uniforms, ring_data) = quad(ring_rect, RING, look.fill);
         let tip_draws = tip_ready.then(|| {
-            let (uniforms, data) = quad(tip_rect, TIP);
+            let (uniforms, data) = quad(tip_rect, TIP, tip_star_lead as u8 as f32);
             let mut glyph_uniforms = Vec::new();
             let sdf = makepad_font_core::raster::Settings::default().sdfer;
             program.pipes[GLYPH].uniforms.write(
@@ -1558,13 +2051,16 @@ impl Boot {
         let glyph = &program.pipes[GLYPH];
         let mut writer = CmdWriter::new(HOST);
         badge_frame(&mut writer, &mut self.frame, self.dump.as_mut(), window, dpi, viewport, |writer| {
-            band.draw(writer, &ring_data, &ring_uniforms, atlas, px(ring_rect));
+            band.draw(writer, renderer.instances.get(DrawSite::Ring), &ring_data, &ring_uniforms, &[atlas], px(ring_rect));
             if let Some((uniforms, data, glyph_uniforms)) = &tip_draws {
-                band.draw(writer, data, uniforms, atlas, px(tip_rect));
-                glyph.draw(writer, &glyphs, glyph_uniforms, atlas, px(tip_rect));
+                band.draw(writer, renderer.instances.get(DrawSite::Tooltip), data, uniforms, &[atlas], px(tip_rect));
+                glyph.draw(writer, renderer.instances.get(DrawSite::TooltipGlyphs), &glyphs, glyph_uniforms, &[atlas], px(tip_rect));
             }
         });
         Hal::global().submit(&writer.buf());
+        self.ring.shown = Some(shown);
+        self.unshown = Some(self.frame);
+        true
     }
 
     /// The layer has faded out (the ready lift): the run may take it away.
@@ -1574,51 +2070,72 @@ impl Boot {
             .is_some_and(|r| r.layer.on && r.layer.peek_done())
     }
 
-    /// The Ignition Field: the boot window, or the window layer over the running app.
+    /// The boot field: in the boot window, or over the running app (the window layer, the
+    /// start screen's veil).
     fn present_field(&mut self) {
-        let Some(window) = self.window else { return };
+        let Some(window) = self.window.filter(|_| !self.device_lost) else { return };
         let viewport = [self.geometry[2], self.geometry[3]];
         let dpi = self.dpi;
+        let pixels = makepad_hal::window_pixels(viewport.map(f64::from), dpi as f64).map(|n| n as f32);
         let reduce_motion = self.environment.reduce_motion;
         let caption = self.caption();
+        let app_caption = self.app_caption();
         let focus = self.focused as u8 as f32;
         let build_start_ns = makepad_hal::clock_ns();
         let renderer = self.renderer.as_mut().unwrap();
         let program = renderer.active.as_ref().unwrap();
         let mut writer = CmdWriter::new(HOST);
         let time = renderer.began.elapsed().as_secs_f32();
-        let layered = renderer.layer.on && program.layer.is_some();
-        let look = layered.then(|| renderer.layer.look(reduce_motion));
+        let veil = self.veil;
+        let layered = veil.is_none() && renderer.layer.on && program.layer.is_some();
+        let look = match veil {
+            Some(opacity) => Some(layer::Look::veil(opacity)),
+            None => layered.then(|| renderer.layer.look(reduce_motion)),
+        };
+        // over the app (its frame shows, blurred or sharp) the caption strip is the app's own,
+        // sharp: one caption through every crossfade, the one that takes the window's input (the
+        // layer leaves it with the app). Ours only over the boot field.
+        let app_strip = app_caption.filter(|c| c.height > 0.0 && layered && look.is_some_and(|l| l.blur));
+        let caption = match app_strip {
+            Some(_) => caption::Caption { height: 0.0, buttons: Vec::new(), ..caption },
+            None => caption,
+        };
+        // the window buttons only once the start screen covers the app's
+        let opaque = veil.is_none_or(|opacity| opacity >= 1.0);
         let region = [0.0, 0.0, viewport[0], viewport[1]];
         renderer.text.begin_layout();
         let frame = renderer.field.frame(
             &mut writer,
             &program.pipes[FIELD],
+            &program.pipes[STARS],
             &self.state,
             time,
             region,
             reduce_motion,
             false,
             look.map_or(-1.0, |l| l.resolve),
-            renderer.layer.on && !matches!(renderer.layer.want(), None | Some(LayerWant::Boot)),
+            dpi,
         );
-        let mut hint = program.label(layout::phase_key(self.state.phase));
+        let hint = program.label(layout::phase_key(self.state.phase));
+        let app = caption.title.as_deref().unwrap_or(&self.state.app);
         let mut status = None;
         if let Some(look) = look.filter(|l| l.progress >= 0.0) {
-            hint = format!("warming up · {} functions", field::group(renderer.layer.ahead));
-            status = Some(if look.resolve >= 0.0 { "ready" } else { "warming up" });
+            status = Some(if look.resolve >= 0.0 { "Ready".to_string() } else { format!("Warming up {app}") });
+        }
+        if layered && renderer.layer.want() == Some(LayerWant::Waiting) {
+            status = Some(format!("Updating {app}"));
+        }
+        if veil.is_some() && self.restart_begun {
+            status = Some(format!("Restarting {app}"));
         }
         renderer.field.hud(
             &mut renderer.text,
             &self.state,
             &hint,
-            status,
+            status.as_deref(),
             viewport,
-            frame.view,
-            frame.params[0],
             time,
             &caption,
-            self.offscreen,
             &mut renderer.layout,
         );
         renderer.text.end_layout();
@@ -1646,7 +2163,6 @@ impl Boot {
                 &mut glyphs,
             );
         }
-        renderer.field.prime(&mut renderer.text, dpi, &mut requests);
         let ready = renderer.text.finish_frame(&mut writer, &requests);
         if !ready {
             Hal::global().submit(&writer.buf());
@@ -1655,7 +2171,7 @@ impl Boot {
         let sdf = makepad_font_core::raster::Settings::default().sdfer;
         let field_layer = look.map_or([0.0; 4], |l| [1.0, l.galaxy, l.backdrop, l.progress]);
         let field_fault = [0.0, 0.0, caption.height, 0.0];
-        let common = |pipe: &gpu::Pipeline, out: &mut Vec<f32>| {
+        let common_stars = |pipe: &gpu::Pipeline, stars: &[f32; 4], out: &mut Vec<f32>| {
             pipe.uniforms.write(
                 &[
                     (id!(viewport), &viewport),
@@ -1666,6 +2182,7 @@ impl Boot {
                     (id!(view), &frame.view),
                     (id!(field_params), &frame.params),
                     (id!(field_fall), &frame.fall),
+                    (id!(field_stars), stars),
                     (id!(field_layer), &field_layer),
                     (id!(field_fault), &field_fault),
                     (id!(radius), &[sdf.radius]),
@@ -1674,19 +2191,41 @@ impl Boot {
                 out,
             );
         };
+        let common = |pipe: &gpu::Pipeline, out: &mut Vec<f32>| common_stars(pipe, &frame.stars, out);
         let mut field_uniforms = Vec::new();
         common(&program.pipes[FIELD], &mut field_uniforms);
+        // the stars past the frontier draw whole; the baked ones' records (the sparks) only what
+        // the bake lacks
+        let mut star_uniforms = Vec::new();
+        common_stars(&program.pipes[STARS], &[frame.stars[0], 0.0, 0.0, 0.0], &mut star_uniforms);
+        let mut spark_uniforms = Vec::new();
+        common_stars(&program.pipes[STARS], &[frame.stars[0], 1.0, 0.0, 0.0], &mut spark_uniforms);
+        let mut bake_uniforms = [Vec::new(), Vec::new()];
+        let bake = renderer.field.take_bake();
+        if let Some(bake) = &bake {
+            for (out, weight) in bake_uniforms.iter_mut().zip([1.0, -1.0]) {
+                program.pipes[BAKE].uniforms.write(
+                    &[
+                        (id!(viewport), &[bake.side as f32; 2]),
+                        (id!(dpi), &[dpi]),
+                        (id!(field_params), &frame.params),
+                        (id!(bake), &[bake.scale[0], bake.scale[1], weight, 0.0]),
+                    ],
+                    out,
+                );
+            }
+        }
         let mut glyph_uniforms = Vec::new();
         common(&program.pipes[GLYPH], &mut glyph_uniforms);
         // the caption's window buttons (the field's only cards)
         let mut buttons = Vec::new();
-        if let Some(ground) = caption.ground.filter(|_| caption.height > 0.0) {
+        if let Some(ground) = caption.ground.filter(|_| caption.height > 0.0 && opaque) {
             program.pipes[ERROR_BAND].instances.write(
                 &[(id!(rect), &[0.0, 0.0, viewport[0], caption.height]), (id!(accent), &[CAPTION_GROUND]), (id!(tint), &ground)],
                 &mut buttons,
             );
         }
-        for card in renderer.layout.cards.iter().filter(|c| c.accent == CAPTION_BUTTON) {
+        for card in renderer.layout.cards.iter().filter(|c| c.accent == CAPTION_BUTTON && opaque) {
             program.pipes[ERROR_BAND].instances.write(
                 &[
                     (id!(rect), &card.rect),
@@ -1704,8 +2243,8 @@ impl Boot {
         let mut band_uniforms = Vec::new();
         common(&program.pipes[ERROR_BAND], &mut band_uniforms);
         self.frame += 1;
-        let offscreen = if self.offscreen && !layered {
-            let size = [(viewport[0] * dpi) as u32, (viewport[1] * dpi) as u32];
+        let offscreen = if self.offscreen && !layered && veil.is_none() {
+            let size = [pixels[0] as u32, pixels[1] as u32];
             Some((self.dump.as_mut().unwrap().target(&mut writer, size), size))
         } else {
             None
@@ -1717,11 +2256,32 @@ impl Boot {
                 ..Default::default()
             },
         );
+        fill_lattice(&mut writer, program, &mut self.lattice, renderer.instances.get(DrawSite::Lattice));
+        // the stars past the bake's frontier, into its layers (on the stars' own records), before
+        // the frame shows them
+        if let Some(bake) = &bake {
+            let side = bake.side as f32;
+            let mut color = [Id::NONE; 4];
+            color[..2].copy_from_slice(&bake.layers);
+            writer.pass(Pass {
+                color,
+                load: [if bake.clear { pass_load::CLEAR } else { pass_load::LOAD }; 5],
+                clear: [[0.0; 4]; 4],
+                viewport: [0.0, 0.0, side, side],
+                dpi: 1.0,
+                ..Default::default()
+            });
+            let pipe = &program.pipes[BAKE];
+            let scissor = [0.0, 0.0, side, side];
+            for &(buffer, first, count) in &bake.runs {
+                pipe.draw_range(&mut writer, buffer, first, count, &bake_uniforms[0], &[], scissor);
+            }
+            pipe.draw(&mut writer, renderer.instances.get(DrawSite::BakePut), &bake.put_in, &bake_uniforms[0], &[], scissor);
+            pipe.draw(&mut writer, renderer.instances.get(DrawSite::BakeTake), &bake.take_out, &bake_uniforms[1], &[], scissor);
+        }
         // the blurred app: made again from a new app frame (the HAL copied the app's image into
         // APP at this frame's start): full -> half (a box), half -> quarter across, then down
         let layer_pipe = program.layer.map(|i| &program.pipes[i]);
-        // the draws borrow their instance and uniform memory until the submit below
-        let mut kept: Vec<Vec<f32>> = Vec::new();
         if let (Some(look), Some(pipe)) = (look, layer_pipe) {
             let layer = &mut renderer.layer;
             if look.blur && layer.blurred != Some(layer.app_frames) {
@@ -1729,10 +2289,10 @@ impl Boot {
                 let [w, h] = layer.size;
                 let half = [w.div_ceil(2).max(1), h.div_ceil(2).max(1)];
                 let quarter = [w.div_ceil(4).max(1), h.div_ceil(4).max(1)];
-                for (source, target, size, mode, dir) in [
-                    (layer::APP, layer::HALF, half, 0.0, [0.0, 0.0]),
-                    (layer::HALF, layer::QUARTER_X, quarter, 1.0, [2.0 / half[0] as f32, 0.0]),
-                    (layer::QUARTER_X, layer::QUARTER, quarter, 1.0, [0.0, 1.0 / quarter[1] as f32]),
+                for (site, source, target, size, mode, dir) in [
+                    (DrawSite::BlurHalf, layer::APP, layer::HALF, half, 0.0, [0.0, 0.0]),
+                    (DrawSite::BlurQuarterX, layer::HALF, layer::QUARTER_X, quarter, 1.0, [2.0 / half[0] as f32, 0.0]),
+                    (DrawSite::BlurQuarter, layer::QUARTER_X, layer::QUARTER, quarter, 1.0, [0.0, 1.0 / quarter[1] as f32]),
                 ] {
                     let size = [size[0] as f32, size[1] as f32];
                     let mut color = [Id::NONE; 4];
@@ -1758,9 +2318,7 @@ impl Boot {
                         ],
                         &mut data,
                     );
-                    pipe.draw(&mut writer, &data, &uniforms, layer.texture(source), [0.0, 0.0, size[0], size[1]]);
-                    kept.push(data);
-                    kept.push(uniforms);
+                    pipe.draw(&mut writer, renderer.instances.get(site), &data, &uniforms, &[layer.texture(source)], [0.0, 0.0, size[0], size[1]]);
                 }
             }
         }
@@ -1770,14 +2328,15 @@ impl Boot {
         }
         writer.pass(Pass {
             color,
-            load: [pass_load::CLEAR; 5],
+            // (a badge layer's frame draws over the app's)
+            load: [if veil.is_some() { pass_load::LOAD } else { pass_load::CLEAR }; 5],
             clear: [[0.0; 4]; 4],
-            viewport: [0.0, 0.0, viewport[0] * dpi, viewport[1] * dpi],
+            viewport: [0.0, 0.0, pixels[0], pixels[1]],
             dpi,
             ..Default::default()
         });
-        let scissor = [0.0, 0.0, viewport[0] * dpi, viewport[1] * dpi];
-        let mut app = |writer: &mut CmdWriter, texture: u32, opacity: f32, dim: f32| {
+        let scissor = [0.0, 0.0, pixels[0], pixels[1]];
+        let app = |writer: &mut CmdWriter, rows: &mut InstanceBuffer, texture: u32, opacity: f32, dim: f32, scissor: [f32; 4]| {
             if let Some(pipe) = layer_pipe.filter(|_| opacity > 0.0) {
                 let mut uniforms = Vec::new();
                 pipe.uniforms
@@ -1791,41 +2350,54 @@ impl Boot {
                     ],
                     &mut data,
                 );
-                pipe.draw(writer, &data, &uniforms, renderer.layer.texture(texture), scissor);
-                kept.push(data);
-                kept.push(uniforms);
+                pipe.draw(writer, rows, &data, &uniforms, &[renderer.layer.texture(texture)], scissor);
             }
         };
         if look.is_some_and(|l| l.blur) {
-            app(&mut writer, layer::QUARTER, 1.0, layer::BLUR_DIM);
+            app(&mut writer, renderer.instances.get(DrawSite::BlurredApp), layer::QUARTER, 1.0, layer::BLUR_DIM, scissor);
         }
         if fade > 0.0 || look.is_some_and(|l| l.backdrop > 0.0) {
             program.pipes[FIELD].draw_buffer(
                 &mut writer,
-                field::INSTANCES,
+                frame.instances,
                 frame.count,
                 &field_uniforms,
+                &match frame.shown {
+                    Some([a, b]) => [LATTICE_TEXTURE, a, b],
+                    None => [LATTICE_TEXTURE; 3],
+                },
                 scissor,
             );
+            for (buffer, first, count) in frame.live {
+                program.pipes[STARS].draw_range(&mut writer, buffer, first, count, &star_uniforms, &[], scissor);
+            }
+            program.pipes[STARS].draw_buffer(&mut writer, frame.sparks.0, frame.sparks.1, &spark_uniforms, &[], scissor);
         }
         if !buttons.is_empty() {
             program.pipes[ERROR_BAND].draw(
                 &mut writer,
+                renderer.instances.get(DrawSite::FieldButtons),
                 &buttons,
                 &band_uniforms,
-                renderer.text.atlas(),
+                &[renderer.text.atlas()],
                 scissor,
             );
         }
         program.pipes[GLYPH].draw(
             &mut writer,
+            renderer.instances.get(DrawSite::FieldGlyphs),
             &glyphs,
             &glyph_uniforms,
-            renderer.text.atlas(),
+            &[renderer.text.atlas()],
             scissor,
         );
+        if let Some(strip) = app_strip {
+            let top = (strip.top * dpi).round().clamp(0.0, pixels[1]);
+            let bottom = ((strip.top + strip.height) * dpi).round().clamp(top, pixels[1]);
+            app(&mut writer, renderer.instances.get(DrawSite::CaptionApp), layer::APP, 1.0, 0.0, [0.0, top, pixels[0], bottom - top]);
+        }
         if let Some(look) = look {
-            app(&mut writer, layer::APP, look.sharp, 0.0);
+            app(&mut writer, renderer.instances.get(DrawSite::SharpApp), layer::APP, look.sharp, 0.0, scissor);
         }
         writer.frame_set_build_end(makepad_hal::clock_ns());
         let snapshot = self.dump.as_mut().and_then(|d| d.due());
@@ -1838,6 +2410,7 @@ impl Boot {
             writer.frame_end(
                 window,
                 target::WINDOW
+                    | if veil.is_some() { target::BADGES } else { 0 }
                     | if snapshot.is_some() {
                         target::SNAPSHOT
                     } else {
@@ -1847,20 +2420,31 @@ impl Boot {
             if let Some(req) = snapshot {
                 writer.snapshot(window, req);
             }
+            // (the start screen over the app is a badge frame: it may ride the app's frame)
+            if veil.is_some() {
+                self.unshown = Some(self.frame);
+            }
         }
         Hal::global().submit(&writer.buf());
-        drop(kept);
         if self.gpu && self.frame % 60 == 0 {
             let stats = Hal::global().with_world(|w| {
                 w.session(HOST)
                     .map(|s| (s.stats.gpu_frames, s.stats.gpu_ns_total, s.stats.gpu_ns_max))
             });
             if let Some((frames, total, max)) = stats.filter(|s| s.0 > 0) {
+                let (last_frames, last_total) = std::mem::replace(&mut self.gpu_last, (frames, total));
+                let recent = total.saturating_sub(last_total) as f64 / frames.saturating_sub(last_frames).max(1) as f64 / 1e3;
+                let (stars, cpu_mean, cpu_max) = renderer.field.take_cpu();
                 eprintln!(
-                    "makepad-run: boot window gpu: {} frames, mean {:.0} us, max {:.0} us",
+                    "relax: boot window gpu: {} frames, mean {:.0} us (the last {}: {:.0} us), max {:.0} us; {} stars, the field's cpu per frame {:.0} us (max {:.0} us)",
                     frames,
                     total as f64 / frames as f64 / 1e3,
-                    max as f64 / 1e3
+                    frames.saturating_sub(last_frames),
+                    recent,
+                    max as f64 / 1e3,
+                    stars,
+                    cpu_mean,
+                    cpu_max
                 );
             }
         }
@@ -1869,6 +2453,52 @@ impl Boot {
         renderer.presented_revision = renderer.layout_revision;
         renderer.presented_scroll = renderer.scroll;
     }
+}
+
+/// The value noise's lattice (`lattice_uv` in boot.splash, which derives its size from where the
+/// noise is read): `hash21` of each integer point from -32 to 31, so a shader's value noise is one
+/// bilinear tap.
+const LATTICE_TEXTURE: Id = Id::new(24, 1);
+const LATTICE_SIZE: u32 = 64;
+
+/// Fill the noise lattice with `program`'s `ignition_lattice` (on the GPU that samples it, with
+/// its own `hash21`), when no frame of this program on this device has.
+fn fill_lattice(writer: &mut CmdWriter, program: &Program, filled: &mut Option<Id>, rows: &mut InstanceBuffer) {
+    let pipe = &program.pipes[LATTICE];
+    if *filled == Some(pipe.id) {
+        return;
+    }
+    *filled = Some(pipe.id);
+    let side = LATTICE_SIZE as f32;
+    let mut color = [Id::NONE; 4];
+    color[0] = LATTICE_TEXTURE;
+    writer.pass(Pass {
+        color,
+        load: [pass_load::CLEAR; 5],
+        clear: [[0.0; 4]; 4],
+        viewport: [0.0, 0.0, side, side],
+        dpi: 1.0,
+        ..Default::default()
+    });
+    let mut uniforms = Vec::new();
+    pipe.uniforms.write(&[(id!(viewport), &[side, side])], &mut uniforms);
+    let mut data = Vec::new();
+    pipe.instances.write(&[(id!(rect), &[0.0, 0.0, side, side])], &mut data);
+    pipe.draw(writer, rows, &data, &uniforms, &[], [0.0, 0.0, side, side]);
+}
+
+/// The unit quad every pipeline draws its instances on: its vertices and indices.
+fn quad() -> (Vec<u8>, Vec<u8>) {
+    let vertices = [0.0_f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let indices = [0_u32, 1, 2, 0, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+    (vertices, indices)
+}
+
+/// The quad's contents, into its buffers (made at `Boot::new`, again on a new device).
+fn upload_quad(writer: &mut CmdWriter) {
+    let (vertices, indices) = quad();
+    writer.buffer_update(gpu::VERTICES, 0, &vertices);
+    writer.buffer_update(gpu::INDICES, 0, &indices);
 }
 
 /// The window layer's textures: made at `size` (window pixels), or destroyed (`None`).
@@ -1927,7 +2557,8 @@ const TIP: f32 = 6.0;
 fn badge_frame(writer: &mut CmdWriter, frame: &mut u64, dump: Option<&mut dump::Dump>, window: Id, dpi: f32, size: [f32; 2], draw: impl FnOnce(&mut CmdWriter)) {
     *frame += 1;
     writer.frame_begin(*frame, FrameMeta { build_start_ns: makepad_hal::clock_ns(), ..Default::default() });
-    writer.pass(Pass { color: [Id::NONE; 4], load: [pass_load::LOAD; 5], viewport: [0.0, 0.0, size[0] * dpi, size[1] * dpi], dpi, ..Default::default() });
+    let pixels = makepad_hal::window_pixels(size.map(f64::from), dpi as f64).map(|n| n as f32);
+    writer.pass(Pass { color: [Id::NONE; 4], load: [pass_load::LOAD; 5], viewport: [0.0, 0.0, pixels[0], pixels[1]], dpi, ..Default::default() });
     draw(writer);
     writer.frame_set_build_end(makepad_hal::clock_ns());
     let snapshot = dump.and_then(|d| d.due());
@@ -1935,6 +2566,21 @@ fn badge_frame(writer: &mut CmdWriter, frame: &mut u64, dump: Option<&mut dump::
     if let Some(req) = snapshot {
         writer.snapshot(window, req);
     }
+}
+
+/// The start screen's frames while it fades over the app (`Boot::veil`), off a display's
+/// beats.
+const VEIL_FRAME: Duration = Duration::from_nanos(16_666_667);
+
+/// A display beat asked for and not come for this long is asked for again (`Boot::ask_beat`),
+/// as the app asks again.
+const REASK: Duration = Duration::from_millis(500);
+
+/// What a frame of the window draws (`Boot::presents`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Presents {
+    Field,
+    View,
 }
 
 /// A badge id of `slot` (one slot per badge, made on first use), a new generation each time.

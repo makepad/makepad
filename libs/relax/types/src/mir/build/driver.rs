@@ -1,9 +1,9 @@
-//! The MIR-building harness behind `MAKEPAD_RUN_MIR_BUILD_ALL=1 makepad check <pkg>`: build the MIR of every body
+//! The MIR-building harness behind `RELAX_MIR_BUILD_ALL=1 makepad check <pkg>`: build the MIR of every body
 //! owner (fns, consts, statics, anonymous consts, closures and async blocks), run `mir::validate` on each result
 //! and print a per-reason histogram of the bodies that could not be built or do not validate.
 //!
-//! `MAKEPAD_RUN_MIR_BUILD_ALL=std` includes the standard library crates, `MAKEPAD_RUN_MIR_BUILD_ONLY=<substr>`
-//! restricts the owners to those whose path contains the substring, and `MAKEPAD_RUN_MIR_BUILD_DUMP=<substr>`
+//! `RELAX_MIR_BUILD_ALL=std` includes the standard library crates, `RELAX_MIR_BUILD_ONLY=<substr>`
+//! restricts the owners to those whose path contains the substring, and `RELAX_MIR_BUILD_DUMP=<substr>`
 //! prints the pretty MIR (`mir::pretty`) of each built body whose path contains the substring.
 use super::{build_mir, BuildCx, BuildRoot, UnsupportedReason};
 use crate::ast::{ExprId, ExprKind, ItemKind as ExprKindItem};
@@ -51,7 +51,7 @@ pub struct BuildProvider<'a> {
 }
 impl crate::mir::transform::qualifs::ConstQualifsProvider for BuildProvider<'_> {
     fn mir_const_qualif(&self, def: crate::program::DefId) -> Result<crate::mir::transform::qualifs::ConstQualifs, crate::mir::transform::qualifs::Blocked> {
-        use crate::mir::transform::qualifs::Blocked;
+        use crate::mir::transform::qualifs::{in_any_value_of_ty_in_env, Blocked, ConstQualifs};
         if let Some(r) = self.memo.borrow().get(&def) {
             return r.clone();
         }
@@ -74,15 +74,36 @@ impl crate::mir::transform::qualifs::ConstQualifsProvider for BuildProvider<'_> 
                     (CheckedBody { owner: root, kind }, root)
                 }
             };
-            let typeck_body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tcx.typeck(self.prog, typeck_root))).map_err(|_| Blocked("typeck panicked"))?;
-            if !typeck_body.errors.is_empty() {
-                return Err(Blocked("typeck errors"));
-            }
+            let typeck_body = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tcx.typeck(self.prog, typeck_root))) {
+                Ok(body) => body,
+                // A cancellation (a preemption, a module the lazy selection skipped) is the build's to retry, not
+                // this constant's failure: it goes on unwinding, and the in-progress mark goes with it.
+                Err(p) if crate::preempt::is_cancelled(&*p) => {
+                    self.memo.borrow_mut().remove(&def);
+                    std::panic::resume_unwind(p)
+                }
+                Err(_) => return Err(Blocked("typeck panicked")),
+            };
             let env = TypingEnv {
                 limit: RecursionLimit::for_item(self.prog, typeck_body.def),
                 param_env: typeck_body.param_env.unwrap_or_default(),
                 mode: TypingMode::borrowck(self.tcx, self.prog, typeck_body.def),
             };
+            if !typeck_body.errors.is_empty() {
+                // rustc's construct_error makes a divergent body. mir_const_qualif then uses the
+                // declared type's worst-case qualifs. Fixing the initializer can only allow more
+                // promotions, so a reader already checked Clean stays valid for that type.
+                let ty = match owner.kind {
+                    BodyKind::InlineConst(e) => typeck_body.inline_const_types.get(&e.0).copied(),
+                    _ => self.tcx.const_ty(self.prog, def),
+                }.ok_or(Blocked("typeck errors"))?;
+                if self.tcx.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ERROR) {
+                    return Ok(ConstQualifs { tainted_by_errors: true, ..Default::default() });
+                }
+                let features = self.prog.crates[self.prog.def(def).krate as usize].features(self.prog);
+                let const_drops = features.has("const_destruct") || features.has("const_precise_live_drops");
+                return Ok(in_any_value_of_ty_in_env(self.prog, self.tcx, env, ty, const_drops, true));
+            }
             let state = EvalState::new();
             let eval = EvalCx::new(self.prog, self.tcx, env, &state);
             let root = BuildRoot::new(BuildCx { prog: self.prog, tcx: self.tcx, env, eval: &eval }, &typeck_body).map_err(|_| Blocked("no scope tree"))?;
@@ -119,8 +140,8 @@ fn reason_key(reason: &UnsupportedReason) -> String {
 /// Build and validate every body. Returns the number of bodies that panicked or did not validate (the gate);
 /// unbuilt bodies are counted per reason and are not failures.
 pub fn build_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
-    let only = std::env::var("MAKEPAD_RUN_MIR_BUILD_ONLY").ok();
-    let dump: Vec<String> = std::env::var("MAKEPAD_RUN_MIR_BUILD_DUMP").map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_default();
+    let only = std::env::var("RELAX_MIR_BUILD_ONLY").ok();
+    let dump: Vec<String> = std::env::var("RELAX_MIR_BUILD_DUMP").map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_default();
     let std_crates: Vec<u32> = ["core", "alloc", "std"].iter().filter_map(|n| prog.crates.iter().position(|c| prog.syms.str(c.name) == *n).map(|i| i as u32)).collect();
     let (mut owners, mut typeck_fail, mut built, mut validate_fail, mut panics) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut unbuilt = Histogram::default();
@@ -130,9 +151,9 @@ pub fn build_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
     let mut const_errors = Histogram::default();
     let (mut promoted_ok, mut promoted_invalid, mut n_promoted) = (0usize, 0usize, 0usize);
     let provider = BuildProvider { prog, tcx, memo: Default::default() };
-    let passes = std::env::var_os("MAKEPAD_RUN_MIR_BUILD_NO_PASSES").is_none();
+    let passes = std::env::var_os("RELAX_MIR_BUILD_NO_PASSES").is_none();
     let mut by_kind: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
-    let t0 = relax_backend::cpu_ns();
+    let t0 = relax_session::clock::cpu_ns();
     for owner in body::owners(prog) {
         let d = prog.def(owner.owner);
         if !with_std && std_crates.contains(&d.krate) {
@@ -239,21 +260,21 @@ pub fn build_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
         }
     }
     eprintln!(
-        "makepad-run mir-build: {owners} owners ({typeck_fail} failed typeck), {built} bodies built, {validate_fail} failed validation, {panics} panicked, {} not built; cpu {:.1} ms",
+        "relax mir-build: {owners} owners ({typeck_fail} failed typeck), {built} bodies built, {validate_fail} failed validation, {panics} panicked, {} not built; cpu {:.1} ms",
         unbuilt.counts.values().sum::<usize>(),
-        (relax_backend::cpu_ns() - t0) as f64 / 1e6
+        (relax_session::clock::cpu_ns() - t0) as f64 / 1e6
     );
     if passes {
-        eprintln!("makepad-run mir-build: mir_promoted: {promoted_ok} bodies ok ({promoted_invalid} invalid afterwards), {n_promoted} promoted bodies, {} blocked, {} const-check errors", blocked.counts.values().sum::<usize>(), const_errors.counts.values().sum::<usize>());
+        eprintln!("relax mir-build: mir_promoted: {promoted_ok} bodies ok ({promoted_invalid} invalid afterwards), {n_promoted} promoted bodies, {} blocked, {} const-check errors", blocked.counts.values().sum::<usize>(), const_errors.counts.values().sum::<usize>());
     }
     for (kind, (all, ok)) in &by_kind {
-        eprintln!("makepad-run mir-build: {kind:>12}: {ok}/{all} built");
+        eprintln!("relax mir-build: {kind:>12}: {ok}/{all} built");
     }
     for (title, h) in [("not built", &unbuilt), ("INVALID", &invalid), ("PANIC", &panicked), ("BLOCKED", &blocked), ("CONST ERROR", &const_errors)] {
         let mut rows: Vec<_> = h.counts.iter().collect();
-        rows.sort_by(|a, b| b.1.cmp(a.1));
+        rows.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         for (reason, n) in rows {
-            eprintln!("makepad-run mir-build: {title} {n:>6}  {reason}   e.g. {}", h.example.get(reason).map_or("", |s| s.as_str()));
+            eprintln!("relax mir-build: {title} {n:>6}  {reason}   e.g. {}", h.example.get(reason).map_or("", |s| s.as_str()));
         }
     }
     validate_fail + panics

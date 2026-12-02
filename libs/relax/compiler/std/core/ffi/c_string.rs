@@ -22,6 +22,18 @@ pub struct CString {
 pub struct NulError(usize, Vec<u8>);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FromVecWithNulError {
+    error_kind: FromVecWithNulErrorKind,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum FromVecWithNulErrorKind {
+    InteriorNul(usize),
+    NotNulTerminated,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct IntoStringError {
     inner: CString,
     error: crate::str::Utf8Error,
@@ -44,6 +56,25 @@ impl CString {
     pub unsafe fn from_vec_unchecked(mut v: Vec<u8>) -> CString {
         v.reserve_exact(1);
         v.push(0);
+        CString { inner: v.into_boxed_slice() }
+    }
+
+    pub fn from_vec_with_nul(v: Vec<u8>) -> Result<CString, FromVecWithNulError> {
+        let mut i = 0;
+        while i < v.len() {
+            if v[i] == 0 {
+                if i + 1 == v.len() {
+                    return Ok(unsafe { CString::from_vec_with_nul_unchecked(v) });
+                }
+                return Err(FromVecWithNulError { error_kind: FromVecWithNulErrorKind::InteriorNul(i), bytes: v });
+            }
+            i += 1;
+        }
+        Err(FromVecWithNulError { error_kind: FromVecWithNulErrorKind::NotNulTerminated, bytes: v })
+    }
+
+    /// # Safety: `v` ends with one nul byte and has no interior nul.
+    pub unsafe fn from_vec_with_nul_unchecked(v: Vec<u8>) -> CString {
         CString { inner: v.into_boxed_slice() }
     }
 
@@ -159,6 +190,24 @@ impl crate::borrow::ToOwned for CStr {
     }
 }
 
+impl<'a> From<&'a CStr> for crate::borrow::Cow<'a, CStr> {
+    fn from(s: &'a CStr) -> crate::borrow::Cow<'a, CStr> {
+        crate::borrow::Cow::Borrowed(s)
+    }
+}
+
+impl<'a> From<CString> for crate::borrow::Cow<'a, CStr> {
+    fn from(s: CString) -> crate::borrow::Cow<'a, CStr> {
+        crate::borrow::Cow::Owned(s)
+    }
+}
+
+impl<'a> From<&'a CString> for crate::borrow::Cow<'a, CStr> {
+    fn from(s: &'a CString) -> crate::borrow::Cow<'a, CStr> {
+        crate::borrow::Cow::Borrowed(s.as_c_str())
+    }
+}
+
 impl NulError {
     pub fn nul_position(&self) -> usize {
         self.0
@@ -175,6 +224,26 @@ impl fmt::Display for NulError {
 }
 
 impl crate::error::Error for NulError {}
+
+impl FromVecWithNulError {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl fmt::Display for FromVecWithNulError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.error_kind {
+            FromVecWithNulErrorKind::InteriorNul(position) => write!(f, "data provided contains an interior nul byte at pos {}", position),
+            FromVecWithNulErrorKind::NotNulTerminated => f.write_str("data provided is not nul terminated"),
+        }
+    }
+}
+
+impl crate::error::Error for FromVecWithNulError {}
 
 impl IntoStringError {
     pub fn into_cstring(self) -> CString {
@@ -199,8 +268,23 @@ impl From<&CStr> for Box<CStr> {
     }
 }
 
+impl Clone for Box<CStr> {
+    fn clone(&self) -> Self {
+        (**self).into()
+    }
+}
+
 impl From<CString> for Box<CStr> {
     fn from(s: CString) -> Box<CStr> {
         s.into_boxed_c_str()
+    }
+}
+
+impl CStr {
+    /// rustc 1.20.0 (into_boxed_c_str): converts a boxed C string into a CString without copying it.
+    #[must_use = "`self` will be dropped if the result is not used"]
+    pub fn into_c_string(self: Box<Self>) -> CString {
+        let raw = Box::into_raw(self) as *mut [u8];
+        CString { inner: unsafe { Box::from_raw(raw) } }
     }
 }

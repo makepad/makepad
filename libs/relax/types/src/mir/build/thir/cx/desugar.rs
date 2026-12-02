@@ -33,7 +33,7 @@ impl Cx<'_> {
         self.mk_at(e, span, ExprKind::NonHirLiteral { lit, user_ty: None }, self.bool_ty())
     }
 
-    /// `ty` with its projections normalized (the result type of a trait method).
+    /// `ty` with its projections normalized (a field type).
     fn normalize(&self, ty: TyId) -> TyId {
         self.tcx().try_normalize_erasing_regions(self.prog(), self.root.cx.env, ty).unwrap_or(ty)
     }
@@ -42,7 +42,9 @@ impl Cx<'_> {
     fn method_output(&self, def: DefId, args: &[TyId], span: Span) -> BuildResult<TyId> {
         let tcx = self.tcx();
         let Some(sig) = tcx.fn_sig(self.prog(), def) else { return self.unresolved(span, "method signature") };
-        Ok(tcx.tys.erase_regions(self.normalize(tcx.tys.subst(sig.ret, args))))
+        // (the signature's late-bound regions are erased first: the normalizer takes no escaping bound vars)
+        let ret = tcx.tys.subst(sig.ret, args);
+        Ok(tcx.try_normalize_erasing_late_bound_regions(self.prog(), self.root.cx.env, ret).unwrap_or_else(|_| tcx.tys.erase_regions(ret)))
     }
 
     /// The index of an enum's variant that is the lang item `item`.
@@ -67,7 +69,7 @@ impl Cx<'_> {
         let iteration = self.synthetic_scope(e, Synthetic::Iteration, ScopeData::Node, span)?;
         let iteration_blocks = self.synthetic_scope(e, Synthetic::Iteration, ScopeData::Destruction, span)?;
         let unit = self.unit_ty();
-        self.breakables.push(Breakable { label: row.label, scope: loop_scope, is_block: false });
+        self.breakables.push(Breakable { label: row.label.get(), scope: loop_scope, is_block: false });
         let built = (|| -> BuildResult<ExprId> {
             let if_then_scope = match self.scope_of(Node::Block(row.body.0), ScopeData::IfThenRescope).or_else(|| self.scope_of(Node::Block(row.body.0), ScopeData::IfThen)) {
                 Some(scope) => scope,
@@ -157,7 +159,7 @@ impl Cx<'_> {
         let next_call = self.scope_wrap(e, next_scope, next_call);
 
         // `None => break`, `Some(<pat>) => <body>`
-        self.breakables.push(Breakable { label: row.label, scope: iteration, is_block: false });
+        self.breakables.push(Breakable { label: row.label.get(), scope: iteration, is_block: false });
         let arms = (|| -> BuildResult<Vec<crate::mir::build::thir::ArmId>> {
             let none_idx = self.lang_variant(DefId(0), LangItem::OptionNone, span)?;
             let some_idx = self.lang_variant(DefId(0), LangItem::OptionSome, span)?;
@@ -244,11 +246,47 @@ impl Cx<'_> {
         let from_call = self.push(self.mk(e, ExprKind::Call { ty: from_ty, fun: from_fun, args: Box::new([residual]), from_hir_call: true, fn_span: span }, from_ret));
         let from_scope = self.synthetic_scope(e, Synthetic::TryFromResidual, ScopeData::Node, span)?;
         let from_call = self.scope_wrap(e, from_scope, from_call);
-        let ret = self.push(self.mk(e, ExprKind::Return { value: Some(from_call) }, never));
+        // (`break` to the innermost `try` block, or `return`)
+        let exit = match self.breakables.iter().rev().find(|b| b.is_block && b.label.is_none()) {
+            Some(t) => ExprKind::Break { label: t.scope, value: Some(from_call) },
+            None => ExprKind::Return { value: Some(from_call) },
+        };
+        let ret = self.push(self.mk(e, exit, never));
         let ret_any = self.push(self.mk(e, ExprKind::NeverToAny { source: ret }, expr_ty));
         let break_arm = self.thir.alloc_arm(Arm { pattern: Box::new(break_pat), guard: None, body: ret_any, node: e.0, scope, span });
 
         Ok(self.mk(e, ExprKind::Match { scrutinee, arms: Box::new([break_arm, continue_arm]), match_source: MatchSource::TryDesugar }, expr_ty))
+    }
+
+    // ---------------------------------------------------------------- try blocks
+
+    /// `try { stmts; tail }` (rustc_ast_lowering lower_expr_try_block): the block, which the `?`s
+    /// inside break out of (try_expr), with `Try::from_output(tail)` as its tail
+    /// (`from_output(())` without one).
+    pub(super) fn try_block_expr(&mut self, e: ast::ExprId, b: ast::BlockId, expr_ty: TyId) -> BuildResult<Expr> {
+        let (tb, tcx) = (self.tb(), self.tcx());
+        let span = self.espan(e);
+        let Some(&(from_def, from_args, _)) = tb.try_branch.get(&e.0) else { return self.unresolved(span, "`try` block facts") };
+        let scope = self.node_scope(Node::Block(b.0), span)?;
+        self.breakables.push(Breakable { label: None, scope, is_block: true });
+        let block = self.mirror_block_with(b, BlockSafety::Safe, true);
+        self.breakables.pop();
+        let block = block?;
+        let tail = match self.thir.blocks[block.0 as usize].expr {
+            Some(t) => t,
+            None => {
+                let hi = self.ast().block(b).hi;
+                let end = self.span(hi.saturating_sub(1), hi);
+                self.push(self.mk_at(e, end, ExprKind::Tuple { fields: Box::new([]) }, self.unit_ty()))
+            }
+        };
+        let from_ty = self.fn_def_ty(from_def, tcx.tys.list(from_args));
+        let fun = self.push(self.mk(e, ExprKind::ZstLiteral { user_ty: None }, from_ty));
+        let call = self.push(self.mk(e, ExprKind::Call { ty: from_ty, fun, args: Box::new([tail]), from_hir_call: true, fn_span: span }, expr_ty));
+        let call_scope = self.synthetic_scope(e, Synthetic::TryFromOutput, ScopeData::Node, span)?;
+        let call = self.scope_wrap(e, call_scope, call);
+        self.thir.blocks[block.0 as usize].expr = Some(call);
+        Ok(self.mk(e, ExprKind::Block { block }, expr_ty))
     }
 
     // ---------------------------------------------------------------- destructuring assignment
@@ -266,13 +304,18 @@ impl Cx<'_> {
         let mut leaves = Vec::new();
         let pattern = self.assignee_pat(lhs, rhs_ty, remainder_scope, &mut leaves)?;
         let mut stmts = vec![self.thir.alloc_stmt(Stmt {
-            kind: StmtKind::Let { remainder_scope, init_scope, pattern: Box::new(pattern), initializer: Some(initializer), else_block: None, node: e.0, span },
+            kind: StmtKind::Let { remainder_scope, init_scope, pattern: Box::new(pattern), initializer: Some(initializer), else_block: None, node: e.0, span, super_: false },
         })];
         for (leaf, var, ty) in leaves {
             let leaf_span = self.espan(leaf);
             let scope = self.synthetic_scope(leaf, Synthetic::Assignment, ScopeData::Node, leaf_span)?;
             let target = self.mirror_expr(leaf)?;
-            let value = self.push(self.mk_at(leaf, leaf_span, ExprKind::VarRef { id: var }, ty));
+            // `a = lhs0` coerces `lhs0` to the assignee's type (typeck's ASSIGN_VALUE_KEY entry)
+            let mut value = self.mk_at(leaf, leaf_span, ExprKind::VarRef { id: var }, ty);
+            for adjustment in self.value_adjustments_at(leaf.0 | crate::typeck::ASSIGN_VALUE_KEY, ty) {
+                value = self.apply_adjustment(leaf, value, adjustment, false)?;
+            }
+            let value = self.push(value);
             let assign = self.push(self.mk_at(leaf, leaf_span, ExprKind::Assign { lhs: target, rhs: value }, unit));
             stmts.push(self.thir.alloc_stmt(Stmt { kind: StmtKind::Expr { scope, expr: assign } }));
         }
@@ -293,6 +336,11 @@ impl Cx<'_> {
         let span = self.espan(a);
         let node = |kind| Pat { ty, span, extra: None, kind };
         match ast.expr(a).kind {
+            // `(..)`: the empty tuple pattern with a rest, not an assignment to `..`
+            A::Paren(x) if self.is_rest_assignee(x) => match *tcx.tys.kind(ty) {
+                TyKind::Tuple(_) => Ok(node(PatKind::Leaf { subpatterns: Vec::new() })),
+                _ => self.unresolved(span, "tuple assignee of a non-tuple type"),
+            },
             A::Paren(x) => self.assignee_pat(x, ty, scope, leaves),
             A::Underscore => Ok(node(PatKind::Wild)),
             A::Tuple(elems) => {
@@ -380,7 +428,7 @@ impl Cx<'_> {
                 let TyKind::Adt(adt, gargs, _) = *tcx.tys.kind(ty) else { return self.unresolved(span, "struct assignee of a non-ADT type") };
                 let variant = if prog.def(d).kind == DefKind::Variant { prog.def(d).sub } else { 0 };
                 let mut subpatterns = Vec::new();
-                for f in ast.list(ast.row(row).fields) {
+                for f in ast.list(ast.row(row).fields()) {
                     let Some(fi) = self.field_index(adt, variant, f.name) else { return self.unresolved(span, "unknown field in a struct assignee") };
                     let ft = self.field_type(adt, variant, fi, gargs);
                     let pattern = self.assignee_pat(f.expr, ft, scope, leaves)?;
@@ -530,10 +578,16 @@ impl Cx<'_> {
     pub(super) fn mac_expr(&mut self, e: ast::ExprId, m: ast::MacCall, expr_ty: TyId) -> BuildResult<Expr> {
         let (ast, file) = (self.ast(), self.file());
         let span = self.espan(e);
-        let name = ast.segs(m.path.segs).last().map(|s| file.text(s.name)).unwrap_or("");
+        let name = ast.segs(m.path.segs).last().map(|s| file.seg_text(*s)).unwrap_or("");
         if name == "cfg" {
-            // MIR building does not prune on the value (borrowck sees both branches)
-            return Ok(self.lit_bool(e, false, span));
+            // rustc_builtin_macros cfg.rs expand_cfg: the literal the crate's cfg gives. Const
+            // evaluation runs this body (array lengths, `const _: () = assert!(cfg!(..))`); MIR
+            // building keeps both arms of an `if` on it, so borrowck still sees both.
+            let prog = self.prog();
+            let file = self.tb().file;
+            let cfg = &prog.crates[prog.file_crate[file as usize] as usize].cfg;
+            let on = crate::cfg::eval_tokens(prog.src(file), m.toks.lo as usize, m.toks.hi as usize, cfg);
+            return Ok(self.lit_bool(e, on, span));
         }
         if m.args == ast::NO_MAC_ARGS {
             return self.unresolved(span, "macro without parsed arguments");
@@ -545,7 +599,7 @@ impl Cx<'_> {
         let base = if debug { &name["debug_".len()..] } else { name };
         let inner_ty = if debug { self.unit_ty() } else { expr_ty };
         let inner = match base {
-            "matches" => return self.matches_macro(e, &xs, margs.pat, margs.guard, expr_ty),
+            "matches" => return self.matches_macro(e, &xs, margs.pat.get(), margs.guard.get(), expr_ty),
             "assert" => {
                 let Some(&cond) = xs.first() else { return self.unresolved(span, "assert without a condition") };
                 let branch = self.synthetic_scope(e, Synthetic::MacroBranch, ScopeData::Destruction, span)?;
@@ -570,7 +624,8 @@ impl Cx<'_> {
                 let block = self.fmt_block(e, &xs, stmt_scope, blocks, diverges, inner_ty)?;
                 self.thir.exprs[block.0 as usize].clone()
             }
-            _ => return self.unresolved(span, "unsupported builtin macro"),
+            "asm" | "naked_asm" => return Err(self.error(span, crate::mir::build::UnsupportedReason::InlineAsm)),
+            _ => return self.not_built(span, "this builtin macro"),
         };
         if !debug {
             return Ok(inner);
@@ -578,7 +633,10 @@ impl Cx<'_> {
         let unit = self.unit_ty();
         let branch = self.synthetic_scope(e, Synthetic::DebugBranch, ScopeData::Destruction, span)?;
         let branch_block = self.synthetic_scope(e, Synthetic::DebugBranch, ScopeData::Node, span)?;
-        let cond = self.push(self.lit_bool(e, true, span));
+        // `cfg!(debug_assertions)`: the crate's value, so a release const skips the assertion
+        let prog = self.prog();
+        let on = prog.crates[prog.file_crate[self.tb().file as usize] as usize].cfg.holds("debug_assertions");
+        let cond = self.push(self.lit_bool(e, on, span));
         let inner = self.push(inner);
         let block = self.thir.alloc_block(Block { targeted_by_break: false, region_scope: branch_block, span, stmts: Box::new([]), expr: Some(inner), safety_mode: BlockSafety::Safe });
         let then = self.push(self.mk(e, ExprKind::Block { block }, unit));

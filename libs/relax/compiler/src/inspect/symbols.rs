@@ -26,17 +26,25 @@ pub fn host_symbol(pc: u64) -> Option<(String, String, u64)> {
     // IMAGES is process state, filled by whichever thread asks first (a hitch report, a panic):
     // it lives in the kept heap
     let _kept = crate::zone_alloc::kept();
-    let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    symbol_in_images(pc, IMAGES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The report already runs in the kept heap. A busy cache leaves the pc unnamed.
+pub fn host_symbol_nowait(pc: u64) -> Option<(String, String, u64)> {
+    symbol_in_images(pc, IMAGES.try_lock().ok()?)
+}
+
+fn symbol_in_images(pc: u64, mut images: relax_session::sync::MutexGuard<'_, Vec<Image>>) -> Option<(String, String, u64)> {
     if !images.iter().any(|i| pc >= i.lo && pc < i.hi) {
         *images = enumerate();
     }
     let img = images.iter_mut().find(|i| pc >= i.lo && pc < i.hi)?;
     if img.syms.is_none() {
-        let mut v = std::fs::read(&img.path).ok().map(|b| read_symbols(&b, img.bias)).unwrap_or_default();
+        let mut v = std::fs::read(&img.path).ok().map(|b| read_symbols(&b, img.bias, &img.path)).unwrap_or_default();
         v.sort_by_key(|s| s.0);
         img.syms = Some(v);
     }
-    let base = img.path.rsplit('/').next().unwrap_or("").to_string();
+    let base = img.path.rsplit(['/', '\\']).next().unwrap_or("").to_string();
     let syms = img.syms.as_ref().unwrap();
     let k = syms.partition_point(|s| s.0 <= pc);
     if k > 0 {
@@ -58,10 +66,18 @@ fn dladdr_name(pc: u64) -> Option<(String, u64)> {
 
 // ------------------------------------------------------------------ loaded images
 
+/// The executable range [lo, hi) of the loaded image holding `addr` (None: no image holds it,
+/// JIT code). Allocates: normal context only.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub fn text_of(addr: u64) -> Option<(u64, u64)> {
+    let _kept = crate::zone_alloc::kept();
+    enumerate().iter().find(|i| addr >= i.lo && addr < i.hi).map(|i| (i.lo, i.hi))
+}
+
 /// glibc's `struct dl_phdr_info` (the members used)
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[repr(C)]
-pub(crate) struct PhdrInfo {
+pub struct PhdrInfo {
     pub addr: u64,
     pub name: *const std::ffi::c_char,
     pub phdr: *const u8,
@@ -70,7 +86,7 @@ pub(crate) struct PhdrInfo {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 extern "C" {
-    pub(crate) fn dl_iterate_phdr(cb: extern "C" fn(*const PhdrInfo, usize, *mut u8) -> i32, data: *mut u8) -> i32;
+    pub fn dl_iterate_phdr(cb: extern "C" fn(*const PhdrInfo, usize, *mut u8) -> i32, data: *mut u8) -> i32;
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -100,7 +116,7 @@ fn enumerate() -> Vec<Image> {
     v
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn enumerate() -> Vec<Image> {
     extern "C" {
         fn _dyld_image_count() -> u32;
@@ -142,31 +158,47 @@ fn enumerate() -> Vec<Image> {
     v
 }
 
-#[cfg(windows)]
+/// Windows x64: each loaded module whole (its image's size from its PE header); names come from
+/// its PDB's public symbols (`pe_symbols`), else its export table (`dladdr_name`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn enumerate() -> Vec<Image> {
+    use super::pe_unwind::{image_layout, module_bases, module_path};
+    module_bases()
+        .into_iter()
+        .filter_map(|lo| {
+            let (size, _, _) = image_layout(lo)?;
+            Some(Image { lo, hi: lo + size, path: module_path(lo), bias: lo, syms: None })
+        })
+        .collect()
+}
+
+#[cfg(all(windows, not(target_arch = "x86_64")))]
 fn enumerate() -> Vec<Image> {
     Vec::new()
 }
 
 // ------------------------------------------------------------------ symbol tables
 
-pub(crate) fn u16_at(b: &[u8], o: usize) -> Option<u16> {
+pub fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
 }
-pub(crate) fn u32_at(b: &[u8], o: usize) -> Option<u32> {
+pub fn u32_at(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
 }
-pub(crate) fn u64_at(b: &[u8], o: usize) -> Option<u64> {
+pub fn u64_at(b: &[u8], o: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
 }
-pub(crate) fn cstr(b: &[u8], o: usize) -> Option<&str> {
+pub fn cstr(b: &[u8], o: usize) -> Option<&str> {
     let s = b.get(o..)?;
     let n = s.iter().position(|&c| c == 0)?;
     std::str::from_utf8(&s[..n]).ok()
 }
 
-/// Function symbols of an image file: (runtime address, size, raw name).
-fn read_symbols(b: &[u8], bias: u64) -> Vec<(u64, u64, String)> {
-    if b.starts_with(b"\x7fELF") {
+/// Function symbols of an image file at `path`: (runtime address, size, raw name).
+fn read_symbols(b: &[u8], bias: u64, path: &str) -> Vec<(u64, u64, String)> {
+    if b.starts_with(b"MZ") {
+        pe_symbols(b, bias, path)
+    } else if b.starts_with(b"\x7fELF") {
         elf_symbols(b, bias).unwrap_or_default()
     } else if b.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
         macho_symbols(b, bias).unwrap_or_default()
@@ -189,6 +221,17 @@ fn read_symbols(b: &[u8], bias: u64) -> Vec<(u64, u64, String)> {
     } else {
         Vec::new()
     }
+}
+
+/// A PE image's functions: its PDB's public symbols (a PE file keeps no symbol table of its
+/// own). The PDB is where the image's debug record says, or beside the image under that name
+/// (a build copied elsewhere); none: no names (exports are dladdr's).
+fn pe_symbols(b: &[u8], bias: u64, path: &str) -> Vec<(u64, u64, String)> {
+    let Some(pdb) = super::pdb::pdb_path(b) else { return Vec::new() };
+    let file = pdb.rsplit(['/', '\\']).next().unwrap_or("");
+    let beside = std::path::Path::new(path).with_file_name(file);
+    let Some(bytes) = std::fs::read(&pdb).ok().or_else(|| std::fs::read(beside).ok()) else { return Vec::new() };
+    super::pdb::public_symbols(&bytes, &super::pdb::pe_sections(b)).into_iter().map(|(rva, name)| (bias + rva as u64, 0, name)).collect()
 }
 
 fn elf_symbols(b: &[u8], bias: u64) -> Option<Vec<(u64, u64, String)>> {

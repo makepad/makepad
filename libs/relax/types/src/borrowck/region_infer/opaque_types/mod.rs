@@ -388,7 +388,8 @@ impl ToArgRegionsFolder<'_, '_> {
             let full = indices.as_ref().and_then(|g| g.lifetimes.get(i)).copied().unwrap_or((ts.len()+i) as u32);
             order.push((full,true,i));
         }
-        order.sort_by_key(|p| p.0);
+        // (pushed types first, then lifetimes, each by index: the whole tuple is that order)
+        order.sort_unstable();
         let mut types = ts.to_vec(); let mut regions = original_regions.to_vec();
         for (_,region,i) in order {
             let previous = self.erase_unknown_regions;

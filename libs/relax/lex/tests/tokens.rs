@@ -1,4 +1,4 @@
-use relax_lex::lexer::{lex, lex_with, LexOptions, LineIndex, Mode, Tok, T};
+use relax_lex::lexer::{lex, lex_with, LexOptions, LineIndex, Tok, T};
 use relax_lex::tokens::{from_toks, Delimiter, LineColumn, Span, Spacing, TokenStream, TokenTree};
 
 fn span(index: &LineIndex, lo: u32, hi: u32) -> Span {
@@ -11,7 +11,7 @@ fn span(index: &LineIndex, lo: u32, hi: u32) -> Span {
 fn stream(source: &str, trivia: bool) -> TokenStream {
     let index = LineIndex::new(source.as_bytes());
     let mut toks = Vec::new();
-    lex_with(source.as_bytes(), &LexOptions { edition: 2021, mode: Mode::Rust, trivia }, &mut toks).unwrap();
+    lex_with(source.as_bytes(), &LexOptions { edition: 2021, trivia }, &mut toks).unwrap();
     from_toks(source.as_bytes(), &toks, &|lo, hi| span(&index, lo, hi)).unwrap()
 }
 
@@ -110,19 +110,6 @@ fn doc_gaps_are_attributes_and_explicit_trivia_does_not_duplicate_them() {
 }
 
 #[test]
-fn dialect_atoms_and_unicode_punctuation_keep_their_text() {
-    let source = "@r#x #abc 250ms 'a \u{80}";
-    let mut toks = Vec::new();
-    lex_with(source.as_bytes(), &LexOptions { edition: 2021, mode: Mode::Declarative, trivia: false }, &mut toks).unwrap();
-    let index = LineIndex::new(source.as_bytes());
-    let ts = from_toks(source.as_bytes(), &toks, &|lo, hi| span(&index, lo, hi)).unwrap();
-    assert_eq!(ts.to_string(), "@ r#x #abc 250ms 'a \u{80}");
-    let TokenTree::Punct(p) = ts.trees.last().unwrap() else { panic!("punctuation") };
-    assert_eq!(p.as_char(), '\u{80}');
-    assert_eq!(p.span().hi - p.span().lo, 2);
-}
-
-#[test]
 fn span_join_rejects_distinct_files_and_keeps_outer_endpoints() {
     let index = LineIndex::new(b"a\nbc\ndef");
     let a = span(&index, 0, 2);
@@ -134,4 +121,19 @@ fn span_join_rejects_distinct_files_and_keeps_outer_endpoints() {
     assert_eq!(b.join(Span { file: 7, ..a }), None);
     assert_eq!(b.join(Span { file: 0, ..a }), None);
     assert_eq!(Span::DUMMY.file, 0);
+}
+
+/// `str::parse` lexes by itself, as rustc's does: nothing installs a lexer first. A native macro
+/// that parsed before its process had read a source file got a LexError for any text.
+#[test]
+fn str_parse_lexes_as_rustc_without_a_host() {
+    let ts: TokenStream = "f32 , f32".parse().expect("valid tokens lex");
+    assert_eq!(ts.clone().into_iter().count(), 3, "three trees: {ts}");
+    let source = "fn r#type<'a>(x: &'a str) -> Vec<Vec<u8>> { x::f([1, 2.0f32]) }";
+    let parsed: TokenStream = source.parse().expect("an item lexes");
+    assert_eq!(atoms(&parsed.to_string()), atoms(source), "parse keeps the tokens");
+    assert!("(a".parse::<TokenStream>().is_err(), "an unclosed group is a LexError");
+    assert!("a)".parse::<TokenStream>().is_err(), "a stray close is a LexError");
+    assert!("\"open".parse::<TokenStream>().is_err(), "an unterminated string is a LexError");
+    assert!("".parse::<TokenStream>().is_ok_and(|t| t.is_empty()), "empty text is an empty stream");
 }

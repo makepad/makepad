@@ -189,7 +189,7 @@ fn solve(tcx: &Tcx, values: &mut HashMap<DefId, Vec<V>>, only: Option<&[DefId]>)
     // type arguments. Never expand an ADT's fields while walking a field type.
     let mut users: HashMap<DefId, Vec<DefId>> = HashMap::default();
     let mut ids: Vec<_> = decls.keys().copied().collect();
-    ids.sort_by_key(|d| d.0);
+    ids.sort_unstable();
     for &d in &ids {
         let (_, deps) = evaluate(tcx, values, &decls[&d]);
         for dep in deps { users.entry(dep).or_default().push(d); }

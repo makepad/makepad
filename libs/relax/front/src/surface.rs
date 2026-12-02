@@ -39,7 +39,7 @@ pub struct Stats {
 }
 
 fn header(commit: &str) -> String {
-    format!("// generated from Relax std {} by `makepad std-surface` -- do not edit: regenerate (fn bodies removed; the public type surface)\n", commit)
+    format!("// generated from Relax std {} by `{tool} std-surface` -- do not edit: regenerate (fn bodies removed; the public type surface)\n", commit, tool = crate::tool_name())
 }
 
 fn returns_impl_trait(ast: &Ast, t: Option<crate::ast::TyId>) -> bool {
@@ -52,8 +52,8 @@ fn returns_impl_trait(ast: &Ast, t: Option<crate::ast::TyId>) -> bool {
             Ty::Ref(_, _, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Paren(x) => walk(ast, *x, depth + 1),
             Ty::Array(x, _) => walk(ast, *x, depth + 1),
             Ty::Tuple(v) => ast.list(*v).iter().any(|x| walk(ast, *x, depth + 1)),
-            Ty::Path(p) => ast.segs(p.segs).iter().any(|s| match ast.gargs(s.args()) {
-                Some(crate::ast::GenericArgs::Angle(a)) => ast.list(*a).iter().any(|g| matches!(g, crate::ast::GenericArg::Type(x) if walk(ast, *x, depth + 1))),
+            Ty::Path(p) => ast.segs(p.segs).iter().any(|s| match ast.gargs_kind(ast.seg_args(*s)) {
+                Some(crate::ast::GenericArgsKind::Angle(a)) => ast.list(a).iter().any(|g| matches!(g.kind(), crate::ast::GenericArgKind::Type(x) if walk(ast, x, depth + 1))),
                 _ => false,
             }),
             _ => false,
@@ -144,13 +144,13 @@ fn scan(ast: &Ast, toks: &[crate::lexer::Tok], items: &[ItemId], fns: &mut Vec<F
     for &id in items {
         let it = ast.item(id);
         match &it.kind {
-            ItemKind::Fn(sig, Some(b), _) => {
+            ItemKind::Fn(sig, body, _) if let Some(b) = body.get() => {
                 let sig = ast.fn_sig(*sig);
                 let own = if sig.konst {
                     Some(0)
                 } else if sig.asyncness {
                     Some(2)
-                } else if returns_impl_trait(ast, sig.ret) {
+                } else if returns_impl_trait(ast, sig.ret.get()) {
                     Some(1)
                 } else {
                     None
@@ -163,7 +163,7 @@ fn scan(ast: &Ast, toks: &[crate::lexer::Tok], items: &[ItemId], fns: &mut Vec<F
                 macro_fn_bodies(toks, *r, &mut v);
                 fns.extend(v.into_iter().map(|block| FnBody { own: None, block }));
             }
-            ItemKind::Mod(Some(v)) => scan(ast, toks, ast.list(*v), fns),
+            ItemKind::Mod(crate::ast::Opt::Some(v)) => scan(ast, toks, ast.list(*v), fns),
             ItemKind::ForeignMod(r) => scan(ast, toks, ast.list(ast.row(*r).items), fns),
             ItemKind::Impl(r) => scan(ast, toks, ast.list(ast.row(*r).items), fns),
             ItemKind::Trait(r) => scan(ast, toks, ast.list(ast.row(*r).items), fns),
@@ -174,7 +174,7 @@ fn scan(ast: &Ast, toks: &[crate::lexer::Tok], items: &[ItemId], fns: &mut Vec<F
 
 /// The surface text of one source file, given the bodies to remove.
 fn emit(src: &[u8], commit: &str, mut ranges: Vec<(u32, u32)>) -> Result<Vec<u8>, String> {
-    ranges.sort();
+    ranges.sort_unstable();
     let mut out = header(commit).into_bytes();
     let mut at = 0usize;
     for (lo, hi) in ranges {
@@ -267,7 +267,7 @@ pub fn surface_text(sess: &std::sync::Arc<crate::Session>, src: &[u8], commit: &
         }
     }
     // a body nested in a removed body goes with it
-    ranges.sort();
+    ranges.sort_unstable();
     let mut outer: Vec<(u32, u32)> = Vec::new();
     for r in ranges {
         if outer.last().map_or(true, |o| r.0 >= o.1) {
@@ -281,7 +281,7 @@ pub fn cmd_std_surface(sess: &std::sync::Arc<crate::Session>, args: &[String]) -
     let check = args.first().map(String::as_str) == Some("--check");
     let a = if check { &args[1..] } else { args };
     if a.len() != 3 {
-        eprintln!("usage: makepad std-surface [--check] <makepad run std dir> <out dir> <std commit>");
+        eprintln!("usage: {tool} std-surface [--check] <Relax std dir> <out dir> <std commit>", tool = crate::tool_name());
         return 2;
     }
     let (files, st) = match generate(sess, &a[0], &a[2]) {
@@ -368,6 +368,6 @@ mod tests {
     fn header() {
         let mut st = super::Stats::default();
         let out = String::from_utf8(super::surface_text(&std::sync::Arc::new(crate::Session::default()), b"fn f() {}", "abc123", &mut st).unwrap()).unwrap();
-        assert!(out.starts_with("// generated from Relax std abc123 by `makepad std-surface` -- do not edit"));
+        assert!(out.starts_with("// generated from Relax std abc123 by `relax std-surface` -- do not edit"));
     }
 }

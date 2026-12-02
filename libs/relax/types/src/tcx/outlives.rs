@@ -186,7 +186,7 @@ impl Tcx {
                     .iter()
                     .find_map(|b| {
                         if let ast::Bound::Trait { path, .. } = b {
-                            f.ast.segs(path.segs).last().map(|s| f.text(s.name))
+                            f.ast.segs(path.segs).last().map(|s| f.seg_text(*s))
                         } else {
                             None
                         }
@@ -335,7 +335,7 @@ impl Tcx {
         let mut bounds = f.ast.list(bs).to_vec();
         for w in f.ast.list(g.where_) {
             if let ast::WherePred::Bound { ty, bounds: bs, .. } = w {
-                if matches!(f.ast.ty(*ty), ast::Ty::Path(p) if p.segs.len() == 1 && f.ast.segs(p.segs)[0].kind() == SegKind::SelfType)
+                if matches!(f.ast.ty(*ty), ast::Ty::Path(p) if p.segs.len() == 1 && f.ast.seg_kind(f.ast.segs(p.segs)[0]) == SegKind::SelfType)
                 {
                     bounds.extend_from_slice(f.ast.list(*bs));
                 }

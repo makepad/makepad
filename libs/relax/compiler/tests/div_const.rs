@@ -25,3 +25,45 @@ fn t() {
     println!("hash {}", h);
     assert_eq!(h, 10618254766196272890);
 }
+
+// Dividends known to be narrow (shifted or zero-extended) use a shorter multiply-high sequence:
+// each result against the hardware divide, whose divisor the optimiser cannot see.
+#[inline(never)]
+fn narrow(r: u64) -> [(u64, u64, u64); 8] {
+    let (a, b, c) = (r >> 1, r >> 8, r >> 32);
+    let (w, h, y) = (r as u32 as u64, r as u16 as u64, r as u8 as u64);
+    [
+        (a, a / 7, a % 7),
+        (b, b / 400, b % 400),
+        (c, c / 3, c % 3),
+        (w, w / 641, w % 641),
+        (h, h / 7, h % 7),
+        (y, y / 3, y % 3),
+        (r >> 63, (r >> 63) / 3, (r >> 63) % 3),
+        (r, r / 7, r % 7),
+    ]
+}
+#[inline(never)]
+fn hardware(x: u64, d: u64) -> (u64, u64) {
+    let d = std::hint::black_box(d);
+    (x / d, x % d)
+}
+#[test]
+fn narrow_dividends() {
+    const D: [u64; 8] = [7, 400, 3, 641, 7, 3, 3, 7];
+    let mut s = 0x2545f4914f6cdd1du64;
+    for i in 0..100_000u64 {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        // every shift's largest and smallest values, multiples of the divisors around them
+        let r = match i % 5 {
+            0 => u64::MAX - i / 5,
+            1 => i / 5,
+            2 => (u64::MAX >> (i / 5 % 64)).wrapping_add(i % 3).wrapping_sub(1),
+            3 => (400u64 << 8).wrapping_mul(s >> 24).wrapping_sub(i & 1),
+            _ => s,
+        };
+        for (k, (x, q, m)) in narrow(r).into_iter().enumerate() {
+            assert_eq!((q, m), hardware(x, D[k]), "row {k} dividend {x}");
+        }
+    }
+}

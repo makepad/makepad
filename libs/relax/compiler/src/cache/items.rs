@@ -55,7 +55,48 @@ pub(crate) fn file_digest(pf: &ParsedFile) -> FileDigest {
     digest_into(pf, None)
 }
 
-/// The interface text of a file (holes marked `{..}`): MAKEPAD_RUN_CACHE_IFACE diagnostics.
+impl super::Cache {
+    /// The crate interface plus the bodies that define items outside it. A collected restore
+    /// keeps the interface but makes each file digest on demand, only after the fingerprint miss.
+    pub(crate) fn own_items(&mut self, u: &crate::jit::Unit, c: u32) -> Option<u128> {
+        let mut h = Sip128::new();
+        h.str("own-items");
+        h.u128(*self.iface.get(c as usize)?);
+        // how rustc is invoked on the crate, as the body key's own text has it
+        h.u128(u.prog.crates.get(c as usize)?.context.fingerprint());
+        // A restore can already hold files the original boot skipped. Their whole text, in
+        // this crate and its dependencies, lives in late_view even when BOOT_SKIPPED is empty.
+        h.u128(*self.late_view.get(c as usize)?);
+        let prog = &u.prog;
+        let skipped = crate::check::boot_skipped_paths(c);
+        if prog.skipped_files.iter().any(|(&m, (path, _, _))| prog.mods[m as usize].krate == c && skipped.binary_search(path).is_err()) {
+            return None;
+        }
+        for (f, &krate) in prog.file_crate.iter().enumerate() {
+            if krate != c { continue; }
+            let path = prog.file_paths.get(f)?;
+            if skipped.binary_search(path).is_ok() { continue; }
+            // A newly discovered child of a skipped module is in neither startup key.
+            if f >= prog.boot_files && !prog.front_macro_fragments.contains(&f) && !self.late_memo.contains_key(&(f as u32)) { return None; }
+            let missing = self.digests.get(f).is_none_or(Option::is_none);
+            let digest = self.digest_of(u, f)?;
+            self.stats.item_file_digests += u64::from(missing);
+            if digest.nested_in.is_empty() { continue; }
+            h.str(&crate::dirs::anchored(path));
+            let mut spans: Vec<_> = digest.nested_in.iter().map(|&(_, owner)| digest.hole(owner)).collect::<Option<_>>()?;
+            spans.sort_unstable();
+            spans.dedup();
+            h.u32(spans.len() as u32);
+            for (lo, hi) in spans {
+                h.u32(hi - lo);
+                h.write(prog.files[f].src.get(lo as usize..hi as usize)?);
+            }
+        }
+        Some(h.finish128())
+    }
+}
+
+/// The interface text of a file (holes marked `{..}`): RELAX_CACHE_IFACE diagnostics.
 pub(crate) fn iface_text(pf: &ParsedFile) -> Vec<u8> {
     let mut v = Vec::new();
     digest_into(pf, Some(&mut v));
@@ -76,7 +117,7 @@ fn digest_into(pf: &ParsedFile, mut text: Option<&mut Vec<u8>>) -> FileDigest {
             ItemKind::Trait(r) => stack.extend_from_slice(ast.list(ast.row(*r).items)),
             ItemKind::Impl(r) => stack.extend_from_slice(ast.list(ast.row(*r).items)),
             ItemKind::ForeignMod(r) => stack.extend_from_slice(ast.list(ast.row(*r).items)),
-            ItemKind::Mod(Some(items)) => stack.extend_from_slice(ast.list(*items)),
+            ItemKind::Mod(crate::ast::Opt::Some(items)) => stack.extend_from_slice(ast.list(*items)),
             _ => {}
         }
     }
@@ -115,28 +156,13 @@ fn digest_into(pf: &ParsedFile, mut text: Option<&mut Vec<u8>>) -> FileDigest {
             let ItemKind::Fn(sig, body, _) = &it.kind else { continue };
             let s = ast.fn_sig(*sig);
             if s.konst || s.asyncness { continue; }
-            let (blo, bhi, eager) = match (body, s.lazy_body) {
+            let (blo, bhi, eager) = match (&body.get(), s.lazy_body.get()) {
                 (Some(b), _) => { let b = ast.block(*b); (b.lo, b.hi, true) }
                 (None, Some(r)) if r.lo > 0 => (pf.tok(r.lo - 1).lo, pf.tok(r.hi).hi, false),
                 _ => continue,
             };
             if blo < lo || bhi > hi || blo < it.lo || blo >= bhi || bhi > it.hi { continue; }
-            // `impl Trait` in the return type: callers' types are the body's. (In an argument the
-            // fn is generic: an instance is a slot of its own, keyed by this body.) An `impl` after
-            // the first `->` outside brackets: an arrow inside the generics (`F: Fn() -> u32`)
-            // comes first and only makes an argument's `impl` count as the return's.
-            let t0 = pf.toks.partition_point(|t| t.lo < it.lo);
-            let mut depth = 0i32;
-            let mut ret = false;
-            if pf.toks.iter_from(t0).take_while(|t| t.lo < blo).any(|t| {
-                match t.kind {
-                    T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
-                    T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
-                    T::RArrow if depth <= 0 => ret = true,
-                    _ => {}
-                }
-                ret && t.kind == T::KwImpl
-            }) { continue; }
+            if pf.returns_impl(it.lo, blo) { continue; }
             // the items the body defines (written there or expanded from there)
             let Some(v) = (if eager { in_body(blo, bhi) } else { Some(Vec::new()) }) else { continue };
             nested_in.extend(v.into_iter().map(|x| (x, i as u32)));
@@ -188,11 +214,52 @@ fn digest_into(pf: &ParsedFile, mut text: Option<&mut Vec<u8>>) -> FileDigest {
     let mut free: Vec<(u128, Vec<u8>)> = Vec::new();
     let mut ordered: Vec<(u128, Vec<u8>)> = Vec::new();
     let mut segs: Vec<(u32, u32)> = ast.root_attrs.iter().filter_map(attr_span).collect();
-    ordered.push(piece(&mut segs, want_text));
-    for &i in ast.root_items.iter() {
+    let mut item_segs: Vec<Vec<(u32, u32)>> = ast.root_items.iter().map(|&i| {
         let it = ast.item(i);
-        let mut segs: Vec<(u32, u32)> = ast.list(it.attrs).iter().filter_map(attr_span).collect();
-        segs.push((it.lo, it.hi));
+        let mut s: Vec<(u32, u32)> = ast.list(it.attrs).iter().filter_map(attr_span).collect();
+        s.push((it.lo, it.hi));
+        s
+    }).collect();
+    // Expansions of macros called inside an interface item (e.g. `include_str!` in a `const`,
+    // or an item macro inside an `impl`/`mod`) sit past `it.hi` in `pf.src`: attach them to
+    // their owning root item unless the call site lies inside a body hole.
+    if !pf.exp_map.is_empty() && (!item_segs.is_empty() || !segs.is_empty()) {
+        let mut root_ranges: Vec<(u32, u32, usize)> = ast.root_items.iter().enumerate().map(|(idx, &i)| {
+            let it = ast.item(i);
+            let rlo = item_segs[idx].iter().map(|s| s.0).min().unwrap_or(it.lo);
+            (rlo, it.hi, idx)
+        }).collect();
+        root_ranges.sort_unstable();
+        for (elo, ehi, cpos) in pf.exp_map.iter() {
+            if elo >= ehi { continue; }
+            let mut pos = cpos;
+            for _ in 0..4096 {
+                let hk = by_pos.partition_point(|x| x.1 <= pos);
+                if hk < by_pos.len() && by_pos[hk].0 <= pos {
+                    break;
+                }
+                let rk = root_ranges.partition_point(|x| x.1 <= pos);
+                if rk < root_ranges.len() && root_ranges[rk].0 <= pos {
+                    let (rlo, rhi, idx) = root_ranges[rk];
+                    if elo < rlo || ehi > rhi {
+                        item_segs[idx].push((elo, ehi));
+                    }
+                    break;
+                }
+                if segs.iter().any(|&(alo, ahi)| alo <= pos && pos < ahi) {
+                    segs.push((elo, ehi));
+                    break;
+                }
+                match pf.exp_map.floor(pos) {
+                    Some((_, (_, rhi, next))) if pos <= rhi && next != pos => pos = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+    ordered.push(piece(&mut segs, want_text));
+    for (&i, mut segs) in ast.root_items.iter().zip(item_segs) {
+        let it = ast.item(i);
         let p = piece(&mut segs, want_text);
         if matches!(it.kind, ItemKind::MacroRules(_) | ItemKind::Mac(_)) { ordered.push(p) } else { free.push(p) }
     }
@@ -212,24 +279,249 @@ fn digest_into(pf: &ParsedFile, mut text: Option<&mut Vec<u8>>) -> FileDigest {
     FileDigest { iface, holes, nested_in, origins_sorted }
 }
 
+/// What another crate's type check can read of a file that its interface hash (`FileDigest::iface`,
+/// which the code keys share) leaves out; 0 when nothing. The check keys take it beside `iface`
+/// (cache.rs dep_check_key, check_reuse.rs): the code keys follow a static through the item graph,
+/// a crate's verdict does not.
+/// - Every static with its initializer, and what its macros expanded to: a constant can read a static,
+///   and a type above names the constant (`static S: usize = 3; pub const C: usize = S;`, then
+///   `[u8; x::C]`).
+/// - Where the file's text sits (`places`), when a constant can read a position: a `caller` token
+///   outside the plain fn bodies (`Location::caller()` in a constant or a const fn: caller_location
+///   evaluates to the call's line and column), or `crate_places` (its crate is above a
+///   `#[track_caller] const fn`: `places_crates`). A body that gains a line moves what follows it
+///   with no interface text changed. `line!()` and `column!()` need nothing: they expand to their
+///   value's text, which the interface hashes.
+pub(crate) fn check_extra(pf: &ParsedFile, crate_places: bool) -> u128 {
+    let ast = &pf.ast;
+    // most files have neither: a static is an item, `caller` a word of the text (std's search)
+    let any_static = ast.items.iter().any(|it| matches!(&it.kind, ItemKind::Static(_, _, e) if e.get().is_some()));
+    let any_caller = crate_places || std::str::from_utf8(&pf.src).map_or(true, |t| t.contains("caller"));
+    if !any_static && !any_caller { return 0; }
+    // the plain fn bodies (a fn that is not const: no constant evaluates its body), sorted, with the
+    // furthest end so far: a position is in one when a body starting before it ends after it
+    let mut bodies: Vec<(u32, u32)> = ast.items.iter().filter_map(|it| {
+        let ItemKind::Fn(sig, body, _) = &it.kind else { return None };
+        let s = ast.fn_sig(*sig);
+        if s.konst { return None; }
+        match (&body.get(), s.lazy_body.get()) {
+            (Some(b), _) => { let b = ast.block(*b); Some((b.lo, b.hi)) }
+            (None, Some(r)) if r.lo > 0 => Some((pf.tok(r.lo - 1).lo, pf.tok(r.hi).hi)),
+            _ => None,
+        }
+    }).collect();
+    bodies.sort_unstable();
+    let mut reach = Vec::with_capacity(bodies.len());
+    for &(_, b) in &bodies { reach.push(reach.last().copied().unwrap_or(0).max(b)); }
+    let in_body = |p: u32| { let k = bodies.partition_point(|b| b.0 < p); k > 0 && reach[k - 1] > p };
+    // the statics outside them with their initializers, as a set: each whole item, so that a value
+    // stays paired with its static's name (two statics trading initializers is a change)
+    let mut statics: Vec<(u32, u32)> = ast.items.iter().filter(|it| matches!(&it.kind, ItemKind::Static(_, _, e) if e.get().is_some()))
+        .map(|it| (it.lo, it.hi))
+        .filter(|&(a, b)| a < b && (b as usize) <= pf.src.len() && !in_body(pf.call_site(a))).collect();
+    statics.sort_unstable();
+    let reads_places = crate_places || (any_caller && (0..pf.toks.len()).any(|i| {
+        let t = pf.toks.at(i);
+        t.kind == T::Ident && pf.bytes(t.lo, t.hi) == b"caller" && !in_body(pf.call_site(t.lo))
+    }));
+    if statics.is_empty() && !reads_places { return 0; }
+    let mut h = Sip128::new();
+    h.str("check-extra");
+    // the file's expansions by call site (deps.rs region_closure), once for all its statics
+    let mut regions: Vec<(u32, u32, u32)> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
+    regions.sort_unstable();
+    let mut hashed: Vec<u128> = statics.iter().map(|&(a, b)| span_hash(pf, &regions, a, b)).collect();
+    hashed.sort_unstable();
+    h.u32(hashed.len() as u32);
+    for x in hashed { h.u128(x); }
+    if reads_places {
+        // the start of each root item and attribute, and both ends of each plain body and static:
+        // every other position follows from one of them and the text the interface and the statics
+        // hash (a macro's expansion is placed at its call)
+        h.str("places");
+        let mut at = |p: u32| { let (l, c) = pf.location(p); h.u64(l as u64); h.u64(c as u64); };
+        for a in ast.root_attrs.iter() { if a.toks.hi > a.toks.lo { at(pf.tok(a.toks.lo).lo); } }
+        for &i in ast.root_items.iter() {
+            let it = ast.item(i);
+            for a in ast.list(it.attrs) { if a.toks.hi > a.toks.lo { at(pf.tok(a.toks.lo).lo); } }
+            at(it.lo);
+        }
+        for &(a, b) in bodies.iter().chain(&statics) { at(a); at(b); }
+    }
+    h.finish128()
+}
+
+/// The text of `lo..hi` and of the macro expansions called from it (and from those): `regions`,
+/// the file's expansions by call site.
+fn span_hash(pf: &ParsedFile, regions: &[(u32, u32, u32)], lo: u32, hi: u32) -> u128 {
+    let mut h = Sip128::new();
+    h.str("span");
+    h.write(&pf.src[lo as usize..hi as usize]);
+    if !regions.is_empty() {
+        let mut exp = super::deps::region_closure(regions, &[(lo, hi)]);
+        exp.sort_unstable();
+        for (ea, eb) in exp {
+            if ea < eb && (eb as usize) <= pf.src.len() {
+                h.u32(eb - ea);
+                h.write(&pf.src[ea as usize..eb as usize]);
+            }
+        }
+    }
+    h.finish128()
+}
+
+/// Per crate: whether a constant in it can read its own position with no `caller` token near it
+/// (`check_extra`'s `crate_places`): the crate, or a crate below it, defines a `#[track_caller]
+/// const fn`, which hands its caller's location to whatever it calls. The sysroot's (core, alloc,
+/// std, proc_macro, test) count for none: of them only Location::caller, a `caller` token where it
+/// is called, gives a location as a value; the others read it to panic, and an evaluation error
+/// stores no verdict.
+pub(crate) fn places_crates(prog: &crate::program::Program) -> Vec<bool> {
+    let n = prog.crates.len();
+    let sysroot = |c: usize| sysroot_crate(prog, c);
+    let mut own = vec![false; n];
+    for (f, pf) in prog.files.iter().enumerate() {
+        let Some(&c) = prog.file_crate.get(f) else { continue };
+        let c = c as usize;
+        if c >= n || own[c] || sysroot(c) { continue; }
+        let ast = &pf.ast;
+        own[c] = ast.items.iter().any(|it| matches!(&it.kind, ItemKind::Fn(sig, _, _) if ast.fn_sig(*sig).konst)
+            && ast.list(it.attrs).iter().any(|a| a.toks.hi > a.toks.lo && pf.tok_text(a.toks.lo) == "track_caller"));
+    }
+    // up the dependency edges, until nothing changes
+    let mut out = own;
+    loop {
+        let mut changed = false;
+        for c in 0..n {
+            if !out[c] && !sysroot(c) && prog.crates[c].deps.iter().any(|&(_, d)| out.get(d as usize).copied().unwrap_or(false)) {
+                out[c] = true;
+                changed = true;
+            }
+        }
+        if !changed { return out; }
+    }
+}
+
+/// Per crate of `want`: its files' `check_extra` in one hash (0: none), by path: the boot's files,
+/// as `crate_ifaces` takes them. The sysroot's are 0: its text is the Relax build's, which every
+/// check key holds (`cfg`).
+pub(crate) fn crate_check_extras(prog: &crate::program::Program, want: &[bool]) -> Vec<u128> {
+    let n = prog.crates.len();
+    let places = places_crates(prog);
+    let mut files = Vec::new();
+    for f in 0..prog.boot_files.min(prog.files.len()) {
+        if prog.front_macro_fragments.contains(&f) { continue; }
+        let Some(&c) = prog.file_crate.get(f) else { continue };
+        let c = c as usize;
+        if c >= n || !want.get(c).copied().unwrap_or(false) || sysroot_crate(prog, c) { continue; }
+        files.push((f, c));
+    }
+    let extras = file_check_extras(&prog.files, &files, &places);
+    let mut per: Vec<Option<Sip128>> = (0..n).map(|_| None).collect();
+    for ((f, c), x) in files.into_iter().zip(extras) {
+        if x == 0 { continue; }
+        let h = per[c].get_or_insert_with(|| { let mut h = Sip128::new(); h.str("crate-check-extra"); h });
+        h.str(&crate::dirs::anchored(prog.file_paths.get(f).map_or("", |p| p.as_str())));
+        h.u128(x);
+    }
+    per.into_iter().map(|h| h.map_or(0, |h| h.finish128())).collect()
+}
+
+/// Computes the selected files' extras on the pool, in the order of `files`.
+fn file_check_extras(parsed: &[std::sync::Arc<ParsedFile>], files: &[(usize, usize)], places: &[bool]) -> Vec<u128> {
+    if files.is_empty() { return Vec::new(); }
+    struct Shared<'a>(&'a [std::sync::Arc<ParsedFile>]);
+    // SAFETY: check_extra only reads the completed parses. Their lazily built tables are OnceLocks.
+    unsafe impl Sync for Shared<'_> {}
+    let parsed = Shared(parsed);
+    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).clamp(1, 8);
+    let chunk = files.len().div_ceil(threads);
+    let mut extras = vec![0; files.len()];
+    crate::pool::scope(|s| {
+        for (out, files) in extras.chunks_mut(chunk).zip(files.chunks(chunk)) {
+            let parsed = &parsed;
+            s.spawn(move || {
+                for (extra, &(f, c)) in out.iter_mut().zip(files) {
+                    *extra = check_extra(&parsed.0[f], places[c]);
+                }
+            });
+        }
+    });
+    extras
+}
+
+/// The crates Relax's own sysroot holds.
+fn sysroot_crate(prog: &crate::program::Program, c: usize) -> bool {
+    matches!(prog.syms.str(prog.crates[c].name), "core" | "alloc" | "std" | "proc_macro" | "test")
+}
+
 /// The hash of fn item `item`'s body (a static's initializer) when it is a hole (not in the
 /// interface).
 pub(crate) fn body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<u128> {
+    hash_body(pf, d, item, false)
+}
+
+/// `body_hash`; with `no_include`, None for a body that includes a file (an `include!` in its
+/// text or in an expansion it calls).
+fn hash_body(pf: &ParsedFile, d: &FileDigest, item: ItemId, no_include: bool) -> Option<u128> {
     // an item a body defines: that body's text
     let item = match d.nested_in.binary_search_by_key(&item.0, |x| x.0) {
         Ok(k) => ItemId(d.nested_in[k].1),
         Err(_) => item,
     };
     let (lo, hi) = d.hole(item.0)?;
+    let includes = |text: &[u8]| no_include && super::deps::invokes_include(text);
+    if includes(&pf.src[lo as usize..hi as usize]) { return None; }
     let mut h = Sip128::new();
     h.str("body");
     h.write(&pf.src[lo as usize..hi as usize]);
+    if !pf.exp_map.is_empty() {
+        let mut regions: Vec<(u32, u32, u32)> = pf.exp_map.iter().map(|(a, b, c)| (c, a, b)).collect();
+        regions.sort_unstable();
+        let mut exp = super::deps::region_closure(&regions, &[(lo, hi)]);
+        if !exp.is_empty() {
+            exp.sort_unstable();
+            h.u8(0xfd);
+            for (ea, eb) in exp {
+                if ea < eb && (eb as usize) <= pf.src.len() {
+                    if includes(&pf.src[ea as usize..eb as usize]) { return None; }
+                    h.u32(eb - ea);
+                    h.write(&pf.src[ea as usize..eb as usize]);
+                    h.u8(0xfc);
+                }
+            }
+        }
+    }
     // items the body defines are identified by their file offset (stable::def_ident: TypeId,
     // folded into this code): the body's place is part of its code then
     if d.nested_in.iter().any(|x| x.1 == item.0) {
         h.u32(lo);
     }
     Some(h.finish128())
+}
+
+/// The hash of fn item `item`'s body when no other item's check sees it (check_bodies.rs keys a
+/// stored body verdict by it): a hole (`body_hash`), and for a fn a hole body defines, one that is
+/// not const, not async and returns no `impl Trait` (its body is the hole's text). None for a body
+/// that includes a file: the front counts that read as the crate's interface, not the body's
+/// (Parser::late_flags), so the body is checked in every check of its crate.
+pub(crate) fn owner_body_hash(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> Option<u128> {
+    let ast = &pf.ast;
+    let it = ast.items.get(item.0 as usize)?;
+    let ItemKind::Fn(sig, body, _) = &it.kind else { return None };
+    if d.nested_in.binary_search_by_key(&item.0, |x| x.0).is_ok() {
+        let s = ast.fn_sig(*sig);
+        if s.konst || s.asyncness { return None; }
+        let blo = match (&body.get(), s.lazy_body.get()) {
+            (Some(b), _) => ast.block(*b).lo,
+            (None, Some(r)) if r.lo > 0 => pf.tok(r.lo - 1).lo,
+            _ => return None,
+        };
+        if pf.returns_impl(it.lo, blo) { return None; }
+    } else {
+        d.hole(item.0)?;
+    }
+    hash_body(pf, d, item, true)
 }
 
 /// For an item a body defines (a local struct, fn, static): that body's hash. Types made of
@@ -288,7 +580,7 @@ pub(crate) fn pos_digest(pf: &ParsedFile, d: &FileDigest, item: ItemId) -> u128 
         let source = if file == 0 { None } else { pf.sources.as_ref().and_then(|s| s.get(file).ok()) };
         match source {
             Some(sf) => {
-                h.str(&sf.path);
+                h.str(&crate::dirs::anchored(&sf.path));
                 let (l, c) = sf.line_col(lo);
                 h.u64(l as u64);
                 h.u64(c as u64);
@@ -318,6 +610,12 @@ pub(crate) fn crate_ifaces(prog: &crate::program::Program, fps: &[u128], digests
 /// `crate_ifaces` when the first crates' interfaces are `known` (a partial collected restore keeps
 /// them): only the other crates' files need digests.
 pub(crate) fn crate_ifaces_from(prog: &crate::program::Program, fps: &[u128], digests: &[Option<std::sync::Arc<FileDigest>>], known: &[u128]) -> Vec<u128> {
+    crate_ifaces_keeping(prog, fps, digests, &[], &|c| known.get(c).copied())
+}
+
+/// `crate_ifaces` with the interfaces `known` gives kept: only the other crates' files need digests.
+/// `added`: the files of modules live edits added (Program::edit_added_files), after the boot's.
+pub(crate) fn crate_ifaces_keeping(prog: &crate::program::Program, fps: &[u128], digests: &[Option<std::sync::Arc<FileDigest>>], added: &[u32], known: &dyn Fn(usize) -> Option<u128>) -> Vec<u128> {
     let nc = prog.crates.len();
     let mut per: Vec<Sip128> = (0..nc)
         .map(|c| {
@@ -330,19 +628,23 @@ pub(crate) fn crate_ifaces_from(prog: &crate::program::Program, fps: &[u128], di
             h
         })
         .collect();
-    // the boot's files only: a program restored with the files the lazy selection skipped
-    // loaded keeps the interfaces (and code keys) of the boot that recorded its code
-    for (i, d) in digests.iter().enumerate().take(prog.boot_files) {
+    // the boot's files (a program restored with the files the lazy selection skipped loaded keeps
+    // the interfaces, and code keys, of the boot that recorded its code), and those of the
+    // modules live edits added: they are the edited text's
+    let added = added.iter().map(|&f| f as usize).filter(|&f| f >= prog.boot_files);
+    for i in (0..prog.boot_files.min(digests.len())).chain(added) {
         if prog.front_macro_fragments.contains(&i) { continue; }
-        let (Some(&c), Some(d)) = (prog.file_crate.get(i), d.as_ref()) else { continue };
+        let (Some(&c), Some(d)) = (prog.file_crate.get(i), digests.get(i).and_then(|d| d.as_ref())) else { continue };
         if let Some(h) = per.get_mut(c as usize) {
-            h.str(prog.file_paths.get(i).map_or("", |p| p.as_str()));
+            h.str(&crate::dirs::anchored(prog.file_paths.get(i).map_or("", |p| p.as_str())));
             h.u128(d.iface);
         }
     }
     let mut out = vec![0u128; nc];
     let mut done = vec![false; nc];
-    for (c, &k) in known.iter().enumerate().take(nc) { out[c] = k; done[c] = true; }
+    for c in 0..nc {
+        if let Some(k) = known(c) { out[c] = k; done[c] = true; }
+    }
     fn go(c: usize, prog: &crate::program::Program, per: &[Sip128], out: &mut Vec<u128>, done: &mut Vec<bool>, depth: u32) -> u128 {
         if done[c] || depth > 512 {
             return out[c];
@@ -363,6 +665,84 @@ pub(crate) fn crate_ifaces_from(prog: &crate::program::Program, fps: &[u128], di
     }
     for c in 0..nc {
         go(c, prog, &per, &mut out, &mut done, 0);
+    }
+    out
+}
+
+/// Whether file `f` (any version of it) is one the boot's file selection skipped: loaded after the
+/// boot by the post-boot loader, and not by an edit that added its module (whose files the item
+/// graph has: deps.rs text_files).
+pub(crate) fn outside_boot_text(prog: &crate::program::Program, f: u32) -> bool {
+    let b = prog.first_version(f);
+    (b as usize) >= prog.boot_files && (b as usize) < prog.files.len() && !prog.front_macro_fragments.contains(&(b as usize))
+        && !prog.edit_added_files().iter().any(|x| x.0 == b)
+}
+
+/// Per crate: the text of its files the boot's file selection skipped (0: none) -- those the
+/// post-boot loader loaded since, as their versions now are, and those it has still to load, as
+/// on disk (a restored image holds the first kind past its boot files, a cold boot has only the
+/// second: the same files). The item graph and the interfaces are of the boot's files only, so
+/// the code keys take this in whole (`late_views`) and the fingerprint checks with it
+/// (Cache::fp_now): a warm run of an edit of such a file never links the old text's code.
+/// `memo`: the hash of each loaded file version so far.
+pub(crate) fn late_texts(prog: &crate::program::Program, memo: &mut std::collections::HashMap<u32, u128>) -> Vec<u128> {
+    let mut per: Vec<Vec<(&str, u128)>> = vec![Vec::new(); prog.crates.len()];
+    let added = prog.edit_added_files();
+    for f in prog.boot_files.min(prog.files.len())..prog.files.len() {
+        let f32 = f as u32;
+        if prog.is_edit_version(f32) || prog.front_macro_fragments.contains(&f) || added.iter().any(|x| x.0 == f32) { continue; }
+        let Some(&c) = prog.file_crate.get(f) else { continue };
+        let Some(path) = prog.file_paths.get(f) else { continue };
+        let now = prog.current_versions().get(&f32).copied().unwrap_or(f32);
+        let h = *memo.entry(now).or_insert_with(|| {
+            let pf = &prog.files[now as usize];
+            crate::crate_image::file_hash(path, &pf.src[..(pf.src_len as usize).min(pf.src.len())])
+        });
+        if let Some(v) = per.get_mut(c as usize) { v.push((path.as_str(), h)); }
+    }
+    for (m, (path, _, _)) in &prog.skipped_files {
+        let Some(md) = prog.mods.get(*m as usize) else { continue };
+        // (an unreadable file: its absence is the input, its load reports it)
+        let h = crate::vfs::read(path).map_or(0, |src| crate::crate_image::file_hash(path, &src));
+        if let Some(v) = per.get_mut(md.krate as usize) { v.push((path.as_str(), h)); }
+    }
+    per.into_iter().map(|mut v| {
+        if v.is_empty() { return 0; }
+        v.sort_unstable();
+        v.dedup();
+        let mut h = Sip128::new();
+        h.str("late-text");
+        for (p, x) in v { h.str(&crate::dirs::anchored(p)); h.u128(x); }
+        h.finish128()
+    }).collect()
+}
+
+/// Per crate: the late text (`late_texts`) of it and of every crate it depends on, which its code
+/// can name (0: none has any -- that crate's keys are as without it).
+pub(crate) fn late_views(prog: &crate::program::Program, late: &[u128]) -> Vec<u128> {
+    let nc = prog.crates.len();
+    let mut out = vec![0u128; nc];
+    let mut done = vec![false; nc];
+    fn go(c: usize, prog: &crate::program::Program, late: &[u128], out: &mut Vec<u128>, done: &mut Vec<bool>, depth: u32) -> u128 {
+        if done[c] || depth > 512 {
+            return out[c];
+        }
+        let mut deps: Vec<u128> = prog.crates[c].deps.iter().filter(|&&(_, d)| d as usize != c).map(|&(_, d)| go(d as usize, prog, late, out, done, depth + 1)).filter(|&x| x != 0).collect();
+        let own = late.get(c).copied().unwrap_or(0);
+        out[c] = if own == 0 && deps.is_empty() { 0 } else {
+            deps.sort_unstable();
+            deps.dedup();
+            let mut h = Sip128::new();
+            h.str("late-view");
+            h.u128(own);
+            for d in deps { h.u128(d); }
+            h.finish128()
+        };
+        done[c] = true;
+        out[c]
+    }
+    for c in 0..nc {
+        go(c, prog, late, &mut out, &mut done, 0);
     }
     out
 }

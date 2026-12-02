@@ -22,7 +22,7 @@ pub fn collect_definitions(prog: &mut Program, owner: DefId) -> Result<(), Strin
     let file = prog.def(owner).file;
     let pf = prog.files[file as usize].clone();
     let scope = prog.def(owner).scope;
-    let mut visitor = DefCollector { prog, ast: &pf.ast, file, parent_def: owner, scope, legacy: false, legacy_attrs: None, legacy_names: &NO_NAMES, call_names: Some(Vec::new()), const_ribs: false, bindings: Vec::new(), checking_defs: false, creates_defs: false, legacy_calls: Default::default(), legacy_children: Vec::new() };
+    let mut visitor = DefCollector { prog, ast: &pf.ast, file, parent_def: owner, scope, legacy: false, legacy_attrs: None, legacy_names: &NO_NAMES, call_names: Some(Vec::new()), const_ribs: false, bindings: Vec::new(), checking_defs: false, creates_defs: false, creates_defs_at: 0, legacy_calls: Default::default(), legacy_children: Vec::new(), restricted: Vec::new(), owner_lo: 0 };
     visitor.visit_item(owner)?;
     // an owner with a constant or generic-default rib is walked by the legacy pass (its
     // late.rs const-rib checks report there): no entry
@@ -53,6 +53,10 @@ pub struct LegacyOwner {
     pub ranges: Vec<(u32, u32)>,
     pub calls: crate::fxhash::HashMap<ExprId, LegacyConstArgs>,
     pub children: Vec<(ExprId, DefId)>,
+    /// the paths check_generic_path reported (a generic parameter a constant may not name, a
+    /// forward default, a const parameter's type), as offsets from the owner item's start: rustc
+    /// resolves each to an error (Res::Err), which reports nothing more (Program::const_param_restricted)
+    pub restricted: Vec<u32>,
 }
 
 pub fn lower_legacy_const_generics(prog: &mut Program) -> usize {
@@ -69,7 +73,7 @@ pub fn lower_legacy_const_generics(prog: &mut Program) -> usize {
 /// owner result (expr.rs:594-679, late.rs:5224-5283) stay exactly what a full pass computes.
 /// `None` re-lowers every owner.
 pub fn lower_legacy_const_generics_in(prog: &mut Program, visible: Option<&[bool]>) -> usize {
-    if std::env::var_os("MAKEPAD_RUN_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: legacy whole={} scoped={}", usize::from(visible.is_none()), usize::from(visible.is_some())); }
+    if std::env::var_os("RELAX_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: legacy whole={} scoped={}", usize::from(visible.is_none()), usize::from(visible.is_some())); }
     let sees = |prog: &Program, d: DefId| visible.map_or(true, |v| v.get(prog.def(d).krate as usize).copied().unwrap_or(true));
     let mut owners: Vec<_> = Vec::new();
     // (the defs of the files of the visible crates, from the per-file index: a scoped pass does
@@ -122,7 +126,7 @@ pub fn lower_legacy_const_generics_added(prog: &mut Program, first_def: usize, v
 /// after the suffix start (Program::retain_collected_prefix). They lower first, as the whole
 /// pass lowers its owners in definition order, so the definitions come out with the same ids.
 pub fn lower_legacy_const_generics_relinked(prog: &mut Program, first_def: usize, visible: &[bool], relinked: &[DefId]) -> usize {
-    if std::env::var_os("MAKEPAD_RUN_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: legacy added=1"); }
+    if std::env::var_os("RELAX_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: legacy added=1"); }
     let mut owners: Vec<DefId> = Vec::new();
     for &owner in &prog.collected_definitions {
         if owner.0 as usize >= first_def { owners.push(owner); }
@@ -153,18 +157,19 @@ pub fn lower_legacy_const_owners(prog: &mut Program, owners: &[DefId]) -> usize 
         // definition collection over the same syntax): every lower_legacy_call returns before
         // resolving, the walk splits nothing and creates nothing -- its result is empty
         if prog.legacy_call_names.get(&owner).is_some_and(|c| !c.iter().any(|s| names.contains(s))) {
-            results.push((owner, std::sync::Arc::new(LegacyOwner { file, ranges: Vec::new(), calls: Default::default(), children: Vec::new() })));
+            results.push((owner, std::sync::Arc::new(LegacyOwner { file, ranges: Vec::new(), calls: Default::default(), children: Vec::new(), restricted: Vec::new() })));
             continue;
         }
         let pf = prog.files[file as usize].clone();
         let mut visitor = DefCollector { prog, ast: &pf.ast, file, parent_def: owner, scope,
-            legacy: true, legacy_attrs: Some(&attrs), legacy_names: &names, call_names: None, const_ribs: false, bindings: Vec::new(), checking_defs: false, creates_defs: false,
-            legacy_calls: Default::default(), legacy_children: Vec::new() };
+            legacy: true, legacy_attrs: Some(&attrs), legacy_names: &names, call_names: None, const_ribs: false, bindings: Vec::new(), checking_defs: false, creates_defs: false, creates_defs_at: 0,
+            legacy_calls: Default::default(), legacy_children: Vec::new(), restricted: Vec::new(), owner_lo: pf.ast.item(item).lo };
         if let Err(error) = visitor.visit_item(owner) { visitor.prog.errors.push(error); }
         let calls = visitor.legacy_calls;
         let children = visitor.legacy_children;
+        let restricted = visitor.restricted;
         let ranges = if calls.is_empty() { Vec::new() } else { prog.item_expr_ranges(file, item) };
-        let result = LegacyOwner { file, ranges, calls, children };
+        let result = LegacyOwner { file, ranges, calls, children, restricted };
         results.push((owner, std::sync::Arc::new(result)));
     }
     // No preemption point exists in declaration collection. The front writer
@@ -330,13 +335,21 @@ struct DefCollector<'a> {
     bindings: Vec<ValueRib>,
     checking_defs: bool,
     creates_defs: bool,
+    /// where the checked argument first creates a definition (rustc's error span)
+    creates_defs_at: u32,
     legacy_calls: crate::fxhash::HashMap<ExprId, LegacyConstArgs>,
     legacy_children: Vec<(ExprId, DefId)>,
+    /// the legacy pass: LegacyOwner::restricted, and the owner item's start they are offsets from
+    restricted: Vec<u32>,
+    owner_lo: u32,
 }
 
 impl DefCollector<'_> {
     fn create_def(&mut self, node: NodeId, name: Option<crate::program::Sym>, kind: DefKind) -> DefId {
-        if self.checking_defs { self.creates_defs = true; return self.parent_def; }
+        if self.checking_defs {
+            if let (false, NodeId::AnonConst(e) | NodeId::InlineConst(e) | NodeId::Closure(e)) = (self.creates_defs, node) { self.creates_defs_at = self.ast.expr(e).lo; }
+            self.creates_defs = true; return self.parent_def;
+        }
         let key = (self.file, node);
         if let Some(&def) = self.prog.node_id_to_def_id.get(&key) { return def; }
         let next = self.prog.def_disambiguators.entry((self.parent_def, kind, name)).or_default();
@@ -388,8 +401,7 @@ impl DefCollector<'_> {
 
     // rustc_resolve/src/late.rs:5224-5283 and ident.rs:1609-1780.
     // Generic and constant ribs share the lexical stack with legacy-call resolution.
-    fn push_item_generics(&mut self, owner: DefId) {
-        let item = self.prog.def(owner).item;
+    fn push_item_generics(&mut self, item: ItemId) {
         let kind = self.ast.item(item).kind;
         let g = match kind {
             ItemKind::Trait(r) => { self.bindings.push(ValueRib::SelfParam); self.ast.row(r).generics }
@@ -406,10 +418,11 @@ impl DefCollector<'_> {
 
     fn check_generic_path(&mut self, p: Path, type_ns: bool) {
         if !self.legacy || self.checking_defs || p.global() || !p.no_qself() { return; }
+        if !self.bindings.iter().any(|rib| matches!(rib, ValueRib::Constant { .. } | ValueRib::Forward(_))) { return; }
         let Some(first) = self.ast.segs(p.segs).first() else { return; };
         let type_ns = type_ns || p.segs.len() > 1;
         let pf = &self.prog.files[self.file as usize];
-        let name = pf.text(first.name);
+        let name = pf.seg_text(*first);
         let mut restriction = None;
         let mut forward = false;
         let mut found = false;
@@ -421,9 +434,9 @@ impl DefCollector<'_> {
                 ValueRib::Forward(names) => {
                     if names.iter().any(|n| pf.text(*n) == name) { forward = true; }
                 }
-                ValueRib::Generic(binding, ty) if *ty == type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, first.name.lo) => { found = true; break; }
+                ValueRib::Generic(binding, ty) if *ty == type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, self.ast.seg_name(*first).lo) => { found = true; break; }
                 ValueRib::SelfParam if type_ns && name == "Self" => { found = true; break; }
-                ValueRib::Binding(binding) if !type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, first.name.lo) => return,
+                ValueRib::Binding(binding) if !type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, self.ast.seg_name(*first).lo) => return,
                 ValueRib::Module(scope) => {
                     if let Some(sym) = self.prog.syms.get(name) {
                         if self.prog.lookup_in_module(*scope, sym, type_ns, &mut Vec::new()).is_some() { return; }
@@ -433,40 +446,66 @@ impl DefCollector<'_> {
             }
         }
         if !found { return; }
+        // rustc_resolve late.rs / diagnostics.rs ResolutionError: ParamInNonTrivialAnonConst and
+        // ParamInEnumDiscriminant carry no code; the path then resolves to an error
         let message = if forward {
-            Some("E0128: generic parameter defaults cannot reference parameters before they are declared".to_string())
+            Some("E0128: generic parameter defaults cannot reference parameters before they are declared")
         } else { restriction.map(|r| match r {
-            ConstRestriction::NonTrivial => format!("generic parameters may not be used in const operations: `{name}`"),
-            ConstRestriction::Discriminant => format!("generic parameters may not be used in enum discriminant values: `{name}`"),
-            ConstRestriction::ParamTy => format!("E0770: the type of const parameters must not depend on other generic parameters: `{name}`"),
+            ConstRestriction::NonTrivial => "generic parameters may not be used in const operations",
+            ConstRestriction::Discriminant => "generic parameters may not be used in enum discriminant values",
+            ConstRestriction::ParamTy => "E0770: the type of const parameters must not depend on other generic parameters",
         }) };
         if let Some(message) = message {
-            let error = self.prog.record_error(self.file, p.lo, "resolve", message);
+            let error = if message.starts_with('E') { self.prog.record_error(self.file, p.lo, "resolve", message.into()) }
+                else { self.prog.record_uncoded_error(self.file, p.lo, "resolve", message.into()) };
             if !self.prog.errors.contains(&error) { self.prog.errors.push(error); }
+            if p.lo >= self.owner_lo && !self.restricted.contains(&(p.lo - self.owner_lo)) { self.restricted.push(p.lo - self.owner_lo); }
+        }
+    }
+
+    /// The impl or trait item that lists `child` in this collector's file version: `parent`'s own
+    /// item when its def is in that version. A live edit moves the defs of the items it pairs to
+    /// the new version; an item the edit removed keeps its def in the old one, so its parent's
+    /// item is the old version's impl or trait that lists it -- never the new version's item
+    /// number read in the old version's tree.
+    fn container_item(&self, parent: DefId, child: ItemId) -> ItemId {
+        let p = self.prog.def(parent);
+        if p.file == self.file { return p.item; }
+        // (an impl in a fn body is in the file's lazily parsed part, whose ids follow the tree's)
+        let trees = std::iter::once(self.ast).chain(self.ast.part.get().map(|p| &**p));
+        let found = trees.flat_map(|t| t.items.iter().enumerate().map(move |(i, it)| (ItemId(t.base[23] + i as u32), it.kind))).find(|&(_, kind)| match kind {
+            ItemKind::Impl(r) => self.ast.list(self.ast.row(r).items).contains(&child),
+            ItemKind::Trait(r) => self.ast.list(self.ast.row(r).items).contains(&child),
+            _ => false,
+        });
+        match found {
+            Some((id, _)) => id,
+            None => panic!("item {} of `{}` is listed by no impl or trait of its file version", child.0, self.prog.def_path(parent)),
         }
     }
 
     fn visit_item(&mut self, owner: DefId) -> Result<(), String> {
         if self.legacy {
-            let parent = self.prog.def(owner).parent;
+            let (parent, own) = (self.prog.def(owner).parent, self.prog.def(owner).item);
             if parent != crate::program::NO_DEF && matches!(self.prog.def(parent).kind, DefKind::Trait | DefKind::Impl) {
-                self.push_item_generics(parent);
+                let container = self.container_item(parent, own);
+                self.push_item_generics(container);
             }
-            self.push_item_generics(owner);
+            self.push_item_generics(own);
         }
         let item = self.prog.def(owner).item;
         match self.ast.item(item).kind {
             ItemKind::Fn(sig, _, _) => {
                 let sig = *self.ast.fn_sig(sig);
                 self.visit_generics(sig.generics);
-                if let Some(SelfParam::Typed(_, ty)) = sig.self_param { self.visit_ty(ty, false); }
+                if let Some(SelfParam::Typed(_, ty)) = sig.self_param.get() { self.visit_ty(ty, false); }
                 for p in self.ast.list(sig.params) { self.visit_pat(p.pat); self.visit_ty(p.ty, false); self.bind_pat(p.pat); }
                 if sig.asyncness && self.prog.def(owner).kind != DefKind::ForeignFn {
                     // Nightly :270: the written output is inside the return opaque;
                     // the body is inside the desugared coroutine closure.
                     let ret = self.create_def(NodeId::AsyncReturn(item), None, DefKind::OpaqueTy);
                     let saved = self.with_parent(ret);
-                    if let Some(t) = sig.ret { self.visit_ty(t, true); }
+                    if let Some(t) = sig.ret.get() { self.visit_ty(t, true); }
                     self.parent_def = saved;
                     if let Some(b) = self.prog.fn_body(self.file, item)? {
                         let closure = self.create_def(NodeId::AsyncBody(item), None, DefKind::Closure);
@@ -475,7 +514,7 @@ impl DefCollector<'_> {
                         self.parent_def = saved;
                     }
                 } else {
-                    if let Some(t) = sig.ret { self.visit_ty(t, true); }
+                    if let Some(t) = sig.ret.get() { self.visit_ty(t, true); }
                     if let Some(b) = self.prog.fn_body(self.file, item)? { self.visit_block(b); }
                 }
             }
@@ -488,14 +527,14 @@ impl DefCollector<'_> {
                     let vd = self.prog.variants[self.prog.def(owner).sub as usize][i];
                     let saved = self.with_parent(vd);
                     self.visit_variant_data(v.data);
-                    if let Some(e) = v.disc { self.visit_const(e, Some(ConstRestriction::Discriminant), false); }
+                    if let Some(e) = v.disc.get() { self.visit_const(e, Some(ConstRestriction::Discriminant), false); }
                     self.parent_def = saved;
                 }
             }
             ItemKind::TypeAlias(r) => {
                 let TypeAliasItem { generics, bounds, ty } = *self.ast.row(r);
                 self.visit_generics(generics); self.visit_bounds(bounds, true);
-                if let Some(t) = ty { self.visit_ty(t, true); }
+                if let Some(t) = ty.get() { self.visit_ty(t, true); }
             }
             ItemKind::Const(ty, _) => {
                 if let Some(t) = ty.get() { self.visit_ty(t, false); }
@@ -516,7 +555,7 @@ impl DefCollector<'_> {
             ItemKind::Impl(r) => {
                 let ImplItem { generics, trait_, self_ty, .. } = *self.ast.row(r);
                 self.visit_generics(generics);
-                if let Some(p) = trait_ { self.visit_path(p, false); }
+                if let Some(p) = trait_.get() { self.visit_path(p, false); }
                 self.visit_ty(self_ty, false);
             }
             _ => {}
@@ -529,14 +568,14 @@ impl DefCollector<'_> {
     }
     fn visit_fields(&mut self, fields: List<FieldDef>) {
         for (i, f) in self.ast.list(fields).iter().enumerate() {
-            let name = match f.name {
+            let name = match f.name.get() {
                 Some(name) => self.prog.ident(self.file, name),
                 None => self.prog.syms.intern(&i.to_string()),
             };
             let def = self.create_def(NodeId::Field(fields.lo + i as u32), Some(name), DefKind::Field);
             let saved = self.with_parent(def);
             self.visit_ty(f.ty, false);
-            if let Some(e) = f.default { self.visit_anon_const(e); }
+            if let Some(e) = f.default.get() { self.visit_anon_const(e); }
             self.parent_def = saved;
         }
     }
@@ -553,7 +592,7 @@ impl DefCollector<'_> {
             match p.kind {
                 GenericParamKind::Type(bounds, ty) => {
                     self.visit_bounds(bounds, false);
-                    if let Some(t) = ty {
+                    if let Some(t) = ty.get() {
                         let saved = self.bindings.len();
                         self.const_ribs = true;
                         if self.legacy { self.bindings.push(ValueRib::Forward(self.ast.list(params)[index..].iter().map(|p| p.name).collect())); }
@@ -567,7 +606,7 @@ impl DefCollector<'_> {
                     if self.legacy { self.bindings.push(ValueRib::Constant { reason: ConstRestriction::ParamTy, repeat: false }); }
                     self.visit_ty(ty, false);
                     self.bindings.truncate(saved);
-                    if let Some(e) = val {
+                    if let Some(e) = val.get() {
                         if self.legacy { self.bindings.push(ValueRib::Forward(self.ast.list(params)[index..].iter().map(|p| p.name).collect())); }
                         self.visit_anon_const(e);
                         self.bindings.truncate(saved);
@@ -588,15 +627,15 @@ impl DefCollector<'_> {
     fn visit_path(&mut self, p: Path, opaque: bool) {
         if let Some(q) = self.ast.qself(&p).copied() {
             self.visit_ty(q.ty, opaque);
-            if let Some(path) = q.trait_path { self.visit_path(path, opaque); }
+            if let Some(path) = q.trait_path.get() { self.visit_path(path, opaque); }
         }
-        for s in self.ast.segs(p.segs) { self.visit_args(s.args(), opaque); }
+        for s in self.ast.segs(p.segs) { self.visit_args(self.ast.seg_args(*s), opaque); }
     }
     fn visit_args(&mut self, args: GenericArgsId, opaque: bool) {
-        match self.ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for arg in self.ast.list(*args) {
-                match *arg {
-                    GenericArg::Type(t) => {
+        match self.ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for arg in self.ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => {
                         // A bare generic argument is syntactically a type until
                         // resolution chooses the const-parameter namespace.
                         if let Ty::Path(p) = *self.ast.ty(t) {
@@ -604,15 +643,24 @@ impl DefCollector<'_> {
                         }
                         self.visit_ty(t, opaque);
                     }
-                    GenericArg::Const(e) => self.visit_anon_const(e),
-                    GenericArg::Binding(_, args, t) => { self.visit_args(args, opaque); self.visit_ty(t, opaque); }
-                    GenericArg::Constraint(_, args, bs) => { self.visit_args(args, opaque); self.visit_bounds(bs, opaque); },
-                    GenericArg::Lifetime(_) => {}
+                    GenericArgKind::Const(e) => self.visit_anon_const(e),
+                    GenericArgKind::Binding(row) => {
+                        let row = self.ast.row(row);
+                        self.visit_args(row.args, opaque);
+                        self.visit_ty(row.ty, opaque);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = self.ast.row(row);
+                        self.visit_args(row.args, opaque);
+                        self.visit_bounds(row.bounds, opaque);
+                    }
+                    GenericArgKind::Lifetime(_) => {}
                 }
             },
-            Some(GenericArgs::Paren(ps, r)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ps, ret: r } = self.ast.row(row);
                 for t in self.ast.list(*ps) { self.visit_ty(*t, opaque); }
-                if let Some(t) = r { self.visit_ty(*t, opaque); }
+                if let Some(t) = &r.get() { self.visit_ty(*t, opaque); }
             }
             None => {}
         }
@@ -632,7 +680,7 @@ impl DefCollector<'_> {
             Ty::Fn(f) => {
                 let f = *self.ast.fn_ptr(f); self.visit_generic_params(f.hrtb);
                 for t in self.ast.list(f.params) { self.visit_ty(*t, opaque); }
-                if let Some(t) = f.ret { self.visit_ty(t, opaque); }
+                if let Some(t) = f.ret.get() { self.visit_ty(t, opaque); }
             }
             Ty::DynTrait(bs, _) => self.visit_bounds(bs, opaque),
             Ty::Mac(m) => { let m = *self.ast.row(m); self.visit_mac(m) }
@@ -642,11 +690,11 @@ impl DefCollector<'_> {
     fn is_potential_trivial_const_arg(&self, e: ExprId) -> bool {
         // rustc_ast/src/ast.rs:1420-1442: exactly one brace layer.
         let e = match self.ast.expr(e).kind {
-            ExprKind::Block(b, l) if l.is_none() => match self.ast.stmts(b) { [Stmt::Expr(e, false)] => *e, _ => e },
+            ExprKind::Block(b, l) if l.is_none() => match self.ast.stmts(b) { [Stmt::Expr(false, e)] => *e, _ => e },
             _ => e,
         };
         match self.ast.expr(e).kind {
-            ExprKind::Path(p) => p.no_qself() && !p.global() && p.segs.len() == 1 && self.ast.gargs(self.ast.segs(p.segs)[0].args()).is_none(),
+            ExprKind::Path(p) => p.no_qself() && !p.global() && p.segs.len() == 1 && self.ast.gargs(self.ast.seg_args(self.ast.segs(p.segs)[0])).is_none(),
             _ => false,
         }
     }
@@ -672,18 +720,21 @@ impl DefCollector<'_> {
             self.scope = scope;
             if self.legacy && !self.checking_defs { self.bindings.push(ValueRib::Module(scope)); }
         }
-        for s in self.ast.list(self.ast.block(b).stmts) {
+        for s in self.ast.list(self.ast.block(b).stmts()) {
             match *s {
                 Stmt::Let(r) => {
                     let LetStmt { pat, ty, init, else_, .. } = *self.ast.row(r);
-                    self.visit_pat(pat); if let Some(t) = ty { self.visit_ty(t, false); }
-                    if let Some(e) = init { self.visit_expr(e); } if let Some(b) = else_ { self.visit_block(b); }
+                    self.visit_pat(pat); if let Some(t) = ty.get() { self.visit_ty(t, false); }
+                    if let Some(e) = init.get() { self.visit_expr(e); } if let Some(b) = else_.get() { self.visit_block(b); }
                     self.bind_pat(pat);
                 }
-                Stmt::Expr(e, _) => self.visit_expr(e),
+                Stmt::Expr(_, e) => self.visit_expr(e),
                 Stmt::Attrs(r) => self.visit_expr(self.ast.row(r).expr),
                 Stmt::Item(i) => {
-                    if self.checking_defs { self.creates_defs = true; continue; }
+                    if self.checking_defs {
+                        if !self.creates_defs { self.creates_defs_at = self.ast.item(i).lo; }
+                        self.creates_defs = true; continue;
+                    }
                     if !self.legacy {
                         if let Some(&d) = self.prog.item_defs.get(&(self.file, i.0)) {
                             self.prog.defs[d.0 as usize].parent = self.parent_def;
@@ -698,15 +749,24 @@ impl DefCollector<'_> {
     }
     fn visit_pat(&mut self, p: PatId) {
         match *self.ast.pat(p) {
-            Pat::Ident { sub: Some(p), .. } | Pat::Ref(_, p) | Pat::Paren(p) | Pat::Box(p) => self.visit_pat(p),
+            Pat::Ident { sub, .. } if let Some(p) = sub.get() => self.visit_pat(p),
+            Pat::Ref(_, p) | Pat::Paren(p) | Pat::Box(p) => self.visit_pat(p),
             Pat::Lit(e) => self.visit_expr(e),
-            Pat::Range(a, b, _) => { if let Some(e) = a { self.visit_expr(e); } if let Some(e) = b { self.visit_expr(e); } }
+            Pat::Range(a, b, _) => { if let Some(e) = a.get() { self.visit_expr(e); } if let Some(e) = b.get() { self.visit_expr(e); } }
             Pat::Path(p) => self.visit_path(p, false),
-            Pat::TupleStruct(p, ps) => { self.visit_path(p, false); for p in self.ast.list(ps) { self.visit_pat(*p); } }
-            Pat::Struct(p, fs, _) => { self.visit_path(p, false); for f in self.ast.list(fs) { self.visit_pat(f.pat); } }
+            Pat::TupleStruct(r) => {
+                let row = self.ast.row(r);
+                self.visit_path(row.path, false);
+                for p in self.ast.list(row.fields) { self.visit_pat(*p); }
+            }
+            Pat::Struct(r) => {
+                let row = self.ast.row(r);
+                self.visit_path(row.path, false);
+                for f in self.ast.list(row.fields()) { self.visit_pat(f.pat); }
+            }
             Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for p in self.ast.list(ps) { self.visit_pat(*p); },
             Pat::Mac(m) => { let m = *self.ast.row(m); self.visit_mac(m) }
-            Pat::Wild | Pat::Rest | Pat::Ident { sub: None, .. } => {}
+            Pat::Wild | Pat::Rest | Pat::Ident { .. } => {}
         }
     }
     fn visit_expr(&mut self, e: ExprId) {
@@ -726,8 +786,8 @@ impl DefCollector<'_> {
                 let def = self.create_def(NodeId::Closure(e), None, DefKind::Closure);
                 let saved = self.with_parent(def);
                 let bindings = self.bindings.len();
-                for p in self.ast.list(params) { self.visit_pat(p.pat); if let Some(t) = p.ty { self.visit_ty(t, false); } self.bind_pat(p.pat); }
-                if let Some(t) = ret { self.visit_ty(t, false); } self.visit_expr(body); self.parent_def = saved;
+                for p in self.ast.list(params) { self.visit_pat(p.pat); if let Some(t) = p.ty.get() { self.visit_ty(t, false); } self.bind_pat(p.pat); }
+                if let Some(t) = ret.get() { self.visit_ty(t, false); } self.visit_expr(body); self.parent_def = saved;
                 self.bindings.truncate(bindings);
             }
             ExprKind::Async(_, b) => {
@@ -745,11 +805,12 @@ impl DefCollector<'_> {
                 self.visit_expr(f); for e in self.ast.list(args) { self.visit_expr(*e); }
             }
             ExprKind::MethodCall(recv, row) => {
-                let MethodCallRow { turbofish, args, .. } = *self.ast.row(row);
+                let MethodCallRow { seg, args } = *self.ast.row(row);
+                let turbofish = self.ast.seg_args(seg);
                 self.visit_expr(recv); self.visit_args(turbofish, false); for e in self.ast.list(args) { self.visit_expr(*e); }
             }
             ExprKind::Cast(e, t) => { self.visit_expr(e); self.visit_ty(t, false); }
-            ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::Loop(b, _) => self.visit_block(b),
+            ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) | ExprKind::Loop(b, _) => self.visit_block(b),
             // rustc_resolve/src/late.rs:4080-4097,4275,5365-5403: initializer
             // before bindings; condition bindings live in the then/body rib only.
             ExprKind::If(e, b, other) => {
@@ -764,7 +825,7 @@ impl DefCollector<'_> {
                 for a in self.ast.list(arms) {
                     let bindings = self.bindings.len();
                     self.visit_pat(a.pat); self.bind_pat(a.pat);
-                    if let Some(e) = a.guard { self.visit_expr(e); } self.visit_expr(a.body);
+                    if let Some(e) = a.guard.get() { self.visit_expr(e); } self.visit_expr(a.body);
                     self.bindings.truncate(bindings);
                 }
             }
@@ -781,7 +842,9 @@ impl DefCollector<'_> {
             ExprKind::Break(_, v) | ExprKind::Return(v) | ExprKind::Yield(v) => if let Some(e) = v.get() { self.visit_expr(e); },
             ExprKind::Tuple(es) | ExprKind::Array(es) => for e in self.ast.list(es) { self.visit_expr(*e); },
             ExprKind::Struct(row) => {
-                let StructRow { path: p, fields: fs, base, .. } = *self.ast.row(row);
+                let row = self.ast.row(row);
+                let StructRow { path: p, base, .. } = *row;
+                let fs = row.fields();
                 self.visit_path(p, false); for f in self.ast.list(fs) { self.visit_expr(f.expr); }
                 if let Some(e) = base.get() { self.visit_expr(e); }
             }
@@ -795,13 +858,14 @@ impl DefCollector<'_> {
         match *self.ast.pat(p) {
             Pat::Ident { name, sub, .. } => {
                 self.bindings.push(ValueRib::Binding(name));
-                if let Some(p) = sub { self.bind_pat(p); }
+                if let Some(p) = sub.get() { self.bind_pat(p); }
             }
             Pat::Ref(_, p) | Pat::Paren(p) | Pat::Box(p) => self.bind_pat(p),
-            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) | Pat::TupleStruct(_, ps) => {
+            Pat::TupleStruct(r) => for &p in self.ast.list(self.ast.row(r).fields) { self.bind_pat(p); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
                 for &p in self.ast.list(ps) { self.bind_pat(p); }
             }
-            Pat::Struct(_, fs, _) => for f in self.ast.list(fs) { self.bind_pat(f.pat); },
+            Pat::Struct(r) => for f in self.ast.list(self.ast.row(r).fields()) { self.bind_pat(f.pat); },
             _ => {}
         }
     }
@@ -811,8 +875,8 @@ impl DefCollector<'_> {
         let ExprKind::Path(path) = self.ast.expr(callee).kind else { return; };
         if !path.no_qself() { return; }
         let Some(last) = self.ast.segs(path.segs).last() else { return; };
-        if self.ast.gargs(last.args()).is_some() { return; }
-        let text = self.prog.files[self.file as usize].text(last.name);
+        if self.ast.gargs(self.ast.seg_args(*last)).is_some() { return; }
+        let text = self.prog.files[self.file as usize].seg_text(*last);
         let text = text.strip_prefix("r#").unwrap_or(text).to_string();
         let name = self.prog.syms.intern(&text);
         if let Some(names) = self.call_names.as_mut() { names.push(name); }
@@ -824,10 +888,10 @@ impl DefCollector<'_> {
         if !path.no_qself() { return; }
         let segments = self.ast.segs(path.segs);
         let Some(last) = segments.last() else { return; };
-        if self.ast.gargs(last.args()).is_some() { return; }
+        if self.ast.gargs(self.ast.seg_args(*last)).is_some() { return; }
         {
             let pf = &self.prog.files[self.file as usize];
-            let text = pf.text(last.name);
+            let text = pf.seg_text(*last);
             let text = text.strip_prefix("r#").unwrap_or(text);
             if !self.prog.syms.get(text).is_some_and(|s| self.legacy_names.contains(&s)) { return; }
         }
@@ -839,9 +903,9 @@ impl DefCollector<'_> {
             for rib in self.bindings.iter().rev() {
                 match rib {
                     ValueRib::Binding(binding) => {
-                        if pf.text(*binding) == pf.text(last.name) && pf.hyg_visible(binding.lo, last.name.lo) { return; }
+                        if pf.text(*binding) == pf.seg_text(*last) && pf.hyg_visible(binding.lo, self.ast.seg_name(*last).lo) { return; }
                     }
-                    ValueRib::Generic(binding, false) if pf.text(*binding) == pf.text(last.name) => return,
+                    ValueRib::Generic(binding, false) if pf.text(*binding) == pf.seg_text(*last) => return,
                     ValueRib::Generic(..) | ValueRib::SelfParam | ValueRib::Constant { .. } | ValueRib::Forward(_) => {},
                     ValueRib::Module(scope) => {
                         if let Some(d) = self.prog.lookup_in_module(*scope, segs[0].1, false, &mut Vec::new()) {
@@ -866,12 +930,13 @@ impl DefCollector<'_> {
                 self.legacy_children.push((arg, child));
                 // WillCreateDefIdsVisitor (expr.rs:90-109) uses the same AST walk;
                 // the checking mode records definition-producing nodes without installing them.
-                self.checking_defs = true; self.creates_defs = false;
+                self.checking_defs = true; self.creates_defs = false; self.creates_defs_at = self.ast.expr(arg).lo;
                 self.visit_expr(arg);
                 self.checking_defs = false;
+                // (once per call, at the node that creates the definition: InvalidLegacyConstGenericArg)
                 if self.creates_defs && !split.invalid {
-                    let error = self.prog.record_error(self.file, self.ast.expr(arg).lo, "legacy_const_generics",
-                        "invalid legacy const generic argument; use a const generic argument in the path instead".into());
+                    let error = self.prog.record_uncoded_error(self.file, self.creates_defs_at, "resolve",
+                        "invalid argument to a legacy const generic: cannot have const blocks, closures, async blocks or items".into());
                     if !self.prog.errors.contains(&error) { self.prog.errors.push(error); }
                     split.invalid = true;
                 }
@@ -886,11 +951,11 @@ impl DefCollector<'_> {
         if m.args == NO_MAC_ARGS { return; }
         let args = *self.ast.mac_arg(m.args);
         for e in self.ast.list(args.exprs) { self.visit_expr(*e); }
-        if let Some(p) = args.pat { self.visit_pat(p); } if let Some(e) = args.guard { self.visit_expr(e); }
-        if let Some(asm) = args.asm {
+        if let Some(p) = args.pat.get() { self.visit_pat(p); } if let Some(e) = args.guard.get() { self.visit_expr(e); }
+        if let Some(asm) = args.asm.get() {
             for op in self.ast.list(asm.ops) {
-                if let Some(e) = op.input { if op.dir == AsmDir::Const { self.visit_anon_const(e); } else { self.visit_expr(e); } }
-                if let Some(e) = op.output { self.visit_expr(e); }
+                if let Some(e) = op.input.get() { if op.dir == AsmDir::Const { self.visit_anon_const(e); } else { self.visit_expr(e); } }
+                if let Some(e) = op.output.get() { self.visit_expr(e); }
             }
         }
     }
@@ -951,7 +1016,7 @@ mod tests {
         let before = prog.defs.len();
         for d in 0..before { if prog.def(DefId(d as u32)).kind == DefKind::Fn { collect_definitions(&mut prog, DefId(d as u32)).unwrap(); } }
         assert_eq!(prog.defs.len(), before);
-        let files = prog.current_source_files().into_iter().collect();
+        let files = prog.current_source_module_files(|_| true).into_iter().collect();
         let new = prog.recollect_check_crate(0, files).unwrap();
         assert!(!new.is_empty());
         for (&key, &d) in &prog.node_id_to_def_id {
@@ -1095,7 +1160,30 @@ mod legacy_attribute_tests {
 crate::collected_enum!(NodeId; 0 => AnonConst(e), 1 => InlineConst(e), 2 => OpaqueTy(t), 3 => AsyncReturn(i), 4 => AsyncBody(i), 5 => Closure(e), 6 => Field(n));
 crate::collected_fields!(LegacyConstArgs, callee, positions, const_args, value_args, invalid);
 
-crate::collected_fields!(LegacyOwner, file, ranges, calls, children);
+impl crate::crate_image::Codec for LegacyOwner {
+    fn put(&self, w: &mut Vec<u8>) {
+        let flags = (!self.ranges.is_empty() as u8)
+            | ((!self.calls.is_empty() as u8) << 1)
+            | ((!self.children.is_empty() as u8) << 2)
+            | ((!self.restricted.is_empty() as u8) << 3);
+        flags.put(w);
+        crate::collected::put_var(w, self.file as u64);
+        if !self.ranges.is_empty() { self.ranges.put(w); }
+        if !self.calls.is_empty() { self.calls.put(w); }
+        if !self.children.is_empty() { self.children.put(w); }
+        if !self.restricted.is_empty() { self.restricted.put(w); }
+    }
+    fn get(r: &mut crate::crate_image::Decode<'_>) -> Option<Self> {
+        let flags = u8::get(r)?;
+        if flags & !0x0f != 0 { return None; }
+        let file = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let ranges = if flags & 1 != 0 { crate::crate_image::Codec::get(r)? } else { Vec::new() };
+        let calls = if flags & 2 != 0 { crate::crate_image::Codec::get(r)? } else { Default::default() };
+        let children = if flags & 4 != 0 { crate::crate_image::Codec::get(r)? } else { Vec::new() };
+        let restricted = if flags & 8 != 0 { crate::crate_image::Codec::get(r)? } else { Vec::new() };
+        Some(Self { file, ranges, calls, children, restricted })
+    }
+}
 
 #[cfg(test)]
 mod round45_tests {

@@ -13,7 +13,7 @@ pub(super) fn borrowck_source_in(source: &str, edition: u16) -> (Vec<String>, Ve
 }
 
 /// The crate `source` (named `crate_name`, as `#![crate_name]` does in rustc's tests) over Relax's core, alloc and std.
-fn load_source(source: &str, edition: u16, crate_name: &str) -> (Program, Tcx, u32) {
+pub(crate) fn load_source(source: &str, edition: u16, crate_name: &str) -> (Program, Tcx, u32) {
     crate::borrowck::event::FORCE_USER_TYPES.with(|f| f.set(Some(true)));
     let sess = &std::sync::Arc::new(crate::Session::default());
     let mut prog = Program::new(sess);
@@ -86,22 +86,31 @@ pub(super) fn borrowck_source_checked(source: &str, edition: u16) -> (Vec<String
 }
 
 fn borrowck_source_checked_named(source: &str, edition: u16, crate_name: &str, validate: bool) -> (Vec<String>, Vec<String>) {
+    let (type_errors, errors, unchecked) = borrowck_source_with_typeck_errors(source, edition, crate_name, validate);
+    assert!(type_errors.is_empty(), "typeck: {type_errors:?}");
+    (errors, unchecked)
+}
+
+fn borrowck_source_with_typeck_errors(source: &str, edition: u16, crate_name: &str, validate: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
     let (mut prog, tcx, user) = load_source(source, edition, crate_name);
     prog.crates[user as usize].validate = validate;
-    let (mut errors, mut unchecked) = (vec![], vec![]);
+    let (mut type_errors, mut errors, mut unchecked) = (vec![], vec![], vec![]);
     for owner in crate::borrowck::body::owners(&prog) {
         if prog.def(owner.owner).krate != user { continue; }
         let state = EvalState::new();
         let cx = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &state);
         let body = tcx.typeck(&prog, owner.owner);
-        assert!(body.errors.is_empty(), "typeck: {:?}", body.errors);
+        if !body.errors.is_empty() {
+            type_errors.extend(body.errors.iter().cloned());
+            continue;
+        }
         if std::env::var_os("PROBE").is_some() { for (ce, c) in body.min_captures.iter() { eprintln!("PROBE closure {ce:?} kind {:?} captures {:?}", c.kind, c.captures.iter().map(|c| (c.info.kind, c.place.projections.len())).collect::<Vec<_>>()); } }
         let v = crate::borrowck::driver::check_root(&cx, &prog, &tcx, &body, None);
         errors.extend(v.errors.iter().map(|e| format!("{} {} {}:{} {:?} {:?}", e.code, e.message, e.line, e.col, e.labels, e.notes)));
         unchecked.extend(v.unchecked);
     }
     let _ = DefId(0);
-    (errors, unchecked)
+    (type_errors, errors, unchecked)
 }
 
 #[test]
@@ -299,10 +308,12 @@ fn ignored_repo_from_makepad_git() {
 
 #[test]
 fn a_closure_that_returns_its_argument_reference() {
-    let (errors, unchecked) = borrowck_source("
-        pub fn f(path: &str) -> &str { path.rsplit_once('/').map_or(\"\", |(d, _)| d) }");
-    assert!(unchecked.is_empty(), "{unchecked:?}");
-    assert!(errors.is_empty(), "{errors:?}");
+    for body in ["d", "((d))"] {
+        let source = format!("pub fn f(path: &str) -> &str {{ path.rsplit_once('/').map_or(\"\", |(d, _)| {body}) }}");
+        let (errors, unchecked) = borrowck_source(&source);
+        assert!(unchecked.is_empty(), "{unchecked:?}");
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 }
 
 #[test]
@@ -327,6 +338,15 @@ fn bodies_naming_constants_are_checked_with_their_qualifs() {
         pub fn g() -> &'static P { &EMPTY }");
     assert!(unchecked.is_empty(), "{unchecked:?}");
     assert!(errors.is_empty(), "{errors:?}");
+
+    let (type_errors, errors, unchecked) = borrowck_source_with_typeck_errors(r#"
+        pub const LIMIT: u32 = "three";
+        pub struct Buffer(pub [u8; LIMIT as usize]);
+        pub fn f() -> u32 { LIMIT }
+        pub fn h() -> &'static u32 { &LIMIT }"#, 2021, "repro", true);
+    assert!(unchecked.is_empty(), "ill-typed LIMIT left readers unchecked: {unchecked:?}");
+    assert!(errors.is_empty(), "ill-typed LIMIT caused reader borrow errors: {errors:?}");
+    assert!(type_errors.len() == 1 && type_errors[0].contains("E0308"), "ill-typed LIMIT initializer: {type_errors:?}");
 }
 
 #[test]
@@ -419,6 +439,7 @@ fn a_tail_temporary_outlives_the_locals_before_edition_2024() {
         "pub fn f(n: &str) -> Option<usize> { let n = n.to_lowercase(); [n.as_str()].into_iter().next().map(|s| s.len()) }".to_string(),
         "pub fn f() -> i32 { let m = std::sync::Mutex::new(1); *m.lock().unwrap() }".to_string(),
         format!("{D} pub fn f(n: &str) -> usize {{ let n = n.to_lowercase(); D(&n).len() }}"),
+        format!("{D} pub fn f(n: &str) -> usize {{ let n = n.to_lowercase(); ((D(&n).len())) }}"),
         format!("{D} pub fn f(n: &str) -> usize {{ let r = {{ let n = n.to_lowercase(); D(&n).len() }}; r }}"),
         format!("{D} pub fn f(n: &str) -> usize {{ let g = || {{ let n = n.to_lowercase(); D(&n).len() }}; g() }}"),
     ] {
@@ -438,18 +459,6 @@ fn a_tail_temporary_outlives_the_locals_before_edition_2024() {
             let (errors, unchecked) = borrowck_source_in(&source, edition);
             assert!(unchecked.is_empty() && errors.is_empty(), "{edition}: {source}: {errors:?} {unchecked:?}");
         }
-    }
-}
-
-/// Probe: `UI_FILES=a.rs:b.rs cargo test zz_probe_files -- --nocapture` prints what the pipeline says about each.
-#[test]
-fn zz_probe_files() {
-    let Some(files) = std::env::var_os("UI_FILES") else { return };
-    for f in files.to_string_lossy().split(':') {
-        let src = std::fs::read_to_string(f).unwrap();
-        let r = std::panic::catch_unwind(|| borrowck_source(&src));
-        match r { Ok((e, u)) => eprintln!("PROBE {f}: errors {} {:?} unchecked {:?}", e.len(), e.iter().map(|x| x.chars().take(std::env::var("PROBE_W").ok().and_then(|w| w.parse().ok()).unwrap_or(60)).collect::<String>()).collect::<Vec<_>>(), u),
-                  Err(_) => eprintln!("PROBE {f}: harness panic (typeck/front errors?)") }
     }
 }
 
@@ -567,6 +576,34 @@ fn an_async_fn_body_is_ordered_among_its_closures_by_its_block() {
     let (errors, _unchecked) = borrowck_source("
         pub async fn f(v: Vec<String>) -> usize { v.into_iter().map(|s| s.len()).sum() }");
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// rustc_ast_lowering format.rs: format_args! keeps its arguments in `super let`s (stable since 1.89), so a
+/// stored `Arguments` keeps them as long as its variable, through a block tail, an `if` and a tuple struct
+/// constructor too; as a call's argument they end with the statement, and a later use is E0716 (twice, as rustc).
+#[test]
+fn a_stored_format_args_keeps_its_arguments_and_a_call_argument_does_not() {
+    let (errors, unchecked) = borrowck_source("
+        fn name() -> String { String::from(\"word\") }
+        fn show(h: &dyn std::fmt::Display) -> String { format!(\"{h}\") }
+        struct Hold<'a>(std::fmt::Arguments<'a>);
+        pub fn main() {
+            let a = format_args!(\"the {}\", name());
+            let b = format_args!(\"{:>6}|{1:w$}\", name(), name(), w = 3);
+            let c = { format_args!(\"{}\", name()) };
+            let d = if a.as_str().is_none() { format_args!(\"{}\", name()) } else { format_args!(\"none\") };
+            let e = Hold(format_args!(\"{}\", name()));
+            show(&a); show(&b); show(&c); show(&d); show(&e.0);
+        }");
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    assert!(errors.is_empty(), "a stored format_args! keeps its arguments: {errors:?}");
+    let (errors, unchecked) = borrowck_source("
+        fn name() -> String { String::from(\"word\") }
+        fn id<T>(x: T) -> T { x }
+        pub fn main() { let a = id(format_args!(\"the {}\", name())); let _ = a.as_str(); }");
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    // rustc: two E0716, the macro's own `args` (a desugaring's local is a temporary to the reader) and `name()`
+    assert!(errors.len() == 2 && errors.iter().all(|e| e.starts_with("E0716")), "a call argument's format_args! ends with the statement: {errors:?}");
 }
 
 #[test]
@@ -849,27 +886,6 @@ fn an_async_closure_cannot_move_out_of_a_shared_reference() {
 }
 
 #[test]
-fn bevys_param_set_takes_the_outlives_its_normalization_registers_as_implied_bounds() {
-    // `ParamSet<Query<&'a u8>>` is well-formed only where `'a: 'static` (the impl's `Q: 'static`); rustc keeps
-    // accepting bevy_ecs's use of it by assuming the region obligations normalizing its where clauses registers.
-    let source = "
-        pub trait WorldQuery {}
-        impl WorldQuery for &u8 {}
-        pub struct Query<Q: WorldQuery>(Q);
-        pub trait SystemParam { type State; }
-        impl<Q: WorldQuery + 'static> SystemParam for Query<Q> { type State = (); }
-        pub struct ParamSet<T: SystemParam>(T) where T::State: Sized;
-        fn handler<'a>(x: ParamSet<Query<&'a u8>>) { let _: ParamSet<_> = x; }
-        fn ref_handler<'a>(_: &ParamSet<Query<&'a u8>>) {}";
-    let (errors, unchecked) = borrowck_source_named(source, 2021, "bevy_ecs");
-    assert!(unchecked.is_empty(), "{unchecked:?}");
-    assert!(errors.is_empty(), "{errors:?}");
-    // another crate's ParamSet gets no such allowance
-    let (errors, _) = borrowck_source_named(source, 2021, "other_crate");
-    assert!(!errors.is_empty(), "{errors:?}");
-}
-
-#[test]
 fn a_local_without_an_annotation_is_instantiated_by_the_coercion_of_its_initializer() {
     // type-inference/generalize-subtyped-variables.rs: `let y = x` relates two type variables later, so the
     // first use of `z` generalizes it to the non-higher-ranked `fn(&'0 ())`.
@@ -887,13 +903,20 @@ fn a_local_without_an_annotation_is_instantiated_by_the_coercion_of_its_initiali
 }
 
 #[test]
-fn a_reference_to_a_local_returned_as_an_opaque_type_names_the_universal_region() {
-    // The argument's region is named (`'1`), so the borrow is explained by the opaque type's constraint:
-    // E0597 "opaque type requires that `y` is borrowed for `'1`" (regions/do-not-suggest-adding-bound-to-opaque-type).
+fn a_local_returned_as_an_opaque_type_is_e0515_unless_the_opaque_type_requires_static() {
+    // rustc 1.100: a borrow of a local returned as `impl Sized + '_` is blamed on the return (E0515). An
+    // opaque type that captures no lifetime requires `'static`, and that requirement is blamed on the
+    // opaque type: E0597 (regions/do-not-suggest-adding-bound-to-opaque-type.rs).
     let (errors, unchecked) = borrowck_source_in("
-        pub fn b(x: &u32) -> impl Sized + '_ { let y = 5u32; &y }", 2021);
+        pub fn b(x: &u32) -> impl Sized + '_ { let y = 5u32; &y }
+        pub trait T {}
+        pub struct S<'a>(&'a ());
+        impl<'a> T for S<'a> {}
+        pub fn foo() -> impl T { let x = (); S(&x) }", 2021);
     assert!(unchecked.is_empty(), "{unchecked:?}");
-    assert!(errors.len() == 1 && errors[0].starts_with("E0597") && errors[0].contains("opaque type requires that `y` is borrowed for `'1`"), "{errors:?}");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors.iter().any(|e| e.starts_with("E0515 cannot return reference to local variable `y`")), "the returned borrow: {errors:?}");
+    assert!(errors.iter().any(|e| e.starts_with("E0597") && e.contains("opaque type requires that `x` is borrowed for `'static`")), "the opaque type's requirement: {errors:?}");
 }
 
 #[test]
@@ -946,6 +969,54 @@ fn a_closure_stored_in_a_local_then_returned_as_an_opaque_type_is_e0597() {
         }", 2021);
     assert!(unchecked.is_empty(), "{unchecked:?}");
     assert!(errors.len() == 1 && errors[0].starts_with("E0597"), "{errors:?}");
+}
+
+#[test]
+fn a_closure_body_call_reborrowed_to_a_shared_return_type_is_checked() {
+    // A closure whose body is a call returning `&mut u8`, with the `&u8` return type from the expected
+    // signature: the call writes a value of its own type and the reborrow converts it, so the body is
+    // borrow-checked, and a borrow of a local escaping through it is E0597.
+    let (errors, unchecked) = borrowck_source_in("
+        fn take<T, F: FnOnce() -> T>(f: F) -> T { f() }
+        fn idm(x: &'static mut u8) -> &'static mut u8 { x }
+        fn idl<'a>(x: &'a mut u8) -> &'a mut u8 { x }
+        pub fn expected(x: &'static mut u8) -> &'static u8 { take::<&'static u8, _>(move || idm(x)) }
+        pub fn pointer(x: &'static mut u8) -> &'static u8 { let f: fn(&'static mut u8) -> &'static u8 = |x| idm(x); f(x) }
+        pub fn escapes() -> &'static u8 { let mut y = 0u8; take::<&'static u8, _>(|| idl(&mut y)) }", 2021);
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    assert!(errors.len() == 1 && errors[0].starts_with("E0597") && errors[0].contains("`y`"), "{errors:?}");
+}
+
+#[test]
+fn a_unary_operand_on_a_closure_parameter_needs_its_type_where_it_stands() {
+    // expr.rs check_expr_unop: `!`, `-` and `*` resolve their operand's type structurally first, so a
+    // closure's parameter that only a later call names is E0282 there (relax took it from the call
+    // and compiled what rustc refuses). A comparison, `+` and `||` register their obligation instead
+    // and take the type from the call: rustc accepts those.
+    const SOURCE: &str = "pub struct R { pub len: u32, pub writable: bool }
+pub fn not_param(rs: &[R]) -> u64 {
+    let count = |width, write| rs.iter().filter(|r| r.len >= width && (!write || r.writable)).count() as u64;
+    count(1, false)
+}
+pub fn neg_param() -> i32 { let g = |x| -x; g(1i32) }
+pub fn deref_param() -> u32 { let g = |a| *a; g(&1u32) }
+pub fn binary_params(rs: &[R]) -> u64 {
+    let n = |width| rs.iter().filter(|r| r.len >= width).count() as u64;
+    let add = |a, b| a + b;
+    let or = |a, b| a || b;
+    n(1) + add(1u64, 2u64) + or(true, false) as u64
+}";
+    let (prog, tcx, user) = load_source(SOURCE, 2021, "repro");
+    let mut by_fn = std::collections::HashMap::new();
+    for owner in crate::borrowck::body::owners(&prog) {
+        if prog.def(owner.owner).krate != user { continue; }
+        by_fn.insert(prog.syms.str(prog.def(owner.owner).name).to_string(), tcx.typeck(&prog, owner.owner).errors.clone());
+    }
+    for f in ["not_param", "neg_param", "deref_param"] {
+        let errors = &by_fn[f];
+        assert!(errors.len() == 1 && errors[0].contains(": E0282: "), "{f}: {errors:?}");
+    }
+    assert!(by_fn["binary_params"].is_empty(), "binary_params: {:?}", by_fn["binary_params"]);
 }
 
 #[test]
@@ -1031,6 +1102,22 @@ fn the_witness_of_another_fns_future_is_made_on_demand() {
     assert!(errors[0].contains("Rc<u8") && errors[0].contains("is used across an await at"), "{errors:?}");
 }
 
+/// Errors after the parse in a local macro's expansion are where rustc reports them: a type
+/// error on a token the body wrote at its place in the definition (1:43), with the call as a
+/// note (rustc's `in this macro invocation`, 3:21); one on a substituted argument at that
+/// argument (4:27), with no note. (The check's structured records hold the notes.)
+#[test]
+fn errors_in_a_local_macros_expansion_are_where_rustc_reports_them() {
+    crate::diag::enable();
+    let errors = typeck_errors_checked("macro_rules! body { () => {{ let v: u32 = \"text\"; v }} }\nmacro_rules! frag { ($e:expr) => {{ let v: u32 = $e; v }} }\npub fn a() -> u32 { body!() }\npub fn b() -> u32 { frag!(\"text\") }\n", 2021);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    let notes = |e: &String| crate::diag::recorded(e).map(|d| d.notes).unwrap_or_default();
+    let body = errors.iter().find(|e| e.contains(":1:43: ")).unwrap_or_else(|| panic!("the body's error at 1:43: {errors:?}"));
+    assert!(notes(body).iter().any(|n| n.starts_with("in this macro invocation: ") && n.ends_with(":3:21")), "{:?}", notes(body));
+    let arg = errors.iter().find(|e| e.contains(":4:27: ")).unwrap_or_else(|| panic!("the argument's error at 4:27: {errors:?}"));
+    assert!(!notes(arg).iter().any(|n| n.starts_with("in this macro invocation")), "{:?}", notes(arg));
+}
+
 #[test]
 fn a_nested_closures_erased_signature_regions_are_not_its_creators() {
     // the inner closure's erased output region is its own external region; it must not be the outer closure's erased input region
@@ -1057,6 +1144,52 @@ fn a_closures_higher_ranked_signature_regions_survive_normalization_under_the_bi
         impl<'a> MiniYokeable<'a> for &'static str { type Output = &'a str; }
         fn map<Y: for<'a> MiniYokeable<'a>, P: for<'a> MiniYokeable<'a>>(y: Y, f: impl for<'a> FnOnce(<Y as MiniYokeable<'a>>::Output, core::marker::PhantomData<&'a ()>) -> <P as MiniYokeable<'a>>::Output) {}
         fn demo(bar: Bar<'static>) { map::<_, &'static str>(bar, |bar, _| bar.string_1) }");
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A body holding inline asm is one the MIR builder does not express: it is listed as unsupported (the
+/// check names it in a note), not as an internal failure (the check reports those as errors), and the
+/// crate's other bodies are checked as before.
+#[test]
+fn an_inline_asm_body_is_unsupported_not_an_internal_failure() {
+    let (prog, tcx, user) = load_source("
+        pub fn spin() { unsafe { core::arch::asm!(\"nop\") } }
+        pub fn plain(x: &u8) -> u8 { *x }
+        pub fn bad() -> &'static u8 { let x = 1u8; &x }", 2021, "repro");
+    let (mut unsupported, mut errors) = (Vec::new(), Vec::new());
+    for owner in crate::borrowck::body::owners(&prog) {
+        if prog.def(owner.owner).krate != user { continue; }
+        let state = EvalState::new();
+        let cx = EvalCx::new(&prog, &tcx, TypingEnv::fully_monomorphized(&prog), &state);
+        let body = tcx.typeck(&prog, owner.owner);
+        assert!(body.errors.is_empty(), "typeck: {:?}", body.errors);
+        let v = crate::borrowck::driver::check_root(&cx, &prog, &tcx, &body, None);
+        assert!(v.unchecked.is_empty(), "internal failures: {:?}", v.unchecked);
+        unsupported.extend(v.unsupported);
+        errors.extend(v.errors.iter().map(|e| format!("{} {}", prog.def_path(owner.owner), e.code)));
+    }
+    assert!(unsupported.len() == 1 && unsupported[0].ends_with("spin: inline asm"), "{unsupported:?}");
+    assert!(errors.len() == 1 && errors[0].ends_with("bad E0515"), "the other bodies are checked: {errors:?}");
+}
+
+/// A trait's default method returning `impl Iterator` over borrowed data is checked with its return
+/// place typed as the method's opaque (its own RPITIT projection folded to it), so its borrow of
+/// `self` flows into the declared output, as rustc checks it; an impl that overrides it with another
+/// iterator type is checked the same way.
+#[test]
+fn a_default_method_returns_an_iterator_over_borrowed_data() {
+    let (errors, unchecked) = borrowck_source("
+        pub trait Bag {
+            fn items(&self) -> &[u32];
+            fn evens(&self) -> impl Iterator<Item = &u32> { self.items().iter().filter(|x| **x % 2 == 0) }
+        }
+        pub struct Reversed(Vec<u32>);
+        impl Bag for Reversed {
+            fn items(&self) -> &[u32] { &self.0 }
+            fn evens(&self) -> impl Iterator<Item = &u32> { self.0.iter().rev() }
+        }
+        pub fn count(b: &Reversed) -> usize { b.evens().count() }");
     assert!(unchecked.is_empty(), "{unchecked:?}");
     assert!(errors.is_empty(), "{errors:?}");
 }

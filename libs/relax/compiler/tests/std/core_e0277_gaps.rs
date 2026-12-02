@@ -1,7 +1,6 @@
 // Impls real std has that the frontend's E0277 check found missing: Rc/Arc::make_mut on unsized
 // values (CloneToUninit), From<Ipv6Addr> for u128 (and the other Ip conversions), From<Box<T>> for
-// Rc<T> / Arc<T> including unsized T. (RangeBounds for ranges of references is held: see
-// local/agent_state/fast-rust/std-held/range_refs.patch and coord.md.)
+// Rc<T> / Arc<T> including unsized T. (RangeBounds for ranges of references is not added yet.)
 use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::rc::Rc;
@@ -96,7 +95,7 @@ fn a03_ip_conversions() {
     let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
     let bits: u128 = v6.into();
     println!("| v6 bits {:#x} back {}", bits, Ipv6Addr::from(bits));
-    let v4: u32 = Ipv4Addr::new(10, 1, 2, 3).into();
+    let v4: u32 = Ipv4Addr::new(10, 77, 0, 3).into();
     println!("| v4 bits {:#x}", v4);
     let ip: IpAddr = [0u16, 0, 0, 0, 0, 0xffff, 0x7f00, 1].into();
     println!("| ip from segments {}", ip);

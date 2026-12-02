@@ -5,17 +5,86 @@ use crate::sip::Sip128;
 
 /// The error inline assembly in crate `krate` gets under `--no-asm`.
 pub fn asm_blocked(krate: &str) -> String {
-    format!("inline assembly (asm!, global_asm!, naked_asm!) in crate `{}` is blocked by `--no-asm` (MAKEPAD_RUN_NO_ASM=1)", krate)
+    format!("inline assembly (asm!, global_asm!, naked_asm!) in crate `{}` is blocked by `--no-asm` (RELAX_NO_ASM=1)", krate)
 }
 /// The error a program whose dependencies compile C gets without `--allow-c`.
-pub const C_GATE: &str = "is built only with `--allow-c` (or MAKEPAD_RUN_ALLOW_C=1): cargo and the system C compiler build it, and its library is linked into the run";
+/// No-codegen mode (`Options::no_codegen`) as the environment `get` asks for it: always on iOS and
+/// tvOS, where a signed app cannot map executable memory; `RELAX_NO_CODEGEN=1` elsewhere.
+pub fn no_codegen_env(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    cfg!(any(target_os = "ios", target_os = "tvos")) || get("RELAX_NO_CODEGEN").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+pub const C_GATE: &str = "is built only with `--allow-c`: cargo and the system C compiler build it, and its library is linked into the run";
+
+/// A module call's fuel when no `--allow-module-fuel=<n>` sets it (`RuntimeOptions::module_fuel`).
+pub const MODULE_FUEL: i64 = 4_000_000_000;
+
+/// What the person grants an invocation: what opens the confinement of `makepad run` (C builds, a
+/// module's checks and its fuel), each a word before `--` and an environment name. Under
+/// `makepad run` (Policy::Sandboxed) the words are the only source: a host drops the names from
+/// its environment at its start, each said in one line (relax-compiler `session_from_env`), and a
+/// child of the run gets the words its parent Relax writes (the self-exec line and a restart all
+/// of them; a build script's host and a test's package binary `--allow-c`). Bare `relax`
+/// (Policy::Open) reads the names too. A word ending in `=` takes a value; any other `--allow-`
+/// word is an error (`apply_grant`).
+pub const GRANTS: [(&str, &str); 5] = [
+    ("--allow-c", "RELAX_ALLOW_C"),
+    ("--allow-host-modules", "RELAX_MODULES_TRUSTED"),
+    ("--allow-unchecked-modules", "RELAX_SANDBOX_NOCHECK"),
+    ("--allow-unmetered-modules", "RELAX_SANDBOX_FUEL"),
+    ("--allow-module-fuel=", "RELAX_MODULE_FUEL"),
+];
+
+/// A word of the command line before `--` that names a grant (`GRANTS`, `apply_grant`).
+pub fn is_grant_word(word: &str) -> bool {
+    word.starts_with("--allow-")
+}
+
+/// `word` (one before `--`) as a grant into `options` and `runtime`: Ok(true) when it is one,
+/// Ok(false) when it is no `--allow-` word, an error naming it when it is one but no grant, or
+/// its value does not parse.
+pub fn apply_grant(word: &str, options: &mut Options, runtime: &mut RuntimeOptions) -> Result<bool, String> {
+    if !is_grant_word(word) {
+        return Ok(false);
+    }
+    if let Some(n) = word.strip_prefix(GRANTS[4].0) {
+        runtime.module_fuel = n.parse().map_err(|_| format!("`{word}`: the fuel is a whole number of loop iterations"))?;
+        return Ok(true);
+    }
+    match word {
+        "--allow-c" => options.allow_c = true,
+        "--allow-host-modules" => options.modules_trusted = true,
+        "--allow-unchecked-modules" => options.sandbox_nocheck = true,
+        "--allow-unmetered-modules" => options.sandbox_fuel = false,
+        _ => {
+            let known: Vec<String> = GRANTS.iter().map(|(w, _)| if w.ends_with('=') { format!("{w}<n>") } else { w.to_string() }).collect();
+            return Err(format!("`{word}` is no grant (the grants are {})", known.join(", ")));
+        }
+    }
+    Ok(true)
+}
+
+/// The words of the grants `options` and `runtime` hold, in `GRANTS` order: what a child that
+/// is this run again gets on its command line.
+pub fn grant_words(options: &Options, runtime: &RuntimeOptions) -> Vec<String> {
+    let mut out = Vec::new();
+    for (on, word) in [(options.allow_c, GRANTS[0].0), (options.modules_trusted, GRANTS[1].0), (options.sandbox_nocheck, GRANTS[2].0), (!options.sandbox_fuel, GRANTS[3].0)] {
+        if on {
+            out.push(word.to_string());
+        }
+    }
+    if runtime.module_fuel != MODULE_FUEL {
+        out.push(format!("{}{}", GRANTS[4].0, runtime.module_fuel));
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Borrowck { Off, Moves, Full }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BorrowckAll { Default, Nongeneric, Std, All }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckTarget { Host, MacosArm64, LinuxX64, WindowsX64, AndroidArm64, Web(PtrWidth) }
+pub enum CheckTarget { Host, MacosArm64, LinuxX64, WindowsX64, AndroidArm64, IosArm64, Web(PtrWidth) }
 /// The web target's pointer width, a parameter of the target (`wasm32-unknown-unknown` /
 /// `wasm64-unknown-unknown`): usize, isize and pointers are 4 or 8 bytes, every layout is rustc's
 /// for that triple, and the trace host runs the program in that mode (32: pointers are offsets into
@@ -36,12 +105,13 @@ impl PtrWidth {
     }
 }
 impl CheckTarget {
-    /// The targets Relax runs on (and checks for), by triple: `MAKEPAD_RUN_CHECK_TARGET` and `makepad host-gen`.
-    pub const TRIPLES: [(&'static str, CheckTarget); 4] = [
+    /// The targets Relax runs on (and checks for), by triple: `RELAX_CHECK_TARGET` and `makepad host-gen`.
+    pub const TRIPLES: [(&'static str, CheckTarget); 5] = [
         ("aarch64-apple-darwin", CheckTarget::MacosArm64),
         ("x86_64-unknown-linux-gnu", CheckTarget::LinuxX64),
         ("x86_64-pc-windows-gnu", CheckTarget::WindowsX64),
         ("aarch64-linux-android", CheckTarget::AndroidArm64),
+        ("aarch64-apple-ios", CheckTarget::IosArm64),
     ];
     /// The web targets, by pointer width: the program's crates are read as a web build reads
     /// them (cfg(target_family = "wasm"), the web platform backend), every layout is rustc's for
@@ -59,25 +129,57 @@ impl CheckTarget {
     pub fn web_triple(w: PtrWidth) -> &'static str {
         Self::WEB_TRIPLES.iter().find(|(_, x)| *x == w).unwrap().0
     }
+    /// The triple a session checks and compiles for (`Options::target`): Host is the machine's.
+    pub fn triple(self) -> &'static str {
+        match self {
+            CheckTarget::Web(w) => Self::web_triple(w),
+            CheckTarget::Host if cfg!(target_os = "android") => "aarch64-linux-android",
+            CheckTarget::Host if cfg!(all(target_os = "macos", target_arch = "aarch64")) => "aarch64-apple-darwin",
+            CheckTarget::Host if cfg!(target_os = "ios") => "aarch64-apple-ios",
+            CheckTarget::Host if cfg!(windows) => "x86_64-pc-windows-gnu",
+            CheckTarget::Host => "x86_64-unknown-linux-gnu",
+            native => Self::TRIPLES.iter().find(|(_, c)| *c == native).unwrap().0,
+        }
+    }
     pub fn from_triple(triple: &str) -> Option<CheckTarget> {
         if let Some((_, w)) = Self::WEB_TRIPLES.iter().find(|(t, _)| *t == triple) {
             return Some(CheckTarget::Web(*w));
         }
         Self::TRIPLES.iter().find(|(t, _)| *t == triple).map(|(_, c)| *c)
     }
+
+    /// Supported native triples followed by web triples, in table order.
+    pub fn supported_triples() -> impl Iterator<Item = &'static str> {
+        Self::TRIPLES.iter().map(|(t, _)| *t).chain(Self::WEB_TRIPLES.iter().map(|(t, _)| *t))
+    }
+
+    fn supported_triples_list() -> String {
+        Self::supported_triples().collect::<Vec<_>>().join(", ")
+    }
+
+    /// An unset or empty `RELAX_CHECK_TARGET` selects the host. Any other value must name a
+    /// supported target.
+    pub fn from_env_value(value: Option<&std::ffi::OsStr>) -> Result<CheckTarget, String> {
+        let Some(os) = value.filter(|v| !v.is_empty()) else {
+            return Ok(CheckTarget::Host);
+        };
+        let Some(s) = os.to_str() else {
+            return Err(format!("RELAX_CHECK_TARGET is not valid UTF-8 ({os:?}); supported targets: {}", Self::supported_triples_list()));
+        };
+        Self::from_triple(s).ok_or_else(|| format!("unknown RELAX_CHECK_TARGET `{s}`; supported targets: {}", Self::supported_triples_list()))
+    }
+
+    /// An explicit target flag must name a supported native or web triple.
+    pub fn parse_triple(triple: &str) -> Result<CheckTarget, String> {
+        Self::from_triple(triple).ok_or_else(|| format!("unknown target `{triple}`; supported targets: {}", Self::supported_triples_list()))
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ctfe { Off, Check, On }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Frequency { Sampled, Static, Blend }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Priority { Length, References, Sqrt }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkerQos { Default, Background, Utility }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier0Baseline { Off, Startup, Always }
 /// How much the JIT compiles ahead of the program's calls (`makepad run --ahead=<level>`,
-/// `MAKEPAD_RUN_AHEAD`). Every level compiles what runs on its first call and tiers hot code up to
+/// `RELAX_AHEAD`). Every level compiles what runs on its first call and tiers hot code up to
 /// O3; they differ in the work done for code that has not run yet (jit::AheadPolicy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AheadLevel {
@@ -117,214 +219,203 @@ pub struct CpuFeatures {
     /// AVX-512F + AVX-512VL (OS-enabled): EVEX encodings reach xmm16..xmm31, so the register
     /// allocator gets 16 more float/vector registers (x64 reg_config)
     pub avx512: bool,
+    /// MOVBE: a load that reverses the bytes (x64 `movbe`)
+    pub movbe: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// `--verbose` / `MAKEPAD_RUN_VERBOSE=1`: informational diagnostics only, not a codegen input.
+    /// `--verbose` / `RELAX_VERBOSE=1`: informational diagnostics only, not a codegen input.
     pub verbose: bool,
-    /// `MAKEPAD_RUN_CHECK_WINDOWS`; default `false`.
+    /// `RELAX_CHECK_WINDOWS`; default `false`.
     pub check_windows: bool,
-    /// `--no-asm` / `MAKEPAD_RUN_NO_ASM=1` (sandboxed uses): `asm!`, `global_asm!` and
+    /// `--no-asm` / `RELAX_NO_ASM=1` (sandboxed uses): `asm!`, `global_asm!` and
     /// `naked_asm!` are an error naming the crate and the flag. Default `false`: inline assembly
     /// is assembled (backend asm).
     pub no_asm: bool,
-    /// `--allow-c` / `MAKEPAD_RUN_ALLOW_C=1`: dependencies whose build script compiles C are built
+    /// `--allow-c` (a grant: `GRANTS`): dependencies whose build script compiles C are built
     /// by cargo and the system C compiler and linked in (front native.rs); without it they are an
     /// error naming the flag. Default `false`.
     pub allow_c: bool,
-    /// `MAKEPAD_RUN_GATHER`; default `false`.
-    pub gather: bool,
-    /// `MAKEPAD_RUN_MEMCONST`; default `false`.
-    pub memconst: bool,
-    /// `MAKEPAD_RUN_NO_AVX`; default `false`.
+    /// `RELAX_NO_AVX`; default `false`.
     pub no_avx: bool,
-    /// `MAKEPAD_RUN_NO_AVX512`; default `false`: no xmm16..31 (CpuFeatures::avx512).
+    /// `RELAX_NO_AVX512`; default `false`: no xmm16..31 (CpuFeatures::avx512).
     pub no_avx512: bool,
-    /// `MAKEPAD_RUN_NO_BITOPS`; default `false`.
+    /// `RELAX_NO_BITOPS`; default `false`.
     pub no_bitops: bool,
-    /// `MAKEPAD_RUN_NO_BLOCK_FREQ`; default `false`.
+    /// `RELAX_NO_BLOCK_FREQ`; default `false`.
     pub no_block_freq: bool,
-    /// `MAKEPAD_RUN_NO_BMI2`; default `false`.
+    /// `RELAX_NO_BMI2`; default `false`.
     pub no_bmi2: bool,
-    /// `MAKEPAD_RUN_NO_BOUND_INFER`; default `false`.
-    pub no_bound_infer: bool,
-    /// `MAKEPAD_RUN_NO_COALESCE`; default `false`.
+    /// `RELAX_NO_COALESCE`; default `false`.
     pub no_coalesce: bool,
-    /// `MAKEPAD_RUN_NO_FULL_UNROLL`; default `false`.
+    /// `RELAX_NO_FULL_UNROLL`; default `false`.
     pub no_full_unroll: bool,
-    /// `MAKEPAD_RUN_NO_IV_RANGES`; default `false`.
+    /// `RELAX_NO_IV_RANGES`; default `false`.
     pub no_iv_ranges: bool,
-    /// `MAKEPAD_RUN_NO_JUMP_TABLES`; default `false`.
+    /// `RELAX_NO_JUMP_TABLES`; default `false`.
     pub no_jump_tables: bool,
-    /// `MAKEPAD_RUN_NO_LAYOUT_FN`; default `None`.
+    /// `RELAX_NO_LAYOUT_FN`; default `None`.
     pub no_layout_fn: Option<String>,
-    /// `MAKEPAD_RUN_NO_NOALIAS`; default `false`.
+    /// `RELAX_NO_NOALIAS`; default `false`.
     pub no_noalias: bool,
-    /// `MAKEPAD_RUN_NO_QUICK_RA`; default `false`: baseline code takes the full register allocator.
+    /// `RELAX_NO_QUICK_RA`; default `false`: baseline code takes the full register allocator.
     pub no_quick_ra: bool,
-    /// `MAKEPAD_RUN_NO_RANGES`; default `false`.
+    /// `RELAX_NO_RANGES`; default `false`.
     pub no_ranges: bool,
-    /// `MAKEPAD_RUN_NO_RCX`; default `false`.
+    /// `RELAX_NO_RCX`; default `false`.
     pub no_rcx: bool,
-    /// `MAKEPAD_RUN_NO_REMAT`; default `false`.
+    /// `RELAX_NO_REMAT`; default `false`.
     pub no_remat: bool,
-    /// `MAKEPAD_RUN_NO_SIMD`; default `false`.
+    /// `RELAX_NO_SIMD`; default `false`.
     pub no_simd: bool,
-    /// `MAKEPAD_RUN_NO_SLOT_SHARE`; default `false`.
+    /// `RELAX_NO_SLOT_SHARE`; default `false`.
     pub no_slot_share: bool,
-    /// `MAKEPAD_RUN_NO_SPLIT`; default `false`.
+    /// `RELAX_NO_SPLIT`; default `false`.
     pub no_split: bool,
-    /// `MAKEPAD_RUN_NO_STORE_MERGE`; default `false`.
+    /// `RELAX_NO_STORE_MERGE`; default `false`.
     pub no_store_merge: bool,
-    /// `MAKEPAD_RUN_NO_THROUGH`; default `false`.
+    /// `RELAX_NO_THROUGH`; default `false`.
     pub no_through: bool,
-    /// `MAKEPAD_RUN_NO_UNROLL`; default `false`.
+    /// `RELAX_NO_UNROLL`; default `false`.
     pub no_unroll: bool,
-    /// `MAKEPAD_RUN_NO_VECTORIZE`; default `false`.
+    /// `RELAX_NO_VECTORIZE`; default `false`.
     pub no_vectorize: bool,
-    /// `MAKEPAD_RUN_NO_WINDOWS`; default `false`.
+    /// `RELAX_NO_WINDOWS`; default `false`.
     pub no_windows: bool,
-    /// `MAKEPAD_RUN_O3_QUICK_RA`; default `false`.
-    pub t1_quick_ra: bool,
-    /// `MAKEPAD_RUN_O1`: default startup; `0` disables; `always` exercises
+    /// `RELAX_O1`: default startup; `0` disables; `always` exercises
     /// baseline in standalone test/check drivers which have no startup phase.
     pub t0_baseline: Tier0Baseline,
-    /// `MAKEPAD_RUN_BORROWCK_INSTANCES`; default `false`.
+    /// `RELAX_BORROWCK_INSTANCES`; default `false`.
     pub borrowck_instances: bool,
-    /// `MAKEPAD_RUN_LIVE_STREAM`; default `false`.
+    /// `RELAX_LIVE_STREAM`; default `false`.
     pub live_stream: bool,
-    /// `MAKEPAD_RUN_GANDALF`; default `true`.
+    /// `RELAX_GANDALF`; default `true`.
     pub gandalf: bool,
-    /// `MAKEPAD_RUN_DERIVES`; default `true`.
+    /// `RELAX_DERIVES`; default `true`.
     pub derives: bool,
-    /// `MAKEPAD_RUN_LAZY_BODIES`; default `true`.
+    /// `RELAX_LAZY_BODIES`; default `true`.
     pub lazy_bodies: bool,
     /// Eager source selection: false for every user-facing mode (run, check, serve). Set only
-    /// internally (single-crate loaders without a preload graph, MAKEPAD_RUN_LAZY_VERIFY's eager
+    /// internally (single-crate loaders without a preload graph, RELAX_LAZY_VERIFY's eager
     /// replay); its deletion is the next step. Part of the compiler/cache identity.
     pub source_eager: bool,
     /// Outline Rust modules and select them in the demand closure; the post-boot loader brings
     /// in the rest. The one user-facing mode (true).
     pub rs_lazy: bool,
-    /// `MAKEPAD_RUN_LAZY_MACRO_OUTPUT`; default `true`.
+    /// `RELAX_LAZY_MACRO_OUTPUT`; default `true`.
     pub lazy_macro_output: bool,
-    /// `MAKEPAD_RUN_NATIVE_BITFLAGS`; default `true`.
+    /// `RELAX_NATIVE_BITFLAGS`; default `true`.
     pub native_bitflags: bool,
-    /// `MAKEPAD_RUN_PRE_DERIVES`; default `true`.
+    /// `RELAX_PRE_DERIVES`; default `true`.
     pub pre_derives: bool,
-    /// `MAKEPAD_RUN_SANDBOX_FUEL`; default `true`.
+    /// Whether a module call runs on fuel; `--allow-unmetered-modules` (a grant: `GRANTS`) turns
+    /// it off. Default `true`.
     pub sandbox_fuel: bool,
-    /// `MAKEPAD_RUN_SPEC`; default `true`.
+    /// `RELAX_SPEC`; default `true`.
     pub spec: bool,
-    /// `MAKEPAD_RUN_O3`; default `true`.
+    /// `RELAX_O3`; default `true`. `RELAX_O3=0` turns tier-up off entirely: no count stubs and no
+    /// O3 queue, so neither the O3 builds nor the O2 builds of slow baseline code that come with it.
+    /// In bench_rt's runs its code was baseline or O1, never O2, and which functions got O1 differed
+    /// from one cold cache to the next (one kernel 1.7 ms against 27): no stand-in for O2 code in an
+    /// A/B, and a spread of its own.
     pub tier1: bool,
-    /// `MAKEPAD_RUN_TYCK_AHEAD`; default `true`.
+    /// `RELAX_TYCK_AHEAD`; default `true`.
     pub tyck_ahead: bool,
-    /// `MAKEPAD_RUN_UNWIND`; default `true`.
+    /// `RELAX_UNWIND`; default `true`.
     pub unwind: bool,
-    /// `MAKEPAD_RUN_NO_CODEGEN=1`: the process makes no machine code (the platforms without
+    /// `RELAX_NO_CODEGEN=1`: the process makes no machine code (the platforms without
     /// writable+executable memory, iOS): every function runs in the threaded interpreter
     /// (codegen interp.rs), the runtime glue is the precompiled set (jit/static_glue.rs), and any
-    /// write to code memory is an error. Implies no O3; the code cache holds the interpreter's
-    /// relocatable form (codegen interp/blob.rs). Default `false`.
+    /// write to code memory is an error. The code cache holds the interpreter's
+    /// relocatable form (codegen interp/blob.rs); O3 builds are threaded code too (the interpreter's
+    /// count stubs and loop counters queue them). Default `false`.
     pub no_codegen: bool,
     /// A live session (hot reload, watcher): `makepad run` of a working tree, `makepad live`; never
     /// from the environment. Default `false`.
     pub live: bool,
-    /// `MAKEPAD_RUN_MODULES_TRUSTED`; default `false`.
+    /// `--allow-host-modules` (a grant: `GRANTS`): a module runs as host code, unconfined
+    /// (diagnosis only). Default `false`.
     pub modules_trusted: bool,
-    /// `MAKEPAD_RUN_SANDBOX_NOCHECK`; default `false`.
+    /// `--allow-unchecked-modules` (a grant: `GRANTS`): a module's source is not refused at its
+    /// load, its memory still confined (tests of the confinement alone). Default `false`.
     pub sandbox_nocheck: bool,
-    /// `MAKEPAD_RUN_BORROWCK_ONLY`; default `None`.
+    /// `RELAX_BORROWCK_ONLY`; default `None`.
     pub borrowck_only: Option<String>,
-    /// `MAKEPAD_RUN_LAYOUT_ONLY`; default `None`.
+    /// `RELAX_LAYOUT_ONLY`; default `None`.
     pub layout_only: Option<String>,
-    /// `MAKEPAD_RUN_NOHINT`; default `None`.
+    /// `RELAX_NOHINT`; default `None`.
     pub nohint: Option<String>,
-    /// `MAKEPAD_RUN_NOINL`; default `None`.
+    /// `RELAX_NOINL`; default `None`.
     pub noinl: Option<String>,
-    /// `MAKEPAD_RUN_NOINL_CALLEE`; default `None`.
+    /// `RELAX_NOINL_CALLEE`; default `None`.
     pub noinl_callee: Option<String>,
-    /// `MAKEPAD_RUN_RELAXED`; default `None`.
+    /// `RELAX_RELAXED`; default `None`.
     pub relaxed: Option<String>,
-    /// `MAKEPAD_RUN_UNROLL_ONLY`; default `None`.
+    /// `RELAX_UNROLL_ONLY`; default `None`.
     pub unroll_only: Option<String>,
-    /// `MAKEPAD_RUN_AHEAD_HELPERS`; default `None` (jit::ahead_helpers: a few threads, until the
-    /// first present).
-    pub ahead_helpers: Option<u32>,
-    /// `MAKEPAD_RUN_PIPE`; default `1`.
-    pub pipe: u32,
-    /// `MAKEPAD_RUN_RA_DEPTHCAP`; default `5`.
-    pub ra_depthcap: u32,
-    /// `MAKEPAD_RUN_PERTURB`; default `0`.
+    /// `RELAX_PERTURB`; default `0`.
     pub perturb: u64,
-    /// `MAKEPAD_RUN_SPEC_DEPTH`; default `3`.
+    /// `RELAX_SPEC_DEPTH`; default `3`.
     pub spec_depth: u8,
-    /// `MAKEPAD_RUN_SPEC_HOT_FROM`; default `2`.
+    /// `RELAX_SPEC_HOT_FROM`; default `2`.
     pub spec_hot_from: u8,
-    /// `MAKEPAD_RUN_SPEC_TTL_MS`; default `2000`.
+    /// `RELAX_SPEC_TTL_MS`; default `2000`.
     pub spec_ttl_ms: u64,
-    /// `MAKEPAD_RUN_O3_CALLS`; default `2000`: the O3 threshold as the decayed cost of this many
+    /// `RELAX_O3_CALLS`; default `2000`: the O3 threshold as the decayed cost of this many
     /// calls of a small fn (jit.rs Tier1Cfg).
     pub tier1_calls: u64,
-    /// `MAKEPAD_RUN_CORE_HINT`; default `None`.
+    /// `RELAX_CORE_HINT`; default `None`.
     pub core_hint: Option<bool>,
-    /// `MAKEPAD_RUN_SPEC_HOT`; default `None`.
+    /// `RELAX_SPEC_HOT`; default `None`.
     pub spec_hot: Option<bool>,
-    /// `MAKEPAD_RUN_SANDBOX_OPT`; default `None`.
+    /// `RELAX_SANDBOX_OPT`; default `None`.
     pub sandbox_opt: Option<bool>,
-    /// `MAKEPAD_RUN_INLINE_SRC`; default `None`.
+    /// `RELAX_INLINE_SRC`; default `None`.
     pub inline_src: Option<u32>,
-    /// `MAKEPAD_RUN_SPEC_JOBS`; default `None`.
-    pub spec_jobs: Option<usize>,
-    /// `MAKEPAD_RUN_INLINE_LEAF`; default `(40, 8)`.
+    /// `RELAX_INLINE_LEAF`; default `(40, 8)`.
     pub inline_leaf: (usize, usize),
-    /// `MAKEPAD_RUN_OPT`; default `Vec::new()`.
+    /// `RELAX_OPT`; default `Vec::new()`.
     pub opt: Vec<String>,
-    /// `MAKEPAD_RUN_A64`; default `Vec::new()`.
+    /// `RELAX_A64`; default `Vec::new()`.
     pub a64: Vec<String>,
-    /// `MAKEPAD_RUN_BORROWCK`; default `Borrowck::Full`.
+    /// `RELAX_BORROWCK`; default `Borrowck::Full`.
     pub borrowck: Borrowck,
-    /// `MAKEPAD_RUN_BORROWCK_ALL`; default `BorrowckAll::Default`.
+    /// `RELAX_BORROWCK_ALL`; default `BorrowckAll::Default`.
     pub borrowck_all: BorrowckAll,
-    /// `MAKEPAD_RUN_CHECK_TARGET`; default `CheckTarget::Host`.
+    /// `RELAX_CHECK_TARGET`; default `CheckTarget::Host`.
     pub check_target: CheckTarget,
-    /// `MAKEPAD_RUN_WEB_THREADS=1` selects atomics; the default is rustc's unthreaded wasm cfg.
+    /// `RELAX_WEB_THREADS=1` selects atomics; the default is rustc's unthreaded wasm cfg.
     pub web_threads: WebThreads,
-    /// `MAKEPAD_RUN_CTFE`; default `Ctfe::On`.
+    /// `RELAX_CTFE`; default `Ctfe::On`.
     pub ctfe: Ctfe,
     /// Set by `makepad check` only: loops count their iterations while a constant is evaluated,
     /// so one that never ends is rustc's `long_running_const_eval` error (the interpreter's
     /// terminator limit) instead of a hang. Changes the compiled code.
     pub const_fuel: bool,
-    /// `MAKEPAD_RUN_FREQ_MODE`; default `Frequency::Blend`.
-    pub freq_mode: Frequency,
-    /// `MAKEPAD_RUN_RA_PRIO`; default `Priority::References`.
-    pub ra_prio: Priority,
-    /// `MAKEPAD_RUN_RA_ORDER`; default `false`.
-    pub ra_order: bool,
-    /// `MAKEPAD_RUN_RA_QUICK_COALESCE`; default `false`: the quick allocation round (no live-range
-    /// splitting) also coalesces copies. Compute kernels set it.
+    /// `RELAX_TINY_CONST_EVAL_LIMIT=1`: rustc's `-Z tiny-const-eval-limit`, a constant's evaluation
+    /// reaches `long_running_const_eval` after 20 steps instead of 2,000,000, and the progress
+    /// warnings start there (tests of the boundary). Changes no compiled code.
+    pub tiny_const_eval_limit: bool,
+    /// A check of a build (internal: `RELAX_CHECK_BUILD=1`, the rustc UI suite's build-fail
+    /// cases): after the analyses, rustc's monomorphization collector reduced to its constants and
+    /// its recursion limit runs too (check.rs mono_check), as rustc's codegen reports them. `makepad
+    /// check` is cargo check: its errors are the analyses', and post-monomorphization errors appear
+    /// when the program is built or run. Changes no compiled code.
+    pub post_mono: bool,
+    /// Default `false`: the quick allocation round (no live-range splitting) also coalesces
+    /// copies. Compute kernels set it.
     pub ra_quick_coalesce: bool,
-    /// `MAKEPAD_RUN_NAN_EXACT`; default `false`: float identities that would return a NaN operand
+    /// Default `false`: float identities that would return a NaN operand
     /// unquieted (`x * 1.0`, `x / 1.0`, `x - 0.0`, `x + -0.0` -> x; the hardware op quiets a
     /// signaling NaN) stay ops. Compute kernels set it: their results are bit-specified (the
     /// interpreter's), and Rust leaves the payload unspecified, so Relax's tiers fold them.
     pub nan_exact: bool,
-    /// `MAKEPAD_RUN_SPEC_ORDER`; default `false`.
-    pub spec_order: bool,
-    /// `MAKEPAD_RUN_O3_PROFILE`; default `None`. Deterministic O3: a missing/empty file records the
-    /// run's O3 decisions (each installed build's inputs and inline set), a recorded one replays them
-    /// strictly (only its slots build O3 code, each once at its first call; its O2 slots get O2 builds);
-    /// both runs are check-first and have no baseline tier (MAKEPAD_RUN_O1=0).
-    pub tier1_profile: Option<std::ffi::OsString>,
-    /// Profile replay contents frozen by the driver, separately from its environment path.
-    pub tier1_profile_data: Option<String>,
     /// `--cfg <name>` / `--cfg name="value"` of `makepad run|check` (what `RUSTFLAGS=--cfg` is to
     /// cargo), as `name` / `name=value` entries added to the cfg set the program is read with.
     pub cfgs: Vec<String>,
-    /// Effective target triple, finalized by the driver.
+    /// Effective target triple: the check target's (CheckTarget::triple), the machine's by
+    /// default, so a session no driver finalized reads and checks code for one machine.
     pub target: String,
     pub cpu: CpuFeatures,
 }
@@ -336,14 +427,11 @@ impl Default for Options {
             check_windows: false,
             no_asm: false,
             allow_c: false,
-            gather: false,
-            memconst: false,
             no_avx: false,
             no_avx512: false,
             no_bitops: false,
             no_block_freq: false,
             no_bmi2: false,
-            no_bound_infer: false,
             no_coalesce: false,
             no_full_unroll: false,
             no_iv_ranges: false,
@@ -362,7 +450,6 @@ impl Default for Options {
             no_unroll: false,
             no_vectorize: false,
             no_windows: false,
-            t1_quick_ra: false,
             t0_baseline: Tier0Baseline::Startup,
             borrowck_instances: false,
             live_stream: false,
@@ -390,9 +477,6 @@ impl Default for Options {
             noinl_callee: None,
             relaxed: None,
             unroll_only: None,
-            ahead_helpers: None,
-            pipe: 1,
-            ra_depthcap: 5,
             perturb: 0,
             spec_depth: 3,
             spec_hot_from: 2,
@@ -402,7 +486,6 @@ impl Default for Options {
             spec_hot: None,
             sandbox_opt: None,
             inline_src: None,
-            spec_jobs: None,
             inline_leaf: (40, 8),
             opt: Vec::new(),
             a64: Vec::new(),
@@ -412,16 +495,12 @@ impl Default for Options {
             web_threads: WebThreads::Off,
             ctfe: Ctfe::On,
             const_fuel: false,
-            freq_mode: Frequency::Blend,
-            ra_prio: Priority::References,
-            ra_order: false,
+            tiny_const_eval_limit: false,
+            post_mono: false,
             ra_quick_coalesce: false,
             nan_exact: false,
-            spec_order: false,
-            tier1_profile: None,
-            tier1_profile_data: None,
             cfgs: Vec::new(),
-            target: String::new(),
+            target: CheckTarget::Host.triple().to_string(),
             cpu: CpuFeatures::default(),
         }
     }
@@ -436,113 +515,119 @@ impl Options {
         }
     }
 
-    pub fn from_env() -> Self {
+    /// Reads compiler options, including `RELAX_CHECK_TARGET`.
+    pub fn try_from_env() -> Result<Self, String> {
         Self::read(&|name| std::env::var_os(name))
     }
 
-    fn read(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Self {
-        Self {
-            verbose: get("MAKEPAD_RUN_VERBOSE").is_some_and(|v| v == "1"),
-            check_windows: { let os = get("MAKEPAD_RUN_CHECK_WINDOWS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_asm: get("MAKEPAD_RUN_NO_ASM").is_some_and(|v| v == "1"),
-            allow_c: get("MAKEPAD_RUN_ALLOW_C").is_some_and(|v| v == "1"),
-            gather: { let os = get("MAKEPAD_RUN_GATHER"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            memconst: { let os = get("MAKEPAD_RUN_MEMCONST"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_avx: { let os = get("MAKEPAD_RUN_NO_AVX"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_avx512: { let os = get("MAKEPAD_RUN_NO_AVX512"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_bitops: { let os = get("MAKEPAD_RUN_NO_BITOPS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_block_freq: { let os = get("MAKEPAD_RUN_NO_BLOCK_FREQ"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_bmi2: { let os = get("MAKEPAD_RUN_NO_BMI2"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_bound_infer: { let os = get("MAKEPAD_RUN_NO_BOUND_INFER"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_coalesce: { let os = get("MAKEPAD_RUN_NO_COALESCE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_full_unroll: { let os = get("MAKEPAD_RUN_NO_FULL_UNROLL"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_iv_ranges: { let os = get("MAKEPAD_RUN_NO_IV_RANGES"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_jump_tables: { let os = get("MAKEPAD_RUN_NO_JUMP_TABLES"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_layout_fn: { let os = get("MAKEPAD_RUN_NO_LAYOUT_FN"); let v = os.and_then(|v| v.into_string().ok()); v },
-            no_noalias: { let os = get("MAKEPAD_RUN_NO_NOALIAS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_ranges: { let os = get("MAKEPAD_RUN_NO_RANGES"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_quick_ra: { let os = get("MAKEPAD_RUN_NO_QUICK_RA"); os.is_some() },
-            no_rcx: { let os = get("MAKEPAD_RUN_NO_RCX"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_remat: { let os = get("MAKEPAD_RUN_NO_REMAT"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_simd: { let os = get("MAKEPAD_RUN_NO_SIMD"); os.is_some() },
-            no_slot_share: { let os = get("MAKEPAD_RUN_NO_SLOT_SHARE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_split: { let os = get("MAKEPAD_RUN_NO_SPLIT"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_store_merge: { let os = get("MAKEPAD_RUN_NO_STORE_MERGE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_through: { let os = get("MAKEPAD_RUN_NO_THROUGH"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_unroll: { let os = get("MAKEPAD_RUN_NO_UNROLL"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_vectorize: { let os = get("MAKEPAD_RUN_NO_VECTORIZE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            no_windows: { let os = get("MAKEPAD_RUN_NO_WINDOWS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+    /// Reads host-only backend options for standalone RIR emitters. Compiler drivers use
+    /// [`Self::try_from_env`].
+    pub fn from_env() -> Self {
+        Self::read_with(&|name| std::env::var_os(name), false).expect("host-only options read cannot fail")
+    }
+
+    fn read(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self, String> {
+        Self::read_with(get, true)
+    }
+
+    fn read_with(get: &dyn Fn(&str) -> Option<std::ffi::OsString>, read_check_target: bool) -> Result<Self, String> {
+        let check_target = if read_check_target {
+            CheckTarget::from_env_value(get("RELAX_CHECK_TARGET").as_deref())?
+        } else {
+            CheckTarget::Host
+        };
+        let mut options = Self {
+            verbose: get("RELAX_VERBOSE").is_some_and(|v| v == "1"),
+            check_windows: { let os = get("RELAX_CHECK_WINDOWS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_asm: get("RELAX_NO_ASM").is_some_and(|v| v == "1"),
+            allow_c: get("RELAX_ALLOW_C").is_some_and(|v| v == "1"),
+            no_avx: { let os = get("RELAX_NO_AVX"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_avx512: { let os = get("RELAX_NO_AVX512"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_bitops: { let os = get("RELAX_NO_BITOPS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_block_freq: { let os = get("RELAX_NO_BLOCK_FREQ"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_bmi2: { let os = get("RELAX_NO_BMI2"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_coalesce: { let os = get("RELAX_NO_COALESCE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_full_unroll: { let os = get("RELAX_NO_FULL_UNROLL"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_iv_ranges: { let os = get("RELAX_NO_IV_RANGES"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_jump_tables: { let os = get("RELAX_NO_JUMP_TABLES"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_layout_fn: { let os = get("RELAX_NO_LAYOUT_FN"); let v = os.and_then(|v| v.into_string().ok()); v },
+            no_noalias: { let os = get("RELAX_NO_NOALIAS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_ranges: { let os = get("RELAX_NO_RANGES"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_quick_ra: { let os = get("RELAX_NO_QUICK_RA"); os.is_some() },
+            no_rcx: { let os = get("RELAX_NO_RCX"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_remat: { let os = get("RELAX_NO_REMAT"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_simd: { let os = get("RELAX_NO_SIMD"); os.is_some() },
+            no_slot_share: { let os = get("RELAX_NO_SLOT_SHARE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_split: { let os = get("RELAX_NO_SPLIT"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_store_merge: { let os = get("RELAX_NO_STORE_MERGE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_through: { let os = get("RELAX_NO_THROUGH"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_unroll: { let os = get("RELAX_NO_UNROLL"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_vectorize: { let os = get("RELAX_NO_VECTORIZE"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            no_windows: { let os = get("RELAX_NO_WINDOWS"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
             // no-codegen: no baseline startup tier -- its O2 upgrade is driven by the sampler
             // finding baseline machine code, and interpreted code has none, so it would stay
             // unoptimised for good
-            t0_baseline: match get("MAKEPAD_RUN_O1").and_then(|v| v.into_string().ok()).as_deref() {
-                _ if get("MAKEPAD_RUN_NO_CODEGEN").is_some_and(|v| !v.is_empty() && v != "0") => Tier0Baseline::Off,
+            t0_baseline: match get("RELAX_O1").and_then(|v| v.into_string().ok()).as_deref() {
+                _ if no_codegen_env(get) => Tier0Baseline::Off,
                 Some("0") => Tier0Baseline::Off,
                 Some("always") => Tier0Baseline::Always,
                 _ => Tier0Baseline::Startup,
             },
-            t1_quick_ra: { let os = get("MAKEPAD_RUN_O3_QUICK_RA"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            borrowck_instances: { let os = get("MAKEPAD_RUN_BORROWCK_INSTANCES"); os.is_some() },
-            live_stream: { let os = get("MAKEPAD_RUN_LIVE_STREAM"); os.is_some() },
-            gandalf: { let os = get("MAKEPAD_RUN_GANDALF"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            derives: { let os = get("MAKEPAD_RUN_DERIVES"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            lazy_bodies: { let os = get("MAKEPAD_RUN_LAZY_BODIES"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            borrowck_instances: { let os = get("RELAX_BORROWCK_INSTANCES"); os.is_some() },
+            live_stream: { let os = get("RELAX_LIVE_STREAM"); os.is_some() },
+            gandalf: { let os = get("RELAX_GANDALF"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            derives: { let os = get("RELAX_DERIVES"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            lazy_bodies: { let os = get("RELAX_LAZY_BODIES"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
             // one mode: lazy Rust selection (source_eager is internal only)
             source_eager: false,
             rs_lazy: true,
-            lazy_macro_output: { let os = get("MAKEPAD_RUN_LAZY_MACRO_OUTPUT"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            native_bitflags: { let os = get("MAKEPAD_RUN_NATIVE_BITFLAGS"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            pre_derives: { let os = get("MAKEPAD_RUN_PRE_DERIVES"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            sandbox_fuel: { let os = get("MAKEPAD_RUN_SANDBOX_FUEL"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            spec: { let os = get("MAKEPAD_RUN_SPEC"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            tier1: { let os = get("MAKEPAD_RUN_O3"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") && !get("MAKEPAD_RUN_NO_CODEGEN").is_some_and(|v| !v.is_empty() && v != "0") },
-            tyck_ahead: { let os = get("MAKEPAD_RUN_TYCK_AHEAD"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            unwind: { let os = get("MAKEPAD_RUN_UNWIND"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            no_codegen: { let os = get("MAKEPAD_RUN_NO_CODEGEN"); let v = os.and_then(|v| v.into_string().ok()); v.is_some_and(|v| !v.is_empty() && v != "0") },
+            lazy_macro_output: { let os = get("RELAX_LAZY_MACRO_OUTPUT"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            native_bitflags: { let os = get("RELAX_NATIVE_BITFLAGS"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            pre_derives: { let os = get("RELAX_PRE_DERIVES"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            sandbox_fuel: { let os = get("RELAX_SANDBOX_FUEL"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            spec: { let os = get("RELAX_SPEC"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            tier1: { let os = get("RELAX_O3"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            tyck_ahead: { let os = get("RELAX_TYCK_AHEAD"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            unwind: { let os = get("RELAX_UNWIND"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            no_codegen: no_codegen_env(get),
             live: false,
-            modules_trusted: { let os = get("MAKEPAD_RUN_MODULES_TRUSTED"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() == Some("1") },
-            sandbox_nocheck: { let os = get("MAKEPAD_RUN_SANDBOX_NOCHECK"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() == Some("1") },
-            borrowck_only: { let os = get("MAKEPAD_RUN_BORROWCK_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v },
-            layout_only: { let os = get("MAKEPAD_RUN_LAYOUT_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v },
-            nohint: { let os = get("MAKEPAD_RUN_NOHINT"); let v = os.and_then(|v| v.into_string().ok()); v },
-            noinl: { let os = get("MAKEPAD_RUN_NOINL"); let v = os.and_then(|v| v.into_string().ok()); v },
-            noinl_callee: { let os = get("MAKEPAD_RUN_NOINL_CALLEE"); let v = os.and_then(|v| v.into_string().ok()); v },
-            relaxed: { let os = get("MAKEPAD_RUN_RELAXED"); let v = os.and_then(|v| v.into_string().ok()); v },
-            unroll_only: { let os = get("MAKEPAD_RUN_UNROLL_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v },
-            ahead_helpers: { let os = get("MAKEPAD_RUN_AHEAD_HELPERS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()) },
-            pipe: { let os = get("MAKEPAD_RUN_PIPE"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(1) },
-            ra_depthcap: { let os = get("MAKEPAD_RUN_RA_DEPTHCAP"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(5) },
-            perturb: { let os = get("MAKEPAD_RUN_PERTURB"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(0) },
-            spec_depth: { let os = get("MAKEPAD_RUN_SPEC_DEPTH"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(3) },
-            spec_hot_from: { let os = get("MAKEPAD_RUN_SPEC_HOT_FROM"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(2) },
-            spec_ttl_ms: { let os = get("MAKEPAD_RUN_SPEC_TTL_MS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(2000) },
-            tier1_calls: { let os = get("MAKEPAD_RUN_O3_CALLS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(2000) },
-            core_hint: { let os = get("MAKEPAD_RUN_CORE_HINT"); let v = os.and_then(|v| v.into_string().ok()); v.map(|v| v == "1") },
-            spec_hot: { let os = get("MAKEPAD_RUN_SPEC_HOT"); let v = os.and_then(|v| v.into_string().ok()); v.map(|v| v == "1") },
-            sandbox_opt: { let os = get("MAKEPAD_RUN_SANDBOX_OPT"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => Some(false), Some("1") => Some(true), _ => None } },
-            inline_src: { let os = get("MAKEPAD_RUN_INLINE_SRC"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()) },
-            spec_jobs: { let os = get("MAKEPAD_RUN_SPEC_JOBS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()) },
-            inline_leaf: { let os = get("MAKEPAD_RUN_INLINE_LEAF"); let v = os.and_then(|v| v.into_string().ok()); parse_leaf(v.as_deref()) },
-            opt: { let os = get("MAKEPAD_RUN_OPT"); let v = os.and_then(|v| v.into_string().ok()); split(v) },
-            a64: { let os = get("MAKEPAD_RUN_A64"); let v = os.and_then(|v| v.into_string().ok()); split(v) },
-            borrowck: { let os = get("MAKEPAD_RUN_BORROWCK"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("off") => Borrowck::Off, Some("moves") => Borrowck::Moves, _ => Borrowck::Full } },
-            borrowck_all: { let os = get("MAKEPAD_RUN_BORROWCK_ALL"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("nongeneric") => BorrowckAll::Nongeneric, None => BorrowckAll::Default, Some("std") => BorrowckAll::Std, _ => BorrowckAll::All } },
-            check_target: { let os = get("MAKEPAD_RUN_CHECK_TARGET"); let v = os.and_then(|v| v.into_string().ok()); CheckTarget::from_triple(v.as_deref().unwrap_or("")).unwrap_or(CheckTarget::Host) },
-            web_threads: if get("MAKEPAD_RUN_WEB_THREADS").as_deref() == Some(std::ffi::OsStr::new("1")) { WebThreads::On } else { WebThreads::Off },
+            modules_trusted: { let os = get("RELAX_MODULES_TRUSTED"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() == Some("1") },
+            sandbox_nocheck: { let os = get("RELAX_SANDBOX_NOCHECK"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() == Some("1") },
+            borrowck_only: { let os = get("RELAX_BORROWCK_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v },
+            layout_only: { let os = get("RELAX_LAYOUT_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v },
+            nohint: { let os = get("RELAX_NOHINT"); let v = os.and_then(|v| v.into_string().ok()); v },
+            noinl: { let os = get("RELAX_NOINL"); let v = os.and_then(|v| v.into_string().ok()); v },
+            noinl_callee: { let os = get("RELAX_NOINL_CALLEE"); let v = os.and_then(|v| v.into_string().ok()); v },
+            relaxed: { let os = get("RELAX_RELAXED"); let v = os.and_then(|v| v.into_string().ok()); v },
+            unroll_only: { let os = get("RELAX_UNROLL_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v },
+            perturb: { let os = get("RELAX_PERTURB"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(0) },
+            spec_depth: { let os = get("RELAX_SPEC_DEPTH"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(3) },
+            spec_hot_from: { let os = get("RELAX_SPEC_HOT_FROM"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(2) },
+            spec_ttl_ms: { let os = get("RELAX_SPEC_TTL_MS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(2000) },
+            tier1_calls: { let os = get("RELAX_O3_CALLS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(2000) },
+            core_hint: { let os = get("RELAX_CORE_HINT"); let v = os.and_then(|v| v.into_string().ok()); v.map(|v| v == "1") },
+            spec_hot: { let os = get("RELAX_SPEC_HOT"); let v = os.and_then(|v| v.into_string().ok()); v.map(|v| v == "1") },
+            sandbox_opt: { let os = get("RELAX_SANDBOX_OPT"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => Some(false), Some("1") => Some(true), _ => None } },
+            inline_src: { let os = get("RELAX_INLINE_SRC"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()) },
+            inline_leaf: { let os = get("RELAX_INLINE_LEAF"); let v = os.and_then(|v| v.into_string().ok()); parse_leaf(v.as_deref()) },
+            opt: { let os = get("RELAX_OPT"); let v = os.and_then(|v| v.into_string().ok()); split(v) },
+            a64: { let os = get("RELAX_A64"); let v = os.and_then(|v| v.into_string().ok()); split(v) },
+            borrowck: { let os = get("RELAX_BORROWCK"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("off") => Borrowck::Off, Some("moves") => Borrowck::Moves, _ => Borrowck::Full } },
+            borrowck_all: { let os = get("RELAX_BORROWCK_ALL"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("nongeneric") => BorrowckAll::Nongeneric, None => BorrowckAll::Default, Some("std") => BorrowckAll::Std, _ => BorrowckAll::All } },
+            check_target,
+            web_threads: if get("RELAX_WEB_THREADS").as_deref() == Some(std::ffi::OsStr::new("1")) { WebThreads::On } else { WebThreads::Off },
             const_fuel: false,
-            ctfe: { let os = get("MAKEPAD_RUN_CTFE"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => Ctfe::Off, Some("check") => Ctfe::Check, _ => Ctfe::On } },
-            freq_mode: { let os = get("MAKEPAD_RUN_FREQ_MODE"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("sampled") => Frequency::Sampled, Some("static") => Frequency::Static, _ => Frequency::Blend } },
-            ra_prio: { let os = get("MAKEPAD_RUN_RA_PRIO"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("len") => Priority::Length, Some("sqrt") => Priority::Sqrt, _ => Priority::References } },
-            ra_order: { let os = get("MAKEPAD_RUN_RA_ORDER"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() == Some("start") },
-            ra_quick_coalesce: { let os = get("MAKEPAD_RUN_RA_QUICK_COALESCE"); os.is_some() },
-            nan_exact: { let os = get("MAKEPAD_RUN_NAN_EXACT"); os.is_some() },
-            spec_order: { let os = get("MAKEPAD_RUN_SPEC_ORDER"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() == Some("lifo") },
-            tier1_profile: { let os = get("MAKEPAD_RUN_O3_PROFILE"); os },
-            tier1_profile_data: None,
+            tiny_const_eval_limit: get("RELAX_TINY_CONST_EVAL_LIMIT").as_deref() == Some(std::ffi::OsStr::new("1")),
+            post_mono: false,
+            ctfe: { let os = get("RELAX_CTFE"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => Ctfe::Off, Some("check") => Ctfe::Check, _ => Ctfe::On } },
+            ra_quick_coalesce: false,
+            nan_exact: false,
             cfgs: Vec::new(),
             target: String::new(),
             cpu: CpuFeatures::default(),
-        }
+        };
+        options.target = options.check_target.triple().to_string();
+        Ok(options)
     }
 
     /// Exhaustive destructuring makes adding an unhashed field a compile error.
@@ -554,14 +639,11 @@ impl Options {
             allow_c: _,
             check_windows,
             no_asm,
-            gather,
-            memconst,
             no_avx,
             no_avx512,
             no_bitops,
             no_block_freq,
             no_bmi2,
-            no_bound_infer,
             no_coalesce,
             no_full_unroll,
             no_iv_ranges,
@@ -580,7 +662,6 @@ impl Options {
             no_unroll,
             no_vectorize,
             no_windows,
-            t1_quick_ra,
             t0_baseline,
             borrowck_instances,
             live_stream,
@@ -608,19 +689,19 @@ impl Options {
             noinl_callee,
             relaxed,
             unroll_only,
-            ahead_helpers,
-            pipe,
-            ra_depthcap,
             perturb,
             spec_depth,
             spec_hot_from,
             spec_ttl_ms,
             tier1_calls,
             core_hint,
-            spec_hot,
+            // a run-time scheduling knob, filled in from the machine's state at session start
+            // (lib.rs session_from_env: on battery): it decides when bodies are compiled, not
+            // what code they compile to -- hashing it made a cache written on mains a stranger
+            // to the next launch (every record rejected: "identity: parser options")
+            spec_hot: _,
             sandbox_opt,
             inline_src,
-            spec_jobs,
             inline_leaf,
             opt,
             a64,
@@ -630,14 +711,13 @@ impl Options {
             web_threads,
             ctfe,
             const_fuel,
-            freq_mode,
-            ra_prio,
-            ra_order,
+            // (no compiled code depends on it; a check's verdicts are keyed by every RELAX_* variable)
+            tiny_const_eval_limit: _,
+            // (no compiled code depends on it; a check's verdicts are keyed by RELAX_CHECK_BUILD)
+            post_mono: _,
             ra_quick_coalesce,
             nan_exact,
-            spec_order,
-            tier1_profile,
-            tier1_profile_data, cfgs, target, cpu,
+            cfgs, target, cpu,
         } = self;
         let mut h = Sip128::new();
         h.str("relax-options-v1");
@@ -645,10 +725,6 @@ impl Options {
         h.u8(*check_windows as u8);
         h.str("no_asm");
         h.u8(*no_asm as u8);
-        h.str("gather");
-        h.u8(*gather as u8);
-        h.str("memconst");
-        h.u8(*memconst as u8);
         h.str("no_avx");
         h.u8(*no_avx as u8);
         h.str("no_avx512");
@@ -659,8 +735,6 @@ impl Options {
         h.u8(*no_block_freq as u8);
         h.str("no_bmi2");
         h.u8(*no_bmi2 as u8);
-        h.str("no_bound_infer");
-        h.u8(*no_bound_infer as u8);
         h.str("no_coalesce");
         h.u8(*no_coalesce as u8);
         h.str("no_full_unroll");
@@ -699,8 +773,6 @@ impl Options {
         h.u8(*no_windows as u8);
         h.str("o1");
         h.u8(*t0_baseline as u8);
-        h.str("o3_quick_ra");
-        h.u8(*t1_quick_ra as u8);
         h.str("borrowck_instances");
         h.u8(*borrowck_instances as u8);
         h.str("live_stream");
@@ -753,12 +825,6 @@ impl Options {
         match relaxed { Some(v) => { h.u8(1); h.str(v); }, None => h.u8(0) }
         h.str("unroll_only");
         match unroll_only { Some(v) => { h.u8(1); h.str(v); }, None => h.u8(0) }
-        h.str("ahead_helpers");
-        match ahead_helpers { Some(v) => { h.u8(1); h.u64(*v as u64); }, None => h.u8(0) }
-        h.str("pipe");
-        h.u64(*pipe as u64);
-        h.str("ra_depthcap");
-        h.u64(*ra_depthcap as u64);
         h.str("perturb");
         h.u64(*perturb as u64);
         h.str("spec_depth");
@@ -771,14 +837,10 @@ impl Options {
         h.u64(*tier1_calls as u64);
         h.str("core_hint");
         match core_hint { Some(v) => { h.u8(1); h.u64(*v as u64); }, None => h.u8(0) }
-        h.str("spec_hot");
-        match spec_hot { Some(v) => { h.u8(1); h.u64(*v as u64); }, None => h.u8(0) }
         h.str("sandbox_opt");
         match sandbox_opt { Some(v) => { h.u8(1); h.u64(*v as u64); }, None => h.u8(0) }
         h.str("inline_src");
         match inline_src { Some(v) => { h.u8(1); h.u64(*v as u64); }, None => h.u8(0) }
-        h.str("spec_jobs");
-        match spec_jobs { Some(v) => { h.u8(1); h.u64(*v as u64); }, None => h.u8(0) }
         h.str("inline_leaf");
         h.u64(inline_leaf.0 as u64); h.u64(inline_leaf.1 as u64);
         h.str("opt");
@@ -802,17 +864,12 @@ impl Options {
             CheckTarget::AndroidArm64 => 4,
             CheckTarget::Web(PtrWidth::W32) => 5,
             CheckTarget::Web(PtrWidth::W64) => 6,
+            CheckTarget::IosArm64 => 7,
         });
         h.str("ctfe");
         h.u8(*ctfe as u8);
         h.str("const_fuel");
         h.u8(*const_fuel as u8);
-        h.str("freq_mode");
-        h.u8(*freq_mode as u8);
-        h.str("ra_prio");
-        h.u8(*ra_prio as u8);
-        h.str("ra_order");
-        h.u8(*ra_order as u8);
         h.str("ra_quick_coalesce");
         h.u8(*ra_quick_coalesce as u8);
         // (only when set: the default key stays the key it was before the option existed)
@@ -820,31 +877,22 @@ impl Options {
             h.str("nan_exact");
             h.u8(1);
         }
-        h.str("spec_order");
-        h.u8(*spec_order as u8);
-        h.str("o3_profile");
-        match tier1_profile { Some(v) => { h.u8(1); h.u64(v.as_encoded_bytes().len() as u64); h.write(v.as_encoded_bytes()); }, None => h.u8(0) }
-        match tier1_profile_data { Some(v) => { h.u8(1); h.str(v); }, None => h.u8(0) }
         h.str(target);
-        let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512 } = cpu;
-        for b in [avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512] { h.u8(*b as u8); }
+        let CpuFeatures { avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe } = cpu;
+        for b in [avx, bmi2, popcnt, lzcnt, bmi1, fma, avx2, avx512, movbe] { h.u8(*b as u8); }
         h.finish128()
     }
 }
 
 /// The cold Rust load+parse sweep favors eight workers on a 16-CPU Mac.
 /// Keep the front-end pool and the core's module index on the same default;
-/// explicit MAKEPAD_RUN_JOBS values continue to override both.
+/// explicit RELAX_JOBS values continue to override both.
 pub fn default_parse_jobs() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
 }
 
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
-    /// Legacy switch retained to diagnose MAKEPAD_RUN_NATIVE_MACROS=0 as a policy error.
-    pub native_macros: bool,
-    /// Legacy differential switch; MAKEPAD_RUN_NATIVE_VERIFY=1 conflicts with native-only macros.
-    pub native_verify: bool,
     /// Reparse accepted worker files in collection scope and compare their complete ASTs.
     pub parse_verify: bool,
     /// Frozen execution options for the source lowering core.
@@ -852,46 +900,47 @@ pub struct RuntimeOptions {
     pub parse_jobs: usize,
     /// Check indexed declarations and complete lazy/eager program equivalence.
     pub lazy_verify: bool,
-    /// `MAKEPAD_RUN_BOOT_ONLY`; default `false`.
+    /// `RELAX_BOOT_ONLY`; default `false`.
     pub boot_only: bool,
-    /// `MAKEPAD_RUN_MEM_AT_TRIM`; default `false`.
+    /// `RELAX_MEM_AT_TRIM`; default `false`.
     pub mem_at_trim: bool,
-    /// `MAKEPAD_RUN_MEM_TRIM`; default `true`.
+    /// `RELAX_MEM_TRIM`; default `true`.
     pub mem_trim: bool,
-    /// `MAKEPAD_RUN_SETTLE_DROP`; default `true`.
+    /// `RELAX_SETTLE_DROP`; default `true`.
     pub settle_drop: bool,
-    /// `MAKEPAD_RUN_BURST_ARENA`; default `true`.
+    /// `RELAX_BURST_ARENA`; default `true`.
     pub burst_arena: bool,
-    /// `MAKEPAD_RUN_O3_BURST` (`0`: off, for A/Bs); default `true`: after the first present, while the O3
-    /// queue is not trivial, more O3 workers run (every performance core but one) until it drains.
-    pub tier1_burst: bool,
-    /// `MAKEPAD_RUN_MODULE_FUEL`; default `4_000_000_000`.
+    /// A module call's fuel (loop iterations); `--allow-module-fuel=<n>` (a grant: `GRANTS`)
+    /// sets it. Default `MODULE_FUEL`.
     pub module_fuel: i64,
-    /// `MAKEPAD_RUN_MODULE_MEM_MB`; default `256`.
+    /// `RELAX_MODULE_MEM_MB`; default `256`.
     pub module_mem_mb: u64,
-    /// `MAKEPAD_RUN_REPEAT`; default `1`.
+    /// `RELAX_REPEAT`; default `1`.
     pub repeat: usize,
-    /// `MAKEPAD_RUN_TEST_DOMAINS`: `makepad test` runs each test at the same time in this many domains
+    /// `RELAX_TEST_DOMAINS`: `makepad test` runs each test at the same time in this many domains
     /// (each its own thread and static block); default `1`.
     pub test_domains: usize,
-    /// `MAKEPAD_RUN_WATCHDOG_MS`; default `20_000`.
+    /// `RELAX_WATCHDOG_MS`: how long a `makepad test` test may make no progress (no compile,
+    /// install, spawn, thread start or end, no bytes read or written on its thread) before it is
+    /// reported as a hang; default `20_000`. A test that keeps progressing runs as long as it takes.
     pub watchdog_ms: u64,
-    /// `MAKEPAD_RUN_O3_THREADS`; default `None`.
-    pub tier1_threads: Option<usize>,
-    /// `MAKEPAD_RUN_RESTORE`; default `None`.
+    /// `RELAX_RESTORE`; default `None`.
     pub restore: Option<String>,
-    /// `MAKEPAD_RUN_WORKER_QOS`; default `WorkerQos::Background`.
-    pub worker_qos: WorkerQos,
-    /// `MAKEPAD_RUN_AHEAD` (`--ahead=<level>` sets it); default `AheadLevel::Balanced`. Not part of
+    /// `RELAX_AHEAD` (`--ahead=<level>` sets it); default `AheadLevel::Balanced`. Not part of
     /// the code identity: every level makes the same code for a slot, so they share warm caches.
     pub ahead: AheadLevel,
+    /// `RELAX_AHEAD_O3=1` (`--ahead` sets it); default `false`. Once startup has settled, spare
+    /// cores build the code the program can reach at O3 before it is called (jit.rs run-ahead
+    /// O3). Not part of the code identity: it makes the same code a hot slot gets.
+    pub ahead_o3: bool,
+    /// `RELAX_AHEAD_THREADS`: how many threads run-ahead O3 uses; 0 (unset): half the cores, two
+    /// to six.
+    pub ahead_threads: usize,
 }
 
 impl Default for RuntimeOptions {
     fn default() -> Self {
         Self {
-            native_macros: true,
-            native_verify: false,
             parse_verify: false,
             profile: false,
             parse_jobs: default_parse_jobs(),
@@ -901,58 +950,44 @@ impl Default for RuntimeOptions {
             mem_trim: true,
             settle_drop: true,
             burst_arena: true,
-            tier1_burst: true,
-            module_fuel: 4_000_000_000,
+            module_fuel: MODULE_FUEL,
             module_mem_mb: 256,
             repeat: 1,
             test_domains: 1,
             watchdog_ms: 20_000,
-            tier1_threads: None,
             restore: None,
-            worker_qos: WorkerQos::Background,
             ahead: AheadLevel::Balanced,
+            ahead_o3: false,
+            ahead_threads: 0,
         }
     }
 }
 
 impl RuntimeOptions {
-    pub fn validate_native_macros(&self) -> Result<(), String> {
-        if !self.native_macros {
-            return Err("MAKEPAD_RUN_NATIVE_MACROS=0 conflicts with native-only Makepad proc macros; unset it and rebuild makepad to use changed macro sources".into());
-        }
-        if self.native_verify {
-            return Err("MAKEPAD_RUN_NATIVE_VERIFY=1 conflicts with native-only Makepad proc macros; unset it (hosted differential expansion is not supported)".into());
-        }
-        Ok(())
-    }
-
     pub fn from_env() -> Self {
         Self::read(&|name| std::env::var_os(name))
     }
 
     fn read(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Self {
         Self {
-            native_macros: get("MAKEPAD_RUN_NATIVE_MACROS").as_deref() != Some(std::ffi::OsStr::new("0")),
-            native_verify: get("MAKEPAD_RUN_NATIVE_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
-            parse_verify: get("MAKEPAD_RUN_PARSE_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
-            profile: get("MAKEPAD_RUN_PROFILE").is_some(),
-            parse_jobs: get("MAKEPAD_RUN_JOBS").and_then(|v| v.into_string().ok()).and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(default_parse_jobs).clamp(1, 32),
-            lazy_verify: get("MAKEPAD_RUN_LAZY_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
-            boot_only: { let os = get("MAKEPAD_RUN_BOOT_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
-            mem_at_trim: { let os = get("MAKEPAD_RUN_MEM_AT_TRIM"); os.is_some() },
-            mem_trim: { let os = get("MAKEPAD_RUN_MEM_TRIM"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            settle_drop: { let os = get("MAKEPAD_RUN_SETTLE_DROP"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            burst_arena: { let os = get("MAKEPAD_RUN_BURST_ARENA"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            tier1_burst: { let os = get("MAKEPAD_RUN_O3_BURST"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
-            module_fuel: { let os = get("MAKEPAD_RUN_MODULE_FUEL"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(4_000_000_000) },
-            module_mem_mb: { let os = get("MAKEPAD_RUN_MODULE_MEM_MB"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(256) },
-            repeat: { let os = get("MAKEPAD_RUN_REPEAT"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(1) },
-            test_domains: { let os = get("MAKEPAD_RUN_TEST_DOMAINS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).filter(|n: &usize| *n >= 1).unwrap_or(1) },
-            watchdog_ms: { let os = get("MAKEPAD_RUN_WATCHDOG_MS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(20_000) },
-            tier1_threads: { let os = get("MAKEPAD_RUN_O3_THREADS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()) },
-            restore: { let os = get("MAKEPAD_RUN_RESTORE"); let v = os.and_then(|v| v.into_string().ok()); v },
-            worker_qos: { let os = get("MAKEPAD_RUN_WORKER_QOS"); let v = os.and_then(|v| v.into_string().ok()); match v.as_deref() { Some("0") => WorkerQos::Default, Some("utility") => WorkerQos::Utility, _ => WorkerQos::Background } },
-            ahead: { let os = get("MAKEPAD_RUN_AHEAD"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref().and_then(AheadLevel::parse).unwrap_or(AheadLevel::Balanced) },
+            parse_verify: get("RELAX_PARSE_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
+            profile: get("RELAX_PROFILE").is_some(),
+            parse_jobs: get("RELAX_JOBS").and_then(|v| v.into_string().ok()).and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(default_parse_jobs).clamp(1, 32),
+            lazy_verify: get("RELAX_LAZY_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1")),
+            boot_only: { let os = get("RELAX_BOOT_ONLY"); let v = os.and_then(|v| v.into_string().ok()); v.is_some() },
+            mem_at_trim: { let os = get("RELAX_MEM_AT_TRIM"); os.is_some() },
+            mem_trim: { let os = get("RELAX_MEM_TRIM"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            settle_drop: { let os = get("RELAX_SETTLE_DROP"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            burst_arena: { let os = get("RELAX_BURST_ARENA"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref() != Some("0") },
+            module_fuel: { let os = get("RELAX_MODULE_FUEL"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(MODULE_FUEL) },
+            module_mem_mb: { let os = get("RELAX_MODULE_MEM_MB"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(256) },
+            repeat: { let os = get("RELAX_REPEAT"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(1) },
+            test_domains: { let os = get("RELAX_TEST_DOMAINS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).filter(|n: &usize| *n >= 1).unwrap_or(1) },
+            watchdog_ms: { let os = get("RELAX_WATCHDOG_MS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(20_000) },
+            restore: { let os = get("RELAX_RESTORE"); let v = os.and_then(|v| v.into_string().ok()); v },
+            ahead: { let os = get("RELAX_AHEAD"); let v = os.and_then(|v| v.into_string().ok()); v.as_deref().and_then(AheadLevel::parse).unwrap_or(AheadLevel::Balanced) },
+            ahead_o3: get("RELAX_AHEAD_O3").as_deref() == Some(std::ffi::OsStr::new("1")),
+            ahead_threads: { let os = get("RELAX_AHEAD_THREADS"); let v = os.and_then(|v| v.into_string().ok()); v.and_then(|v| v.parse().ok()).unwrap_or(0) },
         }
     }
 }
@@ -977,36 +1012,112 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
 
+    fn assert_lists_supported(error: &str) {
+        for triple in CheckTarget::TRIPLES.iter().map(|t| t.0).chain(CheckTarget::WEB_TRIPLES.iter().map(|t| t.0)) {
+            assert!(error.contains(triple), "missing {triple} in {error}");
+        }
+    }
+
+    #[test]
+    fn check_target_env_unset_or_empty_is_host() {
+        for value in [None, Some("")] {
+            let options = Options::read(&|name| if name == "RELAX_CHECK_TARGET" { value.map(OsString::from) } else { None }).unwrap();
+            assert_eq!(options.check_target, CheckTarget::Host);
+            assert_eq!(options.target, CheckTarget::Host.triple());
+        }
+    }
+
+    #[test]
+    fn check_target_env_accepts_every_native_and_web_triple() {
+        let web = CheckTarget::WEB_TRIPLES.into_iter().map(|(triple, width)| (triple, CheckTarget::Web(width)));
+        for (triple, expected) in CheckTarget::TRIPLES.into_iter().chain(web) {
+            let options = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| triple.into())).unwrap();
+            assert_eq!(options.check_target, expected, "{triple}");
+            assert_eq!(options.target, triple);
+        }
+    }
+
+    #[test]
+    fn check_target_env_rejects_unknown_triple_and_lists_supported() {
+        for value in ["aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", " "] {
+            let error = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| value.into())).unwrap_err();
+            assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{value}`")), "{error}");
+            assert_lists_supported(&error);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_target_env_rejects_non_utf8_and_lists_supported() {
+        use std::os::unix::ffi::OsStringExt;
+        let error = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| OsString::from_vec(vec![0xff]))).unwrap_err();
+        assert!(error.contains("RELAX_CHECK_TARGET is not valid UTF-8"), "{error}");
+        assert_lists_supported(&error);
+    }
+
+    #[test]
+    fn check_target_parse_triple_rejects_empty_and_unknown() {
+        for value in ["", "aarch64-unknown-linux-gnu"] {
+            let error = CheckTarget::parse_triple(value).unwrap_err();
+            assert!(error.contains(&format!("unknown target `{value}`")), "{error}");
+            assert_lists_supported(&error);
+        }
+        for triple in CheckTarget::supported_triples() {
+            assert_eq!(CheckTarget::parse_triple(triple).unwrap().triple(), triple);
+        }
+    }
+
+    #[test]
+    fn host_only_options_read_ignores_check_target() {
+        for value in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+            let options = Options::read_with(&|name| (name == "RELAX_CHECK_TARGET").then(|| value.into()), false).unwrap();
+            assert_eq!(options.check_target, CheckTarget::Host, "{value}");
+        }
+    }
+
+    /// Each grant word sets its option, `grant_words` gives the words back, and an `--allow-` word
+    /// that is no grant, or a fuel that is no number, is an error naming it.
+    #[test]
+    fn grant_words_set_their_options_and_come_back_as_words() {
+        let (mut options, mut runtime) = (Options::read(&|_| None).unwrap(), RuntimeOptions::read(&|_| None));
+        assert!(grant_words(&options, &runtime).is_empty(), "no grant without a word");
+        let words = ["--allow-c", "--allow-host-modules", "--allow-unchecked-modules", "--allow-unmetered-modules", "--allow-module-fuel=1000"];
+        for w in words {
+            assert_eq!(apply_grant(w, &mut options, &mut runtime), Ok(true), "{w}");
+        }
+        assert!(options.allow_c && options.modules_trusted && options.sandbox_nocheck && !options.sandbox_fuel && runtime.module_fuel == 1000);
+        assert_eq!(grant_words(&options, &runtime), words);
+        assert_eq!(apply_grant("--quiet", &mut options, &mut runtime), Ok(false));
+        let e = apply_grant("--allow-nonsense", &mut options, &mut runtime).unwrap_err();
+        assert!(e.contains("`--allow-nonsense` is no grant") && e.contains("--allow-module-fuel=<n>"), "{e}");
+        assert!(apply_grant("--allow-module-fuel=lots", &mut options, &mut runtime).unwrap_err().contains("`--allow-module-fuel=lots`"));
+    }
+
     #[test]
     fn q2_options_preserve_parsing_and_presence() {
-        let empty = Options::read(&|_| None);
+        let empty = Options::read(&|_| None).unwrap();
         assert_eq!(empty.fingerprint(), Options::default().fingerprint());
         let opts = Options::read(&|name| match name {
-            "MAKEPAD_RUN_INLINE_LEAF" => Some("bad,17".into()),
-            "MAKEPAD_RUN_INLINE_SRC" => Some("bad".into()),
-            "MAKEPAD_RUN_OPT" => Some(" -thread,-ifconv".into()),
-            "MAKEPAD_RUN_BORROWCK_ALL" => Some("0".into()),
-            "MAKEPAD_RUN_CORE_HINT" => Some("0".into()),
-            "MAKEPAD_RUN_NO_BOUND_INFER" => Some("0".into()),
+            "RELAX_INLINE_LEAF" => Some("bad,17".into()),
+            "RELAX_INLINE_SRC" => Some("bad".into()),
+            "RELAX_OPT" => Some(" -thread,-ifconv".into()),
+            "RELAX_BORROWCK_ALL" => Some("0".into()),
+            "RELAX_CORE_HINT" => Some("0".into()),
             _ => None,
-        });
+        }).unwrap();
         assert_eq!(opts.inline_leaf, (40, 17));
         assert_eq!(opts.inline_src, None);
         assert_eq!(opts.core_hint, Some(false));
-        assert!(opts.no_bound_infer);
         assert_eq!(opts.borrowck_all, BorrowckAll::All);
         assert_eq!(opts.opt, [" -thread", "-ifconv"]);
         assert_ne!(empty.fingerprint(), opts.fingerprint());
     }
 
     #[test]
-    fn q2_options_hash_effective_cpu_target_and_replay_contents() {
+    fn q2_options_hash_effective_cpu_and_target() {
         let base = Options::default();
         let fingerprint = base.fingerprint();
         let mut changed = base.clone();
-        changed.no_bound_infer = true;
-        assert_ne!(fingerprint, changed.fingerprint());
-        changed = base.clone();
         changed.live = true;
         assert_ne!(fingerprint, changed.fingerprint());
         changed = base.clone();
@@ -1015,11 +1126,6 @@ mod tests {
         changed = base.clone();
         changed.target = "x86_64-pc-windows-gnu".to_string();
         assert_ne!(fingerprint, changed.fingerprint());
-        changed = base.clone();
-        changed.tier1_profile_data = Some("record".to_string());
-        assert_ne!(fingerprint, changed.fingerprint());
-        changed.tier1_profile_data = Some("other record".to_string());
-        assert_ne!(fingerprint, changed.fingerprint());
         assert_eq!(base.fingerprint(), base.clone().fingerprint());
     }
 
@@ -1027,11 +1133,10 @@ mod tests {
     #[test]
     fn q2_options_non_utf8_matches_var_and_var_os() {
         use std::os::unix::ffi::OsStringExt;
-        let opts = Options::read(&|_| Some(OsString::from_vec(vec![0xff])));
+        let opts = Options::read(&|name| (name != "RELAX_CHECK_TARGET").then(|| OsString::from_vec(vec![0xff]))).unwrap();
         assert!(!opts.no_avx);
         assert!(opts.no_simd);
         assert!(opts.live_stream);
-        assert!(opts.tier1_profile.is_some());
         assert!(opts.derives);
         assert_eq!(opts.core_hint, None);
     }
@@ -1039,32 +1144,32 @@ mod tests {
     #[test]
     fn q2_runtime_policy_is_separate() {
         let runtime = RuntimeOptions::read(&|name| match name {
-            "MAKEPAD_RUN_REPEAT" => Some("3".into()),
-            "MAKEPAD_RUN_WATCHDOG_MS" => Some("123".into()),
-            "MAKEPAD_RUN_BURST_ARENA" => Some("0".into()),
+            "RELAX_REPEAT" => Some("3".into()),
+            "RELAX_WATCHDOG_MS" => Some("123".into()),
+            "RELAX_BURST_ARENA" => Some("0".into()),
             _ => None,
         });
         assert_eq!(runtime.repeat, 3);
         assert_eq!(runtime.watchdog_ms, 123);
         assert!(!runtime.burst_arena);
         let options = Options::read(&|name| match name {
-            "MAKEPAD_RUN_REPEAT" | "MAKEPAD_RUN_WATCHDOG_MS" | "MAKEPAD_RUN_BURST_ARENA" => Some("123".into()),
+            "RELAX_REPEAT" | "RELAX_WATCHDOG_MS" | "RELAX_BURST_ARENA" => Some("123".into()),
             _ => None,
-        });
+        }).unwrap();
         assert_eq!(Options::default().fingerprint(), options.fingerprint());
     }
 
     #[test]
     fn selection_is_lazy_and_runtime_verify_reads() {
-        let options = Options::read(&|_| None);
+        let options = Options::read(&|_| None).unwrap();
         assert!(options.rs_lazy && !options.source_eager);
-        assert!(RuntimeOptions::read(&|name| (name == "MAKEPAD_RUN_LAZY_VERIFY").then(|| "1".into())).lazy_verify);
+        assert!(RuntimeOptions::read(&|name| (name == "RELAX_LAZY_VERIFY").then(|| "1".into())).lazy_verify);
     }
 
     #[test]
     fn parse_pool_and_core_defaults_agree_and_explicit_jobs_still_override() {
         let read = |jobs: Option<&str>| RuntimeOptions::read(&|name| {
-            (name == "MAKEPAD_RUN_JOBS").then(|| jobs.map(OsString::from)).flatten()
+            (name == "RELAX_JOBS").then(|| jobs.map(OsString::from)).flatten()
         }).parse_jobs;
         assert_eq!(read(None), default_parse_jobs());
         assert_eq!(read(None), RuntimeOptions::default().parse_jobs);

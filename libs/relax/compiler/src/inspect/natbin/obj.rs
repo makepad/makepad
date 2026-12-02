@@ -6,7 +6,7 @@ use relax_backend::asm::Arch;
 
 /// A section of an object file.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Sec {
+pub struct Sec {
     pub name: String,
     pub seg: String,
     pub addr: u64,
@@ -21,7 +21,7 @@ pub(super) struct Sec {
 }
 
 /// A Mach-O nlist entry.
-pub(super) struct Nlist {
+pub struct Nlist {
     pub name: String,
     pub ty: u8,
     pub sect: u8,
@@ -29,33 +29,33 @@ pub(super) struct Nlist {
 }
 
 /// An ELF function symbol: (address, size, raw name, section index).
-pub(super) struct ElfFn {
+pub struct ElfFn {
     pub addr: u64,
     pub size: u64,
     pub name: String,
 }
 
-pub(super) struct Elf {
+pub struct Elf {
     pub arch: Arch,
     pub secs: Vec<Sec>,
     pub fns: Vec<ElfFn>,
 }
 
-pub(super) struct Macho {
+pub struct Macho {
     pub arch: Arch,
     pub secs: Vec<Sec>,
     pub syms: Vec<Nlist>,
 }
 
-pub(super) fn is_elf(b: &[u8]) -> bool {
+pub fn is_elf(b: &[u8]) -> bool {
     b.starts_with(b"\x7fELF") && b.get(4) == Some(&2) && b.get(5) == Some(&1)
 }
 
-pub(super) fn is_macho(b: &[u8]) -> bool {
+pub fn is_macho(b: &[u8]) -> bool {
     b.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
 }
 
-pub(super) fn is_fat(b: &[u8]) -> bool {
+pub fn is_fat(b: &[u8]) -> bool {
     b.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) || b.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
 }
 
@@ -66,16 +66,18 @@ fn be64(b: &[u8], o: usize) -> Option<u64> {
     Some(u64::from_be_bytes(b.get(o..o + 8)?.try_into().ok()?))
 }
 
-pub(super) fn arch_of_cpu(cpu: u32) -> Option<Arch> {
+pub fn arch_of_cpu(cpu: u32) -> Option<Arch> {
     match cpu {
+        #[cfg(not(target_arch = "aarch64"))]
         0x0100_0007 => Some(Arch::X64),
+        #[cfg(target_arch = "aarch64")]
         0x0100_000c => Some(Arch::Arm64),
         _ => None,
     }
 }
 
 /// The (offset, size) of the universal binary's slice for `want`.
-pub(super) fn fat_slice(b: &[u8], want: Arch) -> Option<(usize, usize)> {
+pub fn fat_slice(b: &[u8], want: Arch) -> Option<(usize, usize)> {
     let big = b[3] == 0xbf;
     let n = be32(b, 4)? as usize;
     let ent = if big { 32 } else { 20 };
@@ -89,9 +91,11 @@ pub(super) fn fat_slice(b: &[u8], want: Arch) -> Option<(usize, usize)> {
     None
 }
 
-pub(super) fn parse_elf(b: &[u8]) -> Option<Elf> {
+pub fn parse_elf(b: &[u8]) -> Option<Elf> {
     let arch = match u16_at(b, 0x12)? {
+        #[cfg(not(target_arch = "aarch64"))]
         62 => Arch::X64,
+        #[cfg(target_arch = "aarch64")]
         183 => Arch::Arm64,
         _ => return None,
     };
@@ -142,7 +146,7 @@ pub(super) fn parse_elf(b: &[u8]) -> Option<Elf> {
     Some(Elf { arch, secs, fns })
 }
 
-pub(super) fn parse_macho(b: &[u8]) -> Option<Macho> {
+pub fn parse_macho(b: &[u8]) -> Option<Macho> {
     let arch = arch_of_cpu(u32_at(b, 4)?)?;
     let ncmds = u32_at(b, 16)? as usize;
     let mut p = 32usize;
@@ -189,7 +193,7 @@ pub(super) fn parse_macho(b: &[u8]) -> Option<Macho> {
 }
 
 /// The member `member` of an `ar` archive (BSD `#1/N` and GNU `name/` member names).
-pub(super) fn ar_member(b: &[u8], member: &str) -> Option<Vec<u8>> {
+pub fn ar_member(b: &[u8], member: &str) -> Option<Vec<u8>> {
     if !b.starts_with(b"!<arch>\n") {
         return None;
     }
@@ -220,7 +224,7 @@ pub(super) fn ar_member(b: &[u8], member: &str) -> Option<Vec<u8>> {
 /// Applies the Mach-O relocations of the `__DWARF` sections of a relocatable object in place,
 /// leaving the object's own address space: the debug sections of a `.o` store addends against
 /// symbols (`extern`) and section-relative values (already object addresses).
-pub(super) fn apply_dwarf_relocs(data: &mut [u8], m: &Macho) {
+pub fn apply_dwarf_relocs(data: &mut [u8], m: &Macho) {
     for s in m.secs.iter().filter(|s| s.seg == "__DWARF" && s.nreloc > 0) {
         for k in 0..s.nreloc {
             let o = s.reloff + k * 8;

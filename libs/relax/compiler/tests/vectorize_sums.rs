@@ -37,6 +37,15 @@ fn sum_u32_scaled(a: &[u32], k: u64) -> u64 {
 
 #[test]
 fn vectorized_sums() {
+    // Unequal lanes with the sign bit set catch lost or sign-extended dwords.
+    // The factor makes even a short vector total wrap modulo 2^64.
+    let lanes = [u32::MAX, 1, 0x8000_0000, 7];
+    let wide: Vec<u32> = (0..65).map(|i| lanes[i % 4]).collect();
+    for n in [0, 1, 3, 4, 7, 15, 16, 31, 32, 65] {
+        let expected = wide[..n].iter().fold(0u128, |s, x| s + *x as u128);
+        assert_eq!(sum_u32(&wide, 0, n), expected as u64);
+        assert_eq!(sum_u32_scaled(&wide[..n], u64::MAX), (expected * u64::MAX as u128) as u64);
+    }
     let a: Vec<u32> = (0..48u32).map(|x| x.wrapping_mul(2654435761u32) | 0x8000_0000).collect();
     let b: Vec<u64> = (0..48u64).map(|x| x.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
     let mut h = 0u64;

@@ -10,12 +10,16 @@ default-run = "relax-provided-fixture"
 [features]
 # the #[relax_api] wrappers and table entries; only the loader enables it
 host-shims = []
+# The loader builds with wide; the fixture's own bins do not, so every fixture run binds a
+# program whose features are a subset of the loader's.
+wide = []
 
 [dependencies]
-makepad-relax-api = { workspace = true }
+makepad-thread-local = { workspace = true }
+relax-api = { workspace = true }
 
 [dev-dependencies]
-makepad-relax-api = { workspace = true, features = ["host-shims"] }
+relax-api = { workspace = true, features = ["host-shims"] }
 
 [lib]
 path = "src/lib.rs"
@@ -24,11 +28,24 @@ path = "src/lib.rs"
 name = "relax-provided-fixture"
 path = "src/main.rs"
 
-# `makepad run relax-provided-fixture-guard` must stop with "a field of `Registry` is read from
-# Relax-compiled code"; under rustc it prints 1
+# `makepad run relax-provided-fixture-guard` must stop with "a field of `Registry` (`by_name: ..`) is
+# reached from JIT-compiled code" (provided_script.sh); under rustc it prints 1
 [[bin]]
 name = "relax-provided-fixture-guard"
 path = "src/guard.rs"
+
+# `makepad run relax-provided-fixture-arc-guard` must stop with "`shared_registry_retain` calls
+# `..increment_strong_count` in JIT-compiled code" (provided_script.sh); under rustc it prints
+# "strong 2". The panic a with_vm trampoline boxes is JIT code's own type and stays allowed (vm_call).
+[[bin]]
+name = "relax-provided-fixture-arc-guard"
+path = "src/arc_guard.rs"
+
+# Primitive-repr enum layout, ownership and nesting across the provided boundary
+# (provided_script.sh); `refused` exercises the repr(Rust) remedy in its own lazy fn.
+[[bin]]
+name = "relax-provided-enum"
+path = "src/provided_enum.rs"
 
 # statics of the lib reached from JIT-compiled code: a per-side one works, rustc's one copy is
 # refused (provided_static.sh)
@@ -36,10 +53,11 @@ path = "src/guard.rs"
 name = "relax-provided-static"
 path = "src/provided_static.rs"
 
-# panic unwinding through frames with drop guards (driven by compiler/tests/unwind_modes.py)
+# a JIT panic through the lib's rustc frames: rustc's drop guard runs and rustc's catch_unwind
+# catches it; prints what its rustc build prints (unwind_through.sh)
 [[bin]]
-name = "relax-unwind-probe"
-path = "src/unwind_probe.rs"
+name = "relax-unwind-through"
+path = "src/unwind_through.rs"
 
 # a native panic in a lazy compile reaches the program as a panic of the call (compile_panic.sh)
 [[bin]]

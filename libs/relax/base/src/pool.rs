@@ -26,15 +26,186 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use makepad_cpu_budget as budget;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, AtomicU8};
+
+static THREAD_START: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Installed by the compiler before front-end scopes start.
+pub fn thread_start(start: fn()) { let _ = THREAD_START.set(start); }
+
+static JOB_SLEEPS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Installed by the JIT's queue in a granted run: called when a job falls asleep on other work
+/// (`suspend`). It must not wait or lock: the sleeper may hold the lock it waits under.
+pub fn on_job_sleep(sleeps: fn()) { let _ = JOB_SLEEPS.set(sleeps); }
+
+/// Compiler-owned queue policy; cache threads drain it alongside start-at-once scopes.
+pub trait Source: Sync {
+    fn run(&'static self);
+}
+
+/// Starts a queue drain on the same cache used by scopes. The source decides which jobs
+/// run and how many drains to start.
+/// Err: no idle worker, and the OS refused a new thread (a memory limit counts each worker's
+/// stack): the source decides what its drains do without it.
+pub fn drain(source: &'static dyn Source) -> std::io::Result<()> {
+    let task: Task = zone_alloc::kept_with(|| Box::new(move || {
+        source.run();
+        Done(None)
+    }));
+    dispatch(&POOL, task).map_err(|(_, error)| error)
+}
+
+/// A waiter can change the class of a job and its section tasks.
+pub struct JobClass {
+    desired: AtomicU8,
+    /// the job's threads asleep on other work now (`suspend`)
+    asleep: AtomicU32,
+    label: &'static str,
+    children: Mutex<Vec<std::sync::Weak<JobClass>>>,
+}
+impl JobClass {
+    pub fn class(&self) -> u8 { self.desired.load(Ordering::Acquire) }
+    /// The job waits for other work (`suspend`): it uses no CPU meanwhile.
+    pub fn asleep(&self) -> bool { self.asleep.load(Ordering::Acquire) != 0 }
+    pub fn reclass(&self, class: u8) {
+        let _kept = zone_alloc::kept();
+        self.desired.store(class, Ordering::Release);
+        let children: Vec<_> = self.children.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+        for child in children { child.reclass(class); }
+    }
+}
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<JobClass>>> = const { RefCell::new(None) };
+}
+
+/// The job this thread runs: a drain's, a section task's, or the one the owner serves.
+pub fn current_job() -> Option<Arc<JobClass>> {
+    CURRENT.try_with(|c| c.borrow().clone()).ok().flatten()
+}
+pub struct JobContext {
+    old: Option<Arc<JobClass>>,
+}
+/// Follow the requester's job class while the owner executes its request.
+pub fn enter_job(job: Option<Arc<JobClass>>) -> JobContext {
+    let class = job.as_ref().map_or(budget::INTERACTIVE, |j| j.class());
+    budget::set_thread_class(class);
+    JobContext { old: CURRENT.with(|c| c.replace(job)) }
+}
+impl Drop for JobContext {
+    fn drop(&mut self) {
+        let old = self.old.take();
+        budget::set_thread_class(old.as_ref().map_or(budget::INTERACTIVE, |j| j.class()));
+        CURRENT.with(|c| c.replace(old));
+    }
+}
+
+pub fn current_class() -> u8 {
+    CURRENT.try_with(|c| c.borrow().as_ref().map_or(budget::INTERACTIVE, |j| j.class())).unwrap_or(budget::INTERACTIVE)
+}
+
+pub fn current_job_label() -> Option<&'static str> {
+    CURRENT.try_with(|c| c.borrow().as_ref().map(|job| job.label)).ok().flatten()
+}
+
+pub struct CurrentJob { old: Option<Arc<JobClass>>, job: Arc<JobClass> }
+impl CurrentJob {
+    pub fn new(class: u8, label: &'static str) -> Self {
+        let job = zone_alloc::kept_with(|| Arc::new(JobClass {
+            desired: AtomicU8::new(class), asleep: AtomicU32::new(0), label, children: Mutex::new(Vec::new()),
+        }));
+        let old = CURRENT.with(|c| c.replace(Some(job.clone())));
+        budget::set_thread_class(class);
+        Self { old, job }
+    }
+    /// Section tasks follow their parent's class, including later changes.
+    fn inherited(parent: Arc<JobClass>, label: &'static str) -> Self {
+        let _kept = zone_alloc::kept();
+        let job = Arc::new(JobClass {
+            desired: AtomicU8::new(parent.class()), asleep: AtomicU32::new(0), label, children: Mutex::new(Vec::new()),
+        });
+        {
+            let mut children = parent.children.lock().unwrap_or_else(|e| e.into_inner());
+            job.desired.store(parent.class(), Ordering::Release);
+            children.retain(|child| child.strong_count() != 0);
+            children.push(Arc::downgrade(&job));
+        }
+        let old = CURRENT.with(|c| c.replace(Some(job.clone())));
+        budget::set_thread_class(job.class());
+        Self { old, job }
+    }
+    pub fn control(&self) -> Arc<JobClass> { self.job.clone() }
+}
+impl Drop for CurrentJob {
+    fn drop(&mut self) {
+        CURRENT.with(|c| { c.replace(self.old.take()); });
+    }
+}
+
+/// At a pass boundary, reapply the job's current class and placement.
+pub fn checkpoint() {
+    if let Some(job) = current_job() {
+        budget::set_thread_class(job.class());
+    }
+}
+
+pub struct Suspended { lent: bool, job: Option<Arc<JobClass>> }
+
+/// Around a wait for other work. A JIT job holds no token, so it has nothing to give up: it is
+/// asleep (`JobClass::asleep`, which a granted run's queue counts out of its width) until the guard
+/// drops. A program thread asleep on the JIT lends its app token (`budget::lend`), so its pool's
+/// next job runs meanwhile, and takes it back without a wait when the guard drops. Neither waits
+/// for anything.
+pub fn suspend() -> Suspended {
+    match current_job() {
+        Some(job) => {
+            if job.asleep.fetch_add(1, Ordering::AcqRel) == 0 {
+                if let Some(sleeps) = JOB_SLEEPS.get() { sleeps(); }
+            }
+            Suspended { lent: false, job: Some(job) }
+        }
+        None => Suspended { lent: budget::lend(), job: None },
+    }
+}
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() { job.asleep.fetch_sub(1, Ordering::AcqRel); }
+        if self.lent { budget::take_back(); }
+    }
+}
+
+pub fn wait<'a, T>(cv: &Condvar, mutex: &'a Mutex<T>, guard: relax_session::sync::MutexGuard<'a, T>)
+    -> std::sync::LockResult<relax_session::sync::MutexGuard<'a, T>>
+{
+    // a task of this thread's section that got no thread (`Scope::spawn`): what this thread waits
+    // for may be that task, so it runs it here first; the caller then checks again, as after any
+    // wakeup
+    if let Some(task) = refused_here() {
+        drop(guard);
+        // (the thread runs the task: a JIT job stays awake, a program thread lends its token)
+        let paused = Suspended { lent: current_job().is_none() && budget::lend(), job: None };
+        run_refused(task);
+        drop(paused);
+        return mutex.lock();
+    }
+    let paused = suspend();
+    let result = cv.wait(guard);
+    drop(result);
+    drop(paused);
+    mutex.lock()
+}
+
 type Task = Box<dyn FnOnce() -> Done + Send + 'static>;
 
 /// A task's completion, handed from the task to its worker: dropping it finishes the task in its
 /// section (`ScopeData::finish_one`), also when it is dropped by an unwind.
-struct Done(Arc<ScopeData>);
+struct Done(Option<Arc<ScopeData>>);
 
 impl Drop for Done {
     fn drop(&mut self) {
-        self.0.finish_one();
+        if let Some(data) = &self.0 { data.finish_one(); }
     }
 }
 
@@ -71,11 +242,21 @@ struct Pool {
     dying: Mutex<Vec<Arc<Worker>>>,
     started: AtomicUsize,
     alive: AtomicUsize,
+    /// Starts worker `id`'s thread (`start_thread`).
+    start: fn(usize, Arc<Worker>) -> std::io::Result<std::thread::JoinHandle<()>>,
+}
+
+/// A worker's thread, on the compiler's stack.
+fn start_thread(id: usize, w: Arc<Worker>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name(format!("run-jit-{id}")).stack_size(crate::run_threads::COMPILER_STACK).spawn(move || worker_main(w))
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { idle: Mutex::new(Vec::new()), dying: Mutex::new(Vec::new()), started: AtomicUsize::new(0), alive: AtomicUsize::new(0) }
+        Pool::starting(start_thread)
+    }
+    const fn starting(start: fn(usize, Arc<Worker>) -> std::io::Result<std::thread::JoinHandle<()>>) -> Pool {
+        Pool { idle: Mutex::new(Vec::new()), dying: Mutex::new(Vec::new()), started: AtomicUsize::new(0), alive: AtomicUsize::new(0), start }
     }
     /// (workers started, workers alive) so far.
     fn stats(&self) -> (usize, usize) {
@@ -100,6 +281,8 @@ impl Worker {
 
 fn worker_main(w: Arc<Worker>) {
     let _z = zone_alloc::compiler_thread();
+    crate::waits::mark_jit_thread();
+    if let Some(start) = THREAD_START.get() { start(); }
     loop {
         let task = {
             let mut s = w.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,7 +298,17 @@ fn worker_main(w: Arc<Worker>) {
         // the task catches its own panics; a panic that escapes it (a result dropped in the task
         // itself) is handled the same way (its `Done` finished the task while unwinding)
         let done = std::panic::catch_unwind(AssertUnwindSafe(task)).ok();
-        if done.is_none() || TASK_PANICKED.with(|p| p.replace(false)) {
+        // tasks of the same section the OS refused a thread for: this worker runs them before it
+        // idles, while none panics (its section cannot end meanwhile: this task is not finished)
+        while !TASK_PANICKED.with(|p| p.get()) {
+            match done.as_ref().and_then(|d| d.0.as_ref()).and_then(|data| data.take_refused()) {
+                Some(t) => run_refused(t),
+                None => break,
+            }
+        }
+        // (a thread the task left at the OS's idle policy cannot leave it: the next task, one a
+        // section waits for, would run below every other thread)
+        if done.is_none() || TASK_PANICKED.with(|p| p.replace(false)) || budget::thread_idle() {
             // end this worker: a fresh thread has none of the half-run task's thread-local state
             {
                 let _k = zone_alloc::kept();
@@ -152,8 +345,7 @@ fn dispatch(pool: &'static Pool, task: Task) -> Result<(), (Task, std::io::Error
         let w = Arc::new(Worker { slot: Mutex::new(Slot::Task(task)), wake: Condvar::new(), handle: Mutex::new(None), pool });
         let id = pool.started.fetch_add(1, Ordering::Relaxed);
         pool.alive.fetch_add(1, Ordering::Relaxed);
-        let w2 = w.clone();
-        let spawned = std::thread::Builder::new().name(format!("run-pool-{id}")).spawn(move || worker_main(w2));
+        let spawned = (pool.start)(id, w.clone());
         (w, spawned)
     };
     match spawned {
@@ -222,9 +414,63 @@ struct ScopeData {
     panicked: AtomicBool,
     lock: Mutex<()>,
     done: Condvar,
+    /// Tasks the OS refused a thread for (a thread limit, or a data limit the program set, which
+    /// counts each worker's stack): the section's waiting threads and its workers run them.
+    refused: Mutex<std::collections::VecDeque<(usize, Task)>>,
+}
+
+/// Whether the OS refusing a worker thread was said (once a run).
+static REFUSAL_SAID: AtomicBool = AtomicBool::new(false);
+
+/// What this module holds of a run, as a fresh process has it (`run_end`): the next run in place
+/// says a refused thread again, in its own output. (POOL's idle workers end in retire_idle.)
+pub(crate) unsafe fn reset_statics() {
+    relax_session::reset_static(&REFUSAL_SAID, AtomicBool::new(false));
+}
+
+thread_local! {
+    /// The innermost section this thread opened or runs a task of: the one `wait` helps.
+    static INNERMOST: RefCell<Option<Arc<ScopeData>>> = const { RefCell::new(None) };
+}
+
+/// Makes `data` this thread's innermost section until dropped (then the one before is again).
+struct Innermost(Option<Arc<ScopeData>>);
+impl Innermost {
+    fn enter(data: &Arc<ScopeData>) -> Innermost {
+        Innermost(INNERMOST.try_with(|c| c.replace(Some(data.clone()))).ok().flatten())
+    }
+}
+impl Drop for Innermost {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        let _ = INNERMOST.try_with(|c| *c.borrow_mut() = before);
+    }
+}
+
+/// A refused task of this thread's innermost section.
+fn refused_here() -> Option<Task> {
+    INNERMOST.try_with(|c| c.borrow().as_ref().and_then(|data| data.take_refused())).ok().flatten()
+}
+
+/// Runs a refused task on this thread, as a worker runs its task: it catches its own panic (its
+/// `Done` finishes it in its section either way).
+fn run_refused(task: Task) {
+    drop(std::panic::catch_unwind(AssertUnwindSafe(task)));
 }
 
 impl ScopeData {
+    /// The oldest refused task.
+    fn take_refused(&self) -> Option<Task> {
+        let mut q = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() { None } else { q.pop_front().map(|(_, t)| t) }
+    }
+    /// The refused task of the handle with packet `id`, when no thread took it yet.
+    fn take_refused_of(&self, id: usize) -> Option<Task> {
+        let mut q = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        let i = q.iter().position(|(p, _)| *p == id)?;
+        q.remove(i).map(|(_, t)| t)
+    }
+
     fn finish_one(&self) {
         if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
             // under the lock, so the waiter is either before its check (and sees 0) or asleep
@@ -235,7 +481,7 @@ impl ScopeData {
     fn wait_all(&self) {
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         while self.pending.load(Ordering::Acquire) != 0 {
-            g = self.done.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = wait(&self.done, &self.lock, g).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -261,6 +507,8 @@ pub struct Scope<'scope, 'env: 'scope> {
     pool: &'static Pool,
     scope: PhantomData<&'scope mut &'scope ()>,
     env: PhantomData<&'env mut &'env ()>,
+    class: u8,
+    parent: Option<Arc<JobClass>>,
 }
 
 /// Like `std::thread::ScopedJoinHandle`.
@@ -288,10 +536,13 @@ where
         panicked: AtomicBool::new(false),
         lock: Mutex::new(()),
         done: Condvar::new(),
+        refused: Mutex::new(std::collections::VecDeque::new()),
     }));
-    let scope = Scope { pool, data, scope: PhantomData, env: PhantomData };
+    let scope = Scope { pool, data, scope: PhantomData, env: PhantomData, class: current_class(), parent: CURRENT.try_with(|c| c.borrow().clone()).ok().flatten() };
+    let innermost = Innermost::enter(&scope.data);
     let result = catch_unwind(AssertUnwindSafe(|| f(&scope)));
     scope.data.wait_all();
+    drop(innermost);
     match result {
         Err(e) => resume_unwind(e),
         Ok(_) if scope.data.panicked.load(Ordering::Acquire) => panic!("a scoped thread panicked"),
@@ -300,7 +551,8 @@ where
 }
 
 impl<'scope, 'env> Scope<'scope, 'env> {
-    /// Starts `f` on an idle worker (or a new one) and returns at once.
+    /// Starts a thread for `f` on an idle worker (or a new one) and returns at once.
+    /// Tasks follow the scope's class. Use `wait` or `suspend` for blocking waits.
     pub fn spawn<F, T>(&'scope self, f: F) -> ScopedJoinHandle<'scope, T>
     where
         F: FnOnce() -> T + Send + 'scope,
@@ -309,11 +561,22 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         let packet = zone_alloc::kept_with(|| Arc::new(Packet { result: Mutex::new(None), ready: Condvar::new(), scope: self.data.clone() }));
         self.data.pending.fetch_add(1, Ordering::Relaxed);
         let (p, data) = (packet.clone(), self.data.clone());
+        let class = self.class;
+        let parent = self.parent.clone();
         let main = move || {
             // finishes the task whatever happens below, also when dropping a result panics; on a
             // normal return the worker drops it once it is idle again
-            let done = Done(data);
-            let r = catch_unwind(AssertUnwindSafe(f));
+            let innermost = Innermost::enter(&data);
+            let done = Done(Some(data));
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                let _job = match parent {
+                    Some(parent) => Some(CurrentJob::inherited(parent, "front section")),
+                    // a section of a thread that runs no job (the UI thread, the owner between
+                    // requests, the load before main): its tasks are that thread's own work, in its class
+                    None => { budget::set_thread_class(class); None }
+                };
+                f()
+            }));
             if r.is_err() {
                 TASK_PANICKED.with(|t| t.set(true));
             }
@@ -321,6 +584,7 @@ impl<'scope, 'env> Scope<'scope, 'env> {
             p.ready.notify_all();
             // everything the task borrowed or returned is released before the scope may end
             drop(p);
+            drop(innermost);
             done
         };
         let boxed: Box<dyn FnOnce() -> Done + Send + 'scope> = zone_alloc::kept_with(|| Box::new(main));
@@ -329,10 +593,13 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         // handle; the erased lifetime is never used past that point.
         let task: Task = unsafe { std::mem::transmute::<Box<dyn FnOnce() -> Done + Send + 'scope>, Task>(boxed) };
         if let Err((task, e)) = dispatch(self.pool, task) {
-            // like std::thread::scope: no thread, no task; the section must not wait for it
-            drop(task);
-            self.data.pending.fetch_sub(1, Ordering::Relaxed);
-            panic!("failed to spawn thread: {e}");
+            // no idle worker and the OS refused a new thread: the task waits for a thread of its
+            // section (a worker done with its task, or one that waits, `wait`); slower, never lost
+            if !REFUSAL_SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("relax: the OS refused the JIT a worker thread ({e}): its work runs on the JIT's other threads");
+            }
+            let _k = zone_alloc::kept();
+            self.data.refused.lock().unwrap_or_else(|e| e.into_inner()).push_back((Arc::as_ptr(&packet) as usize, task));
         }
         ScopedJoinHandle { packet, scope: PhantomData }
     }
@@ -341,12 +608,17 @@ impl<'scope, 'env> Scope<'scope, 'env> {
 impl<'scope, T> ScopedJoinHandle<'scope, T> {
     /// Waits for the task; `Err` is its panic.
     pub fn join(self) -> Result<T, Box<dyn Any + Send + 'static>> {
+        // its task got no thread and none took it yet: it runs here, now (what this thread does
+        // after the join cannot be what the task waits for, as with a thread of its own)
+        if let Some(task) = self.packet.scope.take_refused_of(Arc::as_ptr(&self.packet) as usize) {
+            run_refused(task);
+        }
         let mut r = self.packet.result.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(v) = r.take() {
                 return v;
             }
-            r = self.packet.ready.wait(r).unwrap_or_else(|e| e.into_inner());
+            r = wait(&self.packet.ready, &self.packet.result, r).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -374,6 +646,65 @@ mod tests {
         });
         assert!(data.iter().all(|&x| x == 2));
         assert_eq!(total.load(Ordering::Relaxed), 128);
+    }
+
+    /// No thread for a task (EAGAIN under a thread or data limit the program set, relax issue 231):
+    /// the section still runs every task, where `spawn` panicked. A joined task runs on its joiner,
+    /// the others on a thread that waits (`wait`, the section's end) or a worker done with its own;
+    /// a task waiting for a later one, and the section's thread waiting for a task, get it run.
+    #[test]
+    fn tasks_the_os_refuses_a_thread_for_still_run() {
+        let _s = crate::zone_alloc::test_serial();
+        fn refuse(_: usize, _: Arc<Worker>) -> std::io::Result<std::thread::JoinHandle<()>> {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        }
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        fn one_then_refuse(id: usize, w: Arc<Worker>) -> std::io::Result<std::thread::JoinHandle<()>> {
+            if FIRST.fetch_add(1, Ordering::Relaxed) == 0 { start_thread(id, w) } else { refuse(id, w) }
+        }
+        static NONE: Pool = Pool::starting(refuse);
+        static ONE: Pool = Pool::starting(one_then_refuse);
+        for (pool, label) in [(&NONE, "no thread at all"), (&ONE, "one worker, then none")] {
+            let mut data = vec![1u64; 64];
+            let ready = (Mutex::new(None::<u64>), Condvar::new());
+            let made = (Mutex::new(None::<u64>), Condvar::new());
+            let (first, joined, waited) = scope_in(pool, |s| {
+                // the first task waits for a later one's value
+                let first = s.spawn(|| {
+                    let mut g = ready.0.lock().unwrap();
+                    while g.is_none() {
+                        g = wait(&ready.1, &ready.0, g).unwrap();
+                    }
+                    g.unwrap() * 2
+                });
+                for chunk in data.chunks_mut(8) {
+                    s.spawn(move || chunk.iter_mut().for_each(|x| *x += 1));
+                }
+                s.spawn(|| {
+                    *ready.0.lock().unwrap() = Some(21);
+                    ready.1.notify_all();
+                });
+                let joined = s.spawn(|| 40 + 2).join().unwrap();
+                // the section's own thread waits for a task's value
+                s.spawn(|| {
+                    *made.0.lock().unwrap() = Some(7);
+                    made.1.notify_all();
+                });
+                let waited = {
+                    let mut g = made.0.lock().unwrap();
+                    while g.is_none() {
+                        g = wait(&made.1, &made.0, g).unwrap();
+                    }
+                    g.unwrap()
+                };
+                (first.join().unwrap(), joined, waited)
+            });
+            assert!(data.iter().all(|&x| x == 2), "{label}: every chunk task ran");
+            assert_eq!(joined, 42, "{label}: a joined task ran");
+            assert_eq!(first, 42, "{label}: the waiting task got the later task's value");
+            assert_eq!(waited, 7, "{label}: the section's thread got its task's value");
+        }
+        retire_idle_in(&ONE);
     }
 
     #[test]
@@ -431,6 +762,8 @@ mod tests {
         scope(|s| {
             for _ in 0..6 {
                 s.spawn(|| {
+                    // Use suspend around a blocking wait in a section.
+                    let _wait = suspend();
                     barrier.wait();
                 });
             }

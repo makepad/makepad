@@ -1,0 +1,467 @@
+//! After the commit: the further slots the committed program says to rebuild, and the edit's
+//! errors and restarts that only the new declarations show.
+
+use super::*;
+
+/// A struct that took its new layout (fresh_layout_struct): the code of every instance over the
+/// types holding it (`Vec<P>::push`, other crates' generic code), their glue and shims, and what
+/// inlined any of them, is rebuilt; the fns that can handle its values were type-checked with
+/// the edit (fresh_held, above) and are rebuilt with their closures.
+pub(super) fn rebuild_fresh_users(u: &mut Unit, fresh_held: &[DefId], removed_all: &[DefId], body_defs: &[DefId], rebuild: &mut Rebuild) {
+    let Rebuild { slots, fresh, .. } = rebuild;
+    if !fresh_held.is_empty() {
+        let holds = |u: &Unit, t: TyId| ty_holds(u, t, &fresh_held, 0);
+        let mut users: Vec<u32> = Vec::new();
+        for (i, f) in u.fns.iter().enumerate() {
+            let hit = match &f.key {
+                FnKey::Inst(_, args) => args.iter().any(|a| holds(u, *a)),
+                FnKey::Glue(_, t) => holds(u, *t),
+                FnKey::Shim(sh) => sh.args.iter().any(|a| holds(u, *a)),
+                _ => false,
+            };
+            if hit && !in_flight_only(u, i as u32, &removed_all) {
+                users.push(i as u32);
+            }
+        }
+        users.extend(u.slots_of_defs(body_defs.iter().copied()));
+        // (the closures of a parent this patch rebuilds: only those its lowering makes now; the
+        // others are superseded once it installs, I1)
+        users.extend(u.closures_of_slots(users.clone()).into_iter().filter(|&c| lowered_now(u, c)));
+        let mut seen: crate::fxhash::HashSet<u32> = Default::default();
+        let mut work = users;
+        while let Some(c) = work.pop() {
+            if !seen.insert(c) {
+                continue;
+            }
+            let f = &u.fns[c as usize];
+            if !slots.contains(&c) && !fresh.contains(&c) {
+                if f.compiled {
+                    slots.push(c);
+                } else if f.rir.is_some() {
+                    fresh.push(c);
+                }
+            }
+            for &x in f.history().inlined_into.iter() {
+                if !in_flight_only(u, x, &removed_all) {
+                    if reload_trace() && !seen.contains(&x) {
+                        eprintln!("reload: `{}` inlined `{}`, rebuilt for a struct taking its new layout", u.fns[x as usize].name, f.name);
+                    }
+                    work.push(x);
+                }
+            }
+        }
+    }
+}
+
+/// an added `impl Drop`: the type now needs dropping where code compiled before left it alone
+/// -- the drop glue of every type holding it, the generic instances over it (`Vec<T>`'s
+/// drop_in_place) and every fn naming the type are rebuilt; values made before the edit are
+/// dropped by the new glue. A removed one: the same code, which no longer drops it (also
+/// where a caller inlined the glue). A marker impl (a trait impl with no items, `Copy`): no
+/// code calls it, but it picks which specializing impl an instance takes (std's `to_vec` for
+/// `T: Copy`), so the same code is rebuilt.
+pub(super) fn rebuild_drop_impls(u: &mut Unit, added_impls: &[DefId], reached: &Reached, rebuild: &mut Rebuild) {
+    let Reached { visible_crates, removed: RemovedImpls { removed_all, gone_impls, empty_gone, .. }, .. } = reached;
+    let Rebuild { slots, fresh, .. } = rebuild;
+    let drop_trait = u.tcx.lang_items.get(LangItem::Drop);
+    let mut dtypes: Vec<DefId> = Vec::new();
+    for &imp in added_impls.iter().chain(gone_impls.iter()) {
+        let trait_of = u.tcx.impl_trait.get(&imp).copied();
+        let empty = if gone_impls.contains(&imp) { empty_gone.contains(&imp) } else { u.prog.impls[u.prog.def(imp).sub as usize].items.is_empty() };
+        let marker = trait_of.is_some() && empty;
+        if marker || (drop_trait.is_some() && trait_of == drop_trait) {
+            if let Some(&st) = u.tcx.impl_self.get(&imp) {
+                if let crate::types::TyKind::Adt(d, _, _) = u.tcx.tys.kind(st) {
+                    dtypes.push(*d);
+                }
+            }
+        }
+    }
+    if !dtypes.is_empty() {
+        u.unwind_drop_cache.clear();
+        let mentions = |u: &Unit, t: TyId| -> bool { ty_mentions(u, t, &dtypes, 0) };
+        let names: Vec<Vec<u8>> = dtypes.iter().map(|d| def_name(&u.prog, *d).into_bytes()).collect();
+        let nref: Vec<&[u8]> = names.iter().map(|n| n.as_slice()).collect();
+        // (not the code of a fn the edit replaced or removed: it keeps its slots, and its old
+        // text need not check against the new impls -- a removed derive's marker impl)
+        for i in 0..u.fns.len() {
+            let f = &u.fns[i];
+            if in_flight_only(u, i as u32, &removed_all) {
+                continue;
+            }
+            let hit = match &f.key {
+                FnKey::Glue(_, t) => mentions(u, *t),
+                // Exact type dependencies still rebuild instances such as Vec<Edited>
+                // and drop_in_place<Edited> defined in dependency crates. Only the
+                // conservative source-name scan requires crate visibility.
+                FnKey::Inst(d, args) => args.iter().any(|a| mentions(u, *a)) || (visible_crates[u.prog.def(*d).krate as usize] && matches!(u.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn) && !u.prog.file_paths[u.prog.def(*d).file as usize].contains("/rustlib/") && def_is_bound(&u.prog, *d) && item_mentions(&u.prog, *d, &nref)),
+                _ => false,
+            };
+            if hit && !slots.contains(&(i as u32)) && !fresh.contains(&(i as u32)) {
+                if f.compiled {
+                    slots.push(i as u32);
+                } else if f.rir.is_some() {
+                    fresh.push(i as u32);
+                }
+            }
+        }
+        let mut work: Vec<u32> = slots.iter().chain(fresh.iter()).copied().filter(|&s| matches!(u.fns[s as usize].key, FnKey::Glue(..))).collect();
+        while let Some(s) = work.pop() {
+            for c in u.fns[s as usize].history().inlined_into.clone() {
+                if slots.contains(&c) || fresh.contains(&c) || in_flight_only(u, c, &removed_all) {
+                    continue;
+                }
+                if u.fns[c as usize].compiled {
+                    slots.push(c);
+                } else if u.fns[c as usize].rir.is_some() {
+                    fresh.push(c);
+                }
+                work.push(c);
+            }
+        }
+    }
+}
+
+/// A removed impl another impl replaces (the same trait for the same type: its header was
+/// edited): the generic code at the type that called the removed one is rebuilt, and calls
+/// the new one. (Without a replacement it is dead code: the code that chose the type needs
+/// the impl, and was checked with the edit.)
+pub(super) fn rebuild_replaced_impls(u: &mut Unit, added_impls: &[DefId], removed: &RemovedImpls, rebuild: &mut Rebuild) {
+    let RemovedImpls { gone_impls, impl_over, .. } = removed;
+    let Rebuild { slots, fresh, .. } = rebuild;
+    if !impl_over.is_empty() {
+        let head = |u: &Unit, imp: &DefId| -> Option<(DefId, Vec<DefId>)> {
+            let td = *u.tcx.impl_trait.get(imp)?;
+            let mut a = Vec::new();
+            ty_adts(u, *u.tcx.impl_self.get(imp)?, &mut a, 0);
+            Some((td, a))
+        };
+        let replaced = gone_impls.iter().filter_map(|imp| head(u, imp)).any(|h| added_impls.iter().any(|a| head(u, a).as_ref() == Some(&h)));
+        if replaced {
+            for &c in impl_over.iter() {
+                if slots.contains(&c) || fresh.contains(&c) {
+                    continue;
+                }
+                if u.fns[c as usize].compiled {
+                    slots.push(c);
+                } else if u.fns[c as usize].rir.is_some() {
+                    fresh.push(c);
+                }
+            }
+        }
+    }
+}
+
+/// The commit's diagnostics that are the edit's, and the layout restarts found with them.
+pub(super) fn edit_errors(u: &mut Unit, olds: &[u32], edit_paths: Vec<String>, tables: &Tables, found: &mut Findings) {
+    let Tables { news, added_defs, .. } = tables;
+    let add_errs = std::mem::take(&mut found.add_errs);
+    let removed_errs = std::mem::take(&mut found.removed_errs);
+    let layout_restart = std::mem::take(&mut found.layout_restart);
+    // the added items' diagnostics: only those in the edited files are the edit's (collect_added
+    // also flushes what background type checks of other crates queued meanwhile)
+    let edited: std::collections::HashSet<String> = olds.iter().copied()
+        .chain(added_defs.iter().map(|&d| u.prog.def(d).file))
+        .map(|f| u.prog.file_paths[f as usize].clone()).chain(edit_paths).collect();
+    let mut errs: Vec<String> = add_errs.into_iter().filter(|e| !(e.contains(".rs:")) || edited.iter().any(|p| e.starts_with(p.as_str()))).collect();
+    errs.extend(removed_errs);
+    // what a fresh build's crate-level checks refuse in the edit's new texts (two items of one
+    // name in one module or block, E0428, and the rest of check.rs edit_crate_level_errors): a
+    // patch refuses what a fresh build refuses, the running code going on (such an edit used to
+    // apply, a lookup taking one of the two items for both)
+    let new_files: Vec<u32> = news.iter().map(|&(_, n)| n).collect();
+    errs.extend(crate::check::edit_crate_level_errors(&u.prog, &u.tcx, &new_files));
+    // The edit's own errors, as a fresh build of its text reports them: they refuse it even
+    // where a restart is also needed (a restart would only stop at them)
+    let real: Vec<String> = errs.clone();
+    let as_restart = !layout_restart.is_empty();
+    errs.extend(layout_restart);
+    found.errs = errs;
+    found.real = real;
+    found.as_restart = as_restart;
+}
+
+/// `Copy` removed and `Drop` added for one type is applied by a restart.
+pub(super) fn refuse_copy_to_drop(u: &mut Unit, added_impls: &[DefId], gone_impls: &[DefId], found: &mut Findings) {
+    let Findings { errs, as_restart, .. } = found;
+    // `Copy` removed and `Drop` added for one type: code compiled for the copies it made copies
+    // its values bit for bit, and the new glue would drop every copy
+    if let (Some(copy), Some(drop_trait)) = (u.tcx.lang_items.get(LangItem::Copy), u.tcx.lang_items.get(LangItem::Drop)) {
+        let of = |u: &Unit, imp: &DefId, t: DefId| -> Option<DefId> {
+            if u.tcx.impl_trait.get(imp) != Some(&t) { return None; }
+            match u.tcx.tys.kind(*u.tcx.impl_self.get(imp)?) { crate::types::TyKind::Adt(d, _, _) => Some(*d), _ => None }
+        };
+        for imp in gone_impls.iter() {
+            if let Some(d) = of(u, imp, copy) {
+                if added_impls.iter().any(|a| of(u, a, drop_trait) == Some(d)) {
+                    errs.push(format!("`{}` stops being `Copy` and gets a `Drop` impl: code compiled before copies its values -- restart the app", u.prog.def_path(d)));
+                    *as_restart = true;
+                }
+            }
+        }
+    }
+}
+
+/// An impl added again while trait objects still hold a removed impl's methods is applied by a
+/// restart.
+pub(super) fn refuse_readded_impls(u: &mut Unit, added_impls: &[DefId], removed_all: &[DefId], found: &mut Findings) {
+    let Findings { errs, as_restart, .. } = found;
+    // An impl added (or its header edited) for a type whose trait objects of that trait still
+    // hold a removed impl's methods -- the impl was removed while such objects lived, in this edit
+    // or an earlier one: a new coercion of the type takes the vtable this run built for it
+    // (Unit::vtables) and would run the removed code. Applied by a restart.
+    'readd: for &imp in added_impls.iter() {
+        let Some(&td) = u.tcx.impl_trait.get(&imp) else { continue };
+        let mut adts = Vec::new();
+        if let Some(&t) = u.tcx.impl_self.get(&imp) { ty_adts(u, t, &mut adts, 0); }
+        for ((src, dy), addr) in u.vtables.snapshot() {
+            let crate::types::TyKind::Dyn(p, ..) = u.tcx.tys.kind(dy) else { continue };
+            if *p != td && !u.tcx.trait_closure.get(p).is_some_and(|v| v.contains(&td)) { continue; }
+            let mut a = Vec::new();
+            ty_adts(u, src, &mut a, 0);
+            if !adts.is_empty() && !a.iter().any(|d| adts.contains(d)) { continue; }
+            let mut thunks = Vec::new();
+            crate::syms::data_thunks(u, addr, &mut thunks);
+            if let Some(&s) = thunks.iter().find(|&&s| slot_instance(u, s).is_some_and(|(d, _)| removed_all.contains(&d) || !def_is_bound(&u.prog, d))) {
+                let ty = |t| crate::typeck::ty_to_string(false, &u.prog, &u.tcx, t);
+                errs.push(format!("`{}` gets an impl of `{}` again, and its trait objects (`{}` as `{}`) the running code made hold the removed impl's `{}` -- restart the app", ty(src), u.prog.def_path(td), ty(src), ty(dy), u.fns[s as usize].name));
+                *as_restart = true;
+                break 'readd;
+            }
+        }
+    }
+}
+
+/// Overrides added to or removed from trait impls that stay: (forwards from slot to slot, the
+/// slots that take their own code back).
+pub(super) fn retarget_overrides(u: &mut Unit, added_impls: &[DefId], removed_all: &[DefId], edited_traits: &[DefId], added_defs: &[DefId], gone_overrides: &[(DefId, DefId, DefId)], rebuild: &mut Rebuild, found: &mut Findings) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let Rebuild { slots, fresh, flagged, .. } = rebuild;
+    let Findings { errs, real, as_restart, types_unapplied, .. } = found;
+    // A fn added to or removed from a trait impl that stays (an override of a provided method,
+    // or one replaced for a new signature): the instances of the trait's method resolve anew, as
+    // a fresh run of this text resolves them. A slot whose instance now resolves to another fn
+    // runs that fn's code from the install on, through a forwarder (jit::install_forward): the
+    // code that reaches it without naming it -- a trait object's vtable, a fn pointer, generic
+    // and std code -- runs the new one. The callers that inlined it are rebuilt, and a frame in a
+    // copy inlined before calls the forwarder at the copy's next run (its patch flag). A slot an
+    // earlier edit forwarded whose instance is its own again (the override went) gets its own
+    // code back.
+    let mut retarget: Vec<(u32, u32)> = Vec::new();
+    let mut homes: Vec<u32> = Vec::new();
+    {
+        let added_overrides: Vec<(DefId, DefId, DefId)> = added_defs.iter().filter_map(|&d| override_of(&u.prog, &u.tcx, d, &added_impls).map(|(imp, ti)| (d, imp, ti))).collect();
+        let mut items: Vec<DefId> = added_overrides.iter().chain(gone_overrides.iter()).map(|x| x.2).collect();
+        items.sort_unstable();
+        items.dedup();
+        let mut impls: Vec<DefId> = added_overrides.iter().chain(gone_overrides.iter()).map(|x| x.1).collect();
+        // (and every impl of a trait whose methods changed: E0046 for a required one added)
+        for &td in edited_traits.iter() {
+            impls.extend(u.tcx.trait_impls_of.get(&td).map_or(&[][..], |v| v.as_slice()).iter().copied().filter(|imp| !removed_all.contains(imp)));
+        }
+        impls.sort_unstable();
+        impls.dedup();
+        // a trait's fn added returning `impl Trait` or a future: its impls' are types of their own
+        for &d in added_defs.iter() {
+            let p = u.prog.def(d).parent;
+            if p != crate::program::NO_DEF && edited_traits.contains(&p) && u.prog.associated_types_for_impl_traits.get(&d).is_some_and(|v| !v.is_empty()) {
+                errs.push(format!("`{}` returns `impl Trait` or a future: adding it to a trait is not applied live yet -- restart the app", u.prog.def_path(d)));
+                *as_restart = true;
+                *types_unapplied = true;
+            }
+        }
+        // the impls' items against their traits, as a fresh build checks them (E0046: a required
+        // fn removed; E0053: an override's signature)
+        for &imp in &impls {
+            let e = u.tcx.check_impl_items_against_trait(&u.prog, imp);
+            real.extend(e.iter().cloned());
+            errs.extend(e);
+        }
+        for &ti in &items {
+            if u.prog.associated_types_for_impl_traits.get(&ti).is_some_and(|v| !v.is_empty()) {
+                errs.push(format!("`{}` returns `impl Trait` or a future: an override's is a type of its own, and the code compiled before holds the other one -- restart the app", u.prog.def_path(ti)));
+                *as_restart = true;
+                *types_unapplied = true;
+            }
+        }
+        let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
+        for s in 0..u.fns.len() as u32 {
+            let (ti, targs): (DefId, Vec<TyId>) = match &u.fns[s as usize].key {
+                FnKey::Inst(d, args) if items.contains(d) => (*d, args.clone()),
+                FnKey::Inst(d, args) => {
+                    let Some(&(_, imp, ti)) = gone_overrides.iter().find(|x| x.0 == *d) else { continue };
+                    // the impl's args, then the method's: the trait's args, then the method's
+                    let ind = u.tcx.generic_indices_of(&u.prog, imp);
+                    let k = ind.types_consts.len();
+                    if args.len() < k {
+                        continue;
+                    }
+                    let regions = u.tcx.tys.intern_region_args(&vec![crate::types::RegionId::ERASED; ind.lifetimes.len()]);
+                    let full = u.tcx.complete_args(&u.prog, imp, &args[..k], regions);
+                    let tr = u.tcx.impl_trait_ref(&u.prog, imp, &full);
+                    use relax_types::consts::GenericArg;
+                    let mut t: Vec<TyId> = tr.args.iter().filter_map(|a| match *a {
+                        GenericArg::Type(t) => Some(t),
+                        GenericArg::Const(c) => Some(u.tcx.tys.intern(crate::types::TyKind::Const(c))),
+                        GenericArg::Lifetime(_) => None,
+                    }).collect();
+                    t.extend_from_slice(&args[k..]);
+                    (ti, t)
+                }
+                _ => continue,
+            };
+            let Ok(inst) = u.tcx.resolve_instance_raw(&u.prog, env, ti, &targs) else { continue };
+            let crate::instance::InstanceKind::Item(nd) = inst.def else { continue };
+            let key = FnKey::Inst(nd, inst.compact_args(&u.tcx));
+            if key == u.fns[s as usize].key {
+                if u.forward_of(s).is_some() {
+                    homes.push(s);
+                }
+                continue;
+            }
+            let t = u.fn_id(key);
+            if u.forward_of(s).map(|x| x.0) != Some(t) {
+                retarget.push((s, t));
+            }
+        }
+        for h in homes.clone() {
+            if !slots.contains(&h) && !fresh.contains(&h) {
+                slots.push(h);
+            }
+            // (its unverified-mode twin is built again with it: its own code too)
+            if let Some(tw) = u.plain_twin_of(h).filter(|&tw| u.forward_of(tw).is_some()) {
+                homes.push(tw);
+            }
+        }
+        let mut twins: Vec<(u32, u32)> = Vec::new();
+        for &(s, t) in &retarget {
+            if crate::sandbox::twin_of(u, s).is_some() {
+                errs.push(format!("`{}` has sandboxed code, which does not take a forwarder -- restart the app", u.fns[s as usize].name));
+                *as_restart = true;
+            }
+            // a constant-evaluation twin runs the target's twin
+            if let Some(tw) = crate::ctfe_twin::twin_of(u, s) {
+                twins.push((tw, crate::ctfe_twin::twin(u, t)));
+            }
+            // an unverified-mode twin runs the target's twin
+            if let Some(tw) = u.plain_twin_of(s) {
+                twins.push((tw, u.plain_twin(t)));
+            }
+        }
+        // the callers that inlined a forwarded slot, and theirs
+        let mut work: Vec<u32> = retarget.iter().map(|x| x.0).collect();
+        let mut seen: std::collections::HashSet<u32> = work.iter().copied().collect();
+        while let Some(s) = work.pop() {
+            for c in u.fns[s as usize].history().inlined_into.clone() {
+                if !seen.insert(c) || in_flight_only(u, c, &removed_all) {
+                    continue;
+                }
+                if !slots.contains(&c) && !fresh.contains(&c) {
+                    if u.fns[c as usize].compiled {
+                        slots.push(c);
+                    } else if u.fns[c as usize].rir.is_some() {
+                        fresh.push(c);
+                    }
+                }
+                work.push(c);
+            }
+        }
+        for &(s, _) in &retarget {
+            if !flagged.contains(&s) {
+                flagged.push(s);
+            }
+        }
+        retarget.extend(twins);
+        trace_count("retargeted", retarget.len());
+    }
+    (retarget, homes)
+}
+
+/// The cache keys follow the text: what a new run of it would not link is rebuilt too. Whether
+/// the keys moved.
+pub(super) unsafe fn rekey_const_readers(up: *mut Unit, keys: &ConstKeys, rebuild: &mut Rebuild, found: &mut Findings) -> bool {
+    let u = &mut *up;
+    let ConstKeys { linked_process, const_before } = keys;
+    let linked_process = *linked_process;
+    let Rebuild { slots, fresh, flagged, inlining_callers, facts, .. } = rebuild;
+    let Findings { errs, as_restart, .. } = found;
+    // The keys follow the text. What a new run of this text would not link is rebuilt with the
+    // edit's slots, by the same walk as const_readers' readers before the commit.
+    let rekeyed = !const_before.is_empty();
+    if rekeyed {
+        let found = crate::cache::rekey_after_const_edit(up, &const_before);
+        trace_count("rekey_readers", found.readers.len());
+        if linked_process {
+            for d in &found.blind {
+                errs.push(format!("const `{}` changed outside the text the keys are made from (an included file): no key shows its readers in this run's code from the disk cache -- restart the app", def_name(&u.prog, *d)));
+                *as_restart = true;
+            }
+        }
+        let mut seen: std::collections::HashSet<u32> = slots.iter().chain(fresh.iter()).copied().collect();
+        let mut marked: std::collections::HashSet<u32> = flagged.iter().copied().collect();
+        let mut work: Vec<u32> = Vec::new();
+        for s in found.readers {
+            // an initializer that ran does not run again. Whether it read the edit was asked of its
+            // text before the commit (static_of_changed_consts): a key also moves with its fn's names
+            if matches!(&u.fns[s as usize].key, FnKey::Inst(d, _) if u.prog.def(*d).kind == DefKind::Static && u.statics.get(d).is_some_and(|&a| a != 0)) { continue; }
+            if marked.insert(s) { flagged.push(s); }
+            if seen.insert(s) {
+                if u.fns[s as usize].compiled { slots.push(s); } else { fresh.push(s); }
+                work.push(s);
+            }
+        }
+        while let Some(s) = work.pop() {
+            let mut deps = hosts_of(u, s, &facts);
+            let inl = deps.len();
+            deps.extend(crate::sandbox::twin_of(u, s));
+            deps.extend(crate::ctfe_twin::twin_of(u, s));
+            // (its unverified-mode twin: flagged and walked, built again with `plain`)
+            let plain_twin = u.plain_twin_of(s);
+            deps.extend(plain_twin);
+            for (k, d) in deps.into_iter().enumerate() {
+                if k >= inl && marked.contains(&s) && marked.insert(d) { flagged.push(d); }
+                if !seen.insert(d) { continue; }
+                if Some(d) == plain_twin { work.push(d); continue; }
+                if u.fns[d as usize].compiled {
+                    if k < inl { inlining_callers.push(d); }
+                    slots.push(d);
+                } else {
+                    fresh.push(d);
+                }
+                work.push(d);
+            }
+        }
+        // an armed real-time root's code is not replaced under it (as before the commit)
+        if let Some(line) = jit::realtime_frozen(u, &slots.iter().chain(fresh.iter()).copied().collect::<Vec<u32>>()) {
+            errs.push(line);
+        }
+        trace_count("selected_slots_rekey", slots.len() + fresh.len());
+    }
+    rekeyed
+}
+
+/// Takes the superseded closures out of the build (JP-L T3c I3).
+pub(super) fn skip_superseded(u: &mut Unit, removed_all: &[DefId], rebuild: &mut Rebuild) {
+    let Rebuild { slots, fresh, inlining_callers, .. } = rebuild;
+    // JP-L T3c I3: no build takes a superseded closure as input -- one an earlier patch retired or
+    // rebound, or an old-key closure of a parent this patch rebuilds (superseded once this patch
+    // installs, I1, whatever the pairing below decides for it). It keeps its code; whether that
+    // code may still run is the K checks' question, not a rebuild from text the program no longer
+    // has (a const's new type, a field gone: old text never checked against them). Nor does code
+    // of a fn that is no longer the program's (in_flight_only, asked after the commit unbound it),
+    // or its twin: a fn returning an opaque type is replaced when it is rebuilt (`moving`), and an
+    // old closure of it that inlined a changed fn is reached as that fn's host. Lowered now, it
+    // would read its frozen body's field indices in a struct's new layout.
+    {
+        let rebuilt: crate::fxhash::HashSet<u32> = slots.iter().chain(fresh.iter()).copied().collect();
+        let base = |c: u32| match u.fns[c as usize].key { FnKey::Plain(b) | FnKey::Sandbox(b) | FnKey::Ctfe(b) => b, _ => c };
+        let superseded = |c: u32| match u.fns[c as usize].key {
+            FnKey::Closure(_, _, p) => u.superseded(c) || (rebuilt.contains(&p) && !lowered_now(u, c)),
+            _ => false,
+        } || in_flight_only(u, base(c), &removed_all);
+        let before = slots.len() + fresh.len();
+        slots.retain(|&c| !superseded(c));
+        fresh.retain(|&c| !superseded(c));
+        inlining_callers.retain(|&c| !superseded(c));
+        trace_count("superseded_skipped", before - slots.len() - fresh.len());
+    }
+}

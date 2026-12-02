@@ -11,10 +11,254 @@ use relax_backend::dom::{idoms, dom_numbers};
 use relax_backend::frame::slot_colors_used;
 use relax_backend::stats::opt_off;
 
-/// MAKEPAD_RUN_OPT_HIST: opt-pipeline cpu ns (0..6) and function counts (6..12) by optimised size
+/// RELAX_OPT_HIST: opt-pipeline cpu ns (0..6) and function counts (6..12) by optimised size
 pub static HIST: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 use relax_backend::rir::*;
 use relax_backend::passes::*;
+
+pub(crate) fn simd_fast(f: &Func) -> bool {
+    f.hints.contains(relax_base::hints::RelaxHints::SIMD_FAST)
+}
+
+// The numeric contract belongs to a function. Integer indexing and iterator
+// helpers can still inline across this boundary. Keep floating arithmetic with
+// its own policy, including an arithmetic helper exposed by bottom-up inlining.
+fn compatible_float_policy(caller: &Func, callee: &Func) -> bool {
+    if simd_fast(caller) == simd_fast(callee) { return true; }
+    // Inline the standard float clamp with its bounds check and panic path intact.
+    // Its two ordered selections introduce no arithmetic or reassociation.
+    if simd_fast(caller) && matches!(callee.name.as_str(),
+        "core::num::float_impls::f32::clamp" | "core::num::float_impls::f64::clamp") { return true; }
+    // A wrapper for one numeric min/max has no intermediate rounding or
+    // internal reduction. Keep the operation visible to its caller's recurrence.
+    if simd_fast(caller) && callee.blocks.len() == 1 {
+        let b = &callee.blocks[0];
+        let mut ops = b.insts.iter().filter(|i| !matches!(i, Inst::Mov(..)));
+        if matches!(b.term, Term::Ret(_)) && matches!(ops.next(), Some(Inst::FBin(FOp::Min | FOp::Max, ..))) && ops.next().is_none() {
+            return true;
+        }
+    }
+    !callee.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i,
+        Inst::FBin(..) | Inst::FCmp(..) | Inst::SelCmp(_, Cmp::F(..), ..)
+        | Inst::VX(VX::FMul(..) | VX::FAdd(..) | VX::FSub(..), ..))))
+}
+
+pub(crate) fn hardware_fma(options: &relax_session::Options) -> bool {
+    options.target.starts_with("aarch64-") || (options.target.starts_with("x86_64-") && options.cpu.avx && options.cpu.fma)
+}
+
+/// Fold the ordered compare and select left by diamond if-conversion. RIR
+/// registers are mutable: the selected operands must still be the compared values.
+pub(crate) fn fast_minmax_selects(f: &mut Func) -> bool {
+    if !simd_fast(f) { return false; }
+    let mut changed = false;
+    let mut def = vec![(usize::MAX, 0); f.vregs.len()];
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        for j in 0..b.insts.len() {
+            let select = match b.insts[j] {
+                Inst::Sel(d, c, t, e) => {
+                    let (block, at) = def[c.0 as usize];
+                    if block != bi { None } else if let Inst::FCmp(cc, w, _, a, z) = b.insts[at] {
+                        [a,z].iter().all(|r| {
+                            let (bb, k) = def[r.0 as usize];
+                            bb != bi || k < at
+                        }).then_some((d, cc, w, a, z, t, e))
+                    } else { None }
+                }
+                Inst::SelCmp(d, Cmp::F(cc, w, a, z), t, e) => Some((d, cc, w, a, z, t, e)),
+                _ => None,
+            };
+            if let Some((d, cc @ (Cond::Lt | Cond::Gt), w, a, z, t, e)) = select {
+                if (t,e) == (a,z) || (t,e) == (z,a) {
+                    let min = (cc == Cond::Lt) == ((t,e) == (a,z));
+                    b.insts[j] = Inst::FBin(if min { FOp::MinLt } else { FOp::MaxGt }, w, d, t, e);
+                    changed = true;
+                }
+            }
+            b.insts[j].defs(|r| def[r.0 as usize] = (bi,j));
+        }
+    }
+    if changed {
+        dce(f);
+        // An inlined clamp often assigns both selections to the same Rust local.
+        // Give the intermediate its own name for the single-def stream planner.
+        for bi in 0..f.blocks.len() {
+            for j in 1..f.blocks[bi].insts.len() {
+                let pair = &f.blocks[bi].insts[j - 1..=j];
+                let [Inst::FBin(first, w, d, a, b), Inst::FBin(second, w2, e, l, r)] = *pair else { continue };
+                if d != e || w != w2 || (d != l && d != r)
+                    || !matches!((first, second), (FOp::MinLt, FOp::MaxGt) | (FOp::MaxGt, FOp::MinLt)) { continue; }
+                let mid = f.vreg(if w { Cls::F64 } else { Cls::F32 });
+                f.blocks[bi].insts[j - 1] = Inst::FBin(first, w, mid, a, b);
+                f.blocks[bi].insts[j] = Inst::FBin(second, w, d, if l == d { mid } else { l }, if r == d { mid } else { r });
+            }
+        }
+    }
+    // The outer test of a returning clamp can still be a diamond. Speculate
+    // only the ordered inner min/max. The original condition keeps the first
+    // arm's priority even for reversed or unordered bounds.
+    for bi in 0..f.blocks.len() {
+        let b = &f.blocks[bi];
+        let Term::Branch(c, t, e) = b.term else { continue };
+        let Some(&Inst::FCmp(cc, w, test, x, bound)) = b.insts.last() else { continue };
+        let (yes, no) = (&f.blocks[t as usize], &f.blocks[e as usize]);
+        let (Term::Jump(join), Term::Jump(other)) = (&yes.term, &no.term) else { continue };
+        let [Inst::Mov(out, selected)] = *yes.insts.as_slice() else { continue };
+        let [Inst::FBin(op, w2, temp, limit, value), Inst::Mov(dest, src)] = *no.insts.as_slice() else { continue };
+        let ret = &f.blocks[*join as usize];
+        if c != test || w != w2 || bound != selected || x != value || out != dest || src != temp || join != other
+            || !matches!((cc, op), (Cond::Lt, FOp::MinLt) | (Cond::Gt, FOp::MaxGt))
+            || !ret.insts.is_empty() || !matches!(&ret.term, Term::Ret(v) if v.as_slice() == [out]) { continue; }
+        let mid = f.vreg(if w { Cls::F64 } else { Cls::F32 });
+        let b = &mut f.blocks[bi];
+        b.insts.extend([Inst::FBin(op, w, mid, limit, x), Inst::Sel(out, c, bound, mid)]);
+        b.pos.resize(b.insts.len(), b.term_pos);
+        b.term = Term::Ret(vec![out]);
+        changed = true;
+    }
+    changed
+}
+
+/// Fold scalar identities before the stream planner reads the expression.
+pub(crate) fn fast_float_folds(f: &mut Func) -> bool {
+    if !simd_fast(f) {
+        return false;
+    }
+    let mut defs = vec![0usize; f.vregs.len()];
+    let mut constants = vec![None; f.vregs.len()];
+    for p in &f.params {
+        defs[p.0 as usize] += 1;
+    }
+    for b in &f.blocks {
+        for i in &b.insts {
+            i.defs(|v| defs[v.0 as usize] += 1);
+            if let Inst::Fconst(d, bits, double) = *i {
+                constants[d.0 as usize] = Some((bits, double));
+            }
+        }
+    }
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        let mut reciprocals = Vec::new();
+        let mut positions = Vec::new();
+        for j in 0..f.blocks[bi].insts.len() {
+            let Inst::FBin(op, double, d, a, b) = f.blocks[bi].insts[j] else { continue };
+            let value = |v: VReg| {
+                let k = v.0 as usize;
+                if defs[k] != 1 {
+                    return None;
+                }
+                let (bits, width) = constants[k]?;
+                (width == double).then(|| if double { f64::from_bits(bits) } else { f32::from_bits(bits as u32) as f64 })
+            };
+            let (x, y) = (value(a), value(b));
+            let replacement = match op {
+                FOp::Add if x == Some(0.0) => Inst::Mov(d, b),
+                FOp::Add | FOp::Sub if y == Some(0.0) => Inst::Mov(d, a),
+                FOp::Sub if a == b => Inst::Fconst(d, 0, double),
+                FOp::Mul if x == Some(0.0) || y == Some(0.0) => Inst::Fconst(d, 0, double),
+                FOp::Mul if x == Some(1.0) => Inst::Mov(d, b),
+                FOp::Mul if y == Some(1.0) => Inst::Mov(d, a),
+                FOp::Div => {
+                    let Some(c) = y.filter(|v| v.is_finite() && *v != 0.0) else { continue };
+                    let bits = if double {
+                        let r = 1.0 / c;
+                        if !r.is_normal() {
+                            continue;
+                        }
+                        r.to_bits()
+                    } else {
+                        let r = 1.0f32 / c as f32;
+                        if !r.is_normal() {
+                            continue;
+                        }
+                        u64::from(r.to_bits())
+                    };
+                    let r = f.vreg(if double { Cls::F64 } else { Cls::F32 });
+                    let block = &mut f.blocks[bi];
+                    reciprocals.push(Inst::Fconst(r, bits, double));
+                    if !block.pos.is_empty() {
+                        positions.push(block.pos[j]);
+                    }
+                    Inst::FBin(FOp::Mul, double, d, a, r)
+                }
+                _ => continue,
+            };
+            f.blocks[bi].insts[j] = replacement;
+            changed = true;
+        }
+        if !reciprocals.is_empty() {
+            f.blocks[bi].insts.splice(..0, reciprocals);
+            f.blocks[bi].pos.splice(..0, positions);
+        }
+    }
+    changed
+}
+
+/// Contract after vectorisation, also catching the scalar tail. RIR registers
+/// are mutable: both factors must still hold their values at the consumer.
+pub(crate) fn contract_fast_products(options: &relax_session::Options, f: &mut Func) -> bool {
+    if !simd_fast(f) || !hardware_fma(options) {
+        return false;
+    }
+    let uses = copy_use_counts(f);
+    let mut defs = vec![(usize::MAX, 0); f.vregs.len()];
+    let mut changed = false;
+    for (bi, block) in f.blocks.iter_mut().enumerate() {
+        let mut first = 0;
+        for j in 0..block.insts.len() {
+            let consumer = match block.insts[j] {
+                Inst::FBin(op @ (FOp::Add | FOp::Sub), w, d, a, b) => Some((false, w, op == FOp::Sub, d, a, b)),
+                Inst::VX(op @ (VX::FAdd(w, NanBits::Host) | VX::FSub(w, NanBits::Host)), d, a, b)
+                    if matches!(w, VW::S | VW::D) =>
+                {
+                    Some((true, w == VW::D, matches!(op, VX::FSub(..)), d, a, b))
+                }
+                Inst::Call(..) | Inst::FpEnv(..) => {
+                    first = j + 1;
+                    None
+                }
+                _ => None,
+            };
+            if let Some((vector, double, sub, d, lhs, rhs)) = consumer {
+                for (prod, c, rhs_product) in [(lhs, rhs, false), (rhs, lhs, true)] {
+                    let (pb, at) = defs[prod.0 as usize];
+                    if pb != bi || at < first || uses[prod.0 as usize] != 1 {
+                        continue;
+                    }
+                    let (a, b) = match block.insts[at] {
+                        Inst::FBin(FOp::Mul, w, _, a, b) if !vector && w == double => (a, b),
+                        Inst::VX(VX::FMul(w, NanBits::Host), _, a, b)
+                            if vector && w == if double { VW::D } else { VW::S } =>
+                        {
+                            (a, b)
+                        }
+                        _ => continue,
+                    };
+                    if [a, b].iter().any(|v| {
+                        let (bb, k) = defs[v.0 as usize];
+                        bb == bi && k >= at
+                    }) {
+                        continue;
+                    }
+                    let (np, na) = (sub && rhs_product, sub && !rhs_product);
+                    block.insts[j] = if vector {
+                        Inst::VFma(np, na, false, double, d, a, b, c)
+                    } else {
+                        Inst::FMulAdd(np, na, double, d, a, b, c)
+                    };
+                    changed = true;
+                    break;
+                }
+            }
+            block.insts[j].defs(|v| defs[v.0 as usize] = (bi, j));
+        }
+    }
+    if changed {
+        relax_backend::passes::dce(f);
+    }
+    changed
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OptCfg {
@@ -31,7 +275,7 @@ pub struct OptCfg {
 }
 
 impl OptCfg {
-    /// `MAKEPAD_RUN_OPT=none` or a comma list of passes to disable (`-inline,-fold`).
+    /// `RELAX_OPT=none` or a comma list of passes to disable (`-inline,-fold`).
     pub fn from_options(options: &relax_session::Options) -> OptCfg {
         crate::native::install_probe();
         let mut c = OptCfg { inline: true, inline_all: true, fold: true, cse: true, sroa: true, licm: true, imm: true, layout: true };
@@ -67,7 +311,7 @@ pub const INLINE_HINT_INSTS: usize = 60;
 pub const INLINE_MAX_BLOCKS: usize = 8;
 pub const INLINE_BUDGET: usize = 600;
 
-/// Leaf-inlining budget (insts, blocks); MAKEPAD_RUN_INLINE_LEAF=insts,blocks overrides.
+/// Leaf-inlining budget (insts, blocks); RELAX_INLINE_LEAF=insts,blocks overrides.
 pub fn leaf_budget(options: &relax_session::Options) -> (usize, usize) {
     options.inline_leaf
 }
@@ -99,7 +343,6 @@ pub const ATTR_XCRATE: u8 = 16;
 pub const ATTR_COLD_SRC: u8 = 32;
 /// size limit of rule 4 (fused chains; the callee may call: its callees were inlined bottom-up)
 pub const INLINE_CHAIN_INSTS: usize = 120;
-pub const INLINE_SINGLE_INSTS: usize = 3000;
 /// ATTR_XCRATE: largest leaf (RIR instructions) taken as rustc's 100-statement cross-crate bound
 pub const XCRATE_LEAF_INSTS: usize = 100;
 const HISTORY_DEPTH_LIMIT: usize = 20;
@@ -109,71 +352,73 @@ fn inline_call_like(inst: &Inst) -> bool {
     matches!(inst, Inst::Call(..)) || matches!(inst, Inst::Copy(_, _, n) if i64::from(*n) > INLINE_COPY_MAX)
 }
 
+/// The calls of `f` an inlined copy of it makes (its guards' slow calls aside: `Func::guard_size`).
 fn inline_call_count(f: &Func) -> usize {
-    f.blocks.iter().flat_map(|b| &b.insts).filter(|i| inline_call_like(i)).count()
+    f.blocks.iter().enumerate().map(|(bi, b)| b.insts.iter().enumerate().filter(|(ii, i)| inline_call_like(i) && !f.guard_call(bi, *ii)).count()).sum()
+}
+
+const RUSTC_INSTR_COST: usize = 5;
+const RUSTC_CALL_PENALTY: usize = 25;
+const RUSTC_LANDINGPAD_PENALTY: usize = 50;
+
+/// rustc's CostChecker charge for one instruction (`invoked`: a call that ends a block whose
+/// Invoke gives it a cleanup edge).
+fn rustc_inst_cost(inst: &Inst, invoked: bool) -> usize {
+    let c = match inst {
+        Inst::Mov(..) | Inst::Iconst(..) | Inst::Fconst(..) | Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) => 0,
+        i if inline_call_like(i) => RUSTC_CALL_PENALTY,
+        _ => RUSTC_INSTR_COST,
+    };
+    c + if invoked && matches!(inst, Inst::Call(..)) { RUSTC_LANDINGPAD_PENALTY } else { 0 }
 }
 
 /// rustc_mir_transform's CostChecker on RIR. Calls replace the ordinary instruction
 /// charge; operands (moves, constants and addresses) are free. Recursion is checked at
-/// the site, independently of cost. RIR has no switch terminator.
+/// the site, independently of cost. RIR has no switch terminator. A live session's guards
+/// (`Func::guard_size`) are not charged: they run only after a patch.
 pub fn rustc_inline_cost(callee: &Func, _callee_id: u32) -> usize {
-    const INSTR_COST: usize = 5;
-    const CALL_PENALTY: usize = 25;
-    const LANDINGPAD_PENALTY: usize = 50;
     const RESUME_PENALTY: usize = 45;
     if callee.blocks.is_empty() { return 0; }
     let mut penalty: usize = 0;
     // As in rustc, this is a body-wide count, not a bonus per call/block.
-    let mut bonus = if inline_call_count(callee) == 1 { CALL_PENALTY } else { 0 };
+    let mut bonus = if inline_call_count(callee) == 1 { RUSTC_CALL_PENALTY } else { 0 };
+    let guards = guard_blocks(callee);
     for (bi, live) in reachable(callee).into_iter().enumerate() {
-        if !live { continue; }
+        if !live || guards.as_ref().is_some_and(|g| g[bi]) { continue; }
         let block = &callee.blocks[bi];
         for (ii, inst) in block.insts.iter().enumerate() {
-            penalty += match inst {
-                Inst::Mov(..) | Inst::Iconst(..) | Inst::Fconst(..) | Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) => 0,
-                i if inline_call_like(i) => CALL_PENALTY,
-                _ => INSTR_COST,
-            };
             // Only the last call is invoked; earlier calls in the block have no
             // cleanup edge (Term::Invoke's RIR invariant).
-            if matches!(inst, Inst::Call(..)) && ii + 1 == block.insts.len() && matches!(block.term, Term::Invoke(..)) {
-                penalty += LANDINGPAD_PENALTY;
-            }
+            penalty += rustc_inst_cost(inst, ii + 1 == block.insts.len() && matches!(block.term, Term::Invoke(..)));
         }
         match block.term {
-            Term::Branch(..) | Term::Switch(..) => penalty += INSTR_COST,
+            Term::Branch(..) | Term::BranchCmp(..) | Term::Switch(..) => penalty += RUSTC_INSTR_COST,
             Term::Resume => penalty += RESUME_PENALTY,
-            Term::Unreachable => bonus += INSTR_COST,
+            Term::Unreachable => bonus += RUSTC_INSTR_COST,
             Term::Jump(..) | Term::Ret(..) | Term::Invoke(..) => {}
         }
     }
-    penalty.saturating_sub(bonus)
-}
-
-/// LLVM's single-caller rule is opt-in (`MAKEPAD_RUN_OPT=+single`) until html_parse's regression and
-/// its O3 compile cost are fixed.
-pub fn single_on(options: &relax_session::Options) -> bool {
-    options.opt.iter().any(|t| t.trim() == "+single")
+    penalty.saturating_sub(callee.guard_size.cost as usize).saturating_sub(bonus)
 }
 
 pub fn rustc_inline_threshold(callee: &Func, attrs: u8) -> usize {
     let threshold = if attrs & (ATTR_HINT | ATTR_ALWAYS) != 0 { 100 } else { 50 };
-    threshold + if callee.blocks.len() <= 3 { threshold / 4 } else { 0 }
+    threshold + if inline_block_count(callee) <= 3 { threshold / 4 } else { 0 }
 }
 
 fn callee_shape(f: &Func, callee_id: u32) -> (usize, bool, bool) {
     // (instruction count, leaf, recursive)
-    let mut n = 0;
     let mut leaf = true;
     let mut rec = false;
-    for b in &f.blocks {
-        n += b.insts.len();
+    for (bi, b) in f.blocks.iter().enumerate() {
         // a call on a path that ends in Unreachable (a panic: unwrap's failure, a bounds check)
         // never returns: it does not make the callee a non-leaf
         let cold = matches!(b.term, Term::Unreachable | Term::Resume);
-        for i in &b.insts {
+        for (ii, i) in b.insts.iter().enumerate() {
             match i {
                 Inst::Call(..) if cold => {}
+                // a guard's slow call runs only after a patch (`Func::guard_size`)
+                Inst::Call(..) if f.guard_call(bi, ii) => {}
                 Inst::Call(Callee::Host(_), _, _) | Inst::Call(Callee::CHost(..), _, _) => {}
                 Inst::Call(Callee::Fn(c), _, _) => {
                     leaf = false;
@@ -186,7 +431,7 @@ fn callee_shape(f: &Func, callee_id: u32) -> (usize, bool, bool) {
             }
         }
     }
-    (n, leaf, rec)
+    (inline_inst_count(f), leaf, rec)
 }
 
 /// Which rule (if any) inlines this call.
@@ -223,7 +468,7 @@ pub struct InlineLimits {
 }
 
 impl InlineLimits {
-    /// O1 ("obviously inline"); MAKEPAD_RUN_INLINE_LEAF=insts,blocks overrides the leaf rule
+    /// O1 ("obviously inline"); RELAX_INLINE_LEAF=insts,blocks overrides the leaf rule
     pub fn tier0(options: &relax_session::Options) -> InlineLimits {
         let (leaf_insts, leaf_blocks) = leaf_budget(options);
         InlineLimits { budget: INLINE_BUDGET, leaf_insts, leaf_blocks, hint_insts: INLINE_HINT_INSTS, chain_insts: INLINE_CHAIN_INSTS, always_insts: 200, free_any: false, ordered: false, hot_insts: 0, growth_limit: None, cold_tiny: false, lto: false }
@@ -244,11 +489,8 @@ impl InlineLimits {
 /// bodies are small: at most 25 instructions that are not moves or constants): a bottom-up
 /// preparation whose O1 body is already larger rarely optimises down into range, so it is not
 /// prepared and its sites decide on the snapshot body.
-pub fn max_admitted_insts(options: &relax_session::Options, attrs: u8) -> usize {
+pub fn max_admitted_insts(attrs: u8) -> usize {
     let lim = InlineLimits::tier1();
-    if single_on(options) {
-        return INLINE_SINGLE_INSTS;
-    }
     let mut n = lim.leaf_insts.max(lim.hot_insts);
     if attrs & ATTR_ALWAYS != 0 { n = n.max(lim.always_insts); }
     if attrs & ATTR_HINT != 0 { n = n.max(lim.hint_insts); }
@@ -266,7 +508,7 @@ pub fn inline_rule(f: &Func, callee_id: u32, nargs: usize, nrets: usize, attrs: 
     if !f.blocks.iter().any(|b| matches!(b.term, Term::Ret(_))) {
         return None;
     }
-    if n <= nargs + nrets + 2 && f.blocks.len() <= 2 {
+    if n <= nargs + nrets + 2 && inline_block_count(f) <= 2 {
         return Some(RULE_TINY);
     }
     if attrs & ATTR_ALWAYS != 0 && n <= lim.always_insts {
@@ -280,7 +522,7 @@ pub fn inline_rule(f: &Func, callee_id: u32, nargs: usize, nrets: usize, attrs: 
     if attrs & ATTR_CHAIN != 0 && n <= lim.chain_insts {
         return Some(RULE_CHAIN);
     }
-    if leaf && n <= lim.leaf_insts && f.blocks.len() <= lim.leaf_blocks {
+    if leaf && n <= lim.leaf_insts && inline_block_count(f) <= lim.leaf_blocks {
         return Some(RULE_SMALL_LEAF);
     }
     if lim.free_any && n <= INLINE_FREE_INSTS {
@@ -296,6 +538,7 @@ pub fn inline_calls(options: &relax_session::Options, f: &mut Func, self_id: u32
         return inline_calls_ordered(options, f, self_id, get, &|_| None, &|_, _| false, nounwind, lim, None, None);
     }
     let mut inlined = Vec::new();
+    let mut guards = Vec::new();
     let mut budget = lim.budget;
     // free inlines have their own allowance of the same size: thousands of tiny calls in one
     // big function (a parser's match) otherwise grew it without bound (R13: 246k insts, 1.9 MB
@@ -309,7 +552,7 @@ pub fn inline_calls(options: &relax_session::Options, f: &mut Func, self_id: u32
         let cold = matches!(f.blocks[bi].term, Term::Unreachable | Term::Resume);
         while ii < f.blocks[bi].insts.len() && !cold {
             let (id, args, rets) = match &f.blocks[bi].insts[ii] {
-                Inst::Call(Callee::Fn(id), a, r) if *id != self_id => (*id, a, r),
+                Inst::Call(Callee::Fn(id), a, r) if *id != self_id && !f.guard_call(bi, ii) => (*id, a, r),
                 _ => {
                     ii += 1;
                     continue;
@@ -323,10 +566,8 @@ pub fn inline_calls(options: &relax_session::Options, f: &mut Func, self_id: u32
                 }
             };
             let callee: &Func = unsafe { &*cp };
-            let mut size = 0;
-            for b in &callee.blocks {
-                size += b.insts.len();
-            }
+            if !compatible_float_policy(f, callee) { ii += 1; continue; }
+            let size = inline_inst_count(callee);
             let rule = inline_rule(callee, id, args.len(), rets.len(), attrs, lim);
             // callees about as small as a call's own argument moves are free: the budget limits
             // growth, and inlining them shrinks the caller (LLVM's inline cost for a callee
@@ -349,19 +590,77 @@ pub fn inline_calls(options: &relax_session::Options, f: &mut Func, self_id: u32
             // Most baseline callees stay calls. Copy operands only after admission,
             // when rewriting the caller actually needs to own them.
             let (args, rets) = (args.clone(), rets.clone());
-            inline_site(f, bi, ii, callee, &args, &rets, nounwind);
+            guards.extend(inline_site(f, bi, ii, callee, &args, &rets, nounwind, false));
             break;
         }
         bi += 1;
     }
+    unguard_prefix(f, guards);
+    share_copy_ver_reads(options, f);
     inlined
 }
 
 /// Fraction of the hottest block required for the hot-site rule.
 pub const HOT_FREQ: f32 = 0.05;
 
+/// The size the inliner prices `f` at: its instructions, a live session's guards aside (code only a
+/// patch runs: `Func::guard_size`, `guard_blocks`), so live inlining decides as a run without
+/// patches does.
 fn inline_inst_count(f: &Func) -> usize {
-    f.blocks.iter().map(|b| b.insts.len()).sum()
+    let n = match guard_blocks(f) {
+        Some(g) => f.blocks.iter().zip(&g).filter(|x| !*x.1).map(|x| x.0.insts.len()).sum(),
+        None => f.blocks.iter().map(|b| b.insts.len()).sum::<usize>(),
+    };
+    n.saturating_sub(f.guard_size.insts as usize)
+}
+
+/// ... and its blocks, likewise.
+fn inline_block_count(f: &Func) -> usize {
+    let n = guard_blocks(f).map_or(f.blocks.len(), |g| g.iter().filter(|x| !**x).count());
+    n.saturating_sub(f.guard_size.blocks as usize)
+}
+
+/// The share (`Func::guard_size`) of code a body's callers price it without: `insts`, the
+/// `branches` that end its blocks, and the `blocks` it adds.
+pub fn priced_out<'a>(insts: impl IntoIterator<Item = &'a Inst>, branches: usize, blocks: usize) -> GuardSize {
+    let (mut n, mut cost) = (0, branches * RUSTC_INSTR_COST);
+    for i in insts {
+        n += 1;
+        cost += rustc_inst_cost(i, false);
+    }
+    GuardSize { insts: n as u32, cost: cost as u32, blocks: blocks as u32 }
+}
+
+/// The blocks of `f` that hold a live session's guards: their slow calls' blocks (with what sroa
+/// flushes and reloads around the call there), the check blocks that branch to them (the flag reads
+/// of a copy version guard: `inline_site`), and what only those reach (the cleanup pads of invoked
+/// slow calls, the pieces of a slow block split at an invoke). A run without patches has none of
+/// them. None: no guards.
+fn guard_blocks(f: &Func) -> Option<Vec<bool>> {
+    if f.guard_calls.is_empty() {
+        return None;
+    }
+    let nb = f.blocks.len();
+    let all = reachable(f);
+    let mut g: Vec<bool> = (0..nb).map(|b| all[b] && (0..f.blocks[b].insts.len()).any(|ii| f.guard_call(b, ii))).collect();
+    let preds = relax_backend::regalloc::preds_of(f, &all);
+    for c in 0..nb {
+        if let Term::Branch(_, t, s) = f.blocks[c].term {
+            if g[s as usize] && !g[c] && !preds[c].is_empty() && preds[c].iter().all(|&p| matches!(f.blocks[p as usize].term, Term::Branch(_, t2, e) if t2 == t && e as usize == c)) {
+                g[c] = true;
+            }
+        }
+    }
+    let mut r = vec![false; nb];
+    let mut stack = vec![0u32];
+    while let Some(b) = stack.pop() {
+        let b = b as usize;
+        if g[b] || std::mem::replace(&mut r[b], true) {
+            continue;
+        }
+        stack.extend(f.blocks[b].term.succs());
+    }
+    Some((0..nb).map(|b| g[b] || all[b] && !r[b]).collect())
 }
 
 /// Optional diagnostics. Rejections describe the last inline round; successes span both.
@@ -417,6 +716,13 @@ pub const WHY_BUDGET: u8 = 8;
 pub const WHY_FORBIDDEN: u8 = 9;
 /// a size-first build's cold site (`InlineLimits::cold_tiny`) takes only callees that do not grow it
 pub const WHY_COLD_SITE: u8 = 10;
+/// the slow call of a guarded inline copy (a live session's patchable callee, `Func::guard_calls`)
+pub const WHY_GUARD: u8 = 11;
+/// a split body's fast half (`patched::split_patched_path`): a copy a patch must reach, at a site
+/// no exit covers (a frame may have waited since the last one), or a body with guards of its own
+pub const WHY_NO_EXIT: u8 = 12;
+/// a split body's patched path, which keeps its calls (it runs once a patch moved the copy version)
+pub const WHY_PATCHED_PATH: u8 = 13;
 
 impl SiteRemark {
     /// The refusal in words, with its numbers.
@@ -437,6 +743,9 @@ impl SiteRemark {
             WHY_BUDGET => format!("inline budget spent: callee costs {} insts, {} left", self.a, self.b),
             WHY_FORBIDDEN => "forbidden by an inspect experiment (noinline)".into(),
             WHY_COLD_SITE => format!("size-first build, site neither hot nor in a loop: callee {} insts grows the caller", self.size),
+            WHY_GUARD => "the slot call of a guarded inline copy (live session: runs once a patch replaced the callee)".into(),
+            WHY_NO_EXIT => "live session: a copy a patch must reach, where no exit to the patched path covers the site (a call or a loop since the last one), or a body with guards of its own".into(),
+            WHY_PATCHED_PATH => "live session: the patched path keeps its calls (it runs only once a patch moved the build's copy version)".into(),
             _ => "kept a call".into(),
         }
     }
@@ -479,10 +788,10 @@ impl InlineStats {
 /// vs small limits, .NET's profile-boosted size tolerance): a caller the sampler found hot
 /// (its block frequencies are sampled) gets max(4x, +8000) instructions -- bottom-up inlining
 /// made that room usable, max(2x, +4000) refused html_parse's and maps' hot sites for budget
-/// (html 0.66, maps 0.97) --; every other caller max(2x, +4000): Stage's lukewarm UI functions
+/// (html 0.66, maps 0.97) --; every other caller max(2x, +4000): an app's lukewarm UI functions
 /// grew 3x in code with the big room and its O3 compile CPU went up 4x.
 /// The inlining room a single-caller body of `size` instructions brings when it moves into its
-/// caller: what its own (cold) growth ceiling allowed it compiled alone (MAKEPAD_RUN_OPT=-singleroom:
+/// caller: what its own (cold) growth ceiling allowed it compiled alone (RELAX_OPT=-singleroom:
 /// none, the body's size only).
 pub fn single_room(options: &relax_session::Options, size: usize) -> usize {
     if opt_off(options, "-singleroom") { 0 } else { growth_ceiling(size, false) - size }
@@ -649,19 +958,17 @@ fn site_rule(options: &relax_session::Options, callee: &Func, id: u32, nargs: us
     };
     if attrs & ATTR_XCRATE != 0 && !lim.lto {
         let (n, leaf, _) = callee_shape(callee, id);
-        if n <= nargs + nrets + 2 && callee.blocks.len() <= 2 {
+        if n <= nargs + nrets + 2 && inline_block_count(callee) <= 2 {
             return Some(RULE_TINY);
         }
-        let unwinds = callee.blocks.iter().any(|b| matches!(b.term, Term::Resume | Term::Invoke(..)));
-        return (leaf && !unwinds && n <= XCRATE_LEAF_INSTS && callee.blocks.len() <= lim.leaf_blocks).then_some(RULE_SMALL_LEAF);
-    }
-    if single && single_on(options) && attrs & ATTR_COLD == 0 && inline_inst_count(callee) <= INLINE_SINGLE_INSTS {
-        return Some(RULE_SINGLE);
+        let guards = guard_blocks(callee);
+        let unwinds = callee.blocks.iter().enumerate().any(|(bi, b)| !guards.as_ref().is_some_and(|g| g[bi]) && matches!(b.term, Term::Resume | Term::Invoke(..)));
+        return (leaf && !unwinds && n <= XCRATE_LEAF_INSTS && inline_block_count(callee) <= lim.leaf_blocks).then_some(RULE_SMALL_LEAF);
     }
     if !opt_off(options, "-costmodel") && depth < HISTORY_DEPTH_LIMIT {
         let past_depth = multi_depth > TOP_DOWN_DEPTH_LIMIT;
         let threshold = if past_depth { 30 } else { rustc_inline_threshold(callee, attrs) };
-        if (!past_depth || callee.blocks.len() == 1) && rustc_inline_cost(callee, id) <= threshold {
+        if (!past_depth || inline_block_count(callee) == 1) && rustc_inline_cost(callee, id) <= threshold {
             return Some(RULE_COST);
         }
     }
@@ -675,7 +982,7 @@ fn site_rule(options: &relax_session::Options, callee: &Func, id: u32, nargs: us
     // before samples exist, preventing structural builds from spending their
     // growth allowance on large peripheral helpers. A site in a loop is no peripheral helper:
     // rustc inlines an #[inline] body there by its cost alone (LLVM's inline-hint threshold), and
-    // which loop block the samples or counts call hot varies from build to build (sandbox
+    // which loop block the samples or counts call hot varies from build to build (an app's
     // reconcile's derived `MirrorEntry::clone`, 138 insts, in the per-entity loop: inlined in one
     // O3 build, a call in the next; GAPB).
     let mut lim = *lim;
@@ -726,10 +1033,10 @@ fn pgo_site_limits(lim: &InlineLimits, counted: bool, priority: u32, callee: &Fu
     }
 }
 
-/// MAKEPAD_RUN_INLINE_TRACE=<suffix>: the callers whose site decisions (and O3 snapshot) are traced
+/// RELAX_INLINE_TRACE=<suffix>[,<suffix>...]: the callers whose site decisions (and O3 snapshot) are traced
 pub fn inline_trace(name: &str) -> bool {
     static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    relax_session::phase::env_once(&T, "MAKEPAD_RUN_INLINE_TRACE").is_some_and(|t| name.ends_with(t))
+    relax_session::phase::env_once(&T, "RELAX_INLINE_TRACE").is_some_and(|t| t.split(',').any(|p| name.ends_with(p)))
 }
 
 /// Frequencies must describe this exact RIR. New blocks inherit the site's priority.
@@ -764,6 +1071,7 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
     // Keep the separate raw-size free allowance.
     let mut free_budget = if opt_off(options, "-freecap") { usize::MAX } else { InlineLimits::tier1().budget };
     let mut inlined = Vec::new();
+    let mut guards = Vec::new();
     if let Some(s) = stats.as_deref_mut() {
         s.growth_before.get_or_insert(inst_count);
         s.hot_left = 0;
@@ -847,10 +1155,37 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
     for p in &f.params { kdef[p.0 as usize].0 = 1; }
     for b in 0..f.blocks.len() { note_defs(&mut kdef, &f.blocks[b].insts, f.vregs.len()); }
     let mut specialized: std::collections::HashMap<(u32, bool, Vec<Option<i64>>), Option<Box<Func>>> = std::collections::HashMap::new();
-    // MAKEPAD_RUN_INLINE_TRACE=<suffix>: every site decision of the callers whose name ends with it
+    // RELAX_INLINE_TRACE=<suffix>: every site decision of the callers whose name ends with it
     let trace = inline_trace(&f.name);
+    // a split body (`patched::split_patched_path`): its fast half takes a copy a patch must reach in
+    // only where an exit covers the site (one ran on every path since a frame last may have
+    // waited, and no call is before the site in its block), unguarded; its patched path keeps its
+    // calls. (The blocks inlining adds are the fast half's; their sites count as not covered.)
+    let split = f.patched_path.then(|| crate::patched::exit_cover(f));
+    let split_blocks = f.blocks.len();
+    let mut no_exit_calls = 0u32;
     while let Some((_, _, _, Reverse(bi), Reverse(ii))) = queue.pop() {
         let Some(Inst::Call(Callee::Fn(id), args, rets)) = f.blocks[bi].insts.get(ii) else { continue };
+        if f.guard_call(bi, ii) {
+            if let Some(s) = stats.as_deref_mut() {
+                s.remarks.push(SiteRemark { pos: f.blocks[bi].pos.get(ii).copied().unwrap_or(0), callee: *id, why: WHY_GUARD, hot: priorities[bi].1, size: 0, a: 0, b: 0 });
+            }
+            continue;
+        }
+        let (in_patched, covered) = match &split {
+            Some((patched, ran)) if bi < split_blocks => (patched[bi], ran[bi] && !f.blocks[bi].insts[..ii].iter().any(|i| matches!(i, Inst::Call(..)))),
+            _ => (false, false),
+        };
+        if in_patched {
+            if let Some(s) = stats.as_deref_mut() {
+                s.remarks.push(SiteRemark { pos: f.blocks[bi].pos.get(ii).copied().unwrap_or(0), callee: *id, why: WHY_PATCHED_PATH, hot: priorities[bi].1, size: 0, a: 0, b: 0 });
+            }
+            continue;
+        }
+        // a body this site may not take in: a split body, or (in a split body's fast half) a copy a
+        // patch must reach where no exit covers the site, or one holding guards of its own
+        let no_exit = |c: &Func| c.patched_path || split.is_some() && crate::patched::patch_reaches(c) && !(covered && c.guard_calls.is_empty());
+        let mut kept_for_exit = false;
         let (id, args, rets) = (*id, args.clone(), rets.clone());
         let found = get(id);
         let consts: Vec<Option<i64>> = args.iter().map(|a| kdef.get(a.0 as usize).and_then(|e| if e.0 == 1 { e.1 } else { None })).collect();
@@ -880,13 +1215,14 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             let Some(&(_, in_context, body, shape)) = tries.get(k) else { break };
             k += 1;
             let (callee, shape) = unsafe { (&*body, &*shape) };
+            if !compatible_float_policy(f, callee) { continue; }
             let size = inline_inst_count(shape);
             let cost = size.saturating_sub(args.len() + rets.len() + 3);
             // Preserve the raw-size R13 free cap; the paid budget charges net growth.
             let free = size <= INLINE_FREE_INSTS && size <= free_budget;
             // A tiny body (no bigger than the call's own argument/return moves, or within the free
             // size) is admitted whatever the caller has grown to: refusing it keeps a call that costs
-            // more than the body (sandbox leap, a pool node: encode_cascades left core::mem::drop x130,
+            // more than the body (a game on a pool node: encode_cascades left core::mem::drop x130,
             // rc::header_of x140, slice::iter::next x26 as calls -- "budget" -- once big chains had
             // filled the growth ceiling). Only the raw free allowance is charged for it.
             let tiny = size <= INLINE_FREE_INSTS;
@@ -900,7 +1236,9 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
                 shape.blocks.iter().filter(|b| matches!(b.term, Term::Ret(_))).count().saturating_mul(rets.len())
             ).saturating_sub(1);
             let cold_site = lim.cold_tiny && !priorities[bi].1 && !loop_sites[bi] && !tiny && !no_growth && rule != Some(RULE_SINGLE);
-            let refused = matches!(f.blocks[bi].term, Term::Unreachable | Term::Resume)
+            let uncovered = no_exit(callee);
+            kept_for_exit |= uncovered;
+            let refused = uncovered || matches!(f.blocks[bi].term, Term::Unreachable | Term::Resume)
                 || ancestry[bi].contains(&id) || rule.is_none() || cold_site
                 || attrs & ATTR_COLD != 0 && !free && rule != Some(RULE_COST)
                 || attrs & ATTR_COLD_SRC != 0 && !free
@@ -917,7 +1255,9 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             }
             if want_why && why.is_none() {
                 let mk = |why: u8, a: usize, b: usize| SiteRemark { pos: f.blocks[bi].pos.get(ii).copied().unwrap_or(0), callee: id, why, hot: priorities[bi].1, size: size as u32, a: a.min(u32::MAX as usize) as u32, b: b.min(u32::MAX as usize) as u32 };
-                why = Some(if ancestry[bi].contains(&id) {
+                why = Some(if uncovered {
+                    mk(WHY_NO_EXIT, 0, 0)
+                } else if ancestry[bi].contains(&id) {
                     mk(WHY_RECURSIVE, 0, 0)
                 } else if rule.is_none() {
                     mk(WHY_NO_RULE, attrs as usize, 0)
@@ -937,7 +1277,7 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
                 });
             }
         }
-        // makepad inspect experiments (`ab <fn> b=inline:<callee>` / `noinline:`): MAKEPAD_RUN_OPT
+        // makepad inspect experiments (`ab <fn> b=inline:<callee>` / `noinline:`): RELAX_OPT
         // tokens `+inl@<slot>` / `-inl@<slot>` force or forbid this callee's sites
         if !options.opt.is_empty() {
             let tok = |p: &str| options.opt.iter().any(|t| t.strip_prefix(p).and_then(|x| x.parse::<u32>().ok()) == Some(id));
@@ -947,7 +1287,7 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             } else if pick.is_none() && tok("+inl@") && !ancestry[bi].contains(&id) {
                 if let Some((p, _)) = found {
                     let callee: &Func = unsafe { &*p };
-                    if callee.params.len() == args.len() && callee.rets.len() == rets.len() && callee.blocks.iter().any(|b| matches!(b.term, Term::Ret(_))) {
+                    if !no_exit(callee) && callee.params.len() == args.len() && callee.rets.len() == rets.len() && callee.blocks.iter().any(|b| matches!(b.term, Term::Ret(_))) {
                         let size = inline_inst_count(callee);
                         let growth = size.saturating_add(args.len()).saturating_sub(1);
                         pick = Some((callee, RULE_ALWAYS, growth, size, size.saturating_sub(args.len() + rets.len() + 3), false, true, false));
@@ -960,13 +1300,14 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
                 let r = why.unwrap_or(SiteRemark { pos: f.blocks[bi].pos.get(ii).copied().unwrap_or(0), callee: id, why: WHY_NO_BODY, hot: priorities[bi].1, size: 0, a: 0, b: 0 });
                 s.remarks.push(r);
             }
+            no_exit_calls += u32::from(kept_for_exit);
         }
         if trace {
             let fq = f32::from_bits(priorities[bi].0);
             let name = found.map_or_else(|| format!("fn#{}", id), |(p, _)| unsafe { &*p }.name.clone());
             match &pick {
                 Some((c, r, g, sz, cost, free, _, ic)) => eprintln!("inline-trace {}: take {} freq {:.2} rule {} size {} (body {}) growth {} cost {} free {} ctx {} | budget {} priced {} limit {}", f.name, name, fq, r, sz, inline_inst_count(c), g, cost, free, ic, budget, priced, growth_limit),
-                None => eprintln!("inline-trace {}: left {} freq {:.2} tries {} work/size {:?} | budget {} priced {} limit {}", f.name, name, fq, tries.len(), found.and_then(|(p, _)| work_per_size(unsafe { &*p })), budget, priced, growth_limit),
+                None => eprintln!("inline-trace {}: left {} freq {:.2} tries {} work/size {:?} | budget {} priced {} limit {}{}", f.name, name, fq, tries.len(), found.and_then(|(p, _)| work_per_size(unsafe { &*p })), budget, priced, growth_limit, if kept_for_exit { " | no exit covers the site" } else { "" }),
             }
         }
         let Some((callee, rule, growth, size, cost, free, no_growth, in_context)) = pick else { continue };
@@ -977,7 +1318,7 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
             // had compiled alone (its size and its own room), so the calls around it (Vec::push
             // in the absorbed loop) and in it (an absorbed VM handler's #[inline] stack pops)
             // still fit -- moving a body in never shrinks the inlining it would have got on its
-            // own (P(DOOM)'s run_core: 25 single-caller opcode handlers moved in with their
+            // own (a game's run_core: 25 single-caller opcode handlers moved in with their
             // sizes only, and 47 pop_stack_resolved calls stayed calls on the growth ceiling)
             RULE_SINGLE => growth_limit = growth_limit.saturating_add(growth).saturating_add(single_room(options, size)),
             _ if no_growth => {}
@@ -994,7 +1335,13 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
         }
         let start = f.blocks.len();
         let old_block_size = f.blocks[bi].insts.len();
-        inline_site(f, bi, ii, callee.unwrap(), &args, &rets, nounwind);
+        // the guard code the site adds (`inline_inst_count` does not count it): the callee's, and
+        // the site's own guard
+        let raw = |f: &Func| f.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+        let mut guard_insts = raw(callee.unwrap()).saturating_sub(inline_inst_count(callee.unwrap()));
+        let g = inline_site(f, bi, ii, callee.unwrap(), &args, &rets, nounwind, split.is_some());
+        guard_insts += g.as_ref().map_or(0, |g| g.added);
+        guards.extend(g);
         // the call's results lose its definition; the parameter moves and the body add theirs
         // (block `start` is the continuation: instructions that were there already)
         for r in &rets { kdef[r.0 as usize].0 = kdef[r.0 as usize].0.saturating_sub(1); }
@@ -1002,8 +1349,8 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
         note_defs(&mut kdef, &f.blocks[bi].insts[ii..], nv);
         for b in start + 1..f.blocks.len() { note_defs(&mut kdef, &f.blocks[b].insts, nv); }
         let before = inst_count;
-        inst_count = inst_count - old_block_size + f.blocks[bi].insts.len()
-            + f.blocks[start..].iter().map(|b| b.insts.len()).sum::<usize>();
+        inst_count = (inst_count + f.blocks[bi].insts.len() + f.blocks[start..].iter().map(|b| b.insts.len()).sum::<usize>())
+            .saturating_sub(old_block_size + guard_insts);
         // the ceiling counts what moved in (a bottom-up body's unoptimised size: its priced size
         // let collect_hybrid_decode_run take prepared bodies past the room top-down had, llm_host
         // +2.1%), except a body priced in context (its constants fold it right away)
@@ -1028,11 +1375,19 @@ pub fn inline_calls_ordered(options: &relax_session::Options, f: &mut Func, self
         }
         enqueue(f, start, &priorities, &loop_sites, &mut queue);
     }
+    unguard_prefix(f, guards);
+    share_copy_ver_reads(options, f);
+    if trace && split.is_some() {
+        eprintln!("inline-trace {}: the fast half kept {} calls no exit covers", f.name, no_exit_calls);
+    }
     if let Some(s) = stats.as_deref_mut().filter(|s| !s.remarks_only) {
         s.growth_after = inst_count;
         for (bi, block) in f.blocks.iter().enumerate() {
-            for inst in &block.insts {
+            for (ii, inst) in block.insts.iter().enumerate() {
                 let Inst::Call(Callee::Fn(id), args, rets) = inst else { continue };
+                if f.guard_call(bi, ii) {
+                    continue;
+                }
                 s.hot_left += usize::from(priorities[bi].1 && !matches!(block.term, Term::Unreachable | Term::Resume));
                 let found = get(*id);
                 let callee = found.map(|(p, _)| unsafe { &*p });
@@ -1099,7 +1454,7 @@ fn release_arg_copies(f: &mut Func, args: &[VReg]) {
     }
 }
 
-fn inline_site(f: &mut Func, bi: usize, ii: usize, callee: &Func, args: &[VReg], rets: &[VReg], nounwind: &dyn Fn(u32) -> bool) {
+fn inline_site(f: &mut Func, bi: usize, ii: usize, callee: &Func, args: &[VReg], rets: &[VReg], nounwind: &dyn Fn(u32) -> bool, unguarded: bool) -> Option<NewGuard> {
     let id = match &f.blocks[bi].insts[ii] {
         Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), _, _) => *id,
         _ => unreachable!("inline site must name a function instance"),
@@ -1110,16 +1465,29 @@ fn inline_site(f: &mut Func, bi: usize, ii: usize, callee: &Func, args: &[VReg],
             f.sret_callees.push(*c);
         }
     }
+    for &note in &callee.notes {
+        if !f.notes.contains(&note) {
+            f.notes.push(note);
+        }
+    }
     for c in &callee.nocapture {
         if !f.nocapture.contains(c) {
             f.nocapture.push(c.clone());
         }
     }
-    // split the block after the call
+    // split the block after the call: the continuation takes the block's buffers, the block keeps
+    // a copy of its head. The inliners take a block's sites front to back, so the rest of the
+    // block is split again at the next one: a tail copied out instead left each piece of a
+    // straight-line run holding the capacity of everything after it (rt_lock's `heavy`, 8k calls
+    // in a 16k-instruction block: 9 GB for its O3 build)
     let blk = &mut f.blocks[bi];
-    let tail = blk.insts.split_off(ii + 1);
-    let tail_pos = blk.pos.split_off(ii + 1);
-    blk.insts.pop();
+    let mut head = Vec::with_capacity(ii + 1 + callee.params.len());
+    head.extend(blk.insts.drain(..=ii));
+    let tail = std::mem::replace(&mut blk.insts, head);
+    let mut head_pos = Vec::with_capacity(ii + 1 + callee.params.len());
+    head_pos.extend(blk.pos.drain(..=ii));
+    let tail_pos = std::mem::replace(&mut blk.pos, head_pos);
+    let call = blk.insts.pop().expect("inline site");
     let call_pos = blk.pos.pop().unwrap_or(0);
     let mut old_term = std::mem::replace(&mut blk.term, Term::Unreachable);
     let old_term_pos = blk.term_pos;
@@ -1143,6 +1511,16 @@ fn inline_site(f: &mut Func, bi: usize, ii: usize, callee: &Func, args: &[VReg],
     f.inl.push((call_pos, anchor));
     f.inl_slots.push(id);
     f.inl_slots.extend_from_slice(&callee.inl_slots);
+    // the digest gate: what each new context took in, and whether a frame can wait in it (the
+    // body holds a call, or a cycle: an edge to a block at or before its own), parallel to
+    // inl_slots (a callee whose lists fell short of its contexts: unknown, and can wait)
+    let waits = callee.blocks.iter().enumerate().any(|(b, blk)| blk.insts.iter().any(|i| matches!(i, Inst::Call(..))) || blk.term.succs().any(|t| t as usize <= b));
+    f.inl_digest.push(callee.digest.clone());
+    f.inl_waits.push(waits);
+    for k in 0..callee.inl_slots.len() {
+        f.inl_digest.push(callee.inl_digest.get(k).cloned().flatten());
+        f.inl_waits.push(callee.inl_waits.get(k).copied().unwrap_or(true));
+    }
     let base = f.inl.len() as u64;
     // a callee position in the caller: its own body (context 0) under the new context, its
     // context c (callee.inl[c - 1]) at f.inl[base + c - 1]
@@ -1195,6 +1573,83 @@ fn inline_site(f: &mut Func, bi: usize, ii: usize, callee: &Func, args: &[VReg],
     }
     f.blocks[bi].term = Term::Jump(boff);
     f.blocks[bi].term_pos = call_pos;
+    // A live session's patchable callee (`Func::patch_flag`): the copy runs while its slot's patch
+    // flag, and those of the copies its body inlined unguarded (`Func::unguarded_flags`), read 0;
+    // once a patch sets one, the site calls the slot (its new body, or one rebuilt around the new
+    // copy). The slow call is never inlined again (`guard_calls`); the callee's own slow calls
+    // come along with its body. The inliner drops the guards no frame can wait before
+    // (`unguard_prefix`). A build that read its slot's copy version (`Func::copy_ver`) checks that
+    // one word first: while it holds the value the build read, no flag its code reads was set
+    // after the build began, so the flags are read (in a block of their own) only once it moved.
+    // In the copies' order, the ones its body took in first and its own flag last -- never by
+    // symbol number: symbols are numbered as a run interns them, so a cached build and a fresh one
+    // of the same inputs read the same flags in another order (another relocation list)
+    let mut flags: Vec<Sym> = Vec::with_capacity(callee.unguarded_flags.len() + 1);
+    for flag in callee.unguarded_flags.iter().copied().chain(callee.patch_flag) {
+        if !flags.contains(&flag) {
+            flags.push(flag);
+        }
+    }
+    // a split body's fast half takes the copy in unguarded where an exit covers the site
+    // (`patched::split_patched_path`): its flags are noted as a copy before any wait point's are
+    if unguarded {
+        for flag in flags.drain(..) {
+            if !f.unguarded_flags.contains(&flag) {
+                f.unguarded_flags.push(flag);
+            }
+        }
+    }
+    let mut guard = None;
+    let cold = if call_count >= 0.0 { 0.0 } else { -1.0 };
+    let slow = (!flags.is_empty()).then(|| {
+        let mut chk = Vec::with_capacity(flags.len() * 3);
+        let mut acc = None;
+        for &flag in &flags {
+            let (a, w) = (f.vreg(Cls::I), f.vreg(Cls::I));
+            chk.extend([Inst::Addr(a, flag), Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, w, a)]);
+            acc = Some(match acc {
+                None => w,
+                Some(x) => {
+                    let o = f.vreg(Cls::I);
+                    chk.push(Inst::IBin(IOp::Or, IntTy { bits: 64, signed: false }, o, x, w));
+                    o
+                }
+            });
+        }
+        let c = f.vreg(Cls::I);
+        chk.push(Inst::ICmpI(Cond::Eq, false, c, acc.expect("a guard flag"), 0));
+        let (cond, at_site, check) = match f.copy_ver {
+            Some((word, ver)) => {
+                let (a, w, h) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+                let n = chk.len();
+                let check = Block { insts: chk, pos: vec![call_pos; n], term: Term::Unreachable, term_pos: call_pos, count: cold };
+                (h, vec![Inst::Addr(a, word), Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, w, a), Inst::ICmpI(Cond::Eq, false, h, w, ver as i64)], Some((c, check)))
+            }
+            None => (c, chk, None),
+        };
+        let n = at_site.len();
+        // its share of the body (`Func::guard_size`): the compare and the branch
+        let size = priced_out(&at_site, 1, 0);
+        f.guard_size.add(size);
+        let added = n + check.as_ref().map_or(0, |(_, b)| b.insts.len()) + 1;
+        let blk = &mut f.blocks[bi];
+        blk.insts.extend(at_site);
+        blk.pos.extend(std::iter::repeat(call_pos).take(n));
+        // the slow call's own position: a call of the callee the front lowered at the same place
+        // (an or-pattern's match guard, once per alternative) stays a plain call
+        let slow_pos = call_pos | POS_GUARD;
+        f.guard_calls.push((slow_pos, id));
+        guard = Some(NewGuard { cond, fast: boff, check: None, slow: 0, insts: n, size, added, pos: slow_pos, slot: id, flags: std::mem::take(&mut flags) });
+        let term = match unwind {
+            Some(u) => Term::Invoke(cont, u),
+            None => Term::Jump(cont),
+        };
+        (cond, check, Block { insts: vec![call], pos: vec![slow_pos], term, term_pos: call_pos, count: cold })
+    });
+    for &(p, s) in &callee.guard_calls {
+        f.guard_calls.push((ctx_of(p), s));
+    }
+    f.guard_size.add(callee.guard_size);
     let m = |v: VReg| vmap[v.0 as usize];
     // calls that may unwind in the callee's blocks, when the callee is inlined at an
     // Invoke: each ends a block of its own whose Invoke continues at the caller's pad
@@ -1225,6 +1680,7 @@ fn inline_site(f: &mut Func, bi: usize, ii: usize, callee: &Func, args: &[VReg],
             }
             Term::Unreachable => Term::Unreachable,
             Term::Switch(..) => unreachable!("Switch is made after optimisation"),
+            Term::BranchCmp(..) => unreachable!("BranchCmp is made after optimisation"),
             Term::Invoke(t, e) => Term::Invoke(t + boff, e + boff),
             // the callee's cleanup is done: unwinding goes on in the caller, at the
             // invoke's pad if the call was invoked
@@ -1277,6 +1733,287 @@ fn inline_site(f: &mut Func, bi: usize, ii: usize, callee: &Func, args: &[VReg],
         f.blocks.push(Block { insts, pos, term, term_pos, count: scaled(cb.count) });
     }
     f.blocks.extend(extra);
+    if let Some((c, check, b)) = slow {
+        let mut at = f.blocks.len() as u32;
+        f.blocks[bi].term = Term::Branch(c, boff, at);
+        if let Some((fc, mut cb)) = check {
+            cb.term = Term::Branch(fc, boff, at + 1);
+            f.blocks.push(cb);
+            if let Some(g) = guard.as_mut() {
+                g.check = Some(at);
+            }
+            at += 1;
+        }
+        if let Some(g) = guard.as_mut() {
+            g.slow = at;
+        }
+        f.blocks.push(b);
+    }
+    guard
+}
+
+/// A guard `inline_site` put before an inlined copy: the block ending in `Branch(cond, fast,
+/// check or slow)` ends with its `insts` flag loads and compare, or with its host's copy version
+/// check (`check`: the block that reads the flags then, `Branch(.., fast, slow)`); `slow` calls
+/// `slot` at `pos`.
+struct NewGuard {
+    cond: VReg,
+    fast: u32,
+    check: Option<u32>,
+    slow: u32,
+    insts: usize,
+    /// its share of the body's `guard_size`
+    size: GuardSize,
+    /// the instructions it added: the compare, the check block, the slow call
+    added: usize,
+    pos: u64,
+    slot: u32,
+    flags: Vec<Sym>,
+}
+
+/// The guards of this inlining round that no frame can reach after waiting: no call and no loop
+/// on any path from the entry to the site (the guards' own slow calls aside: they run only after a
+/// patch, which is at the copy). A frame there finishes its copy in bounded time, as one that just
+/// passed the guard does, and a patch rebuilds the callers that inlined the body for their next
+/// call (reload: `inlined_into`). Those copies run unguarded, their flags noted in
+/// `Func::unguarded_flags` for the guard of a copy of this body elsewhere. A leaf of vector math
+/// inlined into a leaf (a mesh's winding number) is then the code a run without patches builds.
+fn unguard_prefix(f: &mut Func, guards: Vec<NewGuard>) {
+    if guards.is_empty() {
+        return;
+    }
+    let nb = f.blocks.len();
+    // each guard's block (a later site in the same block moved it to a continuation)
+    let guards: Vec<(usize, NewGuard)> = guards
+        .into_iter()
+        .filter_map(|g| {
+            let gb = (0..nb).find(|&b| matches!(f.blocks[b].term, Term::Branch(c, t, e) if c == g.cond && t == g.fast && e == g.check.unwrap_or(g.slow)))?;
+            let n = f.blocks[gb].insts.len();
+            (n >= g.insts && matches!(f.blocks[gb].insts[n - 1], Inst::ICmpI(Cond::Eq, false, c, _, _) if c == g.cond)).then_some((gb, g))
+        })
+        .collect();
+    let mut slow = vec![false; nb];
+    for (_, g) in &guards {
+        slow[g.slow as usize] = true;
+    }
+    let calls: Vec<bool> = (0..nb).map(|b| !slow[b] && f.blocks[b].insts.iter().any(|i| matches!(i, Inst::Call(..)))).collect();
+    // `waited`: a frame may have waited on the way in. A depth-first search from the entry: an
+    // edge to a block on its stack closes a cycle through that block (any cycle has one, also in
+    // irreducible flow); every block after one, or after a call, follows.
+    let mut seen = vec![0u8; nb];
+    let mut waited = vec![false; nb];
+    let mut work: Vec<usize> = Vec::new();
+    let mut stack = vec![(0usize, f.blocks[0].term.succs())];
+    seen[0] = 1;
+    while let Some((b, next)) = stack.last_mut().map(|(b, it)| (*b, it.next())) {
+        match next {
+            Some(s) => match seen[s as usize] {
+                0 => {
+                    seen[s as usize] = 1;
+                    stack.push((s as usize, f.blocks[s as usize].term.succs()));
+                }
+                1 => {
+                    waited[s as usize] = true;
+                    work.push(s as usize);
+                }
+                _ => {}
+            },
+            None => {
+                seen[b] = 2;
+                stack.pop();
+                if calls[b] {
+                    work.push(b);
+                }
+            }
+        }
+    }
+    while let Some(b) = work.pop() {
+        for s in f.blocks[b].term.succs() {
+            if !waited[s as usize] {
+                waited[s as usize] = true;
+                work.push(s as usize);
+            }
+        }
+    }
+    for (gb, g) in guards {
+        if waited[gb] || calls[gb] || seen[gb] == 0 {
+            continue;
+        }
+        let blk = &mut f.blocks[gb];
+        let n = blk.insts.len() - g.insts;
+        blk.insts.truncate(n);
+        blk.pos.truncate(n);
+        blk.term = Term::Jump(g.fast);
+        for b in g.check.into_iter().chain([g.slow]) {
+            let sb = &mut f.blocks[b as usize];
+            sb.insts.clear();
+            sb.pos.clear();
+            sb.term = Term::Unreachable;
+        }
+        if let Some(k) = f.guard_calls.iter().position(|&(p, s)| p == g.pos && s == g.slot) {
+            f.guard_calls.remove(k);
+        }
+        f.guard_size.sub(g.size);
+        for flag in g.flags {
+            if !f.unguarded_flags.contains(&flag) {
+                f.unguarded_flags.push(flag);
+            }
+        }
+    }
+}
+
+/// A live session's guards compare a copy version word with the value their build read
+/// (`inline_site`), each at its own site. No patch has to reach a frame between two points it may
+/// wait at, a call or a loop's back edge (`unguard_prefix`: a frame finishes such a stretch in
+/// bounded time, as one that just passed its guards does), so a site whose compare of the same
+/// word and value ran on every path since the last such point branches on that result instead of
+/// reading the word again: one read per loop iteration and per call returned from, where each copy
+/// read its own (a mesh's winding loop held 15 copies: 15 loads and compares per triangle). A
+/// guard that finds the word moved still reads its own flags in its check block, and a guard's
+/// slow call does not end the stretch: its path holds a moved word, which every later site there
+/// sees as moved too, reading its own flags.
+/// Runs after each inlining and again after full unrolling: a constant loop inside a copy (a
+/// box's three axes) ended the stretch until its back edge was gone (a mesh's distance walk kept 8
+/// reads of the word in its two loops, where 2 do).
+pub fn share_copy_ver_reads(options: &relax_session::Options, f: &mut Func) {
+    if opt_off(options, "-guardshare") {
+        return;
+    }
+    // a split body's compares are its exits: one an earlier exit covers goes
+    if f.patched_path {
+        let n = crate::patched::share_exits(f);
+        if n > 0 && inline_trace(&f.name) {
+            eprintln!("inline-trace {}: {} exits an earlier one covers deleted", f.name, n);
+        }
+        return;
+    }
+    if f.guard_calls.is_empty() {
+        return;
+    }
+    let nb = f.blocks.len();
+    let nv = f.vregs.len();
+    let (mut defs, mut uses) = (vec![0u32; nv], vec![0u32; nv]);
+    let mut addr: Vec<Option<Sym>> = vec![None; nv];
+    let mut tu = Vec::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_defs(i, |d| defs[d.0 as usize] += 1);
+            for_uses(i, |u| uses[u.0 as usize] += 1);
+            if let Inst::Addr(a, s) = i {
+                addr[a.0 as usize] = Some(*s);
+            }
+        }
+        term_uses(&b.term, &mut tu);
+        for u in &tu {
+            uses[u.0 as usize] += 1;
+        }
+    }
+    // a guard's compare at the end of block `bi`: (its load's index, word, value, result, whether
+    // the load and compare may go), when the block branches on it to its fast path or its check
+    // block (that reads the flags, then branches to the same fast path or to the slow call). Its
+    // result may have other uses (sites that share it already, or since jump threading): they
+    // take the earlier result with it.
+    let site = |f: &Func, bi: usize| -> Option<(usize, Sym, i64, VReg, bool)> {
+        let b = &f.blocks[bi];
+        let Term::Branch(h, t, e) = b.term else { return None };
+        let Term::Branch(_, t2, slow) = f.blocks[e as usize].term else { return None };
+        if t2 != t || e == t || !(0..f.blocks[slow as usize].insts.len()).any(|ii| f.guard_call(slow as usize, ii)) {
+            return None;
+        }
+        let n = b.insts.len();
+        let Some(&Inst::ICmpI(Cond::Eq, false, hh, w, ver)) = b.insts.last() else { return None };
+        let j = n.checked_sub(2)?;
+        let Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, ww, a) = b.insts[j] else { return None };
+        let word = addr[a.0 as usize]?;
+        let once = |v: VReg| defs[v.0 as usize] == 1;
+        (hh == h && ww == w && defs[a.0 as usize] == 1).then_some((j, word, ver, h, once(h) && once(w) && uses[w.0 as usize] == 1))
+    };
+    let reach = reachable(f);
+    let preds = relax_backend::regalloc::preds_of(f, &reach);
+    // reverse postorder: an edge to a block not after its source closes a cycle (a loop's back
+    // edge, also in irreducible flow), where a frame may have waited
+    let mut order = Vec::with_capacity(nb);
+    let mut seen = vec![false; nb];
+    let mut stack = vec![(0u32, f.blocks[0].term.succs())];
+    seen[0] = true;
+    while let Some((b, next)) = stack.last_mut().map(|(b, it)| (*b, it.next())) {
+        match next {
+            Some(t) if !seen[t as usize] => {
+                seen[t as usize] = true;
+                stack.push((t, f.blocks[t as usize].term.succs()));
+            }
+            Some(_) => {}
+            None => {
+                order.push(b as usize);
+                stack.pop();
+            }
+        }
+    }
+    order.reverse();
+    let mut rank = vec![usize::MAX; nb];
+    for (k, &b) in order.iter().enumerate() {
+        rank[b] = k;
+    }
+    // per block: the compares (word, value, result) that ran on every path to its end since a
+    // frame last may have waited
+    let mut out: Vec<Vec<(Sym, i64, VReg)>> = vec![Vec::new(); nb];
+    let mut shared = 0u32;
+    // a shared site's result -> the earlier one, for all its uses
+    let mut ren: Vec<Option<VReg>> = vec![None; nv];
+    for &bi in &order {
+        let mut avail: Vec<(Sym, i64, VReg)> = if bi == 0 || preds[bi].iter().any(|&p| rank[p as usize] >= rank[bi]) {
+            Vec::new()
+        } else {
+            let mut ps = preds[bi].iter().map(|&p| &out[p as usize]);
+            let first = ps.next().cloned().unwrap_or_default();
+            first.into_iter().filter(|x| preds[bi].iter().all(|&p| out[p as usize].contains(x))).collect()
+        };
+        let site = site(f, bi);
+        let b = &f.blocks[bi];
+        let upto = site.map_or(b.insts.len(), |s| s.0);
+        if (0..upto).any(|ii| matches!(b.insts[ii], Inst::Call(..)) && !f.guard_call(bi, ii)) {
+            avail.clear();
+        }
+        if let Some((j, word, ver, h, removable)) = site {
+            match avail.iter().find(|x| x.0 == word && x.1 == ver) {
+                Some(&(_, _, h0)) if removable => {
+                    let b = &mut f.blocks[bi];
+                    let a = match b.insts[j] { Inst::AtomicLoad(_, _, _, a) => a, _ => unreachable!() };
+                    ren[h.0 as usize] = Some(h0);
+                    b.insts.truncate(j);
+                    b.pos.truncate(j);
+                    let mut gone = GuardSize { insts: 2, cost: (2 * RUSTC_INSTR_COST) as u32, blocks: 0 };
+                    // the word's address, when it was this site's own
+                    if uses[a.0 as usize] == 1 && matches!(b.insts.last(), Some(Inst::Addr(x, _)) if *x == a) {
+                        b.insts.pop();
+                        b.pos.pop();
+                        gone.insts += 1;
+                    }
+                    f.guard_size.sub(gone);
+                    shared += 1;
+                }
+                Some(_) => {}
+                None => avail.push((word, ver, h)),
+            }
+        }
+        out[bi] = avail;
+    }
+    if shared > 0 {
+        let to = |v: VReg| ren[v.0 as usize].unwrap_or(v);
+        for b in &mut f.blocks {
+            for i in &mut b.insts {
+                let mut hit = false;
+                for_uses(i, |u| hit |= ren[u.0 as usize].is_some());
+                if hit {
+                    *i = rename_operands(i, &to);
+                }
+            }
+            relax_backend::regalloc::term_vregs_mut(&mut b.term, |v| *v = to(*v));
+        }
+    }
+    if shared > 0 && inline_trace(&f.name) {
+        eprintln!("inline-trace {}: {} guard compares share an earlier read", f.name, shared);
+    }
 }
 
 /// Instructions with effects beyond their result vregs (memory writes, calls, ordering).
@@ -1310,7 +2047,7 @@ pub fn set_unwind_hosts(hosts: Vec<Sym>) {
 pub fn may_unwind(c: &Callee, nounwind: &dyn Fn(u32) -> bool) -> bool {
     match c {
         Callee::Fn(id) => !nounwind(*id),
-        Callee::Indirect(_) => true,
+        Callee::Part(_) | Callee::Indirect(_) => true,
         // a C-unwind call: a panic may cross it (callee facts are per Rust slot, not asked)
         Callee::CFn(_, s) | Callee::CIndirect(_, s) => s.unwinds,
         Callee::Host(a) => UNWIND_HOSTS.get().map_or(false, |v| v.contains(a)),
@@ -1402,7 +2139,7 @@ pub fn param_nocapture(f: &Func, k: usize, sub: &dyn Fn(&Callee, usize) -> bool)
     let nv = f.vregs.len();
     let mut t = vec![false; nv];
     t[p.0 as usize] = true;
-    for _ in 0..8 {
+    for round in 0..8 {
         let mut more = false;
         for b in &f.blocks {
             for i in &b.insts {
@@ -1417,9 +2154,8 @@ pub fn param_nocapture(f: &Func, k: usize, sub: &dyn Fn(&Callee, usize) -> bool)
                 }
             }
         }
-        if !more {
-            break;
-        }
+        if !more { break; }
+        if round == 7 { return false; }
     }
     let mut us = Vec::new();
     for b in &f.blocks {
@@ -1447,7 +2183,15 @@ pub fn param_nocapture(f: &Func, k: usize, sub: &dyn Fn(&Callee, usize) -> bool)
                         }
                     }
                 }
-                _ => {}
+                Inst::Mov(..) | Inst::IBinI(..) | Inst::Conv(..) | Inst::IBin(..) | Inst::Sel(..)
+                | Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..)
+                | Inst::ICmp(..) | Inst::ICmpI(..) | Inst::AtomicLoad(..) | Inst::Copy(..) => {}
+                // An unmodelled use might pass pointer bits on (for example via a vector).
+                _ => {
+                    let mut derived = false;
+                    for_uses(i, |v| derived |= t[v.0 as usize]);
+                    if derived { return false; }
+                }
             }
         }
         term_uses(&b.term, &mut us);
@@ -1519,7 +2263,18 @@ pub fn param_escape(f: &Func, k: usize, sub: &dyn Fn(&Callee, usize) -> Option<(
                         }
                         if r { Off::Any } else { Off::Unset }
                     }
-                    _ => Off::Unset,
+                    // Modelled propagation and memory bases above do not keep the address.
+                    Inst::Mov(..) | Inst::IBinI(..) | Inst::Conv(..) | Inst::IBin(..) | Inst::Sel(..)
+                    | Inst::Load(..) | Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..)
+                    | Inst::ICmp(..) | Inst::ICmpI(..) | Inst::AtomicLoad(..) | Inst::Copy(..)
+                    | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..)
+                    | Inst::Store(..) | Inst::StoreX(..) | Inst::VStore(..) => Off::Unset,
+                    _ => {
+                        let mut derived = false;
+                        for_uses(i, |v| derived |= t(&off, v));
+                        if derived { return None; }
+                        Off::Unset
+                    }
                 };
                 if from != Off::Unset {
                     i.defs(|d| {
@@ -1887,38 +2642,70 @@ pub fn sroa_post_inline(f: &mut Func) -> bool {
 /// fresh vreg, stored back on every edge that leaves the loop.
 ///
 /// Legality, as LLVM decides it:
-/// * the pointer is `noalias` and not captured: no pointer that is not based on it (derived from it
-///   by moves and address arithmetic, or returned by a call that was given one) reaches its pointee,
-///   and it is never stored as a value; so nothing in the loop but accesses through the parameter
-///   itself can touch the field;
+/// * the pointer is `noalias` and not captured before or in the loop (`isNotCapturedBeforeOrInLoop`):
+///   no pointer that is not based on it (derived from it by moves and address arithmetic, or returned
+///   by a call that was given one) reaches its pointee, and it is never stored as a value, in a block
+///   the loop's header can be reached from; so nothing in the loop but accesses through the parameter
+///   itself can touch the field. A block the header cannot be reached from runs after the loop's last
+///   iteration on its path, the write-backs on the loop's exits before it: a live split body's patched
+///   path (patched.rs: entered only by the fast half's exits, never back) gives the closure's pointers
+///   to its guards' slow calls, and counted, they kept every loop of the fast half in memory (an
+///   iterator fold's cursor and accumulator, 9% slower live than without the split). Such a loop is
+///   promoted for its carried fields only (below). RELAX_OPT=-promotereach: a capture anywhere in the
+///   function counts (A/B);
 /// * every access in the loop through a pointer based on the parameter is a plain load or store
 ///   through the parameter, and every one overlapping the field has its exact offset and type;
-/// * no call, atomic or fence in the loop for a stored field (a call may unwind with the memory
-///   stale; a store is not delayed past one), calls are fine for a field that is only loaded when
-///   none is given a based-on pointer, and for a stored field of a by-value argument's private copy
-///   (`Func::owned`) when the loop has no Invoke (LLVM's `isNotVisibleOnUnwind`);
+/// * no atomic or fence in the loop but relaxed loads (a live session's patch guard reads its
+///   flags so in every loop that took a patchable copy in) through pointers not based on the
+///   parameter: a relaxed load orders no other memory, and nothing it reads reaches the field;
+/// * calls are fine for a field that is only loaded when none is given a based-on pointer; a stored
+///   field is written back before every call in the loop (the call may unwind, and an unwind must
+///   find the memory current), which the call cannot read or write otherwise: it is given no
+///   based-on pointer and none is captured. A by-value argument's private copy (`Func::owned`) needs
+///   no write-back at a call when the loop has no Invoke (LLVM's `isNotVisibleOnUnwind`);
 /// * the field is dereferenceable in the preheader (`Func::deref`), so loading it there is safe
 ///   even if the loop runs no iteration; the write-back on a path that never stored writes the
 ///   value it loaded, which no one can observe through a unique pointer.
-/// Most fields promoted in one loop, and most exit write-back stores (exit targets x stored fields).
+/// Every noalias parameter of a loop is tried once (`&mut self` and a closure's `&mut`
+/// capture, both carried: `try_fold`'s cursor and accumulator); RELAX_OPT=-promoteone: the first
+/// promoted parameter ends the loop's turn (A/B).
+/// Most fields promoted in one loop, and most write-back stores (exit targets and calls in the
+/// loop, times stored fields), over all its parameters.
 const PROMOTE_MAX_FIELDS: usize = 4;
 const PROMOTE_MAX_WRITEBACKS: usize = 8;
+// Across all borrowed slots of a loop: stores before calls/on exit and loads after a borrow.
+const BORROW_SYNC_BUDGET: usize = 48;
 
 pub fn promote_loop_memory(f: &mut Func) -> bool {
-    if forward_only(f) || f.noalias.is_empty() {
+    if forward_only(f) || (f.noalias.is_empty() && f.slots.is_empty()) {
         return false;
     }
-    let mut changed = false;
-    let mut done: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut local_tried = Vec::new();
+    let mut borrow_sync = std::collections::HashMap::new();
+    // The native x86 JIT benefits from carrying these fields. On AArch64 the
+    // register copies on the loop's critical path cost more than the saved loads.
+    let mut changed = cfg!(target_arch = "x86_64") && !f.slots.is_empty() && promote_indexed_fields(f);
+    // The forwarding copies can split an AArch64 store pair into two stores
+    // and two FP moves on the hot path. Keep its paired loads/stores together.
+    if cfg!(target_arch = "x86_64") && share_indexed_slot_addresses(f) {
+        local_copy_prop(f);
+        forward_diamond_slots(f);
+        changed = true;
+    }
+    let one = relax_backend::stats::opt_env_off("-promoteone");
+    // per loop header: the parameters tried, and the fields and write-backs promoted so far
+    let mut done: std::collections::HashMap<u32, (Vec<VReg>, usize, usize)> = std::collections::HashMap::new();
     loop {
         let (preds, loops) = natural_loops(f);
+        let scan = (!loops.is_empty() && !f.slots.is_empty() && f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call(..))))).then(|| slot_scan(f));
         let mut progressed = false;
         for (h, body) in &loops {
-            if *h == 0 || done.contains(h) {
+            if *h == 0 || (one && done.contains_key(h)) {
                 continue;
             }
-            done.insert(*h);
-            if promote_in_loop(f, &preds, *h, body) {
+            let st = done.entry(*h).or_default();
+            if scan.as_ref().is_some_and(|sc| promote_borrowed_loop_slot(f, *h, body, &preds, sc, &mut local_tried, borrow_sync.entry(*h).or_default()))
+                || (!f.noalias.is_empty() && promote_in_loop(f, &preds, *h, body, st)) {
                 changed = true;
                 progressed = true;
                 break;
@@ -1931,7 +2718,371 @@ pub fn promote_loop_memory(f: &mut Func) -> bool {
     changed
 }
 
-fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> bool {
+/// A diamond can rebuild the same address for its store and both subsequent loads.
+/// Use the pointer computed alongside the index so private-slot forwarding can
+/// recognize the two paths. Only address arithmetic is shared.
+fn share_indexed_slot_addresses(f: &mut Func) -> bool {
+    if f.slots.is_empty() || !f.blocks.iter().any(|b| matches!(b.term, Term::Branch(..))
+        && b.insts.iter().any(|i| matches!(i, Inst::Store(..)))) {
+        return false;
+    }
+    let mut defs = vec![None; f.vregs.len()];
+    let mut seen = vec![false; f.vregs.len()];
+    for p in &f.params { seen[p.0 as usize] = true; }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (k, inst) in b.insts.iter().enumerate() {
+            for_defs(inst, |v| {
+                let v = v.0 as usize;
+                defs[v] = (!seen[v]).then_some((bi, k));
+                seen[v] = true;
+            });
+        }
+    }
+    let mut leaders = std::collections::HashMap::new();
+    let mut other = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (k, inst) in b.insts.iter().enumerate() {
+            let Inst::IBin(IOp::Add, ty, dst, a, z) = *inst else { continue };
+            if ty.bits != 64 || defs[dst.0 as usize].is_none() { continue; }
+            for (base, index) in [(a, z), (z, a)] {
+                let (Some((sb, sk)), Some((ib, ik))) = (defs[base.0 as usize], defs[index.0 as usize]) else { continue };
+                if sb != bi || sk >= k { continue; }
+                let Inst::SlotAddr(_, slot) = b.insts[sk] else { continue };
+                if ib == bi && ik < k {
+                    // Every execution that changes the index recomputes this pointer.
+                    leaders.entry((slot, index)).or_insert((bi, dst));
+                } else if ib != bi {
+                    other.push((bi, k, dst, (slot, index)));
+                }
+                break;
+            }
+        }
+    }
+    if leaders.is_empty() || other.is_empty() { return false; }
+    let (pre, post, _) = dom_numbers(&idoms(f));
+    let mut changed = false;
+    for (b, k, dst, key) in other {
+        if let Some(&(head, src)) = leaders.get(&key) {
+            if pre[b] != u32::MAX && pre[head] < pre[b] && post[b] <= post[head]
+                && (!f.nonnull.contains(&src) || f.nonnull.contains(&dst)) {
+                f.blocks[b].insts[k] = Inst::Mov(dst, src);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Promote fields addressed by an outer loop's bounded index into a private array.
+/// Slot taint alone is insufficient: a mutable register can hold an unrelated
+/// pointer on a different edge. Require a single definition of the actual base,
+/// and prove the entire access in bounds before speculating a preheader load.
+fn promote_indexed_fields(f: &mut Func) -> bool {
+    if !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IBinI(IOp::Shl, _, _, _, 1..=6))) { return false; }
+    let (preds, loops) = natural_loops(f);
+    if loops.is_empty() { return false; }
+    let nv = f.vregs.len();
+    let mut defs = vec![None; nv];
+    let mut seen = vec![false; nv];
+    for p in &f.params { seen[p.0 as usize] = true; }
+    for (b, block) in f.blocks.iter().enumerate() {
+        for (k, i) in block.insts.iter().enumerate() {
+            for_defs(i, |v| {
+                let v = v.0 as usize;
+                defs[v] = (!seen[v]).then_some((b, k));
+                seen[v] = true;
+            });
+        }
+    }
+    let def = |v: VReg| defs[v.0 as usize].map(|(b,k)| &f.blocks[b].insts[k]);
+    let slot = |v| match def(v)? { Inst::SlotAddr(_, s) => Some(*s), _ => None };
+    // At a copy of the outer counter, its unique incoming edge may have
+    // checked the old value. No definition between compare and copy is allowed.
+    let upper = |v: VReg| -> Option<u64> {
+        let (b,k) = defs[v.0 as usize]?;
+        match f.blocks[b].insts[k] {
+            Inst::Iconst(_, n) => Some(n as u64),
+            Inst::IBinI(IOp::And, ty, _, _, mask) if ty.bits == 64 => Some(mask as u64),
+            Inst::Mov(_, src) if b != 0 && preds[b].len() == 1 => {
+                let from = &f.blocks[preds[b][0] as usize];
+                let Term::Branch(c, yes, no) = from.term else { return None };
+                let Inst::ICmpI(cc, false, d, x, n) = *from.insts.last()? else { return None };
+                if yes == no || d != c || d == src || x != src { return None; }
+                let mut modified = false;
+                for i in &f.blocks[b].insts[..k] { for_defs(i, |d| modified |= d == src); }
+                if modified { return None; }
+                match (cc, yes as usize == b) {
+                    (Cond::Lt, true) | (Cond::Ge, false) => (n as u64).checked_sub(1),
+                    (Cond::Le, true) | (Cond::Gt, false) => Some(n as u64),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    let mut bases = vec![None; nv]; // (slot, largest byte offset, dynamic)
+    let mut has_indexed_base = false;
+    for (v, base) in bases.iter_mut().enumerate() {
+        let r = VReg(v as u32);
+        if let Some(s) = slot(r) { *base = Some((s, 0, false)); continue; }
+        let Some(Inst::IBin(IOp::Add, ty, _, a, b)) = def(r) else { continue };
+        if ty.bits != 64 { continue; }
+        for (p, i) in [(*a, *b), (*b, *a)] {
+            let Some(s) = slot(p) else { continue };
+            let Some(Inst::IBinI(IOp::Shl, ty, _, x, sh @ 1..=6)) = def(i) else { continue };
+            if ty.bits != 64 { continue; }
+            if let Some(max) = upper(*x).and_then(|hi| hi.checked_mul(1 << sh)) {
+                *base = Some((s, max, true));
+                has_indexed_base = true;
+            }
+        }
+    }
+    if !has_indexed_base { return false; }
+    let Some((_, private)) = crate::vectorize::private_slots(f) else { return false };
+    let (pre, post, _) = dom_numbers(&idoms(f));
+    let dominates = |b: usize, h: usize| pre[b] <= pre[h] && post[h] <= post[b];
+    let mut changed = false;
+    for (h, body) in &loops {
+        if *h == 0 || loops.iter().any(|(other, _)| h != other && body[*other as usize]) { continue; }
+        let blocks: Vec<_> = (0..body.len()).filter(|&b| body[b]).collect();
+        let outside: Vec<_> = f.blocks.iter().enumerate().filter(|(b, block)| !body.get(*b).copied().unwrap_or(false) && block.term.succs().any(|s| s == *h)).map(|(b, _)| b as u32).collect();
+        if outside.is_empty() || outside.iter().any(|&b| !matches!(f.blocks[b as usize].term, Term::Jump(_) | Term::Branch(..))) { continue; }
+        let mut accesses = Vec::new();
+        let mut exits = Vec::new();
+        let mut safe = true;
+        for &bi in &blocks {
+            let b = &f.blocks[bi];
+            if !matches!(b.term, Term::Jump(_) | Term::Branch(..)) { safe = false; break; }
+            for e in b.term.succs() {
+                if e as usize >= body.len() { safe = false; break; }
+                if !body[e as usize] && !exits.contains(&e) { exits.push(e); }
+            }
+            for i in &b.insts {
+                match *i {
+                    Inst::Load(m, _, p, off) | Inst::Store(m, p, off, _) => {
+                        let Some((s, max, _)) = bases[p.0 as usize] else { safe = false; break };
+                        let end = i64::from(off) + i64::from(mem_size(m));
+                        if off < 0 || max.checked_add(end as u64).is_none_or(|n| n > u64::from(f.slots[s as usize].size))
+                            || !private[s as usize] { safe = false; break; }
+                        let write = matches!(i, Inst::Store(..));
+                        if !accesses.contains(&(s, p, off, m, write)) {
+                            if accesses.len() >= PROMOTE_MAX_FIELDS * 4 { safe = false; break; }
+                            accesses.push((s, p, off, m, write));
+                        }
+                    }
+                    Inst::LoadX(..) | Inst::VLoad(..) | Inst::VLoadX(..) | Inst::VGather(..) | Inst::VTbl(..) |
+                    Inst::StorageDead(..) => { safe = false; break; }
+                    _ if is_mem_effect(i) => { safe = false; break; }
+                    _ => {}
+                }
+            }
+            if !safe { break; }
+        }
+        if !safe || exits.is_empty() { continue; }
+        let mut fields = Vec::new();
+        for &(s, p, off, m, write) in &accesses {
+            if !write || !accesses.contains(&(s, p, off, m, false)) { continue; }
+            let Some((_, _, true)) = bases[p.0 as usize] else { continue };
+            let (b,_) = defs[p.0 as usize].unwrap();
+            let end = i64::from(off) + i64::from(mem_size(m));
+            if body[b] || !dominates(b, *h as usize) { continue; }
+            if accesses.iter().any(|&(other, q, o, t, _)| other == s &&
+                (p != q || (off != o || m != t) && i64::from(o) < end && i64::from(off) < i64::from(o) + i64::from(mem_size(t)))) { continue; }
+            if fields.len() == PROMOTE_MAX_FIELDS || (fields.len() + 1) * exits.len() > PROMOTE_MAX_WRITEBACKS { break; }
+            let cls = match m { Mem::Int(..) => Cls::I, Mem::F32 => Cls::F32, Mem::F64 => Cls::F64 };
+            fields.push((p, off, m, f.vreg(cls)));
+        }
+        if fields.is_empty() { continue; }
+        let edge = |f: &mut Func, target, insts: Vec<Inst>| {
+            let pos = f.blocks[target as usize].term_pos;
+            let b = f.blocks.len() as u32;
+            f.blocks.push(Block { pos: vec![pos; insts.len()], insts, term: Term::Jump(target), term_pos: pos, count: -1.0 });
+            b
+        };
+        let init = edge(f, *h, fields.iter().map(|&(p, o, m, r)| Inst::Load(m, r, p, o)).collect());
+        for b in outside { retarget(&mut f.blocks[b as usize].term, *h, init); }
+        for &b in &blocks {
+            for i in &mut f.blocks[b].insts {
+                if let Inst::Store(m, p, o, _) | Inst::Load(m, _, p, o) = *i {
+                    if let Some(&(_, _, _, r)) = fields.iter().find(|x| (x.0, x.1, x.2) == (p, o, m)) {
+                        *i = match *i {
+                            Inst::Load(_, d, ..) => Inst::Mov(d, r),
+                            Inst::Store(Mem::Int(w, signed), _, _, v) if w < 8 =>
+                                Inst::Conv(Conv::IntToInt(IntTy { bits: w * 8, signed }), r, v),
+                            Inst::Store(_, _, _, v) => Inst::Mov(r, v),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+            }
+        }
+        for t in exits {
+            let out = edge(f, t, fields.iter().map(|&(p, o, m, r)| Inst::Store(m, p, o, r)).collect());
+            for &b in &blocks { retarget(&mut f.blocks[b].term, t, out); }
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Promote the scalar fields of a frame object borrowed by a conditional call. A private
+/// frame address needs no noalias parameter. SlotScan accounts for its other names; an
+/// opaque use or a capturing call that can reach the loop disqualifies the whole object.
+fn promote_borrowed_loop_slot(f: &mut Func, h: u32, body: &[bool], preds: &[Vec<u32>], scan: &SlotScan, tried: &mut Vec<(u32, usize)>, sync_used: &mut usize) -> bool {
+    let inside = |b: u32| body[b as usize];
+    for (slot, calls) in scan.call_args.iter().enumerate() {
+        if calls.is_empty() || scan.esc_other[slot] || tried.contains(&(h, slot))
+            || !calls.iter().any(|&(b, _, _)| body[b]) { continue; }
+        tried.push((h, slot));
+        let mut reaches = vec![false; body.len()];
+        let mut work = vec![h];
+        while let Some(b) = work.pop() {
+            if !std::mem::replace(&mut reaches[b as usize], true) { work.extend(&preds[b as usize]); }
+        }
+        if calls.iter().any(|&(b, i, k)| {
+            let Inst::Call(c, _, _) = &f.blocks[b].insts[i] else { unreachable!() };
+            reaches[b] && !f.nocapture.iter().any(|x| x.0 == *c && x.1 == k && !x.2)
+                && !sroa_nocapture(c, k as usize)
+        }) { continue; }
+
+        // Require an actual loop back edge reachable without a borrow. A borrow on every
+        // iteration would only exchange the original loads and stores for synchronization.
+        let mut borrows = vec![false; body.len()];
+        for &(b, _, _) in calls { borrows[b] = true; }
+        let mut seen = vec![false; body.len()];
+        let mut work = vec![h];
+        let mut bypass = false;
+        while let Some(b) = work.pop() {
+            if borrows[b as usize] || std::mem::replace(&mut seen[b as usize], true) { continue; }
+            for s in f.blocks[b as usize].term.succs().filter(|&s| inside(s)) {
+                if s == h { bypass = true; } else { work.push(s); }
+            }
+        }
+        if !bypass { continue; }
+
+        let belongs = |r: VReg| scan.vs[r.0 as usize].0 == slot as u32;
+        let cell = |base: VReg, off: i32| -> Option<i32> {
+            if !belongs(base) { return None; }
+            i32::try_from(scan.vs[base.0 as usize].1.checked_add(i64::from(off))?).ok()
+        };
+        // (offset, type, read, written). Reject type punning, overlapping accesses, and
+        // any indexed/vector/bulk access through the frame address inside this loop.
+        let mut fields: Vec<(i32, Mem, bool, bool)> = Vec::new();
+        let mut flush_sites = 0;
+        let mut reload_sites = 0;
+        let mut exit_targets = std::collections::HashSet::new();
+        let mut hot_write = false;
+        let mut safe = !f.blocks.iter().flat_map(|b| &b.insts).any(|i|
+            matches!(i, Inst::IBinI(IOp::Add, it, _, base, _) if it.bits != 64 && belongs(*base)));
+        for (bi, b) in f.blocks.iter().enumerate().filter(|(bi, _)| body[*bi]) {
+            if matches!(b.term, Term::Invoke(_, u) if inside(u))
+                || !matches!(b.term, Term::Jump(_) | Term::Branch(..) | Term::Invoke(..)) { safe = false; break; }
+            let invoke = matches!(b.term, Term::Invoke(..));
+            if !invoke { exit_targets.extend(b.term.succs().filter(|&t| !inside(t))); }
+            for (ii, i) in b.insts.iter().enumerate() {
+                let invoking = invoke && ii + 1 == b.insts.len();
+                let borrow = matches!(i, Inst::Call(_, args, _) if args.iter().any(|&v| belongs(v)));
+                flush_sites += usize::from(borrow || invoking);
+                reload_sites += usize::from(borrow && (!invoking || matches!(b.term, Term::Invoke(n, _) if inside(n))));
+
+                match *i {
+                    Inst::Load(m, _, base, off) | Inst::Store(m, base, off, _) if belongs(base) => {
+                        let Some(off) = cell(base, off) else { safe = false; break };
+                        let end = i64::from(off) + i64::from(mem_size(m));
+                        if off < 0 || end > i64::from(f.slots[slot].size) { safe = false; break; }
+                        let load = matches!(i, Inst::Load(..));
+                        hot_write |= !load && seen[bi];
+                        if let Some(x) = fields.iter_mut().find(|x| x.0 == off && x.1 == m) {
+                            x.2 |= load;
+                            x.3 |= !load;
+                        } else {
+                            if fields.iter().any(|x| i64::from(x.0) < end && i64::from(off) < i64::from(x.0) + i64::from(mem_size(x.1))) {
+                                safe = false; break;
+                            }
+                            fields.push((off, m, load, !load));
+                        }
+                    }
+                    Inst::Mov(..) | Inst::SlotAddr(..) | Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, ..) | Inst::Call(..) => {}
+                    _ => for_uses(i, |v| safe &= !belongs(v)),
+                }
+            }
+            if !safe { break; }
+        }
+        if !safe || !hot_write || !fields.iter().any(|x| x.2 && x.3) || fields.len() > PROMOTE_MAX_FIELDS { continue; }
+        fields.retain(|x| x.2);
+        let outside: Vec<_> = preds[h as usize].iter().filter(|&&b| !inside(b)).copied().collect();
+        if outside.is_empty() { continue; }
+        let written = fields.iter().filter(|x| x.3).count();
+        let sync = written * (flush_sites + exit_targets.len()) + fields.len() * reload_sites;
+        if sync > BORROW_SYNC_BUDGET - *sync_used { continue; }
+        *sync_used += sync;
+        let base = f.vreg(Cls::I);
+        let cells: Vec<_> = fields.iter().map(|&(off, m, _, written)| {
+            let cls = match m { Mem::Int(..) => Cls::I, Mem::F32 => Cls::F32, Mem::F64 => Cls::F64 };
+            (off, m, f.vreg(cls), written)
+        }).collect();
+        let reload = || cells.iter().map(|&(off, m, r, _)| Inst::Load(m, r, base, off));
+        let flush = || cells.iter().filter(|c| c.3).map(|&(off, m, r, _)| Inst::Store(m, base, off, r));
+        let edge = |f: &mut Func, target: u32, insts: Vec<Inst>, pos| {
+            let b = f.blocks.len() as u32;
+            f.blocks.push(Block { pos: vec![pos; insts.len()], insts, term: Term::Jump(target), term_pos: pos, count: -1.0 });
+            b
+        };
+        let init = std::iter::once(Inst::SlotAddr(base, slot as u32)).chain(reload()).collect();
+        let pre = edge(f, h, init, f.blocks[h as usize].term_pos);
+        for b in outside { retarget(&mut f.blocks[b as usize].term, h, pre); }
+        let mut exits = Vec::new();
+        for bi in 0..body.len() {
+            if !body[bi] { continue; }
+            let b = &mut f.blocks[bi];
+            let invoke = matches!(b.term, Term::Invoke(..));
+            let len = b.insts.len();
+            let mut invoke_borrows = false;
+            for (ix, (mut i, pos)) in std::mem::take(&mut b.insts).into_iter().zip(std::mem::take(&mut b.pos)).enumerate() {
+                let borrow = matches!(&i, Inst::Call(_, a, _) if a.iter().any(|&r| belongs(r)));
+                let invokes = invoke && ix + 1 == len;
+                if borrow || invokes {
+                    for st in flush() { b.insts.push(st); b.pos.push(pos); }
+                }
+                if let Inst::Load(m, _, ptr, off) | Inst::Store(m, ptr, off, _) = i {
+                    if let Some(c) = cell(ptr, off).and_then(|off| cells.iter().find(|c| c.0 == off && c.1 == m)) {
+                        i = match i {
+                            Inst::Load(_, d, ..) => Inst::Mov(d, c.2),
+                            Inst::Store(Mem::Int(w, signed), _, _, s) if w < 8 => Inst::Conv(Conv::IntToInt(IntTy { bits: w * 8, signed }), c.2, s),
+                            Inst::Store(_, _, _, s) => Inst::Mov(c.2, s),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+                b.insts.push(i); b.pos.push(pos);
+                if borrow && !invokes { for ld in reload() { b.insts.push(ld); b.pos.push(pos); } }
+                invoke_borrows |= invokes && borrow;
+            }
+            let pos = b.term_pos;
+            if let Term::Invoke(normal, _) = b.term {
+                // The unwind pad sees the callee's final memory (including partial writes).
+                // The normal edge reloads only when it returns to the promoted region.
+                if invoke_borrows && inside(normal) {
+                    let x = edge(f, normal, reload().collect(), pos);
+                    if let Term::Invoke(n, _) = &mut f.blocks[bi].term { *n = x; }
+                }
+                continue;
+            }
+            for t in f.blocks[bi].term.succs().collect::<Vec<_>>() {
+                if inside(t) { continue; }
+                let x = match exits.iter().find(|(target, _)| *target == t) {
+                    Some(&(_, x)) => x,
+                    None => { let x = edge(f, t, flush().collect(), pos); exits.push((t, x)); x }
+                };
+                retarget(&mut f.blocks[bi].term, t, x);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool], (tried, n_fields, n_writebacks): &mut (Vec<VReg>, usize, usize)) -> bool {
     let n = f.blocks.len();
     let nv = f.vregs.len();
     // vregs with one definition, the parameters among them
@@ -1946,7 +3097,7 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
     }
     // anything in the loop that stops every promotion, and what stops only stored fields
     let mut atomic_or_fence = false;
-    let mut has_call = false;
+    let mut calls = 0usize;
     let mut has_invoke = false;
     for bi in 0..n {
         if !body[bi] {
@@ -1955,8 +3106,10 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
         has_invoke |= matches!(f.blocks[bi].term, Term::Invoke(..));
         for i in &f.blocks[bi].insts {
             match i {
+                // RELAX_OPT=-promoterelaxed: any atomic stops the promotion (bisection)
+                Inst::AtomicLoad(_, AtomOrd::Relaxed, ..) if !relax_backend::stats::opt_env_off("-promoterelaxed") => {}
                 Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::Fence(..) | Inst::FpEnv(..) => atomic_or_fence = true,
-                Inst::Call(..) => has_call = true,
+                Inst::Call(..) => calls += 1,
                 _ => {}
             }
         }
@@ -1964,14 +3117,30 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
     if atomic_or_fence {
         return false;
     }
+    // the blocks the header can be reached from: the loop, and what may run before an iteration of it
+    let every = relax_backend::stats::opt_env_off("-promotereach");
+    let mut before = vec![every; n];
+    before[h as usize] = true;
+    let mut work = if every { Vec::new() } else { vec![h] };
+    while let Some(x) = work.pop() {
+        for &q in &preds[x as usize] {
+            if !std::mem::replace(&mut before[q as usize], true) {
+                work.push(q);
+            }
+        }
+    }
     let mut did = false;
     for pi in 0..f.noalias.len() {
         let p = f.noalias[pi];
+        if tried.contains(&p) {
+            continue;
+        }
+        tried.push(p);
         // defined once, as a parameter
         if ndef[p.0 as usize] != 1 || !f.params.contains(&p) {
             continue;
         }
-        // MAKEPAD_RUN_OPT=-owned: by-value argument copies as any noalias param (bisection)
+        // RELAX_OPT=-owned: by-value argument copies as any noalias param (bisection)
         let owned = f.owned.contains(&p) && !relax_backend::stats::opt_env_off("-owned");
         // the vregs based on p: moves and arithmetic on one, and call results when a based-on
         // pointer went into the call
@@ -1998,25 +3167,32 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
                 }
             }
         }
-        // captured: stored as a value, or given to a call that may keep or return it
-        let mut captured = false;
-        for b in &f.blocks {
+        // captured (stored as a value, or given to a call that may keep or return it) before or in
+        // the loop: no promotion; only after it (`late`): carried fields only, below
+        let (mut captured, mut late) = (false, false);
+        for (b, &bf) in f.blocks.iter().zip(&before) {
+            let mut c = false;
             for i in &b.insts {
                 match i {
-                    Inst::Store(_, _, _, src) | Inst::StoreX(_, _, _, _, _, src) | Inst::VStore(_, _, src) | Inst::AtomicStore(_, _, _, src) => captured |= based[src.0 as usize],
-                    Inst::AtomicRmw(_, _, _, _, _, src) => captured |= based[src.0 as usize],
-                    Inst::AtomicCas(_, _, _, _, _, e, nw) => captured |= based[e.0 as usize] || based[nw.0 as usize],
-                    Inst::Call(c, args, _) => {
-                        captured |= args.iter().enumerate().any(|(k, a)| based[a.0 as usize] && !sroa_nocapture(c, k));
-                        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = c {
-                            captured |= based[v.0 as usize];
+                    Inst::Store(_, _, _, src) | Inst::StoreX(_, _, _, _, _, src) | Inst::VStore(_, _, src) | Inst::AtomicStore(_, _, _, src) => c |= based[src.0 as usize],
+                    Inst::AtomicRmw(_, _, _, _, _, src) => c |= based[src.0 as usize],
+                    Inst::AtomicCas(_, _, _, _, _, e, nw) => c |= based[e.0 as usize] || based[nw.0 as usize],
+                    Inst::Call(cl, args, _) => {
+                        c |= args.iter().enumerate().any(|(k, a)| based[a.0 as usize] && !sroa_nocapture(cl, k));
+                        if let Callee::Indirect(v) | Callee::CIndirect(v, _) = cl {
+                            c |= based[v.0 as usize];
                         }
                     }
                     _ => {}
                 }
             }
             if let Term::Ret(vs) = &b.term {
-                captured |= vs.iter().any(|v| based[v.0 as usize]);
+                c |= vs.iter().any(|v| based[v.0 as usize]);
+            }
+            if bf {
+                captured |= c;
+            } else {
+                late |= c;
             }
         }
         if captured {
@@ -2050,8 +3226,9 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
                         }
                     }
                     Inst::Call(_, args, _) => bad |= args.iter().any(|a| based[a.0 as usize]),
-                    // any other dereference of a based-on pointer
-                    Inst::Load(_, _, base, _) | Inst::Store(_, base, _, _) | Inst::VLoad(_, base, _) | Inst::VStore(base, _, _) | Inst::VGather(_, base, _) | Inst::VTbl(_, base, _, _) => bad |= based[base.0 as usize],
+                    // any other dereference of a based-on pointer (a relaxed atomic load of the
+                    // field too: it is a read the register would not answer)
+                    Inst::Load(_, _, base, _) | Inst::Store(_, base, _, _) | Inst::VLoad(_, base, _) | Inst::VStore(base, _, _) | Inst::VGather(_, base, _) | Inst::VTbl(_, base, _, _) | Inst::AtomicLoad(_, _, _, base) => bad |= based[base.0 as usize],
                     Inst::Copy(d, s, _) => bad |= based[d.0 as usize] || based[s.0 as usize],
                     _ => {}
                 }
@@ -2065,10 +3242,7 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
         let mut take: Vec<(i32, Mem, bool, bool, u32)> = Vec::new();
         for x in &fields {
             let clash = fields.iter().any(|y| !(y.0 == x.0 && y.1 == x.1) && y.0 < x.0 + size(x.1) && x.0 < y.0 + size(y.1));
-            // a stored field stays stale in memory over a call: fine for the private copy of a
-            // by-value argument (Func::owned) when every call is plain -- an unwind leaves this
-            // function at once and nobody reads the copy after (an Invoke's cleanup might)
-            if clash || (x.3 && has_call && !(owned && !has_invoke)) {
+            if clash {
                 continue;
             }
             // dereferenceable in the preheader
@@ -2082,15 +3256,18 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
         // Load-only fields alone are LLVM LICM's invariant-load hoisting: a Vec's pointer and length
         // read through `&mut self` in a loop that writes only through the heap pointer (vorbis
         // `self.spectra[i] *= self.curves[i]` reloaded both headers every iteration).
-        // MAKEPAD_RUN_OPT=-promoteld: carried fields only.
-        if !take.iter().any(|x| x.2 && x.3) && (relax_backend::stats::opt_env_off("-promoteld") || !take.iter().any(|x| x.2)) {
+        // RELAX_OPT=-promoteld: carried fields only. So for a parameter captured after the loop
+        // (`late`): an invariant load is on no iteration's chain, and its register held over the loop
+        // cost more where the loop was short of them (a recursive layout pass's child loop: its
+        // vector's pointer and length hoisted, the loop's other values spilled, 5% slower).
+        if !take.iter().any(|x| x.2 && x.3) && (late || relax_backend::stats::opt_env_off("-promoteld") || !take.iter().any(|x| x.2)) {
             continue;
         }
         take.retain(|x| x.2);
         // the busiest few fields only (every promoted field is a register held across
         // the loop), and stored fields only when the write-backs on the loop's exits stay few
         take.sort_by(|a, b| b.4.cmp(&a.4));
-        take.truncate(PROMOTE_MAX_FIELDS);
+        take.truncate(PROMOTE_MAX_FIELDS.saturating_sub(*n_fields));
         let mut exit_targets: Vec<u32> = Vec::new();
         for bi in 0..n {
             if body[bi] {
@@ -2131,11 +3308,17 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
             };
             exit_targets.retain(|&t| !quiet_dead_end(t));
         }
+        // a stored field is written back before each call in the loop (an unwind finds it current);
+        // the private copy of a by-value argument (Func::owned) needs none when every call is plain:
+        // an unwind leaves this function at once and nobody reads the copy after (an Invoke's
+        // cleanup might)
+        let call_writebacks = if owned && !has_invoke { 0 } else { calls };
         let mut stored_n = 0;
+        let wb_before = *n_writebacks;
         take.retain(|x| {
             if x.3 {
                 stored_n += 1;
-                exit_targets.len() * stored_n <= PROMOTE_MAX_WRITEBACKS
+                wb_before + (exit_targets.len() + call_writebacks) * stored_n <= PROMOTE_MAX_WRITEBACKS
             } else {
                 true
             }
@@ -2143,6 +3326,7 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
         if take.is_empty() {
             continue;
         }
+        let writebacks = (exit_targets.len() + call_writebacks) * take.iter().filter(|x| x.3).count();
         // a preheader: all edges into the header from outside the loop go through one jump block
         let outside: Vec<u32> = preds[h as usize].iter().copied().filter(|q| !body[*q as usize]).collect();
         if outside.is_empty() {
@@ -2187,8 +3371,28 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
             }
         }
         // write-back of the stored fields on every edge out of the loop: one block per distinct
-        // target (LoopSimplify's dedicated exits), the loop's edges to it redirected
+        // target (LoopSimplify's dedicated exits), the loop's edges to it redirected; and before
+        // every call in the loop
         let stored: Vec<usize> = (0..take.len()).filter(|t| take[*t].3).collect();
+        if !stored.is_empty() && call_writebacks > 0 {
+            for bi in 0..n {
+                if !body[bi] || !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(..))) {
+                    continue;
+                }
+                let blk = &mut f.blocks[bi];
+                let (insts, pos) = (std::mem::take(&mut blk.insts), std::mem::take(&mut blk.pos));
+                for (i, at) in insts.into_iter().zip(pos) {
+                    if matches!(i, Inst::Call(..)) {
+                        for &k in &stored {
+                            blk.insts.push(Inst::Store(take[k].1, p, take[k].0, regs[k]));
+                            blk.pos.push(at);
+                        }
+                    }
+                    blk.insts.push(i);
+                    blk.pos.push(at);
+                }
+            }
+        }
         if !stored.is_empty() {
             for &t in &exit_targets {
                 let x = f.blocks.len() as u32;
@@ -2204,7 +3408,10 @@ fn promote_in_loop(f: &mut Func, preds: &[Vec<u32>], h: u32, body: &[bool]) -> b
             }
         }
         did = true;
-        // the loop's structure changed (new blocks): the caller recomputes before the next field
+        *n_fields += take.len();
+        *n_writebacks += writebacks;
+        // the loop's structure changed (new blocks): the caller recomputes before the next
+        // parameter
         break;
     }
     did
@@ -2501,9 +3708,9 @@ pub fn forward_slot_copies(f: &mut Func) -> bool {
         for (bi, blk) in f.blocks.iter().enumerate() {
             for (ii, i) in blk.insts.iter().enumerate() {
                 let (r, w) = match i {
-                    Inst::Store(_, base, ..) | Inst::VStore(base, ..) | Inst::StoreX(_, base, ..) => (NONE, sl(*base)),
+                    Inst::Store(_, base, ..) | Inst::VStore(base, ..) | Inst::StoreX(_, base, ..) | Inst::VStoreX(base, ..) => (NONE, sl(*base)),
                     Inst::Copy(d, s2, _) => (sl(*s2), sl(*d)),
-                    Inst::Load(_, _, base, _) | Inst::VLoad(_, base, _) | Inst::LoadX(_, _, base, ..) => (sl(*base), NONE),
+                    Inst::Load(_, _, base, _) | Inst::VLoad(_, base, _) | Inst::LoadX(_, _, base, ..) | Inst::VLoadX(_, base, ..) => (sl(*base), NONE),
                     _ => continue,
                 };
                 if r != NONE {
@@ -2522,7 +3729,7 @@ pub fn forward_slot_copies(f: &mut Func) -> bool {
         // one candidate per source slot per round (a copy of A into B and C both forwarded
         // keeps the analysis of A's writes simple)
         let mut used = vec![false; ns];
-        let mut repl: Vec<(u32, u32, usize, usize, Option<u32>)> = Vec::new();
+        let mut repl = Vec::new();
         let nb = f.blocks.len();
         let mut seen = vec![0u32; nb];
         let mut stamp = 0u32;
@@ -2537,7 +3744,8 @@ pub fn forward_slot_copies(f: &mut Func) -> bool {
             if (esc[a as usize] && ret_call[a as usize].is_none()) || used[a as usize] || used[b] {
                 continue;
             }
-            let Inst::Copy(_, _, n) = f.blocks[cb].insts[ci] else { unreachable!() };
+            let Inst::Copy(_, src, n) = f.blocks[cb].insts[ci] else { unreachable!() };
+            let src_off = vs[src.0 as usize].1;
             let partial = writes[b] != 1;
             // runtime-offset reads have no constant extent: no partial forwarding with them
             if partial && dynr[b].is_some() {
@@ -2626,15 +3834,15 @@ pub fn forward_slot_copies(f: &mut Func) -> bool {
             if ok {
                 used[a as usize] = true;
                 used[b] = true;
-                repl.push((b as u32, a, cb, ci, partial.then_some(n)));
+                repl.push((b as u32, a, cb, ci, partial.then_some(n), src_off));
             }
         }
         if repl.is_empty() {
             break;
         }
-        let mut to = vec![(NONE, None); ns];
-        for &(b, a, _, _, prefix) in &repl {
-            to[b as usize] = (a, prefix);
+        let mut to = vec![(NONE, None, 0); ns];
+        for &(b, a, _, _, prefix, off) in &repl {
+            to[b as usize] = (a, prefix, off);
         }
         let mut dels: Vec<(usize, usize)> = repl.iter().map(|r| (r.2, r.3)).collect();
         dels.sort_unstable_by(|x, y| y.cmp(x));
@@ -2647,7 +3855,7 @@ pub fn forward_slot_copies(f: &mut Func) -> bool {
         for blk in f.blocks.iter_mut() {
             for i in blk.insts.iter_mut() {
                 if let Inst::SlotAddr(_, s) = i {
-                    if let (a, None) = to[*s as usize] {
+                    if let (a, None, 0) = to[*s as usize] {
                         if a != NONE {
                             *s = a;
                         }
@@ -2655,15 +3863,37 @@ pub fn forward_slot_copies(f: &mut Func) -> bool {
                 }
             }
         }
-        f.dbg_map_slots(&|s| match to.get(s as usize) {
-            Some(&(a, None)) if a != NONE => Some(a),
-            _ => Some(s),
-        });
-        if repl.iter().any(|r| r.4.is_some()) {
+        for d in &mut f.dbg {
+            if let DbgLoc::Slot(slot, off) = &mut d.loc {
+                if let Some(&(a, None, src_off)) = to.get(*slot as usize) {
+                    if a != NONE {
+                        if let Ok(sum) = i32::try_from(i64::from(*off) + src_off) {
+                            *slot = a;
+                            *off = sum;
+                        } else {
+                            *slot = NONE;
+                        }
+                    }
+                }
+            }
+        }
+        if repl.iter().any(|r| r.4.is_some() || r.5 != 0) {
             for bi in 0..nb {
                 let insts = std::mem::take(&mut f.blocks[bi].insts);
                 let pos = std::mem::take(&mut f.blocks[bi].pos);
                 for (ii, mut i) in insts.into_iter().enumerate() {
+                    // Rebase the root once. All derived addresses, including indexed reads,
+                    // then carry the payload offset without changing their own displacement.
+                    if let Inst::SlotAddr(d, b) = i {
+                        if let (a, None, src_off) = to[b as usize] {
+                            if src_off != 0 {
+                                let root = f.vreg(Cls::I);
+                                f.blocks[bi].insts.push(Inst::SlotAddr(root, a));
+                                if let Some(&p) = pos.get(ii) { f.blocks[bi].pos.push(p); }
+                                i = Inst::IBinI(IOp::Add, U64, d, root, src_off);
+                            }
+                        }
+                    }
                     let range = extent(&i, false);
                     let base = match &mut i {
                         Inst::Load(_, _, base, _) | Inst::VLoad(_, base, _) | Inst::Copy(_, base, _) => Some(base),
@@ -2672,12 +3902,13 @@ pub fn forward_slot_copies(f: &mut Func) -> bool {
                     if let Some(base) = base {
                         let (s, off) = vs[base.0 as usize];
                         if s != NONE {
-                            if let (a, Some(n)) = to[s as usize] {
+                            if let (a, Some(n), src_off) = to[s as usize] {
                                 if range.is_some_and(|(start, end)| start >= 0 && end <= n as i64) {
                                     let t = f.vreg(Cls::I);
                                     f.blocks[bi].insts.push(Inst::SlotAddr(t, a));
                                     if let Some(&p) = pos.get(ii) { f.blocks[bi].pos.push(p); }
                                     *base = t;
+                                    let off = src_off.wrapping_add(off);
                                     if off != 0 {
                                         let t2 = f.vreg(Cls::I);
                                         f.blocks[bi].insts.push(Inst::IBinI(IOp::Add, U64, t2, t, off));
@@ -3103,6 +4334,12 @@ pub fn forward_slot_loads(f: &mut Func) -> bool {
     let may_write = |i: &Inst, a: &At, k: i64| -> bool {
         let tgt = |b: VReg, off: i64, n: i64| -> bool {
             let (s, o) = vs[b.0 as usize];
+            if s != NONE && s == a.slot {
+                // the same slot at known offsets: the bytes decide, escaped or not (an array
+                // also read at a runtime index: its element stores, then the reads of
+                // elements 0 and 1, each behind the stores of the others)
+                return o + off < a.soff + k && a.soff < o + off + n;
+            }
             if a.slot != NONE && !esc[a.slot as usize] {
                 // a non-escaping slot: only its own address writes it
                 return s == a.slot && o + off < a.soff + k && a.soff < o + off + n;
@@ -3117,7 +4354,8 @@ pub fn forward_slot_loads(f: &mut Func) -> bool {
             Inst::Store(m, b, off, _) => tgt(*b, *off as i64, mem_size(*m) as i64),
             Inst::VStore(b, off, _) => tgt(*b, *off as i64, 16),
             Inst::Copy(d, _, n) => tgt(*d, 0, *n as i64),
-            Inst::StoreX(_, b, ..) => tgt(*b, 0, i64::MAX / 4) || vs[b.0 as usize].0 == NONE,
+            // (a runtime index may reach below its base too)
+            Inst::StoreX(_, b, ..) => tgt(*b, i64::MIN / 4, i64::MAX / 2) || vs[b.0 as usize].0 == NONE,
             _ if is_mem_effect(i) => !(a.slot != NONE && !esc[a.slot as usize]),
             _ => false,
         }
@@ -3551,7 +4789,7 @@ pub fn forward_slot_dests(f: &mut Func) -> bool {
 /// Stack slot sharing ("stack coloring"), as the backends lay out the frame (`slot_layout`):
 /// slots whose lifetimes cannot overlap share storage. Lowering gives every temporary, call
 /// result buffer and by-value argument copy a slot of its own, and inlining gives each inlined
-/// body its own slots, so without sharing a frame is the sum of them all (Scope's recursive
+/// body its own slots, so without sharing a frame is the sum of them all (a large app's recursive
 /// type parser: 8 KB per parse_type frame, rustc 0.5 KB; Amp: 0.9 MB O3 frames on 2 MB kernel
 /// worker stacks; rustc's stack colouring overlaps them). A slot's lifetime is approximated by
 /// the blocks between its accesses: live where some access can reach and some access can be
@@ -4033,7 +5271,7 @@ pub fn compact_slots(f: &mut Func) -> u64 {
 /// u32::MAX - 1 several), through moves, address arithmetic (any index), selects and call
 /// results of calls taking it; `esc[s]`: s's address is stored to memory, returned, a
 /// parameter, or mixed with another slot's. None when the fixpoint does not settle.
-fn slot_derivation(f: &Func) -> Option<(Vec<u32>, Vec<bool>)> {
+pub(crate) fn slot_derivation(f: &Func) -> Option<(Vec<u32>, Vec<bool>)> {
     const NONE: u32 = u32::MAX;
     const MULTI: u32 = u32::MAX - 1;
     let ns = f.slots.len();
@@ -4328,6 +5566,267 @@ pub fn sink_loads_to_successor(f: &mut Func) -> bool {
         }
     }
     changed
+}
+
+/// The entry test of a rotated loop over a slice, `begin == begin + (end - start) * 4` (a
+/// cell's items `&items[at[c] as usize..at[c + 1] as usize]`, the iterator's cursor against its
+/// end), compares the two indices instead: `end == start`. The difference of two values of at
+/// most 32 bits never wraps to zero when scaled, so the pointers are equal exactly when the
+/// indices are. The pointer arithmetic, then read only on the non-empty edge, moves onto it (a
+/// block of its own in front of the loop): rustc builds the slice pointers only for a non-empty
+/// cell. Runs after rotate_loops (the guard is the old header, entered from one block).
+/// RELAX_OPT=-emptytest. Returns whether anything changed.
+pub fn fold_empty_tests(options: &relax_session::Options, f: &mut Func) -> bool {
+    if opt_off(options, "-emptytest") {
+        return false;
+    }
+    let nv = f.vregs.len();
+    let mut ndef = vec![0u32; nv];
+    for p in &f.params {
+        ndef[p.0 as usize] += 1;
+    }
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_defs(i, |d| ndef[d.0 as usize] += 1);
+        }
+    }
+    let mut def1: std::collections::HashMap<u32, Inst> = std::collections::HashMap::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            for_defs(i, |d| {
+                if ndef[d.0 as usize] == 1 {
+                    def1.insert(d.0, i.clone());
+                }
+            });
+        }
+    }
+    let mut npred = vec![0u32; f.blocks.len()];
+    let mut pred1 = vec![u32::MAX; f.blocks.len()];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for s in b.term.succs() {
+            npred[s as usize] += 1;
+            pred1[s as usize] = bi as u32;
+        }
+    }
+    let mut changed = false;
+    let mut added = false;
+    let nb0 = f.blocks.len();
+    for g in 0..nb0 {
+        let Term::Branch(cv, t, e) = f.blocks[g].term else { continue };
+        if t == e {
+            continue;
+        }
+        let Some(ci) = f.blocks[g].insts.iter().rposition(|i| {
+            let mut d = false;
+            for_defs(i, |x| d |= x == cv);
+            d
+        }) else {
+            continue;
+        };
+        let Inst::ICmp(cond @ (Cond::Eq | Cond::Ne), _, _, x, y) = f.blocks[g].insts[ci] else { continue };
+        // the entry block: the guard's one predecessor, jumping to it
+        let p = pred1[g];
+        let chain_p = npred[g] == 1 && p != u32::MAX && p as usize != g && matches!(f.blocks[p as usize].term, Term::Jump(_));
+        // a value's single-definition source at the compare, through moves in the guard and
+        // the entry block
+        let resolve = |v: VReg| -> Option<VReg> {
+            let (mut v, mut blk, mut at) = (v, g, ci);
+            for _ in 0..64 {
+                let mut found = None;
+                for j in (0..at).rev() {
+                    let mut d = false;
+                    for_defs(&f.blocks[blk].insts[j], |x| d |= x == v);
+                    if d {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                match found {
+                    Some(j) => match f.blocks[blk].insts[j] {
+                        Inst::Mov(_, w) => {
+                            v = w;
+                            at = j;
+                        }
+                        _ => return (ndef[v.0 as usize] == 1).then_some(v),
+                    },
+                    None if blk == g && chain_p => {
+                        blk = p as usize;
+                        at = f.blocks[blk].insts.len();
+                    }
+                    None => return (ndef[v.0 as usize] == 1).then_some(v),
+                }
+            }
+            None
+        };
+        let (Some(xr), Some(yr)) = (resolve(x), resolve(y)) else { continue };
+        // one side is the other plus a difference
+        let diff = |a: VReg, b: VReg| -> Option<VReg> {
+            match def1.get(&b.0) {
+                Some(&Inst::IBin(IOp::Add, it, _, l, r)) if it.bits == 64 => {
+                    if l == a {
+                        Some(r)
+                    } else if r == a {
+                        Some(l)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some(dv) = diff(xr, yr).or_else(|| diff(yr, xr)) else { continue };
+        // bits a value is zero-extended from (64: unknown)
+        let zext = |v: VReg| -> u32 {
+            match def1.get(&v.0) {
+                Some(&Inst::Load(Mem::Int(n, false), ..)) | Some(&Inst::LoadX(Mem::Int(n, false), ..)) => n as u32 * 8,
+                Some(&Inst::Conv(Conv::IntToInt(IntTy { bits, signed: false }), ..)) => bits as u32,
+                Some(&Inst::IBinI(IOp::And, _, _, _, k)) if k >= 0 => 64 - (k as u64).leading_zeros(),
+                Some(&Inst::Iconst(_, k)) if k >= 0 => 64 - (k as u64).leading_zeros(),
+                _ => 64,
+            }
+        };
+        // the difference unscaled: `d << s` is zero exactly when d is, for d of at most 33 bits
+        // signed (a difference of two 32-bit values) and s <= 31
+        let (mut lhs, mut rhs) = (dv, None);
+        if let Some(&Inst::IBinI(IOp::Shl, IntTy { bits: 64, .. }, _, d, s)) = def1.get(&dv.0) {
+            let small = match def1.get(&d.0) {
+                Some(&Inst::IBin(IOp::Sub, _, _, a, b)) => zext(a).max(zext(b)) + 1,
+                _ => zext(d),
+            };
+            if (1..=31).contains(&s) && small + s as u32 <= 64 {
+                lhs = d;
+            }
+        }
+        // (a narrower difference is zero for other indices too; an index defined again after the
+        // subtraction no longer is the one subtracted)
+        if let Some(&Inst::IBin(IOp::Sub, IntTy { bits: 64, .. }, _, a, b)) = def1.get(&lhs.0) {
+            if ndef[a.0 as usize] == 1 && ndef[b.0 as usize] == 1 {
+                lhs = a;
+                rhs = Some(b);
+            }
+        }
+        if lhs == dv && rhs.is_none() {
+            // nothing gained over the pointers
+            continue;
+        }
+        f.blocks[g].insts[ci] = match rhs {
+            Some(b) => Inst::ICmp(cond, false, cv, lhs, b),
+            None => Inst::ICmpI(cond, false, cv, lhs, 0),
+        };
+        changed = true;
+        // the arithmetic only the other edge reads moves onto it
+        added |= sink_to_edge(f, g, if chain_p { Some(p as usize) } else { None });
+    }
+    // an edge block follows its guard (the non-empty path falls through)
+    if added {
+        relax_backend::passes::relayout(f);
+    }
+    changed
+}
+
+/// Moves the pure instructions of guard `g` (and of its entry block `p`) whose results only one of
+/// its two successors reads to that edge: a block of their own in front of the successor (or its
+/// start when `g` is its only predecessor). Returns whether a block was added.
+fn sink_to_edge(f: &mut Func, g: usize, p: Option<usize>) -> bool {
+    let Term::Branch(_, t, e) = f.blocks[g].term else { return false };
+    // whether `v` is read on a path from block `s`'s start before a definition
+    let live_at = |f: &Func, v: VReg, s: u32| -> bool {
+        let mut seen = vec![false; f.blocks.len()];
+        let mut work = vec![s];
+        let mut tu = Vec::new();
+        while let Some(b) = work.pop() {
+            if std::mem::replace(&mut seen[b as usize], true) {
+                continue;
+            }
+            let blk = &f.blocks[b as usize];
+            let mut killed = false;
+            for i in &blk.insts {
+                let mut used = false;
+                for_uses(i, |u| used |= u == v);
+                if used {
+                    return true;
+                }
+                for_defs(i, |d| killed |= d == v);
+                if killed {
+                    break;
+                }
+            }
+            if killed {
+                continue;
+            }
+            term_uses(&blk.term, &mut tu);
+            if tu.contains(&v) {
+                return true;
+            }
+            work.extend(blk.term.succs());
+        }
+        false
+    };
+    let pure = |i: &Inst| -> Option<(VReg, Vec<VReg>)> {
+        match *i {
+            Inst::Mov(d, a) => Some((d, vec![a])),
+            Inst::IBinI(op, _, d, a, _) if !matches!(op, IOp::Div | IOp::Rem) => Some((d, vec![a])),
+            Inst::IBin(op, _, d, a, b) if !matches!(op, IOp::Div | IOp::Rem | IOp::MulHi) => Some((d, vec![a, b])),
+            _ => None,
+        }
+    };
+    for (to, other) in [(t, e), (e, t)] {
+        // backwards over g, then p: what stays reads `needed`, defines `later`
+        let mut tu = Vec::new();
+        term_uses(&f.blocks[g].term, &mut tu);
+        let mut needed: Vec<VReg> = tu.clone();
+        let mut later: Vec<VReg> = Vec::new();
+        let mut moved: Vec<(usize, usize)> = Vec::new();
+        for blk in std::iter::once(g).chain(p) {
+            for k in (0..f.blocks[blk].insts.len()).rev() {
+                let i = &f.blocks[blk].insts[k];
+                if let Some((d, ops)) = pure(i) {
+                    let ok = !needed.contains(&d)
+                        && !later.contains(&d)
+                        && !ops.contains(&d)
+                        && !ops.iter().any(|o| later.contains(o))
+                        && !live_at(f, d, other);
+                    if ok {
+                        moved.push((blk, k));
+                        continue;
+                    }
+                }
+                for_uses(i, |u| needed.push(u));
+                for_defs(i, |x| later.push(x));
+            }
+        }
+        // only arithmetic that reads a value of the blocks (not a lone copy) is worth a block
+        if !moved.iter().any(|&(b, k)| !matches!(f.blocks[b].insts[k], Inst::Mov(..))) {
+            continue;
+        }
+        // program order: p's before g's, each block's ascending
+        moved.sort_by_key(|&(b, k)| (b != p.unwrap_or(usize::MAX), k));
+        let mut insts = Vec::new();
+        let mut pos = Vec::new();
+        for &(b, k) in &moved {
+            insts.push(f.blocks[b].insts[k].clone());
+            pos.push(f.blocks[b].pos.get(k).copied().unwrap_or(f.blocks[b].term_pos));
+        }
+        for &(b, k) in moved.iter().rev() {
+            f.blocks[b].insts.remove(k);
+            if k < f.blocks[b].pos.len() {
+                f.blocks[b].pos.remove(k);
+            }
+        }
+        let preds_to = f.blocks.iter().filter(|b| b.term.succs().any(|s| s == to)).count();
+        if preds_to == 1 {
+            let tb = &mut f.blocks[to as usize];
+            tb.insts.splice(0..0, insts);
+            tb.pos.splice(0..0, pos);
+            return false;
+        }
+        let nb = f.blocks.len() as u32;
+        let (term_pos, count) = (f.blocks[g].term_pos, f.blocks[to as usize].count);
+        f.blocks.push(Block { insts, pos, term: Term::Jump(to), term_pos, count });
+        retarget(&mut f.blocks[g].term, to, nb);
+        return true;
+    }
+    false
 }
 
 pub fn sink_single_uses(f: &mut Func) -> bool {
@@ -5166,6 +6665,139 @@ mod tests {
         f.blocks[0].term = Term::Ret(vec![result]);
         sroa_rejects(&mut f, SroaReject::KindMix);
     }
+
+    #[test]
+    fn indexed_field_aliases_and_exits() {
+        let (mut f, slot) = sroa_fixture(64);
+        let [index, other, run, stop, masked, bytes, base, x, y] = std::array::from_fn(|_| f.vreg(Cls::I));
+        f.params.extend([index, other, run, stop]);
+        for _ in 0..4 { f.block(); }
+        f.blocks[0].insts.extend([
+            Inst::IBinI(IOp::And, U64, masked, index, 3),
+            Inst::IBinI(IOp::Shl, U64, bytes, masked, 4),
+            Inst::IBin(IOp::Add, U64, base, slot, bytes),
+        ]);
+        f.blocks[0].term = Term::Jump(1);
+        let word = Mem::Int(8, false);
+        f.blocks[1].insts.extend([Inst::Load(word, x, base, 0), Inst::Load(word, y, base, 8),
+            Inst::Store(word, base, 8, x), Inst::Store(word, base, 0, y)]);
+        f.blocks[1].term = Term::Branch(stop, 3, 2);
+        f.blocks[2].term = Term::Branch(run, 1, 4);
+        for b in [3,4] { f.blocks[b].term = Term::Ret(vec![]); }
+        sroa_prepare(&mut f);
+        for reject in 0..4 {
+            let mut g = f.clone();
+            match reject {
+                0 => g.blocks[2].insts.push(Inst::StoreX(word, slot, other, 3, 0, x)),
+                1 => g.blocks[3].insts.push(Inst::Call(Callee::Host(Sym { id: 1, off: 0 }), vec![slot], vec![])),
+                2 => g.blocks[2].insts.push(Inst::Store(word, base, 4, x)),
+                _ => g.blocks[0].insts[1] = Inst::Mov(masked, other), // no upper bound
+            }
+            sroa_prepare(&mut g);
+            assert!(!promote_indexed_fields(&mut g), "unsafe case {reject}");
+        }
+        assert!(promote_indexed_fields(&mut f));
+        assert!(f.blocks[1].insts.iter().all(|i| matches!(i, Inst::Mov(..))));
+        for exit in [3,4] {
+            let wb = f.blocks.iter().find(|b| matches!(b.term, Term::Jump(t) if t == exit)).unwrap();
+            assert_eq!(wb.insts.iter().filter(|i| matches!(i, Inst::Store(..))).count(), 2);
+        }
+        f.verify().unwrap();
+    }
+
+    /// A loop's carried field through a `&mut` parameter lives in a register when the pointer is
+    /// captured only after the loop (a block the header cannot be reached from: a live split body's
+    /// patched path, its guards' slow calls given the closure's pointers), and stays in memory when the
+    /// capture may run before an iteration
+    #[test]
+    fn a_capture_after_the_loop_leaves_its_carried_field_promoted() {
+        // the loop loads [p], and with `store` stores it back + 1; a call is given p in `capture_in`
+        let carried = |capture_in: Option<usize>, store: bool| {
+            let mut f = Func::new("carried".into(), 0);
+            let (p, c, x, y) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params.extend([p, c]);
+            f.noalias.push(p);
+            f.deref.push((p, 8));
+            for _ in 0..3 { f.block(); }
+            f.blocks[0].term = Term::Jump(1);
+            f.blocks[1].insts = vec![Inst::Load(Mem::Int(8, false), x, p, 0), Inst::IBinI(IOp::Add, U64, y, x, 1)];
+            if store {
+                f.blocks[1].insts.push(Inst::Store(Mem::Int(8, false), p, 0, y));
+            }
+            f.blocks[1].term = Term::Branch(c, 1, 2);
+            f.blocks[2].term = Term::Ret(vec![]);
+            if let Some(b) = capture_in {
+                f.blocks[b].insts.push(Inst::Call(Callee::Fn(7), vec![p], vec![]));
+            }
+            for b in &mut f.blocks { b.pos = vec![0; b.insts.len()]; }
+            f.verify().unwrap();
+            f
+        };
+        let mut f = carried(Some(2), true);
+        assert!(promote_loop_memory(&mut f), "a capture after the loop stopped the promotion");
+        f.verify().unwrap();
+        assert!(!f.blocks[1].insts.iter().any(|i| matches!(i, Inst::Load(..) | Inst::Store(..))), "the field stayed in memory: {:?}", f.blocks[1].insts);
+        let back = f.blocks.iter().position(|b| b.insts.iter().any(|i| matches!(i, Inst::Store(Mem::Int(8, false), _, 0, _))) && b.term == Term::Jump(2));
+        assert!(back.is_some(), "no write-back before the block that captures it");
+        let mut f = carried(Some(0), true);
+        assert!(!promote_loop_memory(&mut f), "captured before the loop, it was promoted");
+        // an invariant field: hoisted when nothing captures p, kept in memory when p is captured
+        // after the loop (carried fields only there)
+        let mut f = carried(None, false);
+        assert!(promote_loop_memory(&mut f), "an invariant field of an uncaptured parameter was not hoisted");
+        let mut f = carried(Some(2), false);
+        assert!(!promote_loop_memory(&mut f), "captured after the loop, its invariant field was hoisted");
+    }
+
+    #[test]
+    fn private_field_borrow_reloads_only_on_normal_return() {
+        let mut f = Func::new("borrowed".into(), 0);
+        let (p, cond, x) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        let slot = f.slot(8, 8);
+        let m = Mem::Int(8, false);
+        let callee = Callee::Fn(7);
+        f.params.push(cond);
+        for _ in 0..6 { f.block(); }
+        f.blocks[0].insts = vec![Inst::SlotAddr(p, slot), Inst::Store(m, p, 0, cond)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![Inst::Load(m, x, p, 0), Inst::IBinI(IOp::Add, U64, x, x, 1), Inst::Store(m, p, 0, x)];
+        f.blocks[1].term = Term::Branch(cond, 2, 3);
+        f.blocks[2].insts = vec![Inst::Call(callee.clone(), vec![p], vec![])];
+        f.blocks[2].term = Term::Invoke(3, 5);
+        f.blocks[3].term = Term::Branch(cond, 1, 4);
+        f.blocks[4].term = Term::Ret(vec![]);
+        f.blocks[5].term = Term::Resume;
+        for b in &mut f.blocks { b.pos.resize(b.insts.len(), 0); }
+        assert!(!promote_loop_memory(&mut f), "opaque borrow could keep an alias");
+        f.nocapture.push((callee.clone(), 0, false, None));
+
+        // Two slots that each fit individually must share one loop budget.
+        let mut two = f.clone();
+        let second = two.slot(8, 8);
+        let q = two.vreg(Cls::I);
+        two.blocks[0].insts.extend([Inst::SlotAddr(q, second), Inst::Store(m, q, 0, cond)]);
+        two.blocks[1].insts.extend([Inst::Load(m, x, q, 0), Inst::Store(m, q, 0, cond)]);
+        two.nocapture.push((callee.clone(), 1, false, None));
+        let call = Inst::Call(callee.clone(), vec![p, q], vec![]);
+        two.blocks[2].insts = vec![call; 12];
+        for b in &mut two.blocks { b.pos.resize(b.insts.len(), 0); }
+        assert!(promote_loop_memory(&mut two));
+        two.verify().unwrap();
+        assert_eq!(two.blocks[1].insts.iter().filter(|i| matches!(i, Inst::Store(..))).count(), 1);
+
+        let mut many = f.clone();
+        many.blocks[2].insts = vec![Inst::Call(callee, vec![p], vec![]); 25];
+        many.blocks[2].pos.resize(25, 0);
+        assert!(!promote_loop_memory(&mut many));
+        assert!(promote_loop_memory(&mut f));
+        f.verify().unwrap();
+        assert!(!f.blocks[1].insts.iter().any(|i| matches!(i, Inst::Load(..) | Inst::Store(..))));
+        assert!(matches!(&f.blocks[2].insts[..], [Inst::Store(..), Inst::Call(..)]));
+        let Term::Invoke(normal, 5) = f.blocks[2].term else { panic!("unwind must see memory as the callee left it") };
+        assert!(matches!(&f.blocks[normal as usize].insts[..], [Inst::Load(..)]));
+        assert!(!promote_loop_memory(&mut f), "materializations must not themselves get promoted");
+    }
+
 }
 
 #[cfg(test)]
@@ -5233,11 +6865,13 @@ mod instcombine_tests {
         panic!("fixture did not terminate");
     }
 
-    #[test]
-    fn nonnull_loop_carried_pointer_arithmetic() {
+    /// A pointer cell stepped around a loop: `p = leaf; p = (p + step) - 4 or leaf; p != 0`.
+    /// `marked`: lowering's in-bounds marks on the step's results.
+    fn stepped_pointer(marked: [bool; 2]) -> (Func, VReg) {
         let mut f = fixture(3, 9, 3);
         let [base, step, cond, leaf, p, next, back, selected, result] = std::array::from_fn::<_, 9, _>(|i| VReg(i as u32));
         f.nonnull.push(leaf);
+        f.nonnull.extend([next, back].into_iter().zip(marked).filter_map(|(v, m)| m.then_some(v)));
         f.blocks[0].insts = vec![Inst::Load(Mem::Int(8, false), leaf, base, 0), Inst::Mov(p, leaf)];
         f.blocks[0].term = Term::Jump(1);
         f.blocks[1].insts = vec![
@@ -5250,8 +6884,63 @@ mod instcombine_tests {
         f.blocks[1].term = Term::Branch(cond, 1, 2);
         f.blocks[2].term = Term::Ret(vec![result]);
         positions(&mut f);
+        (f, result)
+    }
+
+    #[test]
+    fn indexed_slot_forwarding_keeps_clobbered_addresses_and_values() {
+        for (changed_index, aliased) in [(false, false), (true, false), (false, true)] {
+            let mut f = Func::new("indexed_field".into(), 0);
+            let slot = f.slot(16, 8);
+            let [arg, condition, index, base, p, again, q, result] = std::array::from_fn(|_| f.vreg(Cls::I));
+            f.params.extend([arg, condition]);
+            f.rets.push(Cls::I);
+            for _ in 0..3 { f.block(); }
+            let mem = Mem::Int(8, false);
+            f.blocks[0].insts = vec![
+                Inst::IBinI(IOp::And, U64, index, arg, 8), Inst::SlotAddr(base, slot),
+                Inst::IBin(IOp::Add, U64, p, base, index), Inst::Store(mem, p, 0, arg),
+            ];
+            f.blocks[0].term = Term::Branch(condition, 1, 2);
+            if changed_index { f.blocks[1].insts.push(Inst::Iconst(index, 0)); }
+            if aliased {
+                f.blocks[1].insts.push(Inst::Store(Mem::Int(1, false), p, 0, condition));
+            }
+            f.blocks[1].term = Term::Jump(2);
+            f.blocks[2].insts = vec![Inst::SlotAddr(again, slot), Inst::IBin(IOp::Add, U64, q, again, index), Inst::Load(mem, result, q, 0)];
+            f.blocks[2].term = Term::Ret(vec![result]);
+            positions(&mut f);
+            f.verify().unwrap();
+            assert_eq!(share_indexed_slot_addresses(&mut f), !changed_index);
+            local_copy_prop(&mut f);
+            assert_eq!(forward_diamond_slots(&mut f), !changed_index && !aliased);
+            f.verify().unwrap();
+        }
+    }
+
+    #[test]
+    fn nonnull_loop_carried_pointer_arithmetic() {
+        let (mut f, result) = stepped_pointer([true, true]);
         assert!(fold_nonnull(&mut f));
         assert_eq!(f.blocks[1].insts.last(), Some(&Inst::Iconst(result, 1)));
+        check(&f);
+    }
+
+    /// Only in-bounds offsets keep a pointer non-null: one unmarked step (`wrapping_add`, an
+    /// integer add) may reach 0, and so may a marked result with a second definition.
+    #[test]
+    fn nonnull_unmarked_pointer_arithmetic_stays_unknown() {
+        for marked in [[false, false], [true, false], [false, true]] {
+            let (mut f, _) = stepped_pointer(marked);
+            assert!(!fold_nonnull(&mut f), "marks {marked:?}");
+            assert!(matches!(f.blocks[1].insts.last(), Some(Inst::ICmpI(..))), "marks {marked:?}");
+            check(&f);
+        }
+        let (mut f, _) = stepped_pointer([true, true]);
+        let (step, next) = (VReg(1), VReg(5));
+        f.blocks[0].insts.push(Inst::Mov(next, step));
+        f.blocks[0].pos.push(123);
+        assert!(!fold_nonnull(&mut f), "a second definition of a marked result");
         check(&f);
     }
 
@@ -5298,12 +6987,47 @@ mod instcombine_tests {
             for ic in [false, true] {
                 let mut f = fixture(0, 3, 1);
                 f.slot(8, 8);
+                // an in-bounds offset of the address, as lowering marks one
+                f.nonnull.push(VReg(1));
                 f.blocks[0].insts = vec![leaf.clone(), Inst::IBinI(IOp::Add, U64, VReg(1), VReg(0), -4), Inst::ICmpI(Cond::Eq, false, VReg(2), VReg(1), 0)];
                 f.blocks[0].term = Term::Ret(vec![VReg(2)]);
                 positions(&mut f);
                 simplify_ic(&mut f, ic);
                 assert_eq!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::ICmpI(..))), !ic);
                 if ic { assert_eq!(eval(&f, &[]), 0); }
+            }
+        }
+    }
+
+    /// `((a < 5 ? k1 : k2) & m) cc k`: the select-tree compare fold narrows through a low mask of
+    /// any width (`n % 2 == 0` is `n & 1`, one bit) and folds to what the unfolded code computes:
+    /// the masked arms zero-extended also under a signed compare (`(7 & 7) <s 4` is false), and a
+    /// mask with a gap (5, 0x50) not read as the low bits up to its top one.
+    #[test]
+    fn low_mask_compare_of_a_constant_select() {
+        let conds = [(Cond::Eq, false), (Cond::Ne, false), (Cond::Gt, false), (Cond::Lt, true), (Cond::Gt, true), (Cond::Le, true), (Cond::Ge, true)];
+        for (k1, k2) in [(130, 131), (0x1c2, 0x101), (7, 2), (0x5f, 0x20)] {
+            for m in [1, 3, 5, 7, 0x3f, 0x50, 0xff, 0x7ff] {
+                for (cc, signed) in conds {
+                    for k in [-1, 0, 1, 2, 3, 4] {
+                        let mut f = fixture(1, 7, 1);
+                        let [a, c, x1, x2, sel, low, d] = std::array::from_fn::<_, 7, _>(|i| VReg(i as u32));
+                        f.blocks[0].insts = vec![
+                            Inst::ICmpI(Cond::Lt, false, c, a, 5),
+                            Inst::Iconst(x1, k1),
+                            Inst::Iconst(x2, k2),
+                            Inst::Sel(sel, c, x1, x2),
+                            Inst::IBinI(IOp::And, U64, low, sel, m),
+                            Inst::ICmpI(cc, signed, d, low, k),
+                        ];
+                        f.blocks[0].term = Term::Ret(vec![d]);
+                        positions(&mut f);
+                        simplify_ic(&mut f, true);
+                        for (arg, kv) in [(0, k1), (9, k2)] {
+                            assert_eq!(eval(&f, &[arg]), cmp_i(cc, signed, kv & m, k) as i64, "({k1:#x} or {k2:#x}) & {m:#x} {cc:?} signed {signed} {k}, the {kv:#x} arm: {:?}", f.blocks[0].insts);
+                        }
+                    }
+                }
             }
         }
     }
@@ -5954,6 +7678,29 @@ mod inline_priority_tests {
         f
     }
 
+    /// Every call of a long straight-line block inlined: the function's buffers stay linear in its
+    /// size (each split hands the rest of the block on; copied out, the pieces held N^2/4 slots)
+    #[test]
+    fn straight_line_sites_keep_buffers_linear() {
+        let options = &relax_session::Options::default();
+        let c = cheap_callee(1);
+        let get = |_: u32| Some((&c as *const Func, 0));
+        let mut f = Func::new("caller".into(), 0);
+        let v = f.vreg(Cls::I);
+        f.block();
+        for _ in 0..2000 {
+            f.blocks[0].insts.extend([Inst::Iconst(v, 1), Inst::Call(Callee::Fn(1), vec![], vec![])]);
+            f.blocks[0].pos.extend([0, 0]);
+        }
+        f.blocks[0].term = Term::Ret(vec![]);
+        let took = inline_calls_ordered(options, &mut f, 0, &get, &|_| None, &|_, _| false, &|_| false, &InlineLimits::tier1(), None, None);
+        assert_eq!(took.len(), 2000, "every site is inlined");
+        f.verify().unwrap();
+        let len: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+        let held: usize = f.blocks.iter().map(|b| b.insts.capacity() + b.pos.capacity()).sum();
+        assert!(held <= 8 * len, "{held} instruction and position slots held for {len} instructions");
+    }
+
     #[test]
     fn hot_loop_wins_and_tier0_keeps_program_order() {
         let options = &relax_session::Options::default();
@@ -6073,6 +7820,367 @@ mod inline_priority_tests {
         c.verify().unwrap();
         let mut c = site(None);
         assert!(inline_calls_ordered(options, &mut c, 0, &get, &|_| None, &|_, _| false, &|_| false, &InlineLimits::tier1(), None, None).is_empty());
+    }
+
+    #[test]
+    fn a_patchable_callee_inlines_behind_its_patch_flag() {
+        // a live session: after a call (a frame may wait in it for a patch) the copy runs while
+        // the flag reads 0, else the site calls the slot; the slot call is never inlined again,
+        // also not after its caller is inlined elsewhere (M46)
+        let options = &relax_session::Options::default();
+        let flag = Sym { id: 9, off: 16 };
+        let mut leaf = callee(2);
+        leaf.patch_flag = Some(flag);
+        let mut mid = callee(0);
+        mid.blocks[0].insts = vec![Inst::Call(Callee::Fn(3), vec![], vec![]), Inst::Call(Callee::Fn(1), vec![], vec![])];
+        mid.blocks[0].pos = vec![4, 5];
+        let get = |id: u32| (id == 1).then_some((&leaf as *const Func, ATTR_ALWAYS));
+        assert_eq!(inline_calls(options, &mut mid, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+        mid.verify().unwrap();
+        let b0 = &mid.blocks[0];
+        assert!(matches!(b0.insts[..], [Inst::Call(Callee::Fn(3), _, _), Inst::Addr(_, s), Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, _, _), Inst::ICmpI(Cond::Eq, false, _, _, 0)] if s == flag), "{}", mid.dump());
+        let Term::Branch(_, fast, slow) = b0.term else { panic!("{}", mid.dump()) };
+        assert_eq!(mid.blocks[fast as usize].insts.len(), 2);
+        assert_eq!(mid.blocks[slow as usize].insts, vec![Inst::Call(Callee::Fn(1), vec![], vec![])]);
+        assert_eq!(mid.blocks[slow as usize].term, Term::Jump(1));
+        assert_eq!(mid.guard_calls, vec![(5 | POS_GUARD, 1)]);
+        assert!(mid.unguarded_flags.is_empty());
+        // the slot call stays a call
+        assert!(inline_calls(options, &mut mid, 0, &get, &|_| false, &InlineLimits::tier1()).is_empty());
+        // inlined into an outer fn: the guard comes along, its slot call stays a call there too
+        let mut outer = callee(0);
+        outer.blocks[0].insts = vec![Inst::Call(Callee::Fn(2), vec![], vec![])];
+        outer.blocks[0].pos = vec![7];
+        let get = |id: u32| match id {
+            1 => Some((&leaf as *const Func, ATTR_ALWAYS)),
+            2 => Some((&mid as *const Func, ATTR_ALWAYS)),
+            _ => None,
+        };
+        let took: Vec<u32> = inline_calls(options, &mut outer, 0, &get, &|_| false, &InlineLimits::tier1()).iter().map(|x| x.0).collect();
+        assert_eq!(took, vec![2], "{}", outer.dump());
+        outer.verify().unwrap();
+        assert_eq!(outer.guard_calls.len(), 1);
+        assert_eq!(outer.guard_calls[0].1, 1);
+        let calls: Vec<u64> = outer.blocks.iter().flat_map(|b| b.insts.iter().zip(&b.pos)).filter(|(i, _)| matches!(i, Inst::Call(Callee::Fn(1), _, _))).map(|(_, p)| *p).collect();
+        assert_eq!(calls, vec![outer.guard_calls[0].0]);
+        let ordered = inline_calls_ordered(options, &mut outer, 0, &get, &|_| None, &|_, _| false, &|_| false, &InlineLimits::tier1(), None, None);
+        assert!(ordered.is_empty());
+    }
+
+    #[test]
+    fn a_patchable_copy_no_frame_can_wait_before_runs_unguarded() {
+        // a live session: no call and no loop before the site, so no frame waits there for a
+        // patch; the patch rebuilds the caller. The copy is the unpatched build's, its flag noted
+        // for the guard of a copy of the caller elsewhere, which reads both flags.
+        // The flags come in the copies' order however the run numbered their symbols (a run
+        // numbers them as it interns them): a cached build and a fresh one name them alike.
+        let options = &relax_session::Options::default();
+        for (flag, mid_flag) in [(Sym { id: 9, off: 16 }, Sym { id: 9, off: 24 }), (Sym { id: 10, off: 16 }, Sym { id: 9, off: 16 })] {
+            let mut leaf = callee(2);
+            leaf.patch_flag = Some(flag);
+            let mut mid = callee(0);
+            mid.patch_flag = Some(mid_flag);
+            mid.blocks[0].insts = vec![Inst::Call(Callee::Fn(1), vec![], vec![])];
+            mid.blocks[0].pos = vec![5];
+            let get = |id: u32| (id == 1).then_some((&leaf as *const Func, ATTR_ALWAYS));
+            assert_eq!(inline_calls(options, &mut mid, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+            mid.verify().unwrap();
+            assert!(!mid.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Addr(..) | Inst::AtomicLoad(..) | Inst::Call(..))), "{}", mid.dump());
+            assert!(mid.guard_calls.is_empty());
+            assert_eq!(mid.unguarded_flags, vec![flag]);
+            // the ordered inliner (O3) the same
+            let mut mid3 = callee(0);
+            mid3.blocks[0].insts = vec![Inst::Call(Callee::Fn(1), vec![], vec![])];
+            mid3.blocks[0].pos = vec![5];
+            assert_eq!(inline_calls_ordered(options, &mut mid3, 0, &get, &|_| None, &|_, _| false, &|_| false, &InlineLimits::tier1(), None, None).len(), 1);
+            mid3.verify().unwrap();
+            assert!(mid3.guard_calls.is_empty() && mid3.unguarded_flags == vec![flag], "{}", mid3.dump());
+            // in a loop: the copy of `mid` reads its flag and the one of its unguarded copy
+            let get = |id: u32| match id {
+                1 => Some((&leaf as *const Func, ATTR_ALWAYS)),
+                2 => Some((&mid as *const Func, ATTR_ALWAYS)),
+                _ => None,
+            };
+            let mut outer = caller_in_loop();
+            outer.blocks[1].insts = vec![Inst::Call(Callee::Fn(2), vec![], vec![])];
+            outer.blocks[1].pos = vec![7];
+            assert_eq!(inline_calls(options, &mut outer, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+            outer.verify().unwrap();
+            let read: Vec<Sym> = outer.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match i { Inst::Addr(_, s) => Some(*s), _ => None }).collect();
+            assert_eq!(read, vec![flag, mid_flag], "a guard reads the flags in the copies' order (flags {:?}): {}", (flag, mid_flag), outer.dump());
+            assert!(outer.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IBin(IOp::Or, ..))));
+            assert_eq!(outer.guard_calls, vec![(7 | POS_GUARD, 2)]);
+            assert!(outer.unguarded_flags.is_empty());
+            // before the loop: unguarded as well, both flags noted
+            let mut outer = caller();
+            outer.blocks[0].insts = vec![Inst::Call(Callee::Fn(2), vec![], vec![])];
+            outer.blocks[1].insts.clear();
+            outer.blocks[1].pos.clear();
+            assert_eq!(inline_calls(options, &mut outer, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+            outer.verify().unwrap();
+            assert!(outer.guard_calls.is_empty(), "{}", outer.dump());
+            assert_eq!(outer.unguarded_flags, vec![flag, mid_flag], "unguarded copies note their flags in the copies' order");
+        }
+    }
+
+    #[test]
+    fn a_host_reads_its_copy_version_before_the_flags() {
+        // a live session's build that read its slot's copy version: a guard compares that one
+        // word with the value first, and reads the flags (its copy's and those of the copies the
+        // body inlined unguarded) in a block of its own only once the word moved. A site no frame
+        // can wait before drops both blocks, as it drops a guard of flags alone.
+        let options = &relax_session::Options::default();
+        let (flag, mid_flag, word) = (Sym { id: 9, off: 16 }, Sym { id: 10, off: 16 }, Sym { id: 11, off: 24 });
+        let mut leaf = callee(2);
+        leaf.patch_flag = Some(flag);
+        let mut mid = callee(0);
+        mid.patch_flag = Some(mid_flag);
+        mid.blocks[0].insts = vec![Inst::Call(Callee::Fn(1), vec![], vec![])];
+        mid.blocks[0].pos = vec![5];
+        let get = |id: u32| (id == 1).then_some((&leaf as *const Func, ATTR_ALWAYS));
+        assert_eq!(inline_calls(options, &mut mid, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+        assert_eq!(mid.unguarded_flags, vec![flag]);
+        let get = |id: u32| match id {
+            1 => Some((&leaf as *const Func, ATTR_ALWAYS)),
+            2 => Some((&mid as *const Func, ATTR_ALWAYS)),
+            _ => None,
+        };
+        // in a loop: the word, then the flags
+        let mut outer = caller_in_loop();
+        outer.copy_ver = Some((word, 3));
+        outer.blocks[1].insts = vec![Inst::Call(Callee::Fn(2), vec![], vec![])];
+        outer.blocks[1].pos = vec![7];
+        assert_eq!(inline_calls(options, &mut outer, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+        outer.verify().unwrap();
+        let b1 = &outer.blocks[1];
+        assert!(matches!(b1.insts[..], [Inst::Addr(_, w), Inst::AtomicLoad(Mem::Int(8, false), AtomOrd::Relaxed, _, _), Inst::ICmpI(Cond::Eq, false, _, _, 3)] if w == word), "{}", outer.dump());
+        let Term::Branch(_, fast, check) = b1.term else { panic!("{}", outer.dump()) };
+        let cb = &outer.blocks[check as usize];
+        let read: Vec<Sym> = cb.insts.iter().filter_map(|i| match i { Inst::Addr(_, s) => Some(*s), _ => None }).collect();
+        assert_eq!(read, vec![flag, mid_flag], "{}", outer.dump());
+        assert!(matches!(cb.insts.last(), Some(Inst::ICmpI(Cond::Eq, false, _, _, 0))), "{}", outer.dump());
+        let Term::Branch(_, fast2, slow) = cb.term else { panic!("{}", outer.dump()) };
+        assert_eq!(fast2, fast);
+        assert_eq!(outer.blocks[slow as usize].insts, vec![Inst::Call(Callee::Fn(2), vec![], vec![])]);
+        assert_eq!(outer.guard_calls, vec![(7 | POS_GUARD, 2)]);
+        let words = outer.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::Addr(_, s) if *s == word)).count();
+        assert_eq!(words, 1, "{}", outer.dump());
+        // before the loop: unguarded, both blocks dropped, both flags noted
+        let mut outer = caller();
+        outer.copy_ver = Some((word, 3));
+        outer.blocks[0].insts = vec![Inst::Call(Callee::Fn(2), vec![], vec![])];
+        outer.blocks[1].insts.clear();
+        outer.blocks[1].pos.clear();
+        assert_eq!(inline_calls(options, &mut outer, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+        outer.verify().unwrap();
+        assert!(outer.guard_calls.is_empty(), "{}", outer.dump());
+        assert!(!outer.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Addr(..) | Inst::AtomicLoad(..) | Inst::Call(..))), "{}", outer.dump());
+        assert_eq!(outer.unguarded_flags, vec![flag, mid_flag]);
+    }
+
+    #[test]
+    fn a_guarded_copy_prices_as_the_unpatched_body() {
+        // a live session's guards (the copy version compare, the flag reads, the slow call) run
+        // only after a patch: a caller prices a body that holds them as the body a run without
+        // patches builds (a mesh's winding number: 301 instructions live, 180 without, and its
+        // caller kept it a call), here, nested in another copy and invoked
+        let options = &relax_session::Options::default();
+        let (flag, mid_flag, word) = (Sym { id: 9, off: 16 }, Sym { id: 10, off: 16 }, Sym { id: 11, off: 24 });
+        let plain = callee(2);
+        let mut leaf = callee(2);
+        leaf.patch_flag = Some(flag);
+        let raw = |f: &Func| f.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+        let priced = |f: &Func, id: u32| (inline_inst_count(f), callee_shape(f, id), rustc_inline_cost(f, id));
+        // two copies in a loop: both stay guarded
+        let mid = |leaf: &Func| {
+            let mut mid = caller_in_loop();
+            mid.copy_ver = Some((word, 3));
+            mid.blocks[1].insts = vec![Inst::Call(Callee::Fn(1), vec![], vec![]), Inst::Call(Callee::Fn(1), vec![], vec![])];
+            mid.blocks[1].pos = vec![5, 6];
+            let get = |id: u32| (id == 1).then_some((leaf as *const Func, ATTR_ALWAYS));
+            assert_eq!(inline_calls(options, &mut mid, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 2);
+            mid.verify().unwrap();
+            mid
+        };
+        let (mut live, test) = (mid(&leaf), mid(&plain));
+        live.patch_flag = Some(mid_flag);
+        assert_eq!(live.guard_calls.len(), 2, "{}", live.dump());
+        assert!(test.guard_calls.is_empty() && test.guard_size == GuardSize::default());
+        assert!(raw(&live) >= raw(&test) + 7 + 4, "{}", live.dump());
+        assert_eq!(priced(&live, 2), priced(&test, 2));
+        assert!(callee_shape(&live, 2).1, "a guard's slow call leaves a leaf a leaf");
+        assert_eq!(inline_block_count(&live), inline_block_count(&test));
+        assert_eq!(inline_rule(&live, 2, 0, 0, 0, &InlineLimits::tier1()), inline_rule(&test, 2, 0, 0, 0, &InlineLimits::tier1()));
+        // copied into an outer loop: the copy's guards come along, the outer site adds its own
+        let outer = |mid: &Func| {
+            let mut outer = caller_in_loop();
+            outer.copy_ver = Some((word, 4));
+            outer.blocks[1].insts = vec![Inst::Call(Callee::Fn(2), vec![VReg(0)], vec![])];
+            outer.blocks[1].pos = vec![7];
+            let get = |id: u32| (id == 2).then_some((mid as *const Func, ATTR_ALWAYS));
+            assert_eq!(inline_calls(options, &mut outer, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+            outer.verify().unwrap();
+            outer
+        };
+        let (o_live, o_test) = (outer(&live), outer(&test));
+        assert_eq!(o_live.guard_calls.len(), 3, "{}", o_live.dump());
+        assert_eq!(priced(&o_live, 3), priced(&o_test, 3), "{}", o_live.dump());
+        assert_eq!(inline_block_count(&o_live), inline_block_count(&o_test));
+        // invoked, before any wait: the outer guard goes, the copied slow calls get their pads
+        let invoked = |mid: &Func| {
+            let mut f = Func::new("invoked".into(), 0);
+            let c = f.vreg(Cls::I);
+            f.params.push(c);
+            for _ in 0..3 { f.block(); }
+            f.blocks[0].insts = vec![Inst::Call(Callee::Fn(2), vec![c], vec![])];
+            f.blocks[0].pos = vec![7];
+            f.blocks[0].term = Term::Invoke(1, 2);
+            f.blocks[1].term = Term::Ret(vec![]);
+            f.blocks[2].term = Term::Resume;
+            let get = |id: u32| (id == 2).then_some((mid as *const Func, ATTR_ALWAYS));
+            assert_eq!(inline_calls(options, &mut f, 0, &get, &|_| false, &InlineLimits::tier1()).len(), 1);
+            f.verify().unwrap();
+            f
+        };
+        let (i_live, i_test) = (invoked(&live), invoked(&test));
+        assert_eq!(i_live.guard_calls.len(), 2, "{}", i_live.dump());
+        assert_eq!(i_live.unguarded_flags, vec![mid_flag]);
+        assert_eq!(inline_inst_count(&i_live), inline_inst_count(&i_test), "{}", i_live.dump());
+        assert_eq!(rustc_inline_cost(&i_live, 3), rustc_inline_cost(&i_test, 3), "{}", i_live.dump());
+    }
+
+    #[test]
+    fn guards_share_their_copy_version_read_until_a_wait() {
+        // the copies of one loop iteration read their host's copy version once: the later sites
+        // branch on the first one's compare (each still reads its own flags once the word moved);
+        // after a call between two sites (a frame may wait in it) the next site reads it again
+        let (flag, word) = (Sym { id: 9, off: 16 }, Sym { id: 11, off: 24 });
+        let mut leaf = callee(2);
+        leaf.patch_flag = Some(flag);
+        let get = |id: u32| (id == 1).then_some((&leaf as *const Func, ATTR_ALWAYS));
+        let build = |options: &relax_session::Options, calls: Vec<Inst>| {
+            let mut f = caller_in_loop();
+            f.copy_ver = Some((word, 3));
+            f.blocks[1].pos = (0..calls.len() as u64).map(|p| 5 + p).collect();
+            f.blocks[1].insts = calls;
+            inline_calls(options, &mut f, 0, &get, &|_| false, &InlineLimits::tier1());
+            f.verify().unwrap();
+            f
+        };
+        let leaf_call = || Inst::Call(Callee::Fn(1), vec![], vec![]);
+        let loads = |f: &Func| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::AtomicLoad(..))).count();
+        let conds = |f: &Func| f.blocks.iter().filter_map(|b| match b.term { Term::Branch(c, t, e) if f.blocks[e as usize].insts.iter().any(|i| matches!(i, Inst::Addr(_, s) if *s == flag)) && t != e => Some(c), _ => None }).collect::<Vec<_>>();
+        let options = &relax_session::Options::default();
+        let f = build(options, vec![leaf_call(), leaf_call(), leaf_call()]);
+        assert_eq!(f.guard_calls.len(), 3);
+        assert_eq!(loads(&f), 1 + 3, "one word read, three flag reads: {}", f.dump());
+        let c = conds(&f);
+        assert!(c.len() == 3 && c.iter().all(|x| *x == c[0]), "{:?} {}", c, f.dump());
+        let unshared = build(&relax_session::Options { opt: vec!["-guardshare".into()], ..Default::default() }, vec![leaf_call(), leaf_call(), leaf_call()]);
+        assert_eq!(loads(&unshared), 3 + 3, "{}", unshared.dump());
+        assert_eq!(inline_inst_count(&f), inline_inst_count(&unshared));
+        // a call in between: the word is read again after it
+        let mut f = build(options, vec![leaf_call(), Inst::Call(Callee::Fn(5), vec![], vec![]), leaf_call(), leaf_call()]);
+        assert_eq!(loads(&f), 2 + 3, "{}", f.dump());
+        let c = conds(&f);
+        assert!(c.len() == 3 && c[0] != c[1] && c[1] == c[2], "{:?} {}", c, f.dump());
+        // ... until the pipeline removes it (full unrolling removes a copy's constant loop so):
+        // the pass after it shares the first read with both later sites, the third site's
+        // branch included (it branched on the second's result)
+        let size = f.guard_size;
+        for b in &mut f.blocks {
+            if let Some(k) = b.insts.iter().position(|i| matches!(i, Inst::Call(Callee::Fn(5), ..))) {
+                b.insts.remove(k);
+                b.pos.remove(k);
+            }
+        }
+        share_copy_ver_reads(options, &mut f);
+        f.verify().unwrap();
+        assert_eq!(loads(&f), 1 + 3, "{}", f.dump());
+        let c = conds(&f);
+        assert!(c.len() == 3 && c.iter().all(|x| *x == c[0]), "{:?} {}", c, f.dump());
+        assert!(f.guard_size.insts < size.insts, "{:?} -> {:?}", size, f.guard_size);
+    }
+
+    /// The digest gate's contexts (gate.rs): an inline context records the digest of the body it
+    /// took in and whether a frame can wait in that copy (it holds a call or a cycle), parallel to
+    /// `inl_slots`, a nested inline's contexts included.
+    #[test]
+    fn inline_contexts_carry_their_bodies_digests_and_waits() {
+        let options = &relax_session::Options::default();
+        let digested = |mut f: Func| {
+            f.digest = Some(std::sync::Arc::new(f.lowering_digest()));
+            f
+        };
+        let leaf = digested(callee(2));
+        // a call it keeps (9 is never inlined)
+        let mut calls = callee(2);
+        calls.blocks[0].insts[1] = Inst::Call(Callee::Fn(9), vec![], vec![]);
+        let calls = digested(calls);
+        // a loop: block 1 branches back to itself
+        let mut looping = callee(2);
+        looping.block();
+        looping.block();
+        looping.blocks[0].term = Term::Jump(1);
+        looping.blocks[1].term = Term::Branch(VReg(0), 1, 2);
+        looping.blocks[2].term = Term::Ret(vec![]);
+        let looping = digested(looping);
+        let mut middle = callee(3);
+        middle.blocks[0].insts = vec![Inst::Call(Callee::Fn(7), vec![], vec![]), Inst::Call(Callee::Fn(8), vec![], vec![]), Inst::Call(Callee::Fn(6), vec![], vec![])];
+        let mut middle = digested(middle);
+        let get = |id: u32| match id {
+            7 => Some((&leaf as *const Func, ATTR_ALWAYS)),
+            8 => Some((&calls as *const Func, ATTR_ALWAYS)),
+            6 => Some((&looping as *const Func, ATTR_ALWAYS)),
+            _ => None,
+        };
+        inline_calls(options, &mut middle, 1, &get, &|_| false, &InlineLimits::tier1());
+        let d = |f: &Func| f.digest.clone();
+        assert_eq!(middle.inl_slots, vec![7, 8, 6], "{}", middle.dump());
+        assert_eq!(middle.inl_digest, vec![d(&leaf), d(&calls), d(&looping)], "each context: the digest of the body it took in");
+        assert_eq!(middle.inl_waits, vec![false, true, true], "a leaf's copy cannot wait; one holding a call or a loop can");
+        let mut outer = callee(1);
+        outer.blocks[0].insts[0] = Inst::Call(Callee::Fn(2), vec![], vec![]);
+        let get = |id: u32| (id == 2).then_some((&middle as *const Func, ATTR_ALWAYS));
+        inline_calls(options, &mut outer, 0, &get, &|_| false, &InlineLimits::tier1());
+        assert_eq!(outer.inl_slots, vec![2, 7, 8, 6]);
+        assert_eq!(outer.inl_digest, vec![d(&middle), d(&leaf), d(&calls), d(&looping)], "a nested inline keeps its contexts' digests");
+        assert_eq!(outer.inl_waits, vec![true, false, true, true], "the middle copy holds the call and the loop it took in");
+    }
+
+    /// The digest gate's lowering digest (`Func::lowering_digest`): the body with its slots and
+    /// symbols numbered by first occurrence (the session resolves them to identities), positions
+    /// out, noalias facts one set whether withheld or not; a changed literal, callee or symbol
+    /// offset is another body.
+    #[test]
+    fn lowering_digest_is_the_body_up_to_slot_and_symbol_numbers() {
+        let body = |slots: [u32; 2], sym: u32, off: i64, lit: i64, pos: u64| {
+            let mut f = Func::new("f".into(), 0);
+            let v = f.vreg(Cls::I);
+            f.block();
+            f.blocks[0].insts = vec![
+                Inst::Iconst(v, lit),
+                Inst::Addr(v, relax_backend::rir::Sym { id: sym, off }),
+                Inst::Call(Callee::Fn(slots[0]), vec![v], vec![]),
+                Inst::Call(Callee::Fn(slots[1]), vec![], vec![]),
+            ];
+            f.blocks[0].pos = vec![pos; 4];
+            f.blocks[0].term = Term::Ret(vec![]);
+            f.noalias = vec![v];
+            f
+        };
+        let a = body([5, 6], 3, 0, 1, 0).lowering_digest();
+        assert_eq!((a.slots.clone(), a.syms.clone()), (vec![5, 6], vec![3]));
+        let renumbered = body([9, 10], 11, 0, 1, 0).lowering_digest();
+        assert_eq!(a.raw, renumbered.raw, "renumbered slots and symbols: the same body");
+        assert_eq!((renumbered.slots, renumbered.syms), (vec![9, 10], vec![11]));
+        assert_eq!(a, body([5, 6], 3, 0, 1, 77).lowering_digest(), "positions are out");
+        let mut withheld = body([5, 6], 3, 0, 1, 0);
+        withheld.withheld_noalias = std::mem::take(&mut withheld.noalias);
+        assert_eq!(a, withheld.lowering_digest(), "withheld noalias facts (SPEC-V) are the same body");
+        assert_ne!(a.raw, body([5, 6], 3, 0, 2, 0).lowering_digest().raw, "a changed literal");
+        assert_ne!(a.raw, body([5, 5], 3, 0, 1, 0).lowering_digest().raw, "a changed callee: the second call names the first one's slot");
+        assert_ne!(a.raw, body([5, 6], 3, 8, 1, 0).lowering_digest().raw, "a changed symbol offset");
     }
 
     #[test]
@@ -6374,36 +8482,8 @@ mod inline_priority_tests {
     }
 
     #[test]
-    fn single_caller_500_insts_inlines_but_two_refs_do_not() {
-        let options = &{ let mut o = relax_session::Options::default(); o.opt.push("+single".into()); o };
-        let c = callee(500);
-        let get = |id| (id == 1).then_some((&c as *const Func, 0));
-        for refs in [1, 2] {
-            let single = |owner, id| refs == 1 && owner == 0 && id == 1;
-            let mut f = one_call(1);
-            let mut lim = InlineLimits::tier1();
-            lim.budget = 0;
-            let mut stats = InlineStats::default();
-            let result = inline_calls_ordered(options, &mut f, 0, &get, &|_| None, &single, &|_| false, &lim, Some(&[0.0]), Some(&mut stats));
-            assert_eq!(result, if refs == 1 { vec![(1, RULE_SINGLE)] } else { vec![] });
-            assert_eq!(stats.rules[RULE_SINGLE], usize::from(refs == 1));
-            f.verify().unwrap();
-        }
-    }
-
-    #[test]
-    fn cold_single_caller_stays_a_call() {
-        let options = &{ let mut o = relax_session::Options::default(); o.opt.push("+single".into()); o };
-        let c = callee(500);
-        let get = |id| (id == 1).then_some((&c as *const Func, ATTR_COLD));
-        let mut f = one_call(1);
-        assert!(inline_calls_ordered(options, &mut f, 0, &get, &|_| None, &|_, _| true, &|_| false, &InlineLimits::tier1(), Some(&[1.0]), None).is_empty());
-        assert!(matches!(f.blocks[0].insts[0], Inst::Call(Callee::Fn(1), _, _)));
-    }
-
-    #[test]
-    fn cost_model_and_single_keep_calls_on_cold_paths() {
-        let options = &{ let mut o = relax_session::Options::default(); o.opt.push("+single".into()); o };
+    fn cost_model_keeps_calls_on_cold_paths() {
+        let options = &relax_session::Options::default();
         let c = cheap_callee(30);
         let get = |id| (id == 1).then_some((&c as *const Func, 0));
         for term in [Term::Unreachable, Term::Resume] {
@@ -6414,15 +8494,14 @@ mod inline_priority_tests {
     }
 
     #[test]
-    fn cost_model_and_single_switches_disable_their_rules() {
-        // -costmodel turns the cost model off; the single-caller rule is off unless +single
-        for (toggle, c) in [("-costmodel", cheap_callee(30)), ("", callee(500))] {
-            let mut options = relax_session::Options::default();
-            options.opt.push(toggle.into());
-            let get = |id| (id == 1).then_some((&c as *const Func, 0));
-            let mut f = one_call(1);
-            assert!(inline_calls_ordered(&options, &mut f, 0, &get, &|_| None, &|_, _| toggle.is_empty(), &|_| false, &InlineLimits::tier1(), Some(&[0.0]), None).is_empty());
-        }
+    fn cost_model_switch_disables_its_rule() {
+        // -costmodel turns the cost model off
+        let mut options = relax_session::Options::default();
+        options.opt.push("-costmodel".into());
+        let c = cheap_callee(30);
+        let get = |id| (id == 1).then_some((&c as *const Func, 0));
+        let mut f = one_call(1);
+        assert!(inline_calls_ordered(&options, &mut f, 0, &get, &|_| None, &|_, _| false, &|_| false, &InlineLimits::tier1(), Some(&[0.0]), None).is_empty());
     }
 
     #[test]
@@ -6440,35 +8519,6 @@ mod inline_priority_tests {
         f.verify().unwrap();
         lim.growth_limit = Some(999);
         assert!(inline_calls_ordered(options, &mut one_call(1), 0, &get, &|_| None, &|_, _| false, &|_| false, &lim, None, None).is_empty());
-    }
-
-    #[test]
-    fn single_caller_respects_size_and_growth_caps() {
-        let options = &{ let mut o = relax_session::Options::default(); o.opt.push("+single".into()); o };
-        for (size, ceiling, expected) in [(3000, 3000, 1), (3001, 4001, 0), (500, 499, 0)] {
-            let c = callee(size);
-            let get = |id| (id == 1).then_some((&c as *const Func, 0));
-            let mut lim = InlineLimits::tier1();
-            lim.budget = 0;
-            lim.growth_limit = Some(ceiling);
-            assert_eq!(inline_calls_ordered(options, &mut one_call(1), 0, &get, &|_| None, &|_, _| true, &|_| false, &lim, None, None).len(), expected);
-        }
-    }
-
-    #[test]
-    fn single_caller_ignores_paid_and_free_budgets() {
-        let options = &{ let mut o = relax_session::Options::default(); o.opt.push("+single".into()); o };
-        let c = callee(500);
-        let get = |_: u32| Some((&c as *const Func, 0));
-        let mut f = callee(0);
-        f.blocks[0].insts = (1..=9).map(|id| Inst::Call(Callee::Fn(id), vec![], vec![])).collect();
-        f.blocks[0].pos = vec![0; 9];
-        let mut lim = InlineLimits::tier1();
-        lim.budget = 0;
-        lim.growth_limit = Some(5000);
-        assert_eq!(inline_calls_ordered(options, &mut f, 0, &get, &|_| None, &|owner, _| owner == 0, &|_| false, &lim, None, None).len(), 9);
-        assert_eq!(inline_inst_count(&f), 4500); // exceeds the 4000-instruction free allowance
-        f.verify().unwrap();
     }
 
     #[test]
@@ -6525,26 +8575,6 @@ mod inline_priority_tests {
         }
     }
 
-    #[test]
-    fn single_caller_requires_the_tier0_reference_owner() {
-        let options = &{ let mut o = relax_session::Options::default(); o.opt.push("+single".into()); o };
-        let mut wrapper = cheap_callee(30);
-        wrapper.blocks[0].insts[29] = Inst::Call(Callee::Fn(2), vec![], vec![]);
-        let body = callee(500);
-        let get = |id| match id {
-            1 => Some((&wrapper as *const Func, 0)),
-            2 => Some((&body as *const Func, 0)),
-            _ => None,
-        };
-        for owner in [0, 1] {
-            let mut f = one_call(1);
-            let single = |caller, callee| caller == owner && callee == 2;
-            let result = inline_calls_ordered(options, &mut f, 0, &get, &|_| None, &single, &|_| false, &InlineLimits::tier1(), Some(&[0.0]), None);
-            assert_eq!(result, if owner == 1 { vec![(1, RULE_COST), (2, RULE_SINGLE)] } else { vec![(1, RULE_COST)] });
-            f.verify().unwrap();
-        }
-    }
-
 }
 
 #[cfg(test)]
@@ -6577,7 +8607,8 @@ mod slot_layout_tests {
         for b in &mut f.blocks {
             b.pos = vec![0; b.insts.len()];
         }
-        slot_layout(&f, 0, true)
+        let (at, end, _) = slot_layout(&f, 0, true, true);
+        (at, end)
     }
 
     #[test]
@@ -6628,10 +8659,10 @@ mod slot_layout_tests {
         ];
         f.blocks[0].pos = vec![0; 4];
         f.blocks[0].term = Term::Ret(vec![]);
-        inline_site(&mut f, 0, 3, &callee, &[a], &[], &|_| false);
+        inline_site(&mut f, 0, 3, &callee, &[a], &[], &|_| false, false);
         f.verify().unwrap();
         assert!(!f.slots[s as usize].arg);
-        let (at, _) = slot_layout(&f, 0, true);
+        let (at, _, _) = slot_layout(&f, 0, true, true);
         assert_ne!(at[0], at[1]);
     }
 
@@ -6648,14 +8679,14 @@ mod slot_layout_tests {
         ];
         f.blocks[0].term = Term::Ret(vec![x]);
         f.blocks[0].pos = vec![0; 6];
-        let (at, end) = slot_layout(&f, 0, true);
+        let (at, end, _) = slot_layout(&f, 0, true, true);
         assert_eq!((at[0], end), (at[1], 128));
         // a partial copy (offset 8 into the destination) leaves them apart
         let off = f.vreg(Cls::I);
         f.blocks[0].insts[4] = Inst::Copy(off, a, 16);
         f.blocks[0].insts.insert(4, Inst::IBinI(IOp::Add, U64, off, b, 8));
         f.blocks[0].pos.push(0);
-        let (at, _) = slot_layout(&f, 0, true);
+        let (at, _, _) = slot_layout(&f, 0, true, true);
         assert_ne!(at[0], at[1]);
     }
 
@@ -6705,14 +8736,25 @@ mod slot_layout_tests {
     }
 }
 
-/// Rust `min`/`max` (`FOp::Min`/`Max`: a NaN operand yields the other) with one operand that is
-/// never NaN become `a < b ? a : b` / `a > b ? a : b` (`MinLt`/`MaxGt`) with that operand second:
-/// `minss` returns its second operand when either is NaN, which is then the right answer -- one
-/// instruction instead of the five of the general NaN fix-up. Never NaN: non-NaN constants,
-/// integer conversions, and (to a fixpoint over every definition, loop-carried ones included)
-/// moves, negations / absolute values of such values and min/max results with such an operand
-/// (a bounding box's running `lo = lo.min(p)` from `f32::MAX`). Returns whether anything changed.
-pub fn min_max_non_nan(f: &mut Func) -> bool {
+/// x86-64: Rust `min`/`max` (`FOp::Min`/`Max`: a NaN operand yields the other) whose second
+/// operand is never NaN become `a < b ? a : b` / `a > b ? a : b` (`MinLt`/`MaxGt`): `minss`
+/// returns its second operand when either is NaN, which is then the right answer -- one
+/// instruction instead of the general NaN fix-up. Never NaN: non-NaN constants, integer
+/// conversions, and (to a fixpoint over every definition, loop-carried ones included) moves,
+/// negations / absolute values of such values and min/max results with such an operand (`p.min(lo)`
+/// of a bounding box's running `lo` from `f32::MAX`). A non-NaN constant first operand goes
+/// second (`c.min(x)` as `x < c ? x : c`). Returns whether anything changed.
+///
+/// Equal operands (`0.0` and `-0.0`) give the second operand of the rewrite: the general form's
+/// second (x64.rs), or the constant, as the back end's constant form and rustc's code give it.
+/// Only those: `lo.min(p)` with only `lo` known, a value that is no constant, stays general --
+/// `p < lo ? p : lo` would give `lo` where the general form gives `p` (a mesh's bounds got `-0.0`
+/// or `0.0` depending on the tier, and rustc gives `p` for a running minimum). Never on AArch64,
+/// whose general form (fminnm) orders `-0.0` below `0.0`, which a compare and select does not.
+pub fn min_max_non_nan(options: &relax_session::Options, f: &mut Func) -> bool {
+    if !options.target.starts_with("x86_64") {
+        return false;
+    }
     let nv = f.vregs.len();
     // candidates: vregs all of whose definitions are of a kind that can be non-NaN
     let mut non_nan = vec![false; nv];
@@ -6731,26 +8773,33 @@ pub fn min_max_non_nan(f: &mut Func) -> bool {
     if !any_minmax {
         return false;
     }
+    // constants: one definition, a non-NaN Fconst
+    let mut konst = vec![false; nv];
     for p in &f.params {
         seen[p.0 as usize] = true; // params: unknown
     }
     for b in &f.blocks {
         for i in &b.insts {
-            let ok = match i {
+            let (ok, k_) = match i {
                 Inst::Fconst(_, bits, f64_) => {
-                    if *f64_ { !f64::from_bits(*bits).is_nan() } else { !f32::from_bits(*bits as u32).is_nan() }
+                    let n = if *f64_ { !f64::from_bits(*bits).is_nan() } else { !f32::from_bits(*bits as u32).is_nan() };
+                    (n, n)
                 }
-                Inst::Conv(Conv::IntToF(..), ..) => true,
-                Inst::Mov(..) | Inst::FUnary(FUn::Neg | FUn::Abs, ..) | Inst::FBin(FOp::Min | FOp::Max | FOp::MinLt | FOp::MaxGt, ..) => true,
-                _ => false,
+                Inst::Conv(Conv::IntToF(..), ..) => (true, false),
+                Inst::Mov(..) | Inst::FUnary(FUn::Neg | FUn::Abs, ..) | Inst::FBin(FOp::Min | FOp::Max | FOp::MinLt | FOp::MaxGt, ..) => (true, false),
+                _ => (false, false),
             };
             for_defs(i, |d| {
                 let k = d.0 as usize;
                 if !seen[k] {
                     seen[k] = true;
                     non_nan[k] = ok;
-                } else if !ok {
-                    non_nan[k] = false;
+                    konst[k] = k_;
+                } else {
+                    konst[k] = false;
+                    if !ok {
+                        non_nan[k] = false;
+                    }
                 }
             });
         }
@@ -6780,11 +8829,11 @@ pub fn min_max_non_nan(f: &mut Func) -> bool {
         for i in &mut b.insts {
             if let Inst::FBin(op @ (FOp::Min | FOp::Max), w, d, a, b2) = *i {
                 let lt = if op == FOp::Min { FOp::MinLt } else { FOp::MaxGt };
-                if non_nan[b2.0 as usize] {
-                    *i = Inst::FBin(lt, w, d, a, b2);
-                    any = true;
-                } else if non_nan[a.0 as usize] {
+                if konst[a.0 as usize] && !konst[b2.0 as usize] {
                     *i = Inst::FBin(lt, w, d, b2, a);
+                    any = true;
+                } else if non_nan[b2.0 as usize] {
+                    *i = Inst::FBin(lt, w, d, a, b2);
                     any = true;
                 }
             }
@@ -6793,6 +8842,58 @@ pub fn min_max_non_nan(f: &mut Func) -> bool {
     any
 }
 
+
+#[cfg(test)]
+mod min_max_non_nan_tests {
+    use super::*;
+
+    /// `min_max_non_nan` on a loop `b1` (b0 jumps in, b1 loops on `c` or returns through b2):
+    /// b0 sets a running minimum `acc = f64::INFINITY` and a constant `k = 0.0`; b1 loads `x` and
+    /// computes `acc = acc.min(x)`, `x.min(k)` and `k.min(x)`. Returns b1's three min/max and
+    /// the vregs acc, k, x, y, z.
+    fn rewrite(target: &str) -> (Vec<Inst>, [VReg; 5]) {
+        let mut f = Func::new("mm".into(), 0);
+        let (p, c) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params.extend([p, c]);
+        let (acc, k, x, y, z) = (f.vreg(Cls::F64), f.vreg(Cls::F64), f.vreg(Cls::F64), f.vreg(Cls::F64), f.vreg(Cls::F64));
+        for _ in 0..3 {
+            f.block();
+        }
+        f.blocks[0].insts = vec![Inst::Fconst(acc, f64::INFINITY.to_bits(), true), Inst::Fconst(k, 0f64.to_bits(), true)];
+        f.blocks[0].term = Term::Jump(1);
+        f.blocks[1].insts = vec![
+            Inst::Load(Mem::F64, x, p, 0),
+            Inst::FBin(FOp::Min, true, acc, acc, x),
+            Inst::FBin(FOp::Min, true, y, x, k),
+            Inst::FBin(FOp::Min, true, z, k, x),
+        ];
+        f.blocks[1].term = Term::Branch(c, 1, 2);
+        f.blocks[2].term = Term::Ret(vec![]);
+        for b in &mut f.blocks {
+            b.pos = vec![0; b.insts.len()];
+        }
+        let mut options = relax_session::Options::default();
+        options.target = target.into();
+        min_max_non_nan(&options, &mut f);
+        (f.blocks[1].insts[1..].to_vec(), [acc, k, x, y, z])
+    }
+
+    #[test]
+    fn a_running_minimum_stays_general_and_a_constant_goes_second() {
+        let (r, [acc, k, x, y, z]) = rewrite("x86_64-unknown-linux-gnu");
+        // `acc` is never NaN (its definitions: INFINITY and min results), but rustc's code gives
+        // `x` for equal zeros there, as the general form does; `x < acc ? x : acc` would give `acc`
+        assert_eq!(r[0], Inst::FBin(FOp::Min, true, acc, acc, x));
+        // a constant gives itself for equal zeros on either side, as the back end's constant
+        // form and rustc's code do: it goes second
+        assert_eq!(r[1], Inst::FBin(FOp::MinLt, true, y, x, k));
+        assert_eq!(r[2], Inst::FBin(FOp::MinLt, true, z, x, k));
+        // AArch64's general form (fminnm) orders -0.0 below 0.0: nothing is rewritten
+        let (r, _) = rewrite("aarch64-apple-darwin");
+        assert_eq!(r[1], Inst::FBin(FOp::Min, true, y, x, k));
+        assert_eq!(r[2], Inst::FBin(FOp::Min, true, z, k, x));
+    }
+}
 
 /// Slots whose addresses are used only as (a) bases of loads / stores / vector accesses at
 /// constant offsets, copy operands and constant derivations -- what `slot_scan` follows -- and
@@ -7348,7 +9449,7 @@ pub fn fold_small_sets(f: &mut Func) -> bool {
 /// within the source's low bits, becomes a copy of x (then coalesced: `bitsleft -= entry & 0xff`
 /// was movzx + sub). Narrow operations re-extend their results (both backends), so a narrow
 /// result's demanded bits above its width demand its top bit (signed) or nothing (unsigned).
-/// MAKEPAD_RUN_OPT=-bdce: off (bisection).
+/// RELAX_OPT=-bdce: off (bisection).
 pub fn drop_undemanded_masks(options: &relax_session::Options, f: &mut Func) -> bool {
     if opt_off(options, "-bdce") {
         return false;
@@ -7465,15 +9566,127 @@ pub fn drop_undemanded_masks(options: &relax_session::Options, f: &mut Func) -> 
     any
 }
 
+/// Distribute small address shifts over adds in 64-bit wrapping arithmetic. Track the
+/// version of each root: RIR variables (including induction variables) can be reassigned.
+pub fn fold_scaled_offsets(f: &mut Func) -> bool {
+    use std::collections::HashMap;
+    let mut changed = false;
+    let mut missing = Vec::new();
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        if !b.insts.iter().any(|i| matches!(i, Inst::IBinI(IOp::Shl, IntTy { bits: 64, .. }, _, _, 1..=3)))
+            || !b.insts.iter().any(|i| matches!(i, Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, ..))) {
+            continue;
+        }
+        let mut versions = HashMap::<VReg, usize>::new();
+        // v = ((root at version t) << shift) + disp.
+        let mut exprs = HashMap::<VReg, (VReg, usize, u8, i64)>::new();
+        let mut shifts = HashMap::new();
+        for (k, inst) in b.insts.iter_mut().enumerate() {
+            let version = |v| versions.get(&v).copied().unwrap_or(0);
+            let expr = |v| exprs.get(&v).copied().filter(|&(r, t, _, _)| version(r) == t)
+                .unwrap_or((v, version(v), 0, 0));
+            let result = match *inst {
+                Inst::Mov(d, x) => Some((d, expr(x))),
+                Inst::IBinI(IOp::Add, IntTy { bits: 64, .. }, d, x, c) => {
+                    let (r, t, sh, off) = expr(x);
+                    Some((d, (r, t, sh, off.wrapping_add(c))))
+                }
+                Inst::IBinI(IOp::Shl, it, d, x, s @ 1..=3) if it.bits == 64 => {
+                    let (r, t, sh, off) = expr(x);
+                    let sh = sh + s as u8;
+                    let off = off.wrapping_shl(s as u32);
+                    if sh < 64 && i32::try_from(off).is_ok() {
+                        if off == 0 {
+                            if sh != s as u8 {
+                                *inst = Inst::IBinI(IOp::Shl, it, d, r, sh as i64);
+                                changed = true;
+                            }
+                            shifts.insert((r, t, sh), (d, k + 1));
+                        } else if let Some(&(scaled, _)) = shifts.get(&(r, t, sh)).filter(|(v, stamp)| version(*v) == *stamp) {
+                            *inst = Inst::IBinI(IOp::Add, it, d, scaled, off);
+                            changed = true;
+                        } else {
+                            missing.push((bi, k, r, sh, off));
+                        }
+                        Some((d, (r, t, sh, off)))
+                    } else { None }
+                }
+                _ => None,
+            };
+            match inst {
+                Inst::LoadX(_, _, _, idx, shift, disp) | Inst::StoreX(_, _, idx, shift, disp, _)
+                | Inst::VLoadX(_, _, idx, shift, disp) | Inst::VStoreX(_, idx, shift, disp, _) => {
+                    let (r, t, sh, off) = expr(*idx);
+                    let total = sh + *shift;
+                    let delta = off.wrapping_shl(*shift as u32).wrapping_add(*disp as i64);
+                    let index = if total <= 3 {
+                        Some((r, total))
+                    } else {
+                        shifts.get(&(r, t, sh)).filter(|(v, stamp)| version(*v) == *stamp)
+                            .map(|&(v, _)| (v, *shift))
+                    };
+                    if let (Some((v, scale)), Ok(delta)) = (index, i32::try_from(delta)) {
+                        if (*idx, *shift, *disp) != (v, scale, delta) {
+                            (*idx, *shift, *disp) = (v, scale, delta);
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for_defs(inst, |d| {
+                versions.insert(d, k + 1);
+                exprs.remove(&d);
+            });
+            if let Some((d, e)) = result { exprs.insert(d, e); }
+        }
+    }
+    // A shift hoisted to a dominating block is also available if neither its
+    // input nor its result can be reassigned. Build dominance only on an actual hit.
+    if !missing.is_empty() && f.blocks.len() > 1 {
+        let mut wanted: HashMap<_, Option<(usize, VReg)>> = missing.iter()
+            .map(|&(_, _, r, sh, _)| ((r, sh), None)).collect();
+        let mut defs = vec![0u32; f.vregs.len()];
+        for p in &f.params { defs[p.0 as usize] += 1; }
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for i in &b.insts {
+                for_defs(i, |d| defs[d.0 as usize] += 1);
+                if let Inst::IBinI(IOp::Shl, IntTy { bits: 64, .. }, d, r, sh @ 1..=63) = *i {
+                    if let Some(site) = wanted.get_mut(&(r, sh as u8)) { site.get_or_insert((bi, d)); }
+                }
+            }
+        }
+        let mut dom = None;
+        for (bi, k, r, sh, off) in missing {
+            let Some((sb, scaled)) = wanted[&(r, sh)] else { continue };
+            if bi == sb || defs[r.0 as usize] != 1 || defs[scaled.0 as usize] != 1 { continue; }
+            let (pre, post, _) = dom.get_or_insert_with(|| dom_numbers(&idoms(f)));
+            if pre[sb] < pre[bi] && post[bi] <= post[sb] && pre[bi] != u32::MAX {
+                let inst = &mut f.blocks[bi].insts[k];
+                if let Inst::IBinI(IOp::Shl, it, d, _, _) = *inst {
+                    *inst = Inst::IBinI(IOp::Add, it, d, scaled, off);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Normalize the bases of adjacent accesses before forming vector snapshots. This
+/// runs after addr_modes, so a materialised base shared by vector pairs stays shared.
+pub fn fold_offset_bases(options: &relax_session::Options, f: &mut Func) -> bool {
+    let changed = !opt_off(options, "-offbase") && fold_constant_bases(f);
+    let native_vectors = options.target.starts_with("aarch64-") || options.target.starts_with("x86_64-");
+    changed | (native_vectors && !options.no_vectorize && !opt_off(options, "-snapshots") && widen_snapshots(f))
+}
+
 /// A memory access through `p = q + k` (a single-def constant offset) reads `[q + k + off]`
 /// when q still holds its value there (defined once, or not redefined between in the block): an
 /// unrolled byte loop's `lea rsi,[r12+1]; movzx edx,byte [rsi-1]` per byte was left by
 /// fold_post_increments and flatten_step_chains; p then dies (the CRC loop of ogg parse_page:
 /// four leas per four bytes). Returns whether an access changed.
-pub fn fold_offset_bases(options: &relax_session::Options, f: &mut Func) -> bool {
-    if opt_off(options, "-offbase") {
-        return false;
-    }
+fn fold_constant_bases(f: &mut Func) -> bool {
     let nv = f.vregs.len();
     let mut ndef = vec![0u32; nv];
     for p in &f.params {
@@ -7556,7 +9769,7 @@ fn rename_operands(i: &Inst, a: &dyn Fn(VReg) -> VReg) -> Inst {
 /// block: t then dies at the copy and the allocator gives both one register.
 /// Candidates: `Mov(x, t)`, x defined more than once, t defined once in the same block before
 /// it, not a parameter and not a value the allocator recomputes (constants, addresses).
-/// MAKEPAD_RUN_OPT=-revar: off (bisection).
+/// RELAX_OPT=-revar: off (bisection).
 pub fn reuse_copied_variables(options: &relax_session::Options, f: &mut Func) -> bool {
     if opt_off(options, "-revar") {
         return false;
@@ -7691,7 +9904,7 @@ pub fn reuse_copied_variables(options: &relax_session::Options, f: &mut Func) ->
     if !ok.iter().any(|&o| o) {
         return false;
     }
-    // MAKEPAD_RUN_OPT=-revarx: indexed memory operands keep the temporary (bisection)
+    // RELAX_OPT=-revarx: indexed memory operands keep the temporary (bisection)
     let indexed = !opt_off(options, "-revarx");
     let mut any = false;
     for bi in 0..nb {
@@ -8049,10 +10262,18 @@ fn slot_conds(f: &Func, slot_of: &dyn Fn(VReg) -> Option<(u32, i64)>, near: &dyn
     (conds, branch)
 }
 
-/// MAKEPAD_RUN_SLOTCOAL_TRACE=1: coalesce_slot_copies' candidates and why copies are none
+/// RELAX_SLOTCOAL_TRACE=1: coalesce_slot_copies' candidates and why copies are none
 fn slotcoal_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("MAKEPAD_RUN_SLOTCOAL_TRACE").is_some())
+    *T.get_or_init(|| std::env::var_os("RELAX_SLOTCOAL_TRACE").is_some())
+}
+
+fn slotcoal_dump() -> Option<&'static str> {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VALUE.get_or_init(|| {
+        let _k = relax_session::phase::kept();
+        std::env::var("RELAX_SLOTCOAL_DUMP").ok()
+    }).as_deref()
 }
 
 /// Slot coalescing along whole copies (O3): `Copy(C <- B)` of one slot's bytes into an equal slot
@@ -8067,7 +10288,7 @@ fn slotcoal_trace() -> bool {
 /// (call result -> peek slot -> current slot -> match scrutinee) on every item.
 /// A slot handed to calls only as the result buffer of an sret callee counts as fully written there
 /// (the callee writes the value; bytes it leaves are padding or an inactive variant's, which Rust
-/// leaves undefined). `prefix`: the smaller-into-larger joins too (MAKEPAD_RUN_OPT=-slotprefix
+/// leaves undefined). `prefix`: the smaller-into-larger joins too (RELAX_OPT=-slotprefix
 /// turns them off). Returns whether any copy went.
 pub fn coalesce_slot_copies(f: &mut Func, prefix: bool) -> bool {
     const NONE: u32 = u32::MAX;
@@ -8077,7 +10298,7 @@ pub fn coalesce_slot_copies(f: &mut Func, prefix: bool) -> bool {
         if ns < 2 {
             return any;
         }
-        if slotcoal_trace() && std::env::var("MAKEPAD_RUN_SLOTCOAL_DUMP").is_ok_and(|n| f.name.contains(&n)) {
+        if slotcoal_trace() && slotcoal_dump().is_some_and(|n| f.name.contains(n)) {
             eprintln!("slotcoal {}: round {} RIR\n{}", f.name, _round, f.dump());
         }
         let sc = slot_scan(f);
@@ -8742,6 +10963,14 @@ pub fn coalesce_slot_copies(f: &mut Func, prefix: bool) -> bool {
                 }
             }
         }
+        // slots handed to a call returning in memory as its result buffer
+        let sret_use: Vec<bool> = (0..ns)
+            .map(|s2| {
+                sc.call_args[s2].iter().any(|&(bi, ii, k)| {
+                    k == 0 && matches!(&f.blocks[bi].insts[ii], Inst::Call(Callee::Fn(id) | Callee::CFn(id, _), _, _) if f.sret_callees.contains(id))
+                })
+            })
+            .collect();
         // join the first good candidate per slot pair (slots may sit in several candidates)
         let mut used = vec![false; ns];
         let mut to: Vec<u32> = (0..ns as u32).collect();
@@ -8757,6 +10986,18 @@ pub fn coalesce_slot_copies(f: &mut Func, prefix: bool) -> bool {
             to[from as usize] = into;
             let al = f.slots[bs as usize].align.max(f.slots[cs as usize].align);
             f.slots[into as usize].align = al;
+            // The joined slot is a call's whole result buffer (`Slot::ret`: every call handed it as
+            // one writes all of it) when one side was and the other is no call's partial one: a
+            // call result moved on whole (`?` hands `rd(..)`'s result to `Try::branch` through
+            // a by-value argument copy, the slot that stays) keeps the flag that spares a guarded
+            // copy's slow call the flush of its result (sroa); a smaller result buffer that
+            // becomes the start of a larger slot is written only in part by its call.
+            let (fr, ir) = (f.slots[from as usize].ret, f.slots[into as usize].ret);
+            f.slots[into as usize].ret = if f.slots[from as usize].size == f.slots[into as usize].size {
+                (fr && (ir || !sret_use[into as usize])) || (ir && !sret_use[from as usize])
+            } else {
+                ir && !sret_use[from as usize]
+            };
             dels.push((cb, ci));
         }
         if dels.is_empty() {
@@ -8781,18 +11022,7 @@ pub fn coalesce_slot_copies(f: &mut Func, prefix: bool) -> bool {
     any
 }
 
-/// Field-wise copies become one `Copy`: in one block, loads from one base whose values only go
-/// to stores at the same distance from another base, covering a contiguous byte range of at least
-/// 16 bytes, are one copy of that range at the last store (LLVM gets there with the SLP
-/// vectorizer and memcpyopt). A derived `Clone` of a struct of `Copy` fields (sandbox reconcile's
-/// `MirrorEntry`, 208 bytes: 49 scalar stores and as many loads) is copied in 16-byte moves, and
-/// the copy is what slot forwarding and coalescing join along. Kept apart: ranges that may
-/// overlap each other, a write in between that may touch either range, a read in between that
-/// may see the destination's bytes early, calls and other effects in between, and a base address
-/// redefined in between.
-pub fn merge_copy_runs(f: &mut Func) -> bool {
-    const NONE: u32 = u32::MAX;
-    let sc = slot_scan(f);
+fn copy_use_counts(f: &Func) -> Vec<u32> {
     let nv = f.vregs.len();
     let mut nuse = vec![0u32; nv];
     let mut tu = Vec::new();
@@ -8806,6 +11036,139 @@ pub fn merge_copy_runs(f: &mut Func) -> bool {
             nuse[v.0 as usize] += 1;
         }
     }
+    nuse
+}
+
+/// A contiguous series of integer loads followed by their stores is a snapshot, even
+/// when the caller supplied overlapping pointers. Keep *all* vector reads before the
+/// first write. A Copy would need a disjointness proof here.
+fn widen_snapshots(f: &mut Func) -> bool {
+    fn load(i: &Inst) -> Option<(VReg, VReg, i32, u8)> {
+        match *i {
+            Inst::Load(Mem::Int(w @ (1 | 2 | 4 | 8), _), v, base, off) => Some((v, base, off, w)),
+            _ => None,
+        }
+    }
+
+    let mut uses = Vec::new();
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        let mut edits = Vec::new();
+        let insts = &f.blocks[bi].insts;
+        for (st, i) in insts.iter().enumerate() {
+            let Inst::Store(Mem::Int(_, _), dst, dst_off, first) = *i else { continue };
+            if st < 2 || load(&insts[st - 1]).is_none() {
+                continue;
+            }
+            // Find the load read by the first store. Earlier unrelated loads can stay.
+            let Some(start) = (0..st)
+                .rev()
+                .take_while(|&j| matches!(insts[j], Inst::Load(Mem::Int(..), ..) | Inst::LoadX(Mem::Int(..), ..)))
+                .find(|&j| matches!(insts[j], Inst::Load(_, v, ..) | Inst::LoadX(_, v, ..) if v == first))
+            else {
+                continue;
+            };
+            let n = st - start;
+            if n < 2 || n > insts.len() - st {
+                continue;
+            }
+            let Some((_, src, _, _)) = load(&insts[start + 1]) else { continue };
+            // addr_modes can fold the first access of a materialised base into [a+b].
+            let first_load = match insts[start] {
+                Inst::LoadX(Mem::Int(w @ (1 | 2 | 4 | 8), _), v, a, b, 0, off) if start > 0 => {
+                    let Inst::IBin(IOp::Add, IntTy { bits: 64, .. }, d, x, y) = insts[start - 1] else { continue };
+                    if d != src || d == a || d == b || !((a, b) == (x, y) || (a, b) == (y, x)) {
+                        continue;
+                    }
+                    (v, src, off, w)
+                }
+                ref i => match load(i) {
+                    Some(field) => field,
+                    None => continue,
+                },
+            };
+            let src_off = first_load.2;
+            if uses.is_empty() {
+                uses = copy_use_counts(f);
+            }
+            let mut bytes = 0i32;
+            for k in 0..n {
+                let field = if k == 0 { Some(first_load) } else { load(&insts[start + k]) };
+                let Some((v, base, off, w)) = field else { break };
+                if base != src
+                    || src_off.checked_add(bytes) != Some(off)
+                    || v == src
+                    || v == dst
+                    || uses[v.0 as usize] != 1
+                    || !matches!(insts[st+k],
+                        Inst::Store(Mem::Int(width, _), db, doff, val)
+                        if width == w && db == dst && val == v && dst_off.checked_add(bytes) == Some(doff))
+                {
+                    break;
+                }
+                let Some(end) = bytes.checked_add(i32::from(w)) else { break };
+                bytes = end;
+                if k + 1 == n && bytes % 16 == 0 {
+                    edits.push((start, st, src, src_off, dst, dst_off, bytes));
+                }
+            }
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        changed = true;
+        let mut old = std::mem::take(&mut f.blocks[bi].insts).into_iter();
+        let mut pos = std::mem::take(&mut f.blocks[bi].pos);
+        if !pos.is_empty() {
+            pos.resize(old.len(), 0);
+        }
+        let mut next = Vec::with_capacity(old.len());
+        let mut positions = Vec::with_capacity(pos.len());
+        let mut cursor = 0;
+        for (start, st, src, so, dst, doff, bytes) in edits {
+            next.extend(old.by_ref().take(start - cursor));
+            if !pos.is_empty() {
+                positions.extend_from_slice(&pos[cursor..start]);
+            }
+            let mut stores = Vec::new();
+            for off in (0..bytes).step_by(16) {
+                let v = f.vreg(Cls::V128);
+                next.push(Inst::VLoad(v, src, so + off));
+                stores.push(Inst::VStore(dst, doff + off, v));
+                if !pos.is_empty() {
+                    positions.push(pos[start]);
+                }
+            }
+            if !pos.is_empty() {
+                positions.resize(positions.len() + stores.len(), pos[st]);
+            }
+            next.extend(stores);
+            cursor = st + (st - start);
+            old.by_ref().nth(cursor - start - 1);
+        }
+        next.extend(old);
+        if !pos.is_empty() {
+            positions.extend_from_slice(&pos[cursor..]);
+        }
+        f.blocks[bi].insts = next;
+        f.blocks[bi].pos = positions;
+    }
+    changed
+}
+
+/// Field-wise copies become one `Copy`: in one block, loads from one base whose values only go
+/// to stores at the same distance from another base, covering a contiguous byte range of at least
+/// 16 bytes, are one copy of that range at the last store (LLVM gets there with the SLP
+/// vectorizer and memcpyopt). A derived `Clone` of a struct of `Copy` fields (an app's reconcile
+/// `MirrorEntry`, 208 bytes: 49 scalar stores and as many loads) is copied in 16-byte moves, and
+/// the copy is what slot forwarding and coalescing join along. Kept apart: ranges that may
+/// overlap each other, a write in between that may touch either range, a read in between that
+/// may see the destination's bytes early, calls and other effects in between, and a base address
+/// redefined in between.
+pub fn merge_copy_runs(f: &mut Func) -> bool {
+    const NONE: u32 = u32::MAX;
+    let sc = slot_scan(f);
+    let nuse = copy_use_counts(f);
     // (base, offset, length) of two accesses: may they share a byte?
     let place = |v: VReg| -> (u32, i64) { sc.vs[v.0 as usize] };
     let may_overlap = |a: VReg, ao: i64, al: i64, b: VReg, bo: i64, bl: i64| -> bool {
@@ -8998,8 +11361,14 @@ mod rotate_tests {
     #[test]
     fn rotation_keeps_a_header_value_the_body_reads() {
         let (mut f, i, c) = counted_loop();
+        // a counted build's counts: one entry, 100 iterations
+        for (b, n) in [1.0, 101.0, 100.0, 1.0].into_iter().enumerate() {
+            f.blocks[b].count = n;
+        }
         rotate_loops(&mut f);
         f.verify().unwrap();
+        // the header runs on entry only now, the latch's copy of its test each iteration
+        assert_eq!((f.blocks[1].count, f.blocks[2].count), (1.0, 100.0), "the rotated header keeps only its entries' count");
         // the latch runs the test itself: i keeps its vreg (the body reads it), c gets a fresh one
         let l = &f.blocks[2];
         assert!(matches!(l.term, Term::Branch(c2, 2, 3) if c2 != c));
@@ -9204,11 +11573,85 @@ mod rotate_tests {
             }
         }
     }
+
+    /// A signed division's overflow check in a loop: `(b == -1) & (a == MIN)` with `b == -1`
+    /// hoisted out (a flag from another block). The branch tests the flag; the block's compare
+    /// moves to a new block reached only when the flag holds. A plain value (not a compare's
+    /// result) in place of the flag is a bitwise `&` and stays.
+    #[test]
+    fn branch_on_flag_and_compare_splits() {
+        for plain in [false, true] {
+            let mut f = Func::new("divcheck".into(), 0);
+            let (a, b) = (f.vreg(Cls::I), f.vreg(Cls::I));
+            f.params.extend([a, b]);
+            f.rets.push(Cls::I);
+            let (x, y, c, r1, r2) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            for _ in 0..4 {
+                f.block();
+            }
+            f.blocks[0].insts = if plain { vec![Inst::IBinI(IOp::Add, U64T, x, b, 1)] } else { vec![Inst::ICmpI(Cond::Eq, true, x, b, -1)] };
+            f.blocks[0].term = Term::Jump(1);
+            f.blocks[1].insts = vec![Inst::ICmpI(Cond::Eq, true, y, a, i64::MIN), Inst::IBin(IOp::And, U64T, c, x, y)];
+            f.blocks[1].term = Term::Branch(c, 2, 3);
+            f.blocks[2].insts = vec![Inst::Iconst(r1, 1)];
+            f.blocks[2].term = Term::Ret(vec![r1]);
+            f.blocks[3].insts = vec![Inst::Iconst(r2, 2)];
+            f.blocks[3].term = Term::Ret(vec![r2]);
+            for b in &mut f.blocks {
+                b.pos = vec![0; b.insts.len()];
+            }
+            let opts = relax_session::Options::default();
+            let changed = relax_backend::passes::split_branch_conditions(&opts, &mut f);
+            f.verify().unwrap();
+            let b1 = f.blocks.iter().position(|bl| bl.insts.iter().any(|i| matches!(i, Inst::IBin(IOp::And, ..))) || matches!(bl.term, Term::Branch(cv, _, _) if cv == x)).unwrap();
+            if plain {
+                assert!(!changed && matches!(f.blocks[b1].term, Term::Branch(cv, _, _) if cv == c), "a bitwise & of a plain value is not a branch condition pair");
+                continue;
+            }
+            assert!(changed);
+            let ret_of = |b: u32| match &f.blocks[b as usize].term { Term::Ret(v) => v[0], _ => panic!() };
+            // the flag first: false -> r2; true -> the block that compares a with MIN
+            assert!(f.blocks[b1].insts.is_empty(), "the compare left the flag's block: {:?}", f.blocks[b1].insts);
+            let Term::Branch(cx, tx, ex) = f.blocks[b1].term else { panic!() };
+            assert_eq!((cx, ret_of(ex)), (x, r2));
+            assert!(matches!(f.blocks[tx as usize].insts[..], [Inst::ICmpI(Cond::Eq, true, d, s, k)] if d == y && s == a && k == i64::MIN));
+            let Term::Branch(cy, ty, ey) = f.blocks[tx as usize].term else { panic!() };
+            assert_eq!((cy, ret_of(ty), ret_of(ey)), (y, r1, r2));
+        }
+    }
 }
 
 #[cfg(test)]
 mod merge_slot_addr_tests {
     use super::*;
+
+    #[test]
+    fn copied_enum_payload_keeps_its_offset_and_snapshot() {
+        let mut f = Func::new("payload".into(), 0);
+        let (a, b) = (f.slot(152, 8), f.slot(144, 8));
+        let (base, payload, tmp, field, out, value) =
+            (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        f.params.push(out);
+        f.rets.push(Cls::I);
+        f.block();
+        f.blocks[0].insts = vec![
+            Inst::SlotAddr(base, a), Inst::SlotAddr(tmp, b),
+            Inst::IBinI(IOp::Add, U64, payload, base, 8), Inst::Copy(tmp, payload, 144),
+            Inst::IBinI(IOp::Add, U64, field, tmp, 32), Inst::Load(Mem::Int(8, false), value, field, 0),
+            Inst::Copy(out, tmp, 144),
+        ];
+        f.blocks[0].term = Term::Ret(vec![value]);
+        let mut dirty = f.clone();
+        dirty.blocks[0].insts.insert(4, Inst::Store(Mem::Int(8, false), base, 40, out));
+        assert!(!forward_slot_copies(&mut dirty), "the field read needs the pre-store bytes");
+        assert!(forward_slot_copies(&mut f));
+        let scan = slot_scan(&f);
+        assert_eq!(scan.vs[tmp.0 as usize], (a, 8));
+        assert_eq!(scan.vs[field.0 as usize], (a, 40));
+        assert_eq!(f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Copy(..))).count(), 1);
+        assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotAddr(_, slot) if *slot == b)));
+        assert_eq!(compact_slots(&mut f), 144);
+    }
 
     /// `x = if c { None } else { Some(*p) }` then `x` moved into `y` and read: lowering /
     /// inlining define y's address on both paths into the merge. One entry definition makes
@@ -9325,4 +11768,13 @@ mod post_increment_tests {
         let mut f = walk(true);
         assert!(!fold_post_increments(&mut f));
     }
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&HIST, [const { std::sync::atomic::AtomicU64::new(0) }; 12]);
+    reset(&UNWIND_HOSTS, std::sync::OnceLock::new());
+    reset(&INVOKES_SEEN, std::sync::atomic::AtomicU64::new(0));
+    reset(&INVOKES_DEMOTED, std::sync::atomic::AtomicU64::new(0));
 }

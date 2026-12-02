@@ -18,7 +18,7 @@ impl<T: ?Sized + Unsize<U>, U: ?Sized> crate::ops::CoerceUnsized<Arc<U>> for Arc
 impl<T: ?Sized + Unsize<U>, U: ?Sized> crate::ops::CoerceUnsized<Weak<U>> for Weak<T> {}
 unsafe impl<T: ?Sized> PinSafePointer for Arc<T> {}
 use crate::ptr;
-use crate::rc::{alloc_block, free_block, header_of, is_dangling, value_offset, Header, DANGLING};
+use crate::rc::{alloc_block, free_block_of, header_of, is_dangling, Header, DANGLING};
 
 const RELAXED: u8 = 0;
 const RELEASE: u8 = 1;
@@ -57,6 +57,11 @@ impl<T> Arc<T> {
         Arc { ptr: unsafe { ptr::NonNull::new_unchecked(p) }, _marker: crate::marker::PhantomData }
     }
 
+    pub fn pin(data: T) -> crate::pin::Pin<Arc<T>> {
+        // The value stays in the Arc allocation when its owning handle moves.
+        unsafe { crate::pin::Pin::new_unchecked(Self::new(data)) }
+    }
+
     pub fn new_cyclic<F: FnOnce(&Weak<T>) -> T>(data_fn: F) -> Arc<T> {
         let (h, p) = alloc_block(crate::mem::size_of::<T>(), crate::mem::align_of::<T>(), 0, 1);
         let p = p as *mut T;
@@ -82,6 +87,28 @@ impl<T> Arc<T> {
             crate::mem::forget(this);
             drop(weak);
             Ok(elem)
+        }
+    }
+
+    /// rustc 1.100.0 (smart_pointer_map): `f` of the value, in the same allocation when this is the only
+    /// reference and `U` fits it exactly
+    pub fn map<U>(this: Self, f: impl FnOnce(&T) -> U) -> Arc<U> {
+        if crate::mem::size_of::<T>() == crate::mem::size_of::<U>()
+            && crate::mem::align_of::<T>() == crate::mem::align_of::<U>()
+            && Arc::is_unique(&this)
+        {
+            unsafe {
+                let ptr = Arc::into_raw(this);
+                let value = ptr::read(ptr);
+                let mut allocation = Arc::from_raw(ptr as *const crate::mem::MaybeUninit<U>);
+                Arc::get_mut_unchecked(&mut allocation).write(f(&value));
+                allocation.assume_init()
+            }
+        } else {
+            let output = f(&*this);
+            let ptr = Arc::into_raw(this);
+            unsafe { Arc::decrement_strong_count(ptr) }
+            Arc::new(output)
         }
     }
 
@@ -133,7 +160,7 @@ impl<T: ?Sized + crate::clone_uninit::CloneToUninit> Arc<T> {
                 let size = crate::intrinsics_mem::size_of_val(&*p);
                 let align = crate::intrinsics_mem::align_of_val(&*p);
                 let (nh, np) = alloc_block(size, align, 1, 1);
-                let guard = crate::rc::FreeBlockGuard(nh);
+                let guard = crate::rc::FreeBlockGuard(nh, size, align);
                 (*p).clone_to_uninit(np);
                 crate::mem::forget(guard);
                 *this = Arc::from_parts(crate::clone_uninit::with_addr(p, np));
@@ -189,6 +216,14 @@ impl<T: ?Sized> Arc<T> {
 
     pub fn strong_count(this: &Arc<T>) -> usize {
         unsafe { ia::atomic_load(strong_ptr(header_of(this.ptr.as_ptr())) as *const usize, ACQUIRE) }
+    }
+
+    /// The only Arc, and no Weak exists (alloc's private `is_unique`).
+    fn is_unique(this: &Arc<T>) -> bool {
+        unsafe {
+            ia::atomic_load(weak_ptr(header_of(this.ptr.as_ptr())) as *const usize, ACQUIRE) == 1
+                && ia::atomic_load(strong_ptr(header_of(this.ptr.as_ptr())) as *const usize, ACQUIRE) == 1
+        }
     }
 
     /// Mutable access when this is the only Arc and no Weak exists.
@@ -332,6 +367,38 @@ impl<'a, T: Clone> From<&'a [T]> for Arc<[T]> {
     }
 }
 
+// library/alloc/src/rcs/arc.rs:4095,4135,4223,4250 @8d1a764
+impl<'a, T: Clone> From<&'a mut [T]> for Arc<[T]> {
+    fn from(v: &'a mut [T]) -> Arc<[T]> {
+        Arc::from(&*v)
+    }
+}
+
+impl<'a> From<&'a mut str> for Arc<str> {
+    fn from(v: &'a mut str) -> Arc<str> {
+        Arc::from(&*v)
+    }
+}
+
+impl<'a, B> From<crate::borrow::Cow<'a, B>> for Arc<B>
+where
+    B: crate::borrow::ToOwned + ?Sized,
+    Arc<B>: From<&'a B> + From<<B as crate::borrow::ToOwned>::Owned>,
+{
+    fn from(cow: crate::borrow::Cow<'a, B>) -> Arc<B> {
+        match cow {
+            crate::borrow::Cow::Borrowed(s) => Arc::from(s),
+            crate::borrow::Cow::Owned(s) => Arc::from(s),
+        }
+    }
+}
+
+impl From<Arc<str>> for Arc<[u8]> {
+    fn from(rc: Arc<str>) -> Arc<[u8]> {
+        unsafe { Arc::from_raw(Arc::into_raw(rc) as *const [u8]) }
+    }
+}
+
 /// Moves a boxed (possibly unsized) value into a new Arc block and frees the box's allocation.
 impl<T: ?Sized> From<crate::boxed::Box<T>> for Arc<T> {
     fn from(b: crate::boxed::Box<T>) -> Arc<T> {
@@ -432,6 +499,20 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Arc<T> {
     }
 }
 
+impl<T: ?Sized + crate::error::Error> crate::error::Error for Arc<T> {
+    fn cause(&self) -> Option<&dyn crate::error::Error> {
+        crate::error::Error::cause(&**self)
+    }
+
+    fn source(&self) -> Option<&(dyn crate::error::Error + 'static)> {
+        crate::error::Error::source(&**self)
+    }
+
+    fn provide<'a>(&'a self, request: &mut crate::error::Request<'a>) {
+        crate::error::Error::provide(&**self, request);
+    }
+}
+
 impl<T: ?Sized> fmt::Pointer for Arc<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Pointer::fmt(&(self.ptr.as_ptr() as *const T), f)
@@ -455,6 +536,17 @@ impl<T> Weak<T> {
 }
 
 impl<T: ?Sized> Weak<T> {
+    pub fn into_raw(self) -> *const T {
+        let p = self.ptr.as_ptr() as *const T;
+        crate::mem::forget(self);
+        p
+    }
+
+    /// Reclaims the weak count transferred by `into_raw`, including an empty Weak.
+    pub unsafe fn from_raw(p: *const T) -> Weak<T> {
+        Weak { ptr: unsafe { ptr::NonNull::new_unchecked(p as *mut T) } }
+    }
+
     pub fn upgrade(&self) -> Option<Arc<T>> {
         if is_dangling(self.ptr.as_ptr()) {
             return None;
@@ -528,7 +620,7 @@ unsafe impl<#[may_dangle] T: ?Sized> Drop for Weak<T> {
         if old == 1 {
             unsafe {
                 ia::atomic_fence(ACQUIRE);
-                free_block(header_of(self.ptr.as_ptr()));
+                free_block_of(self.ptr.as_ptr());
             }
         }
     }

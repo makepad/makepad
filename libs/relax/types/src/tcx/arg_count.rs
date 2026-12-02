@@ -2,7 +2,7 @@
 //! errors/wrong_number_of_generic_args.rs: a path segment's generic arguments against the
 //! definition's own generic parameters (E0107).
 use super::{DefId, DefKind, Program, Tcx};
-use crate::ast::{self, GenericArg, GenericArgs, GenericParamKind, ItemKind};
+use crate::ast::{self, GenericArgs, GenericArgKind, GenericArgsKind, GenericParamKind, ItemKind};
 
 /// rustc GenericArgPosition: a type/trait path, or a value path (fn, method, ctor).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,9 +37,7 @@ impl Tcx {
         }
         if let ItemKind::Fn(sig, _, _) = &item.kind {
             let sig = ast.fn_sig(*sig);
-            let mut found = Vec::new();
-            for p in ast.list(sig.params) { super::collect_argument_impl_traits(ast, p.ty, &mut found); }
-            c.synth = found.len();
+            c.synth = super::fn_impl_trait_params(ast, sig).len();
         }
         if let Some(n) = early_lifetimes { c.lifetimes = n; }
         c
@@ -80,12 +78,13 @@ impl Tcx {
     pub fn check_generic_arg_count(&self, prog: &Program, d: DefId, args: Option<&GenericArgs>, ast: &ast::Ast,
         counts: OwnCounts, pos: ArgPosition, infer_args: bool, late_bound: bool) -> Vec<String> {
         let (mut lifetime_args, mut generic_args) = (0usize, 0usize);
-        let has_brackets = matches!(args, Some(GenericArgs::Angle(_)));
-        if let Some(GenericArgs::Angle(v)) = args {
-            for a in ast.list(*v) {
-                match a {
-                    GenericArg::Lifetime(_) => lifetime_args += 1,
-                    GenericArg::Type(_) | GenericArg::Const(_) => generic_args += 1,
+        let args = args.map(|args| args.kind());
+        let has_brackets = matches!(args, Some(GenericArgsKind::Angle(_)));
+        if let Some(GenericArgsKind::Angle(v)) = args {
+            for a in ast.list(v) {
+                match a.kind() {
+                    GenericArgKind::Lifetime(_) => lifetime_args += 1,
+                    GenericArgKind::Type(_) | GenericArgKind::Const(_) => generic_args += 1,
                     _ => {}
                 }
             }

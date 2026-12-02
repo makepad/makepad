@@ -1,4 +1,4 @@
-//! Domain-local statics (local/agent_state/fast-rust/android/DESIGN-domains.md §2).
+//! Domain-local statics.
 //!
 //! Several apps ("domains") may run in one process on the same compiled code, so each needs its
 //! own copy of every static. A domain symbol (`SymClass::Domain`: a static, a writable block
@@ -18,10 +18,12 @@
 //!   data) are rebased, words that point into shared read-only data stay. The attribution of
 //!   words and the image bytes are the sandbox's (`sandbox::provenance_words`, `initial_bytes`):
 //!   the same "one data image, pointers relocated per copy" machinery, a second client.
-//! - A static laid out after a domain exists is copied into every live block (`materialize`).
+//! - A late static is copied into the live blocks that use its unit's layout (`materialize`).
 //! - Threads: a thread JIT code starts inherits its parent's base (std's thread start calls
 //!   `relax_domain_base` / `relax_domain_enter`); `call_jit` runs in the unit's domain 0; a
-//!   thread that native code starts gets the runtime unit's compile domain from `rt_tls_block`.
+//!   thread that native code starts gets the runtime unit's compile domain from `rt_tls_block`,
+//!   and its calls into the program (`jit::app_call`) run in the run's app domain (`RUN_SCOPE`)
+//!   unless a scope put it in a domain (`foreign_enter`).
 //!
 //! A constant's value is shared read-only data, but one that points at a static (`const C:
 //! &AtomicU32 = &S`), or at other per-domain data, directly or through data it points to, would
@@ -62,7 +64,7 @@ pub(crate) fn const_copy(u: &Unit, addr: u64) -> u64 {
 /// static initializer that runs as code fills its promoted temporaries (`&CONST` /
 /// `&[..]` borrows lowered as a per-domain block written by the initializer, lower.rs
 /// promote_rvalue) in the compile domain only; without their images every other domain's copy
-/// of the static pointed at zeroed blocks (Sandbox's race kit read each event payload's
+/// of the static pointed at zeroed blocks (a game's kit read each event payload's
 /// FieldDefs as zeros: no names). `rehome` does the same for constants.
 pub(crate) fn capture_static(u: &Unit, sym: Sym) {
     crate::sandbox::capture_initial_data(u, sym);
@@ -161,8 +163,9 @@ fn rehome(u: &Unit, addr: u64, seen: &mut std::collections::HashMap<u64, u64>, f
     new
 }
 
-/// Blocks of the domains other than the compile domain, by base.
-static BLOCKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Each block made by `create` and its creating unit's compile-domain base. Only that unit's
+/// symbols describe the statics at offsets in the block.
+static BLOCKS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// Bytes of a domain block (the unit's writable region; a block is address space until touched).
 pub const BLOCK_SIZE: usize = crate::jit::UNIT_RW_SIZE as usize;
@@ -183,14 +186,42 @@ pub fn current() -> u64 {
 
 /// Puts the calling thread in the domain whose block is `base`; returns the one it was in.
 pub fn enter(base: u64) -> u64 {
-    let slot = crate::jit::tls_block() as *mut u64;
     register_current(base);
+    select(base)
+}
+
+/// Switches the static block and heap together, preserving the thread's registrations.
+pub(crate) fn select(base: u64) -> u64 {
+    let slot = crate::jit::tls_block() as *mut u64;
     let heap = domains().iter().find(|d| d.info.base == base && base != 0)
         .and_then(|d| d.heap.as_deref()).map_or(std::ptr::null(), |h| h as *const _);
     unsafe {
         crate::zone_alloc::domain::enter(heap);
         std::mem::replace(&mut *slot, base)
     }
+}
+
+/// An initializer borrows the compiler thread. Its scope owns only a registration it added.
+pub(crate) fn enter_initializer(base: u64, previous: u64) -> impl Drop {
+    struct Initializer {
+        base: u64,
+        previous: u64,
+        token: u64,
+        _thread: std::marker::PhantomData<*mut ()>,
+    }
+    impl Drop for Initializer {
+        fn drop(&mut self) {
+            if current() != self.previous { select(self.previous); }
+            if self.token != 0 {
+                let t = unsafe { crate::domain_threads::data(crate::jit::tls_block()) };
+                t.registrations.retain(|&r| r != (self.base, self.token));
+                thread_finished(self.base, self.token);
+            }
+        }
+    }
+    let scope = Initializer { base, previous, token: register_current(base), _thread: std::marker::PhantomData };
+    if base != previous { select(base); }
+    scope
 }
 
 /// A domain's code as something native calls it back with (`foreign_scope`): its static block
@@ -230,6 +261,18 @@ pub fn foreign_scope_of(base: u64) -> u64 {
     scope_record(base, heap)
 }
 
+/// The run's app domain (`run::app_domain`) as a `foreign_scope` record, for a call native code
+/// makes on a thread that is in no domain (`jit::app_call`: a waker, a UI router, any callback
+/// passed on with no scope of its own). 0: no app domain launched, a program run directly is in
+/// the compile domain itself. A record of a run that ended enters nothing (`destroy`).
+static RUN_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `RUN_SCOPE`: no lock, a realtime thread reads it.
+#[inline]
+pub(crate) fn run_scope() -> u64 {
+    RUN_SCOPE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn scope_record(base: u64, heap: *const ()) -> u64 {
     if base == 0 {
         return 0;
@@ -254,6 +297,8 @@ pub struct ForeignSaved {
 }
 
 impl ForeignSaved {
+    const NONE: Self = Self { base: 0, heap: std::ptr::null(), entered: false };
+
     /// As plain words (a host hook that cannot name this type carries it so).
     pub fn into_words(self) -> [u64; 3] {
         [self.base, self.heap as u64, self.entered as u64]
@@ -264,20 +309,26 @@ impl ForeignSaved {
 }
 
 /// Puts the calling thread (any: a realtime audio thread, a driver's worker) in the domain of
-/// `scope` (`foreign_scope`) for a call into its code. Realtime safe: no lock, no allocation but
-/// the thread's own thread-local block on its first call into JIT code (as that first call
-/// would anyway). Nests; `foreign_leave` puts back what it found.
+/// `scope` (`foreign_scope`) for a call into its code. A switch of arenas
+/// briefly takes their chunk locks. Staying in the same domain takes no lock or allocation.
+/// A thread's first call into JIT code sets up its TLS. `foreign_leave` restores nested scopes.
 #[inline]
 pub fn foreign_enter(scope: u64) -> ForeignSaved {
-    let none = ForeignSaved { base: 0, heap: std::ptr::null(), entered: false };
-    if scope == 0 {
-        return none;
-    }
+    enter_foreign_scope(scope, false).unwrap_or(ForeignSaved::NONE)
+}
+
+/// An allocator call already in its owner's domain keeps the calling thread's current TLS.
+/// An unpublished scope has no code to enter, even when the unit still hosts other domains.
+pub(crate) fn enter_foreign_scope(scope: u64, keep_current: bool) -> Option<ForeignSaved> {
+    if scope == 0 { return None; }
     let s = unsafe { &*(scope as *const ForeignScope) };
     let base = s.base.load(std::sync::atomic::Ordering::Acquire);
-    if base == 0 {
-        return none;
+    if base == 0 { return None; }
+    if keep_current && crate::zone_alloc::domain::current() == s.heap {
+        let slot = crate::jit::tls_block_if_any();
+        if slot != 0 && unsafe { *(slot as *const u64) } == base { return Some(ForeignSaved::NONE); }
     }
+    crate::jit::fresh_thread();
     let slot = crate::jit::tls_block() as *mut u64;
     let heap = crate::zone_alloc::domain::current();
     unsafe {
@@ -285,7 +336,7 @@ pub fn foreign_enter(scope: u64) -> ForeignSaved {
         if heap != s.heap {
             crate::zone_alloc::domain::restore(s.heap);
         }
-        ForeignSaved { base: prev, heap, entered: true }
+        Some(ForeignSaved { base: prev, heap, entered: true })
     }
 }
 
@@ -323,16 +374,33 @@ pub extern "C" fn relax_domain_enter(base: u64, token: u64) {
             if token != 0 { t.registrations.push((base, token)); }
         }
         enter(base);
+        if let Some(d) = domains().iter_mut().find(|d| d.info.base == base) {
+            if let Some(t) = d.threads.iter_mut().find(|t| t.token == token) {
+                t.os_id = crate::inspect::threads::self_os_id();
+                t.handle = crate::os::thread::current();
+                t.waiting = crate::os::thread::waiting_cell();
+            }
+        }
     })
 }
 
-fn register_current(base: u64) {
-    if base == 0 { return; }
+fn register_current(base: u64) -> u64 {
+    if base == 0 { return 0; }
     let _kept = crate::zone_alloc::kept();
     let t = unsafe { crate::domain_threads::data(crate::jit::tls_block()) };
-    if t.registrations.iter().any(|r| r.0 == base) { return; }
+    if t.registrations.iter().any(|r| r.0 == base) { return 0; }
     let token = relax_domain_reserve(base);
-    if token != 0 { t.registrations.push((base, token)); }
+    if token != 0 {
+        t.registrations.push((base, token));
+        if let Some(d) = domains().iter_mut().find(|d| d.info.base == base) {
+            if let Some(t) = d.threads.iter_mut().find(|t| t.token == token) {
+                t.os_id = crate::inspect::threads::self_os_id();
+                t.handle = crate::os::thread::current();
+                t.waiting = crate::os::thread::waiting_cell();
+            }
+        }
+    }
+    token
 }
 
 static NEXT_THREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -342,7 +410,7 @@ pub extern "C" fn relax_domain_reserve(base: u64) -> u64 {
     crate::jit::host_boundary("relax_domain_reserve", move || {
         let token = NEXT_THREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(d) = domains().iter_mut().find(|d| d.info.base == base && base != 0) {
-            d.threads.push((token, format!("thread-{token}")));
+            d.threads.push(DomainThread::new(token, format!("thread-{token}"), 0, 0));
             return token;
         }
         0
@@ -383,13 +451,15 @@ impl Callback {
         let token = {
             let mut ds = domains();
             let d = ds.iter_mut().find(|d| d.info.base == self.base && d.started == self.started)?;
-            if d.info.id == 0 { drop(ds); return Some(f()); }
+            if d.info.id == 0 { drop(ds); return crate::jit::guarded(f); }
             if d.reclaiming || !cleanup && (d.cancel || !matches!(d.info.state, DomainState::Running)) { return None; }
             let token = NEXT_THREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            d.threads.push((token, "host callback".into()));
+            d.threads.push(DomainThread::new(token, "host callback".into(), crate::inspect::threads::self_os_id(), crate::os::thread::current()));
             token
         };
-        Some(crate::jit::domain_callback(self.base, token, f))
+        // (under a recovery point: a run's end that comes while it is in the program's code ends
+        // the call, None, instead of leaving the thread in the ended code with what it holds)
+        crate::jit::domain_callback(self.base, token, || crate::jit::guarded(f))
     }
 }
 
@@ -400,20 +470,20 @@ pub extern "C" fn relax_domain_name(name: *const u8) {
         let Some((_, token)) = t.registrations.iter().find(|r| r.0 == base) else { return };
         let name = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned();
         if let Some(d) = domains().iter_mut().find(|d| d.info.base == base) {
-            if let Some(entry) = d.threads.iter_mut().find(|e| e.0 == *token) { entry.1 = name; }
+            if let Some(entry) = d.threads.iter_mut().find(|e| e.token == *token) { entry.name = name; }
         }
     })
 }
 
-/// Called after the TLS block and every Relax std TLS destructor are finished (also on a
-/// failed OS spawn, while the parent still holds its own registration).
+/// Releases one reservation when a thread finishes its TLS destructors, its spawn fails, or
+/// the initializer that reserved it returns. The last release can complete domain teardown.
 pub extern "C" fn thread_finished(base: u64, token: u64) {
     crate::jit::host_boundary("thread_finished", move || {
         if token == 0 { return; }
         let id = {
             let mut ds = domains();
             let Some(d) = ds.iter_mut().find(|d| d.info.base == base) else { return };
-            d.threads.retain(|e| e.0 != token);
+            d.threads.retain(|e| e.token != token);
             d.info.id
         };
         teardown(id);
@@ -455,6 +525,61 @@ fn materialize_in(u: &Unit, base: u64, sym: u32, seen: &mut HashSet<u32>) {
     }
 }
 
+/// The statics of the definitions `ours` takes whose bytes in the compile domain (domain 0) are no
+/// longer their initial images, counting the writable blocks and data each points to: how many
+/// statics, and every symbol whose bytes differ (`restore_initial` writes them back). A live test
+/// session's rerun reads it (harness_live.rs `fresh_statics`). Domain 0's images already hold its
+/// own addresses, so no word needs rebasing.
+pub(crate) fn changed_statics(u: &Unit, ours: impl Fn(crate::program::DefId) -> bool) -> (usize, Vec<u32>) {
+    let ids: Vec<u32> = u.syms.initial_data.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+    let mut seen = HashSet::new();
+    let mut syms = Vec::new();
+    let mut statics = 0;
+    for id in ids {
+        if matches!(u.syms.kind(id), Some(SymKind::Static(d)) if ours(d)) && changed_in(u, id, &mut seen, &mut syms) {
+            statics += 1;
+        }
+    }
+    (statics, syms)
+}
+
+/// `changed_statics` of one symbol and the writable storage its image points to (a static it
+/// names is its own entry): whether any of it differs.
+fn changed_in(u: &Unit, sym: u32, seen: &mut HashSet<u32>, syms: &mut Vec<u32>) -> bool {
+    if !seen.insert(sym) {
+        return false;
+    }
+    let Some(own) = offset_of(u, Sym::new(sym)) else { return false };
+    let Ok(bytes) = initial_bytes(u, sym) else { return false };
+    let now = unsafe { std::slice::from_raw_parts((u.syms.dom0() + own) as *const u8, bytes.len()) };
+    let mut changed = now != &bytes[..];
+    if changed {
+        syms.push(sym);
+    }
+    for (_, t) in provenance_words(u, &bytes) {
+        if !matches!(u.syms.kind(t.id), Some(SymKind::Static(_))) {
+            changed |= changed_in(u, t.id, seen, syms);
+        }
+    }
+    changed
+}
+
+/// Writes the initial images of `syms` (`changed_statics`) back into the compile domain. The
+/// caller makes sure no thread runs in it.
+pub(crate) fn restore_initial(u: &Unit, syms: &[u32]) {
+    for &sym in syms {
+        let (Some(own), Ok(bytes)) = (offset_of(u, Sym::new(sym)), initial_bytes(u, sym)) else { continue };
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (u.syms.dom0() + own) as *mut u8, bytes.len()) };
+    }
+}
+
+/// The threads the domain whose block is at `base` counts on besides the one whose OS id is
+/// `but` (a live test session's harness): their names. One reserved and not started yet counts.
+pub(crate) fn threads_besides(base: u64, but: u64) -> Vec<String> {
+    domains().iter().find(|d| d.info.base == base)
+        .map_or_else(Vec::new, |d| d.threads.iter().filter(|t| t.os_id != but).map(|t| t.name.clone()).collect())
+}
+
 /// Makes a new domain's block: reserved once (it never moves), holding the initial image of
 /// every static laid out so far. Returns its base.
 pub fn create(u: &Unit) -> u64 {
@@ -467,33 +592,45 @@ pub fn create(u: &Unit) -> u64 {
     }
     {
         let _kept = crate::zone_alloc::kept();
-        BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).push(base);
+        BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).push((base, u.syms.dom0()));
     }
+    // (a program's signal handler then finds room in the resource table from its first create)
+    crate::domain_res::make_room();
     base
 }
 
 /// Gives a domain's block back (every thread of the domain is gone).
 pub fn destroy(base: u64) {
+    unpublish(base);
+    release(base);
+}
+
+fn unpublish(base: u64) {
     for sc in SCOPES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let _ = sc.base.compare_exchange(base, 0, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Relaxed);
     }
     forget_tls_keys(base);
-    BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| *b != base);
+    BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(b, _)| b != base);
+}
+
+fn release(base: u64) {
     if crate::web32::on() { crate::web32::free(base, BLOCK_SIZE) } else { crate::os::mem::free(base, BLOCK_SIZE) }
 }
 
-/// A static was just laid out (jit.rs `static_addr`, after its initial image was captured): copy
-/// it into the live blocks. No other domain: nothing to do.
+/// Copies a newly captured image into this unit's live blocks. Another unit can have an
+/// unrelated static at the same offset, including while a live edit runs its proc macros.
 pub(crate) fn materialize(u: &Unit, sym: Sym) {
     let blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    for &base in blocks.iter() {
-        materialize_in(u, base, sym.id, &mut HashSet::new());
+    for &(base, owner) in blocks.iter() {
+        if owner == u.syms.dom0() {
+            materialize_in(u, base, sym.id, &mut HashSet::new());
+        }
     }
 }
 
 /// The live blocks other than domain 0 (tests, inspect).
 pub fn blocks() -> Vec<u64> {
-    BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|&(base, _)| base).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -516,8 +653,6 @@ pub enum DomainState {
     Exited(i32),
     /// `stop` marked it
     Stopped,
-    /// Cooperative shutdown timed out. Its entire domain remains owned, even if it later ends.
-    Leaked { threads: usize },
 }
 
 /// Runs a closure on the calling thread, with whatever the host sets up around it (its
@@ -573,7 +708,198 @@ pub struct DomainInfo {
     pub arena_committed: usize,
     /// bytes touched in small chunks / in live slots / in large blocks (the arena's detail)
     pub arena_detail: (usize, usize, usize),
+    /// address space the heap's regions reserved (a full region makes the heap reserve another)
+    pub arena_reserved: usize,
     pub static_committed: u64,
+}
+
+/// A thread a domain counts on.
+struct DomainThread {
+    token: u64,
+    name: String,
+    os_id: u64,
+    /// what `os::thread::kick` takes; 0 until the thread entered
+    handle: u64,
+    /// `os::thread::waiting_cell`, once it entered
+    waiting: usize,
+}
+
+impl DomainThread {
+    fn new(token: u64, name: String, os_id: u64, handle: u64) -> DomainThread {
+        // (a handle here: made on the thread itself)
+        DomainThread { token, name, os_id, handle, waiting: if handle != 0 { crate::os::thread::waiting_cell() } else { 0 } }
+    }
+}
+
+/// The heap and its owner leases keep this context alive. The unit can be retired while native
+/// callers still hold blocks, so keep the end flag independently of the unit.
+struct ProgramAllocatorCtx {
+    alloc: unsafe extern "C" fn(usize, usize, bool) -> *mut u8,
+    dealloc: unsafe extern "C" fn(*mut u8, usize, usize),
+    path: String,
+    heap: std::sync::atomic::AtomicPtr<crate::zone_alloc::domain::Heap>,
+    scope: std::sync::atomic::AtomicU64,
+    code_ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ProgramAllocatorCtx {
+    fn resolve(u: &Unit) -> Result<Option<std::sync::Arc<Self>>, String> {
+        let Some(allocator) = u.global_allocator_static() else { return Ok(None) };
+        if u.global_allocator().is_none() {
+            return Err(format!("cannot resolve global allocator {}", u.prog.def_path(allocator)));
+        }
+        let entry = |name| {
+            u.core_path(&["heap", name])
+                .map(|d| u.entry(u.fn_id(crate::jit::FnKey::Inst(d, Vec::new()))) as usize)
+                .filter(|addr| *addr != 0)
+                .ok_or_else(|| format!("cannot make {name} entry for global allocator {}", u.prog.def_path(allocator)))
+        };
+        // Each core entry is extern "C" with the corresponding field's signature.
+        let alloc = entry("__relax_program_alloc")?;
+        let dealloc = entry("__relax_program_dealloc")?;
+        Ok(Some(crate::zone_alloc::kept_with(|| unsafe {
+            std::sync::Arc::new(Self {
+                alloc: std::mem::transmute(alloc),
+                dealloc: std::mem::transmute(dealloc),
+                path: u.prog.def_path(allocator),
+                heap: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+                scope: std::sync::atomic::AtomicU64::new(0),
+                code_ended: u.code_ended.clone(),
+            })
+        })))
+    }
+
+    /// Both native trampolines dispatch without locking or allocating on a thread already
+    /// in the block's domain. A cross-domain call switches arenas, taking their chunk locks
+    /// briefly as a cross-domain free does. The recovery point lets the native op return even
+    /// when the run ends inside the allocator.
+    fn call<F: FnOnce()>(&self, f: F) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.code_ended.load(Acquire) { return false; }
+        unsafe extern "C" fn thunk<F: FnOnce()>(data: *mut u8) {
+            if let Some(f) = unsafe { &mut *data.cast::<Option<F>>() }.take() { f(); }
+        }
+        let mut call = Some(f);
+        crate::jit::app_call_scoped(Some(self.scope.load(Acquire)), thunk::<F>, std::ptr::from_mut(&mut call).cast())
+    }
+
+    fn checked_alloc(&self, size: usize, align: usize, zeroed: bool, result: impl FnOnce(*mut u8, bool)) -> bool {
+        self.call(|| unsafe {
+            let p = (self.alloc)(size, align, zeroed);
+            let valid = p.is_null() || crate::zone_alloc::domain::heap_owns(self.heap.load(std::sync::atomic::Ordering::Relaxed), p);
+            result(p, valid);
+        })
+    }
+
+    unsafe extern "C" fn alloc(ctx: usize, size: usize, align: usize, zeroed: bool, out: *mut *mut u8) -> bool {
+        let ctx = unsafe { &*(ctx as *const Self) };
+        ctx.checked_alloc(size, align, zeroed, |p, valid| {
+            if !valid {
+                unsafe { Self::outside(std::ptr::from_ref(ctx) as usize, p, size, align) };
+            }
+            unsafe { out.write(p) };
+        })
+    }
+
+    unsafe extern "C" fn outside(ctx: usize, p: *mut u8, size: usize, align: usize) -> ! {
+        let ctx = unsafe { &*(ctx as *const Self) };
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "relax: the program's #[global_allocator] `{}` returned {:#x} ({size} bytes, align {align}), outside the memory its domain owns (its heap, its statics and its tracked mappings): under `makepad run` an allocator must sit on `System`, a static, or tracked anonymous mappings; the process ends", ctx.path, p as usize);
+        crate::os::fault::die_by(6)
+    }
+
+    unsafe extern "C" fn dealloc(ctx: usize, p: *mut u8, size: usize, align: usize) -> bool {
+        let ctx = unsafe { &*(ctx as *const Self) };
+        ctx.call(|| unsafe { (ctx.dealloc)(p, size, align) })
+    }
+
+    // A probe can expose an untracked source such as native C code, sbrk, a raw syscall,
+    // or a file-backed mapping. Every later routed allocation still checks its own block.
+    fn probe(&self) -> Result<Option<String>, String> {
+        let interrupted = || format!("global allocator `{}` probe interrupted", self.path);
+        for (size, align) in [(16, 8), (4096, 8), (4096, 4096), (256 << 10, 8), (4 << 20, 8)] {
+            let mut block = std::ptr::null_mut();
+            let mut owned = false;
+            if !self.checked_alloc(size, align, false, |p, valid| { block = p; owned = valid; }) {
+                return Err(interrupted());
+            }
+            if block.is_null() { continue; }
+            // The allocator that made this probe block can free it directly, including on refusal.
+            let freed = unsafe { Self::dealloc(std::ptr::from_ref(self) as usize, block, size, align) };
+            if !freed { return Err(interrupted()); }
+            if !owned {
+                return Ok(Some(format!("relax: the program's #[global_allocator] `{}` returned {:#x} for a {size}-byte probe, outside the memory its domain owns (its heap, its statics and its tracked mappings) -- an untracked allocator (such as C code, sbrk, or a raw syscall): allocator routing is off for this domain, so provided crates' run ops use the domain's heap and any buffer freed or resized across the program/loader boundary may corrupt memory or abort", self.path, block as usize)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Field drop order unregisters the heap and drains owner leases before freeing their context,
+/// including if a provided crate unwinds from its teardown hook.
+struct ProgramHeap {
+    heap: Box<crate::zone_alloc::domain::DomainHeap>,
+    allocator: Option<std::sync::Arc<ProgramAllocatorCtx>>,
+}
+
+impl ProgramHeap {
+    fn new(base: u64, allocator: Option<std::sync::Arc<ProgramAllocatorCtx>>) -> Option<Self> {
+        use crate::zone_alloc::domain::{raw, DomainHeap, ProgramAllocator};
+        let program = allocator.as_deref().map(|ctx| ProgramAllocator {
+            ctx: std::ptr::from_ref(ctx) as usize,
+            alloc: ProgramAllocatorCtx::alloc,
+            dealloc: ProgramAllocatorCtx::dealloc,
+            outside: ProgramAllocatorCtx::outside,
+        });
+        let heap = crate::zone_alloc::kept_with(|| unsafe { DomainHeap::new(program, (base as usize, BLOCK_SIZE)) })?;
+        if let Some(ctx) = &allocator {
+            ctx.heap.store(heap.as_ptr().cast_mut(), std::sync::atomic::Ordering::Relaxed);
+            ctx.scope.store(scope_record(base, raw(&*heap)), std::sync::atomic::Ordering::Release);
+        }
+        Some(Self { heap, allocator })
+    }
+
+    fn install(self, loading: &Loading, base: u64, probe: bool) -> Result<DomainId, Vec<String>> {
+        let allocator = self.allocator.as_ref().filter(|_| probe).cloned();
+        {
+            let mut ds = domains();
+            let d = ds.iter_mut().find(|d| d.info.id == loading.0).expect("loading domain");
+            d.info.base = base;
+            d.heap = Some(self);
+        }
+        // Loading keeps the registered heap alive. A lazy probe entry can compile or call
+        // native code, so run it outside the domain lock and the compiler owner request.
+        if let Some(allocator) = allocator {
+            match allocator.probe() {
+                Err(error) => return fail(loading.0, vec![error]),
+                // Tracked anonymous mappings pass the probe. Only an untracked source
+                // takes this fallback, including allocations made inside native C bundles.
+                Ok(Some(line)) => {
+                    eprintln!("{line}");
+                    let ds = domains();
+                    if let Some(heap) = ds.iter().find(|d| d.info.id == loading.0).and_then(|d| d.heap.as_ref()) {
+                        heap.stop_routing();
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+        Ok(loading.0)
+    }
+}
+
+impl std::ops::Deref for ProgramHeap {
+    type Target = crate::zone_alloc::domain::DomainHeap;
+    fn deref(&self) -> &Self::Target { &self.heap }
+}
+
+impl Drop for ProgramHeap {
+    fn drop(&mut self) {
+        if self.heap.retains_statics_on_drop() {
+            // A plain fork child keeps the heap registered, including its allocator entries.
+            std::mem::forget(self.allocator.take());
+        }
+    }
 }
 
 struct Domain {
@@ -583,11 +909,21 @@ struct Domain {
     args: Vec<Vec<u8>>,
     /// the domain's main thread has returned (its block can go)
     thread_done: bool,
+    /// the main's thread token (its row in `threads`; 0: none started)
+    main: u64,
+    /// the main is parked at a stale fault:
+    /// it leaves only at its run's end, so a stop does not wait for it to return
+    main_held: bool,
     compiling: bool,
     reclaiming: bool,
     cancel: bool,
-    threads: Vec<(u64, String)>,
-    heap: Option<Box<crate::zone_alloc::domain::DomainHeap>>,
+    /// the threads that still held the domain when a relaunch could not reuse it were reported
+    /// (report_retained: once)
+    reported: bool,
+    /// the unit whose code it runs (0: not started on one yet)
+    unit: usize,
+    threads: Vec<DomainThread>,
+    heap: Option<ProgramHeap>,
 }
 
 /// The argv of the domain whose block is at `base` (None: the process's own).
@@ -630,6 +966,19 @@ fn domains() -> Registry {
     Registry { guard: DOMAINS.lock().unwrap_or_else(|e| e.into_inner()), _kept: kept }
 }
 
+/// The program thread `os_id` as its domain knows it -- `<package> thread-<n>`, or the name it gave
+/// itself -- for a thread the OS names by its creator (Linux: one spawned unnamed takes its
+/// creator's name, often the binary's: a deadlock read `makepad.jit-e85 (T41)`). None: no domain
+/// has it, or the registry is busy (a reader never waits for it).
+pub fn program_thread_name(os_id: u64) -> Option<String> {
+    let ds = match DOMAINS.try_lock() {
+        Ok(ds) => ds,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    ds.iter().find_map(|d| d.threads.iter().find(|t| t.os_id == os_id && os_id != 0).map(|t| format!("{} {}", d.info.package, t.name)))
+}
+
 /// The host's callback for state changes (compiling phases, running, crashed, exited).
 pub fn set_observer(f: impl Fn(DomainId, &DomainState) + Send + Sync + 'static) {
     *OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(f));
@@ -639,7 +988,6 @@ fn set_state(id: DomainId, st: DomainState) {
     {
         let mut d = domains();
         if let Some(x) = d.iter_mut().find(|x| x.info.id == id) {
-            if matches!(x.info.state, DomainState::Leaked { .. }) { return; }
             if x.cancel && matches!(st, DomainState::Compiling(_) | DomainState::Running) { return; }
             x.info.state = st.clone();
         }
@@ -650,11 +998,13 @@ fn set_state(id: DomainId, st: DomainState) {
 /// A non-HAL `makepad run` booted `package` in the unit's own domain: domain 0.
 pub(crate) fn register_boot(package: &str, base: u64) {
     domains().push(Domain {
-        info: DomainInfo { id: 0, package: package.to_string(), parent: None, state: DomainState::Running, base, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_names: Vec::new(), arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), static_committed: 0 },
+        info: DomainInfo { id: 0, package: package.to_string(), parent: None, state: DomainState::Running, base, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_names: Vec::new(), arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), arena_reserved: 0, static_committed: 0 },
         started: std::time::Instant::now(),
         args: Vec::new(),
         thread_done: false,
-        compiling: false, reclaiming: false, cancel: false, threads: Vec::new(), heap: None,
+        main: 0,
+        main_held: false,
+        compiling: false, reclaiming: false, cancel: false, reported: false, unit: 0, threads: Vec::new(), heap: None,
     });
     let token = relax_domain_reserve(base);
     relax_domain_enter(base, token);
@@ -667,7 +1017,7 @@ pub(crate) fn first_present() {
         let mut d = domains();
         if let Some(x) = d.iter_mut().find(|x| x.info.base == base && x.info.first_frame_ms.is_none()) {
             x.info.first_frame_ms = Some(x.started.elapsed().as_secs_f64() * 1e3);
-            crate::run::domain_present();
+            crate::run::domain_present(format!("{} (id {})", x.info.package, x.info.id));
         }
     }
     CHANGED.notify_all();
@@ -676,9 +1026,10 @@ pub(crate) fn first_present() {
 fn snapshot(d: &Domain) -> DomainInfo {
     let mut i = d.info.clone();
     i.threads = d.threads.len();
-    i.thread_names = d.threads.iter().map(|t| t.1.clone()).collect();
+    i.thread_names = d.threads.iter().map(|t| t.name.clone()).collect();
     (i.arena_in_use, i.arena_committed) = d.heap.as_ref().map_or((0, 0), |h| h.stats());
     i.arena_detail = d.heap.as_ref().map_or((0, 0, 0), |h| { let x = h.detail(); (x.0, x.1, x.2) });
+    i.arena_reserved = d.heap.as_ref().map_or(0, |h| h.ranges().map(|r| r.1).sum());
     i
 }
 fn with_block_memory(mut i: DomainInfo) -> DomainInfo {
@@ -688,7 +1039,7 @@ fn with_block_memory(mut i: DomainInfo) -> DomainInfo {
     i
 }
 /// Each domain heap's chunk states with resident bytes (`memory`; walks every chunk header).
-pub fn heap_states() -> Vec<(DomainId, [usize; 28])> {
+pub fn heap_states() -> Vec<(DomainId, [usize; 29])> {
     domains().iter().filter_map(|d| Some((d.info.id, d.heap.as_ref()?.states()))).collect()
 }
 
@@ -708,6 +1059,15 @@ pub fn state(id: DomainId) -> Option<DomainState> {
     domains().iter().find(|d| d.info.id == id).map(|d| d.info.state.clone())
 }
 
+/// How long ago domain `id` presented its first frame (`first_present`: a window's frame, or a
+/// tray app's first tray); None before it has. No snapshot: the run's window looks every turn.
+pub fn presented_ago(id: DomainId) -> Option<std::time::Duration> {
+    let d = domains();
+    let d = d.iter().find(|d| d.info.id == id)?;
+    let at = std::time::Duration::from_secs_f64(d.info.first_frame_ms? / 1e3);
+    Some(d.started.elapsed().saturating_sub(at))
+}
+
 pub fn info(id: DomainId) -> Option<DomainInfo> {
     let snapshot = domains().iter().find(|d| d.info.id == id).map(snapshot);
     snapshot.map(with_block_memory)
@@ -719,9 +1079,12 @@ pub fn wait_first_frame(id: DomainId, timeout: std::time::Duration) -> Option<f6
     let end = std::time::Instant::now() + timeout;
     let mut d = domains();
     loop {
+        if crate::run_threads::ending() {
+            return None;
+        }
         match d.iter().find(|x| x.info.id == id) {
             Some(x) if x.info.first_frame_ms.is_some() => return x.info.first_frame_ms,
-            Some(x) if matches!(x.info.state, DomainState::Crashed(_) | DomainState::Exited(_) | DomainState::Stopped | DomainState::Leaked { .. }) => return None,
+            Some(x) if matches!(x.info.state, DomainState::Crashed(_) | DomainState::Exited(_) | DomainState::Stopped) => return None,
             None => return None,
             _ => {}
         }
@@ -742,11 +1105,260 @@ pub enum Stop {
     Kill,
 }
 
-/// The HAL already delivered quit (or freed the session). Never terminate a thread: retain
-/// everything on timeout, because a late callback can still use its statics and leaked boxes.
-pub fn stop(id: DomainId, how: Stop) -> Result<(), String> {
-    let t = join_timeout();
-    stop_for(id, if how == Stop::Kill { t / 5 } else { t })
+/// The HAL already delivered quit (or freed the session). Close admission and
+/// retire this run. Its thread registrations are the completion latch: the
+/// last TLS exit reclaims the mapping, never a clock or a forced termination.
+/// The host may launch a fresh id while this latch is still outstanding.
+/// The threads still there now are on their way out (a pool's worker, a thread
+/// in its TLS destructors): no report. One that holds the domain when it is
+/// wanted again is (report_retained), as is one a run's end leaves (end_run).
+pub fn retire(id: DomainId) -> Result<(), String> {
+    if id == 0 { return Err("domain 0 is the process's own app".into()); }
+    {
+        let mut ds = domains();
+        let d = ds.iter_mut().find(|d| d.info.id == id).ok_or_else(|| format!("no domain {id}"))?;
+        d.cancel = true;
+    }
+    CHANGED.notify_all();
+    teardown(id);
+    Ok(())
+}
+
+/// A relaunch could not reuse domain `id` (still_owned): the threads that hold its mapping since
+/// its stop are reported, once.
+pub fn report_retained(id: DomainId) {
+    let names = {
+        let mut ds = domains();
+        let Some(d) = ds.iter_mut().find(|d| d.info.id == id) else { return };
+        if std::mem::replace(&mut d.reported, true) { return; }
+        d.threads.iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+    };
+    if !names.is_empty() { report_teardown_threads(id, &names); }
+}
+
+/// The app's end at quit: admission closes, its pools and workers are cancelled (`retire`),
+/// and this waits for the app's own main to return (its quit handling is done: nothing of the
+/// app runs on the caller's heap any more). A worker still alive after that (blocked in I/O the
+/// app never cancels) keeps the domain's mapping and is reported; it never holds up the quit.
+/// A relaunch uses `retire` and a fresh id instead.
+pub fn stop(id: DomainId, _how: Stop) -> Result<(), String> {
+    retire(id)?;
+    wait_app_thread(id);
+    Ok(())
+}
+
+/// Until the domain's main has returned and no teardown is under way (or the domain is gone). A
+/// main parked at a stale fault returns only at its run's end, which comes after this: it is not waited for.
+/// (A quit waited for a main held at a stale access, and the access waited for the run's end: the
+/// app ignored SIGTERM, 11-08.)
+fn wait_app_thread(id: DomainId) {
+    let mut d = domains();
+    loop {
+        match d.iter().find(|x| x.info.id == id) {
+            // (a teardown already under way, started by the last worker's exit, completes first)
+            Some(x) if x.reclaiming || !x.thread_done && !x.main_held && (x.compiling || x.info.base != 0) => {}
+            _ => return,
+        }
+        d = d.wait();
+    }
+}
+
+/// Thread `os_id` parked at a stale fault until its run ends. A domain's stop no longer waits
+/// for its main once the main has parked there.
+pub(crate) fn held_for_good(os_id: u64) {
+    if os_id == 0 { return; }
+    let mut ds = domains();
+    for d in ds.iter_mut() {
+        if d.main != 0 && d.threads.iter().any(|t| t.token == d.main && t.os_id == os_id) {
+            d.main_held = true;
+        }
+    }
+    drop(ds);
+    CHANGED.notify_all();
+}
+
+/// What ending a run found (`end_run`).
+#[derive(Debug, Default)]
+pub struct RunEnd {
+    /// the program's threads there were when it began
+    pub threads: usize,
+    /// ms from the code's end until the last of them left, or until the grace ran out
+    pub ms: f64,
+    /// still there when the grace ran out: (domain, name, OS id). Each leaves as soon as it gets
+    /// back from whatever native call it is in; its domain's memory waits for it, nothing else does.
+    pub left: Vec<(DomainId, String, u64)>,
+    /// native frames left behind on the way, by name (jit::abandoned_frames, all runs so far)
+    pub abandoned: Vec<(String, u32)>,
+    /// threads that called into an ended run with no way out, all runs so far
+    pub called_in: u64,
+    /// what the run held of the OS, back
+    pub released: crate::domain_res::Released,
+}
+
+impl RunEnd {
+    /// The end's line for the run's ledger, the same on every platform.
+    pub fn line(&self) -> String {
+        let mut l = format!("run end: {} threads, {:.1} ms", self.threads, self.ms);
+        if !self.left.is_empty() {
+            let names: Vec<String> = self.left.iter().map(|t| format!("{} (tid {})", t.1, t.2)).collect();
+            l += &format!("; left: {}", names.join(", "));
+        }
+        if !self.abandoned.is_empty() {
+            let names: Vec<String> = self.abandoned.iter().map(|t| format!("{} x{}", t.0, t.1)).collect();
+            l += &format!("; native frames left behind: {}", names.join(", "));
+        }
+        if self.called_in != 0 {
+            l += &format!("; native threads that called in, held: {}", self.called_in);
+        }
+        l += &self.released.line();
+        l
+    }
+}
+
+/// Threads that called into a run that ended with no way out (`jit::end_on_fault`): native code the
+/// host did not stop first. They stay where they are.
+static CALLED_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (signal context)
+pub(crate) fn note_called_into_ended_run(_pc: u64) {
+    CALLED_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+static RUN_END_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// What wakes the host's own waits a thread of the program can be in: native code a kick does not
+/// bring back (its condvar's wait goes on after the signal), which is the host's to wake.
+pub fn set_run_end_wake(wake: fn()) {
+    let _ = RUN_END_WAKE.set(wake);
+}
+
+/// Kicks the threads of the domains on `unit` once: ends the waits they are in. True: some are left.
+fn kick_threads(unit: usize) -> bool {
+    if let Some(wake) = RUN_END_WAKE.get() {
+        wake();
+    }
+    let me = crate::os::thread::current();
+    let mut any = false;
+    for d in domains().iter().filter(|d| d.unit == unit && d.info.id != 0) {
+        for t in &d.threads {
+            any = true;
+            if t.handle != 0 && t.handle != me {
+                crate::os::thread::end_kick(t.handle, t.waiting);
+            }
+        }
+    }
+    any
+}
+
+/// Ends a run: every thread of every app domain on unit `up` ends, whatever it is doing, and its
+/// domain's memory goes with the last of them (`teardown`).
+///
+/// The code goes first (`Unit::end_code`): a thread in it faults at its next instruction and leaves
+/// (`jit::end_on_fault`). A thread in native code is left alone there, holding what it holds, and
+/// faults when it gets back: no native frame above the fault is cut off. A kick ends the wait of a
+/// thread blocked in a system call (EINTR); the system call's return is the way back. So a thread
+/// ends with nothing of the runtime's on it, and the only memory its frames could have locked is
+/// the domain's own, which goes with it.
+///
+/// A thread that does not leave within `grace` (a native wait nobody ends) does not hold up the
+/// caller: it is named and kicked on until it goes.
+///
+/// `up` null: the run's boot ended before its unit was in (its build failed), so it has no code
+/// and no program threads; nothing is ended.
+pub fn end_run(up: *mut Unit, grace: std::time::Duration) -> RunEnd {
+    let unit = up as usize;
+    let (threads, bases) = {
+        let mut ds = domains();
+        let mut n = 0;
+        let mut bases = Vec::new();
+        for d in ds.iter_mut().filter(|d| d.unit == unit && d.info.id != 0) {
+            d.cancel = true;
+            n += d.threads.len();
+            if d.info.base != 0 {
+                bases.push(d.info.base);
+            }
+        }
+        (n, bases)
+    };
+    note_ending(&bases, true);
+    CHANGED.notify_all();
+    let start = std::time::Instant::now();
+    // (first: from here a signal, a fork or a thread's exit calls nothing of the run's)
+    let callbacks = crate::domain_res::take_back_callbacks(&bases);
+    if !up.is_null() {
+        unsafe { (*up).end_code() };
+    }
+    let mut backoff = std::time::Duration::from_millis(1);
+    let end = |left, ms| RunEnd {
+        threads,
+        ms,
+        left,
+        abandoned: crate::jit::abandoned_frames(),
+        called_in: CALLED_IN.load(std::sync::atomic::Ordering::Relaxed),
+        released: crate::domain_res::Released { callbacks, ..crate::domain_res::give_back_run(&bases) },
+    };
+    loop {
+        let spent = start.elapsed();
+        let any = kick_threads(unit) | crate::jit::kick_app_callers(&bases);
+        let ds = domains();
+        if !any && !ds.iter().any(|d| d.unit == unit && d.info.id != 0 && (d.reclaiming || d.compiling)) {
+            drop(ds);
+            note_ending(&bases, false);
+            return end(Vec::new(), start.elapsed().as_secs_f64() * 1e3);
+        }
+        if spent >= grace {
+            let left: Vec<_> = ds
+                .iter()
+                .filter(|d| d.unit == unit && d.info.id != 0)
+                .flat_map(|d| d.threads.iter().map(|t| (d.info.id, t.name.clone(), t.os_id)))
+                .collect();
+            drop(ds);
+            for id in left.iter().map(|l| l.0).collect::<HashSet<_>>() {
+                let names: Vec<String> = left.iter().filter(|l| l.0 == id).map(|l| l.1.clone()).collect();
+                report_teardown_threads(id, &names);
+            }
+            let end = end(left, spent.as_secs_f64() * 1e3);
+            keep_kicking(unit, bases);
+            return end;
+        }
+        drop(ds.wait_timeout(backoff.min(grace - spent)));
+        backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Kicks the threads a run's end left until the last has gone, on a thread of its own.
+fn keep_kicking(unit: usize, bases: Vec<u64>) {
+    let _kept = crate::zone_alloc::kept();
+    let _ = std::thread::Builder::new().name("run-end-left".into()).spawn(move || {
+        while kick_threads(unit) | crate::jit::kick_app_callers(&bases) {
+            drop(domains().wait_timeout(std::time::Duration::from_secs(1)));
+        }
+        note_ending(&bases, false);
+    });
+}
+
+/// The domain blocks of the runs ending now, for the fault handler (no lock there). A block stays
+/// in here until the last thread of its run has gone, so no later run can have its address.
+static ENDING: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+fn note_ending(bases: &[u64], ending: bool) {
+    use std::sync::atomic::Ordering::AcqRel;
+    for &b in bases {
+        let (from, to) = if ending { (0, b) } else { (b, 0) };
+        // (none free: more domains than ever ran at once; a fault on such a thread is fatal as ever)
+        let _ = ENDING.iter().find(|s| s.compare_exchange(from, to, AcqRel, std::sync::atomic::Ordering::Relaxed).is_ok());
+    }
+}
+
+/// Is the calling thread in a run that is ending? (a fault handler may ask)
+pub(crate) fn current_is_ending() -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    let b = crate::jit::tls_block_if_any();
+    if b == 0 {
+        return false;
+    }
+    let base = unsafe { *(b as *const u64) };
+    base != 0 && ENDING.iter().any(|s| s.load(Acquire) == base)
 }
 
 /// Close admission to app callbacks before the host cancels its producers and joins threads.
@@ -755,46 +1367,15 @@ pub fn begin_stop(id: DomainId) {
     CHANGED.notify_all();
 }
 
-fn stop_for(id: DomainId, timeout: std::time::Duration) -> Result<(), String> {
-    if id == 0 { return Err("domain 0 is the process's own app".into()); }
-    let deadline = std::time::Instant::now() + timeout;
-    let mut ds = domains();
-    loop {
-        let d = ds.iter_mut().find(|d| d.info.id == id).ok_or_else(|| format!("no domain {id}"))?;
-        d.cancel = true;
-        if matches!(d.info.state, DomainState::Leaked { .. }) { return Ok(()); }
-        if !d.compiling && !d.reclaiming && d.threads.is_empty() {
-            if d.thread_done && d.info.base == 0 { return Ok(()); }
-            drop(ds);
-            teardown(id);
-            // The last thread may have started reclamation between unlocking and teardown.
-            // Recheck its completion instead of returning while it still owns the mapping.
-            ds = domains();
-            continue;
-        }
-        if d.reclaiming {
-            ds = ds.wait();
-            continue;
-        }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            if !d.threads.is_empty() {
-                let n = d.threads.len();
-                let names = d.threads.iter().map(|t| t.1.as_str()).collect::<Vec<_>>().join(", ");
-                // Publish while holding the same lock as the last-thread teardown decision.
-                d.info.state = DomainState::Leaked { threads: n };
-                drop(ds);
-                eprintln!("makepad-run domain: {id}: leaked {n} threads: {names}");
-                notify_state(id, &DomainState::Leaked { threads: n });
-            } else {
-                // Compilation owns its temporary state until the next cancellation boundary.
-                drop(ds);
-                set_state(id, DomainState::Stopped);
-            }
-            return Ok(());
-        }
-        ds = ds.wait_timeout(left);
-    }
+/// JIT-channel integration point: a teardown record, never an app failure.
+/// Thread ids disambiguate repeated or OS-truncated names across incarnations.
+pub fn report_teardown_threads(domain: DomainId, names: &[String]) {
+    let threads = domains().iter().find(|d| d.info.id == domain)
+        .map(|d| d.threads.iter().map(|t| (t.name.clone(), t.os_id)).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if threads.is_empty() { return; }
+    eprintln!("relax domain: {domain}: retaining mapping until thread exit: {}", names.join(", "));
+    crate::inspect::say_teardown_threads(domain, &threads);
 }
 
 static FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -811,7 +1392,7 @@ fn notify_state(id: DomainId, state: &DomainState) {
 fn teardown(id: DomainId) {
     let mut ds = domains();
     let Some(d) = ds.iter_mut().find(|d| d.info.id == id) else { return };
-    if id == 0 || d.compiling || !d.threads.is_empty() || matches!(d.info.state, DomainState::Leaked { .. }) { return; }
+    if id == 0 || d.compiling || !d.threads.is_empty() { return; }
     if d.reclaiming || d.thread_done && d.info.base == 0 { return; }
     d.reclaiming = true;
     let base = std::mem::take(&mut d.info.base);
@@ -822,16 +1403,35 @@ fn teardown(id: DomainId) {
     drop(ds);
     // Unmapping and dropping tables can take time. Registry readers (including the UI) must
     // not wait behind those operations, and stop must not report completion ahead of them.
+    // An address the heap owns must stay mapped until the heap is unregistered and its
+    // owner leases have drained. Otherwise a loader free could reach a reused static address.
     let mut freed = 0;
     if base != 0 {
-        freed += block_committed(base);
-        destroy(base);
+        unpublish(base);
     }
-    if let Some(heap) = heap {
-        let (base, size) = heap.range();
-        crate::inspect::heap::forget_range(base, size);
+    let ranges = heap.as_ref().map(|heap| heap.ranges().collect::<Vec<_>>()).unwrap_or_default();
+    let mapped = heap.as_ref().map(|heap| heap.mapped_ranges()).unwrap_or_default();
+    if let Some(heap) = heap.as_ref() {
+        for &(base, size) in ranges.iter().chain(&mapped) {
+            crate::run_end::heap_goes(base..base + size);
+            crate::inspect::heap::forget_range(base, size);
+        }
         freed += (heap.stats().1 + heap.metadata_bytes()) as u64;
-        drop(heap);
+        freed += mapped.iter().map(|&(_, size)| size as u64).sum::<u64>();
+    }
+    if base != 0 {
+        crate::run_end::heap_goes(base as usize..base as usize + BLOCK_SIZE);
+    }
+    // A plain fork child keeps inherited PA heaps registered, including their static ranges.
+    let retain_statics = heap.as_ref().is_some_and(|h| h.retains_statics_on_drop());
+    drop(heap);
+    if base != 0 && !retain_statics {
+        freed += block_committed(base);
+        release(base);
+    }
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    for (base, size) in ranges.into_iter().chain(mapped) {
+        crate::run_end::leftovers::heap_gone(base, size);
     }
     drop((args, threads, crates));
     // The process heap keeps what the domain's threads freed in their malloc arenas (free but
@@ -907,10 +1507,10 @@ pub(crate) fn identities(g: &crate::unitgraph::Graph, cfgs: &[crate::cfg::CfgSet
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (&c.name, &c.src_path, c.edition, c.proc_macro).hash(&mut h);
         let mut set = cfgs[ci].set.clone();
-        set.sort();
+        set.sort_unstable();
         set.hash(&mut h);
         let mut env = g.env[ci].clone();
-        env.sort();
+        env.sort_unstable();
         env.hash(&mut h);
         for (d, ext) in &c.deps {
             (ext, out.get(*d).copied().unwrap_or(0)).hash(&mut h);
@@ -924,7 +1524,7 @@ pub(crate) fn record_loaded(ident: u64, krate: u32, c: &crate::crates::CrateUnit
     // the record is process state (see `Registry`): all of it is built in the kept heap
     let _kept = crate::zone_alloc::kept();
     let mut set = cfg.set.clone();
-    set.sort();
+    set.sort_unstable();
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     loaded.retain(|x| x.0 != ident);
     loaded.push((ident, krate, c.name.clone(), set, c.src_path.clone()));
@@ -934,7 +1534,7 @@ pub(crate) fn record_loaded(ident: u64, krate: u32, c: &crate::crates::CrateUnit
 /// entries (features) that differ, a different source, or else a dependency (or env) that does.
 fn namesake_diff(c: &crate::crates::CrateUnit, cfg: &crate::cfg::CfgSet) -> Option<String> {
     let mut set = cfg.set.clone();
-    set.sort();
+    set.sort_unstable();
     let l = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     let other = l.iter().rev().find(|x| x.2 == c.name)?;
     if other.4 != c.src_path {
@@ -1024,7 +1624,7 @@ pub fn process_breakdown() -> String {
                 }
             }
             let mut v: Vec<_> = by.into_iter().collect();
-            v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            v.sort_unstable_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
             for (n, (pss, size, count)) in v.into_iter().take(8) {
                 out.push_str(&format!("{n}={pss}/{size}x{count} "));
             }
@@ -1107,24 +1707,19 @@ pub fn prepare(spec: &AppSpec) -> Result<DomainId, Vec<String>> {
         // a relaunch starts the app again under its id: the ended run's record and block go
         if let Some(k) = d.iter().position(|x| x.info.id == id) {
             let old = &d[k];
-            // A run whose stop timed out (Leaked) hands over once its last thread has ended. Its
-            // block and heap stay retained for the process (a late native callback may still use
-            // them, see `stop`): the record is retired, never torn down.
-            let leaked = matches!(old.info.state, DomainState::Leaked { .. });
-            if id == 0 || old.compiling || old.reclaiming || !old.threads.is_empty() || old.info.base != 0 && !leaked {
+            if id == 0 || old.compiling || old.reclaiming || !old.threads.is_empty() || old.info.base != 0 {
                 return Err(vec![format!("domain {id} still owns its previous run ({})", owner_of(old))]);
             }
-            let old = d.remove(k);
-            if leaked {
-                std::mem::forget(old);
-            }
+            d.remove(k);
         }
         d.push(Domain {
-            info: DomainInfo { id, package: spec.package.clone(), parent: spec.parent, state: DomainState::Compiling("package graph".into()), base: 0, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_names: Vec::new(), arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), static_committed: 0 },
+            info: DomainInfo { id, package: spec.package.clone(), parent: spec.parent, state: DomainState::Compiling("package graph".into()), base: 0, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_names: Vec::new(), arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), arena_reserved: 0, static_committed: 0 },
             started: t0,
             args: spec.argv.clone().unwrap_or_else(|| std::iter::once(spec.package.clone().into_bytes()).chain(spec.args.iter().map(|a| a.clone().into_bytes())).collect()),
             thread_done: false,
-            compiling: true, reclaiming: false, cancel: false, threads: Vec::new(), heap: None,
+            main: 0,
+            main_held: false,
+            compiling: true, reclaiming: false, cancel: false, reported: false, threads: Vec::new(), unit: 0, heap: None,
         });
         id
     };
@@ -1137,24 +1732,18 @@ fn owner_of(d: &Domain) -> String {
     if d.compiling { held.push("its loader is still compiling".to_string()); }
     if d.reclaiming { held.push("its teardown is still running".to_string()); }
     if !d.threads.is_empty() {
-        let names = d.threads.iter().take(8).map(|t| t.1.as_str()).collect::<Vec<_>>().join(", ");
+        let names = d.threads.iter().take(8).map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
         held.push(format!("{} threads still alive: {names}", d.threads.len()));
     }
     if held.is_empty() && d.info.base != 0 { held.push(format!("its memory is not reclaimed yet ({:?})", d.info.state)); }
     held.join("; ")
 }
 
-/// How long a stop waits for the domain's threads (`MAKEPAD_RUN_DOMAIN_JOIN_MS`, default 5 s).
-pub fn join_timeout() -> std::time::Duration {
-    std::time::Duration::from_millis(std::env::var("MAKEPAD_RUN_DOMAIN_JOIN_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(5000))
-}
-
 /// Why `id`'s previous run cannot hand over to a new one yet (None: it can, or there is none).
 pub fn still_owned(id: DomainId) -> Option<String> {
     let d = domains();
     let old = d.iter().find(|x| x.info.id == id)?;
-    let leaked = matches!(old.info.state, DomainState::Leaked { .. });
-    (old.compiling || old.reclaiming || !old.threads.is_empty() || old.info.base != 0 && !leaked).then(|| owner_of(old))
+    (old.compiling || old.reclaiming || !old.threads.is_empty() || old.info.base != 0).then(|| owner_of(old))
 }
 
 pub fn loading_failed(id: DomainId, message: &str) {
@@ -1176,7 +1765,8 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
     let _job = crate::jit::compile_job();
     let _z = crate::zone_alloc::compiler_thread();
     if crate::preload::trace() { eprintln!("boot-trace: domain {id} start_prepared at t={:.1} ms", crate::clock::ms_since_start()); }
-    let _loading = Loading(id);
+    let loading = Loading(id);
+    if let Some(d) = domains().iter_mut().find(|d| d.info.id == id) { d.unit = up as usize; }
     let t0 = std::time::Instant::now();
     // The app's first start takes the boot's resolved package (same process, same instant). Taken
     // before anything can end this start, so a relaunch always resolves its own.
@@ -1192,7 +1782,12 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
         Some(r) => r,
         None => match crate::run::resolve_package(&sess, &workspace, &spec.package, &spec.cargo_flags, &spec.units_json, &target_dir, &std_dir, crate::run::ResolveFor::Domain(id), false) {
             Ok(r) => r,
-            Err(e) => return fail(id, vec![e]),
+            Err(crate::run::ResolveError::ProvidedChanged(change)) => {
+                set_state(id, DomainState::Stopped);
+                crate::reload::host::offer_provided(change, Some(id));
+                return Ok(id);
+            }
+            Err(crate::run::ResolveError::Failed(e)) => return fail(id, vec![e]),
         },
     };
     let resolve_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1202,9 +1797,8 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
     let idents = identities(&g, &cfgs, &order);
     let t1 = std::time::Instant::now();
     let upn = up as usize;
-    // the owner thread: the program's tables change there
-    let loaded = crate::owner::call(crate::owner::Class::Program, || unsafe { load_graph(upn as *mut Unit, &g, &order, &cfgs, &idents, id, !from_boot) });
-    let (root, n_reused, new_names, first_file) = match loaded {
+    let loaded = unsafe { load_graph(up, &g, &order, &cfgs, &idents, id, !from_boot) };
+    let (root, n_reused, new_names) = match loaded {
         Ok(x) => x,
         Err(e) => return fail(id, e),
     };
@@ -1213,14 +1807,30 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
     if crate::preload::trace() { eprintln!("boot-trace: domain {id} loaded ({load_ms:.1} ms) at t={:.1} ms", crate::clock::ms_since_start()); }
     if compile_phase(id, "link").is_err() { return Ok(id); }
     let t2 = std::time::Instant::now();
-    // the libraries the new crates link
-    let (_, missing) = crate::run::link_libraries(unsafe { &(*up).prog }, &g.link_libs, g.native.as_ref(), first_file);
+    // the libraries the new crates link; the native library's callbacks are the fns of the
+    // domain's crates (its root and what that depends on)
+    let linked = {
+        let read = crate::jit::front_read("domain link");
+        let (prog, _) = read.unit(up);
+        crate::run::link_libraries(prog, &g.link_libs, &g.link_search, g.native.as_ref(), Some(&domain_crates(prog, root)))
+    };
+    let (_, missing, callbacks) = match linked {
+        Ok(linked) => linked,
+        Err(error) => {
+            eprintln!("relax domain: {error}");
+            return fail(id, vec![error]);
+        }
+    };
+    if let Err(error) = crate::owner::call(crate::owner::Class::Program, || crate::run::bind_native_callbacks(unsafe { &*(upn as *const Unit) }, &callbacks, Some(id))) {
+        eprintln!("relax domain: {error}");
+        return fail(id, vec![error]);
+    }
     if !missing.is_empty() && crate::run::VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
-        eprintln!("makepad-run domain: libraries not found: {:?}", missing);
+        eprintln!("relax domain: libraries not found: {:?}", missing);
     }
     // the macro world only the load needed goes again (hot reload and later loads rebuild it)
     if crate::pmhost::free_world() {
-        std::thread::spawn(crate::memstat::trim);
+        let _ = crate::run_threads::spawn("run-trim", crate::memstat::trim);
     }
     if compile_phase(id, "main").is_err() { return Ok(id); }
     let prepared = crate::owner::call(crate::owner::Class::Program, || unsafe {
@@ -1229,25 +1839,33 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
         if crate::run::app_domain() == Some(id) { crate::layout::set_root_crate(root); }
         let main_def = crate::run::find_main(&u.prog, root).ok_or_else(|| format!("no `fn main` at the root of {}", spec.package))?;
         let fid = u.fn_id(crate::jit::FnKey::Inst(main_def, Vec::new()));
+        crate::wasm_export::entry(u.wasm_export_id, fid);
         let entry = u.entry(fid);
         let (target, arg) = crate::run::main_call(u, main_def, entry)?;
-        Ok::<_, String>((target, arg, create(u)))
+        // Hosted domains share the unit's allocator shim. A different allocator in the hosted
+        // package is already ignored by its JIT code.
+        let allocator = ProgramAllocatorCtx::resolve(u)?;
+        // Only a run op (`#[relax_api(run)]`) allocates in the program's heap, so only a program
+        // that binds a crate with one is probed, or ever routes to its allocator. Any other
+        // program, with whatever allocator, runs as it does without provided crates, and its
+        // allocator shims check nothing (Unit::routes_allocator).
+        let probe = u.routes_allocator;
+        Ok::<_, String>((target, arg, create(u), allocator, probe))
     });
     if crate::preload::trace() { eprintln!("boot-trace: domain {id} main prepared at t={:.1} ms", crate::clock::ms_since_start()); }
-    let (target, arg, base) = match prepared {
+    let (target, arg, base, allocator, probe) = match prepared {
         Ok(x) => x,
         Err(e) => return fail(id, vec![e]),
     };
     // the domain's arena is program memory: the kept heap
-    let heap = match crate::zone_alloc::kept_with(crate::zone_alloc::domain::DomainHeap::new) {
+    let heap = match ProgramHeap::new(base, allocator.filter(|_| probe)) {
         Some(h) => h,
         None => { destroy(base); return fail(id, vec!["reserving domain heap".into()]); }
     };
+    heap.install(&loading, base, probe)?;
     {
         let mut d = domains();
         if let Some(x) = d.iter_mut().find(|x| x.info.id == id) {
-            x.heap = Some(heap);
-            x.info.base = base;
             x.info.crates = g.crates.len();
             x.info.reused = n_reused;
             x.info.loaded = new_names.len();
@@ -1260,21 +1878,31 @@ fn start_prepared(up: *mut Unit, spec: AppSpec, id: DomainId) -> Result<DomainId
     if cancelled(id) { return Ok(id); }
     if crate::run::app_domain() == Some(id) {
         crate::reload::domain_loaded(live_inputs);
+        // a restarted run's app is in, its state handed over: the restart completed
+        crate::hot_failure::restored();
     }
     // the domain's main thread (its name, its handle) is process state
     if crate::preload::trace() { eprintln!("boot-trace: domain {id} launching at t={:.1} ms", crate::clock::ms_since_start()); }
-    let launched = crate::zone_alloc::kept_with(|| launch_main(upn, id, base, target, arg, &spec.package, spec.around.clone()));
+    let launched = crate::zone_alloc::kept_with(|| launch_main(upn, id, base, target, arg, Some(root), &spec.package, spec.around.clone()));
     if let Err(e) = launched {
         return fail(id, vec![e]);
     }
     Ok(id)
 }
 
-fn launch_main(upn: usize, id: DomainId, base: u64, target: u64, arg: u64, package: &str, around: Option<Around>) -> Result<std::thread::JoinHandle<()>, String> {
+/// `root`: the program crate whose constructors run before its main (None: an entry that is no
+/// program's main, a fixture's).
+fn launch_main(upn: usize, id: DomainId, base: u64, target: u64, arg: u64, root: Option<u32>, package: &str, around: Option<Around>) -> Result<std::thread::JoinHandle<()>, String> {
+    if crate::run::app_domain() == Some(id) {
+        // (its block and heap are in the registry: a native thread's call finds them from now)
+        RUN_SCOPE.store(foreign_scope_of(base), std::sync::atomic::Ordering::Release);
+    }
     let token = relax_domain_reserve(base);
     let name = format!("domain-{id}-{package}");
     if let Some(d) = domains().iter_mut().find(|d| d.info.id == id) {
-        if let Some(t) = d.threads.iter_mut().find(|t| t.0 == token) { t.1 = name.clone(); }
+        d.unit = upn;
+        d.main = token;
+        if let Some(t) = d.threads.iter_mut().find(|t| t.token == token) { t.name = name.clone(); }
     }
     let spawned = std::thread::Builder::new().name(name).stack_size(64 << 20).spawn(move || {
         crate::jit::ensure_altstack();
@@ -1285,10 +1913,12 @@ fn launch_main(upn: usize, id: DomainId, base: u64, target: u64, arg: u64, packa
             // is the HAL's). At the default QoS the scheduler moved the race's UI thread to the
             // efficiency cores 20-25% of the time whenever the performance cores were busy
             // (ARMIPC, mini); a native app's never goes there.
-            crate::os::thread::interactive();
+            makepad_cpu_budget::set_ui_thread();
         }
         let up = upn as *mut Unit;
         relax_domain_enter(base, token);
+        // the domain's main thread runs the program: its signal handlers run here (os/progsig.rs)
+        let _program = crate::os::program_thread();
         let mut run = || {
             // A stop between spawning and entry must never run app code.
             {
@@ -1298,10 +1928,20 @@ fn launch_main(upn: usize, id: DomainId, base: u64, target: u64, arg: u64, packa
                 d.info.state = DomainState::Running;
             }
             notify_state(id, &DomainState::Running);
+            // the platform's start code runs the program's constructors before its main (sections.rs)
+            if let Some(root) = root {
+                if let Err(e) = unsafe { crate::sections::run_constructors(up, root, Some(base)) } {
+                    end(id, DomainState::Crashed(e));
+                    return;
+                }
+            }
+            if crate::run::app_domain() == Some(id) { crate::first_frame::main_entered(); }
             match unsafe { crate::jit::call_jit_in(up, base, target, arg) } {
                 Ok(_) => end(id, DomainState::Exited(0)),
                 // `process::exit` on the domain's thread (exit_current) already ended it
                 Err(p) if p.kind == EXIT_KIND => {}
+                // the run ended under it (`end_run`): teardown says Stopped
+                Err(p) if p.kind == crate::jit::RUN_ENDED_KIND => {}
                 Err(p) => end(id, DomainState::Crashed(format!("{}: {}", p.kind, p.message))),
             }
         };
@@ -1314,6 +1954,7 @@ fn launch_main(upn: usize, id: DomainId, base: u64, target: u64, arg: u64, packa
             x.thread_done = true;
         }
         CHANGED.notify_all();
+        _program.end_with_thread();
     });
     match spawned {
         Ok(h) => Ok(h),
@@ -1326,6 +1967,12 @@ pub(crate) const EXIT_KIND: &str = "domain exit";
 
 /// The domain ends in `st` (exited or crashed); a domain that already ended keeps its first end.
 fn end(id: DomainId, st: DomainState) {
+    if crate::run::app_domain() == Some(id) {
+        crate::first_frame::app_ended();
+        if crate::hot_failure::replacement_running() {
+            if let DomainState::Crashed(why) = &st { crate::hot_failure::restart_failed(why); }
+        }
+    }
     if matches!(state(id), Some(DomainState::Compiling(_) | DomainState::Running)) {
         set_state(id, st);
     }
@@ -1348,9 +1995,16 @@ pub(crate) fn current_app_domain() -> Option<DomainId> {
 
 /// `std::process::exit(code)` on a thread of an app domain ends that domain, not the process:
 /// the domain is Exited(code) and the thread leaves its run (the frames' cleanups do not run, as
-/// for an exit). False on any other thread: the caller exits the process.
+/// for an exit). Every recovery point on the way (the program's catch_unwind, rt_catch_panic)
+/// passes the exit on to the next one, up to the thread's start: an exit is never contained. The
+/// run's own app domain ending ends the process from the host (with `code`), so the program's
+/// atexit handlers run here first, as exit() runs them. False on any other thread: the caller
+/// exits the process.
 pub(crate) fn exit_current(code: i32) -> bool {
     let Some(id) = current_app_domain() else { return false };
+    if crate::run::app_domain() == Some(id) {
+        crate::os::proc::run_program_atexit();
+    }
     end(id, DomainState::Exited(code));
     crate::jit::leave_thread(EXIT_KIND, code.to_string())
 }
@@ -1369,24 +2023,29 @@ pub(crate) fn in_app_domain() -> bool {
 }
 
 /// Waits for compilation, all registered threads and reclamation to finish.
-pub fn wait_thread_done(id: DomainId, timeout: std::time::Duration) -> bool {
-    let end = std::time::Instant::now() + timeout;
+pub fn wait_thread_done(id: DomainId) {
     let mut d = domains();
     loop {
         match d.iter().find(|x| x.info.id == id) {
-            Some(x) if x.compiling || x.reclaiming || !x.threads.is_empty() || x.info.base != 0 && !matches!(x.info.state, DomainState::Leaked { .. }) => {}
-            _ => return true,
+            Some(x) if x.compiling || x.reclaiming || !x.threads.is_empty() || x.info.base != 0 => {}
+            _ => return,
         }
-        let left = end.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        d = d.wait_timeout(left);
+        d = d.wait();
     }
 }
 
 /// The host starts an app as a domain of the program `makepad run` booted (`start` on its unit).
 pub fn start_prepared_in_run(spec: AppSpec, id: DomainId) -> Result<DomainId, Vec<String>> {
+    // the run's boot, handed to its app domain's load, is over when this returns or unwinds: the
+    // program started, or it will not (run.rs BOOT_IN_DOMAIN). Only the run's end clears the app
+    // domain, and it waits for this.
+    struct BootOver(DomainId);
+    impl Drop for BootOver {
+        fn drop(&mut self) {
+            if crate::run::app_domain() == Some(self.0) { crate::run::domain_boot_over(); }
+        }
+    }
+    let _boot = BootOver(id);
     let up = crate::run::running_unit();
     if up.is_null() { let _loading = Loading(id); return fail(id, vec!["no program is running".into()]); }
     start_prepared(up, spec, id)
@@ -1399,113 +2058,186 @@ pub fn start_in_run(spec: AppSpec) -> Result<DomainId, Vec<String>> {
     start(up, spec)
 }
 
-/// On the owner thread: gets the crates of `g` into the program (shared ones are reused) and
-/// returns (root crate, crates reused, names of the crates loaded, first file index of the load).
-unsafe fn load_graph(up: *mut Unit, g: &crate::unitgraph::Graph, order: &[usize], cfgs: &[crate::cfg::CfgSet], idents: &[u64], id: DomainId, reread: bool) -> Result<(u32, usize, Vec<String>, usize), Vec<String>> {
-    use crate::modules::{Dep, NewCrate};
-    let u = &mut *up;
-    let std_count = crate::std_pre_crates(&u.prog.session.clone(), u.prog.std_simd).len();
-    let std_deps: Vec<(String, Dep)> = (0..std_count).map(|k| (u.prog.syms.str(u.prog.crates[k].name).to_string(), Dep::Existing(k as u32))).collect();
-    let mut crate_of = vec![u32::MAX; g.crates.len()];
-    let mut batch_of = vec![usize::MAX; g.crates.len()];
-    let mut batch: Vec<NewCrate> = Vec::new();
-    let mut batch_ci: Vec<usize> = Vec::new();
-    let mut reused = 0;
-    let mut why_new: Vec<String> = Vec::new();
-    // A layout/signature edit cannot reuse the old compiled crate just because its package
-    // identity stayed the same. Keep unchanged code shared; load changed crates and their
-    // dependants as a new revision. Other domains can still finish using their old revision.
-    // A domain that resolved its own package compares every loaded file of a shared crate with the
-    // disk. The app's first start takes the boot's graph, whose files this process read a moment
-    // ago: nothing to compare (a save after that is the live watcher's, which stamped them before
-    // the load).
-    let mut changed = HashSet::new();
-    if reread {
-        let candidates: HashSet<_> = idents.iter().filter_map(|i| lookup_loaded(*i)).collect();
-        let mut current = std::collections::BTreeMap::new();
-        for module in &u.prog.mods {
-            let file = module.file as usize;
-            let Some(&krate) = u.prog.file_crate.get(file) else { continue };
-            if candidates.contains(&krate) {
-                if let Some(path) = u.prog.file_paths.get(file) { current.insert((krate, path), file); }
-            }
+/// The crates of a domain: its root and everything that depends on, std's included.
+pub(crate) fn domain_crates(prog: &crate::program::Program, root: u32) -> HashSet<u32> {
+    let mut seen = HashSet::from([root]);
+    let mut todo = vec![root];
+    while let Some(k) = todo.pop() {
+        for &(_, d) in &prog.crates[k as usize].deps {
+            if seen.insert(d) { todo.push(d); }
         }
-        // every changed file, with the bytes on disk now: the program's source registry keeps the
-        // first snapshot of a path for good (source ids name paths across revisions), so the new
-        // revision reads these through an overlay -- without it a second relaunch after an edit
-        // loaded the first relaunch's text again
-        let mut fresh: Vec<(String, Vec<u8>)> = Vec::new();
-        for ((krate, path), file) in current {
-            if path.is_empty() { continue; }
-            let pf = &u.prog.files[file];
-            match crate::vfs::read(path) {
-                Ok(src) if src.as_slice() == &pf.src[..pf.src_len as usize] => {}
-                Ok(src) => {
-                    changed.insert(krate);
-                    if !fresh.iter().any(|f| &f.0 == path) { fresh.push((path.clone(), src)); }
-                }
-                Err(_) => { changed.insert(krate); }
-            }
+    }
+    seen
+}
+
+#[cfg(test)]
+mod load_step_gate {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::thread::ThreadId;
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    pub(super) static STEPS_BEGUN: AtomicUsize = AtomicUsize::new(0);
+    // A loader occupies one place in arrival order until the test releases it.
+    static HELD: Mutex<VecDeque<(ThreadId, usize)>> = Mutex::new(VecDeque::new());
+    static CHANGED: Condvar = Condvar::new();
+
+    pub(super) fn hold_load_steps(on: bool) {
+        let mut held = HELD.lock().unwrap();
+        if on { STEPS_BEGUN.store(0, Ordering::SeqCst); }
+        ON.store(on, Ordering::Relaxed);
+        if !on { held.clear(); }
+        CHANGED.notify_all();
+    }
+
+    pub(super) fn before_step(k: usize) {
+        if !ON.load(Ordering::Relaxed) { return; }
+        let mut held = HELD.lock().unwrap();
+        if !ON.load(Ordering::Relaxed) { return; }
+        let loader = std::thread::current().id();
+        held.push_back((loader, k));
+        CHANGED.notify_all();
+        drop(CHANGED.wait_while(held, |q| q.iter().any(|h| h.0 == loader)).unwrap());
+    }
+
+    pub(super) fn wait_for_loaders(n: usize) -> usize {
+        let held = CHANGED.wait_while(HELD.lock().unwrap(), |q| q.len() < n).unwrap();
+        held[0].1
+    }
+
+    pub(super) fn wait_load_step_held() -> usize { wait_for_loaders(1) }
+
+    pub(super) fn release_load_step() {
+        HELD.lock().unwrap().pop_front().expect("a loader at the gate");
+        CHANGED.notify_all();
+    }
+}
+
+/// Compare the current revision of each shared crate with disk. A changed crate and the
+/// dependants built against its old revision must load again. Called on the owner.
+unsafe fn reread_loaded(up: *mut Unit, idents: &[u64], changed: &mut HashSet<u32>) {
+    let prog = &(*up).prog;
+    let candidates: HashSet<_> = idents.iter().filter_map(|i| lookup_loaded(*i)).collect();
+    let mut current = std::collections::BTreeMap::new();
+    for module in &prog.mods {
+        let file = module.file as usize;
+        let Some(&krate) = prog.file_crate.get(file) else { continue };
+        if candidates.contains(&krate) {
+            if let Some(path) = prog.file_paths.get(file) { current.insert((krate, path), file); }
         }
+    }
+    // every changed file, with the bytes on disk now: the program's source registry keeps the
+    // first snapshot of a path for good (source ids name paths across revisions), so the new
+    // revision reads these through an overlay -- without it a second relaunch after an edit
+    // loaded the first relaunch's text again
+    let mut fresh: Vec<(String, Vec<u8>)> = Vec::new();
+    for ((krate, path), file) in current {
+        if path.is_empty() { continue; }
+        let pf = &prog.files[file];
+        match crate::vfs::read(path) {
+            Ok(src) if src.as_slice() == &pf.src[..pf.src_len as usize] => {}
+            Ok(src) => {
+                changed.insert(krate);
+                if !fresh.iter().any(|f| &f.0 == path) { fresh.push((path.clone(), src)); }
+            }
+            Err(_) => { changed.insert(krate); }
+        }
+    }
+    if !fresh.is_empty() {
+        let _fw = crate::jit::front_write();
+        let sources = &mut (*up).prog.sources;
         for (path, src) in fresh {
-            u.prog.sources = std::sync::Arc::new(u.prog.sources.overlay(&path, src.into()));
+            *sources = std::sync::Arc::new(sources.overlay(&path, src.into()));
         }
     }
+}
+
+/// The loader asks the owner for one complete crate at a time. Between requests the crate
+/// indices belong to the loader and the program can serve other domains.
+unsafe fn load_graph(up: *mut Unit, g: &crate::unitgraph::Graph, order: &[usize], cfgs: &[crate::cfg::CfgSet], idents: &[u64], id: DomainId, reread: bool) -> Result<(u32, usize, Vec<String>), Vec<String>> {
+    use crate::modules::{Dep, NewCrate};
+    use crate::owner::{call, Class::Program};
+    let epochs = || (crate::reload::program_edits(), crate::jit::patch_epoch());
+    let mut changed = HashSet::new();
+    let (std_deps, mut checked) = call(Program, || {
+        let checked = epochs();
+        // The boot graph was just read. A later edit invalidates that shortcut too.
+        if reread { reread_loaded(up, idents, &mut changed); }
+        let prog = &(*up).prog;
+        let std_count = crate::std_pre_crates(&prog.session, prog.std_simd, prog.std_overflow_checks).len();
+        let deps: Vec<_> = (0..std_count).map(|k| (prog.syms.str(prog.crates[k].name).to_string(), Dep::Existing(k as u32))).collect();
+        (deps, checked)
+    });
+    let mut crate_of = vec![u32::MAX; g.crates.len()];
+    let mut reused = 0;
+    let mut why_new = Vec::new();
+    let mut errs = Vec::new();
     for &ci in order {
-        let dependency_changed = g.crates[ci].deps.iter().any(|(d, _)| batch_of[*d] != usize::MAX);
-        if let Some(k) = lookup_loaded(idents[ci]).filter(|k| !dependency_changed && !changed.contains(k)) {
-            crate_of[ci] = k;
-            reused += 1;
-            continue;
-        }
-        let c = &g.crates[ci];
-        why_new.push(namesake_diff(c, &cfgs[ci]).unwrap_or_else(|| c.name.clone()));
-        let mut deps = std_deps.clone();
-        for (d, ext) in &c.deps {
-            if crate_of[*d] != u32::MAX {
-                deps.push((ext.clone(), Dep::Existing(crate_of[*d])));
-            } else if batch_of[*d] != usize::MAX {
-                deps.push((ext.clone(), Dep::New(batch_of[*d])));
+        #[cfg(test)]
+        load_step_gate::before_step(reused + why_new.len());
+        call(Program, || {
+            #[cfg(test)]
+            load_step_gate::STEPS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if cancelled(id) { return Err(vec!["domain compilation cancelled".to_string()]); }
+            let now = epochs();
+            if now != checked {
+                reread_loaded(up, idents, &mut changed);
+                checked = now;
             }
-        }
-        batch_of[ci] = batch.len();
-        batch_ci.push(ci);
-        batch.push(NewCrate { name: c.name.clone(), path: c.src_path.clone(), edition: c.edition, cfg: cfgs[ci].clone(), deps, proc_macro: c.proc_macro });
-        // (env!() looks a crate up by name: a second crate of a name replaces the first one's
-        // environment, which differs here by definition of a new identity)
-        crate::crates::set_crate_env(&c.name, g.env[ci].clone());
+
+            let c = &g.crates[ci];
+            let graph_deps = c.deps.iter().filter(|(d, _)| crate_of[*d] != u32::MAX);
+            if let Some(k) = lookup_loaded(idents[ci]) {
+                // A concurrent loader may have published either this crate or its dependencies.
+                // The identity names the package graph; the indices name the actual revisions:
+                // the record is reused when it was built against every crate this load selected
+                // for its dependencies. Its list holds more than those (the std crates, and an
+                // entry per `extern crate .. as ..` alias, ahead of them), so membership, not
+                // position, decides.
+                let prog = &(*up).prog;
+                let deps = &prog.crates[k as usize].deps;
+                let dependency_changed = graph_deps.clone().any(|(d, _)| !deps.iter().any(|&(_, dep)| dep == crate_of[*d]));
+                if !dependency_changed && !changed.contains(&k) {
+                    crate_of[ci] = k;
+                    reused += 1;
+                    return Ok(());
+                }
+            }
+
+            if why_new.is_empty() { compile_phase(id, "load").map_err(|e| vec![e])?; }
+            why_new.push(namesake_diff(c, &cfgs[ci]).unwrap_or_else(|| c.name.clone()));
+            let mut deps = std_deps.clone();
+            deps.extend(graph_deps.map(|(d, ext)| (ext.clone(), Dep::Existing(crate_of[*d]))));
+            let nc = NewCrate { name: c.name.clone(), path: c.src_path.clone(), edition: c.edition, cfg: cfgs[ci].clone(), deps, proc_macro: c.proc_macro };
+            crate::crates::set_crate_env(&c.name, g.env[ci].clone());
+            let added = crate::modules::add_crates(up, &[nc], true, Some(id))?;
+            // Even when stop arrived during collection, publish the completed crate.
+            crate_of[ci] = added.crates[0];
+            {
+                let _fw = crate::jit::front_write();
+                record_loaded(idents[ci], added.crates[0], c, &cfgs[ci]);
+                (*up).bind_added_provided(&added.crates);
+            }
+            errs.extend(added.errs);
+            Ok(())
+        })?;
     }
-    let first_file = u.prog.files.len();
-    if !batch.is_empty() {
-        compile_phase(id, "load").map_err(|e| vec![e])?;
-        let added = crate::modules::add_crates(up, &batch, true, Some(id))?;
-        // Loaded crates remain reusable even when stop arrived during collection.
-        // As for a boot: unresolved imports and signature errors are reported, the load goes on
-        // (only a crate that does not parse is refused).
-        if !added.errs.is_empty() {
-            if crate::run_state::observed() {
-                for e in &added.errs { crate::run_state::diagnostic(Some(id), crate::diag::from_legacy(e, "typeck")); }
-            }
-            let max: usize = std::env::var("MAKEPAD_RUN_ERRORS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
-            eprintln!("makepad-run domain: {} diagnostics in the loaded crates (first {}):", added.errs.len(), max.min(added.errs.len()));
-            for e in added.errs.iter().take(max) {
-                eprintln!("  {}", e);
-            }
+    // As for boot, unresolved imports and signature errors are reported and the load goes on.
+    if !errs.is_empty() {
+        if crate::run_state::observed() {
+            for e in &errs { crate::run_state::diagnostic(Some(id), crate::diag::from_legacy(e, "typeck")); }
         }
-        for (b, &ci) in batch_ci.iter().enumerate() {
-            crate_of[ci] = added.crates[b];
-            record_loaded(idents[ci], added.crates[b], &g.crates[ci], &cfgs[ci]);
-        }
-        // provided crates (rustc-built into the loader) that only this app brings, like the
-        // compute crate for Stage, bind their ops now, as the booted program's do
-        { let _fw = crate::jit::front_write(); u.bind_added_provided(&added.crates); }
+        let max: usize = std::env::var("RELAX_ERRORS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        eprintln!("relax domain: {} diagnostics in the loaded crates (first {}):", errs.len(), max.min(errs.len()));
+        for e in errs.iter().take(max) { eprintln!("  {}", e); }
     }
     if cancelled(id) { return Err(vec!["domain compilation cancelled".into()]); }
     let root = crate_of[g.root];
     if root == u32::MAX {
         return Err(vec![format!("the package root {} did not load", g.crates[g.root].name)]);
     }
-    Ok((root, reused, why_new, first_file))
+    Ok((root, reused, why_new))
 }
 
 // ---- the test vehicle: `makepad run <package> --domain <package2> ..`
@@ -1520,37 +2252,37 @@ pub(crate) fn run_vehicle(up: *mut Unit, packages: Vec<String>) {
     // heap), whatever phase the caller is in.
     let _k = crate::zone_alloc::kept();
     let packages = packages.clone();
-    let _ = std::thread::Builder::new().name("run-domains".to_string()).spawn(move || {
+    let _ = crate::run_threads::spawn("run-domains", move || {
         let up = upn as *mut Unit;
         let wait = std::time::Duration::from_secs(180);
         let primary = crate::run::app_domain().unwrap_or(0);
         let ff0 = wait_first_frame(primary, wait);
         let (rss, pss) = process_memory_kb();
-        eprintln!("makepad-run domain: id={primary} first_frame_ms={} rss_kb={} pss_kb={}", ff0.map_or("none".to_string(), |x| format!("{x:.0}")), rss, pss);
+        eprintln!("relax domain: id={primary} first_frame_ms={} rss_kb={} pss_kb={}", ff0.map_or("none".to_string(), |x| format!("{x:.0}")), rss, pss);
         for pkg in packages {
             let (rss0, pss0) = process_memory_kb();
             let t = std::time::Instant::now();
             let id = match start(up, AppSpec { package: pkg.clone(), ..Default::default() }) {
                 Ok(id) => id,
                 Err(e) => {
-                    eprintln!("makepad-run domain: {pkg}: start failed: {}", e.join(" | "));
+                    eprintln!("relax domain: {pkg}: start failed: {}", e.join(" | "));
                     continue;
                 }
             };
             let started_ms = t.elapsed().as_secs_f64() * 1e3;
             let ff = wait_first_frame(id, wait);
             let (rss1, pss1) = process_memory_kb();
-            std::thread::sleep(std::time::Duration::from_secs(10));
+            crate::run_threads::sleep(std::time::Duration::from_secs(10));
             let (rss2, pss2) = process_memory_kb();
             let i = info(id).unwrap();
             eprintln!(
-                "makepad-run domain: id={id} pkg={pkg} state={:?} crates={} reused={} new={} start_call_ms={started_ms:.0} resolve_ms={:.0} load_ms={:.0} spawn_ms={:.0} first_frame_ms={} block_committed_kb={} new_crates=[{}] rss_kb={rss0}/{rss1}/{rss2} pss_kb={pss0}/{pss1}/{pss2}",
+                "relax domain: id={id} pkg={pkg} state={:?} crates={} reused={} new={} start_call_ms={started_ms:.0} resolve_ms={:.0} load_ms={:.0} spawn_ms={:.0} first_frame_ms={} block_committed_kb={} new_crates=[{}] rss_kb={rss0}/{rss1}/{rss2} pss_kb={pss0}/{pss1}/{pss2}",
                 i.state, i.crates, i.reused, i.loaded, i.resolve_ms, i.load_ms, i.spawn_ms,
                 ff.map_or("none".to_string(), |x| format!("{x:.0}")), block_committed(i.base) / 1024, i.new_crates.join(",")
             );
         }
         for d in list() {
-            eprintln!("makepad-run domain: list id={} pkg={} state={:?} first_frame_ms={:?}", d.id, d.package, d.state, d.first_frame_ms.map(|x| x.round()));
+            eprintln!("relax domain: list id={} pkg={} state={:?} first_frame_ms={:?}", d.id, d.package, d.state, d.first_frame_ms.map(|x| x.round()));
         }
     });
 }
@@ -1561,13 +2293,96 @@ mod tests {
     use crate::jit::FnKey;
     use crate::program::DefId;
 
+    /// A host worker's call into a domain (Callback::call, jit::domain_callback) runs on a block
+    /// and a registration of its own; after it the worker is back in the domain it was in, with
+    /// no registration there it did not have and none left in the domain it called.
+    #[test]
+    fn a_host_callback_leaves_the_worker_as_it_found_it() {
+        isolated_test!(a_host_callback_leaves_the_worker_as_it_found_it);
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (0x7100_0000u64, 0x7200_0000u64);
+        // two running domains, booted on threads that end; b is an app domain (id 0 calls direct)
+        for (name, base) in [("a", a), ("b", b)] {
+            std::thread::spawn(move || register_boot(name, base)).join().unwrap();
+        }
+        domains().iter_mut().find(|d| d.info.base == b).unwrap().info.id = 7;
+        std::thread::spawn(move || {
+            let registered = |base: u64| unsafe { crate::domain_threads::data(crate::jit::tls_block()) }.registrations.iter().any(|r| r.0 == base);
+            select(b);
+            let into_b = callback().expect("b is a running domain");
+            // the worker is in a, which it only selected (a native worker's domain)
+            select(a);
+            assert_eq!(into_b.call(current), Some(b), "the call runs in b");
+            assert_eq!(current(), a, "the worker is back in a");
+            assert!(!registered(a), "the call's return registered the worker in a");
+            assert!(!registered(b) && threads_besides(b, 0).is_empty(), "the call's registration in b ended with it");
+        }).join().unwrap();
+        domains().retain(|d| d.info.base != a && d.info.base != b);
+    }
+
+    #[test]
+    fn initializer_scopes_only_retire_their_own_registration() {
+        isolated_test!(initializer_scopes_only_retire_their_own_registration);
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7000_0000;
+        let saved = current();
+        register_boot("fixture", base);
+        let harness = crate::inspect::threads::self_os_id();
+        std::thread::spawn(move || {
+            let previous = current();
+            let count = || threads_besides(base, harness).len();
+            {
+                let _outer = enter_initializer(base, previous);
+                assert_eq!(current(), base);
+                assert_eq!(count(), 1, "outer initializer owns one reservation");
+                {
+                    let _inner = enter_initializer(base, base);
+                    assert_eq!(count(), 1, "nested initializer shares the reservation");
+                }
+                assert_eq!(current(), base);
+                assert_eq!(count(), 1, "outer initializer is still running");
+            }
+            assert_eq!(current(), previous);
+            assert_eq!(count(), 0, "return releases the outer reservation");
+
+            let panic = std::panic::catch_unwind(|| {
+                let _scope = enter_initializer(base, previous);
+                panic!("unwind through the initializer");
+            });
+            assert!(panic.is_err());
+            assert_eq!(current(), previous);
+            assert_eq!(count(), 0, "unwinding releases the reservation");
+
+            select(base);
+            {
+                let _scope = enter_initializer(base, base);
+                assert_eq!(count(), 1, "an already selected domain can still need a reservation");
+            }
+            assert_eq!(count(), 0, "the scope owned that reservation");
+            { let _scope = enter_initializer(previous, base); }
+            assert_eq!(current(), base);
+            assert_eq!(count(), 0, "restoring a selected domain must leave it unregistered");
+            enter(base);
+            { let _scope = enter_initializer(base, base); }
+            assert_eq!(count(), 1, "a plain entry lasts until thread exit");
+        }).join().unwrap();
+        assert!(threads_besides(base, harness).is_empty(), "the worker's TLS retired its plain entry");
+        select(saved);
+        let t = unsafe { crate::domain_threads::data(crate::jit::tls_block()) };
+        t.registrations.retain(|&(b, _)| b != base);
+        domains().retain(|d| d.info.base != base);
+    }
+
     /// Two domains on the same compiled code: each has its own statics, a pointer inside a static
     /// image points into its own block, a static laid out after a domain exists is copied into it.
     #[test]
     fn domains_have_their_own_statics() {
         isolated_test!(domains_have_their_own_statics);
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let sess = &std::sync::Arc::new(crate::Session::default());
+        // initializers run as code (no CTFE), each through call_jit_initializer on this thread
+        let mut session = crate::Session::default();
+        session.options.ctfe = crate::options::Ctfe::Off;
+        let sess = &std::sync::Arc::new(session);
         let root = std::env::temp_dir().join(format!("relax-domains-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let source = root.join("fixture.rs");
@@ -1596,12 +2411,20 @@ mod tests {
             out
         };
         let dom0 = u.syms.dom0();
+        let start = current();
+        // the unit's domain as a booted program's (a thread that enters it takes a reservation),
+        // booted on a thread that ends: this one starts outside it
+        std::thread::spawn(move || register_boot("fixture", dom0)).join().unwrap();
+        let registered = |base: u64| unsafe { crate::domain_threads::data(crate::jit::tls_block()) }.registrations.iter().any(|r| r.0 == base);
+        assert!(!registered(dom0), "this thread starts outside the unit's domain");
         // the statics exist (and have offsets) before the second domain is made
         for d in [counter, cell, pcell] {
             let s = u.static_sym(d);
             assert!(u.syms.value(s) > 0 && u.syms.value(s) < BLOCK_SIZE as u64, "an offset, not an address");
             assert_eq!(u.syms.addr(s), dom0 + u.syms.value(s));
         }
+        // their initializers ran in dom0 on this thread, each registering it for its call only
+        assert!(!registered(dom0), "an initializer's call left this thread registered in the unit's domain");
         let (e_bump, e_through) = (entry(&mut u, bump), entry(&mut u, through));
         assert_eq!(call(dom0, e_bump), 6);
         let b = create(&u);
@@ -1632,11 +2455,15 @@ mod tests {
         assert_eq!(call(b, e_late), 42);
         assert_eq!(call(dom0, e_late), 42);
         // the thread is back in the domain it was in
-        assert_eq!(current(), dom0);
-        assert_eq!(enter(b), dom0);
+        assert_eq!(current(), start);
+        assert_eq!(enter(b), start);
         assert_eq!(enter(dom0), b);
         destroy(b);
         assert!(!blocks().contains(&b));
+        select(start);
+        let t = unsafe { crate::domain_threads::data(crate::jit::tls_block()) };
+        t.registrations.retain(|&(r, _)| r != dom0);
+        domains().retain(|d| d.info.base != dom0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1721,6 +2548,41 @@ mod tests {
         destroy(b);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    /// A quit's stop waits for the app's main to return. A main parked at a fault (its stale access
+    /// parked until the run's end, which comes after that wait) never does: the stop waits no more
+    /// once it parks. (The quit waited for it and the app ignored SIGTERM, 11-08.)
+    #[test]
+    fn a_stop_does_not_wait_for_a_main_parked_at_a_fault() {
+        isolated_test!(a_stop_does_not_wait_for_a_main_parked_at_a_fault);
+        let (id, main_os_id): (DomainId, u64) = (77, 4242);
+        domains().push(Domain {
+            info: DomainInfo { id, package: "held".into(), parent: None, state: DomainState::Running, base: 0x7000_0000, crates: 0, reused: 0, loaded: 0, new_crates: Vec::new(), resolve_ms: 0.0, load_ms: 0.0, spawn_ms: 0.0, first_frame_ms: None, threads: 0, thread_names: Vec::new(), arena_in_use: 0, arena_committed: 0, arena_detail: (0, 0, 0), arena_reserved: 0, static_committed: 0 },
+            started: std::time::Instant::now(),
+            args: Vec::new(),
+            thread_done: false,
+            main: 9,
+            main_held: false,
+            compiling: false, reclaiming: false, cancel: false, reported: false, unit: 0,
+            threads: vec![DomainThread::new(9, "domain-77-held".into(), main_os_id, 0), DomainThread::new(10, "worker".into(), 4343, 0)],
+            heap: None,
+        });
+        let stop = std::thread::spawn(move || wait_app_thread(id));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!stop.is_finished(), "the stop waits for a main that runs");
+        // a worker parked at a fault leaves the main running: the stop still waits for the main
+        held_for_good(4343);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!stop.is_finished(), "a parked worker is not the main");
+        held_for_good(main_os_id);
+        let t0 = std::time::Instant::now();
+        while !stop.is_finished() && t0.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(stop.is_finished(), "the stop no longer waits for the main parked at a fault");
+        stop.join().unwrap();
+        domains().retain(|d| d.info.id != id);
+    }
 }
 
 #[cfg(test)]
@@ -1729,3 +2591,13 @@ mod teardown_tests;
 
 #[cfg(test)]
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&BLOCKS, Mutex::new(Vec::new()));
+    reset(&DOMAINS, Mutex::new(Vec::new()));
+    reset(&TLS_KEYS, Mutex::new(Vec::new()));
+    reset(&LOADED, Mutex::new(Vec::new()));
+    reset(&RUN_SCOPE, std::sync::atomic::AtomicU64::new(0));
+}

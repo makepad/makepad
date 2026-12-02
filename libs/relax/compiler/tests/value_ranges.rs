@@ -121,3 +121,73 @@ fn value_ranges() {
     std::panic::set_hook(prev);
     println!("| {:016x} {}", h, panics);
 }
+
+// Negated compares, selects on them and inlined three-way compares (passes::simplify's outcome
+// folds, fold_equal_arms, sink_phi_selects): against the same answers worked out through
+// black_box, which the optimiser cannot see through.
+#[inline(never)]
+fn negations(a: u64, b: u64) -> [u64; 4] {
+    let c = a < b;
+    let n = !c;
+    let nn = !n;
+    [if n { a } else { b }, nn as u64, (a >= b) as u64 + 2 * (!(a <= b)) as u64, if !(a == b) { 7 } else { 9 }]
+}
+// `!(a < b)` of floats holds for a NaN, `a >= b` does not
+#[inline(never)]
+fn float_negations(a: f64, b: f64) -> [bool; 6] {
+    [!(a < b), !(a <= b), !(a > b), !(a >= b), !(a == b), !(a != b)]
+}
+#[inline(never)]
+fn search(v: &[(u32, u16)], k: u32) -> Result<usize, usize> {
+    v.binary_search_by(|e| e.0.cmp(&k))
+}
+#[inline(never)]
+fn search_range(v: &[(u16, u16, u16)], k: u16) -> Option<u16> {
+    v.binary_search_by(|r| {
+        if k < r.0 {
+            std::cmp::Ordering::Greater
+        } else if k <= r.1 {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Less
+        }
+    })
+    .ok()
+    .map(|i| v[i].2)
+}
+
+#[test]
+fn compare_folds() {
+    use std::hint::black_box;
+    let vals = [0u64, 1, 2, 7, 1 << 63, u64::MAX];
+    let table: Vec<(u32, u16)> = (0..97).map(|i| (i * 3 + 1, i as u16)).collect();
+    let ranges: Vec<(u16, u16, u16)> = (0..61).map(|i| (i * 10 + 2, i * 10 + 6, i + 100)).collect();
+    let floats = [0.0f64, -0.0, 1.0, -1.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+    // often enough for O3
+    for rep in 0..30_000u32 {
+        let (a, b) = (vals[rep as usize % 6], vals[rep as usize / 6 % 6]);
+        let c = black_box(a < b);
+        let want = [
+            if !c { a } else { b },
+            c as u64,
+            black_box(a >= b) as u64 + 2 * black_box(a > b) as u64,
+            if black_box(a != b) { 7 } else { 9 },
+        ];
+        assert_eq!(negations(a, b), want, "{a} {b}");
+        let (x, y) = (floats[rep as usize % 7], floats[rep as usize / 7 % 7]);
+        let o = black_box(x.partial_cmp(&y));
+        use std::cmp::Ordering::*;
+        let want = [o != Some(Less), !matches!(o, Some(Less | Equal)), o != Some(Greater), !matches!(o, Some(Greater | Equal)), o != Some(Equal), o == Some(Equal)];
+        assert_eq!(float_negations(x, y), want, "{x} {y}");
+        let k = rep % 300;
+        let mut at = 0;
+        while at < table.len() && black_box(table[at].0) < k {
+            at += 1;
+        }
+        let want = if at < table.len() && table[at].0 == k { Ok(at) } else { Err(at) };
+        assert_eq!(search(&table, k), want, "key {k}");
+        let k = (rep % 640) as u16;
+        let want = ranges.iter().find(|r| black_box(r.0) <= k && k <= r.1).map(|r| r.2);
+        assert_eq!(search_range(&ranges, k), want, "key {k}");
+    }
+}

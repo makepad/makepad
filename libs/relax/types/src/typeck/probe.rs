@@ -13,7 +13,7 @@ enum CandidateKind {
     InherentImplCandidate(DefId),
     ObjectCandidate(Predicate),
     WhereClauseCandidate(Predicate),
-    TraitCandidate(Option<Predicate>),
+    TraitCandidate,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Candidate { item: DefId, kind: CandidateKind }
@@ -90,18 +90,14 @@ pub(super) struct Pick {
 }
 
 impl Fcx<'_> {
-    fn assemble_candidates_for_bounds(&self, clauses: Vec<Predicate>, name: Sym, kind: u8, candidates: &mut Vec<Candidate>) {
+    fn assemble_candidates_for_bounds(&self, clauses: Vec<Predicate>, name: Sym, object: bool, candidates: &mut Vec<Candidate>) {
         for clause in clauses {
             let PredicateKind::Clause(ClauseKind::Trait(ref tr)) = clause.kind else { continue; };
             if tr.polarity != ClausePolarity::Positive { continue; }
             for &item in &self.prog.traits[self.prog.def(tr.trait_ref.def_id).sub as usize] {
                 if self.prog.def(item).name != name || self.prog.def(item).kind != DefKind::AssocFn { continue; }
                 if !self.tcx.fn_sig(self.prog, item).is_some_and(|s| s.self_kind != 0) { continue; }
-                let kind = match kind {
-                    0 => CandidateKind::WhereClauseCandidate(clause.clone()),
-                    1 => CandidateKind::ObjectCandidate(clause.clone()),
-                    _ => CandidateKind::TraitCandidate(Some(clause.clone())),
-                };
+                let kind = if object { CandidateKind::ObjectCandidate(clause.clone()) } else { CandidateKind::WhereClauseCandidate(clause.clone()) };
                 let candidate = Candidate { item, kind };
                 if !candidates.contains(&candidate) { candidates.push(candidate); }
             }
@@ -109,8 +105,10 @@ impl Fcx<'_> {
     }
 
     /// :880-1203: collect candidates before testing receiver adjustments. Bounds on
-    /// a parameter and object methods have inherent priority; alias bounds extend
-    /// the trait candidates. All predicates retain their binders and lifetime args.
+    /// a parameter and object methods have inherent priority. An alias receiver
+    /// (projection or opaque) gets no candidates from its item bounds or from
+    /// where-clauses on it, only the traits in scope, as in rustc's assemble_probe.
+    /// All predicates retain their binders and lifetime args.
     fn assemble_probe_candidates(&self, steps: &[CandidateStep], name: Sym) -> (Vec<Candidate>, Vec<Candidate>) {
         let mut inherent = Vec::new();
         let mut extension = Vec::new();
@@ -135,15 +133,14 @@ impl Fcx<'_> {
                             if tr.trait_ref.args.first() == Some(&GenericArg::Type(ty)) { clauses.push(p.clone()); }
                         }
                     }
-                    self.assemble_candidates_for_bounds(clauses, name, 0, &mut inherent);
+                    self.assemble_candidates_for_bounds(clauses, name, false, &mut inherent);
                 }
                 TyKind::Dyn(td, args, _, regions, _, bound, _) if *td != NO_DEF => {
                     let mut compact = vec![ty]; compact.extend_from_slice(self.tcx.tys.list(*args));
                     let mut p = crate::next_solver::collect::trait_predicate(*td, self.tcx.complete_args(self.prog, *td, &compact, *regions));
                     p.bound_vars = vec![crate::next_solver::BoundVariableKind::Region(crate::types::BoundRegionKind::Anon); *bound as usize].into();
-                    self.assemble_candidates_for_bounds(self.tcx.supertraits(self.prog, p), name, 1, &mut inherent);
+                    self.assemble_candidates_for_bounds(self.tcx.supertraits(self.prog, p), name, true, &mut inherent);
                 }
-                TyKind::Alias(..) => self.assemble_candidates_for_bounds(self.alias_bound_clauses(ty), name, 2, &mut extension),
                 _ => {}
             }
         }
@@ -152,20 +149,21 @@ impl Fcx<'_> {
             for &item in &self.prog.traits[self.prog.def(td).sub as usize] {
                 if self.prog.def(item).name != name || self.prog.def(item).kind != DefKind::AssocFn { continue; }
                 if !self.tcx.fn_sig(self.prog, item).is_some_and(|s| s.self_kind != 0) { continue; }
-                let candidate = Candidate { item, kind: CandidateKind::TraitCandidate(None) };
+                let candidate = Candidate { item, kind: CandidateKind::TraitCandidate };
                 if !extension.contains(&candidate) { extension.push(candidate); }
             }
         }
         (inherent, extension)
     }
 
-    /// :2087-2105: #[rustc_skip_during_method_dispatch] applies to the trait,
-    /// independent of the spelling of any method in it.
+    /// :2018-2035: #[rustc_skip_during_method_dispatch] applies to the trait,
+    /// independent of the spelling of any method in it, by the edition of the method name's span.
     fn skip_during_method_dispatch(&self, td: DefId, receiver: TyId) -> bool {
-        let ed = self.prog.crates[self.prog.mods[self.module as usize].krate as usize].edition;
-        let array = matches!(self.tcx.tys.kind(receiver), TyKind::Array(..)) && ed < 2021;
+        let ed = || if self.method_name_lo == u32::MAX { self.prog.crates[self.prog.mods[self.module as usize].krate as usize].edition }
+            else { self.prog.files[self.file as usize].edition_at(self.method_name_lo) };
+        let array = matches!(self.tcx.tys.kind(receiver), TyKind::Array(..)) && ed() < 2021;
         let boxed_slice = match self.tcx.tys.kind(receiver) {
-            TyKind::Adt(d, args, _) if self.tcx.lang_items.get(crate::lang_items::LangItem::OwnedBox) == Some(*d) => ed < 2024 && self.tcx.tys.list(*args).first().is_some_and(|t| matches!(self.tcx.tys.kind(*t), TyKind::Slice(_))),
+            TyKind::Adt(d, args, _) if self.tcx.lang_items.get(crate::lang_items::LangItem::OwnedBox) == Some(*d) => self.tcx.tys.list(*args).first().is_some_and(|t| matches!(self.tcx.tys.kind(*t), TyKind::Slice(_))) && ed() < 2024,
             _ => false,
         };
         if !array && !boxed_slice { return false; }
@@ -193,7 +191,7 @@ impl Fcx<'_> {
                 let self_ty = self.tcx.instantiate_ty(self.prog, *imp, &args, self.tcx.impl_self[imp]);
                 (self_ty, args, *imp)
             }
-            CandidateKind::ObjectCandidate(p) | CandidateKind::WhereClauseCandidate(p) | CandidateKind::TraitCandidate(Some(p)) => {
+            CandidateKind::ObjectCandidate(p) | CandidateKind::WhereClauseCandidate(p) => {
                 let PredicateKind::Clause(ClauseKind::Trait(tr)) = self.infcx.instantiate_predicate_binder_with_infer(p) else { unreachable!() };
                 let GenericArg::Type(self_ty) = tr.trait_ref.args[0] else { unreachable!() };
                 if matches!(candidate.kind, CandidateKind::WhereClauseCandidate(_)) {
@@ -202,14 +200,14 @@ impl Fcx<'_> {
                 }
                 (self_ty, tr.trait_ref.args, tr.trait_ref.def_id)
             }
-            CandidateKind::TraitCandidate(None) => {
+            CandidateKind::TraitCandidate => {
                 let td = self.prog.def(candidate.item).parent;
                 let args = self.infcx.fresh_args_for_item(self.prog, td);
                 let GenericArg::Type(self_ty) = args[0] else { unreachable!() };
                 (self_ty, args, td)
             }
         };
-        if matches!(candidate.kind, CandidateKind::TraitCandidate(_)) && self.skip_during_method_dispatch(parent, receiver) { return None; }
+        if matches!(candidate.kind, CandidateKind::TraitCandidate) && self.skip_during_method_dispatch(parent, receiver) { return None; }
         let mut full = self.infcx.fresh_args_for_item(self.prog, candidate.item);
         full[..parent_args.len()].copy_from_slice(&parent_args);
         // :2604-2640: probe erases only the method's own lifetime arguments
@@ -246,7 +244,7 @@ impl Fcx<'_> {
                     ocx.register_obligation(Goal { param_env: self.param_env, predicate: p });
                 }
             }
-            CandidateKind::TraitCandidate(_) => {
+            CandidateKind::TraitCandidate => {
                 let goal = Goal { param_env: self.param_env, predicate: crate::next_solver::collect::trait_predicate(parent, parent_args) };
                 trait_goal = Some(goal.clone()); ocx.register_obligation(goal);
             }
@@ -271,7 +269,9 @@ impl Fcx<'_> {
 
     /// :1772-1843,2371-2406: collapse only candidates from the same trait;
     /// different traits or inherent impls are E0034, including ambiguous probes.
-    fn consider_candidates(&mut self, receiver: TyId, candidates: &[Candidate], steps: &[CandidateStep], original: &[GenericArg], obligations: &[Goal], lo: u32) -> Result<Option<Candidate>, ()> {
+    /// `stable_only` (:1834-1843 `unstable_candidates`): an applicable candidate the calling crate
+    /// may not use (`#[unstable]` in another crate, its feature not enabled) is set aside.
+    fn consider_candidates(&mut self, receiver: TyId, candidates: &[Candidate], steps: &[CandidateStep], original: &[GenericArg], obligations: &[Goal], lo: u32, stable_only: bool) -> Result<Option<Candidate>, ()> {
         let mut applicable = Vec::new();
         for candidate in candidates {
             let ok = self.infcx.probe(|snapshot| {
@@ -280,6 +280,7 @@ impl Fcx<'_> {
             });
             if ok { applicable.push(candidate.clone()); }
         }
+        if stable_only { applicable.retain(|candidate| !self.unstable_here(candidate.item)); }
         if applicable.len() > 1 {
             if let Some(candidate) = self.collapse_candidates_to_trait_pick(&applicable) { return Ok(Some(candidate)); }
             self.err(lo, "E0034: multiple applicable items in scope".into());
@@ -288,11 +289,19 @@ impl Fcx<'_> {
         Ok(applicable.pop())
     }
 
+    /// stability.rs eval_stability's `Deny`: `item` is `#[unstable]` in another crate and the
+    /// calling crate does not enable its feature.
+    fn unstable_here(&self, item: DefId) -> bool {
+        let krate = self.prog.mods[self.module as usize].krate;
+        if self.prog.def(item).krate == krate { return false; }
+        crate::feature_gate::unstable_of(self.prog, item).is_some_and(|(feature, _)| !self.prog.crates[krate as usize].features(self.prog).has(&feature))
+    }
+
     fn collapse_candidates_to_trait_pick(&self, candidates: &[Candidate]) -> Option<Candidate> {
         let td = self.prog.def(candidates[0].item).parent;
         if self.prog.def(td).kind != DefKind::Trait { return None; }
         for candidate in &candidates[1..] { if self.prog.def(candidate.item).parent != td { return None; } }
-        Some(Candidate { item: candidates[0].item, kind: CandidateKind::TraitCandidate(None) })
+        Some(Candidate { item: candidates[0].item, kind: CandidateKind::TraitCandidate })
     }
 
     /// method/confirm.rs:366-406: a typed receiver may still be Arc<dyn Tr>,
@@ -306,7 +315,7 @@ impl Fcx<'_> {
                     let mut compact = vec![ty]; compact.extend_from_slice(self.tcx.tys.list(*args));
                     let mut p = crate::next_solver::collect::trait_predicate(*td, self.tcx.complete_args(self.prog, *td, &compact, *regions));
                     p.bound_vars = vec![crate::next_solver::BoundVariableKind::Region(crate::types::BoundRegionKind::Anon); *bound as usize].into();
-                    return self.tcx.supertraits(self.prog, p).into_iter().find(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(tr)) if tr.trait_ref.def_id == parent)).expect("object supertrait");
+                    return self.tcx.supertraits_unfiltered(self.prog, p).into_iter().find(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(tr)) if tr.trait_ref.def_id == parent)).expect("object supertrait");
                 }
                 TyKind::Ref(_, inner, _) | TyKind::Ptr(_, inner) => ty = *inner,
                 _ => ty = overloaded_deref_ty(&self.infcx, self.prog, &self.param_env, ty).expect("object pick never dereferenced to an object"),
@@ -338,9 +347,11 @@ impl Fcx<'_> {
         let snapshot = self.start_snapshot();
         // probe.rs:566: all generalized candidate variables and query replay
         // assignments live only for this probe. Confirmation recomputes autoderef.
-        let result = (|| {
-            for step in &mut steps { step.self_ty = method_response::generalize_response(&self.infcx, &step.response); }
-            let (inherent, extension) = self.assemble_probe_candidates(&steps, name);
+        for step in &mut steps { step.self_ty = method_response::generalize_response(&self.infcx, &step.response); }
+        let (inherent, extension) = self.assemble_probe_candidates(&steps, name);
+        // probe.rs pick_core: stable methods first, the unstable ones only when no stable one
+        // applies (shellexpand's own `as_str` trait method, not the unstable inherent `str::as_str`)
+        let mut search = |stable_only: bool| -> Result<Option<_>, ()> {
             for step in &steps {
                 if step.from_unsafe_deref || self.tcx.tys.has_error(step.self_ty) { continue; }
                 let (self_ty, obligations) = method_response::probe_instantiate_query_response(&self.infcx, self.prog, &self.param_env, &original, &step.response).expect("applicable autoderef response");
@@ -352,7 +363,7 @@ impl Fcx<'_> {
                         _ => match self.tcx.tys.kind(self_ty) { TyKind::Ptr(true, t) => self.tcx.tys.intern(TyKind::Ptr(false, *t)), _ => continue },
                     };
                     for candidates in [&inherent, &extension] {
-                        if let Some(candidate) = self.consider_candidates(receiver, candidates, &steps, &original, &obligations, lo)? {
+                        if let Some(candidate) = self.consider_candidates(receiver, candidates, &steps, &original, &obligations, lo, stable_only)? {
                             let (autoderefs, autoref) = if adjustment == 0 {
                                 match self.tcx.tys.kind(self_ty) {
                                     TyKind::Ref(m, _, _) => (step.autoderefs + 1, if *m { 2 } else { 1 }),
@@ -365,7 +376,8 @@ impl Fcx<'_> {
                 }
             }
             Ok(None)
-        })();
+        };
+        let result = match search(true) { Ok(None) => search(false), found => found };
         self.rollback_to(snapshot);
         let Some((mut candidate, autoderefs, autoref, unsize, const_ptr)) = result? else { return Ok(None); };
         let mut adjusted = self.shallow(receiver);
@@ -381,7 +393,6 @@ impl Fcx<'_> {
         // confirm.rs fresh_receiver_args reconstructs object and trait picks;
         // only a where-clause pick retains the caller's original predicate.
         match candidate.kind {
-            CandidateKind::TraitCandidate(_) => candidate.kind = CandidateKind::TraitCandidate(None),
             CandidateKind::ObjectCandidate(_) => {
                 let parent = self.prog.def(candidate.item).parent;
                 if !self.tcx.dyn_compatibility_violations(self.prog, parent).is_empty() || self.tcx.tys.has_error(adjusted) {

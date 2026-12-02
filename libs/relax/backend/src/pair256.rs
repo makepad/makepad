@@ -20,7 +20,7 @@
 use crate::passes::is_mem_effect;
 use crate::regalloc::{term_uses, uses_defs};
 use crate::rir::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// What this CPU has for 256-bit vectors (AVX is required to run the pass at all).
 #[derive(Clone, Copy)]
@@ -30,9 +30,9 @@ pub struct Caps {
     /// vfmadd*ps ymm
     pub fma: bool,
     /// AVX2's 32-bit lane forms too (`op256_ints`: integer arithmetic, compares, shifts, zips,
-    /// conversions, rounding, selects, splats). Compute's eight-lane kernels turn it on (their
-    /// halves are integer and float chains alike); Relax's tiers keep the float forms only
-    /// until these are measured on its workloads.
+    /// conversions, rounding, selects, splats): on with AVX2 (compute's eight-lane kernels and
+    /// Relax's tiers, whose stream-map vectoriser computes a float loop's masks and blends as
+    /// such halves).
     pub ints: bool,
 }
 
@@ -68,12 +68,13 @@ enum Kind {
     LoadX(VReg, VReg, u8),
     StoreX(VReg, VReg, u8),
     Vx(VX),
-    Fma(bool, bool),
+    Fma(bool, bool, bool, bool),
     Mov,
     /// VSel (mask, a, b)
     Sel,
     /// VSplat of this scalar
     Splat(VReg),
+    Const(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -95,8 +96,9 @@ fn shape(f: &Func, i: &Inst, caps: Caps) -> Option<Shape> {
         Inst::VStoreX(b, x, sh, o, s) if v(s) && o <= i32::MAX - 16 => Some(Shape { kind: Kind::StoreX(b, x, sh), off: o, dest: None, ops: [s, z, z], n: 1 }),
         Inst::VX(op, d, a, b) if (op256(op) || (caps.ints && op256_ints(op))) && v(d) && v(a) && v(b) => Some(Shape { kind: Kind::Vx(op), off: 0, dest: Some(d), ops: [a, b, z], n: 2 }),
         Inst::VSel(d, m, a, b) if caps.ints && v(d) && v(m) && v(a) && v(b) => Some(Shape { kind: Kind::Sel, off: 0, dest: Some(d), ops: [m, a, b], n: 3 }),
+        Inst::VConst(d, k) if caps.ints && v(d) => Some(Shape { kind: Kind::Const(k), off: 0, dest: Some(d), ops: [z; 3], n: 0 }),
         Inst::VSplat(d, s) if caps.ints && v(d) && (caps.avx2 || f.vregs[s.0 as usize] == Cls::F32) => Some(Shape { kind: Kind::Splat(s), off: 0, dest: Some(d), ops: [z; 3], n: 0 }),
-        Inst::VFma(np, na, d, a, b, c) if caps.fma && v(d) => Some(Shape { kind: Kind::Fma(np, na), off: 0, dest: Some(d), ops: [a, b, c], n: 3 }),
+        Inst::VFma(np, na, keep, w, d, a, b, c) if caps.fma && v(d) => Some(Shape { kind: Kind::Fma(np, na, keep, w), off: 0, dest: Some(d), ops: [a, b, c], n: 3 }),
         Inst::Mov(d, a) if v(d) && v(a) && d != a => Some(Shape { kind: Kind::Mov, off: 0, dest: Some(d), ops: [a, z, z], n: 1 }),
         _ => None,
     }
@@ -211,6 +213,11 @@ impl Cx {
         }
         Some(needs)
     }
+}
+
+fn pair256_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELAX_PAIR256_TRACE").is_some())
 }
 
 /// Fuses V128 pairs into V256 instructions; returns whether `f` changed. `f.halves` (vreg
@@ -450,7 +457,10 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
             }
         }
         let def_pairs = |b: u32, x: VReg| -> Vec<(u32, u32)> { dp.get(&(b, x.0)).cloned().unwrap_or_default() };
-        let keys: Vec<(u32, u32)> = von.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+        // in vreg order, not the map's: which pair a round drops first, and so the code, must not
+        // differ from run to run (the map's order is seeded per process)
+        let mut keys: Vec<(u32, u32)> = von.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+        keys.sort_unstable();
         for (x, y) in keys {
             let (xv, yv) = (VReg(x), VReg(y));
             let mut ok = cx.defs[x as usize].len() == cx.defs[y as usize].len()
@@ -529,7 +539,7 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
         }
     }
     let on: Vec<IPair> = pairs.iter().copied().filter(|p| p.on).collect();
-    let trace = std::env::var_os("MAKEPAD_RUN_PAIR256_TRACE").is_some();
+    let trace = pair256_trace();
     if trace {
         eprintln!("pair256 {}: {} candidate pairs, {} kept", f.name, pairs.len(), on.len());
         for p in pairs.iter().filter(|p| !p.on) {
@@ -543,7 +553,8 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     // ---- cost: one instruction saved per pair, one spent per half / join / broadcast
     let mut covered: HashSet<(u32, u32, u32)> = HashSet::new();
     let mut extra = 0usize;
-    let mut same: HashSet<u32> = HashSet::new();
+    // ordered: the rewrite numbers the joined registers in this order
+    let mut same: BTreeSet<u32> = BTreeSet::new();
     for p in &on {
         let (l, h) = (sh(p, true), sh(p, false));
         for k in 0..l.n {
@@ -638,7 +649,10 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
     // ---- rewrite
     let mut big: HashMap<u32, VReg> = HashMap::new();
     let mut same_big: HashMap<u32, VReg> = HashMap::new();
-    let pair_of: Vec<(u32, u32)> = von.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+    // in vreg order: the new registers' numbers steer register allocation, so the same kernel gets
+    // the same code in every run
+    let mut pair_of: Vec<(u32, u32)> = von.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+    pair_of.sort_unstable();
     for (x, y) in pair_of {
         let w = f.vreg(Cls::V256);
         big.insert(x, w);
@@ -720,9 +734,10 @@ pub fn pair256(f: &mut Func, caps: Caps) -> bool {
                     Inst::VLoadX(_, base, x, sh, off) => Inst::VLoadX(dest.unwrap(), base, x, sh, off),
                     Inst::VStoreX(base, x, sh, off, _) => Inst::VStoreX(base, x, sh, off, ops[0]),
                     Inst::VX(op, ..) => Inst::VX(op, dest.unwrap(), ops[0], ops[1]),
-                    Inst::VFma(np, na, ..) => Inst::VFma(np, na, dest.unwrap(), ops[0], ops[1], ops[2]),
+                    Inst::VFma(np, na, keep, w, ..) => Inst::VFma(np, na, keep, w, dest.unwrap(), ops[0], ops[1], ops[2]),
                     Inst::Mov(..) => Inst::Mov(dest.unwrap(), ops[0]),
                     Inst::VSel(..) => Inst::VSel(dest.unwrap(), ops[0], ops[1], ops[2]),
+                    Inst::VConst(_, k) => Inst::VConst(dest.unwrap(), k),
                     Inst::VSplat(_, s) => Inst::VSplat(dest.unwrap(), s),
                     _ => unreachable!("pair256: unfusable instruction"),
                 };

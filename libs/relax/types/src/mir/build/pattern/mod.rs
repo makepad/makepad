@@ -189,7 +189,15 @@ impl<'a> Cx<'a> {
                 self.ascribe(&mut pat, annotation, Variance::Contravariant);
                 Ok(pat)
             }
-            DefKind::Variant | DefKind::Struct => self.lower_variant_or_leaf(user_key, ty, Some(d), Vec::new(), span),
+            DefKind::Variant | DefKind::Struct => {
+                let def = self.root.cx.prog.def(d);
+                let (adt, vi) = if def.kind == DefKind::Variant { (def.parent, def.sub as usize) } else { (d, 0) };
+                let variant = self.root.cx.tcx.adts.get(&adt).and_then(|a| a.variants.get(vi));
+                if !variant.is_some_and(|v| v.shape == 0) {
+                    return Err(self.error(span, UnsupportedReason::TypeckTainted));
+                }
+                self.lower_variant_or_leaf(user_key, ty, Some(d), Vec::new(), span)
+            }
             // statics and others are errors E0532 (reported by typeck)
             _ => Err(self.error(span, UnsupportedReason::TypeckTainted)),
         }
@@ -314,7 +322,7 @@ impl<'a> Cx<'a> {
                 } else {
                     BindingMode(ByRef::No, if mutbl { Mutability::Mut } else { Mutability::Not })
                 };
-                let subpattern = match sub {
+                let subpattern = match sub.get() {
                     Some(s) => Some(Box::new(self.lower_pattern(s)?)),
                     None => None,
                 };
@@ -332,29 +340,34 @@ impl<'a> Cx<'a> {
                 let value = self.lit_value(e, ty, span)?;
                 self.valtree_to_pat(&value, span)
             }
-            AstPat::Range(lo, hi, inclusive) => self.lower_pattern_range(lo, hi, inclusive, ty, span),
+            AstPat::Range(lo, hi, inclusive) => self.lower_pattern_range(lo.get(), hi.get(), inclusive, ty, span),
             AstPat::Path(_) => match tb.pat_res.get(&p.0).copied() {
                 Some(Res::Def(d)) => self.lower_path_pat(p.0 | PAT_KEY, d, ty, span),
+                Some(Res::Err) => Ok(node(PatKind::Error(ErrorGuaranteed))),
                 _ => self.pat_unresolved(span, "unresolved path pattern"),
             },
-            AstPat::TupleStruct(_, subs) => {
-                let Some(Res::Def(d)) = tb.pat_res.get(&p.0).copied() else { return self.pat_unresolved(span, "unresolved tuple struct pattern") };
+            AstPat::TupleStruct(r) => {
+                let d = match tb.pat_res.get(&p.0).copied() {
+                    Some(Res::Def(d)) => d,
+                    Some(Res::Err) => return Ok(node(PatKind::Error(ErrorGuaranteed))),
+                    _ => return self.pat_unresolved(span, "unresolved tuple struct pattern"),
+                };
                 let TyKind::Adt(adt, _, _) = *tcx.tys.kind(ty) else { return self.pat_unresolved(span, "tuple struct pattern of a non-ADT type") };
                 let variant = if self.root.cx.prog.def(d).kind == DefKind::Variant { self.root.cx.prog.def(d).sub } else { 0 };
                 let arity = self.adt_variant_fields(adt, variant);
-                let subpatterns = self.lower_seq_subpats(ast.list(subs), arity, span)?;
+                let subpatterns = self.lower_seq_subpats(ast.list(ast.row(r).fields), arity, span)?;
                 self.lower_variant_or_leaf(UserTypeKey::Pattern(p.0), ty, Some(d), subpatterns, span)
             }
-            AstPat::Struct(_, fields, _) => {
+            AstPat::Struct(r) => {
                 let Some(Res::Def(d)) = tb.pat_res.get(&p.0).copied() else { return self.pat_unresolved(span, "unresolved struct pattern") };
                 let TyKind::Adt(adt, _, _) = *tcx.tys.kind(ty) else { return self.pat_unresolved(span, "struct pattern of a non-ADT type") };
                 let variant = if self.root.cx.prog.def(d).kind == DefKind::Variant { self.root.cx.prog.def(d).sub } else { 0 };
                 let mut subpatterns = Vec::new();
-                for fp in ast.list(fields) {
+                for fp in ast.list(ast.row(r).fields()) {
                     let Some(field) = self.field_index(adt, variant, fp.name) else { return self.pat_unresolved(span, "unknown field in a struct pattern") };
                     let mut pattern = self.lower_pattern(fp.pat)?;
                     if let PatKind::Binding { is_shorthand, .. } = &mut pattern.kind {
-                        *is_shorthand = fp.shorthand;
+                        *is_shorthand = fp.is_shorthand();
                     }
                     subpatterns.push(FieldPat { field: FieldIdx(field), pattern });
                 }

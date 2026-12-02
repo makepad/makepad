@@ -109,7 +109,7 @@ impl BorrowExplanation {
                 }
                 super::region_errors::add_sized_or_copy_bound_info(cx, diag, *category, path);
                 let mut preds: Vec<Span> = path.iter().filter_map(|c| match c.category { ConstraintCategory::Predicate(span, _) if span != Span::default() => Some(span), _ => None }).collect();
-                preds.sort_by_key(|s| (s.file, s.lo, s.hi));
+                preds.sort_unstable_by_key(|s| (s.file, s.lo, s.hi));
                 preds.dedup();
                 if !preds.is_empty() {
                     let s = if preds.len() == 1 { "" } else { "s" };

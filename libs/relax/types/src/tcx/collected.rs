@@ -11,7 +11,8 @@ crate::collected_fields!(FieldT, name, ty, is_pub, vis_mod);
 crate::collected_fields!(VariantT, def, name, shape, fields, discr);
 crate::collected_fields!(AdtT, region_contract, generic_indices, flags, region_params,
     is_enum, is_union, n_generics, variants, repr_c, repr_int, repr_align, repr_packed,
-    valid_start, valid_end, no_niche, param_maybe_unsized, ext_from, ext_conv);
+    valid_start, valid_end, no_niche, param_maybe_unsized, tag_pin);
+crate::collected_fields!(TagPin, bytes, signed, tags);
 crate::collected_id!(AdtFlags);
 crate::collected_fields!(Destructor, did);
 crate::collected_fields!(OpaqueDecl, region_contract, bounds);
@@ -93,27 +94,23 @@ impl Tcx {
     }
 
     pub fn collect_collected_suffix(&mut self, prog: &Program, first: usize) {
+        assert_eq!(self.tys.ptr_bytes, prog.ptr_bytes,
+            "collected Tcx pointer width ({}) differs from program ({})", self.tys.ptr_bytes, prog.ptr_bytes);
         // The retained methods and traits that lost a dropped item come first: their signature
         // cells are empty again and their region contracts follow the recreated items.
         let mut defs: Vec<_> = prog.collected_recollect.iter().copied()
             .filter(|d| matches!(prog.def(*d).kind, DefKind::AssocFn | DefKind::Trait)).collect();
         defs.extend((first..prog.defs.len()).map(|d| DefId(d as u32)));
         self.collect_added(prog, &defs, true);
-        for d in defs {
-            if prog.def(d).kind == DefKind::Trait {
-                let mut all = Vec::new(); let mut todo = vec![d];
-                while let Some(x) = todo.pop() { if !all.contains(&x) { all.push(x); todo.extend(self.trait_supers(prog, x)); } }
-                self.trait_closure.insert(d, all);
-            }
-        }
         self.flush_errs();
         self.seal_collected_diagnostics();
         self.publish_collected();
     }
 
     pub fn verify_collected(&self, saved_prog: &Program, prog: &Program, rebuilt: &Self) {
-        let mut a_keys: Vec<_> = self.sigs.keys().copied().collect(); a_keys.sort_by_key(|d| d.0);
-        let mut b_keys: Vec<_> = rebuilt.sigs.keys().copied().collect(); b_keys.sort_by_key(|d| d.0);
+        assert_eq!(self.tys.ptr_bytes, rebuilt.tys.ptr_bytes, "collected Tcx pointer width differs");
+        let mut a_keys: Vec<_> = self.sigs.keys().copied().collect(); a_keys.sort_unstable();
+        let mut b_keys: Vec<_> = rebuilt.sigs.keys().copied().collect(); b_keys.sort_unstable();
         assert_eq!(a_keys, b_keys, "collected signature definitions differ");
         for d in a_keys {
             // Demand the same declarations on both sides, never their bodies.
@@ -140,8 +137,8 @@ impl Tcx {
                 rebuilt.tys.with_semantic_ids(|| crate::crate_image::encode(&rebuilt.$f)),
                 "collected Tcx {} differs", stringify!($f));
         )+ }; }
-        let mut a_keys: Vec<_> = self.const_tys.declaration_keys().collect(); a_keys.sort_by_key(|d| d.0);
-        let mut b_keys: Vec<_> = rebuilt.const_tys.declaration_keys().collect(); b_keys.sort_by_key(|d| d.0);
+        let mut a_keys: Vec<_> = self.const_tys.declaration_keys().collect(); a_keys.sort_unstable();
+        let mut b_keys: Vec<_> = rebuilt.const_tys.declaration_keys().collect(); b_keys.sort_unstable();
         assert_eq!(a_keys, b_keys, "collected constant definitions differ");
         for d in a_keys {
             // as for signatures: the same declarations on both sides, only those demanded
@@ -168,7 +165,7 @@ impl Tcx {
             // definition on both sides (a prefix restore keeps no entry of a dropped definition).
             let (fa, fb) = (self.const_tys.fed_types(), rebuilt.const_tys.fed_types());
             let mut extra: Vec<DefId> = fa.keys().filter(|d| !fb.contains_key(d)).copied().collect();
-            extra.sort_by_key(|d| d.0);
+            extra.sort_unstable();
             let identity = |p: &Program, d: DefId| (p.def(d).kind, p.def(d).sub, p.def_path(d));
             let moved: Vec<_> = extra.iter().filter(|d| {
                 (d.0 as usize) >= prog.defs.len() || identity(saved_prog, **d) != identity(prog, **d)
@@ -179,7 +176,7 @@ impl Tcx {
                 fa.len(), fb.len(), moved, missing);
             let common = |m: &crate::fxhash::HashMap<DefId, TyId>| {
                 let mut v: Vec<_> = m.iter().filter(|(d, _)| fb.contains_key(d)).map(|(d, t)| (*d, *t)).collect();
-                v.sort_by_key(|(d, _)| d.0); v
+                v.sort_unstable_by_key(|(d, _)| *d); v
             };
             let (ca, cb) = (common(&fa), common(&fb));
             assert_eq!(self.tys.with_semantic_ids(|| crate::crate_image::encode(&ca)),
@@ -216,7 +213,7 @@ impl Tcx {
         let errors = self.collected_errors.as_ref()?;
         if !errors.is_empty() { return None; }
         let mut w = Vec::new();
-        7u32.put(&mut w);
+        8u32.put(&mut w);
         macro_rules! put_one {
             (errors) => { errors.put(&mut w) };
             ($f:ident) => { self.$f.put(&mut w) };
@@ -227,7 +224,7 @@ impl Tcx {
         image.add_bytes(0, w);
         if stop() { return None; }
         let mut id = 2;
-        let tr = std::env::var_os("MAKEPAD_RUN_COLLECTED_TRACE").is_some();
+        let tr = std::env::var_os("RELAX_COLLECTED_TRACE").is_some();
         let mut t = std::time::Instant::now();
         let mut lap = |what: &str| if tr { eprintln!("tcx-writer: {what} {:.1} ms", t.elapsed().as_secs_f64() * 1e3); t = std::time::Instant::now(); };
         macro_rules! table { ($($f:ident),+) => { $(self.$f.write_image_with(&mut image, &mut id, stop)?; lap(stringify!($f));)+ }; }
@@ -263,11 +260,13 @@ impl Tcx {
         (k == image.len()).then_some(())
     }
 
-    pub fn restore_collected(bytes: &'static [u8], files: usize, crates: usize) -> Option<Self> {
+    pub fn restore_collected(bytes: &'static [u8], files: usize, crates: usize, ptr_bytes: u32) -> Option<Self> {
         let image = crate::image::Reader::new(bytes)?;
         let mut r = Decode::new(image.bytes(0, 0)?);
-        if u32::get(&mut r)? != 7 { return None; }
-        let mut t = Self::with_types(Types::restore_collected(image.bytes(1, 1)?)?);
+        if u32::get(&mut r)? != 8 { return None; }
+        let tys = Types::restore_collected(image.bytes(1, 1)?)?;
+        if tys.ptr_bytes != ptr_bytes { return None; }
+        let mut t = Self::with_types(tys);
         macro_rules! get { ($($f:ident),+) => { $(t.$f = Codec::get(&mut r)?;)+ }; }
         fields!(get);
         if !r.bytes.is_empty() { return None; }
@@ -290,6 +289,156 @@ impl Tcx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crate collected as a suffix over its dependencies' declarations, its impl headers and
+    /// ADTs lowered on the pool, holds what a collection of the whole program holds: headers that
+    /// read an earlier impl of the crate (an associated type or constant in a header or a field)
+    /// are lowered again in impl order.
+    #[test]
+    fn a_suffix_collected_on_the_pool_is_the_whole_collection() {
+        let mut source = String::from("#![no_std]
+            pub trait Name { type Is; const LEN: usize; }
+            pub struct Of<T>(pub T);
+            pub trait Mark<T> {}");
+        for i in 0..24 {
+            // (`S{i}`'s header and field name items of the impl before it)
+            let before = if i == 0 { "u8".to_string() } else { format!("<S{} as Name>::Is", i - 1) };
+            let len = if i == 0 { "2".to_string() } else { format!("{{ <S{} as Name>::LEN }}", i - 1) };
+            source.push_str(&format!("
+                pub struct S{i} {{ pub a: {before}, pub b: [u8; {len}] }}
+                impl Name for S{i} {{ type Is = u16; const LEN: usize = {i} + 1; }}
+                impl Mark<{before}> for Of<S{i}> {{}}
+                impl S{i} {{ pub fn get(&self) -> u8 {{ self.b[0] }} }}"));
+        }
+        let (prog, mut tcx, user) = crate::borrowck::mir_source_tests::load_source(&source, 2021, "suffix");
+        let mut whole = Tcx::new();
+        whole.collect(&prog);
+        let first = prog.defs.iter().position(|d| d.krate == user).unwrap();
+        assert!(prog.defs.iter().skip(first).all(|d| d.krate == user), "the crate is the program's suffix");
+        tcx.retain_collected_prefix(first);
+        assert!(!tcx.impl_self.keys().any(|d| d.0 as usize >= first), "the suffix is dropped");
+        tcx.collect_collected_suffix(&prog, first);
+        assert!(tcx.errors.is_empty() && whole.errors.is_empty(), "{:?} {:?}", tcx.errors, whole.errors);
+        tcx.verify_collected(&prog, &prog, &whole);
+    }
+
+    /// The orphan rules over a check's crates, in slices on the pool, give each impl's error once
+    /// and in impl order, as one thread does.
+    #[test]
+    fn orphan_errors_on_the_pool_are_in_impl_order() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let root = std::env::temp_dir().join(format!("relax-orphan-pool-{}-{}", std::process::id(), crate::unique_test_suffix()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("lib.rs");
+        // (every third impl is local and fine; the others are on a primitive)
+        let mut text = String::from("#![no_std]\n");
+        for i in 0..60 { text.push_str(&if i % 3 == 0 { format!("pub struct S{i}; impl S{i} {{}}\n") } else { "impl u16 {}\n".to_string() }); }
+        std::fs::write(&source, text).unwrap();
+        let mut prog = Program::new(&session);
+        prog.load_crate("fixture", source.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+        prog.resolve_imports();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let mut tcx = Tcx::new();
+        tcx.collect_declarations(&prog);
+        let pooled = tcx.orphan_errors_pooled(&prog, Some(&[0]));
+        assert_eq!(pooled, tcx.orphan_errors_of(&prog, Some(&[0])), "the pool's errors");
+        let lines: Vec<u32> = pooled.iter().map(|(d, ..)| prog.def(*d).item.0).collect();
+        assert_eq!(pooled.len(), 40, "one error per impl on a primitive: {pooled:?}");
+        assert!(lines.windows(2).all(|w| w[0] < w[1]), "in impl order: {lines:?}");
+        assert!(tcx.orphan_errors_pooled(&prog, Some(&[])).is_empty(), "no crate asked");
+    }
+
+    #[test]
+    fn collected_tcx_preserves_32bit_ptr_bytes_and_rejects_width_mismatch() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let root = std::env::temp_dir().join(format!("relax-collected-width-{}-{}", std::process::id(), crate::unique_test_suffix()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("lib.rs");
+        std::fs::write(&source, "#![no_std]\npub struct Buf { pub bytes: [u8; 16] }").unwrap();
+        let mut prog = Program::new(&session);
+        prog.ptr_bytes = 4;
+        prog.load_crate("fixture", source.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+        prog.resolve_imports();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let mut tcx = Tcx::new();
+        tcx.collect(&prog);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let buf = DefId(prog.defs.iter().position(|d| prog.syms.str(d.name) == "Buf").unwrap() as u32);
+        let field_len = |tcx: &Tcx| {
+            let field = &tcx.adts[&buf].variants[0].fields[0];
+            let TyKind::Array(_, len) = tcx.tys.kind(field.ty) else { panic!("expected an array field") };
+            len.try_to_target_usize(&tcx.tys)
+        };
+        assert_eq!(field_len(&tcx), Some(16), "collected array length");
+        let bytes = Box::leak(tcx.collected_image().unwrap().into_boxed_slice());
+        let restore = |width| Tcx::restore_collected(bytes, prog.files.len(), prog.crates.len(), width);
+        assert!(restore(8).is_none(), "64-bit program accepted a 32-bit image");
+        let restored = restore(4).expect("matching 32-bit image");
+        assert_eq!(restored.tys.ptr_bytes, 4);
+        assert_eq!(field_len(&restored), Some(16), "restored array length");
+    }
+
+    /// Constants lowered on another thread while images are taken: every declaration an image
+    /// holds lowered has its anonymous constant's type in it (a declaration's lowering feeds it
+    /// before its cell is set; an image that read the fed types first held declarations lowered
+    /// in between without it, and a restore typing such a constant panicked).
+    #[test]
+    fn images_taken_while_constants_lower_hold_their_constants_types() {
+        let session = std::sync::Arc::new(crate::Session::default());
+        let root = std::env::temp_dir().join(format!("n01-collected-fed-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("lib.rs");
+        // one anonymous constant each: its type's length (the initializer has none)
+        let consts: String = (0..2000).map(|i| format!("pub const C{i}: [u8; {}] = [{}];\n", 1, i % 200)).collect();
+        std::fs::write(&source, format!("#![no_std]\n#[lang = \"sized\"] pub trait Sized {{}}\n{consts}")).unwrap();
+        let mut prog = Program::new(&session);
+        prog.load_crate("fixture", source.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+        prog.resolve_imports();
+        assert!(prog.errors.is_empty(), "{:?}", prog.errors);
+        let mut tcx = Tcx::new();
+        tcx.collect(&prog);
+        let defs = |kind: DefKind| -> Vec<DefId> { (0..prog.defs.len()).map(|i| DefId(i as u32)).filter(|d| prog.def(*d).kind == kind).collect() };
+        let decls = defs(DefKind::Const);
+        let anon_of: crate::fxhash::HashMap<DefId, DefId> = defs(DefKind::AnonConst).into_iter()
+            .map(|a| (crate::borrowck::body::root_owner(&prog, a), a)).collect();
+        assert_eq!((decls.len(), anon_of.len()), (2000, 2000));
+        // the declarations an image holds lowered, each with its constant's type
+        let check = |k: usize, bytes: Vec<u8>| -> usize {
+            let restored = Tcx::restore_collected(Box::leak(bytes.into_boxed_slice()), prog.files.len(), prog.crates.len(), prog.ptr_bytes)
+                .unwrap_or_else(|| panic!("image {k} did not restore"));
+            decls.iter().filter(|d| restored.const_tys.declaration(d).unwrap().get().is_some()).inspect(|d| {
+                assert!(restored.const_tys.fed_type(&anon_of[d]).is_some(), "image {k} holds `{}` without the type of its length", prog.def_path(**d));
+            }).count()
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (done, started) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let mut images = 0;
+        // each side waits on the other: a panic on either lets the other run out (the lowering
+        // free, the images to its end) before the scope joins and raises it, never a hang
+        struct OnDrop<F: FnMut()>(F);
+        impl<F: FnMut()> Drop for OnDrop<F> { fn drop(&mut self) { (self.0)() } }
+        std::thread::scope(|s| {
+            // 40 constants at a time, each batch once the next image has begun: every image is
+            // taken while constants lower (50 of them)
+            s.spawn(|| {
+                let _done = OnDrop(|| done.store(true, Ordering::Release));
+                for (i, &d) in decls.iter().enumerate() {
+                    while started.load(Ordering::Acquire) <= i / 40 { std::thread::yield_now(); }
+                    tcx.const_ty(&prog, d).unwrap();
+                }
+            });
+            let _free = OnDrop(|| started.store(usize::MAX, Ordering::Release));
+            while !done.load(Ordering::Acquire) {
+                started.fetch_add(1, Ordering::Release);
+                images += 1;
+                check(images, tcx.collected_image().unwrap_or_else(|| panic!("image {images} was not taken")));
+            }
+        });
+        assert_eq!(check(images + 1, tcx.collected_image().expect("the image taken after the lowering")), 2000);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn round38_collected_native_declarations_restore() {
@@ -314,12 +463,12 @@ mod tests {
         let _ = tcx.fn_item_sig(&prog, def).unwrap();
         let program_image = prog.collected_image().unwrap();
         let types_image = tcx.collected_image().unwrap();
-        let pre = [crate::preload::PreCrate { name: "fixture".into(),
+        let pre = [crate::preload::PreCrate { is_bin: false, harness: false, name: "fixture".into(),
             root: source.to_str().unwrap().into(), edition: 2021, cfg: crate::cfg::CfgSet::host(&session, &[]),
             deps: vec![], proc_macro: false, image_deps: vec![], image_dep_names: vec![] }];
         let restored_prog = Program::restore_collected(&session, Box::leak(program_image.into_boxed_slice()), &pre,
             |_, _, _, meta| prog.file_paths.iter().position(|path| *path == meta.path).and_then(|i| crate::parser::parse_owned(&session, prog.files[i].src.to_vec(), 2021).ok())).unwrap();
-        let restored_tcx = Tcx::restore_collected(Box::leak(types_image.into_boxed_slice()), restored_prog.files.len(), restored_prog.crates.len()).unwrap();
+        let restored_tcx = Tcx::restore_collected(Box::leak(types_image.into_boxed_slice()), restored_prog.files.len(), restored_prog.crates.len(), restored_prog.ptr_bytes).unwrap();
         prog.verify_collected(&restored_prog);
         tcx.verify_collected(&prog, &restored_prog, &restored_tcx);
         // the running tables adopt the images written from them: same declarations, read in place
@@ -403,10 +552,15 @@ impl ConstTypes {
             }
         }
     }
+    /// The declarations are read before the fed types: a declaration's lowering feeds its
+    /// anonymous constants before its cell is set, so the fed types taken after hold every one
+    /// a declaration taken names. (Taken the other way, a mid-run record while a background
+    /// check lowered constants held a declaration without its constants' types: the restore's
+    /// holder is lowered already and feeds nothing, and typing such a constant panicked, its
+    /// holder never fed it.) Always a copy: a write in place reads the declarations after.
     fn write_image(&self, image: &mut crate::image::Writer<'_>, id: &mut u32) {
-        let added = self.added.snapshot();
-        if added.is_empty() { self.image.write_image(image, id); return; }
         let mut table = self.image.clone();
+        let added = self.added.snapshot();
         table.extend(added.into_iter().map(|(d, ty)| (d, ConstType::Fed(ty))));
         table.write_image(image, id);
     }

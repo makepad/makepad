@@ -17,14 +17,13 @@ pub use sources::{
 };
 
 use crate::cmp::Ordering;
-use crate::ops::{Add, Mul};
 
-#[cfg_attr(not(relax_check), lang = "iterator")]
+#[lang = "iterator"]
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub trait Iterator {
     type Item;
 
-    #[cfg_attr(not(relax_check), lang = "next")]
+    #[lang = "next"]
     fn next(&mut self) -> Option<Self::Item>;
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -35,12 +34,11 @@ pub trait Iterator {
     where
         Self: Sized,
     {
-        let mut n = 0;
-        let mut s = self;
-        while let Some(_) = s.next() {
-            n += 1;
-        }
-        n
+        self.fold(
+            0,
+            #[rustc_inherit_overflow_checks]
+            |accum, _elem| accum + 1,
+        )
     }
 
     fn last(self) -> Option<Self::Item>
@@ -352,10 +350,13 @@ pub trait Iterator {
         None
     }
 
+    #[rustc_inherit_overflow_checks]
     fn position<P: FnMut(Self::Item) -> bool>(&mut self, predicate: P) -> Option<usize>
     where
         Self: Sized,
     {
+        // rustc counts in a #[rustc_inherit_overflow_checks] closure given to try_fold; the loop is
+        // half the time here, and the count checks as rustc's does
         let mut predicate = predicate;
         let mut i = 0;
         while let Some(x) = self.next() {
@@ -655,6 +656,24 @@ pub trait Iterator {
     {
         self.map(f).is_sorted()
     }
+
+    /// Element `idx` of a `TrustedRandomAccessNoCoerce` iterator, counted from where it stood when
+    /// Zip took it (real core's hidden `Iterator::__iterator_get_unchecked`). Real core bounds it
+    /// by `Self: TrustedRandomAccessNoCoerce` and reaches it from generic code through
+    /// specialization (zip.rs `try_get_unchecked`); Relax's std has no specialization, so the
+    /// method takes no such bound and this default body is that specialization's general arm.
+    /// Every TrustedRandomAccess iterator overrides it.
+    ///
+    /// # Safety
+    /// `idx` is below the iterator's size at that point, no index is taken twice, and the
+    /// iterator's other methods are not used afterwards, except as TrustedRandomAccess allows.
+    #[doc(hidden)]
+    unsafe fn __iterator_get_unchecked(&mut self, _idx: usize) -> Self::Item
+    where
+        Self: Sized,
+    {
+        crate::panicking::panic_str("Should only be called on TrustedRandomAccess iterators")
+    }
 }
 
 impl<'a, I: Iterator + ?Sized> Iterator for &'a mut I {
@@ -697,6 +716,24 @@ pub trait DoubleEndedIterator: Iterator {
         self.next_back()
     }
 
+    /// real core iter/traits/double_ended.rs try_rfold: try_fold from the back.
+    fn try_rfold<B, F, R>(&mut self, init: B, f: F) -> R
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> R,
+        R: crate::ops::Try<Output = B>,
+    {
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = self.next_back() {
+            match f(acc, x).branch() {
+                crate::ops::ControlFlow::Continue(c) => acc = c,
+                crate::ops::ControlFlow::Break(r) => return R::from_residual(r),
+            }
+        }
+        R::from_output(acc)
+    }
+
     fn rfold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B
     where
         Self: Sized,
@@ -734,16 +771,36 @@ pub trait ExactSizeIterator: Iterator {
     }
 }
 
-#[cfg_attr(not(relax_check), lang = "fused_iterator")]
+#[lang = "fused_iterator"]
 pub trait FusedIterator: Iterator {}
 
 pub unsafe trait TrustedLen: Iterator {}
+
+/// An iterator whose items can be taken by index in O(1) without moving it, for Zip (real
+/// core's iter/adapters/zip.rs). After `__iterator_get_unchecked` the iterator may still be
+/// cloned and asked for `size`, and `next_back` works as Zip's TrustedRandomAccess path uses it.
+#[doc(hidden)]
+pub unsafe trait TrustedRandomAccess: TrustedRandomAccessNoCoerce {}
+
+/// Like `TrustedRandomAccess`, minus the guarantees a subtype coercion of the iterator could
+/// break: enough for a fold or a `size_hint` over indices.
+#[doc(hidden)]
+pub unsafe trait TrustedRandomAccessNoCoerce: Sized {
+    fn size(&self) -> usize
+    where
+        Self: Iterator,
+    {
+        self.size_hint().0
+    }
+    /// Whether taking an element may have side effects (inner iterators included).
+    const MAY_HAVE_SIDE_EFFECT: bool;
+}
 
 #[rustc_skip_during_method_dispatch(array, boxed_slice)]
 pub trait IntoIterator {
     type Item;
     type IntoIter: Iterator<Item = Self::Item>;
-    #[cfg_attr(not(relax_check), lang = "into_iter")]
+    #[lang = "into_iter"]
     fn into_iter(self) -> Self::IntoIter;
 }
 
@@ -803,19 +860,43 @@ where
     }
 }
 
+// rustc iter/traits/collect.rs (extend_for_tuple, from_iterator_for_tuple): tuples of one and of
+// three to twelve collections extend and collect element-wise (pairs are above).
+macro_rules! impl_extend_tuple {
+    ($(($ty:ident, $ex:ident, $i:tt)),+) => {
+        impl<$($ty,)+ $($ex: Extend<$ty>,)+> Extend<($($ty,)+)> for ($($ex,)+) {
+            fn extend<T: IntoIterator<Item = ($($ty,)+)>>(&mut self, iter: T) {
+                for item in iter { $(Extend::<$ty>::extend_one(&mut self.$i, item.$i);)+ }
+            }
+            fn extend_one(&mut self, item: ($($ty,)+)) { $(Extend::<$ty>::extend_one(&mut self.$i, item.$i);)+ }
+            fn extend_reserve(&mut self, additional: usize) { $(Extend::<$ty>::extend_reserve(&mut self.$i, additional);)+ }
+        }
+        impl<$($ty,)+ $($ex: Default + Extend<$ty>,)+> FromIterator<($($ty,)+)> for ($($ex,)+) {
+            // (`Iter`, not `I`: the tuples of nine and more name their ninth element type `I`)
+            fn from_iter<Iter: IntoIterator<Item = ($($ty,)+)>>(iter: Iter) -> Self {
+                let mut res = ($($ex::default(),)+);
+                res.extend(iter);
+                res
+            }
+        }
+    };
+}
+impl_extend_tuple!((A, ExA, 0));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3), (E, ExE, 4));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3), (E, ExE, 4), (F, ExF, 5));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3), (E, ExE, 4), (F, ExF, 5), (G, ExG, 6));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3), (E, ExE, 4), (F, ExF, 5), (G, ExG, 6), (H, ExH, 7));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3), (E, ExE, 4), (F, ExF, 5), (G, ExG, 6), (H, ExH, 7), (I, ExI, 8));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3), (E, ExE, 4), (F, ExF, 5), (G, ExG, 6), (H, ExH, 7), (I, ExI, 8), (J, ExJ, 9));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3), (E, ExE, 4), (F, ExF, 5), (G, ExG, 6), (H, ExH, 7), (I, ExI, 8), (J, ExJ, 9), (K, ExK, 10));
+impl_extend_tuple!((A, ExA, 0), (B, ExB, 1), (C, ExC, 2), (D, ExD, 3), (E, ExE, 4), (F, ExF, 5), (G, ExG, 6), (H, ExH, 7), (I, ExI, 8), (J, ExJ, 9), (K, ExK, 10), (L, ExL, 11));
+
 pub trait Sum<A = Self>: Sized {
     fn sum<I: Iterator<Item = A>>(iter: I) -> Self;
 }
 
 pub trait Product<A = Self>: Sized {
     fn product<I: Iterator<Item = A>>(iter: I) -> Self;
-}
-
-/// Shared bodies for the generated Sum/Product impls of numeric types.
-pub(crate) fn sum_from<T: Add<Output = T>, I: Iterator<Item = T>>(zero: T, iter: I) -> T {
-    iter.fold(zero, |a, b| a + b)
-}
-
-pub(crate) fn product_from<T: Mul<Output = T>, I: Iterator<Item = T>>(one: T, iter: I) -> T {
-    iter.fold(one, |a, b| a * b)
 }

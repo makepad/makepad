@@ -62,10 +62,34 @@ const FS2: u8 = 29;
 /// x8: indirect result register of the C ABI; otherwise a scratch for atomics loops
 const X8: u8 = 8;
 
+/// Whether the CPU running the JIT'd code has ARMv8.1 LSE atomics (`cas`, `ldadd`, ...). Every
+/// Apple arm64 CPU does; Android and Linux ask the kernel (HWCAP_ATOMICS: Cortex-A53/A73 class
+/// cores have none). `RELAX_NO_LSE=1` forces the ARMv8.0 exclusive-load/store loops (to test
+/// them on an LSE machine; stored code is keyed by this class, relax-compiler codegen_id::target_tag).
+pub fn lse_atomics() -> bool {
+    static LSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LSE.get_or_init(|| {
+        if std::env::var_os("RELAX_NO_LSE").is_some_and(|v| !v.is_empty()) {
+            return false;
+        }
+        #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+        {
+            extern "C" {
+                fn getauxval(t: u64) -> u64;
+            }
+            const AT_HWCAP: u64 = 16;
+            const HWCAP_ATOMICS: u64 = 1 << 8;
+            return unsafe { getauxval(AT_HWCAP) } & HWCAP_ATOMICS != 0;
+        }
+        #[allow(unreachable_code)]
+        true
+    })
+}
+
 const INT_ARGS: usize = 8;
 const FLT_ARGS: usize = 8;
 
-/// arm64 isel switches for measurements: `MAKEPAD_RUN_A64=none` or `-fuse,-fconst`.
+/// arm64 isel switches for measurements: `RELAX_A64=none` or `-fuse,-fconst`.
 const A64_FUSE: u8 = 1;
 const A64_FCONST: u8 = 2;
 /// struct copies of >= 32 bytes through 16-byte vector pairs (off: 8-byte pieces; measurement switch)
@@ -96,10 +120,24 @@ pub fn reg_config() -> RegConfig {
         sym_class: 0,
         store_imm: |k| k == 0,
         fconst_remat: true,
-        mem_operands: false,
         remat_cost: arm64_remat_cost,
         float_windows: true,
         defers: arm64_defers,
+    }
+}
+
+/// Instructions whose code leaves the condition flags alone (no compare, test or flag-setting
+/// form in any of their lowerings): a compare's selects read its flags across them. Plain integer
+/// add / sub / mul / logic / shifts (W and X forms), int conversions, float add / sub / mul / div,
+/// constants and copies.
+/// (`m = min(a, b); t = m - p; n = max(a, b)` was `cmp; cset; csel; sub; cmp #0; csel`.)
+fn keeps_flags(i: &Inst) -> bool {
+    match i {
+        Inst::IBin(op, it, ..) | Inst::IBinI(op, it, ..) => (it.bits == 64 || *it == U32) && matches!(op, IOp::Add | IOp::Sub | IOp::Mul | IOp::And | IOp::Or | IOp::Xor | IOp::Shl | IOp::Shr),
+        Inst::Conv(Conv::IntToF(..) | Conv::IntToInt(_), ..) => true,
+        Inst::FBin(FOp::Add | FOp::Sub | FOp::Mul | FOp::Div, ..) => true,
+        Inst::Iconst(..) | Inst::Mov(..) => true,
+        _ => false,
     }
 }
 
@@ -111,12 +149,26 @@ pub fn reg_config() -> RegConfig {
 /// operand locations) only narrow these shapes; the loop asks this before each deferral.
 fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
     let n = b.insts.len();
+    let once = |t: VReg| uses[t.0 as usize] == 1;
+    // a carry compare into the add of its carry; a lane or a float's bits between float registers
+    if k + 1 < n && (carry_pair(&b.insts[k], &b.insts[k + 1]).is_some_and(|c| once(c.0)) || lane_pair(&b.insts[k], &b.insts[k + 1]).is_some_and(once)) {
+        return true;
+    }
+    // `t = x & K` before a branch on `t ==/!= 0`: tst x, #K
+    if let (Some(Cmp::K(Cond::Eq | Cond::Ne, _, t2, 0)), ne) = regalloc::branch_compare(b, uses) {
+        if k + 1 == ne {
+            return matches!(b.insts[k], Inst::IBinI(IOp::And, _, t, x, _) if x != t && once(t) && t2 == t);
+        }
+    }
     if k + 1 >= n {
         return false;
     }
-    let once = |t: VReg| uses[t.0 as usize] == 1;
     let next = &b.insts[k + 1];
     match b.insts[k] {
+        Inst::IBinI(IOp::Rotl, it, t, _, k) if once(t) && rotated_operand(it, k).is_some() => match *next {
+            Inst::IBin(IOp::And | IOp::Or | IOp::Xor, n, _, x, y) => rotated_width(it, n) && (y == t) != (x == t),
+            _ => false,
+        },
         Inst::IBinI(IOp::Shl | IOp::Shr, it, t, _, sh) if it.bits == 64 && (1..64).contains(&sh) && once(t) => match *next {
             Inst::IBin(IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor, it, _, x, y) if it.bits == 64 && y == t && x != t => true,
             Inst::IBin(IOp::Add | IOp::And | IOp::Or | IOp::Xor, it, _, x, y) if it.bits == 64 && x == t && y != t => true,
@@ -125,9 +177,57 @@ fn arm64_defers(b: &Block, k: usize, uses: &[u32]) -> bool {
         Inst::IBin(IOp::Mul, it, t, a, m) if it.bits == 64 && a != t && m != t && once(t) => mul_add_next(t, next),
         Inst::IBinI(IOp::Mul, it, t, a, _) if it.bits == 64 && a != t && once(t) => mul_add_next(t, next),
         Inst::IBit(BitOp::Bswap | BitOp::Rev, t, _) if once(t) => matches!(*next, Inst::IBinI(IOp::Shr, it, _, x, 32 | 48) if x == t && it.bits == 64 && !it.signed),
-        Inst::IBinI(IOp::And, _, t, x, _) if k + 2 == n && x != t && once(t) => matches!((next, &b.term), (Inst::ICmpI(Cond::Eq | Cond::Ne, _, c, t2, 0), Term::Branch(c2, _, _)) if *t2 == t && c == c2 && once(*c)),
         _ => false,
     }
+}
+
+/// A carry compare and the 64-bit add of its carry: (the carry, the compare's operands as
+/// `lower < higher` -- the higher one a register or a constant -- the add's result and its other
+/// operand).
+fn carry_pair(first: &Inst, second: &Inst) -> Option<(VReg, VReg, Result<VReg, i64>, VReg, VReg)> {
+    let (c, low, high) = match *first {
+        Inst::ICmp(Cond::Lt, false, c, x, y) => (c, x, Ok(y)),
+        Inst::ICmp(Cond::Gt, false, c, x, y) => (c, y, Ok(x)),
+        Inst::ICmpI(Cond::Lt, false, c, x, k) => (c, x, Err(k)),
+        _ => return None,
+    };
+    regalloc::carry_compare(first)?;
+    let (d, other, it) = regalloc::carry_add(second, c)?;
+    (it.bits == 64).then_some((c, low, high, d, other))
+}
+
+/// A value moved between float registers through a general one: a 64- or 32-bit lane taken as a
+/// float's bits, or a float's bits built into a vector. The general register's value, read only by
+/// the second instruction when this returns it.
+fn lane_pair(first: &Inst, second: &Inst) -> Option<VReg> {
+    match (first, second) {
+        (Inst::VX(VX::Extract(w @ (VW::D | VW::S), _), t, _, _), Inst::Conv(Conv::BitsToF(wide), _, x)) if x == t && *wide == (*w == VW::D) => Some(*t),
+        (Inst::Conv(Conv::FToBits(true), t, _), next) if regalloc::vector_build_reads(next, *t) => Some(*t),
+        _ => None,
+    }
+}
+
+/// The selects arm64 makes on a compare's flags: csel / fcsel take any condition (a float compare's
+/// conditions are false when unordered but for `!=`, as Rust's).
+pub fn arm64_sel_ok(_: &Cmp, data: Cls) -> bool {
+    matches!(data, Cls::I | Cls::F32 | Cls::F64)
+}
+
+/// The `ror` amount of a constant rotate left by `k` that a logical instruction's shifted
+/// operand can make: a 64-bit or unsigned 32-bit value, and not a whole turn.
+fn rotated_operand(it: IntTy, k: i64) -> Option<u32> {
+    if !(it.bits == 64 || it == U32) {
+        return None;
+    }
+    let w = it.bits as u64;
+    let left = k as u64 % w;
+    (left != 0).then(|| (w - left) as u32)
+}
+
+/// A logical operation of type `n` takes the rotate of type `it` as its operand: both on whole
+/// x registers, or both on unsigned 32-bit values (the w form zero-extends, as the pair did).
+fn rotated_width(it: IntTy, n: IntTy) -> bool {
+    if it.bits == 64 { n.bits == 64 } else { n == U32 }
 }
 
 /// mul_add's second instructions for a product t
@@ -164,9 +264,11 @@ fn arm64_remat_cost(r: &Remat) -> u8 {
 /// 32..40) for every instruction whose emitter arm may name them: calls (float arguments and
 /// results, aggregate result registers) and the vector sequences with v4-v7 temporaries.
 /// v0-v7 are allocatable caller-saved registers everywhere else (reg_config).
-fn arm64_clobbers(_options: &relax_session::Options, f: &Func, i: &Inst) -> u64 {
+fn arm64_clobbers(options: &relax_session::Options, f: &Func, i: &Inst) -> u64 {
     match i {
         Inst::Call(Callee::Asm(b), _, _) => b.regs | V0_7,
+        // RELAX_OPT=-lowvregs: min / max and lane inserts lose v0-v7 again
+        Inst::VX(VX::FMinNum(_) | VX::FMaxNum(_) | VX::Insert(..), ..) if crate::stats::opt_off(options, "-lowvregs") => V0_7,
         _ if keeps_v0_7(f, i) => 0,
         _ => V0_7,
     }
@@ -187,7 +289,7 @@ fn keeps_v0_7(f: &Func, i: &Inst) -> bool {
     match i {
         Inst::Iconst(..) | Inst::IBinI(..) | Inst::ICmpI(..) | Inst::ICmp(..) | Inst::IBin(..) | Inst::IBit(..) | Inst::INeg(..) | Inst::INot(..) => true,
         Inst::SlotAddr(..) | Inst::Addr(..) | Inst::FnAddr(..) | Inst::Mov(..) | Inst::Load(..) | Inst::Store(..) | Inst::LoadX(..) | Inst::StoreX(..) => true,
-        Inst::Fconst(..) | Inst::FBin(..) | Inst::FUnary(..) | Inst::FCmp(..) | Inst::FMulAdd(..) | Inst::Sel(..) | Inst::Conv(..) | Inst::Copy(..) => true,
+        Inst::Fconst(..) | Inst::FBin(..) | Inst::FUnary(..) | Inst::FCmp(..) | Inst::FMulAdd(..) | Inst::Sel(..) | Inst::SelCmp(..) | Inst::Conv(..) | Inst::Copy(..) => true,
         Inst::VLoad(..) | Inst::VStore(..) | Inst::VLoadX(..) | Inst::VStoreX(..) | Inst::VConst(..) | Inst::VSplat(..) | Inst::VExtract(..) | Inst::VInsert(..) => true,
         Inst::VSel(..) | Inst::VFma(..) | Inst::VAny(..) | Inst::VGather(..) => true,
         Inst::VX(op, ..) => {
@@ -195,6 +297,7 @@ fn keeps_v0_7(f: &Func, i: &Inst) -> bool {
             match *op {
                 VX::FAdd(w, n) | VX::FSub(w, n) | VX::FMul(w, n) | VX::FDiv(w, n) => matches!(w, S | D) && n != NanBits::Intel,
                 VX::FMinNeon(w) | VX::FMaxNeon(w) | VX::FMinLt(w) | VX::FMaxGt(w) | VX::FCmp(_, w) => matches!(w, S | D),
+                VX::FMinNum(w) | VX::FMaxNum(w) => matches!(w, S | D),
                 VX::MinS(D) | VX::MaxS(D) | VX::MinU(D) | VX::MaxU(D) => true,
                 VX::ShlV(_) | VX::ShrSV(_) | VX::ShrUV(_) | VX::ICmp(..) | VX::UCmp(..) | VX::Neg(_) | VX::FCvtLo => true,
                 VX::FNeg(w) | VX::FAbs(w) | VX::FRound(w, _) | VX::FToI(w) | VX::IToF(w) => matches!(w, S | D),
@@ -203,7 +306,7 @@ fn keeps_v0_7(f: &Func, i: &Inst) -> bool {
                 VX::Add(_) | VX::Sub(_) | VX::MaxS(_) | VX::MinS(_) | VX::MaxU(_) | VX::MinU(_) | VX::CmpEq(_) | VX::CmpGtS(_) => true,
                 VX::AddSatU(_) | VX::AddSatS(_) | VX::SubSatU(_) | VX::SubSatS(_) | VX::AvgU(_) | VX::ZipLo(_) | VX::ZipHi(_) => true,
                 VX::MulLo(w) => w != D,
-                VX::And | VX::Or | VX::Xor | VX::AndNot | VX::Splat(_) | VX::FromLo64 | VX::Extract(..) => true,
+                VX::And | VX::Or | VX::Xor | VX::AndNot | VX::Splat(_) | VX::FromLo64 | VX::Extract(..) | VX::Insert(..) => true,
                 _ => false,
             }
         }
@@ -247,17 +350,31 @@ pub struct Compiled {
     /// (code offset, source position) in ascending offset order
     pub pc_map: Vec<(u32, u64)>,
     pub frame_size: u32,
-    /// bytes of instructions (the float literal pool follows)
+    /// End of the last function's instructions (a joined body includes the host pool and alignment).
+    /// The float literal pool follows.
     pub text_len: u32,
     /// regalloc::alloc_sig of the allocation (0 unless regalloc::SIG_ON)
     pub alloc_sig: u64,
     /// the relocated fields, emitted zeroed: the embedder links the code (`rir::link`) where it
     /// installs it
     pub relocs: Vec<RelocAt>,
+    /// Byte offsets of private bl instructions to resolve when joining the outlined part.
+    pub part_calls: Vec<u32>,
     /// (code offset, block, instruction or u32::MAX = terminator) of every RIR instruction
     /// emitted -- filled only while `set_rir_map(true)` (asm dumps)
     pub rir_map: Vec<(u32, u32, u32)>,
     pub rir_emitted: String,
+}
+
+/// Resolve the host's private calls and keep both functions in one installable body.
+pub fn join_part(host: Compiled, part: Compiled) -> Result<Compiled, String> {
+    crate::rir::join_native_part(host, part, |site, p_off| {
+        if !branch_reaches(RelocKind::A64Branch26, site.into(), p_off.into()) {
+            return Err("private call is unaligned or exceeds bl range");
+        }
+        let words = (i64::from(p_off) - i64::from(site)) / 4;
+        Ok(0x9400_0000 | (words as u32 & 0x03ff_ffff))
+    })
 }
 
 /// Addresses the backend needs from the runtime.
@@ -284,6 +401,13 @@ pub struct Env {
 }
 
 impl Env {
+    /// The environment of standalone code (code outside Relax's Rust JIT): no function slots, no
+    /// thread-local block, no resume trampoline, no symbol table; host calls go through pool words, so
+    /// the code is position independent. `opt_regs`: thorough register allocation.
+    pub fn standalone(opt_regs: bool) -> Env {
+        Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs, syms: 0, sym_class: 0, near: false }
+    }
+
     /// The current value of a relocated word.
     pub fn reloc_value(&self, r: Reloc) -> u64 {
         match r {
@@ -291,8 +415,10 @@ impl Env {
             Reloc::Slot(id) => self.slots.table(id),
             Reloc::Thunk(id) => self.slots.callable(id),
             Reloc::Call(id) => self.slots.thunk(id),
-            // the TSD slot's byte offset (ldr x16, [x16, x17])
-            Reloc::TlsKey => self.tls_key * 8,
+            Reloc::Body(id) => self.slots.body(id),
+            // the TSD slot's byte offset (ldr x16, [x16, x17]); under Relax on Android the
+            // two-load key as it is (`TLS_TWO_LOAD`)
+            Reloc::TlsKey => if TLS_TWO_LOAD { self.tls_key } else { self.tls_key * 8 },
             Reloc::TlsSlow => self.tls_slow,
             Reloc::Resume => self.resume,
             Reloc::Value(v) => v,
@@ -308,6 +434,7 @@ const NE: u8 = 1;
 const HS: u8 = 2;
 const LO: u8 = 3;
 const MI: u8 = 4;
+const VS: u8 = 6;
 const HI: u8 = 8;
 const LS: u8 = 9;
 const GE: u8 = 10;
@@ -353,6 +480,11 @@ const FMOVR: u32 = 0x1E20_4000;
 
 struct Asm {
     w: Vec<u32>,
+    /// Flags an instruction set for a later b.cond (`mark_flags`): where the run of it and the
+    /// flag-neutral code after it ends. The neutral encoders (mov, extend, loads and stores,
+    /// constants) extend the run (`neutral`); any other word leaves the code past it, and the
+    /// flags count as gone (`flags_kept`): what reads them makes them again.
+    flags: Option<usize>,
 }
 
 impl Asm {
@@ -362,12 +494,29 @@ impl Asm {
     fn pos(&self) -> usize {
         self.w.len()
     }
+    /// The flags of the instruction just emitted are read later, past flag-neutral code only.
+    fn mark_flags(&mut self) {
+        self.flags = Some(self.pos());
+    }
+    /// The flags `mark_flags` marked still hold here.
+    fn flags_kept(&self) -> bool {
+        self.flags == Some(self.pos())
+    }
+    /// A flag-neutral encoder wrote the words from `p` on: a run of marked flags it continues
+    /// goes on (it may start inside the run: one neutral encoder calling another).
+    fn neutral(&mut self, p: usize) {
+        if let Some(e) = self.flags {
+            self.flags = (p <= e).then_some(self.pos());
+        }
+    }
 
     // ---- integer moves and constants
     fn mov(&mut self, d: u8, m: u8) {
         if d != m {
             // orr xd, xzr, xm
+            let p = self.pos();
             self.e(0xAA00_03E0 | (m as u32) << 16 | d as u32);
+            self.neutral(p);
         }
     }
     /// mov to/from sp (add xd, xn, #0)
@@ -457,9 +606,10 @@ impl Asm {
     fn sub_imm_lsl12(&mut self, d: u8, n: u8, imm: u32) {
         self.e(0xD140_0000 | imm << 10 | (n as u32) << 5 | d as u32);
     }
-    /// d = n + v for any v (n and d may be sp); uses IP1 when v does not fit.
+    /// d = n + v for any v; n and d may be sp. Large constants use IP1,
+    /// or the destination when IP1 holds the base. IP0 is preserved unless it is the destination.
     fn add_any(&mut self, d: u8, n: u8, v: i64) {
-        let (neg, a) = if v < 0 { (true, (-v) as u64) } else { (false, v as u64) };
+        let (neg, a) = (v < 0, v.unsigned_abs());
         if a < (1 << 24) {
             let lo = (a & 0xfff) as u32;
             let hi = (a >> 12) as u32;
@@ -479,10 +629,17 @@ impl Asm {
                     self.add_imm(d, src, lo);
                 }
             }
+        } else if n == IP1 && (d == IP1 || d == SP) {
+            self.e(0xF81F_0FF0); // str x16, [sp, #-16]!
+            self.mov_imm(IP0, v);
+            self.rrr(0x8B00_0000, IP1, IP1, IP0);
+            self.e(0xF841_07F0); // ldr x16, [sp], #16
+            if d == SP { self.mov_sp(SP, IP1); }
         } else {
-            self.mov_imm(IP1, v);
-            // add xd, xn, x17, uxtx (extended form accepts sp)
-            self.e(0x8B20_6000 | (IP1 as u32) << 16 | (n as u32) << 5 | d as u32);
+            let tmp = if n == IP1 { d } else { IP1 };
+            self.mov_imm(tmp, v);
+            // add xd, xn, xm, uxtx (extended form accepts sp)
+            self.e(0x8B20_6000 | (tmp as u32) << 16 | (n as u32) << 5 | d as u32);
         }
     }
     fn cmp(&mut self, n: u8, m: u8) {
@@ -506,25 +663,30 @@ impl Asm {
             self.mov(d, n);
             return;
         }
+        let p = self.pos();
         let imms = bits as u32 - 1;
         if signed {
             self.sbfm(d, n, 0, imms);
         } else {
             self.ubfm(d, n, 0, imms);
         }
+        self.neutral(p);
     }
 
     // ---- memory
     /// Load/store with any offset. `op` is the unsigned-offset form, `size` the access size.
     fn ldst(&mut self, op: u32, size: u32, t: u8, n: u8, off: i64) {
+        let p = self.pos();
         if off >= 0 && off % size as i64 == 0 && off / (size as i64) < 4096 {
             self.e(op | ((off / size as i64) as u32) << 10 | (n as u32) << 5 | t as u32);
         } else if (-256..256).contains(&off) {
             self.e((op & !0x0100_0000) | ((off as u32) & 0x1ff) << 12 | (n as u32) << 5 | t as u32);
         } else {
+            // (movz / movn / movk / orr #imm: no flags)
             self.mov_imm(IP1, off);
             self.e((op & !0x0100_0000) | 0x0020_6800 | (IP1 as u32) << 16 | (n as u32) << 5 | t as u32);
         }
+        self.neutral(p);
     }
     fn stp_pre(&mut self, t1: u8, t2: u8, n: u8, off: i32) {
         self.e(0xA980_0000 | (((off / 8) as u32) & 0x7f) << 15 | (t2 as u32) << 10 | (n as u32) << 5 | t1 as u32);
@@ -704,7 +866,8 @@ fn imm_fits(i: &Inst) -> bool {
         Inst::ICmpI(_, _, _, _, v) => (-4095..4096).contains(&v),
         Inst::IBinI(op, it, _, _, v) => match op {
             IOp::Add | IOp::Sub => v.unsigned_abs() < (1 << 24),
-            IOp::Shl | IOp::Shr => true,
+            // (a rotate takes its count mod the width: `extr`)
+            IOp::Shl | IOp::Shr | IOp::Rotl => true,
             IOp::Mul => v > 0 && ((v & (v - 1)) == 0 || mul_shift_add(v).is_some()),
             IOp::And | IOp::Or | IOp::Xor => {
                 (op == IOp::And && (v == 0xff || v == 0xffff || v == 0xffff_ffff)) || ((it.bits == 64 || (it == U32 && (0..1i64 << 32).contains(&v))) && bitmask_imm(v as u64).is_some())
@@ -802,11 +965,27 @@ struct Gen<'a> {
     qcopy: bool,
     /// the block ends `t = x & K; t ==/!= 0; branch`: emitted as tst x, #K (the And skipped)
     test_fuse: Option<(VReg, i64)>,
-    /// a compare whose flags the selects right after it read (csel / fcsel on the condition, no
-    /// `cmp c, #0`): (its bool vreg, condition). Valid only for the selects that directly follow
-    /// the compare in its block: any other instruction, a fused compare-and-branch, or a block
-    /// boundary ends it (the flags then belong to something else).
-    sel_chain: Option<(VReg, u8)>,
+    /// the compare whose flags the selects right after it read (csel / fcsel on the condition, no
+    /// `cmp c, #0`): (its bool vreg when it was made as one and not written since, the compare while
+    /// its operands are not written, condition). Valid only for
+    /// the selects that follow it in its block with nothing but keeps_flags instructions between:
+    /// any other instruction, a fused compare-and-branch, or a block boundary ends it (the flags
+    /// then belong to something else).
+    sel_chain: Option<(Option<VReg>, Option<Cmp>, u8)>,
+    /// The overflow branch (`Cmp::O`) this block ends with, when the block's last instruction is
+    /// its op: that op is made once, as adds / subs (`ovf_form`)
+    ovf_op: Option<Cmp>,
+    /// The IBin arm is making `ovf_op`'s op now: adds / subs at its width
+    ovf_form: bool,
+    /// the carry the flags hold: an `adds` made it (regalloc::carry_chain), for its `adc`
+    carry_flags: Option<VReg>,
+    /// vector minimumNumber / maximumNumber quiet their inputs in FS0 / FS1 (not v4 / v5)
+    low_vregs: bool,
+    /// regalloc::sign_above
+    sign_above: Vec<u8>,
+    /// `ovf_op`'s op set the flags (`Asm::mark_flags`): its branch is a b.vs while they are
+    /// kept (`Asm::flags_kept`: flag-neutral code only between)
+    ovf_flags: Option<Cmp>,
     /// a zero vector whose definition was skipped: the VInsert of lane 0 right after it reads
     /// it (fmov s, which zeroes lanes 1-3)
     zero_ins: Option<VReg>,
@@ -827,8 +1006,6 @@ struct Gen<'a> {
     /// loads to emit before the instruction at a position
     win: std::collections::HashMap<u32, Vec<(u32, u32, u8)>>,
     win_start: std::collections::HashMap<u32, Vec<(u32, u8)>>,
-    /// block-local evictions (Alloc::evicts / prestores): transfers before the instruction at a position
-    evict_at: std::collections::HashMap<u32, Vec<regalloc::EvOp>>,
     /// passes::low_bits_only: narrow results whose re-extension nobody reads
     low_only: Vec<bool>,
     /// passes::zero_above: values whose register is zero above that many bits
@@ -849,6 +1026,11 @@ struct Gen<'a> {
     /// bytes of callee-saved registers below fp
     saved: i64,
     slot_off: Vec<i64>,
+    /// per slot: the sp offset of the cell that holds its aligned address when its alignment
+    /// is above the frame base's (frame::FRAME_BASE_ALIGN; -1: its slot_off is its address)
+    slot_cell: Vec<i64>,
+    /// the over-aligned storages the prologue aligns: (start sp offset, alignment, cell)
+    realign: Vec<(i64, u32, i64)>,
     /// per value: its frame position when it is a slot address (frame::slot_addr_positions)
     slot_pos: Vec<i64>,
     block_pos: Vec<usize>,
@@ -868,12 +1050,30 @@ struct Gen<'a> {
     sym_class: u64,
     /// `Env::near`: host and runtime calls are `bl` (the embedder places veneers)
     near: bool,
+    /// the slots' table words name entry wrappers (a live test session's reach marks) and this
+    /// is counted code's O3 build: calls of a block that ran at all (its count above 0) go through
+    /// the callee's body word, past its wrapper (`Reloc::Body`; RELAX_OPT=-bypass: never)
+    bypass: bool,
+    /// `bypass` for the block being emitted
+    bypass_here: bool,
     /// sp offset of the frame word holding the domain base (-1: the function names no domain symbol)
     dom_slot: i64,
     /// per block: whether its start reads the domain base into that slot (block 0: the prologue;
     /// empty: the function names no domain symbol)
     dom_read: Vec<bool>,
+    /// a register nothing else in the function touches, holding the domain base instead of the
+    /// frame word (pick_dom_reg)
+    dom_reg: Option<u8>,
+    /// no frame record and no frame (frameless_leaf)
+    frameless: bool,
+    /// the inline TLS reads call `tls_slow` from a stub after the body (tls_cold_stubs): a
+    /// `cbz` reaches it (+-1 MB), so a small function only
+    cold_tls: bool,
+    /// those reads: (the cbz to the stub, a second one of a two-load key, where the stub
+    /// branches back to)
+    tls_cold: Vec<(usize, Option<usize>, usize)>,
     relocs: Vec<RelocAt>,
+    part_calls: Vec<u32>,
     text_words: usize,
     pc_map: Vec<(u32, u64)>,
     cur_pos: u32,
@@ -981,35 +1181,16 @@ impl<'a> Gen<'a> {
         }
         (base, off)
     }
-    /// Eviction stores / reloads before an instruction (regalloc::evict_ops); flags untouched.
-    fn evict_transfers(&mut self, ops: &[regalloc::EvOp]) {
-        for op in ops {
-            match *op {
-                regalloc::EvOp::Store(r, o) => {
-                    let off = self.spill_sp(o);
-                    self.a.ldst(STRX, 8, r, SP, off);
-                }
-                regalloc::EvOp::Load(r, o) => {
-                    let off = self.spill_sp(o);
-                    self.a.ldst(LDRX, 8, r, SP, off);
-                }
-                regalloc::EvOp::Remat(r, k) => self.remat_kind_into(r, k),
-            }
-        }
-    }
     /// Recomputes a value without a location (Alloc::remat) into r.
     fn remat_into(&mut self, r: u8, v: VReg) {
         self.remat_kind_into(r, self.al.remat[v.0 as usize]);
     }
-    /// remat_into for a recomputation kind (also an evicted constant's reload, Alloc::evicts).
+    /// remat_into for a recomputation kind.
     fn remat_kind_into(&mut self, r: u8, k: Remat) {
         match k {
             // never xzr for 0: register 31 is sp in add-immediate and address operands
             Remat::Const(k) => self.a.mov_imm(r, k),
-            Remat::Slot(s) => {
-                let off = self.slot_off[s as usize];
-                self.a.add_any(r, SP, off);
-            }
+            Remat::Slot(s) => self.slot_addr_into(r, s),
             Remat::Addr(a) => self.ldr_reloc(r, Reloc::Sym(a)),
             Remat::FnAddr(id) => self.ldr_reloc(r, Reloc::Thunk(id)),
             Remat::Offset(..) => unreachable!("base + k moves through use_i"),
@@ -1025,10 +1206,23 @@ impl<'a> Gen<'a> {
             r => unreachable!("float move from {:?}", r),
         }
     }
-    /// A stack-slot address without a register (Alloc::remat) as a load/store base: sp + its offset.
+    /// Slot `s`'s address into r: sp + its offset, or an over-aligned storage's cell
+    fn slot_addr_into(&mut self, r: u8, s: u32) {
+        match self.slot_cell[s as usize] {
+            -1 => self.a.add_any(r, SP, self.slot_off[s as usize]),
+            cell if cell < 8 * 4096 => self.a.ldst(LDRX, 8, r, SP, cell),
+            // (a far cell through r itself: ldst's far form would take ip1, which may be live here)
+            cell => {
+                self.a.add_any(r, SP, cell);
+                self.a.ldst(LDRX, 8, r, r, 0);
+            }
+        }
+    }
+    /// A stack-slot address without a register (Alloc::remat) as a load/store base: sp + its
+    /// offset (an over-aligned one is no fixed offset: its cell is loaded as a register's value).
     fn slot_base(&self, base: VReg) -> Option<i64> {
         match (self.al.loc[base.0 as usize], self.al.remat[base.0 as usize]) {
-            (Loc::None, Remat::Slot(s)) => Some(self.slot_off[s as usize]),
+            (Loc::None, Remat::Slot(s)) if self.slot_cell[s as usize] < 0 => Some(self.slot_off[s as usize]),
             _ => None,
         }
     }
@@ -1059,12 +1253,13 @@ impl<'a> Gen<'a> {
                 if off == 0 && (sh == 0 || scaled) {
                     return (rb, Some((ri, sh != 0)), 0);
                 }
+                // Fold the displacement while the original base and index
+                // are still in their own registers. IP1 is free for add_any.
+                let (rb, off) = if off.unsigned_abs() >= 256 {
+                    self.a.add_any(IP1, rb, i64::from(off));
+                    (IP1, 0)
+                } else { (rb, off) };
                 self.a.e(0x8B00_0000 | ((sh as u32) << 10) | ((ri as u32) << 16) | ((rb as u32) << 5) | IP1 as u32);
-                // ldst's large-offset form needs ip1 itself: fold big offsets in first
-                if (off as i64).abs() >= 256 {
-                    self.a.add_any(IP1, IP1, off as i64);
-                    return (IP1, None, 0);
-                }
                 (IP1, None, off as i64)
             }
         }
@@ -1097,6 +1292,23 @@ impl<'a> Gen<'a> {
             self.a.ldst(STRX, 8, r, SP, off);
             self.last_spill = Some((off, r, self.a.pos()));
             self.def_win_copy(v, r);
+        }
+    }
+    /// Alloc::exit_stores at position p (a block's start or its terminator): region registers home
+    fn exit_stores(&mut self, p: u32) {
+        let Some(st) = self.al.exit_stores.get(&p).cloned() else { return };
+        for (v, r) in st {
+            if let Loc::Stack(o) = self.al.loc[v as usize] {
+                let off = self.spill_sp(o);
+                self.a.ldst(STRX, 8, r, SP, off);
+            }
+        }
+    }
+    /// Alloc::entry_saves at a preheader's terminator: registers into their save slots.
+    fn entry_saves(&mut self, p: u32) {
+        let Some(st) = self.al.entry_saves.get(&p).cloned() else { return };
+        for (v, slot) in st {
+            self.save_restore(v, slot, true);
         }
     }
     /// A window that starts at this definition (def windows, regions over redefining blocks)
@@ -1206,8 +1418,25 @@ impl<'a> Gen<'a> {
         // only slots something addresses take space (SROA and inlining leave many unreferenced:
         // the Splash VM's O3 opcode() had 1749 slots, 515 in use); slots whose lifetimes cannot
         // overlap share it (frame::slot_layout)
-        let (slot_fp, mut off) = crate::frame::slot_layout_aligned(self.f, self.saved + self.al.spill_bytes as i64, !crate::stats::opt_off(options, "-slotcolor"), if crate::stats::opt_off(options, "-a64slotalign") { |_| 1 } else { a64_slot_align });
-        self.slot_pos = crate::frame::slot_addr_positions(self.f, &slot_fp);
+        let (slot_fp, mut off, over) = crate::frame::slot_layout_aligned(self.f, self.saved + self.al.spill_bytes as i64, !crate::stats::opt_off(options, "-slotcolor"), if crate::stats::opt_off(options, "-a64slotalign") { |_| 1 } else { a64_slot_align }, true);
+        // (without slots no value is a slot address)
+        self.slot_pos = if self.f.slots.is_empty() { vec![i64::MIN; self.f.vregs.len()] } else { crate::frame::slot_addr_positions(self.f, &slot_fp) };
+        // a storage aligned above fp's 16 (laid out with room for it): its aligned address, made
+        // once by the prologue, in a cell every address of its slots loads (fp offsets for now)
+        let mut cell_fp = vec![-1i64; slot_fp.len()];
+        let mut over_fp: Vec<(i64, u32, i64)> = Vec::new();
+        for s in 0..slot_fp.len() {
+            if over[s] == 0 {
+                continue;
+            }
+            if let Some(&(_, _, cell)) = over_fp.iter().find(|r| r.0 == slot_fp[s]) {
+                cell_fp[s] = cell;
+                continue;
+            }
+            off = (off + 7) / 8 * 8 + 8;
+            over_fp.push((slot_fp[s], over[s], off));
+            cell_fp[s] = off;
+        }
         // C ABI body: buffers that rebuild aggregate params from their registers, and the
         // buffer an aggregate result is written to before Ret loads it into registers
         let mut cbuf_fp: Vec<i64> = Vec::new();
@@ -1271,8 +1500,13 @@ impl<'a> Gen<'a> {
             for b in reads {
                 self.dom_read[b] = true;
             }
-            off += 8;
-            off
+            self.dom_reg = self.pick_dom_reg(&reach);
+            if self.dom_reg.is_none() {
+                off += 8;
+                off
+            } else {
+                -1
+            }
         } else {
             -1
         };
@@ -1284,19 +1518,36 @@ impl<'a> Gen<'a> {
         for x in slot_fp {
             self.slot_off.push(frame - x);
         }
+        self.slot_cell = cell_fp.iter().map(|&c| if c < 0 { -1 } else { frame - c }).collect();
+        self.realign = over_fp.iter().map(|&(start, align, cell)| (frame - start, align, frame - cell)).collect();
         for x in cbuf_fp {
             self.cbuf.push(if x < 0 { -1 } else { frame - x });
         }
         self.cret_buf = frame - cret_fp;
         self.stage = frame - stage_fp;
 
-        // prologue (a naked fn is its asm block only)
+        // (a long function has no frameless form: only a cold stub's frame record keeps lr
+        // across `tls_slow`, and its cbz must reach)
+        self.frameless = frame == 0 && !self.long && self.frameless_leaf(options, &reach);
+        self.cold_tls = !self.long && (self.frameless || self.f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() < 2000);
+
+        // prologue (a naked fn is its asm block only; a frameless leaf has none)
         if !self.f.naked {
-            self.a.stp_pre(FP, LR, SP, -16);
-            self.a.mov_sp(FP, SP);
-            self.stack_probe(frame);
-            self.a.add_any(SP, SP, -frame);
+            if !self.frameless {
+                self.a.stp_pre(FP, LR, SP, -16);
+                self.a.mov_sp(FP, SP);
+                self.stack_probe(frame);
+                self.a.add_any(SP, SP, -frame);
+            }
             self.callee_saves(true);
+            // (ip0: no argument; ldst's far offsets take ip1)
+            for (start, align, cell) in self.realign.clone() {
+                let k = align.trailing_zeros();
+                self.a.add_any(IP0, SP, start + align as i64 - 1);
+                self.a.ubfm(IP0, IP0, k, 63);
+                self.a.ubfm(IP0, IP0, 64 - k, 63 - k);
+                self.a.ldst(STRX, 8, IP0, SP, cell);
+            }
             self.tail = crate::tail::sibling_calls(options, self.f, &reach, crate::tail::Arch::Arm64);
             if self.dom_read.first() == Some(&true) {
                 self.dom_base();
@@ -1326,27 +1577,26 @@ impl<'a> Gen<'a> {
             if !reach[bi] {
                 continue;
             }
+            // a region's register home on the way out of the region (Alloc::exit_stores)
+            self.exit_stores(self.al.block_start[bi]);
             if bi != 0 && self.dom_read.get(bi) == Some(&true) {
                 self.dom_base();
             }
             let b = &self.f.blocks[bi];
             let n = b.insts.len();
-            // a compare feeding only the branch is fused into cmp + b.cond
-            let mut fused = false;
-            if let Term::Branch(c, _, _) = &b.term {
-                if n > 0 && self.al.uses[c.0 as usize] == 1 && isel_flags(options) & A64_FUSE != 0 {
-                    match &b.insts[n - 1] {
-                        Inst::ICmp(_, _, d, _, _) | Inst::ICmpI(_, _, d, _, _) | Inst::FCmp(_, _, d, _, _) if d == c => fused = true,
-                        _ => {}
-                    }
-                }
-            }
-            // `t = x & K; c = t ==/!= 0` feeding the branch (t used once, K a bitmask immediate): tst x, #K
+            self.bypass_here = self.bypass && b.count > 0.0;
+            // the compare the branch reads (fused into cmp + b.cond): the instructions before it
+            // (-fuse: a compare made for the branch is a bool the branch tests)
+            let (bcmp, mut ne) = match regalloc::branch_compare(b, &self.al.uses) {
+                (Some(c), ne) if ne == n || isel_flags(options) & A64_FUSE != 0 => (Some(c), ne),
+                _ => (None, n),
+            };
+            // `t = x & K` and a branch on `t ==/!= 0` (t used once, K a bitmask immediate): tst x, #K
             self.test_fuse = None;
             let mut test_pair = false;
-            if fused && n >= 2 {
-                if let (Inst::IBinI(IOp::And, it, t, x, k), Inst::ICmpI(Cond::Eq | Cond::Ne, _, _, t2, 0)) = (&b.insts[n - 2], &b.insts[n - 1]) {
-                    if t == t2 && *x != *t && self.al.uses[t.0 as usize] == 1 && (it.bits == 64 || (0..1i64 << 32).contains(k)) && bitmask_imm(*k as u64).is_some() && arm64_defers(b, n - 2, &self.al.uses) {
+            if let (Some(Cmp::K(Cond::Eq | Cond::Ne, _, t2, 0)), true) = (bcmp, ne >= 1) {
+                if let Inst::IBinI(IOp::And, it, t, x, k) = &b.insts[ne - 1] {
+                    if *t == t2 && *x != *t && self.al.uses[t.0 as usize] == 1 && (it.bits == 64 || (0..1i64 << 32).contains(k)) && bitmask_imm(*k as u64).is_some() && arm64_defers(b, ne - 1, &self.al.uses) {
                         self.test_fuse = Some((*x, *k));
                         test_pair = true;
                     }
@@ -1355,12 +1605,24 @@ impl<'a> Gen<'a> {
             // `c = x & K` branched on directly (c used once): tst x, #K / tbnz (switch bit tests:
             // `lsr; and #1; cbnz` was three instructions)
             if let Term::Branch(c, _, _) = &b.term {
-                if !fused && n > 0 && self.al.uses[c.0 as usize] == 1 && isel_flags(options) & A64_FUSE != 0 {
+                if bcmp.is_none() && n > 0 && self.al.uses[c.0 as usize] == 1 && isel_flags(options) & A64_FUSE != 0 {
                     if let Inst::IBinI(IOp::And, it, t, x, k) = &b.insts[n - 1] {
                         if t == c && *x != *t && (it.bits == 64 || (0..1i64 << 32).contains(k)) && bitmask_imm(*k as u64).is_some() {
                             self.test_fuse = Some((*x, *k));
-                            fused = true;
+                            ne = n - 1;
                         }
+                    }
+                }
+            }
+            // a checked add / sub that ends the block, its overflow the branch's: adds / subs, no
+            // cmn / cmp after it
+            self.ovf_op = None;
+            self.ovf_flags = None;
+            self.a.flags = None;
+            if let (Some(cmp @ Cmp::O(op @ (IOp::Add | IOp::Sub), t, x, y)), true) = (bcmp, ne >= 1 && ne == n) {
+                if let Inst::IBin(op2, t2, _, a2, b2) = &b.insts[ne - 1] {
+                    if (*op2, *t2) == (op, t) && ((*a2, *b2) == (x, y) || (op == IOp::Add && (*a2, *b2) == (y, x))) && !crate::stats::opt_off(options, "-ovfonce") {
+                        self.ovf_op = Some(cmp);
                     }
                 }
             }
@@ -1370,11 +1632,11 @@ impl<'a> Gen<'a> {
             let mut deferred: Option<usize> = None;
             // a block start can be a jump target: no spill store before it carries over
             self.last_spill = None;
+            self.carry_flags = None;
             // nor flags: the previous block's terminator (a fused cmp + b.cond) or another
             // predecessor set them, not the compare a select chain was started for
             self.sel_chain = None;
-            // window lookups of this block never see the previous block's last position (an empty
-            // block's terminator reads at its start: no window there, the slot is read)
+            // window lookups of this block never see the previous block's last position
             self.cur_pos = self.al.block_start[bi];
             for (ii, inst) in b.insts.iter().enumerate() {
                 self.pc_map.push(((self.a.pos() * 4) as u32, b.pos[ii]));
@@ -1382,9 +1644,6 @@ impl<'a> Gen<'a> {
                     self.rir_map.push(((self.a.pos() * 4) as u32, bi as u32, ii as u32));
                 }
                 self.cur_pos = self.al.inst_pos(bi, ii);
-                if let Some(ops) = self.evict_at.get(&self.cur_pos).cloned() {
-                    self.evict_transfers(&ops);
-                }
                 if let Some(ls) = self.win_start.get(&self.cur_pos).cloned() {
                     for (v, r) in ls {
                         match (self.cls(VReg(v)), self.al.loc[v as usize]) {
@@ -1409,16 +1668,18 @@ impl<'a> Gen<'a> {
                         }
                     }
                 }
-                // only selects continue a chain; checked before any instruction is skipped or
-                // fused into the terminator (a fused compare rewrites the flags)
-                if !matches!(inst, Inst::Sel(..)) {
+                // only selects (and what leaves the flags alone) continue a chain; checked before
+                // any instruction is skipped or fused into the terminator (a fused compare
+                // rewrites the flags)
+                if !matches!(inst, Inst::Sel(..) | Inst::SelCmp(..)) && !keeps_flags(inst) {
                     self.sel_chain = None;
                 }
-                if fused && ii == n - 1 {
-                    break;
+                // a select reads the flags before it writes (Gen::sel_written)
+                if !matches!(inst, Inst::Sel(..) | Inst::SelCmp(..)) {
+                    regalloc::for_defs(inst, |d| self.sel_written(d));
                 }
-                if test_pair && ii == n - 2 {
-                    continue;
+                if ii == ne || test_pair && ii + 1 == ne {
+                    break;
                 }
                 if skip_next {
                     skip_next = false;
@@ -1433,12 +1694,12 @@ impl<'a> Gen<'a> {
                 // readable at the next instruction (deferred reads)
                 if let Some(k) = deferred.take() {
                     let first = &b.insts[k];
-                    let done = self.shifted_operand(options, first, inst, true).is_some() || self.narrow_bswap(options, first, inst, true).is_some() || self.mul_add(options, first, inst, true).is_some();
+                    let done = self.shifted_operand(options, first, inst, true).is_some() || self.narrow_bswap(options, first, inst, true).is_some() || self.mul_add(options, first, inst, true).is_some() || self.carry_or_lane(options, first, inst, true).is_some();
                     debug_assert!(done, "a deferred pair no longer matches");
                     continue;
                 }
                 // three or more zero stores off one base in a row: the widest zr stores over their bytes
-                let limit = if test_pair { n - 2 } else if fused { n - 1 } else { n };
+                let limit = if test_pair { ne - 1 } else { ne };
                 if ii + 2 < limit && isel_flags(options) & A64_FUSE != 0 {
                     let k = self.zero_run(bi, ii, limit);
                     if k > 0 {
@@ -1446,12 +1707,12 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                 }
-                if ii + 1 < n && !(fused && ii + 1 == n - 1) {
+                if ii + 1 < ne {
                     // a shift by a constant feeding only the next add/sub/and/or/xor: the shifted
                     // register operand form (`eor d, a, b, lsl #13`); a 64-bit byte swap whose only
                     // use shifts the low half back down: the 32-bit forms (u32 / u16
                     // from_be_bytes: rev w; rev16 w). Emitted with the next instruction (above).
-                    if arm64_defers(b, ii, &self.al.uses) && (self.shifted_operand(options, inst, &b.insts[ii + 1], false).is_some() || self.narrow_bswap(options, inst, &b.insts[ii + 1], false).is_some() || self.mul_add(options, inst, &b.insts[ii + 1], false).is_some()) {
+                    if arm64_defers(b, ii, &self.al.uses) && (self.shifted_operand(options, inst, &b.insts[ii + 1], false).is_some() || self.narrow_bswap(options, inst, &b.insts[ii + 1], false).is_some() || self.mul_add(options, inst, &b.insts[ii + 1], false).is_some() || self.carry_or_lane(options, inst, &b.insts[ii + 1], false).is_some()) {
                         deferred = Some(ii);
                         continue;
                     }
@@ -1461,9 +1722,28 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                 }
+                // an add whose carry the next two instructions read: `adds`, its flags for the
+                // `adc` (carry_or_lane). RELAX_OPT=-adc: off
+                if ii + 2 < ne && !crate::stats::opt_off(options, "-adc") {
+                    if let (Some((c, ..)), Inst::IBin(IOp::Add, _, d, x, y)) = (regalloc::carry_chain(&b.insts, ii), inst) {
+                        if self.al.uses[c.0 as usize] == 1 {
+                            let rx = self.use_i(*x, S0);
+                            let ry = self.use_i(*y, S1);
+                            let rd = self.def_i(*d, S0);
+                            // adds rd, rx, ry
+                            self.a.rrr(0xAB00_0000, rd, rx, ry);
+                            self.a.mark_flags();
+                            self.carry_flags = Some(c);
+                            // (the add rewrote the flags a select chain may have been made on)
+                            self.sel_chain = None;
+                            self.fin_i(*d, rd);
+                            continue;
+                        }
+                    }
+                }
                 // a float multiply only read by the negation right after it: fnmul (one
                 // instruction; -(a*b) bit for bit, NaNs included)
-                if ii + 1 < n && !(fused && ii + 1 == n - 1) {
+                if ii + 1 < ne {
                     if let (Inst::FBin(FOp::Mul, w1, t, a, bb), Inst::FUnary(FUn::Neg, w2, _, t2)) = (inst, &b.insts[ii + 1]) {
                         if w1 == w2 && t == t2 && t != a && t != bb && self.al.uses[t.0 as usize] == 1 {
                             self.fnmul_ins = Some((*a, *bb));
@@ -1473,32 +1753,45 @@ impl<'a> Gen<'a> {
                 }
                 // a zero vector only read by the lane-0 insert right after it (SROA'd vector cells,
                 // `_mm_setr_ps` gathers): no movi; the insert is `fmov s` (zeroes lanes 1-3)
-                if ii + 1 < n && !(fused && ii + 1 == n - 1) && self.zero_then_insert(inst, &b.insts[ii + 1]) {
+                if ii + 1 < ne && self.zero_then_insert(inst, &b.insts[ii + 1]) {
                     if let Inst::VConst(z, _) | Inst::VX(_, z, _, _) = inst {
                         self.zero_ins = Some(*z);
                     }
                     continue;
                 }
-                // a compare feeding the selects right after it: they read its flags (nothing between
-                // them sets flags); when they are all its uses, the bool is never materialised
-                // (`cmp; cset; cmp #0; csel` was `cmp; csel`: Paeth's lo / hi / thresh selects)
-                if let Inst::ICmp(_, _, d, ..) | Inst::ICmpI(_, _, d, ..) | Inst::FCmp(_, _, d, ..) = inst {
-                    let mut k = 0;
-                    while ii + 1 + k < n && !(fused && ii + 1 + k == n - 1) {
-                        match &b.insts[ii + 1 + k] {
+                // a compare feeding the selects after it: they read its flags (nothing between them
+                // sets flags: other selects of it, keeps_flags instructions); when they are all its
+                // uses, the bool is never materialised (`cmp; cset; cmp #0; csel` was `cmp; csel`:
+                // Paeth's lo / hi / thresh selects, a min and max of one compare)
+                if let Some((d, cmp)) = Cmp::of(inst) {
+                    let d = &d;
+                    let (mut k, mut span) = (0, 0);
+                    while ii + 1 + span < ne {
+                        let next = &b.insts[ii + 1 + span];
+                        match next {
                             Inst::Sel(sd, c, x, y) if c == d && x != d && y != d && sd != d => k += 1,
+                            _ if keeps_flags(next) => {
+                                let (mut reads, mut sets) = (false, false);
+                                regalloc::for_uses(next, |u| reads |= u == *d);
+                                regalloc::for_defs(next, |v| sets |= v == *d);
+                                if reads || sets {
+                                    break;
+                                }
+                            }
                             _ => break,
                         }
+                        span += 1;
                     }
                     if k > 0 {
+                        let held = (!cmp.reads(*d)).then_some(cmp);
                         if self.al.uses[d.0 as usize] as usize == k {
-                            let cond = self.cmp_flags(inst);
-                            self.sel_chain = Some((*d, cond));
+                            let cond = self.cmp_flags(cmp);
+                            self.sel_chain = Some((Some(*d), held, cond));
                             continue;
                         }
-                        if let Inst::ICmp(c, sg, ..) | Inst::ICmpI(c, sg, ..) = inst {
+                        if let Cmp::R(c, sg, ..) | Cmp::K(c, sg, ..) = cmp {
                             self.inst(options, inst);
-                            self.sel_chain = Some((*d, icc(*c, *sg)));
+                            self.sel_chain = Some((Some(*d), held, icc(c, sg)));
                             continue;
                         }
                     }
@@ -1509,18 +1802,20 @@ impl<'a> Gen<'a> {
                     }
                     break;
                 }
+                self.ovf_form = self.ovf_op.is_some() && ii + 1 == ne;
                 self.inst(options, inst);
+                self.ovf_form = false;
             }
             // a sibling call ended the block: its Ret is the callee's
             if self.tail.get(bi).is_some_and(|t| t.is_some()) {
                 continue;
             }
-            // region windows entered from here: loaded before the terminator (regalloc edge loads)
-            if matches!(b.term, Term::Jump(_) | Term::Branch(..) | Term::Switch(..)) {
+            // region windows entered from here: loaded before the terminator (regalloc edge loads);
+            // the region's register home before it (exit stores)
+            if matches!(b.term, Term::Jump(_) | Term::Branch(..) | Term::BranchCmp(..) | Term::Switch(..)) {
                 let tp = self.al.block_end[bi] - 1;
-                if let Some(ops) = self.evict_at.get(&tp).cloned() {
-                    self.evict_transfers(&ops);
-                }
+                self.exit_stores(tp);
+                self.entry_saves(tp);
                 if let Some(ls) = self.win_start.get(&tp).cloned() {
                     for (v, r) in ls {
                         if let Loc::Stack(o) = self.al.loc[v as usize] {
@@ -1534,9 +1829,16 @@ impl<'a> Gen<'a> {
             if self.rir_map_on {
                 self.rir_map.push(((self.a.pos() * 4) as u32, bi as u32, u32::MAX));
             }
-            let fuse_inst = if fused { Some(b.insts[n - 1].clone()) } else { None };
-            self.term(&b.term, bi, fuse_inst);
+            // an empty block's terminator reads where regalloc puts terminator uses (block_end - 1),
+            // where a region's window entered live starts: read at the block's start, a value the
+            // region holds in a register came from its slot, stale where the region skips its
+            // stores
+            if b.insts.is_empty() {
+                self.cur_pos = self.al.block_end[bi] - 1;
+            }
+            self.term(&b.term, bi, bcmp);
         }
+        self.bypass_here = false;
         if crate::rir::unwind_stats_on() {
             // bytes of blocks only reachable through unwind edges (cleanup pads)
             let nb = self.f.blocks.len();
@@ -1598,6 +1900,7 @@ impl<'a> Gen<'a> {
             let rel = (self.block_pos[t as usize] as i64 - start as i64) * 4;
             self.a.w[at] = rel as i32 as u32;
         }
+        self.tls_cold_stubs();
         // asm! branches to symbols: one veneer per distinct symbol (ldr x16, =sym; br x16)
         let mut veneers: Vec<(Sym, usize)> = Vec::new();
         for (at, s) in std::mem::take(&mut self.asm_veneers) {
@@ -1694,7 +1997,7 @@ impl<'a> Gen<'a> {
         // unwind info for the runtime's frame walk (crate::unwind_info)
         let mut saved: Vec<u32> = self.al.used_callee_int.iter().map(|r| *r as u32).collect();
         saved.extend(self.al.used_callee_flt.iter().map(|x| 0x100 | *x as u32));
-        let words = crate::rir::unwind_info_words(&saved, &unwind_tab, self.frame as u32);
+        let words = crate::rir::unwind_info_words(&saved, &unwind_tab, &[], self.frame as u32);
         if crate::rir::unwind_stats_on() {
             crate::rir::UNWIND_STATS[2].fetch_add((words.len() * 4) as u64, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2059,7 +2362,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    // ---- atomics (LSE: every Apple arm64 CPU has ARMv8.1 atomics)
+    // ---- atomics (LSE when the CPU has ARMv8.1 atomics, else exclusive-access loops: lse_atomics)
 
     fn atomic(&mut self, i: &Inst) {
         fn size_bits(m: Mem) -> (u32, u8, bool) {
@@ -2114,6 +2417,62 @@ impl<'a> Gen<'a> {
                 let rd0 = self.def_i(*d, S0);
                 // the old value goes to a register no operand uses
                 let rd = if rd0 == ra || rd0 == rv { S0 } else { rd0 };
+                if !lse_atomics() {
+                    // ARMv8.0 (no LSE): a load-acquire-exclusive / store-release-exclusive loop.
+                    // x8 = the old value, ip1 = the new one, rd = the store status (a temp before it).
+                    let top = self.a.pos();
+                    // ldaxr{b,h,,} x8, [ra]
+                    self.a.e(0x085F_FC00 | sz << 30 | (ra as u32) << 5 | X8 as u32);
+                    match op {
+                        RmwOp::Xchg => self.a.mov(IP1, rv),
+                        RmwOp::Add => self.a.rrr(0x8B00_0000, IP1, X8, rv),
+                        RmwOp::Sub => self.a.rrr(0xCB00_0000, IP1, X8, rv),
+                        RmwOp::And => self.a.rrr(0x8A00_0000, IP1, X8, rv),
+                        RmwOp::Or => self.a.rrr(0xAA00_0000, IP1, X8, rv),
+                        RmwOp::Xor => self.a.rrr(0xCA00_0000, IP1, X8, rv),
+                        RmwOp::Nand => {
+                            self.a.rrr(0x8A00_0000, IP1, X8, rv);
+                            self.a.rrr(0xAA20_0000, IP1, ZR, IP1);
+                        }
+                        RmwOp::Max | RmwOp::Min | RmwOp::UMax | RmwOp::UMin => {
+                            let signed = matches!(op, RmwOp::Max | RmwOp::Min);
+                            let keep_old = match op {
+                                RmwOp::Max => GT,
+                                RmwOp::Min => LT,
+                                RmwOp::UMax => HI,
+                                _ => LO,
+                            };
+                            if bits == 64 {
+                                self.a.cmp(X8, rv);
+                            } else if bits == 32 {
+                                // cmp w8, w(rv)
+                                self.a.e(0x6B00_001F | (rv as u32) << 16 | (X8 as u32) << 5);
+                            } else {
+                                // compare at the access width: the load zero-extended x8
+                                let lhs = if signed {
+                                    self.a.extend(IP1, X8, bits, true);
+                                    IP1
+                                } else {
+                                    X8
+                                };
+                                self.a.extend(rd, rv, bits, signed);
+                                self.a.cmp(lhs, rd);
+                            }
+                            self.a.csel(IP1, X8, rv, keep_old);
+                        }
+                    }
+                    // stlxr{b,h,,} w(rd), ip1, [ra]
+                    self.a.e(0x0800_FC00 | sz << 30 | (rd as u32) << 16 | (ra as u32) << 5 | IP1 as u32);
+                    let retry = self.a.cbnz(rd);
+                    self.a.patch(retry, top);
+                    if sg && bits < 64 {
+                        self.a.extend(rd0, X8, bits, true);
+                    } else {
+                        self.a.mov(rd0, X8);
+                    }
+                    self.fin_i(*d, rd0);
+                    return;
+                }
                 // LDADD family: size 111000 A R 1 Rs o3 opc 00 Rn Rt
                 let lse = |opc: u32, o3: u32, rs: u8| 0x3820_0000 | sz << 30 | ar | (rs as u32) << 16 | o3 << 15 | opc << 12 | (ra as u32) << 5;
                 match op {
@@ -2161,6 +2520,31 @@ impl<'a> Gen<'a> {
                 let ra = self.use_i(*a, IP0);
                 let re = self.use_i(*e, S0);
                 let rn = self.use_i(*n, S1);
+                if !lse_atomics() {
+                    // ARMv8.0: ldaxr / cmp / stlxr loop. x8 = the observed value; ip1 = the expected
+                    // value at the access width, then the store status.
+                    let top = self.a.pos();
+                    self.a.e(0x085F_FC00 | sz << 30 | (ra as u32) << 5 | X8 as u32);
+                    if bits < 64 {
+                        self.a.extend(IP1, re, bits, false);
+                        self.a.cmp(X8, IP1);
+                    } else {
+                        self.a.cmp(X8, re);
+                    }
+                    let miss = self.a.bcond(NE);
+                    self.a.e(0x0800_FC00 | sz << 30 | (IP1 as u32) << 16 | (ra as u32) << 5 | rn as u32);
+                    let retry = self.a.cbnz(IP1);
+                    self.a.patch(retry, top);
+                    let done = self.a.pos();
+                    self.a.patch(miss, done);
+                    let rd = self.def_i(*d, S0);
+                    self.a.mov(rd, X8);
+                    if sg && bits < 64 {
+                        self.a.extend(rd, rd, bits, true);
+                    }
+                    self.fin_i(*d, rd);
+                    return;
+                }
                 let a_bit = (acq(*ok) || acq(*fail)) as u32;
                 let r_bit = rel(*ok) as u32;
                 // cas: Rs = expected in, observed out
@@ -2188,23 +2572,139 @@ impl<'a> Gen<'a> {
 
     /// x16 = this thread's thread-local block. Fast path: the block pointer sits in a word of
     /// the thread's slot array (macOS: pthread TSD slot `key` at tpidrro_el0; Android: bionic
-    /// TLS_SLOT_APP at tpidr_el0, os/tls.rs); a null slot calls `tls_slow`, which keeps every
-    /// register but x16/x17 (glue), so no saves here; lr is preserved by the frame record.
+    /// TLS_SLOT_APP at tpidr_el0, os/tls.rs; under Relax on Android a word of the outermost
+    /// runtime's block, `TLS_TWO_LOAD`); a null slot or word calls `tls_slow`, which keeps every
+    /// register but x16/x17 (glue), so no saves here; lr is preserved by the frame record. With
+    /// `cold_tls` the read falls straight through and the call is in a stub after the body.
     fn tls_block_ip0(&mut self) {
-        // mrs x16, <thread slot base>; and x16, x16, #~7; ldr x17, =key*8; ldr x16, [x16, x17]
+        // mrs x16, <thread slot base>; and x16, x16, #~7; x17 = key
         self.a.e(MRS_SLOT_BASE | IP0 as u32);
-        self.a.e(0x9243_F000 | (IP0 as u32) << 5 | IP0 as u32);
-        self.ldr_reloc(IP1, Reloc::TlsKey);
-        self.a.e(0xF860_6800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+        self.a.e(AND_SLOT_BASE);
+        let none = if TLS_TWO_LOAD {
+            // (a 64-bit key: from the pool)
+            self.ldr_reloc(IP1, Reloc::TlsKey);
+            Some(tls_two_loads(&mut self.a))
+        } else {
+            // (the slot's byte offset, within 32 bits)
+            self.imm32_reloc(IP1, Reloc::TlsKey);
+            // ldr x16, [x16, x17]
+            self.a.e(0xF860_6800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+            None
+        };
+        if self.cold_tls {
+            let p = self.a.cbz(IP0);
+            let back = self.a.pos();
+            self.tls_cold.push((p, none, back));
+            return;
+        }
         let p = self.a.cbnz(IP0);
+        if let Some(none) = none {
+            let slow = self.a.pos();
+            self.a.patch(none, slow);
+        }
+        self.tls_slow_call();
+        let skip = self.a.pos();
+        self.a.patch(p, skip);
+    }
+
+    fn tls_slow_call(&mut self) {
         if self.near {
             self.bl_reloc(Reloc::TlsSlow);
         } else {
             self.ldr_reloc(IP1, Reloc::TlsSlow);
             self.a.blr(IP1);
         }
-        let skip = self.a.pos();
-        self.a.patch(p, skip);
+    }
+
+    /// The `tls_slow` calls of the inline TLS reads (tls_block_ip0, `cold_tls`), after the body: a
+    /// thread runs one at most once. A frameless function's stub makes a frame record around its
+    /// call, which keeps lr (its return address) and the caller in a stack walk.
+    fn tls_cold_stubs(&mut self) {
+        for (p, none, back) in std::mem::take(&mut self.tls_cold) {
+            let at = self.a.pos();
+            self.a.patch(p, at);
+            if let Some(none) = none {
+                self.a.patch(none, at);
+            }
+            if self.frameless {
+                self.a.stp_pre(FP, LR, SP, -16);
+                self.a.mov_sp(FP, SP);
+            }
+            self.tls_slow_call();
+            if self.frameless {
+                self.a.ldp_post(FP, LR, SP, 16);
+            }
+            let j = self.a.b();
+            self.a.patch(j, back);
+        }
+    }
+
+    /// A register to hold the domain base for the whole function: caller-saved, no scratch,
+    /// argument or integer result register of the first two, holding no value anywhere (home, spill
+    /// window, region), in a function that calls nothing (a call, an asm! block and an unwind
+    /// would overwrite it; no other instruction writes a register the allocator did not give it).
+    /// None: the base lives in a frame word.
+    fn pick_dom_reg(&self, reach: &[bool]) -> Option<u8> {
+        if self.f.cabi.is_some() {
+            return None;
+        }
+        for (bi, b) in self.f.blocks.iter().enumerate() {
+            if reach[bi] && (matches!(b.term, Term::Invoke(..) | Term::Resume) || b.insts.iter().any(|i| matches!(i, Inst::Call(..)))) {
+                return None;
+            }
+        }
+        let ni = self.f.params.iter().filter(|p| self.cls(**p) == Cls::I).count();
+        let mut busy = (1u64 << ni.min(INT_ARGS)) - 1;
+        for l in &self.al.loc {
+            if let Loc::Reg(r) = *l {
+                busy |= 1 << r;
+            }
+        }
+        // (windows and regions name a register of their value's bank)
+        for &(v, _, _, r) in self.al.windows.iter().chain(&self.al.chained) {
+            if self.cls(VReg(v)) == Cls::I {
+                busy |= 1 << r;
+            }
+        }
+        for &(v, r) in self.al.exit_stores.values().flatten() {
+            if self.cls(VReg(v)) == Cls::I {
+                busy |= 1 << r;
+            }
+        }
+        [13u8, 12, 11, 10, 9, 7, 6, 5, 4, 3, 2].into_iter().find(|&r| busy & (1 << r) == 0)
+    }
+
+    /// A function that needs no frame, as x64's `frameless_leaf`: no frame bytes (no slots, spills
+    /// or call staging), no callee-saved register, no call of any kind (Call, Invoke, Resume,
+    /// TlsAddr), a domain base only in a register (its TLS read's cold stub makes its own frame
+    /// record), no stack or C-ABI parameters, and no loop. lr holds its return address throughout
+    /// and x29 stays the caller's frame record: it is never mid-call, so an unwind never walks
+    /// through it, and a frame walk finds its caller in lr only. RELAX_OPT=-frameless: always a
+    /// frame.
+    fn frameless_leaf(&self, options: &relax_session::Options, reach: &[bool]) -> bool {
+        if crate::stats::opt_off(options, "-frameless") || self.f.naked || !self.al.used_callee_int.is_empty() || !self.al.used_callee_flt.is_empty() || self.cplan.is_some() || self.f.cabi.is_some() || (!self.dom_read.is_empty() && self.dom_reg.is_none()) {
+            return false;
+        }
+        let (mut ni, mut nf) = (0, 0);
+        for p in &self.f.params {
+            match self.cls(*p) {
+                Cls::I => ni += 1,
+                Cls::F32 | Cls::F64 => nf += 1,
+                _ => return false,
+            }
+        }
+        if ni > INT_ARGS || nf > FLT_ARGS {
+            return false;
+        }
+        for (bi, b) in self.f.blocks.iter().enumerate() {
+            if !reach[bi] {
+                continue;
+            }
+            if matches!(b.term, Term::Invoke(..) | Term::Resume) || b.insts.iter().any(|i| matches!(i, Inst::Call(..) | Inst::TlsAddr(..))) {
+                return false;
+            }
+        }
+        regalloc::loop_depths(self.f, reach).iter().all(|&d| d == 0)
     }
 
     /// d = this thread's thread-local block + off.
@@ -2217,21 +2717,45 @@ impl<'a> Gen<'a> {
         self.fin_i(d, rd);
     }
 
-    /// The running thread's domain base (slot 0 of its thread-local block) into the frame's domain
-    /// slot: the inline TLS read, the shared routine only for a thread that has no block yet.
+    /// The running thread's domain base (slot 0 of its thread-local block) into its register
+    /// (dom_reg) or the frame's domain word: the inline TLS read, the shared routine only for a
+    /// thread that has no block yet.
     fn dom_base(&mut self) {
         self.tls_block_ip0();
-        // ldr x16, [x16]: the domain base
-        self.a.e(0xF940_0000 | (IP0 as u32) << 5 | IP0 as u32);
-        self.a.ldst(STRX, 8, IP0, SP, self.dom_slot);
+        // ldr reg / x16, [x16]: the domain base
+        let r = self.dom_reg.unwrap_or(IP0);
+        self.a.e(0xF940_0000 | (IP0 as u32) << 5 | r as u32);
+        if self.dom_reg.is_none() {
+            self.a.ldst(STRX, 8, IP0, SP, self.dom_slot);
+        }
     }
 
     /// rd = the running thread's domain static block + `off` (a domain symbol: the offset in
-    /// the block, assigned per run): the base the prologue stored + the offset.
+    /// the block, assigned per run): the base (dom_reg, or loaded from its frame word) plus the
+    /// offset in x17, built by `movz` / `movk`; an offset those cannot carry
+    /// (rir::domain_off_fits_imm) comes from the pool.
     fn dom_addr(&mut self, rd: u8, off: Sym) {
-        self.a.ldst(LDRX, 8, IP0, SP, self.dom_slot);
-        self.ldr_reloc(IP1, Reloc::Sym(off));
-        self.a.rrr(0x8B00_0000, rd, IP0, IP1);
+        let base = match self.dom_reg {
+            Some(r) => r,
+            None => {
+                self.a.ldst(LDRX, 8, IP0, SP, self.dom_slot);
+                IP0
+            }
+        };
+        if crate::rir::domain_off_fits_imm(off) {
+            self.imm32_reloc(IP1, Reloc::Sym(off));
+        } else {
+            self.ldr_reloc(IP1, Reloc::Sym(off));
+        }
+        self.a.rrr(0x8B00_0000, rd, base, IP1);
+    }
+
+    /// `movz xd, #lo; movk xd, #hi, lsl #16`: a relocated value within 32 bits, no load.
+    fn imm32_reloc(&mut self, rd: u8, r: Reloc) {
+        let at = self.a.pos();
+        self.a.e(0xD280_0000 | rd as u32);
+        self.a.e(0xF2A0_0000 | rd as u32);
+        self.relocs.push(RelocAt { at: (at * 4) as u32, kind: RelocKind::A64MovzMovk, target: r });
     }
 
     /// `bl` to a relocated target (a slot's thunk, a near host or runtime entry): the embedder
@@ -2603,10 +3127,14 @@ impl<'a> Gen<'a> {
                     }
                     VX::FMinNum(_) | VX::FMaxNum(_) => {
                         // IEEE minimumNumber: quiet both inputs (fminnm x, x, x) so a
-                        // signaling NaN gives the other operand too, as rustc emits
-                        self.v3(FMINNM_V | f, T0, xa, xa);
-                        self.v3(FMINNM_V | f, T1, xb, xb);
-                        self.v3(if let VX::FMinNum(_) = op { FMINNM_V } else { FMAXNM_V } | f, xd, T0, T1);
+                        // signaling NaN gives the other operand too, as rustc emits. The two
+                        // quieted inputs go to the float scratches (xa is in FS0 only when it
+                        // was loaded there, xb in FS1), so v0-v7 keep their values
+                        // (keeps_v0_7; RELAX_OPT=-lowvregs: v4 / v5, and v0-v7 lost)
+                        let (t0, t1) = if self.low_vregs { (FS0, FS1) } else { (T0, T1) };
+                        self.v3(FMINNM_V | f, t0, xa, xa);
+                        self.v3(FMINNM_V | f, t1, xb, xb);
+                        self.v3(if let VX::FMinNum(_) = op { FMINNM_V } else { FMAXNM_V } | f, xd, t0, t1);
                     }
                     VX::FCmp(c, _) => match c {
                         Cond::Lt => self.v3(FCMGT | f, xd, xb, xa),
@@ -2752,8 +3280,19 @@ impl<'a> Gen<'a> {
         if self.vx_lanes(op, d, a, b) {
             return;
         }
-        // core::arch exposes Intel semantics on Arm too (check_arch's cross-ISA
-        // fixtures exercise them). Keep these in hardware, with lane conversion.
+        if let VX::Clmul(k) = op {
+            // the selected 64-bit lanes into lane 0 of v4 / v5 (dup .2d), then pmull v.1q
+            let xa = self.use_f(a, FS0);
+            let xb = self.use_f(b, FS1);
+            self.v2(0x4E08_0400 | (k as u32 & 1) << 20, 4, xa);
+            self.v2(0x4E08_0400 | (k as u32 >> 1 & 1) << 20, 5, xb);
+            let xd = self.def_f(d, FS0);
+            self.v3(0x0EE0_E000, xd, 4, 5);
+            self.fin_f(d, xd);
+            return;
+        }
+        // core::arch exposes Intel semantics on Arm too (tests/std/core_arch_x86_64.rs run on an
+        // Arm host exercises them). Keep these in hardware, with lane conversion.
         if matches!(op, VX::X86Sha1Rnds4(_) | VX::X86Sha1NextE | VX::X86Sha1Msg1
             | VX::X86Sha1Msg2 | VX::X86Sha256Msg1 | VX::X86Sha256Msg2) {
             let xa = self.use_f(a, FS0);
@@ -3129,13 +3668,15 @@ impl<'a> Gen<'a> {
                 self.vmov(xd, t);
                 self.fin_f(d, xd);
             }
-            Inst::VFma(np, na, d, a, b, c) => {
+            Inst::VFma(np, na, _, w, d, a, b, c) => {
+                // (keep_nan's negations are explicit by now: legal.rs expand_fma_negations)
+                let sz = (w as u32) << 22; // .2d, else .4s
                 // t = c (negated first for the - c forms: exact, and the fused op then
                 // rounds once, with IEEE's sign of an exact zero); fmla / fmls t, a, b
                 let t = self.vtmp(d, &[a, b]);
                 let xc = self.use_f(c, t);
                 if na {
-                    self.v2(VFNEG, t, xc);
+                    self.v2(VFNEG | sz, t, xc);
                 } else {
                     self.vmov(t, xc);
                 }
@@ -3145,7 +3686,7 @@ impl<'a> Gen<'a> {
                     // by element (fold_lane_splats): fmla / fmls t.4s, a.4s, b.s[0]
                     self.v3(if np { 0x4F80_5000 } else { 0x4F80_1000 }, t, xa, xb);
                 } else {
-                    self.v3(if np { 0x4EA0_CC00 } else { 0x4E20_CC00 }, t, xa, xb);
+                    self.v3(if np { 0x4EA0_CC00 } else { 0x4E20_CC00 } | sz, t, xa, xb);
                 }
                 let xd = self.def_f(d, FS2);
                 self.vmov(xd, t);
@@ -3297,22 +3838,31 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `t = a <<|>> k; d = x op t` (t used once) as one shifted-register instruction. None: no match.
+    /// `t = a <<|>> k; d = x op t` (t used once) as one shifted-register instruction; a constant
+    /// rotate into `and` / `orr` / `eor` too (`eor d, x, a, ror #k`: add and sub have no rotated
+    /// operand). None: no match.
     /// `emit` false: only whether the pair matches (the loop defers it to the next instruction).
     fn shifted_operand(&mut self, options: &relax_session::Options, sh: &Inst, next: &Inst, emit: bool) -> Option<()> {
-        let (t, a, k, kind) = match sh {
-            Inst::IBinI(IOp::Shl, it, t, a, k) if it.bits == 64 && (1..64).contains(k) => (*t, *a, *k as u32, 0u32),
-            Inst::IBinI(IOp::Shr, it, t, a, k) if it.bits == 64 && (1..64).contains(k) => (*t, *a, *k as u32, if it.signed { 2 } else { 1 }),
+        // (kind: lsl, lsr, asr, ror; rot: the rotate's type)
+        let (t, a, k, kind, rot) = match sh {
+            Inst::IBinI(IOp::Shl, it, t, a, k) if it.bits == 64 && (1..64).contains(k) => (*t, *a, *k as u32, 0u32, None),
+            Inst::IBinI(IOp::Shr, it, t, a, k) if it.bits == 64 && (1..64).contains(k) => (*t, *a, *k as u32, if it.signed { 2 } else { 1 }, None),
+            Inst::IBinI(IOp::Rotl, it, t, a, k) => (*t, *a, rotated_operand(*it, *k)?, 3, Some(*it)),
             _ => return None,
         };
         if self.al.uses[t.0 as usize] != 1 || isel_flags(options) & A64_FUSE == 0 {
             return None;
         }
-        let (op, d, x) = match next {
-            Inst::IBin(op @ (IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if it.bits == 64 && *y == t && *x != t => (*op, *d, *x),
-            Inst::IBin(op @ (IOp::Add | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if it.bits == 64 && *x == t && *y != t => (*op, *d, *y),
+        let (op, n, d, x) = match next {
+            Inst::IBin(op @ (IOp::Add | IOp::Sub | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if *y == t && *x != t => (*op, *it, *d, *x),
+            Inst::IBin(op @ (IOp::Add | IOp::And | IOp::Or | IOp::Xor), it, d, x, y) if *x == t && *y != t => (*op, *it, *d, *y),
             _ => return None,
         };
+        match rot {
+            Some(it) if !(rotated_width(it, n) && matches!(op, IOp::And | IOp::Or | IOp::Xor)) => return None,
+            None if n.bits != 64 => return None,
+            _ => {}
+        }
         let base = match op {
             IOp::Add => 0x8B00_0000u32,
             IOp::Sub => 0xCB00_0000,
@@ -3326,6 +3876,8 @@ impl<'a> Gen<'a> {
         let rx = self.use_i(x, S0);
         let ra = self.use_i(a, S1);
         let rd = self.def_i(d, S0);
+        // (the w form of a 32-bit pair: bit 31 clear)
+        let base = if rot.is_some_and(|it| it.bits == 32) { base & !0x8000_0000 } else { base };
         self.a.e(base | kind << 22 | (ra as u32) << 16 | k << 10 | (rx as u32) << 5 | rd as u32);
         self.fin_i(d, rd);
         Some(())
@@ -3464,7 +4016,7 @@ impl<'a> Gen<'a> {
     /// windows), distinct, the loads' destinations not the base, the lower offset a multiple of w
     /// within the signed 7-bit scaled range. None: no match.
     fn pair_access(&mut self, options: &relax_session::Options, i1: &Inst, i2: &Inst, pos2: u32) -> Option<()> {
-        if isel_flags(options) & A64_FUSE == 0 || self.win_start.contains_key(&pos2) || self.evict_at.contains_key(&pos2) {
+        if isel_flags(options) & A64_FUSE == 0 || self.win_start.contains_key(&pos2) {
             return None;
         }
         let (load, m1, v1, b1, o1, m2, v2, b2, o2) = match (i1, i2) {
@@ -3614,22 +4166,45 @@ impl<'a> Gen<'a> {
         k - ii
     }
 
+    /// v was written: the select chain no longer holds its bool (when v is it) nor its compare (when
+    /// v is an operand): later selects on them read another value.
+    fn sel_written(&mut self, v: VReg) {
+        if let Some((b, c, cc)) = self.sel_chain {
+            let b = b.filter(|b| *b != v);
+            let c = c.filter(|c| !c.reads(v));
+            self.sel_chain = if b.is_none() && c.is_none() { None } else { Some((b, c, cc)) };
+        }
+    }
+
     /// Sets the flags for a fused compare and returns the condition for "true".
-    fn cmp_flags(&mut self, i: &Inst) -> u8 {
-        match i {
-            Inst::ICmp(c, signed, _, a, b) => {
-                let ra = self.use_i(*a, S0);
-                let rb = self.use_i(*b, S1);
+    fn cmp_flags(&mut self, c: Cmp) -> u8 {
+        match c {
+            Cmp::R(c, signed, a, b) => {
+                let ra = self.use_i(a, S0);
+                let rb = self.use_i(b, S1);
                 self.a.cmp(ra, rb);
-                icc(*c, *signed)
+                icc(c, signed)
             }
-            Inst::ICmpI(c, signed, _, a, v) => {
-                let ra = self.use_i(*a, S0);
-                self.cmp_imm(ra, *v);
-                icc(*c, *signed)
+            Cmp::K(c, signed, a, v) => {
+                let ra = self.use_i(a, S0);
+                self.cmp_imm(ra, v);
+                icc(c, signed)
             }
-            Inst::FCmp(c, f64_, _, a, b) => fcc(self.fcmp_v(*c, *f64_, *a, *b)),
-            _ => NE,
+            Cmp::F(c, f64_, a, b) => fcc(self.fcmp_v(c, f64_, a, b)),
+            Cmp::O(op, it, a, b) => {
+                // adds / subs to the zero register (cmn / cmp) at the op's width: V is its overflow
+                let ra = self.use_i(a, S0);
+                let rb = self.use_i(b, S1);
+                let base = match (op, it.bits == 64) {
+                    (IOp::Add, true) => 0xAB00_001F,
+                    (IOp::Add, false) => 0x2B00_001F,
+                    (IOp::Sub, true) => 0xEB00_001F,
+                    (IOp::Sub, false) => 0x6B00_001F,
+                    _ => unreachable!("arm64 overflow branches are adds and subs (overflows_into_branches without mul)"),
+                };
+                self.a.e(base | (rb as u32) << 16 | (ra as u32) << 5);
+                VS
+            }
         }
     }
 
@@ -3717,7 +4292,7 @@ impl<'a> Gen<'a> {
         // inlined callees, are worse than the lowering's then-first order: +0.7% instructions on
         // rust_tokenize); static code takes the back edge, and of two targets laid out before
         // the nearer one (the innermost loop's header; an exit placed before the loop is further
-        // back). (MAKEPAD_RUN_OPT=-a64backedge: off, A/B)
+        // back). (RELAX_OPT=-a64backedge: off, A/B)
         let on = !crate::stats::opt_env_off("-a64backedge");
         let back = |b: u32| b as usize <= bi;
         let (ct, cf) = (self.f.blocks[tt as usize].count, self.f.blocks[ff as usize].count);
@@ -3773,11 +4348,14 @@ impl<'a> Gen<'a> {
         self.a.ret();
     }
 
-    /// The epilogue up to its `ret`: callee-saved registers back, the frame record popped.
+    /// The epilogue up to its `ret`: callee-saved registers back, the frame record popped (a
+    /// frameless function has neither).
     fn frame_exit(&mut self) {
         self.callee_saves(false);
-        self.a.mov_sp(SP, FP);
-        self.a.ldp_post(FP, LR, SP, 16);
+        if !self.frameless {
+            self.a.mov_sp(SP, FP);
+            self.a.ldp_post(FP, LR, SP, 16);
+        }
     }
 
     /// A sibling call (tail::sibling_calls): the arguments into the callee's registers, this
@@ -3815,6 +4393,12 @@ impl<'a> Gen<'a> {
         self.moves(&mv);
         self.frame_exit();
         match c {
+            // a site that ran: through the callee's body word (`bypass`)
+            Callee::Fn(id) if self.bypass_here => {
+                self.ldr_reloc(IP0, Reloc::Body(*id));
+                self.a.ldst(LDRX, 8, IP0, IP0, 0);
+                self.a.br(IP0);
+            }
             Callee::Fn(id) | Callee::CFn(id, _) => {
                 let at = self.a.pos();
                 self.a.e(0x1400_0000);
@@ -3824,48 +4408,59 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn term(&mut self, t: &Term, bi: usize, fused: Option<Inst>) {
+    fn term(&mut self, t: &Term, bi: usize, fused: Option<Cmp>) {
         match t {
             Term::Jump(target) => self.jump_to(*target, bi),
-            Term::Branch(c, tt, ff) => {
+            Term::Branch(_, tt, ff) | Term::BranchCmp(_, tt, ff) => {
+                if let Some((src, mask)) = self.test_fuse.take() {
+                    // and with a bitmask immediate, compared with zero (or branched on directly:
+                    // `!= 0`): tst + b.cond
+                    let cnd = match fused {
+                        Some(Cmp::K(c, ..)) => c,
+                        _ => Cond::Ne,
+                    };
+                    let rs = self.use_i(src, S0);
+                    if self.tbz && (mask as u64).is_power_of_two() {
+                        // one bit: tbz / tbnz (branch to tt when the bit is zero == Eq)
+                        let bit = (mask as u64).trailing_zeros();
+                        let zero_to_tt = cnd == Cond::Eq;
+                        let (yes, no) = if zero_to_tt { (CondBr::Tz(rs, bit), CondBr::Tnz(rs, bit)) } else { (CondBr::Tnz(rs, bit), CondBr::Tz(rs, bit)) };
+                        self.branch_pair(yes, no, *tt, *ff, bi);
+                        return;
+                    }
+                    let (nn, immr, imms) = bitmask_imm(mask as u64).unwrap();
+                    // ANDS xzr, xs, #mask
+                    self.a.e(0xF200_001F | nn << 22 | immr << 16 | imms << 10 | (rs as u32) << 5);
+                    let cc = if cnd == Cond::Eq { EQ } else { NE };
+                    self.branch_pair(CondBr::B(cc), CondBr::B(cc ^ 1), *tt, *ff, bi);
+                    return;
+                }
                 match fused {
-                    // and with a bitmask immediate, compared with zero: tst + b.cond
-                    Some(ref fi @ (Inst::ICmpI(Cond::Eq | Cond::Ne, _, _, _, 0) | Inst::IBinI(IOp::And, ..))) if self.test_fuse.is_some() => {
-                        // (x & K) != 0 for a branch straight on the and
-                        let cnd = match fi {
-                            Inst::ICmpI(c, ..) => *c,
-                            _ => Cond::Ne,
-                        };
-                        let (src, mask) = self.test_fuse.take().unwrap();
-                        let rs = self.use_i(src, S0);
-                        if self.tbz && (mask as u64).is_power_of_two() {
-                            // one bit: tbz / tbnz (branch to tt when the bit is zero == Eq)
-                            let bit = (mask as u64).trailing_zeros();
-                            let zero_to_tt = cnd == Cond::Eq;
-                            let (yes, no) = if zero_to_tt { (CondBr::Tz(rs, bit), CondBr::Tnz(rs, bit)) } else { (CondBr::Tnz(rs, bit), CondBr::Tz(rs, bit)) };
-                            self.branch_pair(yes, no, *tt, *ff, bi);
-                            return;
-                        }
-                        let (nn, immr, imms) = bitmask_imm(mask as u64).unwrap();
-                        // ANDS xzr, xs, #mask
-                        self.a.e(0xF200_001F | nn << 22 | immr << 16 | imms << 10 | (rs as u32) << 5);
-                        let cc = if cnd == Cond::Eq { EQ } else { NE };
+                    // the checked op just made for its value set them (ovf_op), and only
+                    // flag-neutral code came after it
+                    Some(cmp @ Cmp::O(..)) if self.ovf_flags == Some(cmp) && self.a.flags_kept() => {
+                        self.branch_pair(CondBr::B(VS), CondBr::B(VS ^ 1), *tt, *ff, bi);
+                    }
+                    // the flags of the compare the selects right before read
+                    Some(cmp) if self.sel_chain.is_some_and(|(_, c0, _)| c0 == Some(cmp)) => {
+                        let cc = self.sel_chain.map_or(NE, |(_, _, cc)| cc);
                         self.branch_pair(CondBr::B(cc), CondBr::B(cc ^ 1), *tt, *ff, bi);
                     }
                     // compare with zero for (in)equality: cbz / cbnz, no flags
-                    Some(Inst::ICmpI(cnd @ (Cond::Eq | Cond::Ne), _, _, a, 0)) => {
+                    Some(Cmp::K(cnd @ (Cond::Eq | Cond::Ne), _, a, 0)) => {
                         let r = self.use_i(a, S0);
                         // branch to tt when (r == 0) == (cnd == Eq)
                         let zero_to_tt = cnd == Cond::Eq;
                         let (yes, no) = if zero_to_tt { (CondBr::Z(r), CondBr::Nz(r)) } else { (CondBr::Nz(r), CondBr::Z(r)) };
                         self.branch_pair(yes, no, *tt, *ff, bi);
                     }
-                    Some(i) => {
-                        let cc = self.cmp_flags(&i);
+                    Some(cmp) => {
+                        let cc = self.cmp_flags(cmp);
                         // the condition codes come in true/false pairs: cc ^ 1 negates
                         self.branch_pair(CondBr::B(cc), CondBr::B(cc ^ 1), *tt, *ff, bi);
                     }
                     None => {
+                        let Term::Branch(c, ..) = t else { unreachable!("a BranchCmp carries its compare") };
                         let r = self.use_i(*c, S0);
                         self.branch_pair(CondBr::Nz(r), CondBr::Z(r), *tt, *ff, bi);
                     }
@@ -3999,7 +4594,25 @@ impl<'a> Gen<'a> {
                 let rb = self.use_i(*b, S1);
                 let rd = self.def_i(*d, S0);
                 let ext = !self.low_only[d.0 as usize];
-                self.ibin_rr(*op, *it, rd, ra, rb, ext);
+                if std::mem::take(&mut self.ovf_form) {
+                    // the block's branch reads this op's overflow (ovf_op): adds / subs at the
+                    // type's width (an i32's W form, extended after: sxtw keeps the flags)
+                    let base = match (op, it.bits == 64) {
+                        (IOp::Add, true) => 0xAB00_0000,
+                        (IOp::Add, false) => 0x2B00_0000,
+                        (IOp::Sub, true) => 0xEB00_0000,
+                        (IOp::Sub, false) => 0x6B00_0000,
+                        _ => unreachable!("arm64 overflow branches are adds and subs"),
+                    };
+                    self.a.rrr(base, rd, ra, rb);
+                    self.a.mark_flags();
+                    self.ovf_flags = self.ovf_op;
+                    if it.bits < 64 && ext {
+                        self.a.extend(rd, rd, it.bits, it.signed);
+                    }
+                } else {
+                    self.ibin_rr(*op, *it, rd, ra, rb, ext);
+                }
                 self.fin_i(*d, rd);
             }
             Inst::IBinI(op, it, d, a, imm) => self.ibin_imm(*op, *it, *d, *a, *imm),
@@ -4197,8 +4810,7 @@ impl<'a> Gen<'a> {
             }
             Inst::SlotAddr(d, s) => {
                 let rd = self.def_i(*d, S0);
-                let off = self.slot_off[*s as usize];
-                self.a.add_any(rd, SP, off);
+                self.slot_addr_into(rd, *s);
                 self.fin_i(*d, rd);
             }
             Inst::Addr(d, sym) => {
@@ -4219,7 +4831,13 @@ impl<'a> Gen<'a> {
             // a slot copied onto its own storage (frame::slot_addr_positions): nothing moves
             Inst::Copy(dst, src, _) if self.slot_pos[dst.0 as usize] != i64::MIN && self.slot_pos[dst.0 as usize] == self.slot_pos[src.0 as usize] => {}
             // overlapping bytes of the frame (frame::copy_overlap; a verify build fails on it,
-            // compile_freq): memmove order, each piece loaded whole before it is stored
+            // compile_freq): memmove order, each piece loaded whole before it is stored.
+            // Valid RIR never gets here (a Copy is a memcpy): coalesce_slot_copies joins slots in
+            // the RIR and keeps two apart where a copy between them would meet bytes of the
+            // joined slot (codegen tests/slot_coalesce.rs
+            // a_second_copy_at_another_offset_keeps_joined_slots_apart), and ptr::copy is a
+            // memmove call, never a Copy. Kept as the release build's guard against a pass or
+            // frame layout fault.
             Inst::Copy(dst, src, size) if crate::frame::copy_overlap(&self.slot_pos, *dst, *src, *size) != 0 => {
                 let delta = crate::frame::copy_overlap(&self.slot_pos, *dst, *src, *size);
                 let rd = self.use_i(*dst, S0);
@@ -4323,6 +4941,8 @@ impl<'a> Gen<'a> {
                     o += 1;
                 }
             }
+            // (removed by the coroutine transform before any pass)
+            Inst::StorageDead(..) => {}
             Inst::Coverage { word, mask, disabled } => {
                 // Reserved scratch registers: coverage adds no program live
                 // ranges or spills. The NOP is patched only after this bit
@@ -4361,10 +4981,20 @@ impl<'a> Gen<'a> {
             Inst::VShuffle(..) | Inst::VSel(..) | Inst::VFma(..) | Inst::VSplat(..) | Inst::VExtract(..) | Inst::VInsert(..) | Inst::VLoad(..) | Inst::VStore(..) | Inst::VLoadX(..) | Inst::VStoreX(..) | Inst::VAny(..) | Inst::VGather(..) | Inst::VTbl(..) | Inst::VConst(..) => self.vinst(i),
             Inst::VX(op, d, a, b) => self.vx(*op, *d, *a, *b),
             Inst::VX3(op, d, a, b, c) => self.vx3(*op, *d, *a, *b, *c),
-            Inst::Sel(d, c, a, b) => {
-                let cond = match self.sel_chain {
-                    Some((c0, cc)) if c0 == *c => cc,
-                    _ => {
+            Inst::Sel(..) | Inst::SelCmp(..) => {
+                let (d, a, b) = match i {
+                    Inst::Sel(d, _, a, b) | Inst::SelCmp(d, _, a, b) => (d, a, b),
+                    _ => unreachable!(),
+                };
+                let cond = match (i, self.sel_chain) {
+                    (Inst::Sel(_, c, ..), Some((Some(c0), _, cc))) if c0 == *c => cc,
+                    (Inst::SelCmp(_, cmp, ..), Some((_, Some(c0), cc))) if c0 == *cmp => cc,
+                    (Inst::SelCmp(_, cmp, ..), _) => {
+                        let cc = self.cmp_flags(*cmp);
+                        self.sel_chain = Some((None, Some(*cmp), cc));
+                        cc
+                    }
+                    (Inst::Sel(_, c, ..), _) => {
                         let rc = self.use_i(*c, S0);
                         self.cmp_imm(rc, 0);
                         // the flags now hold this test: a chained compare's are gone (a later
@@ -4372,10 +5002,12 @@ impl<'a> Gen<'a> {
                         self.sel_chain = None;
                         NE
                     }
+                    _ => unreachable!(),
                 };
                 if self.cls(*d) == Cls::I {
-                    let ra = self.use_i(*a, S0);
-                    let rb = self.use_i(*b, S1);
+                    // (a 0 is xzr: register 31 in csel's operands)
+                    let ra = if self.zero_val[a.0 as usize] { ZR } else { self.use_stored(*a, S0) };
+                    let rb = if self.zero_val[b.0 as usize] { ZR } else { self.use_stored(*b, S1) };
                     let rd = self.def_i(*d, S0);
                     self.a.csel(rd, ra, rb, cond);
                     self.fin_i(*d, rd);
@@ -4387,6 +5019,7 @@ impl<'a> Gen<'a> {
                     self.a.e(0x1E20_0C00 | if w { DBL } else { 0 } | (xb as u32) << 16 | (cond as u32) << 12 | (xa as u32) << 5 | xd as u32);
                     self.fin_f(*d, xd);
                 }
+                self.sel_written(*d);
             }
             Inst::FMulAdd(np, na, w, d, a, b, c) => {
                 let xa = self.use_f(*a, FS0);
@@ -4404,6 +5037,85 @@ impl<'a> Gen<'a> {
                 self.fin_f(*d, xd);
             }
         }
+    }
+
+    /// carry_pair as `adc d, x, xzr` on the flags its `adds` left, else `cmp; cinc d, x, lo`;
+    /// lane_pair as one move between float registers. `emit` false: whether this pair is one.
+    fn carry_or_lane(&mut self, options: &relax_session::Options, first: &Inst, second: &Inst, emit: bool) -> Option<()> {
+        if let Some((c, low, high, d, other)) = carry_pair(first, second) {
+            if crate::stats::opt_off(options, "-adc") || self.al.uses[c.0 as usize] != 1 {
+                return None;
+            }
+            if emit {
+                let on_flags = self.carry_flags.take() == Some(c) && self.a.flags_kept();
+                if !on_flags {
+                    self.cmp_flags(match high {
+                        Ok(h) => Cmp::R(Cond::Lt, false, low, h),
+                        Err(k) => Cmp::K(Cond::Lt, false, low, k),
+                    });
+                }
+                let rx = self.use_i(other, S0);
+                let rd = self.def_i(d, S0);
+                if on_flags {
+                    // adc rd, rx, xzr: the carry the `adds` set
+                    self.a.rrr(0x9A00_0000, rd, rx, 31);
+                } else {
+                    // cinc rd, rx, lo (csinc rd, rx, rx, hs)
+                    self.a.e(0x9A80_2400 | (rx as u32) << 16 | (rx as u32) << 5 | rd as u32);
+                }
+                self.fin_i(d, rd);
+            }
+            return Some(());
+        }
+        let t = lane_pair(first, second)?;
+        if crate::stats::opt_off(options, "-lanemov") || self.al.uses[t.0 as usize] != 1 {
+            return None;
+        }
+        if !emit {
+            return Some(());
+        }
+        match (first, second) {
+            (&Inst::VX(VX::Extract(w, k), _, v, _), &Inst::Conv(_, d, _)) => {
+                let xv = self.use_f(v, FS0);
+                let xd = self.def_f(d, FS0);
+                let sz = w as u32;
+                let imm5 = ((k as u32) << (sz + 1)) | (1 << sz);
+                // dup dd, vn.d[k] / dup sd, vn.s[k]
+                self.a.e(0x5E00_0400 | imm5 << 16 | (xv as u32) << 5 | xd as u32);
+                self.fin_f(d, xd);
+            }
+            (&Inst::Conv(_, _, x), &Inst::VX(op, d, v, _)) => {
+                let xx = self.use_f(x, FS0);
+                match op {
+                    VX::FromLo64 => {
+                        let xd = self.def_f(d, FS1);
+                        // fmov dd, dn: the upper lane cleared
+                        self.a.e(0x1E60_4000 | (xx as u32) << 5 | xd as u32);
+                        self.fin_f(d, xd);
+                    }
+                    VX::Splat(_) => {
+                        let xd = self.def_f(d, FS1);
+                        // dup vd.2d, vn.d[0]
+                        self.a.e(0x4E08_0400 | (xx as u32) << 5 | xd as u32);
+                        self.fin_f(d, xd);
+                    }
+                    VX::Insert(_, k) => {
+                        // the vector goes to a register that is not x's, then the lane over it
+                        let t = self.vtmp(d, &[x]);
+                        let xv = self.use_f(v, t);
+                        self.vmov(t, xv);
+                        // ins vt.d[k], vn.d[0]
+                        self.a.e(0x6E00_0400 | (((k as u32) << 4 | 8) << 16) | (xx as u32) << 5 | t as u32);
+                        let xd = self.def_f(d, t);
+                        self.vmov(xd, t);
+                        self.fin_f(d, xd);
+                    }
+                    _ => unreachable!("a vector build"),
+                }
+            }
+            _ => unreachable!("a lane move pair"),
+        }
+        Some(())
     }
 
     /// A rotate's source: an 8/16-bit value replicated across 32 bits in IP1 (a 32-bit rotate of
@@ -4429,6 +5141,18 @@ impl<'a> Gen<'a> {
     }
     /// `ext`: re-extend a narrow result (false: nobody reads its upper bits, passes::low_bits_only)
     fn ibin_rr(&mut self, op: IOp, it: IntTy, rd: u8, ra: u8, rb: u8, ext: bool) {
+        if let Some((n, castagnoli)) = op.crc32() {
+            // crc32{,c}b/h/w wd, wn, wm and crc32{,c}x wd, wn, xm (C, bit 12: Castagnoli): the W
+            // result zero-extends
+            let base = match n {
+                8 => 0x1AC0_4000u32,
+                16 => 0x1AC0_4400,
+                32 => 0x1AC0_4800,
+                _ => 0x9AC0_4C00,
+            };
+            self.a.rrr(base | (castagnoli as u32) << 12, rd, ra, rb);
+            return;
+        }
         if op == IOp::Bzhi {
             // ip0 = -1 << (b mod 64); rd = a & !ip0 (movn, lslv, bic)
             self.a.e(0x9280_0000 | IP0 as u32);
@@ -4473,7 +5197,7 @@ impl<'a> Gen<'a> {
             // smulh / umulh
             IOp::MulHi => self.a.rrr(if it.signed { 0x9B40_7C00 } else { 0x9BC0_7C00 }, rd, ra, rb),
             // handled at the top
-            IOp::Rotl | IOp::Bzhi => {}
+            IOp::Rotl | IOp::Bzhi | IOp::Crc32B | IOp::Crc32H | IOp::Crc32W | IOp::Crc32X | IOp::Crc32CB | IOp::Crc32CH | IOp::Crc32CW | IOp::Crc32CX => {}
             IOp::Rem => {
                 // q = a / b; d = a - q * b  (rd may alias ra or rb: compute q in IP0)
                 self.a.rrr(if it.signed { 0x9AC0_0C00 } else { 0x9AC0_0800 }, IP0, ra, rb);
@@ -4598,7 +5322,8 @@ impl<'a> Gen<'a> {
                 let rd = self.def_i(d, S0);
                 // zero above fewer bits than the target: the extension is the value itself
                 let z = self.zero_above[s.0 as usize];
-                if self.low_only[d.0 as usize] || crate::passes::cast_is_move(z, it) {
+                let extended = self.sign_above.get(s.0 as usize).copied().unwrap_or(0);
+                if self.low_only[d.0 as usize] || crate::passes::cast_is_move(z, it) || it.signed && extended > 0 && extended <= it.bits {
                     self.a.mov(rd, rs);
                 } else {
                     self.a.extend(rd, rs, it.bits, it.signed);
@@ -4735,7 +5460,21 @@ impl<'a> Gen<'a> {
         }
         self.moves(&mv);
         match c {
+            // a site that ran: through the callee's body word (`bypass`; x16 is no argument register)
+            Callee::Fn(id) if self.bypass_here => {
+                self.ldr_reloc(IP0, Reloc::Body(*id));
+                self.a.ldst(LDRX, 8, IP0, IP0, 0);
+                self.a.blr(IP0);
+            }
             Callee::Fn(id) => self.bl_reloc(Reloc::Call(*id)),
+            Callee::Part(id) => {
+                if let Some(id) = id {
+                    assert!(ni < INT_ARGS);
+                    self.a.mov_imm(ni as u8, i64::from(*id));
+                }
+                self.part_calls.push((self.a.pos() * 4) as u32);
+                self.a.e(0x9400_0000);
+            }
             Callee::Indirect(_) => self.a.blr(IP0),
             Callee::Host(sym) => self.call_far(Reloc::Sym(*sym)),
             Callee::CHost(..) | Callee::CIndirect(..) | Callee::CFn(..) | Callee::Asm(..) => {}
@@ -4773,12 +5512,24 @@ impl<'a> Gen<'a> {
 /// the multiply-add's flags (product / addend negated), x read instead. Exact: the fused forms negate
 /// the operand (FPNeg) before the one rounding, as the separate fneg did (NaN signs included).
 fn fold_fma_negs(f: &Func) -> Option<Func> {
+    let mut has_neg = false;
+    let mut has_user = false;
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        has_neg |= matches!(i, Inst::FUnary(FUn::Neg, ..));
+        has_user |= matches!(i, Inst::FMulAdd(..) | Inst::FCmp(..));
+        if has_neg && has_user {
+            break;
+        }
+    }
+    if !has_neg || !has_user {
+        return None;
+    }
     let n = f.vregs.len();
     let mut ndef = vec![0u32; n];
     let mut uses = vec![0u32; n];
     let mut neg: Vec<Option<(VReg, bool)>> = vec![None; n];
     let mut fzero = vec![false; n];
-    let mut any = false;
+    let mut t = Vec::new();
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
@@ -4789,76 +5540,75 @@ fn fold_fma_negs(f: &Func) -> Option<Func> {
             if let Inst::FUnary(FUn::Neg, w, d, x) = *i {
                 neg[d.0 as usize] = Some((x, w));
             }
-            any |= matches!(i, Inst::FMulAdd(..) | Inst::FCmp(..));
             if let Inst::Fconst(d, 0, _) = *i {
                 fzero[d.0 as usize] = true;
             }
         }
-        let mut t = Vec::new();
         regalloc::term_uses(&b.term, &mut t);
-        for u in t {
+        for u in &t {
             uses[u.0 as usize] += 1;
         }
-    }
-    if !any {
-        return None;
     }
     let of = |v: VReg, w: bool| match neg[v.0 as usize] {
         Some((x, w2)) if w2 == w && ndef[v.0 as usize] == 1 && uses[v.0 as usize] == 1 && ndef[x.0 as usize] == 1 => Some(x),
         _ => None,
     };
-    let mut g = f.clone();
-    let mut dead = vec![false; n];
+    let mut g: Option<Func> = None;
+    let mut dead = Vec::new();
     let zero = |v: VReg| fzero[v.0 as usize] && ndef[v.0 as usize] == 1;
-    for b in &mut g.blocks {
-        for i in &mut b.insts {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
             // -x c -y == x c' y and -x c 0 == x c' 0 (c' mirrored: -x < y == x > -y; unordered
             // stays unordered; -0 == +0)
-            if let Inst::FCmp(c, w, _, a, bb) = i {
-                let (na, nb) = (of(*a, *w), of(*bb, *w));
+            if let Inst::FCmp(c, w, d, a, bb) = *i {
+                let (na, nb) = (of(a, w), of(bb, w));
                 let fold = match (na, nb) {
                     (Some(x), Some(y)) => Some((x, y)),
-                    (Some(x), None) if zero(*bb) => Some((x, *bb)),
-                    (None, Some(y)) if zero(*a) => Some((*a, y)),
+                    (Some(x), None) if zero(bb) => Some((x, bb)),
+                    (None, Some(y)) if zero(a) => Some((a, y)),
                     _ => None,
                 };
                 if let Some((x, y)) = fold {
+                    if dead.is_empty() {
+                        dead.resize(n, false);
+                    }
                     if na.is_some() {
                         dead[a.0 as usize] = true;
                     }
                     if nb.is_some() {
                         dead[bb.0 as usize] = true;
                     }
-                    *a = x;
-                    *bb = y;
-                    *c = match *c {
+                    let c = match c {
                         Cond::Lt => Cond::Gt,
                         Cond::Le => Cond::Ge,
                         Cond::Gt => Cond::Lt,
                         Cond::Ge => Cond::Le,
                         c => c,
                     };
+                    g.get_or_insert_with(|| f.clone()).blocks[bi].insts[ii] = Inst::FCmp(c, w, d, x, y);
                 }
             }
-            if let Inst::FMulAdd(np, na, w, _, a, _, c) = i {
-                if let Some(x) = of(*c, *w) {
+            if let Inst::FMulAdd(np, na, w, d, a, b, c) = *i {
+                let (ac, aa) = (of(c, w), of(a, w));
+                if ac.is_none() && aa.is_none() {
+                    continue;
+                }
+                if dead.is_empty() {
+                    dead.resize(n, false);
+                }
+                if ac.is_some() {
                     dead[c.0 as usize] = true;
-                    *c = x;
-                    *na = !*na;
                 }
                 // a only: FMSUB / FNMADD negate the first factor (Rn), so a NaN b keeps its sign
                 // only when the negation was on a
-                if let Some(x) = of(*a, *w) {
+                if aa.is_some() {
                     dead[a.0 as usize] = true;
-                    *a = x;
-                    *np = !*np;
                 }
+                g.get_or_insert_with(|| f.clone()).blocks[bi].insts[ii] = Inst::FMulAdd(np ^ aa.is_some(), na ^ ac.is_some(), w, d, aa.unwrap_or(a), b, ac.unwrap_or(c));
             }
         }
     }
-    if !dead.iter().any(|d| *d) {
-        return None;
-    }
+    let mut g = g?;
     for b in &mut g.blocks {
         let keep: Vec<bool> = b.insts.iter().map(|i| !matches!(i, Inst::FUnary(FUn::Neg, _, d, _) if dead[d.0 as usize])).collect();
         let mut k = 0;
@@ -4879,37 +5629,50 @@ fn fold_fma_negs(f: &Func) -> Option<Func> {
 /// the constant defined right before the compare instead; the emitter builds none of them
 /// (`fcmp s, #0.0`, Gen::zero_cmp).
 fn split_zero_compares(f: &Func) -> Option<Func> {
+    let mut has_zero = false;
+    let mut has_cmp = false;
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        has_zero |= matches!(i, Inst::Fconst(_, 0, _));
+        has_cmp |= matches!(i, Inst::FCmp(..));
+        if has_zero && has_cmp {
+            break;
+        }
+    }
+    if !has_zero || !has_cmp {
+        return None;
+    }
     let n = f.vregs.len();
     let mut ndef = vec![0u32; n];
     let mut fz: Vec<Option<bool>> = vec![None; n];
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
-    let mut any = false;
     for b in &f.blocks {
         for i in &b.insts {
             i.defs(|d| ndef[d.0 as usize] += 1);
             if let Inst::Fconst(d, 0, w) = *i {
                 fz[d.0 as usize] = Some(w);
             }
-            any |= matches!(i, Inst::FCmp(..));
         }
     }
     let zero = |v: VReg| if ndef[v.0 as usize] == 1 { fz[v.0 as usize] } else { None };
-    if !any {
-        return None;
-    }
-    let mut g = f.clone();
-    let mut changed = false;
-    for bi in 0..g.blocks.len() {
+    let mut g: Option<Func> = None;
+    for bi in 0..f.blocks.len() {
         let mut k = 0;
-        while k < g.blocks[bi].insts.len() {
-            if let Inst::FCmp(c, w, d, a, b) = g.blocks[bi].insts[k] {
+        while k < g.as_ref().unwrap_or(f).blocks[bi].insts.len() {
+            let blk = &g.as_ref().unwrap_or(f).blocks[bi];
+            if let Inst::FCmp(c, w, d, a, b) = blk.insts[k] {
                 let prev_def = |v: VReg, blk: &Block| k > 0 && matches!(blk.insts[k - 1], Inst::Fconst(t, 0, _) if t == v);
+                let split = [a, b].map(|op| zero(op) == Some(w) && !prev_def(op, blk) && a != b);
+                if !split[0] && !split[1] {
+                    k += 1;
+                    continue;
+                }
+                let g = g.get_or_insert_with(|| f.clone());
                 let mut ins = Vec::new();
                 let (mut a2, mut b2) = (a, b);
-                for (op, slot) in [(a, 0), (b, 1)] {
-                    if zero(op) == Some(w) && !prev_def(op, &g.blocks[bi]) && a != b {
+                for (slot, split) in split.into_iter().enumerate() {
+                    if split {
                         let t = g.vreg(if w { Cls::F64 } else { Cls::F32 });
                         ins.push(Inst::Fconst(t, 0, w));
                         if slot == 0 {
@@ -4926,13 +5689,43 @@ fn split_zero_compares(f: &Func) -> Option<Func> {
                     g.blocks[bi].insts.splice(k..k, ins);
                     g.blocks[bi].pos.splice(k..k, std::iter::repeat(pos).take(m));
                     k += m;
-                    changed = true;
                 }
             }
             k += 1;
         }
     }
-    changed.then_some(g)
+    g
+}
+
+/// What a function holds of what the emitter's zero analyses look for (`zero_sources`).
+#[derive(Default)]
+struct ZeroSources {
+    /// an integer cast or a byte / bit reverse: what reads passes::zero_above
+    casts: bool,
+    /// a zero vector, a FromLo64 or an f32 load (zero_vectors)
+    vectors: bool,
+    /// an integer or float +0 constant (zero_values, with zero_vectors' vectors)
+    constants: bool,
+    /// a float +0 constant (zero_compare_consts)
+    float_constants: bool,
+}
+
+/// One scan for all of them.
+fn zero_sources(f: &Func) -> ZeroSources {
+    let mut s = ZeroSources::default();
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        match i {
+            Inst::Conv(Conv::IntToInt(_), ..) | Inst::IBit(BitOp::Bswap | BitOp::Rev, ..) => s.casts = true,
+            Inst::VConst(_, 0) | Inst::VX(VX::FromLo64, ..) | Inst::Load(Mem::F32, ..) | Inst::LoadX(Mem::F32, ..) => s.vectors = true,
+            Inst::Iconst(_, 0) => s.constants = true,
+            Inst::Fconst(_, 0, _) => {
+                s.constants = true;
+                s.float_constants = true;
+            }
+            _ => {}
+        }
+    }
+    s
 }
 
 /// Per vreg: defined exactly once, as an all-zero vector (VConst 0, or FromLo64 of a vreg defined
@@ -5060,20 +5853,18 @@ pub fn compile(options: &relax_session::Options, f: &Func, env: &Env) -> Result<
 /// fresh zero vector per element. A constant of a long range is still rebuilt at its uses when
 /// the allocator spills it (Remat::VConst).
 fn share_vconsts(f: &Func) -> Option<Func> {
+    if f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::VConst(..))).take(2).count() < 2 {
+        return None;
+    }
     let n = f.vregs.len();
     let mut ndef = vec![0u32; n];
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
-    let mut any = 0usize;
     for b in &f.blocks {
         for i in &b.insts {
             i.defs(|d| ndef[d.0 as usize] += 1);
-            any += matches!(i, Inst::VConst(..)) as usize;
         }
-    }
-    if any < 2 {
-        return None;
     }
     let mut to: Vec<u32> = (0..n as u32).collect();
     let mut drop: Vec<(usize, usize)> = Vec::new();
@@ -5119,27 +5910,25 @@ fn share_vconsts(f: &Func) -> Option<Func> {
 }
 
 fn fold_shift_amounts(f: &Func) -> Option<Func> {
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VX(VX::ShrUV(VW::S) | VX::ShrSV(VW::S), ..)))) {
+        return None;
+    }
     let n = f.vregs.len();
     let mut ndef = vec![0u32; n];
     let mut nuse = vec![0u32; n];
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
-    let mut any = false;
+    let mut tu = Vec::new();
     for b in &f.blocks {
         for i in &b.insts {
             i.defs(|d| ndef[d.0 as usize] += 1);
             regalloc::for_uses(i, |u| nuse[u.0 as usize] += 1);
-            any |= matches!(i, Inst::VX(VX::ShrUV(VW::S) | VX::ShrSV(VW::S), ..));
         }
-        let mut tu = Vec::new();
         regalloc::term_uses(&b.term, &mut tu);
-        for u in tu {
+        for u in &tu {
             nuse[u.0 as usize] += 1;
         }
-    }
-    if !any {
-        return None;
     }
     // single-definition values: their defining instruction (block, index); constants' bits
     let mut at: Vec<(u32, u32)> = vec![(u32::MAX, 0); n];
@@ -5159,10 +5948,9 @@ fn fold_shift_amounts(f: &Func) -> Option<Func> {
         }
     }
     let is_k = |v: VReg| konst[v.0 as usize].is_some();
-    let mut g = f.clone();
+    let mut g: Option<Func> = None;
     // constant vreg -> its negation's vreg (built right after it)
     let mut neg: Vec<(VReg, VReg)> = Vec::new();
-    let mut changed = false;
     for bi in 0..f.blocks.len() {
         for ii in 0..f.blocks[bi].insts.len() {
             let Inst::VX(op @ (VX::ShrUV(VW::S) | VX::ShrSV(VW::S)), d, x, a) = f.blocks[bi].insts[ii] else { continue };
@@ -5179,6 +5967,7 @@ fn fold_shift_amounts(f: &Func) -> Option<Func> {
                 _ => None,
             };
             let Some((y, k, negate)) = amount else { continue };
+            let g = g.get_or_insert_with(|| f.clone());
             let from = if negate {
                 match neg.iter().find(|e| e.0 == k) {
                     Some(e) => e.1,
@@ -5194,12 +5983,9 @@ fn fold_shift_amounts(f: &Func) -> Option<Func> {
             g.blocks[ab as usize].insts[ai as usize] = Inst::VX(VX::Sub(VW::S), a, from, y);
             let sh = if let VX::ShrUV(_) = op { VX::ArmUShl(VW::S) } else { VX::ArmSShl(VW::S) };
             g.blocks[bi].insts[ii] = Inst::VX(sh, d, x, a);
-            changed = true;
         }
     }
-    if !changed {
-        return None;
-    }
+    let mut g = g?;
     // the negated constants, each right after its constant (it dominates every use of that one);
     // later positions of a block first, so earlier indices stay valid
     let mut ins: Vec<(u32, u32, Inst)> = neg.iter().map(|&(k, m)| (at[k.0 as usize].0, at[k.0 as usize].1 + 1, Inst::VConst(m, konst[k.0 as usize].unwrap().wrapping_neg()))).collect();
@@ -5216,13 +6002,15 @@ fn fold_shift_amounts(f: &Func) -> Option<Func> {
 }
 
 fn fold_lane_splats(f: &Func) -> Option<Func> {
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VSplat(..)))) {
+        return None;
+    }
     let n = f.vregs.len();
     let mut splat: Vec<Option<VReg>> = vec![None; n];
     let mut ndef = vec![0u32; n];
     for p in &f.params {
         ndef[p.0 as usize] += 1;
     }
-    let mut any = false;
     // 32-bit constants (f32 bits / integers) by vreg
     let mut k32: Vec<Option<u32>> = vec![None; n];
     for b in &f.blocks {
@@ -5231,16 +6019,12 @@ fn fold_lane_splats(f: &Func) -> Option<Func> {
             match *i {
                 Inst::VSplat(d, s) => {
                     splat[d.0 as usize] = Some(s);
-                    any = true;
                 }
                 Inst::Fconst(d, bits, false) => k32[d.0 as usize] = Some(bits as u32),
                 Inst::Iconst(d, k) => k32[d.0 as usize] = Some(k as u32),
                 _ => {}
             }
         }
-    }
-    if !any {
-        return None;
     }
     // a splat of a single-def constant is a vector constant (movi / fmov .4s #imm / one literal
     // load, rematerialised at its uses: `fmov d31, xzr; dup v.4s, v31.s[0]` was a 0.0 splat)
@@ -5254,47 +6038,38 @@ fn fold_lane_splats(f: &Func) -> Option<Func> {
     }
     // both single-def: the scalar holds the splatted value wherever the splat is read
     let of = |v: VReg| if ndef[v.0 as usize] == 1 { splat[v.0 as usize].filter(|s| ndef[s.0 as usize] == 1) } else { None };
-    let mut g = f.clone();
-    let mut changed = false;
-    for b in &mut g.blocks {
-        for i in &mut b.insts {
-            match i {
-                Inst::VSplat(d, s) if kof(*s).is_some() => {
-                    *i = Inst::VConst(*d, kof(*s).unwrap());
-                    changed = true;
-                }
-                Inst::VFma(_, _, _, _, bb, _) => {
-                    if let Some(s) = of(*bb) {
-                        *bb = s;
-                        changed = true;
+    let mut g: Option<Func> = None;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            let folded = match *i {
+                Inst::VSplat(d, s) => kof(s).map(|k| Inst::VConst(d, k)),
+                Inst::VFma(np, na, keep, false, d, a, b, c) => of(b).map(|s| Inst::VFma(np, na, keep, false, d, a, s, c)),
+                Inst::VX(op @ VX::FMul(VW::S, nb), d, a, b) if a != b => {
+                    if let Some(s) = of(b) {
+                        Some(Inst::VX(op, d, a, s))
+                    } else if let (Some(s), NanBits::Host) = (of(a), nb) {
+                        Some(Inst::VX(op, d, b, s))
+                    } else {
+                        None
                     }
                 }
-                Inst::VX(VX::FMul(VW::S, nb), _, a, bb) if *a != *bb => {
-                    if let Some(s) = of(*bb) {
-                        *bb = s;
-                        changed = true;
-                    } else if let (Some(s), NanBits::Host) = (of(*a), *nb) {
-                        *a = *bb;
-                        *bb = s;
-                        changed = true;
-                    }
-                }
-                _ => {}
+                _ => None,
+            };
+            if let Some(i) = folded {
+                g.get_or_insert_with(|| f.clone()).blocks[bi].insts[ii] = i;
             }
         }
     }
-    if !changed {
-        return None;
-    }
+    let mut g = g?;
     // splats left without uses go (they are pure)
     let mut used = vec![false; n];
+    let mut t = Vec::new();
     for b in &g.blocks {
         for i in &b.insts {
             regalloc::for_uses(i, |u| used[u.0 as usize] = true);
         }
-        let mut t = Vec::new();
         regalloc::term_uses(&b.term, &mut t);
-        for u in t {
+        for u in &t {
             used[u.0 as usize] = true;
         }
     }
@@ -5355,90 +6130,115 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
             }
         }
     }
+    // Single Cow<'_, Func> across all backend pre-RA rewrites: at most one Func clone across the
+    // whole pipeline and old copies are dropped immediately rather than held live on the stack.
+    let mut cur: std::borrow::Cow<'_, Func> = std::borrow::Cow::Borrowed(f);
+    // the x86 rule's negated fused multiply-add operands (keep_nan): negations of the non-NaN
+    // lanes, as fmla/fmls negate NaNs too (legal.rs)
+    if crate::legal::has_fma_negations(&cur, false) {
+        crate::legal::expand_fma_negations(cur.to_mut(), false);
+    }
     // vector ops without an instruction sequence here: per-lane scalar code
-    let legal;
-    // (MAKEPAD_RUN_OPT=-vxnative: every expandable op, the legaliser's reference meaning)
+    // (RELAX_OPT=-vxnative: every expandable op, the legaliser's reference meaning)
     let all = crate::stats::opt_off(options, "-vxnative");
     let native = |op| !all && vx_native(op);
-    let f = if crate::legal::needed(f, &native, !all) {
-        let mut g = f.clone();
-        crate::legal::legalize(&mut g, &native, !all);
-        legal = g;
-        &legal
-    } else {
-        f
-    };
+    if crate::legal::needed(&cur, &native, !all) {
+        crate::legal::legalize(cur.to_mut(), &native, !all);
+    }
     // chains of compares of one value against constants: jump tables, bit tests, binary search
-    let switched = crate::switch::lower_switches(options, f, crate::switch::MIN_TABLE_CLUSTERS_ARM64);
-    let (f, freq_sw) = match &switched {
-        Some((g, origin)) => (g, freq.map(|fr| origin.iter().map(|b| fr.get(*b as usize).copied().unwrap_or(0.0)).collect::<Vec<f32>>())),
-        None => (f, None),
-    };
-    let freq = if switched.is_some() { freq_sw.as_deref() } else { freq };
+    let mut freq_owned: Option<Vec<f32>> = None;
+    if let Some((g, origin)) = crate::switch::lower_switches(options, &cur, crate::switch::MIN_TABLE_CLUSTERS_ARM64) {
+        cur = std::borrow::Cow::Owned(g);
+        if let Some(fr) = freq {
+            freq_owned = Some(origin.iter().map(|b| fr.get(*b as usize).copied().unwrap_or(0.0)).collect());
+        }
+    }
+    // never-run blocks behind the hot ones (the switch lowering's re-layout is by shape)
+    if env.opt_regs || cur.full {
+        let cur_freq = freq_owned.as_deref().or(freq);
+        if let Some((g, fr)) = regalloc::sink_cold_blocks(options, &cur, cur_freq) {
+            cur = std::borrow::Cow::Owned(g);
+            freq_owned = fr;
+        }
+    }
+    let freq = freq_owned.as_deref().or(freq);
     let _cost_ra = crate::probe::phase(9);
     let t_ra = crate::stats::pass_clock();
     // negations read only by a fused multiply-add: its sign flags (fmsub / fnmadd / fnmsub)
-    let nf = fold_fma_negs(f);
-    let f = nf.as_ref().unwrap_or(f);
+    if let Some(g) = fold_fma_negs(&cur) {
+        cur = std::borrow::Cow::Owned(g);
+    }
     // compares with a shared +0.0: each its own adjacent constant (fcmp #0.0; the shared zero
     // no longer holds a register over the function)
-    let zc = split_zero_compares(f);
-    let f = zc.as_ref().unwrap_or(f);
+    if let Some(g) = split_zero_compares(&cur) {
+        cur = std::borrow::Cow::Owned(g);
+    }
     // f32 splats read only by multiplies: the by-element forms (fmla / fmls / fmul v, v, v.s[0])
-    let lanes = fold_lane_splats(f);
-    let f = lanes.as_ref().unwrap_or(f);
+    if let Some(g) = fold_lane_splats(&cur) {
+        cur = std::borrow::Cow::Owned(g);
+    }
     // a vector constant made again in its block (an unrolled array init's zero per element):
     // the first one's register
-    let vk = if crate::stats::opt_off(options, "-a64vconst") { None } else { share_vconsts(f) };
-    let f = vk.as_ref().unwrap_or(f);
+    if !crate::stats::opt_off(options, "-a64vconst") {
+        if let Some(g) = share_vconsts(&cur) {
+            cur = std::borrow::Cow::Owned(g);
+        }
+    }
     // right shifts by `y + c`: ushl / sshl by `-c - y` (no neg per shift)
-    let shifts = fold_shift_amounts(f);
-    let f = shifts.as_ref().unwrap_or(f);
+    if let Some(g) = fold_shift_amounts(&cur) {
+        cur = std::borrow::Cow::Owned(g);
+    }
     // immediates arm64 cannot encode and float constants, inside loops: registers set up once
-    let hoisted = regalloc::hoist_loop_consts(f, &imm_fits, true, true, freq);
-    let f = hoisted.as_ref().unwrap_or(f);
+    regalloc::hoist_loop_consts_cow(&mut cur, &imm_fits, true, true, freq);
     // indexed accesses with displacements on one base and index: one address register
-    let shared = regalloc::share_index_bases(f);
-    let f = shared.as_ref().unwrap_or(f);
-    // counter steps after the last read of the old value (no copy per iteration)
-    let stepped = if env.opt_regs || f.full { regalloc::sink_increments(options, f) } else { None };
-    let f = stepped.as_ref().unwrap_or(f);
-    // branch compares at the end of their block (fused into cmp + b.cond)
-    let brs = if env.opt_regs || f.full { regalloc::sink_branch_compares(options, f) } else { None };
-    let f = brs.as_ref().unwrap_or(f);
+    regalloc::share_index_bases_cow(&mut cur);
+    let thorough = env.opt_regs || cur.full;
+    if thorough {
+        // counter steps after the last read of the old value (no copy per iteration)
+        regalloc::sink_increments_cow(options, &mut cur);
+        // branches and selects on their compares' flags (cmp + b.cond, cmp + csel)
+        regalloc::compares_into_readers_cow(options, &mut cur, arm64_sel_ok);
+        // add / sub overflow checks on the op's own flag (cmn / cmp; b.vs); no flag-setting multiply
+        regalloc::overflows_into_branches_cow(options, &mut cur, false);
+        // a slot's address + k read as a base: off the frame, whoever else holds the address
+        regalloc::own_slot_bases_cow(options, &mut cur);
+        // an f64's bits next to the vector build that reads them: a lane move between float registers
+        regalloc::sink_bit_moves_cow(options, &mut cur);
+    }
     // the backend-internal rewrites above run after the last pipeline verify
-    f.verify_after("arm64 backend rewrites (legalize/switch/folds/hoist/share/sink)")?;
+    cur.verify_after("arm64 backend rewrites (legalize/switch/folds/hoist/share/sink)")?;
     // v0-v7 are allocatable outside the instructions that name them (arm64_clobbers), except
     // in an `extern "C"` body returning an aggregate in registers: its Ret loads the parts into
     // v0-v3 before the result moves (c_ret_parts)
     let mut cfg = RegConfig { sym_class: env.sym_class, ..reg_config() };
-    if f.cabi.as_ref().is_some_and(|s| matches!(cabi::plan(s, s.conv.target()).ret, RetPlan::Parts(_))) {
+    if cur.cabi.as_ref().is_some_and(|s| matches!(cabi::plan(s, s.conv.target()).ret, RetPlan::Parts(_))) {
         cfg.flt_caller.retain(|x| *x >= 8);
     }
-    let leaf = f.blocks.iter().all(|b| !b.insts.iter().any(|i| matches!(i, Inst::Call(..))));
+    let leaf = cur.blocks.iter().all(|b| !b.insts.iter().any(|i| matches!(i, Inst::Call(..))));
     // likewise x0 / x1 (integer results: the return's moves place them) and x8 (the large-copy and
     // atomic loops' scratch) in a function that calls nothing: small leaf fns kept values in
     // callee-saved registers and saved / restored them on every return path
     if leaf {
         cfg.int_caller.extend_from_slice(&[0, 1]);
-        let x8_free = f.blocks.iter().all(|b| {
+        let x8_free = cur.blocks.iter().all(|b| {
             !b.insts.iter().any(|i| matches!(i, Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..)) || matches!(i, Inst::Copy(_, _, n) if *n > 256))
         });
         if x8_free {
             cfg.int_caller.push(X8);
         }
     }
-    let (split, mut al0) = regalloc::allocate_split(options, f, &cfg, env.opt_regs || f.full, freq);
-    let f = split.as_ref().unwrap_or(f);
-    if split.is_some() {
-        f.verify_after("split_loops")?;
+    let (split, mut al0, _) = regalloc::allocate_split(options, &cur, &cfg, thorough, freq);
+    if let Some(g) = split {
+        cur = std::borrow::Cow::Owned(g);
+        cur.verify_after("split_loops")?;
     }
+    let f = &*cur;
     crate::remark::note_spills(f, &al0);
     crate::stats::pass_time(11, t_ra);
     drop(_cost_ra);
     let alloc_sig = regalloc::alloc_sig(&al0);
     regalloc::trace_alloc(f, &al0);
-    // the allocation checker (MAKEPAD_RUN_OPT=+checkra; gates, fuzzer): a finding fails the compile
+    // the allocation checker (RELAX_OPT=+checkra; gates, fuzzer): a finding fails the compile
     if regalloc::check_on(options) {
         regalloc::check_or_fail(options, f, &cfg, &al0, env.opt_regs || f.full)?;
     }
@@ -5451,9 +6251,15 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     let _cost_emit = crate::probe::phase(10);
     let t_emit = crate::stats::pass_clock();
     let mut g = Gen {
-        a: Asm { w: Vec::with_capacity(128) },
+        a: Asm { w: Vec::with_capacity(128), flags: None },
         test_fuse: None,
         sel_chain: None,
+        ovf_op: None,
+        ovf_form: false,
+        carry_flags: None,
+        sign_above: Vec::new(),
+        low_vregs: !crate::stats::opt_off(options, "-lowvregs"),
+        ovf_flags: None,
         zero_ins: None,
         fnmul_ins: None,
         zero_vec: Vec::new(),
@@ -5474,7 +6280,6 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         zero_above: Vec::new(),
         switch_in_range: Vec::new(),
         copy_reg: std::collections::HashMap::new(),
-        evict_at: regalloc::evict_ops(&al),
         win_start: {
             let mut ws: std::collections::HashMap<u32, Vec<(u32, u8)>> = std::collections::HashMap::new();
             for &(v, a, _, r) in &al.windows {
@@ -5488,6 +6293,8 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         tail: Vec::new(),
         saved: 0,
         slot_off: Vec::new(),
+        slot_cell: Vec::new(),
+        realign: Vec::new(),
         slot_pos: Vec::new(),
         block_pos: Vec::new(),
         next_block: Vec::new(),
@@ -5501,9 +6308,16 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         asm_veneers: Vec::new(),
         sym_class: env.sym_class,
         near: env.near,
+        bypass: env.slots.wrapped() && f.blocks.first().is_some_and(|b| b.count > 0.0) && !crate::stats::opt_off(options, "-bypass"),
+        bypass_here: false,
         dom_slot: -1,
         dom_read: Vec::new(),
+        dom_reg: None,
+        frameless: false,
+        cold_tls: false,
+        tls_cold: Vec::new(),
         relocs: Vec::new(),
+        part_calls: Vec::new(),
         text_words: 0,
         pc_map: Vec::new(),
         cur_pos: 0,
@@ -5519,10 +6333,15 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         long,
         tbz: tbz && !long,
     };
-    g.zero_above = crate::passes::zero_above(options, g.f, &g.low_only);
-    (g.zero_vec, g.f32_load) = zero_vectors(g.f);
-    g.zero_val = zero_values(g.f, &g.zero_vec);
-    g.zero_cmp = zero_compare_consts(g.f);
+    // the per-value zero analyses, each only where the function holds what it looks for (most
+    // hold none, and a table of falses says that)
+    let seek = zero_sources(g.f);
+    let nv = g.f.vregs.len();
+    g.zero_above = if seek.casts { crate::passes::zero_above(options, g.f, &g.low_only) } else { vec![0; nv] };
+    g.sign_above = if seek.casts { regalloc::sign_above(options, g.f, &g.low_only) } else { vec![0; nv] };
+    (g.zero_vec, g.f32_load) = if seek.vectors { zero_vectors(g.f) } else { (vec![false; nv], vec![false; nv]) };
+    g.zero_val = if seek.vectors || seek.constants { zero_values(g.f, &g.zero_vec) } else { vec![false; nv] };
+    g.zero_cmp = if seek.float_constants { zero_compare_consts(g.f) } else { vec![false; nv] };
     if env.opt_regs || g.f.full {
         g.copy_reg = regalloc::copy_reuse(options, g.f, &g.al);
     }
@@ -5562,11 +6381,12 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     crate::probe::code(code.len());
     // where the named locals are at each call (makepad inspect `locals`; side metadata)
     let mut pc_map = std::mem::take(&mut g.pc_map);
-    if !g.f.naked && !g.f.dbg.is_empty() {
-        let (saved, fsz, slot_off) = (g.saved, g.frame, &g.slot_off);
+    if !g.f.naked && !g.frameless && !g.f.dbg.is_empty() {
+        let (saved, fsz, slot_off, slot_cell) = (g.saved, g.frame, &g.slot_off, &g.slot_cell);
         // sp = fp - frame in the body
         let spill = |o: i32| -(saved as i32 + o);
-        let slot = |s: u32| (slot_off[s as usize] - fsz) as i32;
+        // (an over-aligned slot is where its cell points: no fixed home)
+        let slot = |s: u32| (slot_cell[s as usize] < 0).then(|| (slot_off[s as usize] - fsz) as i32);
         let fr = crate::dbgloc::Frame { callee_int: &cfg.int_callee, callee_flt: &cfg.flt_callee, arg_regs: &[0, 1, 2, 3, 4, 5, 6, 7], captured: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], call_writes: &[S0, S1, IP0, IP1], spill_fp: &spill, slot_fp: &slot };
         let vars = crate::dbgloc::build(g.f, &g.al, &fr, &g.var_calls);
         let e = crate::dbgloc::pc_entries(&vars, g.f.file);
@@ -5575,7 +6395,7 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
     } else {
         crate::dbgloc::note_stats(&pc_map, &[], 0);
     }
-    return Ok(Compiled { code, pc_map, frame_size: frame, text_len, alloc_sig, relocs: g.relocs, rir_emitted: if g.rir_map_on { emitted_dump(g.f) } else { String::new() }, rir_map: g.rir_map });
+    return Ok(Compiled { code, pc_map, frame_size: frame, text_len, alloc_sig, relocs: g.relocs, part_calls: g.part_calls, rir_emitted: if g.rir_map_on { emitted_dump(g.f) } else { String::new() }, rir_map: g.rir_map });
     }
 }
 
@@ -5588,14 +6408,17 @@ thread_local! {
 
 // ------------------------------------------------------------ runtime glue
 
+/// `lazy_entry`'s frame below its frame record at its host call (fp - sp there: x0-x7, d0-d7, x8)
+pub const LAZY_ENTRY_FRAME: u32 = 144;
+
 /// The lazy-compile entry shared by all stubs: saves the argument registers, calls
 /// `compile_fn(slot) -> code address`, restores them and jumps to the code.
 /// On entry x16 holds the slot index.
 pub fn lazy_entry(host_compile: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::new() };
+    let mut a = Asm { w: Vec::new(), flags: None };
     a.stp_pre(FP, LR, SP, -16);
     a.mov_sp(FP, SP);
-    a.sub_imm(SP, SP, 144);
+    a.sub_imm(SP, SP, LAZY_ENTRY_FRAME);
     for k in 0..4u8 {
         a.stp(false, 2 * k, 2 * k + 1, SP, 16 * k as i32);
         a.stp(true, 2 * k, 2 * k + 1, SP, 64 + 16 * k as i32);
@@ -5621,7 +6444,7 @@ pub fn lazy_entry(host_compile: u64) -> Vec<u8> {
 /// head (`thunk_head`) is `b` straight to the slot's code, or, when that is out of reach or not
 /// known, `b +4`: `ldr x16, =table_word; ldr x16, [x16]; br x16`. Built with the head to `+4`.
 pub fn thunk(slot_addr: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::with_capacity(THUNK_SIZE / 4) };
+    let mut a = Asm { w: Vec::with_capacity(THUNK_SIZE / 4), flags: None };
     a.e(THUNK_HEAD_TABLE);
     // ldr x16, [pc + 12] (the literal at +16)
     a.e(0x5800_0000 | 3 << 5 | IP0 as u32);
@@ -5632,6 +6455,43 @@ pub fn thunk(slot_addr: u64) -> Vec<u8> {
     while a.w.len() * 4 < THUNK_SIZE {
         a.udf();
     }
+    words_to_bytes(&a.w)
+}
+
+/// Loader-only entry mark, followed by a jump through the replaceable body word. Only the
+/// veneer scratch registers x16/x17 change; the slow TLS allocation preserves the arguments.
+pub fn entry_thunk(id: u32, tls: u32, key: u64, slow: u64, body: u64) -> Vec<u8> {
+    let mut a = Asm { w: Vec::new(), flags: None };
+    a.e(MRS_SLOT_BASE | IP0 as u32);
+    a.e(AND_SLOT_BASE);
+    let none = if TLS_TWO_LOAD {
+        a.mov_imm(IP1, key as i64);
+        Some(tls_two_loads(&mut a))
+    } else {
+        a.mov_imm(IP1, (key * 8) as i64);
+        a.e(0xF860_6800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+        None
+    };
+    let ready = a.cbnz(IP0);
+    if let Some(none) = none {
+        let slow = a.pos();
+        a.patch(none, slow);
+    }
+    a.stp_pre(FP, LR, SP, -16);
+    a.mov_imm64_fixed(IP1, slow);
+    a.blr(IP1);
+    a.ldp_post(FP, LR, SP, 16);
+    let at = a.pos();
+    a.patch(ready, at);
+    a.ldst(LDRX, 8, IP0, IP0, tls as i64);
+    a.add_any(IP0, IP0, ((id >> 16) * 8) as i64);
+    a.e(0xC8DF_FC00 | (IP0 as u32) << 5 | IP0 as u32); // ldar x16, [x16]
+    a.add_any(IP0, IP0, (id & 65535) as i64);
+    a.mov_imm(IP1, 1);
+    a.e(0x3900_0000 | (IP0 as u32) << 5 | IP1 as u32); // strb w17, [x16]
+    a.mov_imm64_fixed(IP0, body);
+    a.ldst(LDRX, 8, IP0, IP0, 0);
+    a.br(IP0);
     words_to_bytes(&a.w)
 }
 
@@ -5652,7 +6512,7 @@ pub fn thunk_head(at: u64, target: u64) -> u32 {
 /// A veneer: `ldr x16, [pc + 8]; br x16; .quad target` (16 bytes; a near branch to a far
 /// target, x16 only, as the AAPCS allows a veneer).
 pub fn veneer(target: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::with_capacity(4) };
+    let mut a = Asm { w: Vec::with_capacity(4), flags: None };
     a.e(0x5800_0000 | 2 << 5 | IP0 as u32);
     a.br(IP0);
     a.e(target as u32);
@@ -5669,7 +6529,7 @@ pub const COUNT_STUB_SIZE: usize = 80;
 /// continue at), else to the code: `b` when in reach, else through x16. Argument registers, sp and
 /// lr are untouched; only x16/x17 (the AAPCS veneer registers) are used.
 pub fn count_stub(at: u64, counter: u64, slot: u32, code: u64, hot: u64, weight: u32) -> Vec<u8> {
-    let mut a = Asm { w: Vec::with_capacity(COUNT_STUB_SIZE / 4) };
+    let mut a = Asm { w: Vec::with_capacity(COUNT_STUB_SIZE / 4), flags: None };
     a.mov_imm64_fixed(IP0, counter);
     a.ldst(LDRX, 8, IP1, IP0, 0);
     // subs x17, x17, #weight
@@ -5697,7 +6557,7 @@ pub fn count_stub(at: u64, counter: u64, slot: u32, code: u64, hot: u64, weight:
 
 /// Per-slot stub: `mov x16, slot; b lazy_entry` (absolute via x17).
 pub fn stub(slot: u32, lazy: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::with_capacity(12) };
+    let mut a = Asm { w: Vec::with_capacity(12), flags: None };
     a.e(0xD280_0000 | (slot & 0xffff) << 5 | IP0 as u32);
     a.e(0xF2A0_0000 | (slot >> 16) << 5 | IP0 as u32);
     a.mov_imm64_fixed(IP1, lazy);
@@ -5705,15 +6565,18 @@ pub fn stub(slot: u32, lazy: u64) -> Vec<u8> {
     words_to_bytes(&a.w)
 }
 
+/// `enter`'s frame below its frame record at its call of fn (fp - sp there: x19-x28, d8-d15)
+pub const ENTER_FRAME: u32 = 160;
+
 /// enter(fn, arg, ctx): saves the callee-saved registers and sp into *ctx, calls fn(arg).
 /// Returns 0 normally. `leave(ctx, code)` (at the returned offset) restores them and
 /// returns `code` from enter (used by panics, faults and hangs to get back to the host).
 pub fn enter_leave() -> (Vec<u8>, usize) {
-    let mut a = Asm { w: Vec::new() };
+    let mut a = Asm { w: Vec::new(), flags: None };
     // enter: x0 = fn, x1 = arg, x2 = ctx
     a.stp_pre(FP, LR, SP, -16);
     a.mov_sp(FP, SP);
-    a.sub_imm(SP, SP, 160);
+    a.sub_imm(SP, SP, ENTER_FRAME);
     for k in 0..5u8 {
         a.stp(false, 19 + 2 * k, 20 + 2 * k, SP, 16 * k as i32);
     }
@@ -5734,7 +6597,7 @@ pub fn enter_leave() -> (Vec<u8>, usize) {
     for k in 0..4u8 {
         a.ldp(true, 8 + 2 * k, 9 + 2 * k, SP, 80 + 16 * k as i32);
     }
-    a.add_imm(SP, SP, 160);
+    a.add_imm(SP, SP, ENTER_FRAME);
     a.ldp_post(FP, LR, SP, 16);
     a.ret();
     // leave(ctx = x0, code = x1)
@@ -5772,7 +6635,7 @@ fn store_reg_block(a: &mut Asm) {
 /// d8..d15, x0..x15] (36 words) -- passes its address as argument 6 (x6), then tail-jumps to
 /// `target`, which never returns. The unwinder starts its frame walk from the block.
 pub fn panic_tramp(target: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::new() };
+    let mut a = Asm { w: Vec::new(), flags: None };
     store_reg_block(&mut a);
     a.mov_sp(6, SP);
     a.mov_imm(7, 0);
@@ -5781,12 +6644,15 @@ pub fn panic_tramp(target: u64) -> Vec<u8> {
     words_to_bytes(&a.w)
 }
 
+/// `regs_call_tramp`'s frame below its frame record at its call: none (the record is at sp)
+pub const REGS_CALL_FRAME: u32 = 0;
+
 /// JIT trampoline in front of a host function that returns (makepad inspect's breakpoint):
 /// stores the register block as `panic_tramp` does, makes it the frame record (x29 = its
 /// address: [fp, return address] lead it, so frame walks go on into the JIT caller), passes its
 /// address as argument 6 (x6, x7 = 0), calls `target` and returns to the JIT caller.
 pub fn regs_call_tramp(target: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::new() };
+    let mut a = Asm { w: Vec::new(), flags: None };
     store_reg_block(&mut a);
     a.mov_sp(FP, SP);
     a.mov_sp(6, SP);
@@ -5802,7 +6668,7 @@ pub fn regs_call_tramp(target: u64) -> Vec<u8> {
 /// land(regs, fp, sp, pc): continues at `pc` (a landing stub) with x19..x28 and d8..d15
 /// from the register block `regs` (panic_tramp's layout), x29 = fp and sp = sp. Never returns.
 pub fn land() -> Vec<u8> {
-    let mut a = Asm { w: Vec::new() };
+    let mut a = Asm { w: Vec::new(), flags: None };
     for k in 0..5u8 {
         a.ldp(false, 19 + 2 * k, 20 + 2 * k, 0, 16 + 16 * k as i32);
     }
@@ -5818,7 +6684,7 @@ pub fn land() -> Vec<u8> {
 /// `br target` through x16 (the AAPCS intra-procedure-call register a veneer may use):
 /// every argument register, sp and lr arrive at `target` unchanged.
 pub fn jump_to(target: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::new() };
+    let mut a = Asm { w: Vec::new(), flags: None };
     a.mov_imm64_fixed(IP0, target);
     a.br(IP0);
     words_to_bytes(&a.w)
@@ -5826,38 +6692,52 @@ pub fn jump_to(target: u64) -> Vec<u8> {
 
 /// `x0 = arg; br target` (tail jump keeping lr: the caller's frame stays the JIT one).
 pub fn jump_with_arg0(arg: u64, target: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::new() };
+    let mut a = Asm { w: Vec::new(), flags: None };
     a.mov_imm64_fixed(0, arg);
     a.mov_imm64_fixed(IP0, target);
     a.br(IP0);
     words_to_bytes(&a.w)
 }
 
+/// `tls_slow`'s frame below its frame record at its host call (fp - sp there: x0-x15, q0-q31)
+pub const TLS_SLOW_FRAME: u32 = 640;
+
 /// This thread's thread-local block in x16, preserving every other register JIT code may hold
-/// (x0-x15, d0-d7, d16-d29): the fast path `tls_addr` inlines (slot `key` of the thread's slot
-/// array), and when the slot is still null `host() -> block`. `tls_addr` calls it after its own
-/// fast path found null; a prologue that needs the domain base calls it directly.
+/// (x0-x15, q0-q31): the fast path `tls_addr` inlines (slot `key` of the thread's slot
+/// array, or under Relax on Android the word `TLS_TWO_LOAD` reads), and when the slot is still
+/// null `host() -> block`. `tls_addr` calls it after its own fast path found null; a prologue
+/// that needs the domain base calls it directly.
 pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
-    let mut a = Asm { w: Vec::new() };
-    // mrs x16, <slot base>; and x16, x16, #~7; mov x17, #key*8; ldr x16, [x16, x17]
+    let mut a = Asm { w: Vec::new(), flags: None };
+    // mrs x16, <slot base>; and x16, x16, #~7
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(0x9243_F000 | (IP0 as u32) << 5 | IP0 as u32);
-    a.mov_imm(IP1, (key * 8) as i64);
-    a.e(0xF860_6800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
-    // cbz x16, +2 (past the ret): the block exists, return it
-    a.e(0xB400_0000 | 2 << 5 | IP0 as u32);
-    a.ret();
+    a.e(AND_SLOT_BASE);
+    if TLS_TWO_LOAD {
+        // mov x17, #key; the two loads; cbz x16, slow; ret
+        a.mov_imm(IP1, key as i64);
+        let none = tls_two_loads(&mut a);
+        let unset = a.cbz(IP0);
+        a.ret();
+        let slow = a.pos();
+        a.patch(none, slow);
+        a.patch(unset, slow);
+    } else {
+        // mov x17, #key*8; ldr x16, [x16, x17]
+        a.mov_imm(IP1, (key * 8) as i64);
+        a.e(0xF860_6800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+        // cbz x16, +2 (past the ret): the block exists, return it
+        a.e(0xB400_0000 | 2 << 5 | IP0 as u32);
+        a.ret();
+    }
     a.stp_pre(FP, LR, SP, -16);
     a.mov_sp(FP, SP);
-    a.sub_imm(SP, SP, 320);
+    a.sub_imm(SP, SP, TLS_SLOW_FRAME);
     for k in 0..8u8 {
         a.stp(false, 2 * k, 2 * k + 1, SP, 16 * k as i32);
     }
-    for k in 0..4u8 {
-        a.stp(true, 2 * k, 2 * k + 1, SP, 128 + 16 * k as i32);
-    }
-    for k in 0..7u8 {
-        a.stp(true, 16 + 2 * k, 17 + 2 * k, SP, 192 + 16 * k as i32);
+    // Full vector arguments survive the first entry mark and its host allocation.
+    for k in 0..32u8 {
+        a.ldst(0x3D80_0000, 16, k, SP, 128 + 16 * k as i64); // str qK
     }
     a.mov_imm64_fixed(IP1, host);
     a.blr(IP1);
@@ -5865,11 +6745,8 @@ pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
     for k in 0..8u8 {
         a.ldp(false, 2 * k, 2 * k + 1, SP, 16 * k as i32);
     }
-    for k in 0..4u8 {
-        a.ldp(true, 2 * k, 2 * k + 1, SP, 128 + 16 * k as i32);
-    }
-    for k in 0..7u8 {
-        a.ldp(true, 16 + 2 * k, 17 + 2 * k, SP, 192 + 16 * k as i32);
+    for k in 0..32u8 {
+        a.ldst(0x3DC0_0000, 16, k, SP, 128 + 16 * k as i64); // ldr qK
     }
     a.mov_sp(SP, FP);
     a.ldp_post(FP, LR, SP, 16);
@@ -5880,17 +6757,60 @@ pub fn tls_slow(host: u64, key: u64) -> Vec<u8> {
 /// `mrs xN, <register holding the thread's slot array>` (N or-ed in). macOS: tpidrro_el0 (the
 /// pthread TSD base; its low 3 bits carry the cpu number, masked off after). Android: tpidr_el0,
 /// bionic's thread pointer = its TLS slot array (bionic libc/platform/bionic/tls_defines.h).
+/// `and x16, x16, #~7` (mask 0xffff_ffff_ffff_fff8): the slot array's base without the low 3
+/// bits, which carry the cpu number in macOS's tpidrro_el0 (a no-op on Android, whose tpidr_el0
+/// is the slot array itself).
+const AND_SLOT_BASE: u32 = 0x927D_F000 | (IP0 as u32) << 5 | IP0 as u32;
+
 #[cfg(not(target_os = "android"))]
 const MRS_SLOT_BASE: u32 = 0xD53B_D060;
 #[cfg(target_os = "android")]
 const MRS_SLOT_BASE: u32 = 0xD53B_D040;
 
+/// Under Relax on Android a runtime's block pointer is a word of the outermost runtime's block,
+/// which that runtime keeps in bionic's TLS_SLOT_APP: the key holds the slot's byte offset from
+/// tpidr_el0 in its high half and the word's offset in that block in its low half (os/tls.rs
+/// android `cell_key`), as `x64::TLS_TWO_LOAD`.
+pub const TLS_TWO_LOAD: bool = cfg!(target_os = "android") && cfg!(relax);
+
+/// With x16 = the thread's slot array and x17 = a two-load key (`TLS_TWO_LOAD`): x16 = the
+/// outermost runtime's block, then this runtime's word in it. Returns the `cbz` taken when the
+/// thread has no outermost block yet, for the caller to patch to its slow path.
+fn tls_two_loads(a: &mut Asm) -> usize {
+    // add x16, x16, x17, lsr #32; ldr x16, [x16]
+    a.e(0x8B40_8000 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+    a.e(0xF940_0000 | (IP0 as u32) << 5 | IP0 as u32);
+    let none = a.cbz(IP0);
+    // ldr x16, [x16, w17, uxtw]
+    a.e(0xF860_4800 | (IP1 as u32) << 16 | (IP0 as u32) << 5 | IP0 as u32);
+    none
+}
+
 pub fn tsd_reader() -> Vec<u8> {
-    let mut a = Asm { w: Vec::new() };
+    let mut a = Asm { w: Vec::new(), flags: None };
     a.e(MRS_SLOT_BASE | IP0 as u32);
-    a.e(0x9243_F000 | (IP0 as u32) << 5 | IP0 as u32);
+    a.e(AND_SLOT_BASE);
     // ldr x0, [x16, x0, lsl #3]
     a.e(0xF860_7800 | (IP0 as u32) << 5);
+    a.ret();
+    words_to_bytes(&a.w)
+}
+
+/// `tls_read(key) -> u64` (key in x0): the word the two-load fetch (`TLS_TWO_LOAD`) reads for
+/// `key`, 0 when the slot word is null. A runtime checks its key with it.
+pub fn tls2_reader() -> Vec<u8> {
+    let mut a = Asm { w: Vec::new(), flags: None };
+    a.e(MRS_SLOT_BASE | IP0 as u32);
+    a.e(AND_SLOT_BASE);
+    // add x16, x16, x0, lsr #32; ldr x16, [x16]; cbz x16, +3
+    a.e(0x8B40_8000 | (IP0 as u32) << 5 | IP0 as u32);
+    a.e(0xF940_0000 | (IP0 as u32) << 5 | IP0 as u32);
+    a.e(0xB400_0000 | 3 << 5 | IP0 as u32);
+    // ldr x0, [x16, w0, uxtw]; ret
+    a.e(0xF860_4800 | (IP0 as u32) << 5);
+    a.ret();
+    // movz x0, #0; ret
+    a.e(0xD280_0000);
     a.ret();
     words_to_bytes(&a.w)
 }
@@ -5898,6 +6818,210 @@ pub fn tsd_reader() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A domain-static leaf has no frame, keeps the base in a register, builds the offsets in
+    /// x17 and calls `tls_slow` from a stub after the body. Run on a thread with no block yet (a
+    /// TSD slot of the test's own), the stub's call keeps the arguments and lr. With
+    /// RELAX_OPT=-frameless the same code runs in a frame; eight arguments leave no register
+    /// free for the base (their homes take x9..x13 and x2..x4), which then has its frame word.
+    #[test]
+    fn domain_leaf_is_frameless_and_survives_its_cold_tls_read() {
+        let classes = [SymClass::Domain as u8; 2];
+        let values = [16u64, 40];
+        for (args, off, frameless) in [(6, false, true), (6, true, false), (8, false, false)] {
+            let case = format!("{args} arguments, -frameless {off}");
+            let mut options = relax_session::Options::default();
+            if off {
+                options.opt.push("-frameless".into());
+            }
+            let env = Env { syms: values.as_ptr() as u64, sym_class: classes.as_ptr() as u64, ..Env::standalone(true) };
+            let body = compile(&options, &crate::rir::domain_leaf(args), &env).unwrap();
+            let first = u32::from_le_bytes(body.code[..4].try_into().unwrap());
+            // stp x29, x30, [sp, #-16]!
+            assert_eq!(first == 0xA9BF_7BFD, !frameless, "prologue ({case}): {first:08x}");
+            assert_eq!(body.frame_size == 0, args == 6, "the base takes a frame word only without a free register ({case})");
+            let of = |kind: RelocKind| body.relocs.iter().filter(|r| r.kind == kind).map(|r| r.target).collect::<Vec<_>>();
+            let immediates = of(RelocKind::A64MovzMovk);
+            assert!(immediates.contains(&Reloc::Sym(Sym::new(0))) && immediates.contains(&Reloc::Sym(Sym::new(1))), "offsets in movz / movk ({case}): {immediates:?}");
+            assert_eq!(immediates.contains(&Reloc::TlsKey), !TLS_TWO_LOAD, "the TLS key in movz / movk ({case})");
+            assert!(of(RelocKind::Pool64).contains(&Reloc::Sym(Sym::new(1).plus(-8))), "an address before its symbol keeps the pool word ({case})");
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            run_domain_leaf(args, body, env);
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn run_domain_leaf(args: usize, body: Compiled, mut env: Env) {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        static BLOCK: AtomicU64 = AtomicU64::new(0);
+        static KEY: AtomicU64 = AtomicU64::new(0);
+        static COLD: AtomicU64 = AtomicU64::new(0);
+        extern "C" {
+            fn pthread_key_create(key: *mut u64, dtor: usize) -> i32;
+            fn pthread_key_delete(key: u64) -> i32;
+            fn pthread_setspecific(key: u64, value: u64) -> i32;
+        }
+        extern "C" fn block() -> u64 {
+            COLD.fetch_add(1, SeqCst);
+            let b = BLOCK.load(SeqCst);
+            unsafe { pthread_setspecific(KEY.load(SeqCst), b) };
+            b
+        }
+        let mut key = 0;
+        assert_eq!(unsafe { pthread_key_create(&mut key, 0) }, 0);
+        KEY.store(key, SeqCst);
+        COLD.store(0, SeqCst);
+        // the domain block: s0 at byte 16, s1 - 8 at 32, s1 at 40; the thread's block names it
+        let mut statics = [0u64, 0, 1000, 0, 20000, 0];
+        let thread_block = [statics.as_mut_ptr() as u64];
+        BLOCK.store(thread_block.as_ptr() as u64, SeqCst);
+        let slow = crate::exec::Code::new(&tls_slow(block as extern "C" fn() -> u64 as usize as u64, key)).unwrap();
+        env.tls_key = key;
+        env.tls_slow = slow.ptr() as u64;
+        let mut code = body.code;
+        crate::rir::link(&mut code, 0, &body.relocs, &|r| env.reloc_value(r)).unwrap();
+        let code = crate::exec::Code::new(&code).unwrap();
+        // (a six-argument body ignores the last two registers)
+        type Leaf = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+        let run: Leaf = unsafe { std::mem::transmute(code.ptr()) };
+        let got = std::thread::scope(|s| s.spawn(|| [run(1, 2, 3, 4, 5, 6, 7, 8), run(8, 7, 6, 5, 4, 3, 2, 1)]).join().unwrap());
+        // the sum of k p(k-1) over the arguments, then both statics
+        let want = |p: [u64; 8]| (0..args).map(|k| (k as u64 + 1) * p[k]).sum::<u64>() + 21000;
+        let want = [want([1, 2, 3, 4, 5, 6, 7, 8]), want([8, 7, 6, 5, 4, 3, 2, 1])];
+        assert_eq!(got, want, "arguments and statics across the cold read ({args} arguments)");
+        assert_eq!(statics[5], want[1], "the store through the base ({args} arguments)");
+        assert_eq!(COLD.load(SeqCst), 1, "the stub runs once per thread ({args} arguments)");
+        unsafe { pthread_key_delete(key) };
+    }
+
+    /// A constant rotate keeps its count as an immediate (`extr`, no `neg` / `rorv`), and one
+    /// feeding only an `and` / `orr` / `eor` is that instruction's rotated operand; variable counts
+    /// stay `rorv`. Every width computes passes::rotl.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn constant_rotates_are_immediates_and_fuse_into_logical_operands() {
+        let values = [0u64, 1, 0x80, 0x8000_0001, 0x0123_4567_89ab_cdef, u64::MAX, 0xf000_0000_0000_000f];
+        for bits in [8u8, 16, 32, 64] {
+            let it = IntTy { bits, signed: false };
+            let canon = |v: u64| if bits == 64 { v } else { v & ((1 << bits) - 1) };
+            for k in [0i64, 1, 5, 13, 16, bits as i64 - 1, bits as i64, bits as i64 + 3] {
+                // the rotate alone, then into each logical operation on either side, then by a register
+                for form in 0..8 {
+                    let op = [IOp::And, IOp::Or, IOp::Xor][form % 3];
+                    let mut f = Func::new("rotate".into(), 0);
+                    let (a, b, r) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+                    f.params = vec![a, b];
+                    f.rets.push(Cls::I);
+                    f.block();
+                    let t = f.vreg(Cls::I);
+                    f.blocks[0].insts = match form {
+                        6 => vec![Inst::IBinI(IOp::Rotl, it, r, a, k)],
+                        7 => vec![Inst::Iconst(t, k), Inst::IBin(IOp::Rotl, it, r, a, t)],
+                        _ => vec![Inst::IBinI(IOp::Rotl, it, t, a, k), if form < 3 { Inst::IBin(op, it, r, b, t) } else { Inst::IBin(op, it, r, t, b) }],
+                    };
+                    f.blocks[0].pos = vec![0; f.blocks[0].insts.len()];
+                    f.blocks[0].term = Term::Ret(vec![r]);
+                    f.verify().unwrap();
+                    let mut options = relax_session::Options::default();
+                    options.opt.push("+checkra".into());
+                    let body = compile(&options, &f, &Env::standalone(true)).unwrap();
+                    let m: Vec<(String, String)> = crate::asm::dis_arm64::decode(&body.code[..body.text_len as usize], 0).into_iter().map(|i| (i.mnem, i.ops)).collect();
+                    let has = |what: &str| m.iter().any(|i| i.0 == what);
+                    assert!(!has("neg") && !has("rorv") && (form == 7 || !m.iter().any(|i| i.0 == "ror" && !i.1.contains('#'))), "no variable rotate for a constant count (u{bits} by {k}, form {form}): {m:?}");
+                    let fused = form < 6 && bits >= 32 && k % bits as i64 != 0;
+                    let rotated_operand = m.iter().any(|i| matches!(i.0.as_str(), "and" | "orr" | "eor") && i.1.contains("ror #"));
+                    assert_eq!(rotated_operand, fused, "rotated operand (u{bits} by {k}, form {form}): {m:?}");
+                    let code = crate::exec::Code::new(&body.code).unwrap();
+                    // SAFETY: the body takes two integers and returns one.
+                    let run: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+                    for x in values {
+                        for y in [0u64, 0xff00_ff00_1234_5678, u64::MAX] {
+                            let (x, y) = (canon(x), canon(y));
+                            let rotated = crate::passes::rotl(bits, x, k as u64);
+                            let want = match (form, op) {
+                                (6 | 7, _) => rotated,
+                                (_, IOp::And) => y & rotated,
+                                (_, IOp::Or) => y | rotated,
+                                _ => y ^ rotated,
+                            };
+                            assert_eq!(canon(run(x, y)), want, "u{bits} {x:#x} rotl {k} {op:?} {y:#x}, form {form}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn large_offset_indexed_byte_load_and_store() {
+        const OFFSET: i32 = 1 << 25;
+        let mut f = Func::new("indexed_bytes".into(), 0);
+        let (src, dst, index, byte) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+        // Independent bases keep both indexed accesses through instruction selection.
+        f.params.extend([src, dst, index]);
+        f.rets.push(Cls::I);
+        f.block();
+        let mem = Mem::Int(1, false);
+        f.blocks[0].insts = vec![Inst::LoadX(mem, byte, src, index, 1, OFFSET),
+            Inst::StoreX(mem, dst, index, 1, OFFSET, byte)];
+        f.blocks[0].pos = vec![0; 2];
+        f.blocks[0].term = Term::Ret(vec![byte]);
+        let compiled = compile(&Default::default(), &f, &Env::standalone(true)).unwrap();
+        assert!(compiled.relocs.is_empty());
+
+        // Run the emitted address calculations in a six-byte logical memory.
+        // Translate each byte access just before it executes. An out-of-range
+        // result selects guard byte zero and gives an ordinary assertion failure.
+        let mut bytes = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let mut guarded = Asm { w: Vec::new(), flags: None };
+        let mut accesses = Vec::new();
+        for instruction in compiled.code[..compiled.text_len as usize].chunks_exact(4) {
+            let w = u32::from_le_bytes(instruction.try_into().unwrap());
+            let op = w & 0xffff_fc00;
+            if matches!(op, LDRB | STRB) {
+                let base_reg = ((w >> 5) & 31) as u8;
+                assert_ne!(base_reg, IP0);
+                assert_ne!((w & 31) as u8, IP0);
+                guarded.mov_imm(IP0, bytes.len() as i64);
+                guarded.cmp(base_reg, IP0);
+                guarded.csel(IP1, base_reg, ZR, LO);
+                guarded.mov_imm(IP0, bytes.as_mut_ptr() as i64);
+                guarded.rrr(0x8B00_0000, IP1, IP0, IP1);
+                guarded.e(op | (u32::from(IP1) << 5) | (w & 31));
+                accesses.push(op);
+            } else {
+                guarded.e(w);
+            }
+        }
+        assert_eq!(accesses, [LDRB, STRB], "byte access encodings in {:08x?}", guarded.w);
+        let code = crate::exec::Code::new(&words_to_bytes(&guarded.w)).unwrap();
+        // SAFETY: both byte operations address the live buffer through the translation above.
+        let run: extern "C" fn(i64, i64, u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+        let base = -i64::from(OFFSET);
+        let loaded = run(base, base + 1, 2);
+        assert_eq!((loaded, bytes), (0x55, [0x11, 0x22, 0x33, 0x44, 0x55, 0x55]));
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn large_offset_add_preserves_live_scratch() {
+        for (dst, offset) in [(IP1, 1 << 30), (0, i64::MIN)] {
+            let mut a = Asm { w: Vec::new(), flags: None };
+            a.mov(IP1, 0);
+            a.mov(IP0, 1);
+            a.add_any(dst, IP1, offset);
+            a.ldst(STRX, 8, IP0, 2, 0);
+            a.mov(0, dst);
+            a.ret();
+            let code = crate::exec::Code::new(&words_to_bytes(&a.w)).unwrap();
+            // SAFETY: the stub stores x16 in the single output word and returns the sum.
+            let run: extern "C" fn(u64, u64, &mut u64) -> u64 = unsafe { std::mem::transmute(code.ptr()) };
+            let mut saved = 0;
+            let sum = run(37, 0xabcd_1234, &mut saved);
+            assert_eq!((sum, saved), (37u64.wrapping_add(offset as u64), 0xabcd_1234));
+        }
+    }
 
     /// R13: a conditional branch over more than 1 MB of code (imm19) is relaxed into an
     /// inverted short branch over a `b` instead of being truncated into other code (Amp's
@@ -5922,7 +7046,7 @@ mod tests {
         }
         f.blocks[b1 as usize].term = Term::Ret(vec![acc]);
         f.blocks[b2 as usize].term = Term::Ret(vec![p]);
-        let env = Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+        let env = Env::standalone(true);
         let r = compile(options, &f, &env).expect("relaxed");
         let w: Vec<u32> = r.code[..r.text_len as usize].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // the entry block's branch on p: cbz/cbnz skipping one word, then `b` beyond 1 MB
@@ -5965,7 +7089,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     fn single_bit_branches_use_tbz_and_fall_back_past_its_range() {
         let options = &relax_session::Options::default();
-        let env = Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+        let env = Env::standalone(true);
         for (bit, filler) in [(0u32, 0usize), (13, 0), (31, 0), (32, 0), (63, 0), (5, 12_000), (40, 12_000)] {
             let mut f = Func::new("tbz".to_string(), 0);
             let p = f.vreg(Cls::I);
@@ -6010,7 +7134,7 @@ mod tests {
     /// the compare's other select sits in the next block, after a fused `cmp; b.cond` rewrote the
     /// flags, so it must test the materialised bool again (`cmp c, #0; csel`). It used to read the
     /// branch's flags and pick the wrong side: zune-jpeg's `get_mut(..).unwrap_or(&mut tmp)`
-    /// wrote every IDCT row into `tmp` at O3, and Stage's thumbnails came out as garbage.
+    /// wrote every IDCT row into `tmp` at O3, and an app's thumbnails came out as garbage.
     #[test]
     fn a_select_after_a_fused_branch_tests_its_bool_again() {
         let options = &relax_session::Options::default();
@@ -6033,7 +7157,7 @@ mod tests {
         f.blocks[b2 as usize].insts.push(Inst::IBinI(IOp::Add, it, s2, s, 1));
         f.blocks[b2 as usize].pos.push(0);
         f.blocks[b2 as usize].term = Term::Ret(vec![s2]);
-        let env = Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+        let env = Env::standalone(true);
         let r = compile(options, &f, &env).expect("compiles");
         let w: Vec<u32> = r.code[..r.text_len as usize].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let csel = |x: u32| x & 0x7FE0_0C00 == 0x1A80_0000;
@@ -6077,7 +7201,7 @@ mod tests {
             }
             f.blocks[b1 as usize].term = Term::Ret(vec![acc]);
             f.blocks[b2 as usize].term = Term::Ret(vec![p]);
-            let env = Env { slots: SlotsPtr::NONE, tls_key: 0, tls_slow: 0, resume: 0, opt_regs: true, syms: 0, sym_class: 0, near: false };
+            let env = Env::standalone(true);
             let r = compile(options, &f, &env).expect("relaxed");
             let w: Vec<u32> = r.code[..r.text_len as usize].chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             // the first conditional branch skips one word; a `b` beyond 1 MB follows

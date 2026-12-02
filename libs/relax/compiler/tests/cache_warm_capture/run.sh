@@ -5,11 +5,11 @@
 # warm runs in HashMap probing). Prints "cache_warm_capture: ok" or "cache_warm_capture: FAILED ...".
 H=$(cd "$(dirname "$0")" && pwd)
 R=$1
-C=$(mktemp -d)
+C=$(mktemp -d "${TMPDIR:-/tmp}/tmp.XXXXXXXXXX")
 chmod 700 "$C"
 rc=()
 for k in 1 2 3; do
-  (cd "$H" && MAKEPAD_RUN_CACHE_DIR="$C/cache" MAKEPAD_RUN_STD="$H/../../std" RUSTC_BOOTSTRAP=1 "$R" run --quiet cache-warm-capture) > "$C/run$k.log" 2>&1
+  (cd "$H" && RELAX_CACHE_DIR="$C/cache" RELAX_STD="$H/../../std" RUSTC_BOOTSTRAP=1 "$R" run --quiet cache-warm-capture) > "$C/run$k.log" 2>&1
   rc+=($?)
 done
 python3 - "$C" "${rc[@]}" <<'PY'
@@ -29,4 +29,6 @@ print("cache_warm_capture: " + ("ok" if not bad else "FAILED " + "; ".join(bad))
 # the temp dir this script made (mktemp -d), nothing else
 if os.path.dirname(c) and os.path.isdir(c) and not os.path.islink(c) and os.path.basename(c).startswith("tmp."):
     shutil.rmtree(c)
+# (the verdict is the exit status too: a check reads that)
+sys.exit(1 if bad else 0)
 PY

@@ -4,7 +4,7 @@
 //! installs relax-light-http), with local reads from Cargo's git cache and Relax's stores. Nothing is
 //! checked out: the store's path table of a commit is what its files are read from (vfs.rs).
 //!
-//! Cargo offline settings and MAKEPAD_RUN_OFFLINE=1 forbid every request.
+//! Cargo offline settings and RELAX_OFFLINE=1 forbid every request.
 use super::{build_info_refs_request, build_upload_pack_request, extract_pack_from_response, Advertisement, ObjectId, ObjectKind, Request, Response};
 use crate::gitstore::{self as store, Oid};
 use std::path::Path;
@@ -17,6 +17,11 @@ pub type Http = fn(req: &Request, timeout: Duration) -> Result<Response, String>
 
 static HTTP: OnceLock<Http> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static HTTP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Installs the network access git fetches go through (once per process).
 pub fn set_http(f: Http) {
     let _ = HTTP.set(f);
@@ -27,6 +32,9 @@ fn offline() -> Result<bool, String> {
 }
 
 fn http(req: &Request, timeout: Duration) -> Result<Response, String> {
+    #[cfg(test)]
+    HTTP_CALLS.with(|calls| calls.set(calls.get() + 1));
+    check_url(&req.url).map_err(|e| format!("git HTTP request refused: {e}"))?;
     if offline()? {
         return Err("git network access is disabled (offline)".into());
     }
@@ -57,6 +65,36 @@ pub fn check_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_ssh(url: &str) -> bool {
+    url.starts_with("ssh://")
+}
+
+/// The URL forms a dependency's git source may take: what `check_url` accepts, and `ssh://` URLs,
+/// which are only ever read from Cargo's checkout or db or the Relax store (`no_ssh_fetch`).
+pub fn check_source_url(url: &str) -> Result<(), String> {
+    if check_url(url).is_ok() { return Ok(()); }
+    if let Some(rest) = url.strip_prefix("ssh://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host_port = authority.rsplit('@').next().unwrap_or_default();
+        let host = if let Some(ip) = host_port.strip_prefix('[') {
+            ip.split_once(']').map_or("", |(host, _)| host)
+        } else {
+            host_port.split(':').next().unwrap_or_default()
+        };
+        if !host.is_empty() && !host.chars().any(char::is_whitespace) { return Ok(()); }
+    }
+    Err(format!("{url}: Relax takes git dependencies from https URLs, and from ssh:// URLs that Cargo has already fetched (scp-style and file URLs are not supported)"))
+}
+
+/// Refuses to go to the network for an ssh source: Relax never connects over ssh.
+fn no_ssh_fetch(home: &Path, url: &str, what: &str) -> Result<(), String> {
+    if is_ssh(url) {
+        return Err(format!("{url}: {what} is not in Cargo's git cache ({} or {}); Relax reads ssh git sources only from what Cargo fetched and never connects over ssh: run `cargo fetch` first",
+            home.join("git/checkouts").display(), home.join("git/db").display()));
+    }
+    Ok(())
+}
+
 impl Repo {
     pub fn parse(s: &str) -> Result<Repo, String> {
         let (s, commit) = match s.rsplit_once('@') {
@@ -76,18 +114,18 @@ impl Repo {
         let name: String = last.trim_end_matches(".git").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
         if name.is_empty() { "repo".into() } else { name }
     }
-    /// The store's key of the ref (the snapshot policy keeps the two newest fetches per key).
+    /// The ref a store records its fetches under, after the URL (`stored_key`).
     pub fn ref_key(&self) -> String {
         self.reference.clone().unwrap_or_else(|| "HEAD".into())
     }
 }
 
 /// How long asking a remote which commit a ref names may take before the stores answer instead
-/// (MAKEPAD_RUN_FETCH_TIMEOUT_S overrides it).
+/// (RELAX_FETCH_TIMEOUT_S overrides it).
 const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn head_timeout() -> Duration {
-    std::env::var("MAKEPAD_RUN_FETCH_TIMEOUT_S").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(HEAD_TIMEOUT)
+    std::env::var("RELAX_FETCH_TIMEOUT_S").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(HEAD_TIMEOUT)
 }
 
 /// The remote's ref advertisement.
@@ -116,9 +154,18 @@ pub(super) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The newest kept fetch of `key` (any ref's newest when that key was never fetched).
-pub fn newest(s: &store::Store, key: &str) -> Option<Oid> {
-    s.index.refs.iter().filter(|r| r.key == key).max_by_key(|r| r.time).or_else(|| s.index.refs.iter().max_by_key(|r| r.time)).map(|r| r.commit)
+/// What a store records a fetch under: the URL it came from and its ref (`<url>#<ref>`). A
+/// store answers only for its own URL: a fetch recorded under another never serves this one.
+fn stored_key(url: &str, reference: &str) -> String {
+    format!("{}#{reference}", url.trim_end_matches('/'))
+}
+
+/// The newest kept fetch of `reference` from `url` (this URL's newest fetch of any ref when that
+/// one was never fetched; never another URL's).
+pub fn newest(s: &store::Store, url: &str, reference: &str) -> Option<Oid> {
+    let (key, from_url) = (stored_key(url, reference), stored_key(url, ""));
+    let newest_of = |keep: &dyn Fn(&store::Ref) -> bool| s.index.refs.iter().filter(|r| keep(r)).max_by_key(|r| r.time).map(|r| r.commit);
+    newest_of(&|r| r.key == key).or_else(|| newest_of(&|r| r.key.starts_with(&from_url)))
 }
 
 /// Records `commit` (its path table already in the store) under `key`, unless the ref's newest
@@ -139,7 +186,7 @@ fn record(path: &Path, existing: &store::Store, key: &str, commit: Oid) -> Resul
 pub fn fetch_repo(cache: &Path, repo: &Repo) -> Result<Oid, String> {
     let path = store::store_path(cache, &repo.url);
     let existing = store::Store::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let key = repo.ref_key();
+    let key = stored_key(&repo.url, &repo.ref_key());
     // a pinned commit already in the store, or its pack already downloaded: no remote request
     if let Some(pinned) = repo.commit.as_deref().and_then(store::from_hex) {
         if let Some(s) = &existing {
@@ -167,7 +214,7 @@ pub fn fetch_repo(cache: &Path, repo: &Repo) -> Result<Oid, String> {
         // a usable commit is kept), and the run says so
         Err(e) => {
             let s = existing.as_ref().ok_or_else(|| e.clone())?;
-            let c = newest(s, &key).ok_or(e.clone())?;
+            let c = newest(s, &repo.url, &repo.ref_key()).ok_or(e.clone())?;
             let wanted = repo.commit.as_deref().map(|w| format!(" (wanted {})", &w[..w.len().min(12)])).unwrap_or_default();
             crate::progress::note(&format!("{} unreachable ({e}): running {} from the store{wanted}", host(&repo.url), &store::hex(&c)[..12]));
             Ok(c)
@@ -234,7 +281,7 @@ fn fetch_commit(path: &Path, existing: Option<&store::Store>, url: &str, adv: &A
         }
     }
     let req = build_upload_pack_request(url, &[ObjectId(commit)], caps, &haves, &shallow, can_deepen.then_some(1)).map_err(|e| e.to_string())?;
-    eprintln!("makepad: fetching {} ({})", url, &store::hex(&commit)[..12]);
+    eprintln!("relax: fetching {} ({})", url, &store::hex(&commit)[..12]);
     let t0 = std::time::Instant::now();
     let pack = http(&req, Duration::from_secs(600)).and_then(|r| extract_pack_from_response(&r).map_err(|e| e.to_string())?.ok_or_else(|| "the server sent no pack".to_string()));
     let pack = match pack {
@@ -249,7 +296,7 @@ fn fetch_commit(path: &Path, existing: Option<&store::Store>, url: &str, adv: &A
             if tips.is_empty() || tips.iter().any(|t| t.0 == commit) {
                 return Err(format!("{url}: {first}"));
             }
-            eprintln!("makepad: {url}: {} is no branch or tag tip ({first}): fetching the history", &store::hex(&commit)[..12]);
+            eprintln!("relax: {url}: {} is no branch or tag tip ({first}): fetching the history", &store::hex(&commit)[..12]);
             // no haves: the store holds shallow commits, whose parents the service would take as had
             let req = build_upload_pack_request(url, &tips, caps, &[], &[], None).map_err(|e| e.to_string())?;
             let r = http(&req, Duration::from_secs(1800))?;
@@ -258,8 +305,8 @@ fn fetch_commit(path: &Path, existing: Option<&store::Store>, url: &str, adv: &A
     };
     let t_dl = t0.elapsed();
     let (n, t_unpack, t_store) = append_pack(path, existing, &pack, store::Ref { key: key.to_string(), commit, time: now() }, url)?;
-    if std::env::var_os("MAKEPAD_RUN_FETCH_TIMES").is_some() {
-        eprintln!("makepad: {}: download {:.2} s, unpack {:.2} s ({} objects), store {:.2} s", url, t_dl.as_secs_f64(), t_unpack, n, t_store);
+    if std::env::var_os("RELAX_FETCH_TIMES").is_some() {
+        eprintln!("relax: {}: download {:.2} s, unpack {:.2} s ({} objects), store {:.2} s", url, t_dl.as_secs_f64(), t_unpack, n, t_store);
     }
     Ok(())
 }
@@ -329,7 +376,8 @@ impl GitRef {
         }
     }
 
-    /// The store's ref key (the runner's spelling for the default branch and for refs).
+    /// The ref a store records its fetches under, after the URL (`stored_key`; the runner's
+    /// spelling for the default branch and for refs).
     fn key(&self) -> String {
         match self {
             GitRef::DefaultBranch => "HEAD".into(),
@@ -350,10 +398,10 @@ fn is_hex(s: &str) -> bool {
 /// Unlocked: the commit the remote's ref names now, fetched unless the store holds it; with the
 /// remote unreachable or offline the store's newest fetch of the ref, said so.
 pub fn fetch_source(cache: &Path, url: &str, r: &GitRef, locked: Option<Oid>, offline: bool) -> Result<Oid, String> {
-    check_url(url)?;
+    check_source_url(url)?;
     let path = store::store_path(cache, url);
     let existing = store::Store::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let key = r.key();
+    let (name, key) = (r.key(), stored_key(url, &r.key()));
     let home = super::cargo::home();
     let offline = offline || self::offline()?;
     let locked = locked.or_else(|| match r { GitRef::Rev(rev) => store::from_hex(&rev.to_ascii_lowercase()), _ => None });
@@ -368,11 +416,17 @@ pub fn fetch_source(cache: &Path, url: &str, r: &GitRef, locked: Option<Oid>, of
         }
         if super::cargo::import(&home, url, c, &path, &key)? { return Ok(c); }
         if offline { return Err(super::cargo::missing(&home, url, &store::hex(&c))); }
+        no_ssh_fetch(&home, url, &format!("commit {}", store::hex(&c)))?;
         let adv = advertisement(url).map_err(|e| format!("{url}: the locked commit {} is not in the store and the remote is unreachable: {e}", store::hex(&c)))?;
         fetch_commit(&path, existing.as_ref(), url, &adv, c, &key)?;
         return Ok(c);
     }
-    let adv = match if offline { Err(super::cargo::missing(&home, url, &key)) } else { advertisement(url) } {
+    let adv = if offline {
+        Err(super::cargo::missing(&home, url, &name))
+    } else {
+        no_ssh_fetch(&home, url, &format!("ref {name}")).and_then(|()| advertisement(url))
+    };
+    let adv = match adv {
         Ok(a) => a,
         Err(e) => {
             // a commit id (or an abbreviation of one) the store holds needs no remote; a ref is the
@@ -385,8 +439,12 @@ pub fn fetch_source(cache: &Path, url: &str, r: &GitRef, locked: Option<Oid>, of
                 }
                 _ => s.index.refs.iter().filter(|x| x.key == key).max_by_key(|x| x.time).map(|x| x.commit),
             });
-            let c = kept.ok_or_else(|| format!("{e} (and the store keeps no fetch of {key})"))?;
-            crate::progress::note(&format!("{} unreachable ({e}): {} {} from the store", host(url), url, &store::hex(&c)[..12]));
+            let c = kept.ok_or_else(|| format!("{e} (and the store keeps no fetch of {name})"))?;
+            if is_ssh(url) {
+                crate::progress::note(&format!("{url}: using {name} at {} from the store", &store::hex(&c)[..12]));
+            } else {
+                crate::progress::note(&format!("{} unreachable ({e}): {} {} from the store", host(url), url, &store::hex(&c)[..12]));
+            }
             return Ok(c);
         }
     };
@@ -453,7 +511,7 @@ fn fetch_short_rev(path: &Path, existing: Option<&store::Store>, url: &str, adv:
     if heads.is_empty() {
         return Err(format!("{url}: no branches or tags to look for rev `{rev}` in"));
     }
-    eprintln!("makepad: fetching {url} (the history, for rev {rev})");
+    eprintln!("relax: fetching {url} (the history, for rev {rev})");
     let req = build_upload_pack_request(url, &heads, &adv.capabilities, &[], &[], None).map_err(|e| e.to_string())?;
     let r = http(&req, Duration::from_secs(1800))?;
     let pack = extract_pack_from_response(&r).map_err(|e| format!("{url}: {e}"))?.ok_or_else(|| format!("{url}: the server sent no pack"))?;
@@ -466,4 +524,75 @@ fn fetch_short_rev(path: &Path, existing: Option<&store::Store>, url: &str, adv:
     };
     store::append(path, store::Append { objects: &objects, reference: store::Ref { key: key.to_string(), commit, time: now() } }, &keep_two)?;
     Ok(commit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_source_missing_from_cargo_never_reaches_the_network() {
+        let pid = std::process::id();
+        let cache = std::env::temp_dir().join(format!("relax-ssh-guard-{pid}"));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        let url = format!("ssh://git@relax.invalid/team/relax-ssh-guard-{pid}.git");
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let commit = store::from_hex(rev).unwrap();
+        let offline = offline().unwrap();
+        HTTP_CALLS.with(|calls| calls.set(0));
+        for (r, pin, name) in [(GitRef::Rev(rev.into()), Some(commit), rev), (GitRef::DefaultBranch, None, "HEAD")] {
+            let err = fetch_source(&cache, &url, &r, pin, false).expect_err("a missing ssh source should be refused");
+            assert_eq!(HTTP_CALLS.with(|calls| calls.get()), 0, "missing ssh revision {name} entered http()");
+            assert!(err.contains(&url), "ssh cache miss for {name} should name the URL: {err}");
+            if offline {
+                let missing = super::super::cargo::missing(&super::super::cargo::home(), &url, name);
+                assert!(err.contains(&missing), "offline ssh cache miss for {name} should report Cargo's cache paths: {err}");
+            } else {
+                assert!(err.contains("cargo fetch"), "ssh cache miss for {name} should suggest cargo fetch: {err}");
+            }
+        }
+        for url in ["git@relax.invalid:team/project.git", "file:///a/b", "ssh:///team/project.git", "ssh://git@:22/team/project.git"] {
+            let reason = check_source_url(url).expect_err("unsupported git source should fail URL validation");
+            let err = fetch_source(&cache, url, &GitRef::DefaultBranch, None, false).expect_err("unsupported git source should be refused");
+            assert_eq!(err, reason, "fetch_source should return the URL validation error for {url}");
+            assert_eq!(HTTP_CALLS.with(|calls| calls.get()), 0, "refused URL {url} entered http()");
+        }
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    /// A store answers only for the URL it was fetched from: its name holds the URL's whole hash
+    /// (with 8 hex digits a URL made to collide shared another's store), and a fetch another URL
+    /// recorded in it never serves this URL's --cached or offline run, neither as its ref nor as
+    /// the fallback for a ref this URL never fetched.
+    #[test]
+    fn a_store_answers_only_for_its_own_url() {
+        let dir = std::env::temp_dir().join(format!("relax-store-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ours, theirs) = ("https://example.com/org/app", "https://example.org/x/app");
+        let path = store::store_path(&dir, ours);
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), format!("git-app-{}.store", store::hex(&store::sha1(ours.as_bytes()))), "the store's name holds the URL's whole hash");
+        let obj = |kind: &str, data: &[u8]| {
+            let mut h = format!("{kind} {}\0", data.len()).into_bytes();
+            h.extend_from_slice(data);
+            store::sha1(&h)
+        };
+        let tree = obj("tree", b"");
+        let fetch = |url: &str, reference: &str, msg: &str, time: u64| {
+            let c = format!("tree {}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\n{msg}\n", store::hex(&tree)).into_bytes();
+            let oid = obj("commit", &c);
+            let objects = [(tree, store::TREE, Vec::new()), (oid, store::COMMIT, c)];
+            store::append(&path, store::Append { objects: &objects, reference: store::Ref { key: stored_key(url, reference), commit: oid, time } }, &keep_two).unwrap();
+            oid
+        };
+        let other = fetch(theirs, "HEAD", "theirs", 2);
+        let s = store::Store::open(&path).unwrap().unwrap();
+        assert_eq!(newest(&s, ours, "HEAD"), None, "another URL's fetch in this store serves this URL");
+        assert_eq!(newest(&s, theirs, "HEAD"), Some(other), "a URL's own fetch serves it");
+        let own = fetch(ours, "refs/heads/dev", "ours", 1);
+        let s = store::Store::open(&path).unwrap().unwrap();
+        assert_eq!(newest(&s, ours, "refs/heads/dev"), Some(own), "a URL's own fetch of the ref serves it");
+        assert_eq!(newest(&s, ours, "HEAD"), Some(own), "a ref never fetched takes this URL's newest fetch, never another URL's newer one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

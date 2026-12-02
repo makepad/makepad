@@ -4,8 +4,9 @@ use alloc::ffi::CString;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int, c_void, CStr};
 use core::fmt;
+use core::mem::MaybeUninit;
 
 use crate::ffi::{OsStr, OsString};
 use crate::io::{self, Read, Seek, SeekFrom, Write};
@@ -19,19 +20,54 @@ use crate::time::SystemTime;
 
 use super::vfs;
 
-/// The stat of a virtual entry (a regular file of its size, or a folder).
+/// The stat of a virtual entry (a regular file of its size and time, or a folder).
 pub(crate) fn vfs_stat(k: &vfs::Kind) -> stat_t {
     match k {
-        vfs::Kind::File(n) => stat_t::synthetic(sys::S_IFREG | 0o644, *n as i64),
-        _ => stat_t::synthetic(sys::S_IFDIR | 0o755, 0),
+        vfs::Kind::File(s) => stat_t::synthetic(sys::S_IFREG | 0o644, s.len as i64, s.mtime_ns),
+        _ => stat_t::synthetic(sys::S_IFDIR | 0o755, 0, 0),
     }
 }
 
-/// Path -> nul-terminated C string; an interior NUL is InvalidInput (real std's message).
-pub(crate) fn cstr(path: &Path) -> io::Result<CString> {
-    match CString::new(path.as_os_str().as_encoded_bytes()) {
-        Ok(c) => Ok(c),
-        Err(_) => Err(io::const_error!(io::ErrorKind::InvalidInput, "file name contained an unexpected NUL byte")),
+// Keep the stack buffer below the size that needs a probe frame (real std).
+const MAX_STACK_ALLOCATION: usize = 384;
+const NUL_ERR: io::Error = io::const_error!(io::ErrorKind::InvalidInput, "file name contained an unexpected NUL byte");
+
+#[inline]
+pub(crate) fn run_path_with_cstr<T>(path: &Path, f: &dyn Fn(&CStr) -> io::Result<T>) -> io::Result<T> {
+    run_with_cstr(path.as_os_str().as_encoded_bytes(), f)
+}
+
+#[inline]
+pub(crate) fn run_with_cstr<T>(bytes: &[u8], f: &dyn Fn(&CStr) -> io::Result<T>) -> io::Result<T> {
+    // Erase the closure type so each caller does not duplicate the conversion.
+    if bytes.len() >= MAX_STACK_ALLOCATION {
+        run_with_cstr_allocating(bytes, f)
+    } else {
+        unsafe { run_with_cstr_stack(bytes, f) }
+    }
+}
+
+/// # Safety
+/// `bytes` must be shorter than `MAX_STACK_ALLOCATION` to leave room for the NUL.
+unsafe fn run_with_cstr_stack<T>(bytes: &[u8], f: &dyn Fn(&CStr) -> io::Result<T>) -> io::Result<T> {
+    let mut buf = MaybeUninit::<[u8; MAX_STACK_ALLOCATION]>::uninit();
+    let buf_ptr = buf.as_mut_ptr() as *mut u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, bytes.len());
+        buf_ptr.add(bytes.len()).write(0);
+    }
+    match CStr::from_bytes_with_nul(unsafe { core::slice::from_raw_parts(buf_ptr, bytes.len() + 1) }) {
+        Ok(c) => f(c),
+        Err(_) => Err(NUL_ERR),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn run_with_cstr_allocating<T>(bytes: &[u8], f: &dyn Fn(&CStr) -> io::Result<T>) -> io::Result<T> {
+    match CString::new(bytes) {
+        Ok(c) => f(&c),
+        Err(_) => Err(NUL_ERR),
     }
 }
 
@@ -64,13 +100,40 @@ fn needs_write() -> io::Error {
 
 pub struct File {
     fd: OwnedFd,
-    /// a virtual file's bytes and read position (its fd is /dev/null's)
-    mem: Option<Box<Mem>>,
+    /// A virtual file's stat (its bytes are a private copy in `fd`).
+    virtual_stat: Option<vfs::Stat>,
 }
 
-struct Mem {
-    data: Arc<Vec<u8>>,
-    pos: core::sync::atomic::AtomicU64,
+extern "C" {
+    /// An anonymous file of this process, close-on-exec, made by the host (compiler jit.rs
+    /// `relax_anon_fd`; a confined build script's broker makes it there): -1 and errno on failure.
+    fn __relax_anon_fd() -> c_int;
+}
+
+/// A virtual file's private copy: an anonymous file, which names nothing on any disk.
+fn virtual_fd() -> io::Result<OwnedFd> {
+    let fd = cvt_r(|| unsafe { __relax_anon_fd() })?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// A folder fd that names no folder: a fresh empty folder in the temp folder, removed once it is
+/// open (the fd stays a folder's: fstat and fsync work on it, reads fail EISDIR).
+fn virtual_dir_fd() -> io::Result<OwnedFd> {
+    static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let pid = unsafe { sys::getpid() };
+    loop {
+        let n = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let path = crate::env::temp_dir().join(alloc::format!("relax-vfs-dir-{pid}-{n}"));
+        let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| NUL_ERR)?;
+        if let Err(e) = cvt(unsafe { sys::mkdir(c.as_ptr(), 0o700) }) {
+            // a folder left by an earlier process of the same pid: the next name
+            if e.kind() == io::ErrorKind::AlreadyExists { continue; }
+            return Err(e);
+        }
+        let fd = cvt_r(|| unsafe { sys::open(c.as_ptr(), sys::O_RDONLY | sys::os::O_DIRECTORY | sys::os::O_CLOEXEC, 0 as core::ffi::c_uint) });
+        unsafe { sys::rmdir(c.as_ptr()) };
+        return Ok(unsafe { OwnedFd::from_raw_fd(fd?) });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -124,22 +187,46 @@ impl OpenOptions {
             if self.write || self.append || self.truncate || self.create || self.create_new {
                 // the run's edits folder, if it has one (else read-only)
                 let how = if self.truncate || (self.create_new && matches!(k, vfs::Kind::Missing)) || (!self.append && matches!(k, vfs::Kind::Missing)) { vfs::Edit::Replace } else { vfs::Edit::Keep };
-                let disk = vfs::edit_target(&abs, how).unwrap_or_else(|| Err(vfs::read_only()))?;
-                return self.open_c(&cstr(&disk)?);
+                let disk = vfs::edit_target(&*abs, how).unwrap_or_else(|| Err(vfs::read_only()))?;
+                return run_path_with_cstr(&disk, &|c| self.open_c(c));
             }
+            vfs::note(&abs, b'f');
             return match k {
-                vfs::Kind::File(_) => {
-                    let data = vfs::read(&abs)?;
-                    let null = cstr(Path::new("/dev/null"))?;
-                    let fd = cvt_r(|| unsafe { sys::open(null.as_ptr(), sys::os::O_CLOEXEC | sys::O_RDONLY, 0) })?;
-                    Ok(File { fd: unsafe { OwnedFd::from_raw_fd(fd) }, mem: Some(Box::new(Mem { data: Arc::new(data), pos: core::sync::atomic::AtomicU64::new(0) })) })
+                vfs::Kind::File(stat) => {
+                    // a file the run wrote (its edits folder's copy, a folder mount's file) opens on
+                    // the disk, so its reader sees later writes, as it would natively. A file only
+                    // the repository's store holds reads from a copy: the run's own first write to
+                    // it makes the edits folder's copy, which a reader opened before does not see
+                    // (an overlay's copy-up). A held landing's file reads as every read of it does.
+                    if let Some(Ok(disk)) = vfs::edit_target(&*abs, vfs::Edit::Read) {
+                        return run_path_with_cstr(&disk, &|c| self.open_c(c));
+                    }
+                    let data = vfs::read(&*abs)?;
+                    let mut file = File { fd: virtual_fd()?, virtual_stat: None };
+                    cvt_r(|| unsafe { sys::fchmod(file.raw(), 0o644 as sys::mode_t) })?;
+                    file.write_all(&data)?;
+                    file.seek(SeekFrom::Start(0))?;
+                    file.virtual_stat = Some(vfs::Stat { len: data.len() as u64, mtime_ns: stat.mtime_ns });
+                    Ok(file)
                 }
-                vfs::Kind::Dir => Err(io::const_error!(io::ErrorKind::IsADirectory, "is a directory")),
+                // open(2) of a folder for reading succeeds on the disk (its reads fail EISDIR; a
+                // folder's fd is fsync'd to make its entries durable): the run's edits copy of the
+                // folder when there is one (its open's error is the answer, as natively), else, for
+                // a folder only the store holds, a folder fd of its own
+                vfs::Kind::Dir => {
+                    self.access_mode()?;
+                    if let Some(Ok(disk)) = vfs::edit_target(&*abs, vfs::Edit::Existing) {
+                        return run_path_with_cstr(&disk, &|c| self.open_c(c));
+                    }
+                    Ok(File { fd: virtual_dir_fd()?, virtual_stat: None })
+                }
                 vfs::Kind::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
             };
         }
-        let path = cstr(path.as_ref())?;
-        self.open_c(&path)
+        if self.read {
+            vfs::note(path.as_ref(), b'f');
+        }
+        run_path_with_cstr(path.as_ref(), &|c| self.open_c(c))
     }
 
     fn access_mode(&self) -> io::Result<c_int> {
@@ -169,7 +256,7 @@ impl OpenOptions {
             }
             (_, true) => {
                 if self.truncate && !self.create_new {
-                    return Err(needs_write());
+                    return Err(io::Error::from_string(io::ErrorKind::InvalidInput, String::from("append and truncate cannot both be enabled")));
                 }
             }
         }
@@ -182,11 +269,11 @@ impl OpenOptions {
         })
     }
 
-    fn open_c(&self, path: &CString) -> io::Result<File> {
+    fn open_c(&self, path: &CStr) -> io::Result<File> {
         let flags = sys::os::O_CLOEXEC | self.access_mode()? | self.creation_mode()? | (self.custom_flags & !3);
         let mode = self.mode;
         let fd = cvt_r(|| unsafe { sys::open(path.as_ptr(), flags, mode as core::ffi::c_uint) })?;
-        Ok(File { fd: unsafe { OwnedFd::from_raw_fd(fd) }, mem: None })
+        Ok(File { fd: unsafe { OwnedFd::from_raw_fd(fd) }, virtual_stat: None })
     }
 }
 
@@ -246,6 +333,9 @@ impl File {
         self.sync_all()
     }
     pub fn set_len(&self, size: u64) -> io::Result<()> {
+        if self.virtual_stat.is_some() {
+            return Err(vfs::read_only());
+        }
         if size > i64::MAX as u64 {
             return Err(io::Error::from_raw_os_error(sys::os::EINVAL));
         }
@@ -253,32 +343,24 @@ impl File {
         Ok(())
     }
     pub fn metadata(&self) -> io::Result<Metadata> {
-        if let Some(m) = &self.mem {
-            return Ok(Metadata { st: vfs_stat(&vfs::Kind::File(m.data.len() as u64)) });
+        if let Some(stat) = self.virtual_stat {
+            return Ok(Metadata { st: vfs_stat(&vfs::Kind::File(stat)) });
         }
         let mut st = stat_t::zeroed();
         cvt(unsafe { sys::os::fstat(self.raw(), &mut st as *mut stat_t) })?;
         Ok(Metadata { st })
     }
     pub fn try_clone(&self) -> io::Result<File> {
-        let mem = self.mem.as_ref().map(|m| Box::new(Mem { data: m.data.clone(), pos: core::sync::atomic::AtomicU64::new(m.pos.load(core::sync::atomic::Ordering::Relaxed)) }));
-        Ok(File { fd: self.fd.try_clone()?, mem })
+        Ok(File { fd: self.fd.try_clone()?, virtual_stat: self.virtual_stat })
     }
     pub fn set_permissions(&self, perm: Permissions) -> io::Result<()> {
         cvt_r(|| unsafe { sys::fchmod(self.raw(), perm.mode as sys::mode_t) })?;
         Ok(())
     }
-    /// real std sys/fs/unix.rs set_times: futimens with UTIME_OMIT for a time left unset
+    /// real std sys/fs/unix.rs set_times: fsetattrlist on Apple targets (which sets the creation
+    /// time too), elsewhere futimens with UTIME_OMIT for a time left unset
     pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
-        let ts = |t: Option<SystemTime>| match t {
-            Some(t) => {
-                let (secs, nanos) = t.unix_parts();
-                FutimensSpec { sec: secs, nsec: nanos as i64 }
-            }
-            None => FutimensSpec { sec: 0, nsec: UTIME_OMIT },
-        };
-        let spec = [ts(times.accessed), ts(times.modified)];
-        cvt(unsafe { futimens(self.raw(), spec.as_ptr()) })?;
+        cvt(set_fd_times(self.raw(), &times))?;
         Ok(())
     }
     pub fn set_modified(&self, time: SystemTime) -> io::Result<()> {
@@ -315,13 +397,6 @@ impl File {
         Ok(())
     }
     fn read_raw(&self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(m) = &self.mem {
-            let pos = (m.pos.load(core::sync::atomic::Ordering::Relaxed) as usize).min(m.data.len());
-            let n = buf.len().min(m.data.len() - pos);
-            buf[..n].copy_from_slice(&m.data[pos..pos + n]);
-            m.pos.store((pos + n) as u64, core::sync::atomic::Ordering::Relaxed);
-            return Ok(n);
-        }
         let len = if buf.len() > crate::os::unix::fs::READ_LIMIT { crate::os::unix::fs::READ_LIMIT } else { buf.len() };
         let r = unsafe { sys::read(self.raw(), buf.as_mut_ptr() as *mut c_void, len) };
         if r < 0 {
@@ -331,7 +406,7 @@ impl File {
         }
     }
     fn write_raw(&self, buf: &[u8]) -> io::Result<usize> {
-        if self.mem.is_some() {
+        if self.virtual_stat.is_some() {
             return Err(vfs::read_only());
         }
         let len = if buf.len() > crate::os::unix::fs::READ_LIMIT { crate::os::unix::fs::READ_LIMIT } else { buf.len() };
@@ -342,20 +417,14 @@ impl File {
             Ok(r as usize)
         }
     }
-    fn seek_raw(&self, pos: SeekFrom) -> io::Result<u64> {
-        if let Some(m) = &self.mem {
-            let cur = m.pos.load(core::sync::atomic::Ordering::Relaxed) as i64;
-            let to = match pos {
-                SeekFrom::Start(o) => o as i64,
-                SeekFrom::End(o) => m.data.len() as i64 + o,
-                SeekFrom::Current(o) => cur + o,
-            };
-            if to < 0 {
-                return Err(io::Error::from_raw_os_error(sys::os::EINVAL));
-            }
-            m.pos.store(to as u64, core::sync::atomic::Ordering::Relaxed);
-            return Ok(to as u64);
+    /// One writev(2) of the buffers (real std's File::write_vectored)
+    fn write_vectored_raw(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        if self.virtual_stat.is_some() {
+            return Err(vfs::read_only());
         }
+        io::fd_write_vectored(self.raw(), bufs)
+    }
+    fn seek_raw(&self, pos: SeekFrom) -> io::Result<u64> {
         let (whence, off) = match pos {
             SeekFrom::Start(o) => (sys::SEEK_SET, o as i64),
             SeekFrom::End(o) => (sys::SEEK_END, o),
@@ -370,9 +439,6 @@ impl File {
     }
     /// Buffer sized from the file length for read_to_end (as real std does).
     fn size_hint(&self) -> Option<usize> {
-        if let Some(m) = &self.mem {
-            return Some(m.data.len().saturating_sub(m.pos.load(core::sync::atomic::Ordering::Relaxed) as usize));
-        }
         let mut st = stat_t::zeroed();
         if unsafe { sys::os::fstat(self.raw(), &mut st as *mut stat_t) } != 0 {
             return None;
@@ -422,6 +488,12 @@ impl Write for File {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.write_raw(buf)
     }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.write_vectored_raw(bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -430,6 +502,12 @@ impl Write for File {
 impl Write for &File {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.write_raw(buf)
+    }
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.write_vectored_raw(bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        true
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -466,7 +544,7 @@ impl AsFd for File {
 }
 impl FromRawFd for File {
     unsafe fn from_raw_fd(fd: RawFd) -> File {
-        File { fd: OwnedFd::from_raw_fd(fd), mem: None }
+        File { fd: OwnedFd::from_raw_fd(fd), virtual_stat: None }
     }
 }
 impl IntoRawFd for File {
@@ -481,7 +559,7 @@ impl From<File> for OwnedFd {
 }
 impl From<OwnedFd> for File {
     fn from(fd: OwnedFd) -> File {
-        File { fd, mem: None }
+        File { fd, virtual_stat: None }
     }
 }
 impl crate::io::IsTerminal for File {
@@ -557,11 +635,14 @@ impl fmt::Debug for Metadata {
     }
 }
 
-/// Times to set on a file (File::set_times).
+/// Times to set on a file (File::set_times); the creation time is set through
+/// std::os::darwin::fs::FileTimesExt.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FileTimes {
     accessed: Option<SystemTime>,
     modified: Option<SystemTime>,
+    #[cfg(target_vendor = "apple")]
+    pub(crate) created: Option<SystemTime>,
 }
 
 impl FileTimes {
@@ -578,19 +659,114 @@ impl FileTimes {
     }
 }
 
+/// struct timespec
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct FutimensSpec {
     sec: i64,
     nsec: i64,
 }
 
-#[cfg(target_os = "macos")]
+/// real std's file_time_to_timespec: an unset time is UTIME_OMIT (futimens leaves it as it is)
+fn file_time_to_timespec(time: Option<SystemTime>) -> FutimensSpec {
+    match time {
+        Some(t) => {
+            let (secs, nanos) = t.unix_parts();
+            FutimensSpec { sec: secs, nsec: nanos as i64 }
+        }
+        None => FutimensSpec { sec: 0, nsec: UTIME_OMIT },
+    }
+}
+
+#[cfg(target_vendor = "apple")]
 const UTIME_OMIT: i64 = -2;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 const UTIME_OMIT: i64 = (1 << 30) - 2;
 
+#[cfg(not(target_vendor = "apple"))]
 extern "C" {
     fn futimens(fd: c_int, times: *const FutimensSpec) -> c_int;
+    fn utimensat(dirfd: c_int, path: *const c_char, times: *const FutimensSpec, flags: c_int) -> c_int;
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn set_fd_times(fd: c_int, times: &FileTimes) -> c_int {
+    let spec = [file_time_to_timespec(times.accessed), file_time_to_timespec(times.modified)];
+    unsafe { futimens(fd, spec.as_ptr()) }
+}
+
+#[cfg(target_vendor = "apple")]
+fn set_fd_times(fd: c_int, times: &FileTimes) -> c_int {
+    let ta = TimesAttrlist::from_times(times);
+    unsafe { fsetattrlist(fd, ta.attrlist(), ta.times_buf(), ta.times_buf_size(), 0) }
+}
+
+/// struct attrlist (sys/attr.h)
+#[cfg(target_vendor = "apple")]
+#[repr(C)]
+struct Attrlist {
+    bitmapcount: u16,
+    reserved: u16,
+    commonattr: u32,
+    volattr: u32,
+    dirattr: u32,
+    fileattr: u32,
+    forkattr: u32,
+}
+
+#[cfg(target_vendor = "apple")]
+const ATTR_BIT_MAP_COUNT: u16 = 5;
+#[cfg(target_vendor = "apple")]
+const ATTR_CMN_CRTIME: u32 = 0x0000_0200;
+#[cfg(target_vendor = "apple")]
+const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+#[cfg(target_vendor = "apple")]
+const ATTR_CMN_ACCTIME: u32 = 0x0000_1000;
+
+#[cfg(target_vendor = "apple")]
+extern "C" {
+    fn fsetattrlist(fd: c_int, attr_list: *mut c_void, attr_buf: *mut c_void, attr_buf_size: usize, options: u32) -> c_int;
+    fn setattrlist(path: *const c_char, attr_list: *mut c_void, attr_buf: *mut c_void, attr_buf_size: usize, options: u32) -> c_int;
+}
+
+/// real std sys/fs/unix.rs TimesAttrlist: the times that are set, in the attribute order
+/// fsetattrlist reads them (creation, modification, access)
+#[cfg(target_vendor = "apple")]
+struct TimesAttrlist {
+    buf: [FutimensSpec; 3],
+    attrlist: Attrlist,
+    num_times: usize,
+}
+
+#[cfg(target_vendor = "apple")]
+impl TimesAttrlist {
+    fn from_times(times: &FileTimes) -> Self {
+        let mut this = TimesAttrlist {
+            buf: [FutimensSpec { sec: 0, nsec: 0 }; 3],
+            attrlist: Attrlist { bitmapcount: ATTR_BIT_MAP_COUNT, reserved: 0, commonattr: 0, volattr: 0, dirattr: 0, fileattr: 0, forkattr: 0 },
+            num_times: 0,
+        };
+        for (time, attr) in [(times.created, ATTR_CMN_CRTIME), (times.modified, ATTR_CMN_MODTIME), (times.accessed, ATTR_CMN_ACCTIME)] {
+            if time.is_some() {
+                this.buf[this.num_times] = file_time_to_timespec(time);
+                this.num_times += 1;
+                this.attrlist.commonattr |= attr;
+            }
+        }
+        this
+    }
+
+    fn attrlist(&self) -> *mut c_void {
+        (&raw const self.attrlist).cast::<c_void>().cast_mut()
+    }
+
+    fn times_buf(&self) -> *mut c_void {
+        self.buf.as_ptr().cast::<c_void>().cast_mut()
+    }
+
+    fn times_buf_size(&self) -> usize {
+        self.num_times * core::mem::size_of::<FutimensSpec>()
+    }
 }
 
 impl FileType {
@@ -792,8 +968,19 @@ impl DirBuilder {
     pub(crate) fn set_mode(&mut self, mode: u32) {
         self.mode = mode;
     }
+    /// In a virtual folder the folder is made in the edits folder, with every folder above it
+    /// it needs there; without one, the disk as before. A virtual folder is on no disk: a mkdir(2)
+    /// of the path as given made the overlay's virtual root on the box's disk (Town's confine
+    /// made `local/screencap` there at its start with a DirBuilder of mode 0o700), and the box
+    /// refused every other overlay lease while it stood (11-28).
     pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         let path = path.as_ref();
+        if let Some(Ok(disk)) = vfs::edit_target(path, vfs::Edit::Dir) {
+            return DirBuilder { mode: self.mode, recursive: true }.create_on_disk(&disk);
+        }
+        self.create_on_disk(path)
+    }
+    fn create_on_disk(&self, path: &Path) -> io::Result<()> {
         if self.recursive {
             self.create_dir_all(path)
         } else {
@@ -801,9 +988,10 @@ impl DirBuilder {
         }
     }
     fn mkdir(&self, path: &Path) -> io::Result<()> {
-        let c = cstr(path)?;
-        cvt(unsafe { sys::mkdir(c.as_ptr(), self.mode as sys::mode_t) })?;
-        Ok(())
+        run_path_with_cstr(path, &|c| {
+            cvt(unsafe { sys::mkdir(c.as_ptr(), self.mode as sys::mode_t) })?;
+            Ok(())
+        })
     }
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         if path == Path::new("") {
@@ -846,6 +1034,10 @@ impl Default for DirBuilder {
 // ---- free functions
 
 pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+    if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
+        vfs::note(&abs, b'f');
+        return vfs::read(&*abs);
+    }
     let mut file = File::open(path.as_ref())?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -853,6 +1045,10 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
 }
 
 pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
+    if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
+        vfs::note(&abs, b'f');
+        return String::from_utf8(vfs::read(&*abs)?).map_err(|_| io::Error::INVALID_UTF8);
+    }
     let mut file = File::open(path.as_ref())?;
     let mut s = String::new();
     file.read_to_string(&mut s)?;
@@ -864,26 +1060,45 @@ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result
 }
 
 pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
-    if let Some((_, k)) = vfs::kind(path.as_ref()) {
+    if let Some((abs, k)) = vfs::kind(path.as_ref()) {
+        vfs::note(&abs, b'p');
         return match k {
             vfs::Kind::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
             k => Ok(Metadata { st: vfs_stat(&k) }),
         };
     }
-    let c = cstr(path.as_ref())?;
-    let mut st = stat_t::zeroed();
-    cvt(unsafe { sys::os::stat(c.as_ptr(), &mut st as *mut stat_t) })?;
-    Ok(Metadata { st })
+    vfs::note(path.as_ref(), b'p');
+    run_path_with_cstr(path.as_ref(), &|c| {
+        let mut st = stat_t::zeroed();
+        cvt(unsafe { sys::os::stat(c.as_ptr(), &mut st as *mut stat_t) })?;
+        Ok(Metadata { st })
+    })
 }
 
 pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
-    if vfs::kind(path.as_ref()).is_some() {
+    if let Some((abs, _)) = vfs::kind(path.as_ref()) {
+        // a symlink the run made in a virtual folder (its edits folder's entry) is a symlink, its
+        // target there or not; every other virtual path has none (metadata follows nothing)
+        if let Some(Ok(disk)) = vfs::edit_target(&abs, vfs::Edit::Read) {
+            if let Ok(meta) = lstat(&disk) {
+                if meta.is_symlink() {
+                    vfs::note(&abs, b'p');
+                    return Ok(meta);
+                }
+            }
+        }
         return metadata(path);
     }
-    let c = cstr(path.as_ref())?;
-    let mut st = stat_t::zeroed();
-    cvt(unsafe { sys::os::lstat(c.as_ptr(), &mut st as *mut stat_t) })?;
-    Ok(Metadata { st })
+    vfs::note(path.as_ref(), b'p');
+    lstat(path.as_ref())
+}
+
+fn lstat(path: &Path) -> io::Result<Metadata> {
+    run_path_with_cstr(path, &|c| {
+        let mut st = stat_t::zeroed();
+        cvt(unsafe { sys::os::lstat(c.as_ptr(), &mut st as *mut stat_t) })?;
+        Ok(Metadata { st })
+    })
 }
 
 pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
@@ -901,13 +1116,15 @@ pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
 
 pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
     if let Some(disk) = vfs::edit_target(path.as_ref(), vfs::Edit::Existing) {
-        let c = cstr(&disk?)?;
-        cvt(unsafe { sys::unlink(c.as_ptr()) })?;
-        return Ok(());
+        return run_path_with_cstr(&disk?, &|c| {
+            cvt(unsafe { sys::unlink(c.as_ptr()) })?;
+            Ok(())
+        });
     }
-    let c = cstr(path.as_ref())?;
-    cvt(unsafe { sys::unlink(c.as_ptr()) })?;
-    Ok(())
+    run_path_with_cstr(path.as_ref(), &|c| {
+        cvt(unsafe { sys::unlink(c.as_ptr()) })?;
+        Ok(())
+    })
 }
 
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
@@ -920,17 +1137,27 @@ pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> 
         Some(d) => d?,
         None => to.as_ref().to_path_buf(),
     };
-    let a = cstr(&from)?;
-    let b = cstr(&to)?;
-    cvt(unsafe { sys::rename(a.as_ptr(), b.as_ptr()) })?;
-    Ok(())
+    run_path_with_cstr(&from, &|a| {
+        run_path_with_cstr(&to, &|b| {
+            cvt(unsafe { sys::rename(a.as_ptr(), b.as_ptr()) })?;
+            Ok(())
+        })
+    })
 }
 
+/// As real std: linkat with flags 0, so a symlink `original` is linked itself, never followed
+/// (POSIX leaves that open for link(), and macOS's link() follows it). Android keeps link(),
+/// which never follows one there, as real std does.
 pub fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
-    let a = cstr(original.as_ref())?;
-    let b = cstr(link.as_ref())?;
-    cvt(unsafe { sys::link(a.as_ptr(), b.as_ptr()) })?;
-    Ok(())
+    run_path_with_cstr(original.as_ref(), &|a| {
+        run_path_with_cstr(link.as_ref(), &|b| {
+            #[cfg(target_os = "android")]
+            cvt(unsafe { sys::link(a.as_ptr(), b.as_ptr()) })?;
+            #[cfg(not(target_os = "android"))]
+            cvt(unsafe { sys::linkat(sys::os::AT_FDCWD, a.as_ptr(), sys::os::AT_FDCWD, b.as_ptr(), 0) })?;
+            Ok(())
+        })
+    })
 }
 
 pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
@@ -948,25 +1175,29 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     io::copy(&mut reader, &mut writer)
 }
 
+/// In a virtual folder: in the edits folder ([`DirBuilder::create`]).
 pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    // in a virtual folder: in the edits folder (without one, the disk as before)
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
     DirBuilder::new().create(path.as_ref())
 }
 
 pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
     DirBuilder::new().recursive(true).create(path.as_ref())
 }
 
 pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    let c = cstr(path.as_ref())?;
-    cvt(unsafe { sys::rmdir(c.as_ptr()) })?;
-    Ok(())
+    // in a virtual folder: a folder the run made there (in its edits folder; NotFound without
+    // one). It went to rmdir(2) on the virtual path, which is on no disk: NotFound for a folder
+    // create_dir had just made (11-25).
+    if let Some(disk) = vfs::edit_target(path.as_ref(), vfs::Edit::Existing) {
+        return run_path_with_cstr(&disk?, &|c| {
+            cvt(unsafe { sys::rmdir(c.as_ptr()) })?;
+            Ok(())
+        });
+    }
+    run_path_with_cstr(path.as_ref(), &|c| {
+        cvt(unsafe { sys::rmdir(c.as_ptr()) })?;
+        Ok(())
+    })
 }
 
 pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
@@ -1011,9 +1242,10 @@ fn remove_dir_all_recursive(path: &Path) -> io::Result<()> {
 pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let path = path.as_ref();
     if let Some((abs, k)) = vfs::kind(path) {
+        vfs::note(&abs, b'd');
         return match k {
             vfs::Kind::Dir => {
-                let mut virt = vfs::list(&abs)?;
+                let mut virt = vfs::list(&*abs)?;
                 virt.reverse();
                 // entries name the path as given (a relative path stays relative, as with the disk)
                 Ok(ReadDir { dir: core::ptr::null_mut(), root: Arc::new(path.to_path_buf()), end: false, virt })
@@ -1022,12 +1254,14 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
             vfs::Kind::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
         };
     }
-    let c = cstr(path)?;
-    let dir = unsafe { sys::opendir(c.as_ptr()) };
-    if dir.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(ReadDir { dir, root: Arc::new(path.to_path_buf()), end: false, virt: Vec::new() })
+    vfs::note(path, b'd');
+    run_path_with_cstr(path, &|c| {
+        let dir = unsafe { sys::opendir(c.as_ptr()) };
+        if dir.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(ReadDir { dir, root: Arc::new(path.to_path_buf()), end: false, virt: Vec::new() })
+    })
 }
 
 pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
@@ -1048,38 +1282,105 @@ pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
         }
         return Ok(out);
     }
-    let c = cstr(path.as_ref())?;
-    let r = unsafe { sys::realpath(c.as_ptr(), core::ptr::null_mut()) };
-    if r.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let bytes = unsafe { core::slice::from_raw_parts(r as *const u8, sys::strlen(r)) }.to_vec();
-    unsafe { sys::free(r as *mut c_void) };
-    Ok(PathBuf::from(OsString::from_bytes_vec(bytes)))
+    run_path_with_cstr(path.as_ref(), &|c| {
+        let r = unsafe { sys::realpath(c.as_ptr(), core::ptr::null_mut()) };
+        if r.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(r as *const u8, sys::strlen(r)) }.to_vec();
+        unsafe { sys::free(r as *mut c_void) };
+        Ok(PathBuf::from(OsString::from_bytes_vec(bytes)))
+    })
 }
 
 pub fn read_link<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
-    let c = cstr(path.as_ref())?;
-    let mut buf: Vec<u8> = Vec::with_capacity(256);
-    loop {
-        let cap = buf.capacity();
-        buf.resize(cap, 0);
-        let n = unsafe { sys::readlink(c.as_ptr(), buf.as_mut_ptr() as *mut c_char, cap) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let n = n as usize;
-        if n < cap {
-            buf.truncate(n);
-            return Ok(PathBuf::from(OsString::from_bytes_vec(buf)));
-        }
-        buf.reserve(cap);
+    // in a virtual folder: a symlink the run made there is its edits folder's entry; a store file
+    // or folder is no link (EINVAL, readlink(2)'s answer for one: 22 on Linux and the Apple OSes)
+    if let Some((abs, k)) = vfs::kind(path.as_ref()) {
+        return match vfs::edit_target(&abs, vfs::Edit::Read) {
+            Some(Ok(disk)) => read_link_disk(&disk),
+            _ if matches!(k, vfs::Kind::Missing) => Err(io::Error::from(io::ErrorKind::NotFound)),
+            _ => Err(io::Error::from_raw_os_error(22)),
+        };
     }
+    read_link_disk(path.as_ref())
+}
+
+fn read_link_disk(path: &Path) -> io::Result<PathBuf> {
+    run_path_with_cstr(path, &|c| {
+        let mut buf: Vec<u8> = Vec::with_capacity(256);
+        loop {
+            let cap = buf.capacity();
+            buf.resize(cap, 0);
+            let n = unsafe { sys::readlink(c.as_ptr(), buf.as_mut_ptr() as *mut c_char, cap) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = n as usize;
+            if n < cap {
+                buf.truncate(n);
+                return Ok(PathBuf::from(OsString::from_bytes_vec(buf)));
+            }
+            buf.reserve(cap);
+        }
+    })
 }
 
 pub fn set_permissions<P: AsRef<Path>>(path: P, perm: Permissions) -> io::Result<()> {
-    let c = cstr(path.as_ref())?;
-    cvt_r(|| unsafe { sys::chmod(c.as_ptr(), perm.mode as sys::mode_t) })?;
+    run_path_with_cstr(path.as_ref(), &|c| {
+        cvt_r(|| unsafe { sys::chmod(c.as_ptr(), perm.mode as sys::mode_t) })?;
+        Ok(())
+    })
+}
+
+fn set_path_times(path: &Path, times: FileTimes, follow_symlinks: bool) -> io::Result<()> {
+    run_path_with_cstr(path, &|p| {
+        #[cfg(target_vendor = "apple")]
+        let result = {
+            const FSOPT_NOFOLLOW: u32 = 1;
+            let ta = TimesAttrlist::from_times(&times);
+            let options = if follow_symlinks { 0 } else { FSOPT_NOFOLLOW };
+            unsafe { setattrlist(p.as_ptr(), ta.attrlist(), ta.times_buf(), ta.times_buf_size(), options) }
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let result = {
+            const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+            let spec = [file_time_to_timespec(times.accessed), file_time_to_timespec(times.modified)];
+            let flags = if follow_symlinks { 0 } else { AT_SYMLINK_NOFOLLOW };
+            unsafe { utimensat(sys::os::AT_FDCWD, p.as_ptr(), spec.as_ptr(), flags) }
+        };
+        cvt(result)?;
+        Ok(())
+    })
+}
+
+/// rustc 1.99.0 (fs_set_times): Sets a file's timestamps, following symbolic links.
+pub fn set_times<P: AsRef<Path>>(path: P, times: FileTimes) -> io::Result<()> {
+    set_path_times(path.as_ref(), times, true)
+}
+
+/// rustc 1.99.0 (fs_set_times): Sets a file's timestamps without following the final symbolic link.
+pub fn set_times_nofollow<P: AsRef<Path>>(path: P, times: FileTimes) -> io::Result<()> {
+    set_path_times(path.as_ref(), times, false)
+}
+
+// chown(2), lchown(2) and fchown(2), as real std's sys fs: `u32::MAX` (-1) leaves that id as it is.
+pub(crate) fn chown_raw(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    run_path_with_cstr(path, &|c| {
+        cvt(unsafe { sys::chown(c.as_ptr(), uid as sys::uid_t, gid as sys::gid_t) })?;
+        Ok(())
+    })
+}
+
+pub(crate) fn lchown_raw(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    run_path_with_cstr(path, &|c| {
+        cvt(unsafe { sys::lchown(c.as_ptr(), uid as sys::uid_t, gid as sys::gid_t) })?;
+        Ok(())
+    })
+}
+
+pub(crate) fn fchown_raw(fd: RawFd, uid: u32, gid: u32) -> io::Result<()> {
+    cvt(unsafe { sys::fchown(fd, uid as sys::uid_t, gid as sys::gid_t) })?;
     Ok(())
 }
 
@@ -1090,8 +1391,19 @@ pub fn soft_link<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Re
 }
 
 pub(crate) fn symlink_raw(original: &Path, link: &Path) -> io::Result<()> {
-    let a = cstr(original)?;
-    let b = cstr(link)?;
-    cvt(unsafe { sys::symlink(a.as_ptr(), b.as_ptr()) })?;
-    Ok(())
+    // a link made in a virtual folder: in the run's edits folder (read-only without one), as a
+    // file it creates there; `original` is kept as written (the link's text, resolved by whoever
+    // follows it). Over a file or folder the virtual folder has: EEXIST (17 on Linux and the
+    // Apple OSes), as symlink(2) answers.
+    let link = match vfs::kind(link) {
+        Some((_, k)) if !matches!(k, vfs::Kind::Missing) => return Err(io::Error::from_raw_os_error(17)),
+        Some((abs, _)) => vfs::edit_target(&abs, vfs::Edit::Replace).unwrap_or_else(|| Err(vfs::read_only()))?,
+        None => link.to_path_buf(),
+    };
+    run_path_with_cstr(original, &|a| {
+        run_path_with_cstr(&link, &|b| {
+            cvt(unsafe { sys::symlink(a.as_ptr(), b.as_ptr()) })?;
+            Ok(())
+        })
+    })
 }

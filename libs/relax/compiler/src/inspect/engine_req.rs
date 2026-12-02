@@ -18,7 +18,7 @@
 //! `engine-requests` and writes `engine-reply` over the local socket, and offers only those two
 //! things to the network.
 
-use super::{json_str, now_ms, Out, Req};
+use super::json_str;
 use relax_session::sync::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -36,24 +36,24 @@ const KEEP_REPLIES: usize = 512;
 /// The statuses a reply may carry.
 pub const STATUSES: &[&str] = &["received", "working", "deployed", "declined", "note"];
 
-struct Request {
-    seq: u64,
-    id: String,
-    summary: String,
+pub struct Request {
+    pub seq: u64,
+    pub id: String,
+    pub summary: String,
     /// the whole request as one JSON object (what `engine-requests` and the event carry)
-    json: String,
+    pub json: String,
 }
 
-struct Reply {
-    seq: u64,
-    json: String,
+pub struct Reply {
+    pub seq: u64,
+    pub json: String,
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
+pub static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 static REPLIES: Mutex<VecDeque<Reply>> = Mutex::new(VecDeque::new());
 
-fn cut(s: &str, max: usize) -> String {
+pub fn cut(s: &str, max: usize) -> String {
     let s = s.replace('\0', "");
     if s.len() <= max {
         return s;
@@ -200,33 +200,6 @@ pub fn replies_after(after: u64) -> String {
     s
 }
 
-/// `engine-requests [after=<seq>]`: the requests kept, oldest first; `engine-reply` answers one.
-pub fn cmd_requests(req: &Req, out: &mut Out) {
-    let after = req.num("after", 0);
-    let q = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-    let lines: Vec<String> = q.iter().filter(|r| r.seq > after).map(|r| r.json.clone()).collect();
-    drop(q);
-    out.always(&format!("{{\"engine_requests\":{},\"node\":{},\"now_ms\":{}}}", lines.len(), json_str(&node_name()), now_ms()));
-    for l in lines {
-        // a request is up to ~25 KB: never cut one off at the reply limit
-        out.always(&l);
-    }
-}
-
-/// `engine-reply id=<id> status=<status> message=<text>` (or the same as one JSON object).
-pub fn cmd_reply(req: &Req, out: &mut Out) {
-    let id = req.get("id").or(req.pos.first().map(String::as_str)).unwrap_or("");
-    let status = req.get("status").or(req.pos.get(1).map(String::as_str)).unwrap_or("");
-    let message = match req.get("message") {
-        Some(m) => m.to_string(),
-        None => req.pos.get(2..).map(|w| w.join(" ")).unwrap_or_default(),
-    };
-    match reply(id, status, &message) {
-        Ok(seq) => out.line(&format!("{{\"replied\":{},\"status\":{},\"seq\":{seq}}}", json_str(id), json_str(status))),
-        Err(e) => out.err(&e),
-    }
-}
-
 // ---- the program's entries (std::relax), by name through jit::loader_symbol
 
 fn copy_out(s: &str, buf: *mut u8, cap: usize) -> usize {
@@ -240,6 +213,7 @@ fn copy_out(s: &str, buf: *mut u8, cap: usize) -> usize {
 /// std::relax::post_engine_request: `p/n` is the record ([`post`]); writes the id, or `!` and the
 /// reason, into `buf` and returns the full length.
 pub extern "C" fn __relax_engine_request(p: *const u8, n: usize, buf: *mut u8, cap: usize) -> usize {
+    let _kept = crate::zone_alloc::kept();
     if p.is_null() {
         return copy_out("!no request", buf, cap);
     }
@@ -268,7 +242,7 @@ pub fn symbol(name: &[u8]) -> Option<usize> {
 mod tests {
     #[test]
     fn post_reply_and_read_back() {
-        let id = super::post("pips-leap\0add a grappling hook verb\0game.grapple(target)\0player: can I swing?\0chat:1").unwrap();
+        let id = super::post("game-a\0add a grappling hook verb\0game.grapple(target)\0player: can I swing?\0chat:1").unwrap();
         assert!(id.ends_with(&format!(".{}.1", std::process::id())) || id.contains('.'));
         assert!(super::post("g\0 \0d\0c\0r").is_err(), "a summary is required");
         assert!(super::reply(&id, "shipped", "x").is_err(), "unknown status");

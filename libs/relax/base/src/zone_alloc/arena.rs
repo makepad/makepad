@@ -1,12 +1,13 @@
+use super::arenas_closed;
 use std::alloc::Layout;
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// A chunk holds one thread's blocks of one size class. The web target's linear memory takes
 /// 512 KB chunks: every thread keeps a current chunk per class, and at 2 MB the program's few
-/// threads committed 1.5 GB of the 2 GB for 250 MB live (P(DOOM) in the trace host).
+/// threads committed 1.5 GB of the 2 GB for 250 MB live (a game in the trace host).
 pub const CHUNK: usize = if WEB_AT != 0 { 512 << 10 } else { 2 << 20 };
 const MAX_SHIFT: usize = 18; // 16 B .. 256 KB; >256 KB gets an exclusive mapping
                              // Size classes. The burst arena keeps powers of two. The compiler arena holds its blocks for a
@@ -55,6 +56,8 @@ const SMALL_CLASS: [u8; SMALL_MAX / 16 + 1] = {
     t
 };
 
+// The reservation of one region of an arena: a domain heap whose region is full reserves another
+// (`grow`), so a heap's address space runs out only with the process's.
 #[cfg(all(target_pointer_width = "64", not(target_os = "android")))]
 const PLATFORM_MAX_ORDER: usize = 15; // 64 GB of virtual address space, not resident memory
 // Android arm64 kernels give a process 39 bits of address space (512 GB) and ART reserves its
@@ -63,7 +66,7 @@ const PLATFORM_MAX_ORDER: usize = 15; // 64 GB of virtual address space, not res
 #[cfg(all(target_pointer_width = "64", target_os = "android"))]
 const PLATFORM_MAX_ORDER: usize = 12;
 #[cfg(not(target_pointer_width = "64"))]
-const PLATFORM_MAX_ORDER: usize = 7; // 256 MB on 32-bit; exhaustion falls back to the heap
+const PLATFORM_MAX_ORDER: usize = 7; // 256 MB on 32-bit
 // The web target's linear memory (zone_alloc/web.rs): 2 GB (4096 chunks of 512 KB) at a fixed
 // address inside one 4 GB window, so a pointer's low 32 bits are its wasm address.
 const MAX_ORDER: usize = if WEB_AT != 0 { 12 } else { PLATFORM_MAX_ORDER };
@@ -72,6 +75,14 @@ const RESERVE: usize = N * CHUNK;
 const NONE: usize = usize::MAX;
 // Compatible with 4/16/64 KB OS pages and Windows allocation granularity.
 const PAGE: usize = 64 << 10;
+/// What a small chunk commits at first (a slot of any class fits). Windows charges a committed page
+/// whether or not it is ever touched, and a thread has one chunk per size class it has used: a
+/// program's threads hold many chunks they barely touch. A chunk carved past this commits the rest
+/// at once: at most one more call per chunk. Elsewhere only touched pages count, so a chunk commits
+/// whole.
+const FIRST_COMMIT: usize = if cfg!(windows) { 1 << MAX_SHIFT } else { CHUNK };
+// A warm chunk was never carved past its first commit, so it serves any class as it is.
+const _: () = assert!(WARM_TOUCHED_MAX <= FIRST_COMMIT);
 
 /// Slow-path event counts (relaxed; the fast paths count nothing): contended lock acquisitions,
 /// scheduler yields while waiting, commits, decommits, partial-list pushes and pops.
@@ -96,8 +107,8 @@ const WARM_MAX: usize = 256;
 const WARM_TOUCHED_MAX: usize = 256 << 10;
 const WARM_BYTES_MAX: usize = 32 << 20;
 /// Warm large runs (program heaps only): a freed large block's run (one exclusive allocation,
-/// above the small classes) stays committed for the next large block of the same order, instead
-/// of being decommitted and faulted in again. A program that builds a large Vec each frame (Sandbox:
+/// above the small classes) stays committed for the next large block of as many chunks, instead
+/// of being decommitted and faulted in again. A program that builds a large Vec each frame (a large app:
 /// `collect_lm_movers`, 230 KB a frame by `push`) otherwise paid a commit, a decommit and a page
 /// fault per 4 KB on every growth step, every frame (~350 faults a frame; the system heap keeps
 /// such memory). Bounded like the small warm list; runs above WARM_LARGE_ONE_MAX go back at once.
@@ -115,7 +126,7 @@ struct Warm {
     len: usize,
     bytes: usize,
 }
-/// The warm large runs: (chunk index, committed bytes, order). The order is kept here so a take
+/// The warm large runs: (chunk index, committed bytes, chunks). The size is kept here so a take
 /// never locks a chunk while holding this list (a release holds its chunk, then takes the list).
 struct WarmLarge {
     runs: [(usize, usize, usize); WARM_LARGE_MAX],
@@ -226,29 +237,29 @@ fn thread_pointer() -> usize {
 /// thread-local destructors have started) takes the cold path, which reads `DOMAIN` the ordinary
 /// way and fills the slot. `SLOT_GUARD`'s destructor clears the slot in the thread's thread-local
 /// destructor round, before the thread-local storage it points into is released.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 static DOMAIN_KEY: AtomicUsize = AtomicUsize::new(0);
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 extern "C" {
     fn pthread_key_create(key: *mut usize, dtor: Option<extern "C" fn(*mut u8)>) -> i32;
     fn pthread_getspecific(key: usize) -> *mut u8;
     fn pthread_setspecific(key: usize, v: *const u8) -> i32;
 }
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 struct SlotGuard;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         unsafe { pthread_setspecific(DOMAIN_KEY.load(Ordering::Relaxed), std::ptr::null()) };
     }
 }
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 thread_local! {
     static SLOT_GUARD: SlotGuard = const { SlotGuard };
 }
 /// The calling thread's TSD slot `key` (macOS: tpidrro_el0 is the slot array, its low 3 bits the
 /// cpu number).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 #[inline(always)]
 fn tsd_slot(key: usize) -> usize {
     let v: usize;
@@ -260,9 +271,10 @@ fn tsd_slot(key: usize) -> usize {
 }
 /// Called before the program allocator's entries are handed out (domain.rs `symbol`).
 pub fn bind_program_tls() {
+    if arenas_closed() { return; } // the closed allocator never uses the fast TLS slot
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(relax)))]
     DOMAIN_OFFSET.store((domain_tls() as *const DomainTls as usize).wrapping_sub(thread_pointer()), Ordering::Relaxed);
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| unsafe {
@@ -288,12 +300,12 @@ fn program_tls() -> Option<&'static DomainTls> {
     unsafe {
         Some(&*(thread_pointer().wrapping_add(DOMAIN_OFFSET.load(Ordering::Relaxed)) as *const DomainTls))
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     {
         let p = tsd_slot(DOMAIN_KEY.load(Ordering::Relaxed));
         if p == 0 { None } else { Some(unsafe { &*(p as *const DomainTls) }) }
     }
-    #[cfg(not(any(all(target_os = "linux", target_arch = "x86_64", not(relax)), all(target_os = "macos", target_arch = "aarch64"))))]
+    #[cfg(not(any(all(target_os = "linux", target_arch = "x86_64", not(relax)), all(target_vendor = "apple", target_arch = "aarch64"))))]
     Some(domain_tls())
 }
 /// The thread's `DomainTls`, read the ordinary way; fills the fast paths' TSD slot (macOS arm64)
@@ -301,7 +313,7 @@ fn program_tls() -> Option<&'static DomainTls> {
 #[inline(always)]
 fn program_tls_fill() -> &'static DomainTls {
     let t = domain_tls();
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     if SLOT_GUARD.try_with(|_| ()).is_ok() {
         unsafe { pthread_setspecific(DOMAIN_KEY.load(Ordering::Relaxed), t as *const DomainTls as *const u8) };
     }
@@ -311,8 +323,14 @@ fn program_tls_fill() -> &'static DomainTls {
 /// Hands the thread's chunks back when it ends, however it was started (a thread without
 /// `compiler_thread()` that allocated in the compiler phase would otherwise keep them for good).
 struct ExitGuard;
+/// Threads whose exit destructor was armed (`register_exit`) and that ran it (`ExitGuard`): a
+/// test that finds chunks left after its threads ended says which of the two steps was missing.
+#[cfg(test)]
+pub static EXIT_COUNTS: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 impl Drop for ExitGuard {
     fn drop(&mut self) {
+        #[cfg(test)]
+        EXIT_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         DEFAULT.detach_thread();
         let _ = EXITED.try_with(|e| e.set(true));
     }
@@ -323,7 +341,7 @@ impl Drop for ExitGuard {
 /// a thread's thread-local variables in dyld's own pthread key destructor, which runs before the
 /// JIT's (jit.rs `tls_exit`, which leaves the domain at the end of the program's destructors): a
 /// detach from there read a fresh `DOMAIN` with no chunks, every chunk an exited thread held
-/// stayed attached for good, and Sandbox's thread churn (thousands of short pool and scope
+/// stayed attached for good, and a large app's thread churn (thousands of short pool and scope
 /// threads, ~10 attached 2 MB chunks each) used up the program heap's 64 GB reservation: "memory
 /// allocation of 68 bytes failed" in a thread start, an abort (exit -6). The thread is still
 /// registered in its domain here, so the arena is alive. A program destructor that allocates
@@ -354,7 +372,8 @@ impl Drop for ScratchGuard {
 // That recurses when used under a global allocator. These locks never allocate or park.
 struct Mutex<T> {
     held: AtomicBool,
-    id: usize,
+    /// the contention event's label (an atomic: the static arenas set theirs at their first use)
+    id: AtomicUsize,
     value: UnsafeCell<T>,
 }
 unsafe impl<T: Send> Sync for Mutex<T> {}
@@ -365,7 +384,7 @@ impl<T> Mutex<T> {
     const fn with_id(value: T, id: usize) -> Self {
         Self {
             held: AtomicBool::new(false),
-            id,
+            id: AtomicUsize::new(id),
             value: UnsafeCell::new(value),
         }
     }
@@ -398,7 +417,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
             return MutexGuard(m, PhantomData);
         }
         if spins == 0 {
-            event(m.id);
+            event(m.id.load(Ordering::Relaxed));
         }
         std::hint::spin_loop();
         spins += 1;
@@ -414,7 +433,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// scopes included), so what it builds -- typically a clone of something the job made -- lives in
 /// the heap of the thread's phase (the compiler arena on a compiler thread) and outlives the job.
 /// A result that skips this stays in the job arena: it is still freed by its owner's Drop, it only
-/// pins a job-arena chunk (counted as a job survivor, MAKEPAD_RUN_JOB_CHECK).
+/// pins a job-arena chunk (counted as a job survivor, RELAX_JOB_CHECK).
 pub fn copy_out<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(usize);
     impl Drop for Restore {
@@ -476,6 +495,8 @@ struct Owned {
     live: AtomicUsize,
     /// The arena's trim epoch this chunk's owner last looked at (`owned_tick`)
     trim_seen: usize,
+    /// How far the bump may go without committing more (`State::committed`)
+    limit: usize,
 }
 /// Compiler arena: a chunk is attached to at most one thread, the one that has it as its current
 /// chunk for the class (`remote != NONE` while attached). That thread allocates and frees its own
@@ -493,7 +514,6 @@ struct Chunk {
     /// lock may read it: the owner's thread-local record outlives its attached chunks (a thread
     /// hands every chunk back before its thread-locals go, DomainExitGuard).
     owner_quiet: AtomicUsize,
-    _line: [usize; 1],
     remote: AtomicUsize, // NONE: detached (and closes publication during handoff)
     remote_bytes: AtomicUsize,
     live: AtomicUsize,
@@ -520,15 +540,25 @@ struct State {
     attached: bool,
     committed: usize,
     run: usize,
-    order: usize,
+    /// The chunks of the run starting at `run` (1: a small chunk)
+    units: usize,
     bytes: usize, // requested bytes live in this chunk (burst arena stats only)
     /// A large block handed out from the warm large list: its pages hold old bytes, so
     /// `alloc_zeroed` writes the zeros the pool's decommitted runs would have given.
     dirty: bool,
+    /// Detached: the live blocks this chunk had when it last gave its whole free granules back
+    /// (`trim_detached`; usize::MAX: not since it was last handed back). Attached to a waiting
+    /// owner: the monitor's `idle_mark` of the chunk at its last pass (`settle_for_waiting_owner`).
+    trim_live: usize,
+    /// Bytes of the carved part given back to the OS (`drop_free_granules`): their slots left the
+    /// free list until the chunk is released.
+    dropped: usize,
 }
 
 // A buddy free-chunk list supports both single chunks and contiguous large mappings.
 // Links and order markers stay outside mappings; splitting/merging never touches pages.
+// A run of any whole number of chunks is cut from the buddy block it rounds up to, and the rest
+// goes back at once: rounded up to a power of two, a 33-chunk Vec held 64 chunks of address.
 struct Pool {
     heads: [usize; MAX_ORDER + 1],
     next: [usize; N],
@@ -536,18 +566,6 @@ struct Pool {
     order: [u8; N],
 }
 impl Pool {
-    const fn new() -> Self {
-        let mut heads = [NONE; MAX_ORDER + 1];
-        heads[MAX_ORDER] = 0;
-        let mut order = [u8::MAX; N];
-        order[0] = MAX_ORDER as u8;
-        Self {
-            heads,
-            next: [NONE; N],
-            prev: [NONE; N],
-            order,
-        }
-    }
     fn remove(&mut self, i: usize, order: usize) {
         let (prev, next) = (self.prev[i], self.next[i]);
         if prev == NONE {
@@ -578,6 +596,30 @@ impl Pool {
             self.push(i + (1 << o), o);
         }
         Some(i)
+    }
+    /// A run of `units` chunks: the buddy block it rounds up to, less its tail, which goes back
+    /// as the aligned blocks it splits into (a run starts on a multiple of that block's size, so
+    /// every piece of it is a buddy block too).
+    fn take_units(&mut self, units: usize) -> Option<usize> {
+        let order = units.next_power_of_two().trailing_zeros() as usize;
+        let i = self.take(order)?;
+        let mut o = units;
+        while o < 1 << order {
+            let b = o.trailing_zeros() as usize;
+            self.release(i + o, b);
+            o += 1 << b;
+        }
+        Some(i)
+    }
+    /// Gives back the run `take_units` gave, as its buddy blocks (largest first).
+    fn release_units(&mut self, run: usize, units: usize) {
+        let mut o = 0;
+        for b in (0..=MAX_ORDER).rev() {
+            if units & 1 << b != 0 {
+                self.release(run + o, b);
+                o += 1 << b;
+            }
+        }
     }
     fn release(&mut self, mut i: usize, mut order: usize) {
         while order < MAX_ORDER {
@@ -630,16 +672,16 @@ impl Partial {
 /// Granule of the page release: the OS page on x86-64 (4 KB), else a multiple of every page
 /// size in use there (4 KB, 16 KB). A chunk that keeps a few scattered blocks pins one granule
 /// each: after a settle rebuild the compiler arena held 120-220 MB live in 575-720 MB resident
-/// (Sandbox race) at 16 KB.
+/// (a game) at 16 KB.
 #[cfg(target_arch = "x86_64")]
 const GRANULE: usize = 4 << 10;
 #[cfg(not(target_arch = "x86_64"))]
 const GRANULE: usize = 16 << 10;
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 mod os {
     use std::ffi::c_void;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const ANON: i32 = 0x1000;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const ANON: i32 = 0x20;
@@ -670,7 +712,7 @@ mod os {
     }
     /// Linux with transparent huge pages "always": the first touch of a 2 MB-aligned chunk
     /// faults in a whole huge page, so a chunk with a few KB carved (or a few survivors after
-    /// `release`) stays 2 MB resident. Relax's own arenas opt out (Scope cold, x64: 2 GB of
+    /// `release`) stays 2 MB resident. Relax's own arenas opt out (a large app's cold start, x64: 2 GB of
     /// AnonHugePages; the compiler mapping 1.36 GB resident for 254 MB carved). Other targets: nothing.
     pub unsafe fn no_huge_pages(base: usize, size: usize) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -700,7 +742,7 @@ mod os {
         // Linux: MAP_FIXED_NOREPLACE; macOS has none: the hint, kept only when it was honoured
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const FLAGS: i32 = 2 | ANON | 0x100000;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         const FLAGS: i32 = 2 | ANON;
         let p = mmap(at as *mut c_void, size, 0, FLAGS, -1, 0);
         if p as isize == -1 {
@@ -716,7 +758,35 @@ mod os {
     pub unsafe fn unreserve(base: usize, size: usize) {
         munmap(base as *mut c_void, size);
     }
+    /// Resident bytes of `[at, at + size)` (diagnostics only). macOS: the pages the task's footprint
+    /// counts, present and not reusable: a page given back with MADV_FREE_REUSABLE (`release`) stays
+    /// present until the kernel takes it, and mincore counted it (the devhub panel's old chunks:
+    /// 319 MB "resident" for 2 MB live).
+    #[cfg(target_vendor = "apple")]
+    pub unsafe fn resident(at: usize, size: usize) -> usize {
+        extern "C" {
+            static mach_task_self_: u32;
+            fn mach_vm_page_range_query(task: u32, address: u64, size: u64, dispositions: u64, count: *mut u64) -> i32;
+        }
+        const P: usize = 16 << 10;
+        // VM_PAGE_QUERY_PAGE_PRESENT, VM_PAGE_QUERY_PAGE_REUSABLE
+        const PRESENT: i32 = 0x1;
+        const REUSABLE: i32 = 0x800;
+        let mut v = [0i32; 512];
+        let (mut n, mut off) = (0, 0);
+        while off < size {
+            let len = (size - off).min(512 * P);
+            let mut count = ((len + P - 1) / P) as u64;
+            if mach_vm_page_range_query(mach_task_self_, (at + off) as u64, len as u64, v.as_mut_ptr() as u64, &mut count) != 0 {
+                return n;
+            }
+            n += v[..(count as usize).min(512)].iter().filter(|&&d| d & PRESENT != 0 && d & REUSABLE == 0).count() * P;
+            off += len;
+        }
+        n
+    }
     /// Resident bytes of `[at, at + size)` (mincore; diagnostics only).
+    #[cfg(not(target_vendor = "apple"))]
     pub unsafe fn resident(at: usize, size: usize) -> usize {
         extern "C" {
             fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> i32;
@@ -729,23 +799,16 @@ mod os {
             if mincore((at + off) as *mut c_void, len, v.as_mut_ptr()) != 0 {
                 return n;
             }
-            let pages = (len + page_size() - 1) / page_size();
-            n += v[..pages.min(512)].iter().filter(|&&b| b & 1 != 0).count() * page_size();
+            n += v[..(len + P - 1) / P].iter().filter(|&&b| b & 1 != 0).count() * P;
             off += len;
         }
         n
-    }
-    fn page_size() -> usize {
-        #[cfg(target_os = "macos")]
-        return 16 << 10;
-        #[cfg(not(target_os = "macos"))]
-        return 4 << 10;
     }
     pub unsafe fn commit(p: *mut u8, size: usize) -> bool {
         if mprotect(p.cast(), size, 1 | 2) != 0 {
             return false;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             madvise(p.cast(), size, 8);
         } // MADV_FREE_REUSE, balances FREE_REUSABLE
@@ -756,18 +819,18 @@ mod os {
     /// replaced by a fresh PROT_NONE mapping, which also drops its pages at once).
     /// Returns the pages to the OS and keeps the mapping readable and writable.
     pub unsafe fn release(p: *mut u8, size: usize) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         const ADVICE: i32 = 7; // MADV_FREE_REUSABLE
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const ADVICE: i32 = 4; // MADV_DONTNEED
         madvise(p.cast(), size, ADVICE) == 0
     }
     pub unsafe fn decommit(p: *mut u8, size: usize, zero: bool) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         const ADVICE: i32 = 7; // MADV_FREE_REUSABLE: removed from task footprint now
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const ADVICE: i32 = 4; // MADV_DONTNEED
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if zero {
             // MAP_PRIVATE | MAP_ANON | MAP_FIXED
             return mmap(p.cast(), size, 0, 2 | ANON | 0x10, -1, 0) as usize == p as usize;
@@ -784,12 +847,27 @@ mod os {
 
 #[cfg(windows)]
 mod os {
-    use relax_session::win32::{MemoryBasicInformation, VirtualAlloc, VirtualFree, VirtualQuery};
+    use relax_session::win32::{DiscardVirtualMemory, GetCurrentProcess, K32QueryWorkingSetEx, MemoryBasicInformation, VirtualAlloc, VirtualFree, VirtualQuery, WorkingSetExInformation};
     pub unsafe fn no_huge_pages(_base: usize, _size: usize) {}
     pub const THP: bool = false;
     pub unsafe fn huge_pages(_base: usize, _size: usize, _on: bool) {}
-    pub unsafe fn resident(_at: usize, _size: usize) -> usize {
-        0
+    /// Resident bytes of `[at, at + size)`: the pages in the working set (diagnostics only).
+    pub unsafe fn resident(at: usize, size: usize) -> usize {
+        const P: usize = 4096;
+        let mut v = [WorkingSetExInformation { addr: std::ptr::null_mut(), attributes: 0 }; 512];
+        let (mut n, mut off) = (0, 0);
+        while off < size {
+            let pages = ((size - off + P - 1) / P).min(512);
+            for (i, e) in v[..pages].iter_mut().enumerate() {
+                e.addr = (at + off + i * P) as *mut u8;
+            }
+            if K32QueryWorkingSetEx(GetCurrentProcess(), v.as_mut_ptr(), (pages * std::mem::size_of::<WorkingSetExInformation>()) as u32) == 0 {
+                return n;
+            }
+            n += v[..pages].iter().filter(|e| e.attributes & 1 != 0).count() * P;
+            off += pages * P;
+        }
+        n
     }
     pub unsafe fn reserve(size: usize, align: usize, _label: &'static std::ffi::CStr) -> usize {
         let raw = VirtualAlloc(std::ptr::null_mut(), size + align, 0x2000, 1) as usize;
@@ -812,8 +890,9 @@ mod os {
     pub unsafe fn commit(p: *mut u8, size: usize) -> bool {
         !VirtualAlloc(p.cast(), size, 0x1000, 4).is_null()
     }
+    /// The pages leave the working set now (MEM_RESET only marks them, for later); still committed.
     pub unsafe fn release(p: *mut u8, size: usize) -> bool {
-        !VirtualAlloc(p.cast(), size, 0x80000, 4).is_null() // MEM_RESET
+        DiscardVirtualMemory(p, size) == 0
     }
     pub unsafe fn decommit(p: *mut u8, size: usize, _zero: bool) -> bool {
         VirtualFree(p.cast(), size, 0x4000) != 0
@@ -825,9 +904,22 @@ mod os {
 /// Ids of domain arenas: never reused, so a thread's stale `DOMAIN_ARENA` cannot match a new arena
 /// allocated at the address of a dropped one.
 static NEXT_ARENA_ID: AtomicUsize = AtomicUsize::new(1);
+/// The mapping of a region's tables (`add_region`).
+const REGION_TABLES: usize = (std::mem::size_of::<Arena>() + PAGE - 1) & !(PAGE - 1);
+/// Every domain heap region's addresses lie in [HEAPS_LOW, HEAPS_HIGH): conservative bounds that
+/// only widen, so a native free of any other block skips the heap lookup (domain.rs).
+pub static HEAPS_LOW: AtomicUsize = AtomicUsize::new(usize::MAX);
+pub static HEAPS_HIGH: AtomicUsize = AtomicUsize::new(0);
+/// Unmaps a region `add_region` made (its range and tables).
+unsafe fn drop_region(r: *mut Arena) {
+    std::ptr::drop_in_place(r);
+    os::unreserve(r as usize, REGION_TABLES);
+}
 
 
 pub struct Arena {
+    /// The owning heap's immutable allocator entries, installed before publishing this region.
+    pub(super) program: AtomicPtr<super::domain::ProgramAllocator>,
     dynamic: bool,
     id: usize,
     base: AtomicUsize,
@@ -840,7 +932,7 @@ pub struct Arena {
     headers: [Chunk; N],
     pool: Mutex<Pool>,
     partial: Mutex<Partial>,
-    /// MAKEPAD_RUN_HEAP_CHECK (program heaps): one bit per 16 bytes of the reservation, set while
+    /// RELAX_HEAP_CHECK (program heaps): one bit per 16 bytes of the reservation, set while
     /// a block starts there (0: off). See `heap_check_on`.
     live_bits: AtomicUsize,
     /// Program heaps: advanced once a second by the monitor (`densify`). A thread's current chunk
@@ -848,74 +940,102 @@ pub struct Arena {
     /// (`owned_tick`): no other thread may touch its free list, and the thread itself frees into
     /// it, so the free pages of a thread's current chunks are released by the thread.
     trim_epoch: AtomicUsize,
+    /// Domain heaps: the heap's first region (null: this is it), which is the heap as
+    /// `current_domain` names it, and the region after this one (null: none). A heap whose regions
+    /// are full reserves another (`grow`); each lives until the first region is dropped.
+    first: AtomicPtr<Arena>,
+    next: AtomicPtr<Arena>,
+    /// A region reserved for one block larger than RESERVE: its size (0: a RESERVE region).
+    single: AtomicUsize,
+    /// Held while a region is added to the chain (first region only).
+    growing: Mutex<()>,
 }
-static DEFAULT: Arena = Arena::new();
+// all zero: in the binary's zero-fill section, not 7 MB of initialised data in it (iOS); `init`
+// sets what is not zero at the first use (`init_zeroed`), as `create` does for a domain arena.
+// SAFETY: every field has a valid all-zero representation (create relies on it too).
+static DEFAULT: Arena = unsafe { std::mem::zeroed() };
+/// The heaps' true bounds in the child of a plain fork, which opened HEAPS_LOW/HIGH to every
+/// address (`close_for_fork_child`): the parent's, and those of regions reserved since.
+static PARENT_LOW: AtomicUsize = AtomicUsize::new(usize::MAX);
+static PARENT_HIGH: AtomicUsize = AtomicUsize::new(0);
+/// In the child of a plain fork: whether `p` may be a block of a domain heap (the true bounds).
+#[inline]
+pub fn in_parent_heaps(p: *mut u8) -> bool {
+    let a = p as usize;
+    a >= PARENT_LOW.load(Ordering::Acquire) && a < PARENT_HIGH.load(Ordering::Acquire)
+}
+/// Close every arena before releasing any inherited guards in the child of a plain fork. The
+/// paths a parent takes read nothing new for it: the closing changes what they read already.
+/// The calling thread, the child's only one, forgets its chunks ([`forget_thread_chunks`]), so
+/// its allocations and frees miss the fast paths and reach the slow ones, where the closed flag
+/// is read, before any arena lock (`alloc_slow`, `dealloc_slow`). The heaps' bounds open to
+/// every address, so every free that is not an arena's reaches `dealloc_other` (domain.rs),
+/// which finds the child's own system blocks first and leaves the rest to the true bounds
+/// (`in_parent_heaps`). A check at the head of every allocation and free cost a burst arena's
+/// frees 7% and a cold JIT compile 1% (11-23).
+pub fn close_for_fork_child() {
+    // (a nested fork's child: the bounds were opened by its parent, the true ones kept)
+    if !super::ARENAS_CLOSED.swap(true, Ordering::AcqRel) {
+        PARENT_LOW.fetch_min(HEAPS_LOW.swap(0, Ordering::AcqRel), Ordering::AcqRel);
+        PARENT_HIGH.fetch_max(HEAPS_HIGH.swap(usize::MAX, Ordering::AcqRel), Ordering::AcqRel);
+    }
+    forget_thread_chunks();
+}
+
+/// The calling thread's chunk caches, forgotten in the child of a plain fork: nothing is handed
+/// back (that takes the locks), the chunks stay as they are for good.
+pub fn forget_thread_chunks() {
+    let mine = CURRENT.try_with(|c| c.replace([NO_CURRENT; CLASSES]));
+    let domain = DOMAIN.try_with(|t| t.current.replace([NO_CURRENT; CLASSES]));
+    // (a test's simulated child: its thread takes them back as it reopens)
+    #[cfg(test)]
+    let _ = FORGOTTEN.try_with(|f| f.set(Some((mine.unwrap_or([NO_CURRENT; CLASSES]), domain.unwrap_or([NO_CURRENT; CLASSES])))));
+    #[cfg(not(test))]
+    let _ = (mine, domain);
+}
+
+#[cfg(test)]
+thread_local! { static FORGOTTEN: Cell<Option<([Current; CLASSES], [Current; CLASSES])>> = const { Cell::new(None) }; }
+
+/// The chunks `forget_thread_chunks` made this thread forget, its own again (a test's reopen).
+#[cfg(test)]
+pub(super) fn remember_thread_chunks() {
+    if let Some((mine, domain)) = FORGOTTEN.try_with(|f| f.take()).ok().flatten() {
+        let _ = CURRENT.try_with(|c| c.set(mine));
+        let _ = DOMAIN.try_with(|t| t.current.set(domain));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn reopen_after_test() {
+    super::ARENAS_CLOSED.store(false, Ordering::Relaxed);
+    HEAPS_LOW.store(PARENT_LOW.swap(usize::MAX, Ordering::AcqRel), Ordering::Release);
+    HEAPS_HIGH.store(PARENT_HIGH.swap(0, Ordering::AcqRel), Ordering::Release);
+    remember_thread_chunks();
+}
+
+#[cfg(test)]
+pub(super) fn hold_partial() -> impl Drop { lock(&DEFAULT.partial) }
+
 impl Arena {
-    const fn new() -> Self {
-        Self {
-            dynamic: false,
-            id: 0,
-            base: AtomicUsize::new(0),
-            init: Mutex::new(false),
-            committed: AtomicUsize::new(0),
-            chunks: AtomicUsize::new(0),
-            warm: Mutex::with_id(
-                Warm {
-                    runs: [(0, 0); WARM_MAX],
-                    len: 0,
-                    bytes: 0,
-                },
-                2,
-            ),
-            warm_large: Mutex::with_id(
-                WarmLarge {
-                    runs: [(0, 0, 0); WARM_LARGE_MAX],
-                    len: 0,
-                    bytes: 0,
-                },
-                2,
-            ),
-            headers: [const {
-                Chunk {
-                    account: AtomicUsize::new(0),
-                    owned: UnsafeCell::new(Owned { free: 0, bump: AtomicUsize::new(0), stride: 0, live: AtomicUsize::new(0), trim_seen: 0 }),
-                    owner_quiet: AtomicUsize::new(0),
-                    _line: [0; 1],
-                    remote: AtomicUsize::new(NONE),
-                    remote_bytes: AtomicUsize::new(0),
-                    live: AtomicUsize::new(0),
-                    in_part: AtomicBool::new(false),
-                    huge: AtomicBool::new(false),
-                    old: AtomicBool::new(false),
-                    state: Mutex::new(State {
-                        released: true,
-                        generation: 0,
-                        free: 0,
-                        bump: 0,
-                        stride: 0,
-                        class: 0,
-                        attached: false,
-                        committed: 0,
-                        run: 0,
-                        order: 0,
-                        bytes: 0,
-                        dirty: false,
-                    }),
-                }
-            }; N],
-            pool: Mutex::with_id(Pool::new(), 1),
-            partial: Mutex::with_id(
-                Partial {
-                    heads: [0; CLASSES],
-                    next: [0; N],
-                    prev: [0; N],
-                    class: [0; N],
-                },
-                3,
-            ),
-            live_bits: AtomicUsize::new(0),
-            trim_epoch: AtomicUsize::new(0),
+    /// The fields of an all-zero arena that are not zero: free-list and pool links (NONE), the
+    /// chunks released, the pool's one whole-reservation run, the locks' event labels.
+    unsafe fn init_zeroed(&self) {
+        for h in &self.headers {
+            h.remote.store(NONE, Ordering::Relaxed);
+            (*h.state.value.get()).released = true;
         }
+        let pool = &mut *self.pool.value.get();
+        pool.heads.fill(NONE);
+        pool.heads[MAX_ORDER] = 0;
+        pool.next.fill(NONE);
+        pool.prev.fill(NONE);
+        pool.order.fill(u8::MAX);
+        pool.order[0] = MAX_ORDER as u8;
+        self.pool.id.store(1, Ordering::Relaxed);
+        self.warm.id.store(2, Ordering::Relaxed);
+        self.warm_large.id.store(2, Ordering::Relaxed);
+        self.partial.id.store(3, Ordering::Relaxed);
     }
 
     pub fn create() -> Option<Box<Self>> {
@@ -929,26 +1049,170 @@ impl Arena {
             let a = &mut *p;
             a.dynamic = true;
             a.id = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
-            for h in &a.headers {
-                h.remote.store(NONE, Ordering::Relaxed);
-                (*h.state.value.get()).released = true;
-            }
-            let pool = &mut *a.pool.value.get();
-            pool.heads.fill(NONE);
-            pool.heads[MAX_ORDER] = 0;
-            pool.next.fill(NONE);
-            pool.prev.fill(NONE);
-            pool.order.fill(u8::MAX);
-            pool.order[0] = MAX_ORDER as u8;
+            a.init_zeroed();
             if heap_check_on() {
                 a.live_bits.store(os_bits_map(), Ordering::Relaxed);
             }
             let a = Box::from_raw(p);
-            if a.init() {
+            // Private until DomainHeap publishes it. A child may create a domain,
+            // but takes no arena lock and serves its allocations from the system heap.
+            a.reserve_region();
+            if a.base.load(Ordering::Relaxed) != 0 {
                 Some(a)
             } else {
                 None
             }
+        }
+    }
+    /// The first region of this one's heap: the heap as `current_domain` names it.
+    #[inline]
+    fn first(&self) -> &Arena {
+        match unsafe { self.first.load(Ordering::Relaxed).as_ref() } {
+            Some(f) => f,
+            None => self,
+        }
+    }
+    /// The regions of this one's heap, first to last (a domain heap; any other arena is one region).
+    pub fn regions(&self) -> impl Iterator<Item = &Arena> {
+        std::iter::successors(Some(self.first()), |r| unsafe { r.next.load(Ordering::Acquire).as_ref() })
+    }
+    /// The bytes this region reserved.
+    fn reach(&self) -> usize {
+        match self.single.load(Ordering::Relaxed) {
+            0 => RESERVE,
+            n => n,
+        }
+    }
+    fn holds(&self, p: *mut u8) -> bool {
+        let base = self.base.load(Ordering::Relaxed);
+        base != 0 && (p as usize).wrapping_sub(base) < self.reach()
+    }
+    /// The region of this one's heap that holds `p`, this one first.
+    #[inline]
+    pub fn region_of(&self, p: *mut u8) -> Option<&Arena> {
+        if self.owns(p) {
+            return Some(self);
+        }
+        self.other_region_of(p)
+    }
+    #[cold]
+    #[inline(never)]
+    fn other_region_of(&self, p: *mut u8) -> Option<&Arena> {
+        self.regions().find(|r| r.holds(p))
+    }
+    /// A new region at the end of this heap's chain (`single`: reserved for one block of that many
+    /// bytes; 0: a RESERVE region). Its tables are mapped, not allocated: in the run phase a domain
+    /// thread's native allocations come from its own heap (memstat `run_alloc`), the full one.
+    unsafe fn add_region(&self, single: usize) -> Option<&Arena> {
+        let first = self.first();
+        let at = os::reserve(REGION_TABLES, PAGE, c"relax-domain tables");
+        if at == 0 {
+            return None;
+        }
+        if !os::commit(at as *mut u8, REGION_TABLES) {
+            os::unreserve(at, REGION_TABLES);
+            return None;
+        }
+        // fresh pages read as zero: every field's valid all-zero state, as `create` has it
+        let r = &mut *(at as *mut Arena);
+        *r.program.get_mut() = first.program.load(Ordering::Relaxed);
+        r.dynamic = true;
+        r.id = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
+        r.init_zeroed();
+        r.first.store(first as *const Arena as *mut Arena, Ordering::Relaxed);
+        r.single.store(single, Ordering::Relaxed);
+        if single != 0 {
+            // the one block takes chunk 0 (`take_run`): nothing for the pool
+            let pool = &mut *r.pool.value.get();
+            pool.heads[MAX_ORDER] = NONE;
+            pool.order[0] = u8::MAX;
+        } else if heap_check_on() {
+            r.live_bits.store(os_bits_map(), Ordering::Relaxed);
+        }
+        if !r.init() {
+            drop_region(r);
+            return None;
+        }
+        let mut last = first;
+        while let Some(n) = last.next.load(Ordering::Acquire).as_ref() {
+            last = n;
+        }
+        last.next.store(r as *mut Arena, Ordering::Release);
+        Some(r)
+    }
+    /// A domain heap's block this region has no room for (`alloc_slow` step 2 or 3): another region
+    /// of the heap serves it, first to last (the earliest have had the longest to free space), or
+    /// a new one; a block larger than a region gets a region of its own. A thread inside this
+    /// region moves into the region that serves it: its current chunks go back here, and its next
+    /// blocks come from there. One thread at a time adds a region, so a burst of threads that
+    /// find the heap full adds one.
+    #[cold]
+    #[inline(never)]
+    unsafe fn grow(&self, l: Layout, small: bool, class: usize, requested: usize, span: usize, step: u32) -> *mut u8 {
+        let single = if span > RESERVE { (span + CHUNK - 1) & !(CHUNK - 1) } else { 0 };
+        // (a block of a region of its own starts at the region: chunk 0 holds its state)
+        if !self.dynamic || WEB_AT != 0 || single != 0 && l.align() > CHUNK {
+            self.alloc_failed(step, l);
+            return null_mut();
+        }
+        let first = self.first();
+        let enter = self.cache_fast() && single == 0;
+        let _adding = lock(&first.growing);
+        for r in first.regions() {
+            let fits = if single != 0 { r.single.load(Ordering::Relaxed) >= single } else { r.single.load(Ordering::Relaxed) == 0 };
+            if !std::ptr::eq(r, self) && fits {
+                let p = r.alloc_moved(l, small, class, requested, enter);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+        }
+        let p = match first.add_region(single) {
+            Some(r) => r.alloc_moved(l, small, class, requested, enter),
+            None => null_mut(),
+        };
+        if p.is_null() {
+            self.alloc_failed(step, l);
+        }
+        p
+    }
+    /// `grow`'s allocation in this region; `enter`: the calling thread moves into it first.
+    unsafe fn alloc_moved(&self, l: Layout, small: bool, class: usize, requested: usize, enter: bool) -> *mut u8 {
+        if enter {
+            let t = domain_tls();
+            if let Some(cur) = t.arena.get().as_ref() {
+                cur.detach_thread();
+            }
+            self.enter_thread();
+        }
+        self.alloc_slow(l, small, class, requested, false)
+    }
+    /// A run of `units` chunks of this region: from the pool, or a region for one block its chunk
+    /// 0 while that is free (a claim under its lock; `unclaim` and the free put it back).
+    fn take_run(&self, units: usize) -> Option<usize> {
+        if self.single.load(Ordering::Relaxed) == 0 {
+            return lock(&self.pool).take_units(units);
+        }
+        let mut s = lock(&self.headers[0].state);
+        if units * CHUNK > self.reach() || !s.released || s.committed != 0 {
+            return None;
+        }
+        s.released = false;
+        Some(0)
+    }
+    /// A run `take_run` gave that was never used.
+    fn unclaim(&self, run: usize, units: usize) {
+        if self.single.load(Ordering::Relaxed) == 0 {
+            lock(&self.pool).release_units(run, units);
+        } else {
+            lock(&self.headers[0].state).released = true;
+        }
+    }
+    /// A run whose chunk state is released and decommitted (its lock held) goes back: to the pool,
+    /// or (a region for one block) it is free once its state says so.
+    fn give_back(&self, run: usize, units: usize) {
+        if self.single.load(Ordering::Relaxed) == 0 {
+            lock(&self.pool).release_units(run, units);
         }
     }
     /// `with` on the thread's chunk cache. `try_with` of a const TLS without a destructor never
@@ -964,7 +1228,7 @@ impl Arena {
             Err(_) => std::process::abort(),
         }
     }
-    fn try_current<R>(&self, f: impl FnOnce(&Cell<[Current; CLASSES]>) -> R) -> Result<R, std::thread::AccessError> {
+    fn try_current<R>(&self, f: impl FnOnce(&Cell<[Current; CLASSES]>) -> R) -> Result<R, makepad_thread_local::AccessError> {
         if self.dynamic {
             Ok(f(&domain_tls().current))
         } else {
@@ -1009,7 +1273,7 @@ impl Arena {
         // locked paths, which keep the live bits
         self.cache_fast() && (self.dynamic || !EXITED.with(|e| e.get())) && self.live_bits.load(Ordering::Relaxed) == 0
     }
-    /// MAKEPAD_RUN_HEAP_CHECK: sets (`live`) or clears the live bit of the block at `p`; returns
+    /// RELAX_HEAP_CHECK: sets (`live`) or clears the live bit of the block at `p`; returns
     /// whether it was set before. No-op (true for a clear, false for a set) when the check is off.
     #[inline]
     fn mark(&self, p: usize, live: bool) -> bool {
@@ -1023,7 +1287,7 @@ impl Arena {
         let old = if live { w.fetch_or(m, Ordering::Relaxed) } else { w.fetch_and(!m, Ordering::Relaxed) };
         old & m != 0
     }
-    /// MAKEPAD_RUN_HEAP_CHECK: a block marked in `committed` bytes of chunk `index` (one being
+    /// RELAX_HEAP_CHECK: a block marked in `committed` bytes of chunk `index` (one being
     /// released), or None.
     fn live_in(&self, index: usize, committed: usize) -> Option<usize> {
         let bits = self.live_bits.load(Ordering::Relaxed);
@@ -1051,7 +1315,7 @@ impl Arena {
     /// and the remote list opens. Called with the chunk's lock held.
     unsafe fn attach(&self, h: &Chunk, s: &State) {
         // (a chunk taken from the lists had its free pages released there: no trim before the next epoch)
-        *h.owned.get() = Owned { free: s.free, bump: AtomicUsize::new(s.bump), stride: s.stride, live: AtomicUsize::new(h.live.load(Ordering::Relaxed)), trim_seen: self.trim_epoch.load(Ordering::Relaxed) };
+        *h.owned.get() = Owned { free: s.free, bump: AtomicUsize::new(s.bump), stride: s.stride, live: AtomicUsize::new(h.live.load(Ordering::Relaxed)), limit: s.committed, trim_seen: self.trim_epoch.load(Ordering::Relaxed) };
         if self.dynamic {
             let q = DOMAIN.try_with(|t| &t.quiet as *const AtomicU8 as usize).unwrap_or(0);
             h.owner_quiet.store(q, Ordering::Relaxed);
@@ -1079,6 +1343,7 @@ impl Arena {
         s.bump = o.bump.load(Ordering::Relaxed);
         h.live.store(o.live.load(Ordering::Relaxed), Ordering::Relaxed);
         s.attached = false;
+        s.trim_live = usize::MAX;
         if o.live.load(Ordering::Relaxed) == 0 {
             self.release_empty(index, s);
         } else if s.free != 0 || s.bump + s.stride <= CHUNK {
@@ -1104,7 +1369,7 @@ impl Arena {
     /// here are rare). An emptied chunk that has been carved far goes back at once (its pages are released as before; a lightly
     /// used one stays the thread's, ready for its next block). In a program heap, a chunk carved
     /// far whose live blocks fill under a quarter of it gives its whole free granules to the OS,
-    /// once per trim epoch: a thread's current chunks keep what a burst left free (Sandbox: 122 MB
+    /// once per trim epoch: a thread's current chunks keep what a burst left free (a large app: 122 MB
     /// of whole free 4 KB pages in 800 current chunks of 55 threads), and only the owner may
     /// rewrite its free list. The released slots leave the list until the chunk is handed back.
     #[inline]
@@ -1147,36 +1412,68 @@ impl Arena {
             return;
         }
         o.trim_seen = epoch;
-        let _s = lock(&h.state);
+        let mut s = lock(&h.state);
         let chunk = self.base.load(Ordering::Relaxed) + index * CHUNK;
-        if let Some(head) = self.drop_free_granules(index, chunk, o.stride, bump, o.free) {
+        if let Some(head) = self.drop_free_granules(index, &mut s, chunk, o.stride, bump, o.free) {
             o.free = head;
+        }
+    }
+    /// A detached chunk `index` of a program heap (its lock held, `live` blocks) that a free left
+    /// sparse, its live blocks filling under a quarter of what it carved, gives its whole free
+    /// granules back at once, and again each time its live blocks halve: a chunk emptied by a
+    /// burst of frees is walked a few times, not at every free. They went back only on a trim,
+    /// which a program at rest gets only when something compiles (a large app kept them through hours of
+    /// edits).
+    unsafe fn trim_detached(&self, index: usize, s: &mut State, live: usize) {
+        if s.stride == 0 || s.committed == 0 || s.bump < OWNED_TRIM_MIN || live * s.stride * 4 >= s.bump || live * 2 > s.trim_live {
+            return;
+        }
+        s.trim_live = live;
+        let chunk = self.base.load(Ordering::Relaxed) + index * CHUNK;
+        let (stride, bump, free) = (s.stride, s.bump, s.free);
+        if let Some(head) = self.drop_free_granules(index, s, chunk, stride, bump, free) {
+            s.free = head;
         }
     }
     /// The monitor (`densify`, chunk `index` attached, its lock held) settles a current chunk whose
     /// owner is blocked in a wait, as the owner's own pass would: the blocks other threads freed
     /// into it are its free list's again, and, sparse, it gives its whole free pages back. A pool
     /// worker that did a job and now waits for the next kept what the others freed of its blocks
-    /// (Scope: 25-55 MB on the remote lists of waiting workers). The owner's `quiet` word makes it
-    /// safe: taken from QUIET_WAITING, the owner, waking, waits for it to be handed back.
-    unsafe fn settle_for_waiting_owner(&self, index: usize, h: &Chunk, epoch: usize) {
+    /// (25-55 MB on the remote lists of waiting workers in one measured app). A chunk that sat through a whole
+    /// epoch unchanged gives its whole free pages back at any fill, once: the waiting pool workers
+    /// of one measured app session held 155 MB of whole free pages in current chunks at least a quarter
+    /// live, which the sparse rule never trims. A busy owner changes its chunks between passes and
+    /// is never walked for it. A trim the program asks for (`trim`, `force`) walks it at once, at
+    /// any fill, unless it was walked at this very state. The owner's `quiet` word makes it safe:
+    /// taken from QUIET_WAITING, the owner, waking, waits for it to be handed back.
+    unsafe fn settle_for_waiting_owner(&self, index: usize, h: &Chunk, s: &mut State, epoch: usize, force: bool) {
         let q = h.owner_quiet.load(Ordering::Relaxed);
-        if !COMPILER || q == 0 || h.remote.load(Ordering::Relaxed) == 0 {
+        if !COMPILER || q == 0 {
             return;
         }
         let q = &*(q as *const AtomicU8);
         if q.compare_exchange(QUIET_WAITING, QUIET_SETTLING, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return;
         }
-        self.drain(h, h.remote.swap(0, Ordering::Acquire));
+        if h.remote.load(Ordering::Relaxed) != 0 {
+            self.drain(h, h.remote.swap(0, Ordering::Acquire));
+        }
         let o = &mut *h.owned.get();
         let (live, bump) = (o.live.load(Ordering::Relaxed), o.bump.load(Ordering::Relaxed));
-        if bump >= OWNED_TRIM_MIN && live * o.stride * 4 < bump && o.trim_seen != epoch {
+        let mark = idle_mark(o.free, live, bump);
+        let sparse = live * o.stride * 4 < bump && o.trim_seen != epoch;
+        let idle = s.trim_live == mark;
+        let walked = s.trim_live == mark | 1;
+        if bump >= OWNED_TRIM_MIN && (sparse || idle || force && !walked) {
             o.trim_seen = epoch;
             let chunk = self.base.load(Ordering::Relaxed) + index * CHUNK;
-            if let Some(head) = self.drop_free_granules(index, chunk, o.stride, bump, o.free) {
+            if let Some(head) = self.drop_free_granules(index, s, chunk, o.stride, bump, o.free) {
                 o.free = head;
             }
+            // walked at this state: the next pass walks it only after it changed and sat again
+            s.trim_live = idle_mark(o.free, live, bump) | 1;
+        } else if s.trim_live & !1 != mark {
+            s.trim_live = mark;
         }
         q.store(QUIET_WAITING, Ordering::Release);
     }
@@ -1208,6 +1505,42 @@ impl Arena {
             }
         }
     }
+    /// A trim the program asked for (`trim`), on its own thread `t` inside this program heap: its
+    /// current chunks give their whole free pages back at any fill, as a waiting owner's do,
+    /// after taking what other threads freed into them; an emptied one goes back. An app asks from
+    /// a pool worker at its quiet points, and its own chunks were the ones the trim skipped.
+    unsafe fn owner_trim(&self, t: &DomainTls) {
+        let epoch = self.trim_epoch.load(Ordering::Relaxed);
+        for class in 0..CLASSES {
+            let c = t.current.as_ptr().cast::<Current>().add(class).read();
+            if c.index == NONE {
+                continue;
+            }
+            let h = self.headers.get_unchecked(c.index);
+            if h.remote.load(Ordering::Relaxed) != 0 {
+                self.drain(h, h.remote.swap(0, Ordering::Acquire));
+            }
+            let o = &mut *h.owned.get();
+            let (live, bump) = (o.live.load(Ordering::Relaxed), o.bump.load(Ordering::Relaxed));
+            if live == 0 && bump > OWNED_KEEP_MAX {
+                self.release_emptied(c.index, class);
+                continue;
+            }
+            if bump < OWNED_TRIM_MIN {
+                continue;
+            }
+            let mut s = lock(&h.state);
+            if s.trim_live == idle_mark(o.free, live, bump) | 1 {
+                continue;
+            }
+            o.trim_seen = epoch;
+            let chunk = self.base.load(Ordering::Relaxed) + c.index * CHUNK;
+            if let Some(head) = self.drop_free_granules(c.index, &mut s, chunk, o.stride, bump, o.free) {
+                o.free = head;
+            }
+            s.trim_live = idle_mark(o.free, live, bump) | 1;
+        }
+    }
     /// The thread's current chunk of `class` has no live block left and a large carved part: it
     /// leaves the thread and its pages go back to the OS (or the warm list).
     #[cold]
@@ -1229,7 +1562,7 @@ impl Arena {
         if s.stride != 0 && s.bump <= WARM_TOUCHED_MAX && self.warm_put(index, s.bump) {
             return;
         }
-        if self.dynamic && s.stride == 0 && index == s.run && s.committed <= WARM_LARGE_ONE_MAX && self.warm_large_put(index, s.committed, s.order) {
+        if self.dynamic && s.stride == 0 && index == s.run && s.committed <= WARM_LARGE_ONE_MAX && self.warm_large_put(index, s.committed, s.units) {
             return;
         }
         event(E_DECOMMIT);
@@ -1239,42 +1572,62 @@ impl Arena {
             self.committed.fetch_sub(s.committed, Ordering::Relaxed);
             self.chunks.fetch_sub((s.committed + CHUNK - 1) / CHUNK, Ordering::Relaxed);
             s.committed = 0;
-            lock(&self.pool).release(s.run, s.order);
+            self.give_back(s.run, s.units);
         }
     }
     pub fn committed(&self) -> usize {
         self.committed.load(Ordering::Relaxed)
     }
+    /// This region's address range.
     pub fn range(&self) -> (usize, usize) {
-        (self.base.load(Ordering::Acquire), RESERVE)
+        (self.base.load(Ordering::Acquire), self.reach())
     }
     /// Reserves the address range on first use. False when the OS refused (callers then fall back
     /// to the system heap).
     pub fn init(&self) -> bool {
+        if arenas_closed() { return false; }
         if self.base.load(Ordering::Acquire) == 0 {
             let mut tried = lock(&self.init);
             if !*tried {
                 *tried = true;
-                let base = unsafe {
-                    if WEB_AT != 0 {
-                        os::reserve_at(WEB_AT, RESERVE, LABEL)
-                    } else {
-                        os::reserve(RESERVE, CHUNK, if self.dynamic { c"makepad-run-domain" } else { LABEL })
-                    }
-                };
-                // every arena. A domain heap (the program's heap, as its malloc would be) gets
-                // them back per chunk once a chunk is dense (`densify`): huge pages everywhere cost
-                // Scope 2-2.4 GB resident for 100 MB in use, none at all cost Sandbox race warm
-                // frames +4% UI-thread CPU and cold start +5 s on a node (JITMEM.REPORT.md)
-                if base != 0 {
-                    unsafe { os::no_huge_pages(base, RESERVE) };
-                }
-                self.base.store(base, Ordering::Release);
+                self.reserve_region();
             }
         }
         self.base.load(Ordering::Relaxed) != 0
     }
+    // Called under init, or on a freshly created domain arena before publication.
+    fn reserve_region(&self) {
+        // the static arena's non-zero state (a domain arena's was set by `create`)
+        if !self.dynamic {
+            unsafe { self.init_zeroed() };
+        }
+        let base = unsafe {
+            if WEB_AT != 0 {
+                os::reserve_at(WEB_AT, RESERVE, LABEL)
+            } else {
+                os::reserve(self.reach(), CHUNK, if self.dynamic { c"relax-domain" } else { LABEL })
+            }
+        };
+        // every arena. A domain heap (the program's heap, as its malloc would be) gets
+        // them back per chunk once a chunk is dense (`densify`): huge pages everywhere cost
+        // a large app 2-2.4 GB resident for 100 MB in use, none at all cost a game's warm
+        // frames +4% UI-thread CPU and cold start +5 s on a node (JITMEM.REPORT.md)
+        if base != 0 {
+            unsafe { os::no_huge_pages(base, self.reach()) };
+        }
+        if base != 0 && self.dynamic {
+            HEAPS_LOW.fetch_min(base, Ordering::Release);
+            HEAPS_HIGH.fetch_max(base + self.reach(), Ordering::Release);
+            if arenas_closed() {
+                PARENT_LOW.fetch_min(base, Ordering::AcqRel);
+                PARENT_HIGH.fetch_max(base + self.reach(), Ordering::AcqRel);
+            }
+        }
+        self.base.store(base, Ordering::Release);
+    }
     #[inline(always)]
+    /// Whether `p` lies in this region's first RESERVE bytes (all of it but for a region for one
+    /// block, `region_of`).
     pub fn owns(&self, p: *mut u8) -> bool {
         let base = self.base.load(Ordering::Relaxed);
         base != 0 && (p as usize).wrapping_sub(base) < RESERVE
@@ -1282,6 +1635,7 @@ impl Arena {
     /// (committed payload bytes, requested live bytes, committed 2 MB chunk equivalents).
     /// Counters are independent snapshots. Headers/pool metadata are fixed static storage.
     pub fn stats(&self) -> (usize, usize, usize) {
+        if arenas_closed() { return (0, 0, 0); }
         (
             self.committed.load(Ordering::Relaxed),
             // live bytes are kept per chunk: a process-wide counter was one contended cache line
@@ -1293,6 +1647,7 @@ impl Arena {
     /// (bytes touched, bytes in live slots, bytes in large blocks, chunks in the partial list):
     /// touched - live slots = what small chunks hold free; slots - requested = rounding up to the class.
     pub fn detail(&self) -> (usize, usize, usize, usize) {
+        if arenas_closed() { return (0, 0, 0, 0); }
         let (mut touched, mut slots, mut large, mut listed) = (0, 0, 0, 0);
         for h in self.headers.iter() {
             let s = lock(&h.state);
@@ -1322,6 +1677,7 @@ impl Arena {
     /// their live blocks, their live slot bytes, touched bytes of small chunks with <= 4 live
     /// blocks (pinned by a few survivors), large runs, large committed bytes, the 4 largest runs].
     pub fn census(&self) -> [usize; 11] {
+        if arenas_closed() { return [0; 11]; }
         let mut c = [0usize; 11];
         for h in self.headers.iter() {
             let s = lock(&h.state);
@@ -1363,17 +1719,20 @@ impl Arena {
             os::huge_pages(address, len, false);
         }
     }
-    /// Domain heaps (Linux with transparent huge pages): a program heap's chunks are reserved
-    /// without huge pages, and only dense ones get them. A thread keeps a current chunk per size
-    /// class, so a program with 37 threads held 1212 chunks with 166 MB carved (Scope); with huge
-    /// pages everywhere, khugepaged turned every one of them into 2 MB resident (2-2.4 GB for 100
-    /// MB in use), while huge pages are worth having on dense heap data (Sandbox race UI-thread
-    /// CPU). Each pass marks for huge pages, and collapses at once: a thread's current chunk carved
-    /// at least half way, another small chunk at least half full of live blocks, a large block of a
-    /// whole 2 MB or more. A marked chunk no thread allocates in that fell under 1/8 live loses its
-    /// mark (the trim's page release then shrinks it). At most `budget` collapses per pass.
-    /// Returns the collapses done.
+    /// Domain heaps, once a second on every platform: the next trim epoch starts (each thread
+    /// settles its current chunks again, `owned_tick`) and the current chunks of threads blocked in
+    /// a wait are settled for them (`settle_for_waiting_owner`). With transparent huge pages
+    /// (Linux), a program heap's chunks are reserved without huge pages, and only dense ones get
+    /// them. A thread keeps a current chunk per size class, so a program with 37 threads held 1212
+    /// chunks with 166 MB carved (a large app); with huge pages everywhere, khugepaged turned every one of
+    /// them into 2 MB resident (2-2.4 GB for 100 MB in use), while huge pages are worth having on
+    /// dense heap data (a game's UI-thread CPU). Each pass marks for huge pages, and collapses
+    /// at once: a thread's current chunk carved at least half way, another small chunk at least
+    /// half full of live blocks, a large block of a whole 2 MB or more. A marked chunk no thread
+    /// allocates in that fell under 1/8 live loses its mark (the trim's page release then shrinks
+    /// it). At most `budget` collapses per pass. Returns the collapses done.
     pub fn densify(&self, budget: usize) -> usize {
+        if arenas_closed() { return 0; }
         let base = self.base.load(Ordering::Relaxed);
         if !self.dynamic || base == 0 {
             return 0;
@@ -1382,12 +1741,12 @@ impl Arena {
         let epoch = self.trim_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let mut done = 0;
         for (index, h) in self.headers.iter().enumerate() {
-            let s = lock(&h.state);
+            let mut s = lock(&h.state);
             if s.committed == 0 || s.released {
                 continue;
             }
             if s.attached && s.stride != 0 {
-                unsafe { self.settle_for_waiting_owner(index, h, epoch) };
+                unsafe { self.settle_for_waiting_owner(index, h, &mut s, epoch, false) };
             }
             if !os::THP {
                 continue;
@@ -1406,7 +1765,9 @@ impl Arena {
             // a thread's current chunk is hot whatever is live in it at this moment (a frame's
             // temporaries come and go there): carved half way, it is dense enough -- unless its
             // live blocks fill under a quarter of what it carved: that one gives its free pages
-            // back (`owned_tick`), and a huge page would keep them
+            // back (`owned_tick`), and a huge page would keep them. A chunk that gave pages back
+            // never gets one: the collapse would fill those pages again, resident, while their
+            // slots stay off the free list until the chunk is released.
             let attached = s.attached && COMPILER;
             let (dense, sparse) = if attached {
                 // the owner thread updates these without the lock: a racy, approximate read
@@ -1417,7 +1778,7 @@ impl Arena {
             } else {
                 (h.live.load(Ordering::Relaxed) * s.stride >= CHUNK / 2, h.live.load(Ordering::Relaxed) * s.stride < CHUNK / 8)
             };
-            if !huge && s.committed == CHUNK && dense && done < budget {
+            if !huge && s.committed == CHUNK && dense && s.dropped == 0 && done < budget {
                 h.huge.store(true, Ordering::Relaxed);
                 unsafe { os::huge_pages(address, CHUNK, true) };
                 done += 1;
@@ -1433,22 +1794,37 @@ impl Arena {
     /// unlisted (full)], columns [chunks, touched bytes, live slot bytes, resident bytes]; then
     /// [large runs, committed, resident]; then [sparse chunks (live slots under 1/8 of touched),
     /// their resident bytes]; then [chunks committed before the last `mark_old`, their live slot
-    /// bytes, their resident bytes] (`memory`'s arena states).
+    /// bytes, their resident bytes]; then the free granules and the requested bytes of attached
+    /// chunks; then the requested bytes of the large blocks (`memory`'s arena states).
     /// Does block `p` (of this arena) lie in a chunk marked old (`mark_old`)?
     pub fn is_old(&self, p: *const u8) -> bool {
         let base = self.base.load(Ordering::Relaxed);
         let off = (p as usize).wrapping_sub(base);
         base != 0 && off < RESERVE && self.headers[off / CHUNK].old.load(Ordering::Relaxed)
     }
-    /// Every committed chunk is old from now on (`states`' last row; a settle rebuild calls it).
+    /// Every committed chunk is old from now on (`states`' last row; a settle rebuild calls it,
+    /// before it drops the cold state). Old chunks drain: they leave the list of chunks with free
+    /// slots and never join it again, so what is allocated from now on packs into fresh chunks
+    /// instead of filling the holes between the cold state's blocks, and an old chunk is released
+    /// once its last block goes. (Filled holes kept every page of every cold chunk resident: 39 MB
+    /// live held 841 MB on 16 KB pages.) The threads hand their current chunks back at their next
+    /// slow path, so those drain too.
     pub fn mark_old(&self) {
-        for h in self.headers.iter() {
+        if arenas_closed() { return; }
+        for (index, h) in self.headers.iter().enumerate() {
             let s = lock(&h.state);
             h.old.store(s.committed != 0, Ordering::Relaxed);
+            if s.committed != 0 && h.in_part.load(Ordering::Relaxed) {
+                lock(&self.partial).unlink(index, &self.headers);
+            }
+        }
+        if COMPILER && !self.dynamic {
+            HAND_BACK.fetch_add(1, Ordering::Relaxed);
         }
     }
-    pub fn states(&self) -> [usize; 28] {
-        let mut c = [0usize; 28];
+    pub fn states(&self) -> [usize; 29] {
+        if arenas_closed() { return [0; 29]; }
+        let mut c = [0usize; 29];
         let base = self.base.load(Ordering::Relaxed);
         if base == 0 {
             return c;
@@ -1463,6 +1839,10 @@ impl Arena {
                 c[16] += 1;
                 c[17] += s.committed;
                 c[18] += res;
+                // the requested bytes of the live large block (a warm run: none)
+                if !s.released {
+                    c[28] += h.account.load(Ordering::Relaxed).wrapping_sub(h.remote_bytes.load(Ordering::Relaxed)) as isize as usize;
+                }
                 continue;
             }
             let (row, bump, live) = if s.released {
@@ -1511,6 +1891,79 @@ impl Arena {
         }
         c
     }
+    /// Exact census of the live blocks in the chunks marked old (`mark_old`), by `key(block)` (the
+    /// caller's 0..64; memstat passes its tag byte): per key [blocks, slot bytes, granules its blocks
+    /// keep], then [old chunks walked, their blocks, distinct granules kept, old chunks attached to a
+    /// thread (not walked: their free list is the owner's)]. A slot is live when it is off the
+    /// chunk's free list and its granule is resident (a granule given back holds no live block), so
+    /// the count is exact, where `heap top` samples one block per 64 KB.
+    pub fn old_census(&self, key: &dyn Fn(usize) -> usize, per_key: &mut [[usize; 3]; 64]) -> [usize; 4] {
+        if arenas_closed() { return [0; 4]; }
+        let mut total = [0usize; 4];
+        let base = self.base.load(Ordering::Relaxed);
+        if base == 0 {
+            return total;
+        }
+        const GRANULES: usize = CHUNK / GRANULE;
+        for (index, h) in self.headers.iter().enumerate() {
+            if !h.old.load(Ordering::Relaxed) {
+                continue;
+            }
+            let s = lock(&h.state);
+            if s.committed == 0 || s.stride == 0 || s.released {
+                continue;
+            }
+            if s.attached {
+                total[3] += 1;
+                continue;
+            }
+            let (chunk, stride, carved) = (base + index * CHUNK, s.stride, s.bump.min(CHUNK));
+            let nslots = carved / stride;
+            // (no allocation: this holds the chunk's lock)
+            let mut free = [0u64; (CHUNK / 16) / 64];
+            let mut p = s.free;
+            let mut steps = 0;
+            while p != 0 && steps < nslots {
+                if p < chunk || p >= chunk + nslots * stride || (p - chunk) % stride != 0 {
+                    break;
+                }
+                let k = (p - chunk) / stride;
+                free[k / 64] |= 1 << (k % 64);
+                p = unsafe { std::ptr::read_volatile(p as *const usize) };
+                steps += 1;
+            }
+            let mut resident = [0u64; GRANULES.div_ceil(64)];
+            for g in 0..carved.div_ceil(GRANULE) {
+                if unsafe { os::resident(chunk + g * GRANULE, GRANULE) } != 0 {
+                    resident[g / 64] |= 1 << (g % 64);
+                }
+            }
+            let bit = |m: &[u64], i: usize| m[i / 64] >> (i % 64) & 1 == 1;
+            // granules kept, per key and in all
+            let mut kept = [[0u64; GRANULES.div_ceil(64)]; 64];
+            let mut any = [0u64; GRANULES.div_ceil(64)];
+            for k in 0..nslots {
+                let at = k * stride;
+                if bit(&free, k) || !bit(&resident, at / GRANULE) {
+                    continue;
+                }
+                let t = key(chunk + at).min(63);
+                per_key[t][0] += 1;
+                per_key[t][1] += stride;
+                total[1] += 1;
+                for g in at / GRANULE..=(at + stride - 1) / GRANULE {
+                    kept[t][g / 64] |= 1 << (g % 64);
+                    any[g / 64] |= 1 << (g % 64);
+                }
+            }
+            for t in 0..64 {
+                per_key[t][2] += kept[t].iter().map(|w| w.count_ones() as usize).sum::<usize>();
+            }
+            total[0] += 1;
+            total[2] += any.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+        }
+        total
+    }
     /// Bytes of the granules of `[chunk, chunk + carved)` whose slots are all on the free list
     /// starting at `head` (`states`' census; the list may change under a racy read: a link
     /// outside the carved slots ends the walk).
@@ -1543,6 +1996,10 @@ impl Arena {
         bytes
     }
     fn partial_push(&self, i: usize, class: usize) {
+        // an old chunk drains (`mark_old`): its free slots are never handed out again
+        if self.headers[i].old.load(Ordering::Relaxed) {
+            return;
+        }
         let mut p = lock(&self.partial);
         // a chunk that emptied meanwhile is on its way to the pool: never list it
         if p.class[i] != 0 || self.headers[i].live.load(Ordering::Relaxed) == 0 {
@@ -1575,7 +2032,7 @@ impl Arena {
     unsafe fn from_partial(&self, i: usize, stride: usize, class: usize, accounted: usize, attach: bool) -> *mut u8 {
         let h = &self.headers[i];
         let mut s = lock(&h.state);
-        if s.stride != stride || s.committed != CHUNK || s.released || s.attached {
+        if s.stride != stride || s.committed == 0 || s.released || s.attached {
             return null_mut(); // reused for something else since it was listed
         }
         let p = if s.free != 0 {
@@ -1583,6 +2040,9 @@ impl Arena {
             s.free = *(p as *const usize);
             p
         } else if s.bump + s.stride <= CHUNK {
+            if s.bump + s.stride > s.committed && !self.commit_rest(i, &mut s) {
+                return null_mut();
+            }
             let p = (self.base.load(Ordering::Relaxed) + i * CHUNK + s.bump) as *mut u8;
             s.bump += s.stride;
             p
@@ -1631,6 +2091,9 @@ impl Arena {
             s.free = *(p as *const usize);
             p
         } else if s.bump + s.stride <= CHUNK {
+            if s.bump + s.stride > s.committed && !self.commit_rest(c.index, &mut s) {
+                return null_mut();
+            }
             let p = (self.base.load(Ordering::Relaxed) + c.index * CHUNK + s.bump) as *mut u8;
             s.bump += s.stride;
             p
@@ -1655,7 +2118,7 @@ impl Arena {
             p
         } else {
             let b = o.bump.load(Ordering::Relaxed);
-            if b + o.stride > CHUNK || h.remote.load(Ordering::Relaxed) != 0 {
+            if b + o.stride > o.limit || h.remote.load(Ordering::Relaxed) != 0 {
                 return self.pop_owned_slow(index, class, accounted);
             }
             o.bump.store(b + o.stride, Ordering::Relaxed);
@@ -1664,6 +2127,30 @@ impl Arena {
         o.live.store(o.live.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         h.account.store(h.account.load(Ordering::Relaxed).wrapping_add(accounted), Ordering::Relaxed);
         p as *mut u8
+    }
+    /// Small chunk `index` (its lock held) commits the rest of itself. False: the OS refused.
+    #[cold]
+    #[inline(never)]
+    unsafe fn commit_rest(&self, index: usize, s: &mut State) -> bool {
+        let at = self.base.load(Ordering::Relaxed) + index * CHUNK + s.committed;
+        if !os::commit(at as *mut u8, CHUNK - s.committed) {
+            return false;
+        }
+        event(E_COMMIT);
+        self.committed.fetch_add(CHUNK - s.committed, Ordering::Relaxed);
+        s.committed = CHUNK;
+        true
+    }
+    /// The owner's next carve from its chunk `index` is committed. False: the OS refused (the chunk
+    /// goes back, and the alloc takes the path that reports it).
+    unsafe fn commit_owned(&self, index: usize, h: &Chunk, o: &mut Owned) -> bool {
+        if o.bump.load(Ordering::Relaxed) + o.stride <= o.limit {
+            return true;
+        }
+        let mut s = lock(&h.state);
+        let ok = self.commit_rest(index, &mut s);
+        o.limit = s.committed;
+        ok
     }
     /// `pop_owned` with an empty owned list: the blocks other threads freed first, then the bump;
     /// a full chunk goes back (later frees into it make it listable) and the thread moves on.
@@ -1683,7 +2170,7 @@ impl Arena {
         let p = if p != 0 {
             o.free = *(p as *const usize);
             p
-        } else if o.bump.load(Ordering::Relaxed) + o.stride <= CHUNK {
+        } else if o.bump.load(Ordering::Relaxed) + o.stride <= CHUNK && self.commit_owned(index, h, o) {
             let b = o.bump.load(Ordering::Relaxed);
             o.bump.store(b + o.stride, Ordering::Relaxed);
             self.base.load(Ordering::Relaxed) + index * CHUNK + b
@@ -1732,7 +2219,7 @@ impl Arena {
                     o.free = *(p as *const usize);
                 } else {
                     let b = o.bump.load(Ordering::Relaxed);
-                    if b + o.stride > CHUNK || h.remote.load(Ordering::Relaxed) != 0 {
+                    if b + o.stride > o.limit || h.remote.load(Ordering::Relaxed) != 0 {
                         return alloc_in_slow(size, l.align(), self);
                     }
                     o.bump.store(b + o.stride, Ordering::Relaxed);
@@ -1781,14 +2268,16 @@ impl Arena {
                     return p;
                 }
             }
-            return self.alloc_slow(l, true, class, requested);
+            return self.alloc_slow(l, true, class, requested, true);
         }
-        self.alloc_slow(l, false, 0, requested)
+        self.alloc_slow(l, false, 0, requested, true)
     }
     /// Registers (once per thread) the destructor that hands the thread's chunks back.
     #[cold]
     fn register_exit(&self) {
         if !EXIT_REGISTERED.with(|r| r.replace(true)) {
+            #[cfg(test)]
+            EXIT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
             // first access arms the destructor; it may allocate (the flag is set: no recursion)
             let _ = EXIT_GUARD.try_with(|_| {});
         }
@@ -1803,14 +2292,14 @@ impl Arena {
         }
         #[cfg(unix)]
         extern "C" {
-            fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+            fn write(fd: i32, buf: *const core::ffi::c_void, n: usize) -> isize;
         }
         // (stderr without allocation; Windows has no C `write` to link against)
         #[cfg(windows)]
-        unsafe fn write(_fd: i32, buf: *const u8, n: usize) -> isize {
+        unsafe fn write(_fd: i32, buf: *const core::ffi::c_void, n: usize) -> isize {
             use relax_session::win32::{GetStdHandle, WriteFile};
             let mut done = 0u32;
-            WriteFile(GetStdHandle(-12i32 as u32), buf, n as u32, &mut done, std::ptr::null_mut());
+            WriteFile(GetStdHandle(-12i32 as u32), buf.cast(), n as u32, &mut done, std::ptr::null_mut());
             done as isize
         }
         let mut b = [0u8; 900];
@@ -1835,7 +2324,7 @@ impl Arena {
             }
         };
         let mut t = [0u8; 20];
-        put(b"makepad-run alloc: program arena ");
+        put(b"relax alloc: program arena ");
         let i = num(self.id, &mut t);
         put(&t[i..]);
         put(b" refused ");
@@ -1847,7 +2336,9 @@ impl Arena {
         put(b", committed ");
         let i = num(self.committed.load(Ordering::Relaxed) >> 20, &mut t);
         put(&t[i..]);
-        put(b" MB");
+        put(b" MB, regions ");
+        let i = num(self.regions().count(), &mut t);
+        put(&t[i..]);
         // the first failure also says what holds the arena (one header walk)
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -1863,7 +2354,7 @@ impl Arena {
                 }
                 if st.stride == 0 {
                     large += 1;
-                    large_units += 1 << st.order;
+                    large_units += st.units;
                     large_bytes += st.committed;
                     if h.live.load(Ordering::Relaxed) == 0 {
                         warmish += 1;
@@ -1896,7 +2387,7 @@ impl Arena {
             }
         }
         put(b"\n");
-        unsafe { write(2, b.as_ptr(), k) };
+        unsafe { write(2, b.as_ptr().cast(), k) };
     }
     /// A trim ran since this thread last handed its current chunks back (compiler arena).
     #[inline]
@@ -1904,7 +2395,14 @@ impl Arena {
         COMPILER && !self.dynamic && HAND_SEEN.try_with(|e| e.get()).map_or(false, |e| e != HAND_BACK.load(Ordering::Relaxed))
     }
     #[cold]
-    unsafe fn alloc_slow(&self, l: Layout, small: bool, class: usize, requested: usize) -> *mut u8 {
+    /// `may_grow`: a domain heap that has no room here tries its other regions (`grow`).
+    unsafe fn alloc_slow(&self, l: Layout, small: bool, class: usize, requested: usize, may_grow: bool) -> *mut u8 {
+        // the child of a plain fork comes here for every allocation (its thread forgot its
+        // chunks) and takes no arena lock: a program heap's block comes from the system heap,
+        // any other arena refuses (its caller falls back to the system heap)
+        if arenas_closed() {
+            return if self.dynamic { super::domain::child_alloc(l, false) } else { null_mut() };
+        }
         if self.hand_back_due() {
             let _ = HAND_SEEN.try_with(|e| e.set(HAND_BACK.load(Ordering::Relaxed)));
             self.detach_thread();
@@ -1926,7 +2424,7 @@ impl Arena {
             }
         }
         let committed = if small {
-            CHUNK
+            FIRST_COMMIT
         } else {
             match l.size().checked_add(PAGE - 1) {
                 Some(n) => n & !(PAGE - 1),
@@ -1935,21 +2433,23 @@ impl Arena {
         };
         // Extra virtual space allows alignments above 2 MB; only the payload is committed.
         let span = match committed.checked_add(l.align().saturating_sub(CHUNK)) {
-            Some(n) if n <= RESERVE => n,
-            _ => { self.alloc_failed(2, l); return null_mut(); },
+            Some(n) => n,
+            None => { self.alloc_failed(2, l); return null_mut(); },
         };
+        if span > self.reach() {
+            return if may_grow { self.grow(l, small, class, requested, span, 2) } else { null_mut() };
+        }
         let units = (span + CHUNK - 1) / CHUNK;
-        let order = units.next_power_of_two().trailing_zeros() as usize;
         // a warm chunk (committed, nothing live) serves a small class without an OS call; a warm
-        // large run of the same order serves a large block (committing only what it lacks)
-        let warm_large = if !small && self.dynamic && l.align() <= CHUNK { self.warm_large_take(order) } else { None };
+        // large run of as many chunks serves a large block (committing only what it lacks)
+        let warm_large = if !small && self.dynamic && l.align() <= CHUNK { self.warm_large_take(units) } else { None };
         let warm = if small { self.warm_take() } else { warm_large.map(|w| w.0) };
         let kept = warm_large.map_or(0, |w| w.1);
         let run = match warm {
             Some(i) => i,
-            None => match lock(&self.pool).take(order) {
+            None => match self.take_run(units) {
                 Some(i) => i,
-                None => { self.alloc_failed(3, l); return null_mut(); },
+                None => return if may_grow { self.grow(l, small, class, requested, span, 3) } else { null_mut() },
             },
         };
         let start = self.base.load(Ordering::Relaxed) + run * CHUNK;
@@ -1960,7 +2460,7 @@ impl Arena {
             event(E_COMMIT);
         }
         if warm.is_none() && !os::commit(p, committed) {
-            lock(&self.pool).release(run, order);
+            self.unclaim(run, units);
             { self.alloc_failed(4, l); return null_mut(); }
         }
         if warm_large.is_some() && committed > kept && !os::commit((address + kept) as *mut u8, committed - kept) {
@@ -1971,12 +2471,20 @@ impl Arena {
                 self.chunks.fetch_sub((kept + CHUNK - 1) / CHUNK, Ordering::Relaxed);
                 s.committed = 0;
                 drop(s);
-                lock(&self.pool).release(run, order);
+                self.give_back(run, units);
             }
             { self.alloc_failed(5, l); return null_mut(); }
         }
-        // a warm large run keeps what it had committed beyond this block (resize_in_place trims it)
-        let committed = committed.max(kept);
+        // A warm large run gives back what it had committed beyond this block. Kept, it stayed
+        // with a block that is never resized (an `Arc<[T]>` made from a Vec) for the block's whole
+        // life: a large app's program heap held 5.1 GB committed for 4.3 GB of large blocks.
+        let committed = if kept > committed && os::decommit((address + committed) as *mut u8, kept - committed, COMPILER) {
+            self.committed.fetch_sub(kept - committed, Ordering::Relaxed);
+            self.chunks.fetch_sub((kept + CHUNK - 1) / CHUNK - (committed + CHUNK - 1) / CHUNK, Ordering::Relaxed);
+            committed
+        } else {
+            committed.max(kept)
+        };
         let h = &self.headers[index];
         let generation;
         {
@@ -1992,9 +2500,11 @@ impl Arena {
                 attached: cache,
                 committed,
                 run,
-                order,
+                units,
                 bytes: 0,
                 dirty: warm_large.is_some(),
+                trim_live: usize::MAX,
+                dropped: 0,
             };
             h.live.store(1, Ordering::Relaxed);
             h.old.store(false, Ordering::Relaxed);
@@ -2027,6 +2537,7 @@ impl Arena {
     /// A thread is ending: its current chunks go back to the shared state (the partial list, or the
     /// pool when empty), so what it left free in them is reused (compiler arena).
     pub fn detach_thread(&self) {
+        if arenas_closed() { return; }
         if !COMPILER || !self.cache_fast() {
             return;
         }
@@ -2061,9 +2572,16 @@ impl Arena {
         if !(COMPILER && l.size().max(l.align()).max(16) > 1 << MAX_SHIFT) {
             std::ptr::write_bytes(p, 0, l.size());
         } else if self.dynamic {
-            // a large block from the warm large list holds old bytes
-            let index = ((p as usize) - self.base.load(Ordering::Relaxed)) / CHUNK;
-            let mut s = lock(&self.headers[index].state);
+            // (a fork child's block is the system heap's, `alloc_slow`: no region's)
+            if arenas_closed() {
+                std::ptr::write_bytes(p, 0, l.size());
+                return p;
+            }
+            // a large block from the warm large list holds old bytes (the region that gave it: a
+            // full heap's block may come from another, `grow`)
+            let r = self.region_of(p).unwrap_or(self);
+            let index = ((p as usize) - r.base.load(Ordering::Relaxed)) / CHUNK;
+            let mut s = lock(&r.headers[index].state);
             if s.dirty {
                 s.dirty = false;
                 drop(s);
@@ -2075,6 +2593,7 @@ impl Arena {
     /// Changes a block's size without moving it when the new size needs the same slot size (small
     /// blocks) or the same mapping size (large ones). `old` is the layout it was allocated with.
     pub unsafe fn resize_in_place(&self, p: *mut u8, old: Layout, new_size: usize) -> bool {
+        if arenas_closed() { return false; }
         let address = (p as usize) & !(CHUNK - 1);
         let index = (address - self.base.load(Ordering::Relaxed)) / CHUNK;
         let h = &self.headers[index];
@@ -2102,10 +2621,10 @@ impl Arena {
         } else if need <= 1 << MAX_SHIFT {
             false
         } else {
-            // a large block owns a power-of-two run of chunks and commits only what it uses: it
-            // grows and shrinks inside that run without moving
+            // a large block owns a run of chunks and commits only what it uses: it grows and
+            // shrinks inside that run without moving
             let start = self.base.load(Ordering::Relaxed) + s.run * CHUNK;
-            let span = (CHUNK << s.order) - (p as usize - start);
+            let span = CHUNK * s.units - (p as usize - start);
             match new_size.checked_add(PAGE - 1).map(|n| n & !(PAGE - 1)) {
                 Some(nc) if nc == s.committed => true,
                 Some(nc) if COMPILER && nc <= span => {
@@ -2161,6 +2680,9 @@ impl Arena {
     }
     #[cold]
     unsafe fn dealloc_slow(&self, p: *mut u8, l: Layout, requested: usize, index: usize) {
+        // the child of a plain fork comes here for every free of an arena block (its thread forgot
+        // its chunks): the block stays where it is, no arena lock taken
+        if arenas_closed() { return; }
         let address = self.base.load(Ordering::Relaxed) + index * CHUNK;
         let h = &self.headers[index];
         if !self.mark(p as usize, false) {
@@ -2194,7 +2716,8 @@ impl Arena {
         } else {
             s.bytes -= l.size();
         }
-        if h.live.fetch_sub(1, Ordering::Relaxed) != 1 {
+        let live = h.live.fetch_sub(1, Ordering::Relaxed) - 1;
+        if live != 0 {
             *(p as *mut usize) = s.free;
             s.free = p as usize;
             if COMPILER
@@ -2203,6 +2726,9 @@ impl Arena {
                 && !h.in_part.load(Ordering::Relaxed)
             {
                 self.partial_push(index, s.class);
+            }
+            if COMPILER && self.dynamic && !s.attached {
+                self.trim_detached(index, &mut s, live);
             }
             return;
         }
@@ -2213,7 +2739,7 @@ impl Arena {
         s.released = true;
         // Released chunks cannot be reached through an old current slot, even while their
         // pages stay warm; only a new generation may allocate from them.
-        if s.stride != 0 && s.committed == CHUNK && s.order == 0 && s.bump <= WARM_TOUCHED_MAX {
+        if s.stride != 0 && s.committed != 0 && s.units == 1 && s.bump <= WARM_TOUCHED_MAX {
             let touched = s.bump;
             drop(s);
             if self.warm_put(index, touched) {
@@ -2233,9 +2759,9 @@ impl Arena {
         self.committed.fetch_sub(s.committed, Ordering::Relaxed);
         self.chunks.fetch_sub((s.committed + CHUNK - 1) / CHUNK, Ordering::Relaxed);
         s.committed = 0;
-        let (run, order) = (s.run, s.order);
+        let (run, units) = (s.run, s.units);
         drop(s);
-        lock(&self.pool).release(run, order);
+        self.give_back(run, units);
     }
     fn warm_take(&self) -> Option<usize> {
         let mut w = lock(&self.warm);
@@ -2259,38 +2785,50 @@ impl Arena {
         true
     }
     /// Parks an emptied large run of a program heap committed (see WARM_LARGE_MAX).
-    fn warm_large_put(&self, index: usize, committed: usize, order: usize) -> bool {
+    fn warm_large_put(&self, index: usize, committed: usize, units: usize) -> bool {
         let mut w = lock(&self.warm_large);
         if w.len == WARM_LARGE_MAX || w.bytes + committed > WARM_LARGE_BYTES_MAX {
             return false;
         }
         let n = w.len;
-        w.runs[n] = (index, committed, order);
+        w.runs[n] = (index, committed, units);
         w.len += 1;
         w.bytes += committed;
         true
     }
-    /// The most recently parked warm large run of `order`, with its committed bytes.
-    fn warm_large_take(&self, order: usize) -> Option<(usize, usize)> {
+    /// The most recently parked warm large run of `units` chunks, with its committed bytes.
+    fn warm_large_take(&self, units: usize) -> Option<(usize, usize)> {
         let mut w = lock(&self.warm_large);
         let n = w.len;
-        let k = (0..n).rev().find(|&k| w.runs[k].2 == order)?;
+        let k = (0..n).rev().find(|&k| w.runs[k].2 == units)?;
         let e = w.runs[k];
         w.runs[k] = w.runs[n - 1];
         w.len -= 1;
         w.bytes -= e.1;
         Some((e.0, e.1))
     }
-    /// Decommits the warm chunks and returns them to the pool (settle's heap trim, tests).
+    /// Decommits the warm chunks and returns them to the pool (settle's heap trim, the program's
+    /// `malloc_trim`, tests). A program heap's current chunks give their whole free pages back at
+    /// any fill: the calling thread's own and those of the threads blocked in a wait (the others
+    /// are in use). Only the lists were trimmed before: a large app's trims at its quiet points gave back
+    /// 13-49 MB each while its waiting pool workers' chunks held 894 MB resident for 310 MB live.
     pub fn trim(&self) {
+        if arenas_closed() { return; }
         // the calling thread's own current chunks go back first (the lists are what the trim walks)
         if COMPILER && !self.dynamic {
             self.detach_thread();
             let _ = HAND_SEEN.try_with(|e| e.set(HAND_BACK.fetch_add(1, Ordering::Relaxed) + 1));
         }
+        if COMPILER && self.dynamic {
+            let _ = DOMAIN.try_with(|t| {
+                if std::ptr::eq(t.arena.get(), self) {
+                    unsafe { self.owner_trim(t) };
+                }
+            });
+        }
         self.warm_drain();
         // burst arena too: blocks that outlived their compile pin the chunks they were carved
-        // in (Sandbox race: 925 MB touched in 636 chunks held 6.5 MB of live blocks); the free
+        // in (a game: 925 MB touched in 636 chunks held 6.5 MB of live blocks); the free
         // granules around them go back
         self.release_free_pages();
     }
@@ -2316,9 +2854,9 @@ impl Arena {
             self.committed.fetch_sub(s.committed, Ordering::Relaxed);
             self.chunks.fetch_sub((s.committed + CHUNK - 1) / CHUNK, Ordering::Relaxed);
             s.committed = 0;
-            let (run, order) = (s.run, s.order);
+            let (run, units) = (s.run, s.units);
             drop(s);
-            lock(&self.pool).release(run, order);
+            self.give_back(run, units);
         }
         while let Some(index) = self.warm_take() {
             let h = &self.headers[index];
@@ -2333,28 +2871,37 @@ impl Arena {
             self.committed.fetch_sub(s.committed, Ordering::Relaxed);
             self.chunks.fetch_sub((s.committed + CHUNK - 1) / CHUNK, Ordering::Relaxed);
             s.committed = 0;
-            let (run, order) = (s.run, s.order);
+            let (run, units) = (s.run, s.units);
             drop(s);
-            lock(&self.pool).release(run, order);
+            self.give_back(run, units);
         }
     }
     /// Gives the OS every granule of a small chunk whose slots are all free. Such a
     /// granule's slots leave the free list for good (the chunk stays attached to its live blocks and
     /// is released whole when they are gone); the rest of the free list is relinked. What malloc_trim
-    /// does for the system heap.
+    /// does for the system heap. A program heap's chunk attached to a thread blocked in a wait is
+    /// settled for it (`settle_for_waiting_owner`, at any fill).
     fn release_free_pages(&self) {
         let base = self.base.load(Ordering::Relaxed);
         if base == 0 {
             return;
         }
+        let epoch = self.trim_epoch.load(Ordering::Relaxed);
         for index in 0..N {
             let h = &self.headers[index];
             let mut s = lock(&h.state);
-            if (COMPILER && s.attached) || s.stride == 0 || s.committed != CHUNK || h.live.load(Ordering::Relaxed) == 0 || s.free == 0 {
+            if COMPILER && s.attached {
+                if self.dynamic && s.stride != 0 && s.committed != 0 && !s.released {
+                    unsafe { self.settle_for_waiting_owner(index, h, &mut s, epoch, true) };
+                }
+                continue;
+            }
+            if s.stride == 0 || s.committed == 0 || h.live.load(Ordering::Relaxed) == 0 || s.free == 0 {
                 continue;
             }
             let chunk = base + index * CHUNK;
-            if let Some(head) = unsafe { self.drop_free_granules(index, chunk, s.stride, s.bump, s.free) } {
+            let (stride, bump, free) = (s.stride, s.bump, s.free);
+            if let Some(head) = unsafe { self.drop_free_granules(index, &mut s, chunk, stride, bump, free) } {
                 s.free = head;
             }
         }
@@ -2362,8 +2909,9 @@ impl Arena {
     /// Releases the granules of chunk `index` (at `chunk`, `carved` bytes carved in slots of
     /// `stride`) whose slots are all on the free list from `head`, and returns the relinked list of
     /// the other free slots; None when no granule was whole. The caller owns the list (the chunk's
-    /// lock for a detached chunk, the owner thread for its current one) and holds the chunk's lock.
-    unsafe fn drop_free_granules(&self, index: usize, chunk: usize, stride: usize, carved: usize, head: usize) -> Option<usize> {
+    /// lock for a detached chunk, the owner thread for its current one) and holds the chunk's lock,
+    /// whose `dropped` count the released bytes join.
+    unsafe fn drop_free_granules(&self, index: usize, s: &mut State, chunk: usize, stride: usize, carved: usize, head: usize) -> Option<usize> {
         let nslots = carved / stride;
         let mut free = [0u64; (CHUNK / 16) / 64];
         let mut p = head;
@@ -2403,6 +2951,7 @@ impl Arena {
         if released == 0 {
             return None;
         }
+        s.dropped += released;
         self.unhuge(index, chunk, CHUNK);
         // pass 2: relink the free slots that do not touch a dropped granule
         let dropped = |k: usize| {
@@ -2427,11 +2976,22 @@ impl Arena {
         (c, STRIDE[c])
     }
 }
+/// A current chunk's state as the monitor sees it between passes (its free list's head, live
+/// blocks, bump), bit 0 clear: the same mark at two passes means its owner did not touch it.
+fn idle_mark(free: usize, live: usize, bump: usize) -> usize {
+    (free ^ live.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ bump.rotate_left(32)) & !1
+}
 impl Drop for Arena {
     fn drop(&mut self) {
+        // a heap's first region takes the others with it
+        let mut n = self.next.swap(null_mut(), Ordering::Acquire);
+        while let Some(r) = unsafe { n.as_mut() } {
+            n = r.next.swap(null_mut(), Ordering::Acquire);
+            unsafe { drop_region(r) };
+        }
         let base = self.base.load(Ordering::Acquire);
         if self.dynamic && base != 0 {
-            unsafe { os::unreserve(base, RESERVE) };
+            unsafe { os::unreserve(base, self.reach()) };
         }
         let bits = self.live_bits.load(Ordering::Relaxed);
         if bits != 0 {
@@ -2440,10 +3000,10 @@ impl Drop for Arena {
     }
 }
 
-/// 0 = not read, 1 = off, 2 = MAKEPAD_RUN_HEAP_CHECK is set.
+/// 0 = not read, 1 = off, 2 = RELAX_HEAP_CHECK is set.
 static HEAP_CHECK: AtomicU8 = AtomicU8::new(0);
 
-/// MAKEPAD_RUN_HEAP_CHECK=1: every program heap (domain arena) made from then on keeps a live bit
+/// RELAX_HEAP_CHECK=1: every program heap (domain arena) made from then on keeps a live bit
 /// per block and runs without thread chunk caches; a free of a block that is not live (double
 /// free, a pointer into a block), a live block handed out again, or a chunk released while a block
 /// in it is live aborts at once with one line naming the address (and the JIT's abort report
@@ -2456,11 +3016,21 @@ pub fn heap_check_on() -> bool {
             #[cfg(unix)]
             let on = unsafe {
                 extern "C" {
-                    fn getenv(name: *const u8) -> *const u8;
+                    fn getenv(name: *const core::ffi::c_char) -> *mut core::ffi::c_char;
                 }
-                !getenv(c"MAKEPAD_RUN_HEAP_CHECK".as_ptr().cast()).is_null()
+                !getenv(c"RELAX_HEAP_CHECK".as_ptr().cast()).is_null()
             };
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            let on = unsafe {
+                use relax_session::win32::{GetEnvironmentVariableW, GetLastError, SetLastError};
+                // Presence enables the check, including an empty value, just like getenv.
+                // Stay allocation-free: this is called while creating an allocator.
+                let name = b"RELAX_HEAP_CHECK\0".map(u16::from);
+                let mut value = 0u16;
+                SetLastError(0);
+                GetEnvironmentVariableW(name.as_ptr(), &mut value, 1) != 0 || GetLastError() == 0
+            };
+            #[cfg(not(any(unix, windows)))]
             let on = false;
             HEAP_CHECK.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
@@ -2471,20 +3041,20 @@ pub fn heap_check_on() -> bool {
 /// The live-bit map of one program heap: RESERVE / 16 bits, mapped readable and writable (the OS
 /// backs only the pages that are touched). 0 when the mapping is refused (the check stays off).
 fn os_bits_map() -> usize {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))]
     unsafe {
-        let b = os::reserve(RESERVE / 128, GRANULE, c"makepad-run heap check");
+        let b = os::reserve(RESERVE / 128, GRANULE, c"relax heap check");
         if b != 0 && !os::commit(b as *mut u8, RESERVE / 128) {
             os::unreserve(b, RESERVE / 128);
             return 0;
         }
         b
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
     0
 }
 
-/// A MAKEPAD_RUN_HEAP_CHECK failure: one line with `write(2)` (no allocation: this runs inside
+/// A RELAX_HEAP_CHECK failure: one line on stderr (no allocation: this runs inside
 /// the allocator, under its locks), then abort.
 #[cold]
 #[inline(never)]
@@ -2513,7 +3083,7 @@ fn heap_check_fail(what: &[u8], p: usize, index: usize, stride: usize) -> ! {
         k
     };
     let mut d = [0u8; 20];
-    put(b"makepad-run heap check: ");
+    put(b"relax heap check: ");
     put(what);
     put(b" 0x");
     let k = num(p, true, &mut d);
@@ -2528,11 +3098,17 @@ fn heap_check_fail(what: &[u8], p: usize, index: usize, stride: usize) -> ! {
     #[cfg(unix)]
     unsafe {
         extern "C" {
-            fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+            fn write(fd: i32, buf: *const core::ffi::c_void, n: usize) -> isize;
             fn abort() -> !;
         }
-        write(2, buf.as_ptr(), n);
+        write(2, buf.as_ptr().cast(), n);
         abort();
+    }
+    #[cfg(windows)]
+    unsafe {
+        use relax_session::win32::{GetStdHandle, WriteFile};
+        let mut done = 0u32;
+        WriteFile(GetStdHandle(-12i32 as u32), buf.as_ptr(), n as u32, &mut done, std::ptr::null_mut());
     }
     #[cfg(not(unix))]
     {
@@ -2572,18 +3148,27 @@ unsafe extern "C" fn owned_tick_c(index: usize, class: usize, live: usize, a: &A
     a.owned_tick(index, class, live)
 }
 /// The domain arena the calling thread is inside (`enter_domain`; null: none).
+/// The heap's first region: whichever region of it the thread allocates in (`grow`).
 pub fn current_domain() -> *const Arena {
-    domain_tls().arena.get()
+    match unsafe { domain_tls().arena.get().as_ref() } {
+        Some(a) => a.first(),
+        None => std::ptr::null(),
+    }
 }
-/// Puts the calling thread inside domain arena `a` (null: none): the chunks it holds in the
-/// arena it leaves go back to that arena (alive: the thread is still registered in its domain);
-/// the next arena starts with an empty cache.
+/// Puts the calling thread inside domain arena `a` (a heap's first region; null: none): the
+/// chunks it holds in the arena it leaves go back to that arena (alive: the thread is still
+/// registered in its domain); the next arena starts with an empty cache. A thread already in a
+/// region of `a`'s heap stays in it.
 pub unsafe fn enter_domain(a: *const Arena) {
+    if arenas_closed() { domain_tls().arena.set(a); return; }
     let old = domain_tls().arena.get();
     if old == a {
         return;
     }
     if let Some(old) = old.as_ref() {
+        if std::ptr::eq(old.first(), a) {
+            return;
+        }
         old.detach_thread();
     }
     if let Some(a) = a.as_ref() {
@@ -2593,20 +3178,21 @@ pub unsafe fn enter_domain(a: *const Arena) {
 /// The calling program thread is about to block (a wait of std's wait registry: lock, condvar,
 /// park, sleep): it takes the blocks other threads freed into its current chunks (they wait on
 /// the remote lists for the owner, which drained them only when its own free list of the class
-/// ran dry: Scope had 69 MB of its attached chunks' 115 MB of slots there), and gives the free
+/// ran dry: a large app had 69 MB of its attached chunks' 115 MB of slots there), and gives the free
 /// pages of its sparse current chunks back (`owned_tick`, once per trim epoch). What other
 /// threads free into them during the wait waits for the owner's next wait or tick (handing the
-/// chunks back at a wait instead made Scope's threads carve 2-3x more: measured, dropped).
+/// chunks back at a wait instead made an app's threads carve 2-3x more: measured, dropped).
 ///
 /// At most once per trim epoch (a second) per thread: a pass reads the header of every current
 /// chunk (a cache miss each), and threads that wait thousands of times a second paid 20-30 ms/s
-/// of CPU for it at every wait (Scope).
+/// of CPU for it at every wait (an app).
 pub unsafe fn domain_wait() {
     // (a wait inside the thread's thread-local destructors finds no record: nothing to do)
     let _ = DOMAIN.try_with(|t| {
         if let Some(a) = t.arena.get().as_ref() {
             let epoch = a.trim_epoch.load(Ordering::Relaxed);
-            if t.pass.get() != epoch {
+            // (a fork child's thread forgot its chunks: nothing to pass over, no lock taken)
+            if t.pass.get() != epoch && !arenas_closed() {
                 t.pass.set(epoch);
                 a.owner_pass(t);
             }
@@ -2677,14 +3263,23 @@ unsafe fn domain_free_in(t: &'static DomainTls, p: *mut u8, l: Layout, other: un
     };
     let off = (p as usize).wrapping_sub(a.base.load(Ordering::Relaxed));
     if off >= RESERVE {
-        return other(p, l.size(), l.align());
+        return free_elsewhere(p, l.size(), l.align(), a, other);
     }
     a.dealloc_in(t, p, off, l)
+}
+/// `domain_free` of a block outside the thread's region: another region of its heap, or `other`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn free_elsewhere(p: *mut u8, size: usize, align: usize, a: &Arena, other: unsafe extern "C" fn(*mut u8, usize, usize)) {
+    match a.other_region_of(p) {
+        Some(r) => r.dealloc(p, Layout::from_size_align_unchecked(size, align)),
+        None => other(p, size, align),
+    }
 }
 /// Frees a block of the domain arena the calling thread is inside; false when the block is not
 /// one (the caller finds its owner).
 #[inline(always)]
-pub unsafe fn domain_dealloc(p: *mut u8, l: Layout) -> bool {
+pub unsafe fn domain_dealloc(p: *mut u8, l: Layout, handled: impl FnOnce(&Arena) -> bool) -> bool {
     let t = domain_tls();
     let Some(a) = t.arena.get().as_ref() else {
         return false;
@@ -2692,10 +3287,22 @@ pub unsafe fn domain_dealloc(p: *mut u8, l: Layout) -> bool {
     // an entered arena is reserved (`Arena::create` fails otherwise): its base is not 0
     let off = (p as usize).wrapping_sub(a.base.load(Ordering::Relaxed));
     if off >= RESERVE {
-        return false;
+        return dealloc_elsewhere(p, l, a, handled);
     }
-    a.dealloc_in(t, p, off, l);
+    if !handled(a) { a.dealloc_in(t, p, off, l); }
     true
+}
+/// `domain_dealloc` of a block outside the thread's region: another region of its heap's, or false.
+#[cold]
+#[inline(never)]
+unsafe fn dealloc_elsewhere(p: *mut u8, l: Layout, a: &Arena, handled: impl FnOnce(&Arena) -> bool) -> bool {
+    match a.other_region_of(p) {
+        Some(r) => {
+            if !handled(r) { r.dealloc(p, l); }
+            true
+        }
+        None => false,
+    }
 }
 pub fn init() -> bool {
     DEFAULT.init()
@@ -2713,9 +3320,13 @@ pub fn detail() -> (usize, usize, usize, usize) {
 pub fn census() -> [usize; 11] {
     DEFAULT.census()
 }
-pub fn states() -> [usize; 28] {
+pub fn states() -> [usize; 29] {
     DEFAULT.states()
 }
+pub fn old_census(key: &dyn Fn(usize) -> usize, per_key: &mut [[usize; 3]; 64]) -> [usize; 4] {
+    DEFAULT.old_census(key, per_key)
+}
+pub const GRANULE_BYTES: usize = GRANULE;
 pub fn mark_old() {
     DEFAULT.mark_old()
 }

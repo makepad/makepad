@@ -1,10 +1,10 @@
-//! `MAKEPAD_RUN_MIR_BORROWCK_ALL=1 makepad check <pkg>`: the whole MIR borrowck pipeline on every body root of the
+//! `RELAX_MIR_BORROWCK_ALL=1 makepad check <pkg>`: the whole MIR borrowck pipeline on every body root of the
 //! package's dependency graph, the way S11 will call it: build, `mir_promoted`, signature regions, `type_check_body`
 //! (renumber, MIR type check, liveness), `do_mir_borrowck` (nested bodies first, region inference, `mir_borrowck`).
 //! Prints the errors in `BORROWCK_ALL`'s format and an inventory (errors per code, MIR bugs, unchecked bodies by reason)
 //! so it can be diffed against the BIR checker's, app by app.
 //!
-//! `MAKEPAD_RUN_MIR_BUILD_ONLY=<substr>` restricts the owners (as for the build harness).
+//! `RELAX_MIR_BUILD_ONLY=<substr>` restricts the owners (as for the build harness).
 use super::driver::closure_children;
 use super::{build_mir, BuildCx, BuildRoot};
 use crate::ast::ExprKind;
@@ -34,9 +34,9 @@ impl Inventory {
     }
     fn print(&self, title: &str) {
         let mut rows: Vec<_> = self.rows.iter().collect();
-        rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        rows.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
         for (key, (n, at)) in rows {
-            eprintln!("makepad-run mir-borrowck: {title} {n:>6}  {key}   e.g. {at}");
+            eprintln!("relax mir-borrowck: {title} {n:>6}  {key}   e.g. {at}");
         }
     }
 }
@@ -48,12 +48,12 @@ fn line_of(prog: &Program, file: u32, pos: u32) -> usize {
 
 /// Returns the number of borrowck errors reported (the gate).
 pub fn borrowck_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
-    let only = std::env::var("MAKEPAD_RUN_MIR_BUILD_ONLY").ok();
+    let only = std::env::var("RELAX_MIR_BUILD_ONLY").ok();
     let std_crates: Vec<u32> = ["core", "alloc", "std"].iter().filter_map(|n| prog.crates.iter().position(|c| prog.syms.str(c.name) == *n).map(|i| i as u32)).collect();
     let (mut roots, mut checked_bodies, mut errors_total, mut typeck_fail) = (0usize, 0usize, 0usize, 0usize);
     let (mut errors, mut region_errors, mut mir_bugs, mut unchecked, mut panics) =
         (Inventory::default(), Inventory::default(), Inventory::default(), Inventory::default(), Inventory::default());
-    let t0 = relax_backend::cpu_ns();
+    let t0 = relax_session::clock::cpu_ns();
     for owner in body::owners(prog) {
         let d = prog.def(owner.owner);
         if !with_std && std_crates.contains(&d.krate) {
@@ -103,8 +103,8 @@ pub fn borrowck_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
         }
     }
     eprintln!(
-        "makepad-run mir-borrowck: {roots} roots ({typeck_fail} failed typeck), {checked_bodies} bodies checked, {errors_total} errors, {} region errors, {} MIR bugs, {} unchecked, {} panicked; cpu {:.1} ms",
-        region_errors.total(), mir_bugs.total(), unchecked.total(), panics.total(), (relax_backend::cpu_ns() - t0) as f64 / 1e6
+        "relax mir-borrowck: {roots} roots ({typeck_fail} failed typeck), {checked_bodies} bodies checked, {errors_total} errors, {} region errors, {} MIR bugs, {} unchecked, {} panicked; cpu {:.1} ms",
+        region_errors.total(), mir_bugs.total(), unchecked.total(), panics.total(), (relax_session::clock::cpu_ns() - t0) as f64 / 1e6
     );
     errors.print("ERROR");
     region_errors.print("REGION ERROR");
@@ -125,6 +125,7 @@ struct RootOutcome {
 }
 
 fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck::Body) -> RootOutcome {
+    let _scratch = tcx.tys.enter_scratch();
     let mut out = RootOutcome::default();
     let path = prog.def_path(owner.owner);
     let env = TypingEnv { limit: RecursionLimit::for_item(prog, tb.def), param_env: tb.param_env.unwrap_or_default(), mode: TypingMode::borrowck(tcx, prog, tb.def) };
@@ -189,16 +190,17 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
                 let (lo, hi) = span_of(&b);
                 let parent = nested.iter().filter(|p| **p != b).filter(|p| { let (plo, phi) = span_of(p); plo <= lo && hi <= phi && (plo, phi) != (lo, hi) })
                     .min_by_key(|p| { let (plo, phi) = span_of(p); phi - plo });
+                let parent_closure_sig;
                 let parent_sig = match parent {
-                    None => owner_sig.clone(),
+                    None => &owner_sig,
                     Some(p) => {
                         let BodyKind::Closure(pe) = p.kind else { unreachable!() };
                         let Some(psigs) = tb.closure_sigs.get(&pe.0) else {
                             out.unchecked.push(("enclosing closure without a recorded signature".into(), at));
                             return out;
                         };
-                        match SignatureRegions::closure_in(tcx, prog, tb.def, pe.0, psigs, None, owner_sig.clone()) {
-                            Some(s) => s,
+                        match SignatureRegions::closure_in(tcx, prog, tb.def, pe.0, psigs, None, &owner_sig) {
+                            Some(s) => { parent_closure_sig = s; &parent_closure_sig }
                             None => {
                                 out.unchecked.push(("enclosing closure has no signature regions".into(), at));
                                 return out;

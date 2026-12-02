@@ -5,10 +5,15 @@
 //!   makepad parse <units.json> [threads]   parse the crate graph, time it, write the census
 //!   makepad file <path> [edition]          parse one file, report errors
 //!   makepad clean [-p <package>]           remove the workspace's <target>/relax (or one app's files)
+//!   makepad clean --shared-code            remove the shared code stores of builds not running
 //!   makepad run [opts] <package> [cargo flags] [-- args]   boot a cargo package from source (run.rs)
 
+// thread-locals take no pthread key each on Android (libs/thread_local)
+#[macro_use(thread_local)]
+extern crate makepad_thread_local;
+
 // Diagnostics never panic: std's print macros panic when a write fails (ENOSPC on the session
-// log in a full tmpfs /tmp aborted a fleet Sandbox inside a lazy compile, 2026-10-23), so in this
+// log in a full tmpfs /tmp aborted a fleet run inside a lazy compile, 2026-10-23), so in this
 // crate every print is a write whose error is dropped. Test builds keep std's captured macros.
 #[cfg(not(test))]
 #[allow(unused_macros)]
@@ -23,7 +28,7 @@ macro_rules! eprintln {
 #[allow(unused_macros)]
 macro_rules! stderr_line {
     () => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_all(b"\n"); }};
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_all(::std::fmt::format(format_args!("{}\n", format_args!($($t)+))).as_bytes()); }};
+    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_all($crate::vfs::shown(&::std::fmt::format(format_args!("{}\n", format_args!($($t)+)))).as_bytes()); }};
 }
 #[cfg(test)]
 macro_rules! stderr_line {
@@ -32,18 +37,18 @@ macro_rules! stderr_line {
 #[cfg(not(test))]
 #[allow(unused_macros)]
 macro_rules! eprint {
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stderr().write_fmt(format_args!($($t)+)); }};
+    ($($t:tt)+) => { $crate::vfs::write_err(format_args!($($t)+)) };
 }
 #[cfg(not(test))]
 #[allow(unused_macros)]
 macro_rules! println {
     () => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_all(b"\n"); }};
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_fmt(format_args!("{}\n", format_args!($($t)+))); }};
+    ($($t:tt)+) => { $crate::vfs::write_out(format_args!("{}\n", format_args!($($t)+))) };
 }
 #[cfg(not(test))]
 #[allow(unused_macros)]
 macro_rules! print {
-    ($($t:tt)+) => {{ use ::std::io::Write as _; let _ = ::std::io::stdout().write_fmt(format_args!($($t)+)); }};
+    ($($t:tt)+) => { $crate::vfs::write_out(format_args!($($t)+)) };
 }
 
 /// First statement of a test that builds, runs or drops a JIT unit: the test runs alone in a
@@ -54,6 +59,10 @@ macro_rules! print {
 /// sharing a process saw each other's units: a lazily compiled slot of one test was built in
 /// another's unit (the parallel suite aborted: "failed to initiate panic" / "free(): invalid
 /// pointer"), and every test after the first dropped unit found the cache stopped.
+///
+/// The process sizes its CPU budget from MAKEPAD_CPU_CORES (a gate's share of its lease,
+/// land_gate.sh step_testrun). A test whose checks need a budget of a certain shape gives its
+/// own process the cores it needs with `isolated_test!(name, cores = N)`, not the share it ran in.
 #[cfg(test)]
 macro_rules! isolated_test {
     ($name:ident) => {
@@ -61,43 +70,249 @@ macro_rules! isolated_test {
             return;
         }
     };
+    ($name:ident, cores = $cores:expr) => {
+        if !$crate::test_child::run_alone_with_cores(module_path!(), stringify!($name), Some($cores)) {
+            return;
+        }
+    };
 }
 
 #[cfg(test)]
 mod test_child {
+    use std::process::{Command, ExitStatus, Output};
+    use std::sync::{Condvar, Mutex};
+
     const CHILD: &str = "RELAX_TEST_CHILD";
+
+    /// Children of this test binary at once. Under the JIT each is a whole run of the binary, its
+    /// program loaded: 1.1 to 1.5 GB. The suite's threads started one each, up to 30 processes at
+    /// once (38 GB summed, 11-08); a slot per child keeps them to this.
+    const SLOTS: usize = 3;
+
+    static FREE: Mutex<usize> = Mutex::new(SLOTS);
+    static FREED: Condvar = Condvar::new();
+
+    /// A slot, held while its child runs.
+    pub struct Slot(());
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            *FREE.lock().unwrap() += 1;
+            FREED.notify_one();
+        }
+    }
+
+    /// A slot for a child of this test binary (`current_exe()`), once one is free.
+    pub fn slot() -> Slot {
+        let mut free = FREE.lock().unwrap();
+        while *free == 0 {
+            free = FREED.wait(free).unwrap();
+        }
+        *free -= 1;
+        Slot(())
+    }
+
+    /// `command` (a child of this test binary) run to its end in a slot, its output kept.
+    pub fn output(command: &mut Command) -> Output {
+        let _slot = slot();
+        command.output().unwrap()
+    }
+
+    /// `output`, the child ended once it has run `secs`: Err with what it wrote until then and
+    /// its state before it was ended (`hung_state`).
+    #[cfg(unix)]
+    fn output_within(command: &mut Command, secs: u64) -> Result<Output, (Output, String)> {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let _slot = slot();
+        let child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let pid = child.id() as i32;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output().unwrap());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(out) => Ok(out),
+            Err(_) => {
+                let state = hung_state(pid as u32);
+                unsafe { kill(pid, 9) };
+                Err((rx.recv().unwrap(), state))
+            }
+        }
+    }
+
+    /// A child past its deadline, as it is (a hang diagnoses itself the first time it happens):
+    /// its JIT's `why-hung` (the wait chain, every thread's stack with each frame's code version
+    /// and tier) and `jit queue`, each given 20 s; when its JIT does not answer (its inspector
+    /// waits too, as in a malloc lock), the system's view: `sample` on macOS, each thread's state
+    /// and wait channel on Linux.
+    #[cfg(unix)]
+    fn hung_state(pid: u32) -> String {
+        let mut out = String::new();
+        for line in ["why-hung", "jit queue"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut got: Vec<String> = Vec::new();
+                let r = match makepad_remote::discovery::by_pid(pid) {
+                    Some(app) => crate::inspect::client::ask(&app, line, &mut |l| {
+                        got.push(l.to_string());
+                        true
+                    })
+                    .map_err(|e| e.to_string()),
+                    None => Err("no inspect server (no discovery file)".to_string()),
+                };
+                let _ = tx.send(r.map(|_| got.join("\n")));
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(Ok(text)) => out.push_str(&format!("-- {line}\n{text}\n")),
+                Ok(Err(why)) => {
+                    out.push_str(&format!("-- {line}: {why}\n"));
+                    break;
+                }
+                Err(_) => {
+                    out.push_str(&format!("-- {line}: no answer in 20 s\n"));
+                    break;
+                }
+            }
+        }
+        if !out.contains("-- jit queue\n") {
+            out.push_str(&os_threads(pid));
+        }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    fn os_threads(pid: u32) -> String {
+        match Command::new("/usr/bin/sample").args([&pid.to_string(), "2", "-mayDie", "-file", "/dev/stdout"]).output() {
+            Ok(o) => format!("-- sample\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+            Err(e) => format!("-- sample: {e}\n"),
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn os_threads(pid: u32) -> String {
+        let mut out = String::from("-- threads (tid, name, state, wait channel)\n");
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return out + "(no /proc)\n" };
+        for t in tasks.flatten() {
+            let dir = t.path();
+            let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+            let stat = read("stat");
+            let state = stat.rsplit_once(") ").and_then(|(_, rest)| rest.split_whitespace().next()).unwrap_or("?").to_string();
+            out.push_str(&format!("  {} {} {} {}\n", t.file_name().to_string_lossy(), read("comm").trim(), state, read("wchan").trim()));
+        }
+        out
+    }
+
+    /// `command` (a child of this test binary) run to its end in a slot.
+    pub fn status(command: &mut Command) -> ExitStatus {
+        let _slot = slot();
+        command.status().unwrap()
+    }
 
     /// True in the child (run the test body); in the parent, runs the child and returns false
     /// once it passed (a failure panics with the child's output).
     pub fn run_alone(module: &str, name: &str) -> bool {
+        run_alone_with_cores(module, name, None)
+    }
+
+    /// `run_alone`, with an optional CPU budget for the child instead of its parent's share.
+    pub fn run_alone_with_cores(module: &str, name: &str, cores: Option<usize>) -> bool {
+        run_alone_as(module, name, cores, None)
+    }
+
+    /// `run_alone` for a test whose regression is a hang: a child that has not ended `secs` after
+    /// it started is ended, and the test fails saying so (Windows: run to its end, no deadline).
+    #[cfg(any(target_vendor = "apple", all(any(target_os = "linux", windows), target_arch = "x86_64")))]
+    pub fn run_alone_within(module: &str, name: &str, secs: u64) -> bool {
+        run_alone_as(module, name, None, Some(secs))
+    }
+
+    fn run_alone_as(module: &str, name: &str, cores: Option<usize>, within: Option<u64>) -> bool {
         let module = module.split_once("::").map_or("", |(_, rest)| rest);
         let test = if module.is_empty() { name.to_string() } else { format!("{module}::{name}") };
         if std::env::var(CHILD).is_ok_and(|t| t == test) {
             return true;
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &test, "--include-ignored", "--test-threads=1", "--nocapture"])
-            .env(CHILD, &test)
-            .output()
-            .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", &test, "--include-ignored", "--test-threads=1", "--nocapture"])
+            .env(CHILD, &test);
+        if let Some(cores) = cores {
+            command.env("MAKEPAD_CPU_CORES", cores.to_string());
+        }
+        let output = match within {
+            None => output(&mut command),
+            #[cfg(unix)]
+            Some(secs) => output_within(&mut command, secs).unwrap_or_else(|(out, state)| {
+                panic!("{test} in its own process: it had not ended {secs} s after it started (ended)\n{}\n{}\n-- its state at the deadline\n{state}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+            }),
+            #[cfg(not(unix))]
+            Some(_) => output(&mut command),
+        };
         let all = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        assert!(output.status.success() && all.contains("test result: ok. 1 passed"), "{test} in its own process:\n{all}");
+        if !(output.status.success() && all.contains("test result: ok. 1 passed")) {
+            panic!("{test} in its own process: {}\n{all}", child_cause(&all, &test, output.status));
+        }
         false
+    }
+
+    /// A failed child's cause for the panic's first line, the line a bucket's summary shows: the
+    /// message its test thread panicked with and where; else that of the first panic the JIT
+    /// reported uncaught (`report: {..}`, under the JIT a panic's only line at times), else the
+    /// first other thread's; or how the child ended without one.
+    fn child_cause(all: &str, test: &str, status: ExitStatus) -> String {
+        let lines: Vec<&str> = all.lines().collect();
+        let panics = || lines.windows(2).filter_map(|w| {
+            let (who, at) = w[0].strip_prefix("thread '")?.split_once(" panicked at ")?;
+            Some((who.split_once('\'').map_or(who, |(name, _)| name), format!("{} (panicked at {})", w[1].trim(), at.trim_end_matches(':'))))
+        });
+        let reported = || lines.iter().find_map(|line| {
+            let report = line.trim_start().strip_prefix("report: {\"kind\":\"panic\"")?;
+            Some(format!("{} (panicked at {})", json_field(report, "message")?, json_field(report, "location")?))
+        });
+        match panics().find(|(who, _)| *who == test).map(|(_, cause)| cause).or_else(reported).or_else(|| panics().next().map(|(_, cause)| cause)) {
+            Some(cause) => cause,
+            None if status.success() => "it ran no test".to_string(),
+            None => format!("it ended with {status} and no panic"),
+        }
+    }
+
+    /// The first line of the string field `key` of one JSON object's text, its escapes read (a
+    /// report's message).
+    fn json_field(object: &str, key: &str) -> Option<String> {
+        let mut chars = object.split_once(&format!("\"{key}\":\""))?.1.chars();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    'n' => return Some(out),
+                    'u' => out.push(char::from_u32(u32::from_str_radix(&chars.by_ref().take(4).collect::<String>(), 16).ok()?).unwrap_or('?')),
+                    e => out.push(e),
+                },
+                c => out.push(c),
+            }
+        }
+        None
     }
 }
 
 pub mod front;
 pub mod global_asm;
+pub mod selfexe;
 pub mod live;
 pub mod reload;
 pub mod modules;
 pub mod sandbox;
+pub mod tool;
 pub mod stale;
 pub mod invalid;
 pub mod domain;
+mod sections;
+pub(crate) mod domain_res;
 pub(crate) mod domain_threads;
 pub mod jit;
-pub mod guards;
+pub mod program_os;
 pub mod web;
 pub mod web32;
 pub mod coverage;
@@ -109,6 +324,7 @@ pub mod postframe;
 mod nounwind;
 pub mod os;
 pub mod lower;
+pub mod simd;
 pub mod cabi;
 pub use relax_types::*;
 // This crate's own source stamp (build.rs, libs/relax/self_stamp.rs), the codegen identity's
@@ -116,13 +332,24 @@ pub use relax_types::*;
 // glob above to relax-types' stamp, and the compiler's own source was left out of the identity.
 include!(concat!(env!("OUT_DIR"), "/src_stamp.rs"));
 pub mod run;
+mod first_frame;
+pub mod hot_failure;
+pub mod restart_parent;
+pub mod run_end;
 mod harness;
 mod test_pkg;
 pub mod tui;
 pub mod check;
+mod check_order;
+mod check_reuse;
+/// Body verdicts: a body whose stored verdict stands is replayed, not checked.
+mod check_bodies;
+mod typeck_bg;
 mod gandalf_out;
 pub mod serve;
 mod serve_rpc;
+/// `makepad check -p a -p b ...`: a process per package, several side by side, output in order.
+mod check_packages;
 mod serve_query;
 mod serve_os;
 pub mod boundary;
@@ -130,6 +357,7 @@ pub mod provided;
 pub mod pmhost;
 mod native_macros;
 pub mod ctfe;
+mod ctfe_twin;
 mod valtrees;
 pub mod syms;
 pub mod wasm_export;
@@ -138,17 +366,16 @@ pub mod store;
 pub mod codegen_id;
 pub mod kernel_store;
 pub mod cache;
+/// the digest gate's digests and its patch count (JITPERF)
+pub(crate) mod gate;
 pub mod clean;
 pub mod mainprof;
 pub mod inspect;
 pub mod memreport;
 pub mod registry_net;
 
-#[cfg(test)]
-mod parse_work_bench;
-
 /// The system allocator (Relax's own malloc zone once a program swaps the default zone:
-/// zone_alloc.rs), with per-subsystem accounting when MAKEPAD_RUN_MEM_REPORT is set (memstat.rs).
+/// zone_alloc.rs), with per-subsystem accounting when RELAX_MEM_REPORT is set (memstat.rs).
 #[global_allocator]
 static GLOBAL_ALLOC: memstat::Counting = memstat::Counting;
 
@@ -161,7 +388,7 @@ pub use jit::PROVENANCE;
 
 /// The same, as a marker other binaries find in this one's bytes (provenance_of).
 #[used]
-static PROVENANCE_MARK: &str = concat!("<<RELAX-PROVENANCE:", env!("MAKEPAD_RUN_PROVENANCE"), ">>");
+static PROVENANCE_MARK: &str = concat!("<<RELAX-PROVENANCE:", env!("RELAX_PROVENANCE"), ">>");
 
 /// The compiler stamp a binary file carries (its PROVENANCE_MARK), if any.
 pub fn provenance_of(path: &std::path::Path) -> Option<String> {
@@ -176,56 +403,66 @@ pub fn provenance_of(path: &std::path::Path) -> Option<String> {
 /// script's RUSTC is Relax itself; asked `--version`, it answers this (relax_as_rustc).
 pub const RUSTC_VERSION: &str = "1.98.0";
 
-/// MAKEPAD_RUN_AS_RUSTC=1: a build script's RUSTC is Relax itself. `--version` / `-vV` / `-V` answer
-/// as a rustc of RUSTC_VERSION would (build scripts such as libc's read the minor version);
-/// `--print` requests about the target (cargo's target-info probe, which `cargo metadata
-/// --filter-platform` runs) answer from Relax's own target model (print_as_rustc). Returns whether
-/// it answered.
+/// RELAX_AS_RUSTC=1: a build script's RUSTC is Relax itself, as a process (a script whose own
+/// spawn of RUSTC the host answers in-process, tool.rs, never starts one). Returns whether it
+/// answered (`rustc_answer`); a failed answer exits with its status.
 pub fn relax_as_rustc() -> bool {
-    if std::env::var_os("MAKEPAD_RUN_AS_RUSTC").is_none() {
+    let args: Vec<String> = os::proc::args_bytes().iter().skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    if std::env::var_os("RELAX_AS_RUSTC").is_none() && !native::is_target_rustc_probe(&args) {
         return false;
     }
-    let args: Vec<String> = os::proc::args_bytes().iter().skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
     // the script's own run (and a nested script's) is a Relax command, not a RUSTC question
     if args.first().is_some_and(|a| a == "run") {
         return false;
     }
-    let sess = &session_from_env(&args);
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["--version"] | ["-V"] => println!("rustc {} (makepad run {})", RUSTC_VERSION, PROVENANCE),
-        ["-vV"] | ["--version", "--verbose"] => {
-            println!("rustc {} (makepad run {})", RUSTC_VERSION, PROVENANCE);
-            println!("binary: rustc");
-            println!("commit-hash: unknown");
-            println!("commit-date: unknown");
-            println!("host: {}", crate::cfg::CfgSet::machine(sess, &[]).triple());
-            println!("release: {}", RUSTC_VERSION);
-        }
-        _ => {
-            // probes pipe a program in (cargo's target info, rustix, autocfg): read it all, as rustc
-            // would, so the writer never sees a broken pipe
-            let mut input = Vec::new();
-            if args.iter().any(|a| a == "-") {
-                let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
-            }
-            match print_as_rustc(sess, &args, &input) {
-                Ok(out) => {
-                    use std::io::Write;
-                    let mut o = std::io::stdout().lock();
-                    let _ = o.write_all(out.as_bytes());
-                    let _ = o.flush();
-                }
-                Err(e) => {
-                    // anything else asked of RUSTC (a compile probe: autocfg, rustc_version's
-                    // `--emit`): Relax is not rustc. Fail the probe as a missing rustc would (the
-                    // script decides); never run the script's program again.
-                    eprintln!("makepad: not rustc: a build script asked RUSTC {:?}: {}", args, e);
-                    std::process::exit(1);
-                }
-            }
-        }
+    // probes pipe a program in (cargo's target info, rustix, autocfg): read it all, as rustc
+    // would, so the writer never sees a broken pipe
+    let mut input = Vec::new();
+    if args.iter().any(|a| a == "-") {
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
+    }
+    let (status, out, err) = rustc_answer(&args, &input);
+    {
+        use std::io::Write;
+        let mut o = std::io::stdout().lock();
+        let _ = o.write_all(&out);
+        let _ = o.flush();
+        let _ = std::io::stderr().write_all(&err);
+    }
+    if status != 0 {
+        std::process::exit(status);
     }
     true
+}
+
+/// What Relax answers as a build script's RUSTC, asked `args` (after the program) with `input` on
+/// its stdin: the exit status, stdout and stderr. `--version` / `-vV` / `-V` answer as a rustc of
+/// RUSTC_VERSION would (build scripts such as libc's read the minor version); `--print` requests
+/// about the target (cargo's target-info probe, which `cargo metadata --filter-platform` runs)
+/// answer from Relax's own target model (print_as_rustc). Anything else asked of RUSTC (a compile
+/// probe: autocfg, rustc_version's `--emit`) fails with status 1, as a missing rustc would: Relax
+/// is not rustc, and the script decides.
+pub fn rustc_answer(args: &[String], input: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
+    // the session of this process's own options: a question's words are rustc's, never Relax's
+    // (a script's `$RUSTC --allow-c` sets nothing of the run's)
+    let sess = match answer_session() {
+        Ok(s) => s,
+        Err(e) => return (2, Vec::new(), format!("{}: {e}\n", crate::tool_name()).into_bytes()),
+    };
+    let out = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["--version"] | ["-V"] => format!("rustc {} (Relax {})\n", RUSTC_VERSION, PROVENANCE),
+        ["-vV"] | ["--version", "--verbose"] | ["--verbose", "--version"] | ["-V", "--verbose"] | ["--verbose", "-V"] => format!(
+            "rustc {v} (Relax {p})\nbinary: rustc\ncommit-hash: unknown\ncommit-date: unknown\nhost: {h}\nrelease: {v}\n",
+            v = RUSTC_VERSION,
+            p = PROVENANCE,
+            h = crate::cfg::CfgSet::machine(sess, &[]).triple()
+        ),
+        _ => match print_as_rustc(sess, args, input) {
+            Ok(out) => out,
+            Err(e) => return (1, Vec::new(), format!("relax: not rustc: a build script asked RUSTC {:?}: {}\n", args, e).into_bytes()),
+        },
+    };
+    (0, out.into_bytes(), Vec::new())
 }
 
 /// The `--print` requests of a rustc command line, answered for Relax's target model the way
@@ -285,6 +522,7 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
                 C::LinuxX64 => crate::cfg::CfgSet::linux_x64(sess, &[]),
                 C::WindowsX64 => crate::cfg::CfgSet::windows_x64(sess, &[]),
                 C::AndroidArm64 => crate::cfg::CfgSet::android_arm64(sess, &[]),
+                C::IosArm64 => crate::cfg::CfgSet::ios_arm64(sess, &[]),
                 C::Web(w) => crate::cfg::CfgSet::web(sess, w, &[]),
                 C::Host => unreachable!("from_triple names a target"),
             }
@@ -303,7 +541,7 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
     // rustc_target spec: (dll prefix, dll suffix, exe suffix, staticlib prefix, staticlib suffix,
     // split-debuginfo kinds, only_cdylib)
     let (dll_pre, dll_suf, exe_suf, st_pre, st_suf, split, only_cdylib): (&str, &str, &str, &str, &str, &[&str], bool) = match triple {
-        "aarch64-apple-darwin" => ("lib", ".dylib", "", "lib", ".a", &["off", "packed", "unpacked"], false),
+        "aarch64-apple-darwin" | "aarch64-apple-ios" => ("lib", ".dylib", "", "lib", ".a", &["off", "packed", "unpacked"], false),
         "x86_64-unknown-linux-gnu" | "aarch64-linux-android" => ("lib", ".so", "", "lib", ".a", &["off", "packed", "unpacked"], false),
         "x86_64-pc-windows-gnu" => ("", ".dll", ".exe", "lib", ".a", &["off"], false),
         "wasm32-unknown-unknown" | "wasm64-unknown-unknown" => ("", ".wasm", ".wasm", "lib", ".a", &["off"], true),
@@ -365,62 +603,168 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
     Ok(out)
 }
 
-/// Construct the invocation inputs before parsing; CLI overrides replace environment values.
-/// rustc: compiler/rustc_session/src/config.rs:2428, session.rs:90-93.
-pub fn session_from_env(args: &[String]) -> std::sync::Arc<crate::Session> {
-    let mut options = crate::options::Options::from_env();
-    // `--no-asm` / `--allow-c` anywhere before `--`, for every command (run, test, check, the
-    // relax runner): the environment carries them to the processes this one starts (build
-    // scripts, test harnesses); cli_main drops them from the arguments
-    for a in args.iter().take_while(|a| a.as_str() != "--") {
-        match a.as_str() {
-            "--no-asm" => {
-                options.no_asm = true;
-                std::env::set_var("MAKEPAD_RUN_NO_ASM", "1");
-            }
-            "--allow-c" => {
-                options.allow_c = true;
-                std::env::set_var("MAKEPAD_RUN_ALLOW_C", "1");
-            }
-            _ => {}
+/// rustup's homes named in this process's environment, as rustup's cargo names them for the
+/// programs it runs (rustup Toolchain::set_env: CARGO_HOME and RUSTUP_HOME): a program that runs a
+/// child with another HOME (a test starting its CARGO_BIN_EXE_* binary in a scratch home) has that
+/// child's Relax find the same toolchain and registry, as the binary cargo built needs neither
+/// (relax issue 129: the child's cargo said rustup could not choose a version). Only where rustup
+/// is in use (RUSTUP_HOME set, or ~/.rustup there); a variable already set keeps its folder, made
+/// absolute as rustup makes it (the child may start in another folder).
+fn keep_toolchain_homes() {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let home = set(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
+    let Some(rustup) = set("RUSTUP_HOME").map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".rustup")).filter(|d| d.is_dir())) else {
+        return;
+    };
+    let absolute = |p: std::path::PathBuf| std::path::absolute(&p).unwrap_or(p);
+    std::env::set_var("RUSTUP_HOME", absolute(rustup));
+    if let Some(cargo) = set("CARGO_HOME").map(std::path::PathBuf::from).or_else(|| home.map(|h| h.join(".cargo"))) {
+        std::env::set_var("CARGO_HOME", absolute(cargo));
+    }
+}
+
+/// A `makepad run` host's start (Policy::Sandboxed): the grants come from its command line alone
+/// (options.rs GRANTS), so their environment names leave this process before its options are read,
+/// each one that was set said in one line; its children never inherit them. Whatever set them (the
+/// person's shell, a launcher, a build environment a parent handed: progenv `init_handed`, which
+/// ran before) grants nothing. So does an ambient self-exec line (RELAX_SELF_EXEC, words std's
+/// spawn of this program runs), which this run states again when it makes its own executable.
+fn drop_ambient_grants() {
+    for (word, name) in crate::options::GRANTS {
+        if std::env::var_os(name).is_some() {
+            std::env::remove_var(name);
+            let word = if word.ends_with('=') { format!("{word}<n>") } else { word.to_string() };
+            eprintln!("{}: {name} in the environment is ignored; pass {word}", crate::tool_name());
         }
     }
+    std::env::remove_var("RELAX_SELF_EXEC");
+}
+
+/// The session a build script's RUSTC questions are answered with (rustc_answer): this process's
+/// own options as its environment gives them, none of a command line's. Made once: at the process
+/// start (session_from_env), or at the first question of a loader started as RUSTC. An answer on
+/// a run thread (tool.rs, while the script's and the JIT's threads run) then reads and writes
+/// nothing of the process environment; it made a whole session there, whose start sets
+/// RUSTUP_HOME and CARGO_HOME (keep_toolchain_homes), a race with every thread that reads it.
+fn answer_session() -> Result<&'static std::sync::Arc<crate::Session>, String> {
+    static ANSWER: std::sync::OnceLock<Result<std::sync::Arc<crate::Session>, String>> = std::sync::OnceLock::new();
+    ANSWER.get_or_init(|| {
+        let options = crate::options::Options::try_from_env()?;
+        Ok(std::sync::Arc::new(session_of(options, crate::options::RuntimeOptions::from_env())))
+    }).as_ref().map_err(Clone::clone)
+}
+
+/// A session of these options: the machine's CPU, the target.
+fn session_of(options: crate::options::Options, runtime: crate::options::RuntimeOptions) -> crate::Session {
+    let mut session = crate::Session { options, runtime };
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        session.options.cpu = relax_backend::x64::detect_cpu(&session.options);
+    }
+    session.options.target = session.options.check_target.triple().to_string();
+    session
+}
+
+/// Construct the invocation inputs before parsing; CLI overrides replace environment values.
+/// rustc: compiler/rustc_session/src/config.rs:2428, session.rs:90-93.
+pub fn session_from_env(args: &[String]) -> Result<std::sync::Arc<crate::Session>, String> {
+    crate::pool::thread_start(crate::jit::ensure_altstack);
+    keep_toolchain_homes();
+    crate::harness::take_test_package();
+    if crate::sandbox::policy() == crate::sandbox::Policy::Sandboxed {
+        drop_ambient_grants();
+    }
+    let mut options = crate::options::Options::try_from_env()?;
+    if let Some(width) = options.check_target.web().filter(|_| !crate::web::RUNTIME) {
+        let triple = crate::options::CheckTarget::web_triple(width);
+        let arch = triple.split('-').next().unwrap_or(triple);
+        return Err(format!("{arch} checks need the web runtime, which runs on macOS and Linux only (RELAX_CHECK_TARGET={triple})"));
+    }
+    let mut runtime = crate::options::RuntimeOptions::from_env();
+    // `--no-asm` and the grants (`--allow-*`) anywhere before `--`, for every command (run, test,
+    // check, the relax runner); cli_main drops them from the arguments. `--no-asm` reaches the
+    // processes this one starts through the environment; a grant never does: a child that is this
+    // run again has it on its command line, which its parent Relax writes (options.rs GRANTS)
+    for a in args.iter().take_while(|a| a.as_str() != "--") {
+        if a == "--no-asm" {
+            options.no_asm = true;
+            std::env::set_var("RELAX_NO_ASM", "1");
+        } else {
+            crate::options::apply_grant(a, &mut options, &mut runtime)?;
+        }
+    }
+    // the RUSTC questions' session: the options a question read before, `--no-asm` included (it
+    // reaches them through the environment; the grants never do)
+    let _ = answer_session();
     options.live |= args.get(1).map(String::as_str) == Some("live");
     if args.get(1).map(String::as_str) == Some("fix") {
         options.relaxed = Some("all".to_string());
     }
-    options.cpu = relax_backend::x64::detect_cpu(&options);
     options.spec_hot = Some(options.spec_hot.unwrap_or_else(crate::jit::on_battery));
-    options.spec_jobs = Some(options.spec_jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(1).clamp(1, 6)));
-    options.tier1_profile_data = options.tier1_profile.as_ref().and_then(|p| p.to_str()).and_then(|p| std::fs::read_to_string(p).ok());
-    // deterministic O3 (record and replay): every body is borrow-checked before its first code
-    // (--check-first), so no code is lowered unverified (SPEC-V baseline code and twins depend on
-    // when verdicts arrive) and both runs lower the same verified bodies
-    // ... and no baseline startup tier (MAKEPAD_RUN_O1=0): whether a body's first code is baseline or
-    // O1 depends on when it is first compiled (before or after the first present), and baseline
-    // code's O2 upgrade on this run's cost checks; first code is O1, O2/O3 as recorded
-    if options.tier1_profile.is_some() {
-        crate::jit::CHECK_FIRST.store(true, std::sync::atomic::Ordering::Relaxed);
-        options.t0_baseline = crate::options::Tier0Baseline::Off;
+    Ok(std::sync::Arc::new(session_of(options, runtime)))
+}
+
+#[cfg(test)]
+#[test]
+fn session_from_env_and_rustc_answer_refuse_unknown_check_target() {
+    isolated_test!(session_from_env_and_rustc_answer_refuse_unknown_check_target);
+    let unknown = "aarch64-unknown-linux-gnu";
+    std::env::set_var("RELAX_CHECK_TARGET", unknown);
+    let error = session_from_env(&["makepad".into(), "check".into(), "p".into()]).err().expect("unknown target accepted");
+    assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{unknown}`")), "{error}");
+    for triple in crate::options::CheckTarget::supported_triples() {
+        assert!(error.contains(triple), "missing {triple} in {error}");
     }
-    let mut session = crate::Session { options, runtime: crate::options::RuntimeOptions::from_env() };
-    session.options.target = match session.options.check_target {
-        crate::options::CheckTarget::WindowsX64 => "x86_64-pc-windows-gnu",
-        crate::options::CheckTarget::MacosArm64 => "aarch64-apple-darwin",
-        crate::options::CheckTarget::LinuxX64 => "x86_64-unknown-linux-gnu",
-        crate::options::CheckTarget::AndroidArm64 => "aarch64-linux-android",
-        crate::options::CheckTarget::Web(w) => crate::options::CheckTarget::web_triple(w),
-        _ if cfg!(target_os = "android") => "aarch64-linux-android",
-        _ if cfg!(all(target_os = "macos", target_arch = "aarch64")) => "aarch64-apple-darwin",
-        _ if cfg!(windows) => "x86_64-pc-windows-gnu",
-        _ => "x86_64-unknown-linux-gnu",
-    }.to_string();
-    std::sync::Arc::new(session)
+    let (code, out, err) = rustc_answer(&["--print".into(), "cfg".into()], &[]);
+    assert_eq!(code, 2);
+    assert!(out.is_empty(), "rustc printed cfg for an unknown target");
+    assert_eq!(String::from_utf8(err).unwrap(), format!("{}: {error}\n", crate::tool_name()));
+
+    std::env::set_var("RELAX_CHECK_TARGET", "wasm32-unknown-unknown");
+    let error = session_from_env(&["makepad".into(), "check".into(), "p".into()]).err();
+    let refusal = "wasm32 checks need the web runtime, which runs on macOS and Linux only";
+    if crate::web::RUNTIME {
+        if let Some(error) = error {
+            assert!(!error.contains(refusal), "{error}");
+            eprintln!("{error}");
+        }
+    } else {
+        let error = error.expect("wasm32 check accepted without the web runtime");
+        assert!(error.contains(refusal), "{error}");
+    }
+}
+
+/// A `makepad run` host (Sandboxed) takes the grants from its words before `--` alone: their
+/// environment names, and an ambient self-exec line, leave the process before its options are
+/// read. Bare relax (Open) reads the names as well.
+#[cfg(test)]
+#[test]
+fn a_sandboxed_host_takes_its_grants_from_its_words_and_bare_relax_from_its_environment_too() {
+    isolated_test!(a_sandboxed_host_takes_its_grants_from_its_words_and_bare_relax_from_its_environment_too);
+    use relax_base::compile_time::{replace_policy_in_test, Policy};
+    let named = [("RELAX_ALLOW_C", "1"), ("RELAX_MODULES_TRUSTED", "1"), ("RELAX_SANDBOX_NOCHECK", "1"), ("RELAX_SANDBOX_FUEL", "0"), ("RELAX_MODULE_FUEL", "7")];
+    for (name, value) in named {
+        std::env::set_var(name, value);
+    }
+    let words = |args: &[&str]| {
+        let s = session_from_env(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+        crate::options::grant_words(&s.options, &s.runtime)
+    };
+    // (this test plays both entry points)
+    unsafe { replace_policy_in_test(Policy::Open) };
+    let all = ["--allow-c", "--allow-host-modules", "--allow-unchecked-modules", "--allow-unmetered-modules", "--allow-module-fuel=7"];
+    assert_eq!(words(&["relax", "run"]), all, "bare relax reads the grants' names");
+    std::env::set_var("RELAX_SELF_EXEC", "/forged\u{1f}run\u{1f}--allow-host-modules\u{1f}--");
+    unsafe { replace_policy_in_test(Policy::Sandboxed) };
+    assert_eq!(words(&["makepad", "run", "--allow-c", "--allow-module-fuel=5", "p", "--", "--allow-host-modules"]), ["--allow-c", "--allow-module-fuel=5"], "a Sandboxed host's grants are its words before `--`");
+    for name in named.map(|(n, _)| n).into_iter().chain(["RELAX_SELF_EXEC"]) {
+        assert_eq!(std::env::var_os(name), None, "a Sandboxed host drops {name} from its environment");
+    }
 }
 
 pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
     registry_net::install();
-    if std::env::var_os("MAKEPAD_RUN_CODE_SIG").is_some() {
+    if std::env::var_os("RELAX_CODE_SIG").is_some() {
         relax_backend::regalloc::SIG_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // a program's own arguments after `--` may be any bytes (`makepad run p -- $'\xff'`): Relax
@@ -431,14 +775,14 @@ pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
     let mut k = 0;
     args.retain(|a| {
         k += 1;
-        !(k <= end && (a == "--no-asm" || a == "--allow-c"))
+        !(k <= end && (a == "--no-asm" || crate::options::is_grant_word(a)))
     });
     if args.get(1).map(String::as_str) == Some("--version") {
-        println!("makepad run {}", PROVENANCE);
+        println!("Relax {}", PROVENANCE);
         std::process::exit(0);
     }
     if args.len() < 3 && !matches!(args.get(1).map(String::as_str), Some("serve" | "clean")) {
-        eprintln!("makepad: {} needs an argument; run `makepad help {}`", args.get(1).map_or("this command", String::as_str), args.get(1).map_or("", String::as_str));
+        eprintln!("relax: {} needs an argument; run `{tool} help {}`", args.get(1).map_or("this command", String::as_str), args.get(1).map_or("", String::as_str), tool = crate::tool_name());
         std::process::exit(2);
     }
     match args[1].as_str() {
@@ -457,11 +801,11 @@ pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
             let code = run::cmd_run(sess, &args[2..]);
             os::proc::exit(code);
         }
-        // `makepad check [--json] [--units u.json] <package>`: type/borrow check and compile, run
-        // nothing; `--watch`: the warm session (type/borrow check only unless --deep), re-checking
-        // what each edit invalidates
+        // `makepad check [--json] [--units u.json] <package> [target flags]`: type/borrow check and
+        // compile, run nothing; the target flags are cargo check's (`--lib`, `--bins`, `--bin <name>`,
+        // `--tests`, `--test <name>`: resolve.rs parse_check_flags); `--watch`: the warm session
+        // (type/borrow check only unless --deep), re-checking what each edit invalidates
         "check" => {
-            crate::lexer::set_validation(true);
             // rustc_interface util.rs `init_stack_size`: a batch compiler rejects a RUST_MIN_STACK that
             // is set (not blank) but no number of bytes, before it reads any input
             if let Some(v) = std::env::var_os("RUST_MIN_STACK") {
@@ -484,7 +828,8 @@ pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
             os::proc::exit(run::cmd_run(sess, &a));
         }
         "serve" => os::proc::exit(serve_rpc::cmd_serve(sess, &args[2..])),
-        // `makepad clean [-p <package>]`: remove the workspace's <target>/relax (clean.rs)
+        // `makepad clean [-p <package> | --shared-code]`: remove the workspace's <target>/relax, or
+        // the shared code stores (clean.rs)
         "clean" => std::process::exit(clean::cmd_clean(&args[2..])),
         "schema" | "hover" | "definition" => os::proc::exit(serve_rpc::query(sess, &args[1], &args[2..])),
         // `makepad fix --to-strict [--units u.json] <package>`: check in relaxed mode (all features
@@ -496,12 +841,13 @@ pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
             let mut a = vec!["--check".to_string()];
             a.extend_from_slice(&args[3..]);
             let code = run::cmd_run(sess, &a);
-            std::process::exit(code);
+            os::proc::exit(code);
         }
         // `makepad test <file.rs>`: one file's tests; `makepad test <package>`: the package's
         // lib and integration tests, each a harness program (run.rs `--harness`)
-        "test" if !args[2..].iter().any(|a| a.ends_with(".rs")) => {
-            let code = test_pkg::cmd_test_package(&args[2..]);
+        "test" if args[2..].iter().take_while(|a| a.as_str() != "--").any(|a| a == "--live")
+            || !args[2..].iter().any(|a| a.ends_with(".rs")) => {
+            let code = test_pkg::cmd_test_package(&args[2..], &crate::options::grant_words(&sess.options, &sess.runtime));
             os::proc::exit(code);
         }
         "test" => {
@@ -513,12 +859,14 @@ pub fn cli_main(sess: &std::sync::Arc<crate::Session>) {
             std::process::exit(code);
         }
         "lex" => {
-            let code = source_context::cmd_lex(&args[2..]);
+            let mut a = args[2..].to_vec();
+            a[0] = workspace_file_path(&a[0]);
+            let code = source_context::cmd_lex(&a);
             std::process::exit(code);
         }
         "file" => {
             let ed = if args.len() > 3 { args[3].parse::<u16>().unwrap_or(2021) } else { 2021 };
-            let src = std::fs::read(&args[2]).expect("read");
+            let src = crate::vfs::read(workspace_file_path(&args[2])).expect("read");
             match parser::parse_source(sess, &src, ed) {
                 Ok(p) => println!("ok: {} items, {} exprs", p.ast.items.len(), p.ast.exprs.len()),
                 Err((pos, msg)) => {
@@ -594,7 +942,9 @@ fn cmd_parse(sess: &std::sync::Arc<crate::Session>, units_path: &str, threads: u
     let t0 = Instant::now();
     let mut cfgs = Vec::new();
     for c in &crates {
-        cfgs.push(cfg::CfgSet::host(sess, &c.features));
+        let mut cs = cfg::CfgSet::host(sess, &c.features);
+        if c.harness { cs.set.push("test".into()); }
+        cfgs.push(cs);
     }
     let (files, missing, errors) = crates::discover(sess, &crates, &cfgs, threads);
     let discover_s = t0.elapsed().as_secs_f64();
@@ -771,12 +1121,12 @@ fn census_report(crates: &[crates::CrateUnit], per: &[census::Census], total: &c
 
 pub mod std_source;
 
-/// std sources: $MAKEPAD_RUN_STD, else <repo>/libs/relax/compiler/std next to the binary's
+/// std sources: $RELAX_STD, else <repo>/libs/relax/compiler/std next to the binary's
 /// target dir (<worktree>/<target>/release/makepad; a pool node's layout keeps the sources under
 /// <dir>/src), else the source tree this binary was built from (a CARGO_TARGET_DIR outside the
-/// checkout). None found: the build tree's path, and a hint to set MAKEPAD_RUN_STD, said once.
+/// checkout). None found: the build tree's path, and a hint to set RELAX_STD, said once.
 pub fn std_dir() -> String {
-    if let Ok(d) = std::env::var("MAKEPAD_RUN_STD") {
+    if let Ok(d) = std::env::var("RELAX_STD") {
         return d;
     }
     let candidates = std_candidates(None);
@@ -784,20 +1134,41 @@ pub fn std_dir() -> String {
         return c.clone();
     }
     static HINT: std::sync::Once = std::sync::Once::new();
-    HINT.call_once(|| eprintln!("makepad-run: no std sources found (looked in {}): set MAKEPAD_RUN_STD=<makepad checkout>/libs/relax/compiler/std", candidates.join(", ")));
+    HINT.call_once(|| eprintln!("relax: no std sources found (looked in {}): set RELAX_STD=<checkout>/libs/relax/compiler/std", candidates.join(", ")));
     concat!(env!("CARGO_MANIFEST_DIR"), "/std").to_string()
 }
 
-/// Where std's sources may be, in order: the workspace's own (when it is a makepad checkout),
-/// beside the binary's target dir, under <dir>/src, and the tree the binary was built from.
+/// Where std's sources may be, in order: the workspace's own or that of the makepad checkout it
+/// lies in (apps/commercial builds against the tree around it), the source tree named by the
+/// target dir, beside that dir, under <dir>/src, and the tree the binary was built from. The
+/// workspace's tree comes first: a lease's binary matches the lease's tree, and the tree beside
+/// it may have moved on since.
 pub fn std_candidates(workspace: Option<&str>) -> Vec<String> {
-    let mut d = std::env::current_exe().unwrap_or_default();
-    for _ in 0..3 {
-        d.pop();
-    }
+    // the loader's own path, not a run's link of it (selfexe.rs)
+    std_candidates_for_exe(workspace, &crate::dirs::loader_exe().unwrap_or_default())
+}
+
+fn std_candidates_for_exe(workspace: Option<&str>, exe: &std::path::Path) -> Vec<String> {
+    use std::path::{Component, Path};
     let mut v: Vec<String> = Vec::new();
     if let Some(w) = workspace {
-        v.push(format!("{}/libs/relax/compiler/std", w));
+        for dir in Path::new(w).ancestors() {
+            v.push(format!("{}/libs/relax/compiler/std", dir.display()));
+        }
+    }
+    // A target dir may name its source tree with a relative path on one line.
+    if let Some(target) = exe.parent().and_then(Path::parent) {
+        let source = std::fs::read_to_string(target.join("source")).unwrap_or_default();
+        let mut lines = source.lines();
+        let path = Path::new(lines.next().unwrap_or_default());
+        let relative = matches!(path.components().next(), Some(Component::Normal(_) | Component::CurDir | Component::ParentDir));
+        if relative && lines.next().is_none() {
+            v.push(target.join(path).join("libs/relax/compiler/std").display().to_string());
+        }
+    }
+    let mut d = exe.to_path_buf();
+    for _ in 0..3 {
+        d.pop();
     }
     v.push(format!("{}/libs/relax/compiler/std", d.display()));
     v.push(format!("{}/src/libs/relax/compiler/std", d.display()));
@@ -805,18 +1176,37 @@ pub fn std_candidates(workspace: Option<&str>) -> Vec<String> {
     v
 }
 
+#[cfg(test)]
+#[test]
+fn a_workspace_inside_a_checkout_takes_that_checkouts_std_before_the_one_beside_the_binary() {
+    let beside = std::env::temp_dir().join(format!("relax-std-candidates-{}", std::process::id()));
+    let target = beside.join("build");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("source"), "../checkout\r\n").unwrap();
+    let v = std_candidates_for_exe(Some("/t/lane/apps/commercial"), &target.join("host/makepad"));
+    std::fs::remove_dir_all(&beside).unwrap();
+    let at = |c: &str| v.iter().position(|x| x == c);
+    let named = target.join("../checkout").join("libs/relax/compiler/std");
+    let named_at = at(&named.display().to_string()).unwrap();
+    assert_eq!(at("/t/lane/apps/commercial/libs/relax/compiler/std"), Some(0));
+    assert!(at("/t/lane/libs/relax/compiler/std").unwrap() < named_at, "{v:?}");
+    assert_eq!(at(&format!("{}/libs/relax/compiler/std", beside.display())), Some(named_at + 1));
+}
+
 /// Loads core, alloc (when present) and std; returns core and the dependency list user crates
 /// get ([core, alloc, std]).
 /// core, alloc (when the std has it) and std, as load_std_crates loads them (for a preload).
-/// `simd`: with core::simd / std::simd (see `std_simd_wanted`).
-pub fn std_pre_crates(sess: &std::sync::Arc<crate::Session>, simd: bool) -> Vec<preload::PreCrate> {
+/// `simd`: with core::simd / std::simd (see `std_simd_wanted`); `overflow_checks`: the program's
+/// profile has overflow checks (`std_cfg`).
+pub fn std_pre_crates(sess: &std::sync::Arc<crate::Session>, simd: bool, overflow_checks: bool) -> Vec<preload::PreCrate> {
     let dir = std_dir();
     let mut v = vec![preload::PreCrate {
+        is_bin: false, harness: false,
         
         name: "core".to_string(),
         root: format!("{}/core/lib.rs", dir),
         edition: 2021,
-        cfg: std_cfg(sess, simd),
+        cfg: std_cfg(sess, simd, overflow_checks),
         deps: Vec::new(),
         proc_macro: false,
         image_deps: Vec::new(),
@@ -825,11 +1215,12 @@ pub fn std_pre_crates(sess: &std::sync::Arc<crate::Session>, simd: bool) -> Vec<
     let alloc_root = format!("{}/alloc/lib.rs", dir);
     if crate::vfs::exists(&alloc_root) {
         v.push(preload::PreCrate {
+            is_bin: false, harness: false,
             
             name: "alloc".to_string(),
             root: alloc_root,
             edition: 2021,
-            cfg: std_cfg(sess, simd),
+            cfg: std_cfg(sess, simd, overflow_checks),
             deps: Vec::new(),
             proc_macro: false,
             image_deps: Vec::new(),
@@ -837,11 +1228,12 @@ pub fn std_pre_crates(sess: &std::sync::Arc<crate::Session>, simd: bool) -> Vec<
         });
     }
     v.push(preload::PreCrate {
+        is_bin: false, harness: false,
         
         name: "std".to_string(),
         root: format!("{}/std/lib.rs", dir),
         edition: 2021,
-        cfg: std_cfg(sess, simd),
+        cfg: std_cfg(sess, simd, overflow_checks),
         deps: Vec::new(),
         proc_macro: false,
         image_deps: Vec::new(),
@@ -865,8 +1257,11 @@ pub(crate) fn program_cfg(sess: &std::sync::Arc<crate::Session>, features: &[Str
 }
 
 /// The cfg set of the std crates: the host's, plus relax_portable_simd when the program uses
-/// core::simd.
-pub fn std_cfg(sess: &std::sync::Arc<crate::Session>, simd: bool) -> cfg::CfgSet {
+/// core::simd, and relax_overflow_checks when the program's profile has overflow checks: std's
+/// code that inherits them (`#[rustc_inherit_overflow_checks]`, `intrinsics::overflow_checks`)
+/// is compiled for the program's setting, and the cfg keeps the two compilations apart in every
+/// cache, side by side.
+pub fn std_cfg(sess: &std::sync::Arc<crate::Session>, simd: bool, overflow_checks: bool) -> cfg::CfgSet {
     // a web target's std is read as rustc's std for the triple (cfg.rs `web`), with Relax std's
     // web layer (`relax_web`: core::arch::wasm32, std/sys/web.rs)
     let mut c = match sess.options.check_target {
@@ -879,6 +1274,9 @@ pub fn std_cfg(sess: &std::sync::Arc<crate::Session>, simd: bool) -> cfg::CfgSet
     };
     if simd {
         c.set.push("relax_portable_simd".to_string());
+    }
+    if overflow_checks {
+        c.set.push("relax_overflow_checks".to_string());
     }
     c
 }
@@ -909,35 +1307,56 @@ pub(crate) fn load_std_crates_with(sess: &std::sync::Arc<crate::Session>, prog: 
 }
 
 fn load_std_crates_inner(sess: &std::sync::Arc<crate::Session>, prog: &mut program::Program, loaded: &mut impl FnMut(&mut program::Program, u32)) -> Result<(u32, Vec<(program::Sym, u32)>), String> {
-    let simd = prog.std_simd;
-    let pre = std_pre_crates(sess, simd);
-    let core = prog.load_crate_deferred("core", &pre[0].root, 2021, std_cfg(sess, simd), Vec::new())?;
+    let (simd, checks) = (prog.std_simd, prog.std_overflow_checks);
+    let pre = std_pre_crates(sess, simd, checks);
+    let core = prog.load_crate_deferred("core", &pre[0].root, 2021, std_cfg(sess, simd, checks), Vec::new())?;
     loaded(prog, core);
     let core_sym = prog.syms.intern("core");
     let mut deps = vec![(core_sym, core)];
     if pre.len() == 3 {
-        let alloc = prog.load_crate_deferred("alloc", &pre[1].root, 2021, std_cfg(sess, simd), deps.clone())?;
+        let alloc = prog.load_crate_deferred("alloc", &pre[1].root, 2021, std_cfg(sess, simd, checks), deps.clone())?;
         loaded(prog, alloc);
         deps.push((prog.syms.intern("alloc"), alloc));
     }
-    let std = prog.load_crate_deferred("std", &pre[pre.len() - 1].root, 2021, std_cfg(sess, simd), deps.clone())?;
+    let std = prog.load_crate_deferred("std", &pre[pre.len() - 1].root, 2021, std_cfg(sess, simd, checks), deps.clone())?;
     loaded(prog, std);
     deps.push((prog.syms.intern("std"), std));
     Ok((core, deps))
 }
 
+/// One file's crate with Relax's std; `test`: built `--test`. Its cfg is a release build's, as
+/// `makepad test <file.rs>` builds it (`rustc -O --test`).
 pub fn load_with_std(sess: &std::sync::Arc<crate::Session>, root: &str, name: &str, test: bool) -> Result<(program::Program, u32, u32), Vec<String>> {
+    load_with_std_checks(sess, root, name, test, crate::resolve::ProfileChecks { debug_assertions: false, overflow_checks: false })
+}
+
+/// `load_with_std` with the file's crate under a cargo profile's checks: its cfg has them, as
+/// run.rs gives a test's crates the profile's (`makepad test <package>`); Relax's std keeps its own.
+pub fn load_with_std_checks(sess: &std::sync::Arc<crate::Session>, root: &str, name: &str, test: bool, checks: crate::resolve::ProfileChecks) -> Result<(program::Program, u32, u32), Vec<String>> {
+    let loaded = load_resolved(sess, root, name, test, checks)?;
+    if !loaded.0.errors.is_empty() {
+        return Err(loaded.0.errors.clone());
+    }
+    Ok(loaded)
+}
+
+/// `load_with_std_checks` that keeps a program whose names did not all resolve: its resolution errors
+/// stay in `prog.errors` (the file form of `makepad test` reports them with the item checks after
+/// them, as rustc carries on from resolution to the analysis). Err: the file or std did not load.
+fn load_resolved(sess: &std::sync::Arc<crate::Session>, root: &str, name: &str, test: bool, checks: crate::resolve::ProfileChecks) -> Result<(program::Program, u32, u32), Vec<String>> {
     pmhost::install();
     let mut prog = program::Program::new(sess);
     prog.std_simd = std_simd_wanted([root]);
+    prog.std_overflow_checks = checks.overflow_checks;
     let (core, deps) = load_std_crates(sess, &mut prog).map_err(|e| vec![e])?;
     let mut cfgset = program_cfg(sess, &[]);
     if test {
         cfgset.set.push("test".to_string());
     }
+    cfgset.set.extend(checks.cfgs().map(str::to_string));
     // a single file is edition 2021 unless its header says otherwise (`//@ edition: 2024`,
     // the compiletest directive; rustc takes it as --edition)
-    let edition = std::fs::read_to_string(root).ok().and_then(|src| {
+    let edition = crate::vfs::read_to_string(root).ok().and_then(|src| {
         src.lines().take_while(|l| l.starts_with("//")).find_map(|l| l.strip_prefix("//@ edition:").and_then(|e| e.trim().parse::<u16>().ok()))
     });
     let krate = match prog.load_crate_deferred(name, root, edition.unwrap_or(2021), cfgset, deps) {
@@ -946,10 +1365,16 @@ pub fn load_with_std(sess: &std::sync::Arc<crate::Session>, root: &str, name: &s
     };
     prog.prelude_crate = Some(core);
     prog.resolve_imports();
-    if !prog.errors.is_empty() {
-        return Err(prog.errors.clone());
-    }
     Ok((prog, core, krate))
+}
+
+/// Resolve file arguments against the program's workspace, including virtual workspaces.
+fn workspace_file_path(path: &str) -> String {
+    if std::path::Path::new(path).is_absolute() {
+        path.to_string()
+    } else {
+        std::path::Path::new(&crate::run::workspace_dir()).join(path).to_string_lossy().into_owned()
+    }
 }
 
 fn cmd_test(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
@@ -976,7 +1401,15 @@ fn cmd_test(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     pa.extend(args[1..].iter().filter(|a| a.as_str() != "--").map(|a| a.clone().into_bytes()));
     jit::set_program_args(pa);
     let t0 = Instant::now();
-    let (prog, core, krate) = match load_with_std(sess, root, "test_crate", true) {
+    let path = workspace_file_path(root);
+    // the `unused_imports` / `unused_macros` lints of the check below need the load's import and
+    // macro uses, as the package form records them (run.rs test_lints): without them every
+    // import of the file was reported unused
+    relax_types::macros::uses::record(true);
+    relax_front::program::set_record_import_uses(true);
+    // (a resolution error does not end it here: the up-front check below reports it with the item
+    // checks rustc runs after resolution, E0046 for an impl item of the wrong kind)
+    let (mut prog, core, krate) = match load_resolved(sess, &path, "test_crate", true, crate::resolve::ProfileChecks { debug_assertions: false, overflow_checks: false }) {
         Ok(x) => x,
         Err(e) => {
             for m in e {
@@ -988,11 +1421,22 @@ fn cmd_test(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     // the crate under test is the program's own crate (run.rs): its #![recursion_limit] and
     // #![type_length_limit] govern monomorphization (TypingEnv::fully_monomorphized)
     crate::layout::set_root_crate(krate);
+    // the file is checked whole before any test runs, as `rustc --test` compiles it first (the
+    // package form's up-front check, run.rs test_subjects); marked before collection
+    crate::borrowck::event::set_check_scope();
+    let mut own = vec![false; prog.crates.len()];
+    own[krate as usize] = true;
+    prog.crates[krate as usize].validate = true;
+    prog.own_crates = own.clone();
+    relax_types::lint::enable();
+    prog.run_import_sim(&own);
     let t1 = Instant::now();
     let mut tcx = tcx::Tcx::new();
-    tcx.collect(&prog);
+    // (coherence evaluates the constants of impl headers, which needs the unit's evaluator: it runs
+    // in the up-front check below, as in the package form)
+    tcx.collect_declarations(&prog);
     if !tcx.errors.is_empty() {
-        for m in &tcx.errors {
+        for m in prog.errors.iter().chain(&tcx.errors) {
             eprintln!("error: {}", m);
         }
         return 1;
@@ -1000,6 +1444,18 @@ fn cmd_test(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
     let t2 = Instant::now();
     let tests = jit::find_tests(&prog, krate);
     let mut u = jit::Unit::new(prog, tcx, core);
+    // (a failed enum discriminant does not end it before the check: the check's item checks report
+    // it beside the rest, as rustc's analysis carries on past it, tcx.rs check_def_signature)
+    let check_errors = run::check_test_subjects(&mut u, krate, &[krate], true, false).len();
+    // (what the tests' own code resolves and expands from now on is no lint's input)
+    relax_types::macros::uses::record(false);
+    relax_front::program::set_record_import_uses(false);
+    if check_errors > 0 {
+        eprintln!("error: could not compile `{root}` (test) due to {check_errors} previous error{}: no test ran", if check_errors == 1 { "" } else { "s" });
+        return 101;
+    }
+    // (the check reported a failed discriminant with its item checks; a check it replayed from a stored
+    // clean verdict had none, and the tests need the values: a failure here still stops them)
     let enum_errors = u.tcx.check_enum_discriminants(&u.prog, krate);
     if !enum_errors.is_empty() {
         for error in enum_errors { eprintln!("error: {}", error); }
@@ -1022,6 +1478,11 @@ fn cmd_test(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
         }
     }
     let total_runs = runs.len();
+    // the platform's start code runs the program's constructors before the harness (sections.rs)
+    if let Err(e) = unsafe { crate::sections::run_constructors(&mut *u, krate, None) } {
+        eprintln!("error: {e}");
+        return 101;
+    }
     for (ri, d) in runs.into_iter().enumerate() {
         let last_round = ri + tests.len() >= total_runs;
         let name = u.prog.def_path(d);
@@ -1035,20 +1496,34 @@ fn cmd_test(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
             u.entry(id)
         });
         let ts = Instant::now();
-        jit::watchdog(runtime.watchdog_ms);
+        // the test runs as long as it makes progress (jit.rs Stall), never against a wall clock
+        jit::watchdog_stall(runtime.watchdog_ms);
         let up: *mut jit::Unit = &mut *u;
         let r = if runtime.test_domains <= 1 {
             // the program's main on a program stack (large, lazily committed, guarded)
             let mut r = None;
-            crate::stack::on_program_stack(jit::program_stack_changed, || r = Some(unsafe { jit::call_jit(up, entry, 0) }));
+            crate::stack::on_program_stack(jit::program_stack_changed, || {
+                let _program = crate::os::program_thread();
+                r = Some(unsafe { jit::call_jit(up, entry, 0) })
+            });
             r.expect("program main returned")
         } else {
             // the same test at the same time in N domains of this unit (domain 0 + N-1 new
             // blocks), each on its own thread: a static shared between them fails its asserts
             let bases: Vec<u64> = std::iter::once(u.syms.dom0()).chain((1..runtime.test_domains).map(|_| crate::owner::call(crate::owner::Class::Program, || crate::domain::create(&u)))).collect();
+            // a new domain's statics are their initial images: its constructors run in it too
+            for &b in &bases[1..] {
+                if let Err(e) = unsafe { crate::sections::run_constructors(up, krate, Some(b)) } {
+                    eprintln!("error: {e}");
+                    return 101;
+                }
+            }
             let upa = up as usize;
             let rs: Vec<_> = std::thread::scope(|sc| {
-                let hs: Vec<_> = bases.iter().map(|&b| sc.spawn(move || unsafe { jit::call_jit_in(upa as *mut jit::Unit, b, entry, 0) })).collect();
+                let hs: Vec<_> = bases.iter().map(|&b| sc.spawn(move || {
+                    let _program = crate::os::program_thread();
+                    unsafe { jit::call_jit_in(upa as *mut jit::Unit, b, entry, 0) }
+                })).collect();
                 hs.into_iter().map(|h| h.join().expect("domain test thread")).collect()
             });
             for &b in &bases[1..] {
@@ -1062,14 +1537,27 @@ fn cmd_test(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
             continue;
         }
         crate::owner::call(crate::owner::Class::Program, || {
-            match r {
-                Ok(_) => {
+            // libtest calc_result: a `#[should_panic]` test passes by panicking (a program panic,
+            // with the expected text when it names one); a fault or hang fails it
+            let (should_panic, expected) = crate::harness::should_panic_of(&u.prog, d);
+            let failure = match (&r, should_panic) {
+                (Ok(_), 0) => None,
+                (Ok(_), _) => Some("test did not panic as expected".to_string()),
+                (Err(p), 1 | 2) if p.kind == "panic" && (should_panic == 1 || p.message.contains(expected.as_str())) => None,
+                (Err(p), 2) if p.kind == "panic" => Some(format!(
+                    "panic did not contain expected string\n      panic message: {:?}\n expected substring: {:?}",
+                    p.message, expected
+                )),
+                (Err(p), _) => Some(format!("report: {}", u.report(p))),
+            };
+            match failure {
+                None => {
                     println!("test {} ... ok ({:.2} ms)", name, dt);
                     passed += 1;
                 }
-                Err(p) => {
+                Some(why) => {
                     println!("test {} ... FAILED ({:.2} ms)", name, dt);
-                    println!("  report: {}", u.report(&p));
+                    println!("  {}", why);
                     failed += 1;
                 }
             }
@@ -1096,7 +1584,7 @@ fn cmd_test(sess: &std::sync::Arc<crate::Session>, args: &[String]) -> i32 {
             rules.push_str(&format!("{} {}  ", n, u.stats.inline_rules[i]));
         }
         println!("inlined call sites by rule: {}", rules);
-        if std::env::var("MAKEPAD_RUN_PASS_TIMES").is_ok() {
+        if std::env::var("RELAX_PASS_TIMES").is_ok() {
             let mut passes = String::new();
             for i in 0..relax_backend::stats::PASS_NAMES.len() {
                 passes.push_str(&format!("{} {:.2}  ", relax_backend::stats::PASS_NAMES[i], relax_backend::stats::PASS_NS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6));
@@ -1147,11 +1635,13 @@ fn cmd_resolve(sess: &std::sync::Arc<crate::Session>, units_path: &str) {
             let s = prog.syms.intern(n);
             deps.push((s, crate_of[*i]));
         }
-        let cs = program_cfg(sess, &c.features);
+        let mut cs = program_cfg(sess, &c.features);
+        if c.harness { cs.set.push("test".into()); }
         match prog.load_crate_deferred(&c.name, &c.src_path, c.edition, cs, deps) {
             Ok(k) => {
                 prog.crates[k as usize].proc_macro = c.proc_macro;
                 prog.crates[k as usize].is_bin = c.bin;
+                prog.crates[k as usize].harness = c.harness;
                 crate_of[ci] = k;
             }
             Err(e) => {
@@ -1234,22 +1724,78 @@ mod lazy_reload_tests;
 mod calls_tests;
 
 #[cfg(test)]
+mod reload_async_tests;
+#[cfg(test)]
+mod reload_items_tests;
+
+#[cfg(test)]
+mod value_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+mod progsig_tests;
+#[cfg(all(test, windows))]
+mod progexc_tests;
+
+#[cfg(test)]
+mod check_lint_tests;
+
+#[cfg(test)]
+mod check_reuse_tests;
+
+#[cfg(test)]
 #[test]
 fn round18_rpit_diagnostic() {
     // `makepad test` is process-global (it installs the runtime and exits): run it in a child of
     // this test binary, as lazy_reload_tests does, instead of naming a built makepad binary.
-    const CHILD: &str = "MAKEPAD_RUN_ROUND18_RPIT_CHILD";
+    const CHILD: &str = "RELAX_ROUND18_RPIT_CHILD";
     let dir = env!("CARGO_MANIFEST_DIR");
     if std::env::var_os(CHILD).is_some() {
-        let sess = session_from_env(&[]);
+        let sess = session_from_env(&[]).unwrap();
         os::proc::exit(cmd_test(&sess, &[format!("{dir}/tests/rpit.rs")]));
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "round18_rpit_diagnostic", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1").env("MAKEPAD_RUN_STD", format!("{dir}/std")).env("MAKEPAD_RUN_CACHE", "off")
-        .env("MAKEPAD_HIDE_WINDOWS", "1").env("SANDBOX_MUTE", "1").output().unwrap();
+        .env(CHILD, "1").env("RELAX_STD", format!("{dir}/std")).env("RELAX_CACHE", "off")
+        .env("MAKEPAD_HIDE_WINDOWS", "1").env("MAKEPAD_MUTE", "1"));
     let all = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     eprintln!("{all}");
     assert!(output.status.success());
     assert!(all.contains("test result: 10 passed; 0 failed"), "{all}");
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub unsafe fn reset_statics() {
+    cache::reset_statics();
+    check::reset_statics();
+    coverage::reset_statics();
+    ctfe_twin::reset_statics();
+    domain::reset_statics();
+    domain_res::reset_statics();
+    first_frame::reset_statics();
+    front::reset_statics();
+    harness::reset_statics();
+    hot_failure::reset_statics();
+    inspect::reset_statics();
+    invalid::reset_statics();
+    jit::reset_statics();
+    mainprof::reset_statics();
+    modules::reset_statics();
+    native_macros::reset_statics();
+    os::reset_statics();
+    owner::reset_statics();
+    pmhost::reset_statics();
+    postframe::reset_statics();
+    provided::reset_statics();
+    reload::reset_statics();
+    run::reset_statics();
+    sandbox::reset_statics();
+    selfexe::reset_statics();
+    stale::reset_statics();
+    store::reset_statics();
+    syms::reset_statics();
+    tui::reset_statics();
+    typeck_bg::reset_statics();
+    wasm_export::reset_statics();
+    web::reset_statics();
+    web32::reset_statics();
 }

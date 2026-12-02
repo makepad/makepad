@@ -3,6 +3,44 @@
 use crate::regalloc::reachable;
 use crate::rir::*;
 
+/// Panic and unwind paths: blocks that can only end in `Unreachable` or `Resume`, and landing
+/// pads (a block whose every successor is one, back to front until nothing changes). A panic
+/// call in a function with cleanups is an `Invoke` whose normal successor is `Unreachable`: its
+/// block is cold too, not only the blocks ending in `Unreachable`.
+pub fn cold_blocks(f: &Func, reach: &[bool]) -> Vec<bool> {
+    let nb = f.blocks.len();
+    let mut cold = vec![false; nb];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        match b.term {
+            Term::Invoke(_, u) => cold[u as usize] = true,
+            Term::Unreachable | Term::Resume => cold[bi] = true,
+            _ => {}
+        }
+    }
+    loop {
+        let mut changed = false;
+        for bi in (0..nb).rev() {
+            if cold[bi] || !reach[bi] {
+                continue;
+            }
+            let mut n = 0;
+            let mut all = true;
+            for s in f.blocks[bi].term.succs() {
+                n += 1;
+                all &= cold[s as usize];
+            }
+            if n > 0 && all {
+                cold[bi] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    cold
+}
+
 /// `relayout`, returning the new order: per new block, the block it was.
 pub fn relayout_order(f: &mut Func) -> Vec<u32> {
     let n = f.blocks.len();
@@ -10,6 +48,7 @@ pub fn relayout_order(f: &mut Func) -> Vec<u32> {
         return (0..n as u32).collect();
     }
     let reach = reachable(f);
+    let panic_path = cold_blocks(f, &reach);
     // blocks only reachable through unwind edges (cleanup pads) are cold
     let mut normal = vec![false; n];
     let mut st = vec![0u32];
@@ -25,7 +64,7 @@ pub fn relayout_order(f: &mut Func) -> Vec<u32> {
     }
     // loop blocks: an equality of two values decides a search there (`find`, `position`, a key
     // compare per element): the hit is the rare way out of the scan
-    // (MAKEPAD_RUN_OPT=-searchlayout: off, A/B)
+    // (RELAX_OPT=-searchlayout: off, A/B)
     let eq_test = |b: usize| match f.blocks[b].term {
         Term::Branch(c, ..) => f.blocks[b].insts.iter().rev().find(|i| {
             let mut d = false;
@@ -45,7 +84,7 @@ pub fn relayout_order(f: &mut Func) -> Vec<u32> {
         let mut b = next;
         while !placed[b as usize] && reach[b as usize] {
             placed[b as usize] = true;
-            if (matches!(f.blocks[b as usize].term, Term::Unreachable | Term::Resume) || !normal[b as usize]) && b != 0 {
+            if (panic_path[b as usize] || !normal[b as usize]) && b != 0 {
                 cold.push(b);
             } else {
                 order.push(b);
@@ -56,8 +95,8 @@ pub fn relayout_order(f: &mut Func) -> Vec<u32> {
                     // fall through to the true successor (then-block, loop body) unless it is
                     // placed already or a panic path, or the branch is a search's hit test in a
                     // loop (then the scan goes on next: the miss is what repeats)
-                    let t_cold = matches!(f.blocks[t as usize].term, Term::Unreachable);
-                    let e_first = !placed[e as usize] && !matches!(f.blocks[e as usize].term, Term::Unreachable) && search_hit(b as usize);
+                    let t_cold = panic_path[t as usize];
+                    let e_first = !placed[e as usize] && !panic_path[e as usize] && search_hit(b as usize);
                     if !placed[t as usize] && !t_cold && !e_first {
                         t
                     } else {
@@ -104,40 +143,42 @@ pub fn idoms(f: &Func) -> Vec<u32> {
     // reverse postorder
     let mut rpo: Vec<u32> = Vec::with_capacity(n);
     let mut seen = vec![false; n];
-    let mut stack: Vec<(u32, u8)> = Vec::with_capacity(2 * n);
-    stack.push((0, 0));
-    while let Some((b, st)) = stack.pop() {
-        if st == 0 {
-            if seen[b as usize] {
-                continue;
-            }
-            seen[b as usize] = true;
-            stack.push((b, 1));
-            // pushed in reverse: the first successor is visited first
-            let succ: Vec<u32> = succs_of(b).collect();
-            for t in succ.iter().rev() {
-                stack.push((*t, 0));
-            }
-        } else {
+    let mut stack: Vec<(u32, bool)> = Vec::with_capacity(2 * n);
+    stack.push((0, false));
+    while let Some((b, done)) = stack.pop() {
+        if done {
             rpo.push(b);
+        } else if !std::mem::replace(&mut seen[b as usize], true) {
+            stack.push((b, true));
+            // pushed, then reversed in place: the first successor is visited first
+            let at = stack.len();
+            stack.extend(succs_of(b).map(|t| (t, false)));
+            stack[at..].reverse();
         }
     }
     rpo.reverse();
-    let mut order = vec![u32::MAX; n];
+    // one table: per block its reverse-postorder number, then the predecessor offsets, then the
+    // fill cursors
+    let mut table = vec![0u32; 3 * n + 2];
+    let (order, rest) = table.split_at_mut(n);
+    let (pred_off, fill) = rest.split_at_mut(n + 1);
+    order.fill(u32::MAX);
     for (i, b) in rpo.iter().enumerate() {
         order[*b as usize] = i as u32;
     }
     // predecessors in reverse postorder, flat (pred_off[b]..pred_off[b + 1])
-    let mut pred_off = vec![0u32; n + 1];
+    // whether an edge goes back (or stays) in reverse postorder: a loop
+    let mut retreats = false;
     for &b in &rpo {
         for t in succs_of(b) {
             pred_off[t as usize + 1] += 1;
+            retreats |= order[t as usize] <= order[b as usize];
         }
     }
     for i in 0..n {
         pred_off[i + 1] += pred_off[i];
     }
-    let mut fill = pred_off.clone();
+    fill.copy_from_slice(pred_off);
     let mut preds = vec![0u32; pred_off[n] as usize];
     for &b in &rpo {
         for t in succs_of(b) {
@@ -173,7 +214,8 @@ pub fn idoms(f: &Func) -> Vec<u32> {
             }
             if new != u32::MAX && idom[b as usize] != new {
                 idom[b as usize] = new;
-                changed = true;
+                // without a retreating edge every predecessor was final when read
+                changed = retreats;
             }
         }
     }
@@ -193,6 +235,29 @@ impl std::ops::Index<usize> for DomKids {
     #[inline]
     fn index(&self, b: usize) -> &[u32] {
         &self.child[self.off[b] as usize..self.off[b + 1] as usize]
+    }
+}
+
+/// Dominance over f's blocks (pre/post numbers of the dominator tree).
+pub struct Dom {
+    pre: Vec<u32>,
+    post: Vec<u32>,
+}
+
+impl Dom {
+    pub fn new(f: &Func) -> Dom {
+        let idom = idoms(f);
+        let (pre, post, _) = dom_numbers(&idom);
+        Dom { pre, post }
+    }
+    /// instruction (a, i) runs before (b, j) on every path from the entry to (b, j)
+    /// (j == usize::MAX: b's terminator)
+    pub fn before(&self, a: (u32, usize), b: (u32, usize)) -> bool {
+        if a.0 == b.0 {
+            return a.1 < b.1;
+        }
+        let (x, y) = (a.0 as usize, b.0 as usize);
+        self.pre[x] <= self.pre[y] && self.post[y] <= self.post[x]
     }
 }
 

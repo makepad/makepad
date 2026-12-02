@@ -473,7 +473,7 @@ fn memory_and_slots() {
 
 /// An atomic read-modify-write reads its address twice: an address computed just before it
 /// (one counted use) must stay in its local (the tee shortcut once dropped the set: the
-/// add went to address 0, P(DOOM)'s store_lock drop counter stayed 0).
+/// add went to address 0, a game's store_lock drop counter stayed 0).
 #[test]
 fn atomic_rmw_address_just_set() {
     let mut f = B::new(&[Cls::I], &[Cls::I]);
@@ -603,7 +603,7 @@ fn unwinding() {
     f.i(Inst::Store(Mem::Int(8, false), p, 0, k));
     f.term(Term::Resume);
     let middle = f.done();
-    // f2(p, x): catch_panic(f3, p) with f3 = |p| f1(p, x?) -- f3(p) calls f1(p, 0)
+    // f2(p) calls f1(p, 0), which unwinds.
     let mut f = B::new(&[Cls::I], &[]);
     let p = f.p(0);
     let z = f.iconst(0);
@@ -611,12 +611,14 @@ fn unwinding() {
     f.i(Inst::Call(Callee::Fn(1), vec![p, z], vec![r]));
     f.term(Term::Ret(vec![]));
     let inner = f.done();
+    // f3(p) catches the panic from f2(p).
     let mut f = B::new(&[Cls::I], &[Cls::I]);
     let p = f.p(0);
     let fp = f.v(Cls::I);
     f.i(Inst::FnAddr(fp, 2));
+    let caught = f.iconst(1);
     let r = f.v(Cls::I);
-    f.i(Inst::Call(Callee::Host(Sym::new(3)), vec![fp, p], vec![r]));
+    f.i(Inst::Call(Callee::Host(Sym::new(3)), vec![fp, p, caught], vec![r]));
     f.term(Term::Ret(vec![r]));
     let catcher = f.done();
     let fs = [thrower, middle, inner, catcher];
@@ -929,7 +931,7 @@ fn web_c_boundary_numbers_and_bigints() {
             conv: CConv::Host,
             args: vec![CArg::Scalar(Mem::Int(4, false)), CArg::Scalar(Mem::Int(pointer_bytes, false)),
                 CArg::Scalar(Mem::Int(pointer_bytes, false)), CArg::Scalar(Mem::Int(8, false)), CArg::Scalar(Mem::F64)],
-            ret: None, n_fixed: u32::MAX, ret_narrow: Some(U32), unwinds: false,
+            ret: None, n_fixed: u32::MAX, ret_narrow: Some(U32), unwinds: false, math: false,
         };
         let mut f = B::new(&[Cls::I, Cls::I, Cls::I, Cls::I, Cls::F64], &[Cls::I]);
         f.f.cabi = Some(Box::new(signature.clone()));
@@ -977,7 +979,7 @@ fn web_c_boundary_aggregate_indirect() {
     for memory64 in [false, true] {
         let aggregate = CAgg { size: 16, align: 8, fields: vec![(0, Mem::Int(8, false)), (8, Mem::Int(8, false))] };
         let signature = CSig { conv: CConv::Host, args: vec![CArg::Agg(aggregate.clone())], ret: Some(aggregate),
-            n_fixed: u32::MAX, ret_narrow: None, unwinds: false };
+            n_fixed: u32::MAX, ret_narrow: None, unwinds: false, math: false };
         let mut f = B::new(&[Cls::I, Cls::I], &[]);
         f.f.cabi = Some(Box::new(signature.clone()));
         f.i(Inst::Call(Callee::CHost(Sym::new(1), Box::new(signature)), f.f.params.clone(), vec![]));

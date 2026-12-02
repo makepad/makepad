@@ -25,15 +25,16 @@ fn crate_ident(prog: &Program, krate: u32, h: &mut Sip128) {
     h.str(relax_front::crates::base_crate_name(prog.syms.str(c.name)));
     let root_file = prog.mods.get(c.root_mod as usize).map(|m| m.file);
     match root_file.and_then(|f| prog.file_paths.get(f as usize)) {
-        Some(p) => h.str(p),
+        Some(p) => h.str(&crate::dirs::anchored(p)),
         None => h.str(""),
     }
 }
 
 /// A definition's identity: crate, def path, kind and, unless the path alone names it, its
 /// parent's identity (an impl's or trait's item, a variant), an impl's header, or else the
-/// defining file and the item's byte offset there (two same-named items -- local structs in
-/// different blocks of one fn -- differ).
+/// defining file and its place there (block_place: the fn whose body holds it and its ordinal
+/// among its namesakes there, so two same-named items -- local structs in different blocks of
+/// one fn -- differ, and a line added above it changes nothing).
 ///
 /// An item its module binds by name is named by its path: its identity must not move when a
 /// live edit shifts the text before it (or the edit arrives as another file). `TypeId` is this
@@ -60,13 +61,54 @@ pub fn def_ident(prog: &Program, d: DefId, h: &mut Sip128) {
         }
         return;
     }
-    let file = def.file as usize;
-    match prog.file_paths.get(file) {
-        Some(p) => h.str(p),
+    match prog.file_paths.get(def.file as usize) {
+        Some(p) => h.str(&crate::dirs::anchored(p)),
         None => h.str(""),
     }
-    let lo = prog.files.get(file).and_then(|f| f.ast.items.get(def.item.0 as usize)).map_or(u32::MAX, |it| it.lo);
-    h.u32(lo);
+    let (owner, ord) = block_place(prog, d);
+    if let Some(o) = owner {
+        h.str("block of");
+        def_ident(prog, o, h);
+    }
+    // the ordinal counts among the parent's items alone, so a parent other than the owner names
+    // it too: an impl in a `const _` block (no fn body holds it) is told from its twin in another
+    // `const _` block by that const
+    let p = def.parent;
+    if p != NO_DEF && Some(p) != owner && prog.def(p).kind != crate::program::DefKind::Mod {
+        h.str("in");
+        def_ident(prog, p, h);
+    }
+    h.u32(ord);
+}
+
+/// Where an item neither its path nor its parent names is, as rustc's DefPath disambiguates it:
+/// the fn whose body holds it (None: no fn body does -- a module's `const _`, or an impl in its
+/// block) and its ordinal among the items of its file with its name, kind and parent in that
+/// same place, in item order (one body's items are numbered in its text's order). No offset: a line added above it,
+/// in its fn or anywhere before, leaves its identity as it was.
+pub fn block_place(prog: &Program, d: DefId) -> (Option<DefId>, u32) {
+    let def = prog.def(d);
+    let owner = block_owner_of(prog, def.scope);
+    let mut ord = 0;
+    for i in 0..def.item.0 {
+        let Some(&o) = prog.item_defs.get(&(def.file, i)) else { continue };
+        let od = prog.def(o);
+        if o != d && od.kind == def.kind && od.name == def.name && od.parent == def.parent && ident_has_place(prog, o) && block_owner_of(prog, od.scope) == owner {
+            ord += 1;
+        }
+    }
+    (owner, ord)
+}
+
+/// The fn whose body block scope `m` is in, through the blocks around it.
+fn block_owner_of(prog: &Program, mut m: u32) -> Option<DefId> {
+    for _ in 0..256 {
+        if let Some(&o) = prog.block_owner.get(&m) {
+            return Some(o);
+        }
+        m = prog.mods.get(m as usize)?.lexical_parent?;
+    }
+    None
 }
 
 /// Whether `d`'s path names it alone: a module item (not one in a fn body's block scope) that
@@ -91,38 +133,41 @@ enum ParentNamed {
     /// a module-level impl: its header text (`impl<T> Trait for Type<T>`), whitespace dropped,
     /// and its ordinal among the file's impls with that header (identical twins differ)
     Impl(Vec<u8>),
-    /// an associated item or a variant: its parent's identity names it with its own path
+    /// an associated item, a variant or field, a closure, an anonymous constant or an opaque
+    /// type: its parent's identity names it with its own path
     Item(DefId),
 }
 
-/// Whether `d` is named without its position: a module-level impl by its header, an item of
-/// an impl, trait or enum so named by that parent (def_path does not tell impls apart).
+/// Whether `d` is named without its position: a module-level impl by its header, and an item
+/// that only exists inside its parent by that parent and its name, as rustc's DefPath has it:
+/// an impl's, trait's or enum's items, fields, closures, anonymous constants and opaque types
+/// (their names hold their ordinal among the parent's, `{constant#1}`). Wherever the parent is:
+/// two impls in one fn body, or in two `const _` blocks of one file, have one def_path for their
+/// methods of one name, and only the impls' places tell them apart. Named by their own place,
+/// they had one identity: one stored borrow-check verdict for both bodies, and one TypeId for
+/// the local types, closures and variants declared in them. Two impls of one trait for
+/// `[u8; FOUR]` and `[u8; TWO]` gave their lengths' constants one identity the same way. An item
+/// declared in a body (a struct, enum or impl in a fn's block) keeps its place: two enums `E`
+/// in two blocks of one fn have one parent and one name.
 fn parent_names(prog: &Program, d: DefId) -> Option<ParentNamed> {
     use crate::program::DefKind;
     let def = prog.def(d);
-    match def.kind {
-        DefKind::Impl => {
-            let m = prog.mods.get(def.scope as usize)?;
-            if m.lexical_parent.is_some() || m.def != def.parent { return None; }
-            let (head, twin) = prog.files.get(def.file as usize)?.impl_head(def.item)?;
-            let mut v = head.to_vec();
-            v.extend_from_slice(&twin.to_le_bytes());
-            Some(ParentNamed::Impl(v))
-        }
-        DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy | DefKind::Variant => {
-            let p = def.parent;
-            if p == NO_DEF { return None; }
-            let named = path_names(prog, p) || matches!(parent_names(prog, p), Some(ParentNamed::Impl(_)));
-            (named && matches!(prog.def(p).kind, DefKind::Impl | DefKind::Trait | DefKind::Enum)).then_some(ParentNamed::Item(p))
-        }
-        _ => None,
+    if def.kind == DefKind::Impl {
+        let m = prog.mods.get(def.scope as usize)?;
+        if m.lexical_parent.is_some() || m.def != def.parent { return None; }
+        let (head, twin) = prog.files.get(def.file as usize)?.impl_head(def.item)?;
+        let mut v = head.to_vec();
+        v.extend_from_slice(&twin.to_le_bytes());
+        return Some(ParentNamed::Impl(v));
     }
+    let child = matches!(def.kind, DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy | DefKind::Variant | DefKind::Field | DefKind::Closure | DefKind::AnonConst | DefKind::OpaqueTy);
+    (child && def.parent != NO_DEF && prog.def(def.parent).kind != DefKind::Mod).then_some(ParentNamed::Item(def.parent))
 }
 
-/// Whether `d`'s identity (def_ident) carries its file offset: an item neither its path nor
-/// its parent names (block-scoped items, `const _`). The code cache keys definitions the same
+/// Whether `d`'s identity (def_ident) carries its place (block_place): an item neither its path
+/// nor its parent names (block-scoped items, `const _`). The code cache keys definitions the same
 /// way, so a key and the TypeId folded into its code never disagree.
-pub fn ident_has_offset(prog: &Program, d: DefId) -> bool {
+pub fn ident_has_place(prog: &Program, d: DefId) -> bool {
     d != NO_DEF && !path_names(prog, d) && parent_names(prog, d).is_none()
 }
 
@@ -229,7 +274,7 @@ fn type_into(prog: &Program, tcx: &Tcx, t: TyId, h: &mut Sip128, depth: u32) {
         TyKind::Closure(file, expr, crate::types::ClosureArgs { parent_args: owner, closure_kind_ty, closure_sig_as_fn_ptr_ty: sig, tupled_upvars_ty: state }) => {
             h.u8(17);
             match prog.file_paths.get(*file as usize) {
-                Some(p) => h.str(p),
+                Some(p) => h.str(&crate::dirs::anchored(p)),
                 None => h.str(""),
             }
             h.u32(*expr);
@@ -260,7 +305,7 @@ fn type_into(prog: &Program, tcx: &Tcx, t: TyId, h: &mut Sip128, depth: u32) {
             }
             let mut auto_ids = Vec::new();
             for ad in tcx.tys.list(*autos) { let mut id = Sip128::new(); def_ident(prog, *ad, &mut id); auto_ids.push(id.finish128()); }
-            auto_ids.sort();
+            auto_ids.sort_unstable();
             h.u32(auto_ids.len() as u32);
             for id in auto_ids { h.u128(id); }
         }
@@ -456,10 +501,33 @@ mod tests {
             h.write(&data[cut..]);
             assert_eq!(h.finish128(), one, "cut {}", cut);
         }
+        // the Hasher's fixed-width writes (a derived Hash's) hash as their bytes would, from
+        // every tail position
+        use std::hash::Hasher;
+        for lead in 0..8usize {
+            let mut by_bytes = Sip128::new();
+            let mut fixed = Sip128::new();
+            by_bytes.write(&data[..lead]);
+            fixed.write(&data[..lead]);
+            for (k, x) in (0..40u64).map(|k| (k, k.wrapping_mul(0x9e37_79b9_7f4a_7c15))) {
+                match k % 6 {
+                    0 => { by_bytes.write(&(x as u8).to_le_bytes()); fixed.write_u8(x as u8); }
+                    1 => { by_bytes.write(&(x as u16).to_le_bytes()); fixed.write_u16(x as u16); }
+                    2 => { by_bytes.write(&(x as u32).to_le_bytes()); fixed.write_u32(x as u32); }
+                    3 => { by_bytes.write(&x.to_le_bytes()); fixed.write_u64(x); }
+                    4 => { by_bytes.write(&((x as u128) << 64 | k as u128).to_le_bytes()); fixed.write_u128((x as u128) << 64 | k as u128); }
+                    _ => { by_bytes.write(&(x as usize).to_le_bytes()); fixed.write_usize(x as usize); }
+                }
+                assert_eq!(fixed.finish128(), by_bytes.finish128(), "a fixed-width write {k} after {lead} leading bytes");
+                by_bytes.write(&x.to_le_bytes());
+                fixed.u64(x);
+                assert_eq!(fixed.finish128(), by_bytes.finish128(), "Sip128::u64 after write {k}, {lead} leading bytes");
+            }
+        }
     }
 }
 
-/// MAKEPAD_RUN_CACHE_FP=1: prints the codegen identity (`codegen_id`, relax-compiler's
+/// RELAX_CACHE_FP=1: prints the codegen identity (`codegen_id`, relax-compiler's
 /// codegen_id.rs), every crate's fingerprint and the cost (C0 check: identical across runs of the
 /// same sources; must stay a few ms).
 pub fn report_fingerprints(prog: &Program, codegen_id: u128) {
@@ -469,20 +537,20 @@ pub fn report_fingerprints(prog: &Program, codegen_id: u128) {
     let tf = t.elapsed();
     let bytes: usize = prog.files.iter().map(|f| f.src.len()).sum();
     eprintln!(
-        "makepad-run cache: codegen id {:032x}; {} crates, {} files, {:.1} MB hashed in {:.2} ms",
+        "relax cache: codegen id {:032x}; {} crates, {} files, {:.1} MB hashed in {:.2} ms",
         codegen_id,
         fps.len(),
         prog.files.len(),
         bytes as f64 / 1e6,
         tf.as_secs_f64() * 1e3
     );
-    let mode = std::env::var("MAKEPAD_RUN_CACHE_FP").unwrap_or_default();
-    if let Ok(want) = std::env::var("MAKEPAD_RUN_CACHE_FP_CRATE") {
+    let mode = std::env::var("RELAX_CACHE_FP").unwrap_or_default();
+    if let Ok(want) = std::env::var("RELAX_CACHE_FP_CRATE") {
         // diagnostics: per-file hashes of one crate (why does a fingerprint differ?)
         for (i, f) in prog.files.iter().enumerate() {
             let c = prog.file_crate.get(i).copied().unwrap_or(u32::MAX) as usize;
             if prog.crates.get(c).map_or(false, |ci| prog.syms.str(ci.name) == want) {
-                eprintln!("makepad-run cache: file {} {:032x} src_len {} len {} {}", i, hash_bytes(&f.src), f.src_len, f.src.len(), prog.file_paths.get(i).map_or("", |p| p.as_str()));
+                eprintln!("relax cache: file {} {:032x} src_len {} len {} {}", i, hash_bytes(&f.src), f.src_len, f.src.len(), prog.file_paths.get(i).map_or("", |p| p.as_str()));
             }
         }
     }
@@ -491,11 +559,11 @@ pub fn report_fingerprints(prog: &Program, codegen_id: u128) {
             let ci = &prog.crates[c];
             if mode == "features" {
                 let mut f: Vec<&str> = ci.cfg.set.iter().map(|x| x.as_str()).collect();
-                f.sort();
+                f.sort_unstable();
                 let deps: Vec<String> = ci.deps.iter().map(|(n, d)| format!("{}={}", prog.syms.str(*n), prog.syms.str(prog.crates[*d as usize].name))).collect();
-                eprintln!("makepad-run cache: crate {:032x} {} [{}] deps [{}]", fp, prog.syms.str(ci.name), f.join(" "), deps.join(" "));
+                eprintln!("relax cache: crate {:032x} {} [{}] deps [{}]", fp, prog.syms.str(ci.name), f.join(" "), deps.join(" "));
             } else {
-                eprintln!("makepad-run cache: crate {:032x} {}", fp, prog.syms.str(ci.name));
+                eprintln!("relax cache: crate {:032x} {}", fp, prog.syms.str(ci.name));
             }
         }
     }

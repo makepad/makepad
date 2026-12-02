@@ -9,7 +9,7 @@ use crate::jit::{wall_ns, MainCompile, FIRST_PRESENT_NS};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 pub const WINDOW_NS: u64 = 10_000_000_000;
-const STALL_LOG_NS: u64 = 5_000_000;
+pub(crate) const STALL_LOG_NS: u64 = 5_000_000;
 const FRAME_GAP_NS: u64 = 50_000_000;
 /// log lines at most (stalls and gaps; the sums count every one)
 const LOG_MAX: u64 = 300;
@@ -34,6 +34,11 @@ static SUMMARY_DONE: AtomicBool = AtomicBool::new(false);
 /// request was queued behind when they ended (ns)
 static SERVED: [AtomicU64; crate::owner::CLASSES] = [const { AtomicU64::new(0) }; crate::owner::CLASSES];
 static SERVED_BLOCKING: [AtomicU64; crate::owner::CLASSES] = [const { AtomicU64::new(0) }; crate::owner::CLASSES];
+/// the main thread's compiles before the first present (the cold start's critical path): [count,
+/// wall, typeck ahead, owner queue, front, back, finish, in-flight wait, cpu front, cpu opt, cpu
+/// codegen] (ns), and per way satisfied (jit::MAIN_HOW_NAMES) the count
+static BEFORE: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static BEFORE_HOW: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 // ------------------------------------------------------------ readiness (the warm-up veil)
 
@@ -45,9 +50,8 @@ static UI_WAIT_START: AtomicU64 = AtomicU64::new(0);
 static UI_WAIT_END: AtomicU64 = AtomicU64::new(0);
 /// ns the UI thread spent in (outermost) JIT waits so far
 static UI_WAIT_SUM: AtomicU64 = AtomicU64::new(0);
-/// builds ahead (speculative / prepared) finished after the first present, and running now
+/// builds ahead (speculative / prepared) finished after the first present
 pub(crate) static AHEAD_DONE: AtomicU64 = AtomicU64::new(0);
-pub(crate) static AHEAD_RUNNING: AtomicU64 = AtomicU64::new(0);
 
 // ------------------------------------------------------------ UI blocks (the JIT ring's rule)
 
@@ -183,24 +187,34 @@ pub fn ui_idle_ns() -> u64 {
     wall_ns().saturating_sub(UI_WAIT_END.load(Relaxed).max(fp))
 }
 
+/// The UI thread is in a JIT block episode (the JIT ring's rule above): a wait is open, or the last
+/// one ended less than EPISODE_GAP_NS ago with no frame since (a load's compiles back to back).
+/// Atomics and a clock read.
+pub fn ui_in_episode() -> bool {
+    in_episode(UI_WAITING.load(Relaxed), UI_WAIT_END.load(Relaxed), LAST_FRAME.load(Relaxed), wall_ns())
+}
+fn in_episode(waiting: u64, wait_end: u64, last_frame: u64, now: u64) -> bool {
+    waiting > 0 || (wait_end > last_frame && now.saturating_sub(wait_end) < EPISODE_GAP_NS)
+}
+
 /// Functions built ahead since the first present, and those still queued or building (the
-/// speculative / prepare queue; a queue being changed right now reads as 1 more).
+/// speculative / prepare queue).
 pub fn ahead_progress() -> (u64, u64) {
-    (AHEAD_DONE.load(Relaxed), crate::jit::ahead_queued() + AHEAD_RUNNING.load(Relaxed))
+    (AHEAD_DONE.load(Relaxed), crate::jit::ahead_queued() + crate::jit::ahead_running())
 }
 
 /// The JIT's work: what is queued and running now, and what it has finished so far (monotonic,
 /// so two looks give the work rate). For the run's JIT ring and makepad inspect `jit`: a look,
-/// not a measurement (two queue locks, each alone; the rest atomics).
+/// not a measurement (queue counters and running slots).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Activity {
     /// O3 builds queued, and running now (with the slot of one)
     pub o3: u64,
     pub o3_running: u64,
     pub o3_slot: Option<u32>,
-    /// O2 builds and verified O1 rebuilds queued; the O2 worker builds one now
+    /// O2 builds and verified O1 rebuilds queued; builds running now
     pub o2: u64,
-    pub o2_running: bool,
+    pub o2_running: u64,
     /// functions queued or building ahead now, and of them building
     pub ahead: u64,
     pub ahead_running: u64,
@@ -228,12 +242,12 @@ impl Activity {
 
     /// Something is being built right now.
     pub fn running(&self) -> bool {
-        self.o3_running > 0 || self.o2_running || self.ahead_running > 0 || self.ui_waiting || self.settling
+        self.o3_running > 0 || self.o2_running > 0 || self.ahead_running > 0 || self.ui_waiting || self.settling
     }
 
     /// Builds waiting or running, all queues.
     pub fn pending(&self) -> u64 {
-        self.ahead + self.o2 + self.o3 + self.o3_running
+        self.ahead + self.o2 + self.o2_running + self.o3 + self.o3_running
     }
 
     /// Builds finished out of the queues (ahead, O2, O3): with `pending`, the queues' progress.
@@ -264,8 +278,8 @@ impl Activity {
             }
         } else if self.ahead_running > 0 {
             "building ahead".into()
-        } else if self.o2_running {
-            "O2 build".into()
+        } else if self.o2_running > 0 {
+            format!("{} O2 builds", self.o2_running)
         } else {
             String::new()
         }
@@ -274,7 +288,7 @@ impl Activity {
 
 /// A fn's path for one line: its last two segments without generics (`<T as Tr>::f` -> `T::f`),
 /// a trailing ` [..]` note kept, at most 40 chars.
-fn short_fn(name: &str) -> String {
+pub(crate) fn short_fn(name: &str) -> String {
     let (name, note) = match name.find(" [") {
         Some(i) => (&name[..i], &name[i..]),
         None => (name, ""),
@@ -333,18 +347,37 @@ mod tests {
         assert_eq!(short_fn("<<T as Tr>::X>::f"), "T::f");
         assert!(!short_fn("<{closure}> [unverified]").starts_with(' '));
     }
+
+    #[test]
+    fn a_ui_episode_lasts_while_its_waits_run_back_to_back() {
+        use super::{in_episode, EPISODE_GAP_NS as GAP};
+        let (frame, end) = (1_000_000_000, 2_000_000_000);
+        assert!(!in_episode(0, 0, 0, end), "no wait yet: no episode");
+        assert!(in_episode(1, 0, frame, end), "an open wait is an episode");
+        assert!(in_episode(1, end, end + 1, end + 10 * GAP), "an open wait is one after a frame too");
+        assert!(in_episode(0, end, frame, end + GAP - 1), "a wait that just ended, no frame since, goes on");
+        assert!(!in_episode(0, end, frame, end + GAP), "a gap of EPISODE_GAP_NS ends it");
+        assert!(!in_episode(0, end, end + 1, end + 2), "a frame since the last wait ends it at once");
+    }
+}
+
+/// ns the UI thread has spent in JIT waits so far, its open one included (atomics only: why-hung
+/// reads it while threads may hold the queue locks `activity` takes).
+pub fn ui_wait_ns() -> u64 {
+    let mut ns = UI_WAIT_SUM.load(Relaxed);
+    if UI_WAITING.load(Relaxed) > 0 {
+        ns += wall_ns().saturating_sub(UI_WAIT_START.load(Relaxed));
+    }
+    ns
 }
 
 /// What the JIT is doing now and has done so far.
 pub fn activity() -> Activity {
     let ui_waiting = UI_WAITING.load(Relaxed) > 0;
-    let mut ui_wait_ns = UI_WAIT_SUM.load(Relaxed);
-    if ui_waiting {
-        ui_wait_ns += wall_ns().saturating_sub(UI_WAIT_START.load(Relaxed));
-    }
+    let ui_wait_ns = ui_wait_ns();
     let (o3, o3_running, o3_slot) = crate::jit::o3_counts();
     let (o2, o2_running, o2_done) = crate::jit::o2_counts();
-    let ahead_running = AHEAD_RUNNING.load(Relaxed);
+    let ahead_running = crate::jit::ahead_running();
     Activity {
         o3,
         o3_running,
@@ -382,7 +415,7 @@ fn in_window(t: u64) -> bool {
     fp != 0 && t >= fp && t < fp + WINDOW_NS
 }
 
-/// The lines are `--verbose` (MAKEPAD_RUN_VERBOSE=1) diagnostics; the counters always run.
+/// The lines are `--verbose` (RELAX_VERBOSE=1) diagnostics; the counters always run.
 fn verbose() -> bool {
     crate::run::VERBOSE.load(Relaxed)
 }
@@ -391,23 +424,23 @@ fn may_log() -> bool {
     verbose() && LOGGED.fetch_add(1, Relaxed) < if owner_long_all() { 20 * LOG_MAX } else { LOG_MAX }
 }
 
-/// MAKEPAD_RUN_OWNER_LONG=1: every long owner request of the run is logged, not only the first
+/// RELAX_OWNER_LONG=1: every long owner request of the run is logged, not only the first
 /// windows' (diagnostics of what the UI's requests queued behind)
 fn owner_long_all() -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ALL.get_or_init(|| std::env::var_os("MAKEPAD_RUN_OWNER_LONG").is_some())
+    *ALL.get_or_init(|| std::env::var_os("RELAX_OWNER_LONG").is_some())
 }
 
 fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
 
-/// MAKEPAD_RUN_POSTFRAME_LOG=<path>: every main-thread lazy compile after the first present, one
+/// RELAX_POSTFRAME_LOG=<path>: every main-thread lazy compile after the first present, one
 /// line each as it ends (appended): ms after the present, wall ms, how, typeck ahead, owner queue,
 /// front, back, finish, in-flight wait (ms), the slot's key (its instance; the fn name when no
 /// front ran). A diagnostic: the key is made on the owner thread in the front's request.
 pub(crate) fn log_on() -> bool {
-    LOG.get_or_init(|| std::env::var_os("MAKEPAD_RUN_POSTFRAME_LOG").and_then(|p| crate::zone_alloc::kept_with(|| std::fs::OpenOptions::new().create(true).append(true).open(p).ok().map(std::sync::Mutex::new)))).is_some()
+    LOG.get_or_init(|| std::env::var_os("RELAX_POSTFRAME_LOG").and_then(|p| crate::zone_alloc::kept_with(|| std::fs::OpenOptions::new().create(true).append(true).open(p).ok().map(std::sync::Mutex::new)))).is_some()
 }
 static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
 /// the key of the main thread's compile the owner ran a front for (log_on only)
@@ -417,7 +450,23 @@ pub(crate) static LOG_KEY: std::sync::Mutex<String> = std::sync::Mutex::new(Stri
 pub(crate) fn main_compile(name: &str, r: &MainCompile) {
     let fp = present_ns();
     let key = if log_on() { std::mem::take(&mut *LOG_KEY.lock().unwrap()) } else { String::new() };
-    if fp == 0 || r.start < fp || crate::jit::QUIT_SEEN.load(Relaxed) {
+    if fp == 0 || r.start < fp {
+        if fp == 0 {
+            BEFORE[0].fetch_add(1, Relaxed);
+            BEFORE[1].fetch_add(r.end.saturating_sub(r.start), Relaxed);
+            for (a, &ns) in r.ns.iter().enumerate() {
+                BEFORE[a + 2].fetch_add(ns, Relaxed);
+            }
+            for (a, &ns) in r.cpu.iter().enumerate() {
+                BEFORE[a + 8].fetch_add(ns, Relaxed);
+            }
+            if let Some(h) = BEFORE_HOW.get(r.how as usize) {
+                h.fetch_add(1, Relaxed);
+            }
+        }
+        return;
+    }
+    if crate::jit::QUIT_SEEN.load(Relaxed) {
         return;
     }
     let dt = r.end.saturating_sub(r.start);
@@ -428,6 +477,7 @@ pub(crate) fn main_compile(name: &str, r: &MainCompile) {
         let _ = f.lock().unwrap().write_all(line.as_bytes());
     }
     MAIN_COMPILE_NS.fetch_add(dt, Relaxed);
+    MAIN_COMPILES.fetch_add(1, Relaxed);
     if in_window(r.start) {
         COMPILES[0].fetch_add(1, Relaxed);
         COMPILES[1].fetch_add(dt, Relaxed);
@@ -448,7 +498,7 @@ pub(crate) fn main_compile(name: &str, r: &MainCompile) {
             c => format!("{} for `{}` from {}", crate::owner::CLASS_NAMES[(c - 1) as usize], crate::os::thread::name(r.behind_from), r.behind_site.map_or("?".to_string(), |l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()))),
         };
         eprintln!(
-            "makepad-run main stall: `{}` {:.1} ms at +{:.2} s after the first present (owner queue {:.1} ms, longest behind {} {:.1} ms; typeck ahead {:.1}, front {:.1}, back {:.1}, finish {:.1}, in-flight wait {:.1} ms; at its start {} compile jobs ran, queued: speculative {}, O2 {}, O3 {})",
+            "relax main stall: `{}` {:.1} ms at +{:.2} s after the first present (owner queue {:.1} ms, longest behind {} {:.1} ms; typeck ahead {:.1}, front {:.1}, back {:.1}, finish {:.1}, in-flight wait {:.1} ms; at its start {} compile jobs ran, queued: speculative {}, O2 {}, O3 {})",
             name,
             ms(dt),
             (r.start - fp) as f64 / 1e9,
@@ -470,6 +520,32 @@ pub(crate) fn main_compile(name: &str, r: &MainCompile) {
 }
 
 /// A main-thread owner request ended after the present (owner::request): waited `w` ns from `t0`.
+/// The cold start's critical path at the first present (one line): the main thread's compiles
+/// before it, where their wall went, its owner requests and what the owner thread was busy with.
+pub(crate) fn before_present_line(main_ns: u64) -> String {
+    let b = |i: usize| BEFORE[i].load(Relaxed) as f64 / 1e6;
+    let m = |i: usize| crate::owner::MAIN_ACC[i].load(Relaxed);
+    let how: Vec<String> = crate::jit::MAIN_HOW_NAMES.iter().enumerate().filter(|(i, _)| BEFORE_HOW[*i].load(Relaxed) > 0).map(|(i, n)| format!("{} {}", n, BEFORE_HOW[i].load(Relaxed))).collect();
+    let busy = |i: usize| crate::owner::BUSY_NS[i].load(Relaxed) as f64 / 1e6;
+    format!(
+        "relax before the first present: main {:.0} ms after its start, {} main-thread compiles ({}) {:.0} ms wall: typeck ahead {:.0}, owner queue {:.0}, front {:.0}, back {:.0}, finish {:.0}, in-flight {:.0} ms; cpu front {:.0}, opt {:.0}, codegen {:.0} ms; main's owner requests {} waited {:.0} ms (queue {:.0}, wake {:.0}); owner busy: job {:.0}, publish {:.0}, program {:.0} ms",
+        main_ns as f64 / 1e6, BEFORE[0].load(Relaxed), how.join(", "), b(1), b(2), b(3), b(4), b(5), b(6), b(7), b(8), b(9), b(10),
+        m(0), m(1) as f64 / 1e6, m(2) as f64 / 1e6, m(3) as f64 / 1e6, busy(0), busy(1), busy(2)
+    ) + &{
+        let a = |i: usize| crate::jit::AHEAD_STATS[i].load(Relaxed);
+        let w = |i: usize| crate::jit::MAIN_AHEAD_WAIT[i].load(Relaxed);
+        format!("; checks ahead: {} bodies ({} taken), cpu callers {:.0} ms, helpers {:.0} ms, main waited for a helper's check {}x {:.0} ms, main waited for a helper's lowering {}x {:.0} ms, main's cpu in them {:.0} ms of which lowering its slots {:.0} ms; lowered ahead {} ({} taken) {:.0} ms; looked ahead {} bodies",
+            a(0), a(1), a(3) as f64 / 1e6, a(4) as f64 / 1e6, w(0), w(1) as f64 / 1e6, w(4), w(5) as f64 / 1e6, w(3) as f64 / 1e6, w(2) as f64 / 1e6, a(5), a(6), a(7) as f64 / 1e6, crate::jit::LOOK_QUEUED.load(Relaxed))
+    } + &{
+        let o = |r: usize, i: usize| crate::jit::OWNER_LOWERS[r][i].load(Relaxed);
+        format!("; owner's own lowerings: of bodies checked ahead {} ({:.0} ms), by const eval {} ({:.0} ms), checked on the owner {} ({:.0} ms), closures {} ({:.0} ms), requests' own slots checked ahead {} ({:.0} ms); main's lowerings ahead of its slots by result: {}",
+            o(0, 0), o(0, 1) as f64 / 1e6, o(1, 0), o(1, 1) as f64 / 1e6, o(2, 0), o(2, 1) as f64 / 1e6, o(3, 0), o(3, 1) as f64 / 1e6, o(4, 0), o(4, 1) as f64 / 1e6,
+            crate::jit::MAIN_LOWER_WHY.iter().enumerate().filter(|(_, n)| n.load(Relaxed) > 0).map(|(i, n)| format!("af{} {}", i, n.load(Relaxed))).collect::<Vec<_>>().join(", "))
+    } + &format!("; bodies type-checked {} ({} of them by the app check, before main or beside it: {} crates, {:.0} ms)",
+        crate::type_queries::BODIES_CHECKED.load(Relaxed), crate::check::RUN_CHECK[1].load(Relaxed), crate::check::RUN_CHECK[0].load(Relaxed), crate::check::RUN_CHECK[2].load(Relaxed) as f64 / 1e6)
+        + &format!("; process cpu {:.0} ms since its start", crate::first_frame::process_cpu_ns() as f64 / 1e6)
+}
+
 pub(crate) fn main_owner_wait(t0: u64, w: u64) {
     if in_window(t0) {
         OWNER[0].fetch_add(1, Relaxed);
@@ -492,11 +568,11 @@ pub(crate) fn owner_served(class: usize, site: &std::panic::Location<'_>, from: 
             SERVED_BLOCKING[class].fetch_add(dt, Relaxed);
         }
     }
-    // MAKEPAD_RUN_OWNER_LONG=1: every long request of the run, not only the first windows'
+    // RELAX_OWNER_LONG=1: every long request of the run, not only the first windows'
     let all = owner_long_all();
     if dt >= STALL_LOG_NS && (all || t0 < fp + 3 * WINDOW_NS) && may_log() {
         eprintln!(
-            "makepad-run owner long: {} request of `{}` from {}:{} served {:.1} ms at +{:.2} s ({} program-thread requests queued at its end)",
+            "relax owner long: {} request of `{}` from {}:{} served {:.1} ms at +{:.2} s ({} program-thread requests queued at its end)",
             crate::owner::CLASS_NAMES[class],
             crate::os::thread::name(from),
             site.file().rsplit('/').next().unwrap_or(""),
@@ -518,10 +594,41 @@ pub(crate) fn rt_compile(t0: u64, dt: u64) {
 
 /// Frames the program presented (the `jit` answer's fps).
 pub static FRAMES: AtomicU64 = AtomicU64::new(0);
-/// frames that ended after a frame at or after the first present
-static FRAMES_AFTER_PRESENT: AtomicU64 = AtomicU64::new(0);
-/// How long after the first present the startup image's window stays open at most
+/// The startup image's window has closed (image_window_open): at the first frame after the first
+/// present in which the main thread made no lazy compile, or past IMAGE_WINDOW_NS
+static IMAGE_WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+/// The main thread's lazy compiles after the first present (main_compile), and their count when
+/// the last frame ended: a frame that ends with the same count reached no new code on main
+static MAIN_COMPILES: AtomicU64 = AtomicU64::new(0);
+static MAIN_COMPILES_AT_FRAME: AtomicU64 = AtomicU64::new(0);
+/// How long after the first present the startup image's window stays open at most (an app that
+/// reaches new code on main in every frame: past it the slots stay lazy, or the manifest's tail)
 const IMAGE_WINDOW_NS: u64 = 1_000_000_000;
+/// Only the manifest seed thread waits here. An unpark's permit covers a close racing its park;
+/// the frame/present hooks take no lock and never wait for the installer.
+static IMAGE_WINDOW_WAITER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+pub(crate) fn wake_image_window() {
+    if let Some(t) = IMAGE_WINDOW_WAITER.get() { t.unpark(); }
+}
+
+/// Wait off the owner until the image window closes, or background work stops. The only timed
+/// wait is to the window's actual deadline, not a polling interval (a quiet app may draw no more).
+pub(crate) fn wait_image_window_closed(stop: &dyn Fn() -> bool) -> bool {
+    let _ = IMAGE_WINDOW_WAITER.set(std::thread::current());
+    crate::run_threads::on_end(wake_image_window);
+    loop {
+        if stop() || crate::run_threads::ending() { return false; }
+        if !image_window_open() { return true; }
+        let fp = present_ns();
+        if fp == 0 {
+            std::thread::park();
+        } else {
+            let left = (fp + IMAGE_WINDOW_NS).saturating_sub(wall_ns());
+            if left != 0 { std::thread::park_timeout(std::time::Duration::from_nanos(left)); }
+        }
+    }
+}
 
 /// The UI thread's first frames after the first present are on: the present is less than a second
 /// old, or the UI thread is still in the burst of JIT waits that began with them (jit::ui_burst).
@@ -531,14 +638,26 @@ pub fn in_first_frames() -> bool {
     fp != 0 && (wall_ns() < fp + 1_000_000_000 || crate::jit::ui_burst() && wall_ns() < fp + 10_000_000_000)
 }
 
-/// The startup image's window: until the first present, and then until the frame after it is
-/// presented (at most IMAGE_WINDOW_NS). The slots installed in it are the next start's image
-/// (jit.rs ORDER_PRESENT_LEN): the first frames after the present call hundreds of fns no earlier
-/// frame did (Sandbox: ~270 back to back right at the present, 50-90 ms of cached links on the
-/// UI thread, enough for the JIT indicator), and those are prelinked at the next start instead.
+/// The startup image's window: until the first present, and then until the first frame after it
+/// in which the main thread made no lazy compile (at most IMAGE_WINDOW_NS). The slots a call
+/// reached in it are the next start's image (jit.rs ORDER_PRESENT_LEN, startup_set_called): the
+/// first frames after the present call hundreds of fns no earlier frame did, and those are
+/// prelinked at the next start instead. A window that closed at the frame after the present (by
+/// count, not by quiet) left the burst out: a large app's 157-500 cache loads on main came after
+/// that frame, +1 to +19 ms after the present, and every start linked them again on the UI thread.
 pub fn image_window_open() -> bool {
     let fp = present_ns();
-    fp == 0 || FRAMES_AFTER_PRESENT.load(Relaxed) == 0 && wall_ns() < fp + IMAGE_WINDOW_NS
+    fp == 0 || !IMAGE_WINDOW_CLOSED.load(Relaxed) && wall_ns() < fp + IMAGE_WINDOW_NS
+}
+
+/// The live patches the newest window frame on the glass was built with (makepad-platform calls
+/// the loader symbol `relax_frame_patch` before `relax_frame_done`): `inspect live`'s
+/// `frame_patch`, which devhub's "→ frame" of a live edit waits for. A frame count says nothing
+/// about the edit in an app that animates.
+pub static FRAME_PATCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) extern "C" fn relax_frame_patch(patches: u64) {
+    FRAME_PATCH.fetch_max(patches, Relaxed);
 }
 
 /// The program presented a frame (makepad-platform calls the loader symbol `relax_frame_done`
@@ -557,12 +676,20 @@ pub(crate) extern "C" fn relax_frame_done() {
         episode_at(EP_SUM.load(Relaxed) + dt, now);
     }
     let last = LAST_FRAME.swap(now, Relaxed);
-    if fp != 0 && last >= fp && FRAMES_AFTER_PRESENT.fetch_add(1, Relaxed) == 0 && crate::run::VERBOSE.load(Relaxed) {
-        eprintln!("makepad-run startup image window closed at +{:.0} ms after the first present ({} startup slots)", ms(now - fp), crate::jit::ORDER_PRESENT_LEN.load(Relaxed));
+    let lazy = MAIN_COMPILES.load(Relaxed);
+    let lazy_before = MAIN_COMPILES_AT_FRAME.swap(lazy, Relaxed);
+    // a frame that ended after the present's frame: the window closes once main reached no new
+    // code in a whole frame (its bound closes it too: image_window_open)
+    let bound = now >= fp + IMAGE_WINDOW_NS;
+    if fp != 0 && last >= fp && (lazy == lazy_before || bound) && !IMAGE_WINDOW_CLOSED.swap(true, Relaxed) {
+        wake_image_window();
+        if crate::run::VERBOSE.load(Relaxed) {
+            eprintln!("relax startup image window closed at +{:.0} ms after the first present ({} startup slots; {}, {} main-thread lazy compiles after the present)",
+                ms(now - fp), crate::jit::ORDER_PRESENT_LEN.load(Relaxed), if bound { "its bound" } else { "a frame without one" }, lazy);
+        }
     }
     episode_end();
     let compiled = MAIN_COMPILE_NS.load(Relaxed);
-    static COMPILED_AT_LAST: AtomicU64 = AtomicU64::new(0);
     let compiled_before = COMPILED_AT_LAST.swap(compiled, Relaxed);
     if fp == 0 || last < fp || crate::jit::QUIT_SEEN.load(Relaxed) {
         return;
@@ -578,7 +705,7 @@ pub(crate) extern "C" fn relax_frame_done() {
     }
     if gap >= FRAME_GAP_NS && now < fp + 3 * WINDOW_NS && may_log() {
         eprintln!(
-            "makepad-run frame gap: {:.0} ms ending at +{:.2} s after the first present ({:.0} ms of it main-thread lazy compiles)",
+            "relax frame gap: {:.0} ms ending at +{:.2} s after the first present ({:.0} ms of it main-thread lazy compiles)",
             ms(gap),
             (now - fp) as f64 / 1e9,
             ms(compiled.saturating_sub(compiled_before))
@@ -598,11 +725,13 @@ fn served(a: &[AtomicU64; crate::owner::CLASSES]) -> String {
     (0..crate::owner::CLASSES).map(|c| format!("{} {:.0}", crate::owner::CLASS_NAMES[c], ms(a[c].load(Relaxed)))).collect::<Vec<_>>().join(", ")
 }
 
+static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+static LAST_AT: AtomicU64 = AtomicU64::new(0);
+
 /// A burst of the ahead helpers ended (jit::ahead_helper): their work since the present, when it
 /// changed since the last report.
 pub(crate) fn ahead_over() {
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    static LAST_AT: AtomicU64 = AtomicU64::new(0);
     let fp = present_ns();
     let n = crate::jit::AHEAD_STATS[0].load(Relaxed);
     let now = wall_ns();
@@ -617,7 +746,7 @@ pub(crate) fn ahead_over() {
 
 fn ahead_line() -> String {
     let ah = |i: usize| crate::jit::AHEAD_STATS[i].load(Relaxed).saturating_sub(crate::jit::AHEAD_AT_PRESENT[i].load(Relaxed));
-    format!("makepad-run post-present ahead since the present: {} bodies checked ({} taken by builds, {} dropped untaken at burst ends, {} late: their build had begun), cpu off the UI thread {:.0} ms, on it {:.0} ms; {} lowered ({} taken), cpu {:.0} ms; {}",
+    format!("relax post-present ahead since the present: {} bodies checked ({} taken by builds, {} dropped untaken at burst ends, {} late: their build had begun), cpu off the UI thread {:.0} ms, on it {:.0} ms; {} lowered ({} taken), cpu {:.0} ms; {}",
         ah(0), ah(1), crate::jit::AHEAD_DROPPED.load(Relaxed), crate::jit::AHEAD_LATE.load(Relaxed), ms(ah(4)), ms(ah(3)), ah(5), ah(6), ms(ah(7)), crate::jit::bmemo::line())
 }
 
@@ -626,7 +755,7 @@ pub fn summary() -> String {
     let c = |i: usize| COMPILES[i].load(Relaxed);
     let g = |i: usize| GAPS[i].load(Relaxed);
     format!(
-        "{}\nmakepad-run post-present {:.0} s: main thread stalled {:.1} ms in {} lazy compiles ({} of {:.0} ms or more; owner queue {:.1}, typeck ahead {:.1}, front {:.1}, back {:.1}, finish {:.1}, in-flight wait {:.1} ms; by how: {}), {} owner requests waited {:.1} ms in all; real-time threads stalled {:.1} ms in {} lazy compiles; {} frames, {} gaps of {:.0} ms or more ({:.0} ms, longest {:.0} ms); owner served ms {} (with program-thread requests queued at the end: {})",
+        "{}\nrelax post-present {:.0} s: main thread stalled {:.1} ms in {} lazy compiles ({} of {:.0} ms or more; owner queue {:.1}, typeck ahead {:.1}, front {:.1}, back {:.1}, finish {:.1}, in-flight wait {:.1} ms; by how: {}), {} owner requests waited {:.1} ms in all; real-time threads stalled {:.1} ms in {} lazy compiles; {} frames, {} gaps of {:.0} ms or more ({:.0} ms, longest {:.0} ms); owner served ms {} (with program-thread requests queued at the end: {})",
         ahead_line(),
         WINDOW_NS as f64 / 1e9,
         ms(c(1)),
@@ -652,4 +781,46 @@ pub fn summary() -> String {
         served(&SERVED),
         served(&SERVED_BLOCKING)
     )
+}
+
+/// The compile time the last frame saw.
+static COMPILED_AT_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&COMPILES, [const { AtomicU64::new(0) }; 9]);
+    reset(&OWNER, [const { AtomicU64::new(0) }; 2]);
+    reset(&RT, [const { AtomicU64::new(0) }; 2]);
+    reset(&GAPS, [const { AtomicU64::new(0) }; 4]);
+    reset(&MAIN_COMPILE_NS, AtomicU64::new(0));
+    reset(&LAST_FRAME, AtomicU64::new(0));
+    reset(&LOGGED, AtomicU64::new(0));
+    reset(&HOW, [const { [const { AtomicU64::new(0) }; 2] }; 7]);
+    reset(&SUMMARY_DONE, AtomicBool::new(false));
+    reset(&SERVED, [const { AtomicU64::new(0) }; crate::owner::CLASSES]);
+    reset(&SERVED_BLOCKING, [const { AtomicU64::new(0) }; crate::owner::CLASSES]);
+    reset(&BEFORE, [const { AtomicU64::new(0) }; 11]);
+    reset(&BEFORE_HOW, [const { AtomicU64::new(0) }; 7]);
+    reset(&UI_WAITING, AtomicU64::new(0));
+    reset(&UI_WAIT_START, AtomicU64::new(0));
+    reset(&UI_WAIT_END, AtomicU64::new(0));
+    reset(&UI_WAIT_SUM, AtomicU64::new(0));
+    reset(&AHEAD_DONE, AtomicU64::new(0));
+    reset(&EP_SUM, AtomicU64::new(0));
+    reset(&EP_SHOWN, AtomicBool::new(false));
+    reset(&EP_MAX, AtomicU64::new(0));
+    reset(&EP_ALL, AtomicU64::new(0));
+    reset(&EP_BLOCKS, AtomicU64::new(0));
+    reset(&EP_BLOCKED_AT, AtomicU64::new(0));
+    reset(&LOG_KEY, std::sync::Mutex::new(String::new()));
+    reset(&FRAMES, AtomicU64::new(0));
+    reset(&IMAGE_WINDOW_CLOSED, AtomicBool::new(false));
+    reset(&MAIN_COMPILES, AtomicU64::new(0));
+    reset(&MAIN_COMPILES_AT_FRAME, AtomicU64::new(0));
+    reset(&IMAGE_WINDOW_WAITER, std::sync::OnceLock::new());
+    reset(&FRAME_PATCH, AtomicU64::new(0));
+    reset(&COMPILED_AT_LAST, AtomicU64::new(0));
+    reset(&LAST, AtomicU64::new(u64::MAX));
+    reset(&LAST_AT, AtomicU64::new(0));
 }

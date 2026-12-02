@@ -1,7 +1,7 @@
 // core::arch intrinsics lowered to vector instructions (libs/relax/compiler/src/simd.rs) against
 // rustc's real ones: one line per intrinsic, "<name> <hash>" over xorshift inputs mixed with
 // edge lanes (0, all ones, sign bits, 0x7f..). rustc -O --test and `makepad test` print the
-// same lines (diff them); MAKEPAD_RUN_NO_SIMD=1 gives std's scalar versions.
+// same lines (diff them); RELAX_NO_SIMD=1 gives std's scalar versions.
 // Each intrinsic runs twice: through a closure (inlined: vector values flow between
 // intrinsics) and through a fn pointer (the intrinsic's own compiled body).
 
@@ -85,6 +85,61 @@ fn tri<A: Copy, B: Copy, C: Copy, R, F: Fn(A, B, C) -> R>(name: &str, f: F, p: f
     println!("{} {:016x} {}", name, h, if h == hp { "" } else { "PTR-DIFFERS" });
 }
 
+/// A float lane's bits, for `fma`.
+trait Lane: Copy + PartialEq {
+    const MARKER: Self;
+    fn nan(self) -> bool;
+    fn quieted(self) -> Self;
+}
+impl Lane for u32 {
+    const MARKER: u32 = 0x7fc0_0000;
+    fn nan(self) -> bool {
+        self & 0x7fff_ffff > 0x7f80_0000
+    }
+    fn quieted(self) -> u32 {
+        self | 0x0040_0000
+    }
+}
+impl Lane for u64 {
+    const MARKER: u64 = 0x7ff8_0000_0000_0000;
+    fn nan(self) -> bool {
+        self & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000
+    }
+    fn quieted(self) -> u64 {
+        self | 0x0008_0000_0000_0000
+    }
+}
+
+/// `tri` for a packed fused multiply-add of L lanes of E's bits. A lane with two or more NaN
+/// operands may return any of them: llvm.fma leaves the choice open and rustc's pick depends on
+/// register allocation (b's NaN at 128 bits, a's at 256). Such a lane hashes as one marker when its
+/// result is one of those NaNs, quieted; any other result still shows.
+fn fma<V: Copy, E: Lane, const L: usize>(name: &str, f: impl Fn(V, V, V) -> V, p: fn(V, V, V) -> V) {
+    let lanes = |v: V| -> [E; L] { unsafe { core::ptr::read_unaligned(&v as *const V as *const [E; L]) } };
+    let masked = |r: V, a: V, b: V, c: V| -> [E; L] {
+        let (mut r, a, b, c) = (lanes(r), lanes(a), lanes(b), lanes(c));
+        for l in 0..L {
+            let ops = [a[l], b[l], c[l]];
+            let nans = ops.iter().filter(|x| x.nan());
+            if nans.clone().count() >= 2 && nans.clone().any(|x| x.quieted() == r[l]) {
+                r[l] = E::MARKER;
+            }
+        }
+        r
+    };
+    let mut s = 0x1234_5678_9abc_def1u64;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut hp = h;
+    for _ in 0..N {
+        let a: V = rnd(&mut s);
+        let b: V = rnd(&mut s);
+        let c: V = rnd(&mut s);
+        mix(&mut h, &masked(f(a, b, c), a, b, c));
+        mix(&mut hp, &masked(p(core::hint::black_box(a), b, c), a, b, c));
+    }
+    println!("{} {:016x} {}", name, h, if h == hp { "" } else { "PTR-DIFFERS" });
+}
+
 macro_rules! u {
     ($name:ident, $a:ty) => {
         un(stringify!($name), |a: $a| unsafe { $name(a) }, |a: $a| unsafe { $name(a) })
@@ -104,6 +159,11 @@ macro_rules! b {
 macro_rules! t {
     ($name:ident, $a:ty, $b:ty, $c:ty) => {
         tri(stringify!($name), |a: $a, b: $b, c: $c| unsafe { $name(a, b, c) }, |a: $a, b: $b, c: $c| unsafe { $name(a, b, c) })
+    };
+}
+macro_rules! fma {
+    ($name:ident, $v:ty, $e:ty, $l:literal) => {
+        fma::<$v, $e, $l>(stringify!($name), |a: $v, b: $v, c: $v| unsafe { $name(a, b, c) }, |a: $v, b: $v, c: $v| unsafe { $name(a, b, c) })
     };
 }
 
@@ -162,6 +222,11 @@ fn arch() {
     u!(vaddvq_u32, uint32x4_t);
     u!(vmaxvq_u32, uint32x4_t);
     b!(vaddw_u8, uint16x8_t, uint8x8_t);
+    b!(vaddw_high_u8, uint16x8_t, uint8x16_t);
+    b!(vpaddq_u8, uint8x16_t, uint8x16_t);
+    b!(vsriq_n_u8::<1>, uint8x16_t, uint8x16_t);
+    b!(vsriq_n_u8::<5>, uint8x16_t, uint8x16_t);
+    b!(vsriq_n_u8::<8>, uint8x16_t, uint8x16_t);
     t!(vmlal_u16, uint32x4_t, uint16x4_t, uint16x4_t);
     t!(vmlal_high_u16, uint32x4_t, uint16x8_t, uint16x8_t);
     b!(vpadalq_u8, uint16x8_t, uint8x16_t);
@@ -224,6 +289,119 @@ fn arch() {
             o
         },
     );
+    // relax issue 1: one or two rows of each NEON family
+    u!(vreinterpret_s8_f32, float32x2_t);
+    u!(vreinterpretq_f64_u8, uint8x16_t);
+    u!(vreinterpretq_p128_p64, poly64x2_t);
+    u!(vreinterpretq_p64_p128, u128);
+    un("vld2q_u8", |p: [u8; 33]| unsafe { vld2q_u8(p.as_ptr().add(1)) }, |p: [u8; 33]| unsafe { vld2q_u8(p.as_ptr().add(1)) });
+    un("vld3_s16", |p: [i16; 12]| unsafe { vld3_s16(p.as_ptr()) }, |p: [i16; 12]| unsafe { vld3_s16(p.as_ptr()) });
+    un("vld4q_u32", |p: [u32; 16]| unsafe { vld4q_u32(p.as_ptr()) }, |p: [u32; 16]| unsafe { vld4q_u32(p.as_ptr()) });
+    un("vld1q_u8_x4", |p: [u8; 64]| unsafe { vld1q_u8_x4(p.as_ptr()) }, |p: [u8; 64]| unsafe { vld1q_u8_x4(p.as_ptr()) });
+    un("vld1q_dup_u16", |p: u16| unsafe { vld1q_dup_u16(&p) }, |p: u16| unsafe { vld1q_dup_u16(&p) });
+    un("vld1q_lane_u8::<5>", |(x, v): (u8, uint8x16_t)| unsafe { vld1q_lane_u8::<5>(&x, v) }, |(x, v): (u8, uint8x16_t)| unsafe { vld1q_lane_u8::<5>(&x, v) });
+    un(
+        "vst3q_u8",
+        |a: uint8x16x3_t| {
+            let mut o = [0u8; 50];
+            unsafe { vst3q_u8(o.as_mut_ptr().add(1), a) };
+            o
+        },
+        |a: uint8x16x3_t| {
+            let mut o = [0u8; 50];
+            unsafe { vst3q_u8(o.as_mut_ptr().add(1), a) };
+            o
+        },
+    );
+    un(
+        "vst1_lane_s32::<1>",
+        |a: int32x2_t| {
+            let mut o = 0i32;
+            unsafe { vst1_lane_s32::<1>(&mut o, a) };
+            o
+        },
+        |a: int32x2_t| {
+            let mut o = 0i32;
+            unsafe { vst1_lane_s32::<1>(&mut o, a) };
+            o
+        },
+    );
+    u!(vdup_n_s16, i16);
+    u!(vmovq_n_u8, u8);
+    u!(vcreate_u16, u64);
+    b!(vcombine_f32, float32x2_t, float32x2_t);
+    u!(vget_high_p64, poly64x2_t);
+    u!(vget_low_f32, float32x4_t);
+    u!(vgetq_lane_p8::<15>, poly8x16_t);
+    u!(vget_lane_f64::<0>, float64x1_t);
+    b!(vsetq_lane_p64::<1>, u64, poly64x2_t);
+    u!(vrev64q_u8, uint8x16_t);
+    u!(vrev32_u16, uint16x4_t);
+    u!(vrev16q_u8, uint8x16_t);
+    b!(vadd_u8, uint8x8_t, uint8x8_t);
+    b!(vaddq_p64, poly64x2_t, poly64x2_t);
+    b!(vsub_s64, int64x1_t, int64x1_t);
+    b!(vmul_f32, float32x2_t, float32x2_t);
+    b!(vmulq_u8, uint8x16_t, uint8x16_t);
+    b!(vand_u64, uint64x1_t, uint64x1_t);
+    b!(vorr_u16, uint16x4_t, uint16x4_t);
+    b!(veor_s8, int8x8_t, int8x8_t);
+    b!(vqadd_s8, int8x8_t, int8x8_t);
+    b!(vqaddq_u64, uint64x2_t, uint64x2_t);
+    b!(vqsub_u16, uint16x4_t, uint16x4_t);
+    b!(vqsubq_s64, int64x2_t, int64x2_t);
+    b!(vmax_s8, int8x8_t, int8x8_t);
+    b!(vmin_u32, uint32x2_t, uint32x2_t);
+    b!(vbic_u8, uint8x8_t, uint8x8_t);
+    b!(vornq_s32, int32x4_t, int32x4_t);
+    u!(vmvnq_p8, poly8x16_t);
+    u!(vneg_s8, int8x8_t);
+    u!(vnegq_f64, float64x2_t);
+    u!(vabs_s16, int16x4_t);
+    u!(vabs_f32, float32x2_t);
+    t!(vmla_s8, int8x8_t, int8x8_t, int8x8_t);
+    t!(vmlsq_u32, uint32x4_t, uint32x4_t, uint32x4_t);
+    t!(vmla_f32, float32x2_t, float32x2_t, float32x2_t);
+    b!(vmul_n_u16, uint16x4_t, u16);
+    b!(vmul_n_f64, float64x1_t, f64);
+    t!(vmlaq_n_u32, uint32x4_t, uint32x4_t, u32);
+    t!(vmls_n_f32, float32x2_t, float32x2_t, f32);
+    b!(vqdmulh_s16, int16x4_t, int16x4_t);
+    b!(vqdmulhq_s32, int32x4_t, int32x4_t);
+    b!(vqrdmulh_s16, int16x4_t, int16x4_t);
+    b!(vqrdmulhq_s32, int32x4_t, int32x4_t);
+    b!(vqdmulhq_n_s16, int16x8_t, i16);
+    b!(vqrdmulh_n_s32, int32x2_t, i32);
+    u!(vshl_n_u8::<3>, uint8x8_t);
+    u!(vshr_n_s16::<16>, int16x4_t);
+    u!(vshr_n_u32::<32>, uint32x2_t);
+    u!(vshr_n_u64::<1>, uint64x1_t);
+    u!(vshll_n_s8::<8>, int8x8_t);
+    u!(vshll_n_u16::<3>, uint16x4_t);
+    u!(vshrn_n_s16::<8>, int16x8_t);
+    u!(vshrn_n_u32::<16>, uint32x4_t);
+    u!(vmovn_u64, uint64x2_t);
+    u!(vmovn_s16, int16x8_t);
+    b!(vceq_f32, float32x2_t, float32x2_t);
+    b!(vcge_s64, int64x1_t, int64x1_t);
+    b!(vcgt_u8, uint8x8_t, uint8x8_t);
+    b!(vcle_f64, float64x1_t, float64x1_t);
+    b!(vclt_s16, int16x4_t, int16x4_t);
+    u!(vceqzq_f64, float64x2_t);
+    u!(vcgezq_s8, int8x16_t);
+    u!(vcgtz_s32, int32x2_t);
+    u!(vclezq_f32, float32x4_t);
+    u!(vcltzq_s64, int64x2_t);
+    b!(vtst_u16, uint16x4_t, uint16x4_t);
+    b!(vtstq_p64, poly64x2_t, poly64x2_t);
+    b!(__crc32h, u32, u16);
+    b!(__crc32w, u32, u32);
+    b!(vmull_p64, u64, u64);
+    b!(vmull_high_p64, poly64x2_t, poly64x2_t);
+    b!(vmul_p8, poly8x8_t, poly8x8_t);
+    b!(vmulq_p8, poly8x16_t, poly8x16_t);
+    b!(vmull_p8, poly8x8_t, poly8x8_t);
+    b!(vmull_high_p8, poly8x16_t, poly8x16_t);
     // a chain in a loop: adler32-style sums (vector values across iterations)
     bin(
         "chain_adler",
@@ -382,14 +560,30 @@ fn arch() {
     b!(_mm256_or_ps, __m256, __m256);
     b!(_mm256_xor_ps, __m256, __m256);
     b!(_mm256_andnot_ps, __m256, __m256);
-    t!(_mm256_fmadd_ps, __m256, __m256, __m256);
-    t!(_mm256_fmsub_ps, __m256, __m256, __m256);
-    t!(_mm256_fnmadd_ps, __m256, __m256, __m256);
-    t!(_mm256_fnmsub_ps, __m256, __m256, __m256);
-    t!(_mm_fmadd_ps, __m128, __m128, __m128);
-    t!(_mm_fmsub_ps, __m128, __m128, __m128);
-    t!(_mm_fnmadd_ps, __m128, __m128, __m128);
-    t!(_mm_fnmsub_ps, __m128, __m128, __m128);
+    fma!(_mm256_fmadd_ps, __m256, u32, 8);
+    fma!(_mm256_fmsub_ps, __m256, u32, 8);
+    fma!(_mm256_fnmadd_ps, __m256, u32, 8);
+    fma!(_mm256_fnmsub_ps, __m256, u32, 8);
+    fma!(_mm_fmadd_ps, __m128, u32, 4);
+    fma!(_mm_fmsub_ps, __m128, u32, 4);
+    fma!(_mm_fnmadd_ps, __m128, u32, 4);
+    fma!(_mm_fnmsub_ps, __m128, u32, 4);
+    fma!(_mm_fmadd_pd, __m128d, u64, 2);
+    fma!(_mm_fmsub_pd, __m128d, u64, 2);
+    fma!(_mm_fnmadd_pd, __m128d, u64, 2);
+    fma!(_mm_fnmsub_pd, __m128d, u64, 2);
+    fma!(_mm_fmaddsub_pd, __m128d, u64, 2);
+    fma!(_mm_fmsubadd_pd, __m128d, u64, 2);
+    fma!(_mm_fmadd_sd, __m128d, u64, 2);
+    fma!(_mm_fmsub_sd, __m128d, u64, 2);
+    fma!(_mm_fnmadd_sd, __m128d, u64, 2);
+    fma!(_mm_fnmsub_sd, __m128d, u64, 2);
+    fma!(_mm256_fmadd_pd, __m256d, u64, 4);
+    fma!(_mm256_fmsub_pd, __m256d, u64, 4);
+    fma!(_mm256_fnmadd_pd, __m256d, u64, 4);
+    fma!(_mm256_fnmsub_pd, __m256d, u64, 4);
+    fma!(_mm256_fmaddsub_pd, __m256d, u64, 4);
+    fma!(_mm256_fmsubadd_pd, __m256d, u64, 4);
     b!(_mm256_and_si256, __m256i, __m256i);
     b!(_mm256_cmpeq_epi8, __m256i, __m256i);
     u!(_mm256_set1_ps, f32);
@@ -461,4 +655,121 @@ fn arch() {
 #[test]
 fn simd_arch() {
     arch();
+}
+
+// relax issue 1: sixteen decimal digits of a u64 with NEON lane arithmetic, as a float formatter
+// splits its digits (multiply-high instead of division, interleaving stores), against format!
+#[cfg(target_arch = "aarch64")]
+fn digits16(v: u64) -> [u8; 16] {
+    unsafe {
+        let (hi, lo) = ((v / 100_000_000) as u32, (v % 100_000_000) as u32);
+        let groups = [(hi / 10_000) as u16, (hi % 10_000) as u16, (lo / 10_000) as u16, (lo % 10_000) as u16];
+        let g = vld1_u16(groups.as_ptr());
+        // 4 digits -> 2 + 2: g / 100 is (g * 5243) >> 19, as a doubling multiply-high then >> 4, and
+        // widened to 32 bits, narrowed by >> 16, then >> 3
+        let q = vreinterpret_u16_s16(vshr_n_s16::<4>(vqdmulh_n_s16(vreinterpret_s16_u16(g), 5243)));
+        let q32 = vshr_n_u16::<3>(vshrn_n_u32::<16>(vmulq_n_u32(vshll_n_u16::<0>(g), 5243)));
+        assert_eq!(vget_lane_u64::<0>(vreinterpret_u64_u16(vceq_u16(q, q32))), u64::MAX, "two ways to g / 100 differ for {v}");
+        let r = vmls_n_u16(g, q, 100);
+        let mut pairs = [0u16; 8];
+        vst2_u16(pairs.as_mut_ptr(), uint16x4x2_t(q, r));
+        // 2 digits -> tens and units: p / 10 is (p * 103) >> 10
+        let p = vld1q_u16(pairs.as_ptr());
+        let tens = vshrq_n_u16::<10>(vmulq_n_u16(p, 103));
+        let units = vmlsq_n_u16(p, tens, 10);
+        let zero = vdup_n_u8(b'0');
+        let mut out = [0u8; 16];
+        vst2_u8(out.as_mut_ptr(), uint8x8x2_t(vadd_u8(vmovn_u16(tens), zero), vadd_u8(vmovn_u16(units), zero)));
+        out
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn neon_decimal_digits() {
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut values = vec![0, 1, 9, 10, 99, 100, 9_999, 10_000, 99_999_999, 100_000_000, 1_000_000_000_000_000, 9_999_999_999_999_999];
+    for _ in 0..200 {
+        values.push(next(&mut s) % 10_000_000_000_000_000);
+    }
+    for v in values {
+        let d = digits16(core::hint::black_box(v));
+        assert_eq!(core::str::from_utf8(&d).unwrap(), format!("{v:016}"), "digits of {v}");
+    }
+    println!("neon decimal digits: ok");
+}
+
+// relax known gap 7: inside a function with the target features, the NEON, CRC32 and PMULL
+// intrinsics are safe to call (no `unsafe` block), as rustc's are
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes,crc")]
+fn safe_in_target_feature_fn(x: u8, c: u32) -> (u64, u32, u128, u32) {
+    let a = vdup_n_u8(x);
+    let b = vadd_u8(a, vshl_n_u8::<1>(a));
+    let q = vaddq_u32(vdupq_n_u32(c), vdupq_n_u32(1));
+    (vget_lane_u64::<0>(vreinterpret_u64_u8(b)), __crc32b(c, x), vmull_p64(c as u64, 3), vgetq_lane_u32::<2>(q))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn neon_safe_in_target_feature_fn() {
+    if !(std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("crc")) {
+        return;
+    }
+    let (lanes, crc, product, lane) = unsafe { safe_in_target_feature_fn(core::hint::black_box(3), 7) };
+    let mut r = 7u32 ^ 3;
+    for _ in 0..8 {
+        r = (r >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(r & 1));
+    }
+    assert_eq!((lanes, crc, product, lane), (0x0909_0909_0909_0909, r, 9, 8), "vdup/vshl/vadd, __crc32b, vmull_p64, vaddq/vgetq_lane");
+    println!("neon safe in target_feature fn: ok");
+}
+
+// Both lanes of the packed tree keep exactly the operand order of the scalar reference.
+#[inline(always)]
+fn double_tree(x: f64, y: f64) -> f64 {
+    let a = (x + y) * (x - y);
+    let b = (a.abs().sqrt() + y.abs()) / (x.abs() + 1.0);
+    let c = (b * x - y).abs().min(b + x).max(x - b);
+    ((c + b) * x - y) / (b + 1.0)
+}
+
+#[inline(never)]
+fn scalar_tree(x: f64, y: f64) -> f64 {
+    double_tree(x, y)
+}
+
+#[inline(never)]
+fn paired_trees(x: f64, y: f64, z: f64, w: f64) -> f64 {
+    double_tree(x, y) - double_tree(z, w)
+}
+
+#[test]
+fn strict_paired_doubles() {
+    let cases = [
+        0,
+        1 << 63,
+        1,
+        (1 << 63) + 1,
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        0x7ff8_0000_0001_2345,
+        0x7ff0_0000_0001_2345,
+        f64::MAX.to_bits(),
+        0.375f64.to_bits(),
+    ];
+    let mut checksum = 0u64;
+    for bits in cases {
+        let x = std::hint::black_box(f64::from_bits(bits));
+        for i in 0..4 {
+            let mut inputs = [0.25, 1.75, -0.5, 4.];
+            inputs[i] = x;
+            let [a, b, c, d] = inputs;
+            let got = paired_trees(a, b, c, d).to_bits();
+            let expected = (scalar_tree(a, b) - scalar_tree(c, d)).to_bits();
+            assert_eq!(got, expected, "input {bits:x}, position {i}");
+            checksum = checksum.rotate_left(7) ^ got;
+        }
+    }
+    println!("paired doubles {checksum:016x}");
 }

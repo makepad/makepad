@@ -1,28 +1,40 @@
 //! Immutable Rust source snapshots, outline reuse and parse diagnostics.
 use crate::{builtins::FileCtx, source::{SourceRegistry, SourceSpan}};
-use std::{collections::BTreeMap, path::{Path, PathBuf}, rc::Rc, sync::{Arc, OnceLock}};
+use crate::fxhash::HashMap;
+use std::{path::{Path, PathBuf}, rc::Rc, sync::{Arc, OnceLock}};
 use relax_session::sync::Mutex;
 
 pub struct Context {
     sources: Arc<SourceRegistry>,
     reads: Arc<crate::vfs::ReadSnapshot>,
     session: crate::Session,
-    rust_outlines: Mutex<BTreeMap<(String, u16), Arc<OnceLock<Option<Arc<crate::rs_outline::Outline>>>>>>,
-    outline_reuse: Mutex<BTreeMap<String, Arc<crate::parse_work::Reuse>>>,
+    rust_outlines: Mutex<HashMap<(String, u16), Arc<OnceLock<Option<Arc<crate::rs_outline::Outline>>>>>>,
+    outline_reuse: Mutex<HashMap<String, Arc<crate::parse_work::Reuse>>>,
     demand_identity: OnceLock<u128>,
     fingerprint: OnceLock<u128>,
+    /// made by the thread that builds the macro world (macro_reg world_builder), for a crate of
+    /// that world: its scans run for the builder on whichever thread takes them (preload.rs
+    /// scan_tokens)
+    world_builder: bool,
 }
 impl Context {
     pub fn new(_root: &str, sources: Arc<SourceRegistry>, session: &crate::Session) -> Arc<Self> {
-        Arc::new(Self { sources, reads: crate::vfs::ReadSnapshot::new(session.runtime.profile), session: crate::Session { options: session.options.clone(), runtime: session.runtime.clone() },
-            rust_outlines: Default::default(), outline_reuse: Default::default(),
-            demand_identity: OnceLock::new(), fingerprint: OnceLock::new() })
+        Self::with_reads(sources, session, crate::vfs::ReadSnapshot::new(session.runtime.profile))
     }
+    fn with_reads(sources: Arc<SourceRegistry>, session: &crate::Session, reads: Arc<crate::vfs::ReadSnapshot>) -> Arc<Self> {
+        Arc::new(Self { sources, reads, session: crate::Session { options: session.options.clone(), runtime: session.runtime.clone() },
+            rust_outlines: Default::default(), outline_reuse: Default::default(),
+            demand_identity: OnceLock::new(), fingerprint: OnceLock::new(), world_builder: crate::macro_reg::world_builder() })
+    }
+    /// Whether the macro world's builder made this context (a crate of the world it builds).
+    pub(crate) fn world_builder(&self) -> bool { self.world_builder }
     pub fn for_units(crates: &[crate::crates::CrateUnit], sources: Arc<SourceRegistry>, session: &crate::Session) -> Vec<Arc<Self>> {
-        crates.iter().map(|c| Self::new(&c.src_path, sources.clone(), session)).collect()
+        let reads = crate::vfs::ReadSnapshot::new(session.runtime.profile);
+        crates.iter().map(|_| Self::with_reads(sources.clone(), session, reads.clone())).collect()
     }
     pub fn for_crates(crates: &[crate::preload::PreCrate], sources: Arc<SourceRegistry>, session: &crate::Session) -> Vec<Arc<Self>> {
-        crates.iter().map(|c| Self::new(&c.root, sources.clone(), session)).collect()
+        let reads = crate::vfs::ReadSnapshot::new(session.runtime.profile);
+        crates.iter().map(|_| Self::with_reads(sources.clone(), session, reads.clone())).collect()
     }
     pub fn bind_source_reads(&self) -> crate::vfs::ReadScope { self.reads.bind() }
     pub fn finish_load(&mut self) { self.fingerprint(); self.release_prescan(); }
@@ -30,8 +42,7 @@ impl Context {
         self.rust_outlines.lock().unwrap().clear();
         self.outline_reuse.lock().unwrap().clear();
     }
-    /// `path`'s authored bytes are now a mapped image's: the load's read snapshot drops its copy.
-    pub fn release_read(&self, path: &str) { self.reads.release(std::path::Path::new(path)); }
+    pub(crate) fn read_snapshot(&self) -> &Arc<crate::vfs::ReadSnapshot> { &self.reads }
     pub fn report_host_profile(&self) { self.reads.report(); }
     pub fn read_source(&self, path: &str) -> Result<Arc<crate::source::SourceFile>, String> {
         let _reads = self.bind_source_reads();
@@ -45,6 +56,11 @@ impl Context {
     }
     pub(crate) fn set_outline_reuse(&self, path: &str, reuse: Arc<crate::parse_work::Reuse>) {
         self.outline_reuse.lock().unwrap().insert(path.into(), reuse);
+    }
+    /// Whether a demand load's outline reuse for `path` is still on this context (its plan has not
+    /// completed, release_prescan): a parse of `path` in this context opens it as its session.
+    pub(crate) fn holds_outline_reuse(&self, path: &str) -> bool {
+        self.outline_reuse.lock().unwrap().contains_key(path)
     }
     pub fn rust_outline(&self, path: &str, src: &[u8], edition: u16, cfg: &crate::cfg::CfgSet) -> Option<Arc<crate::rs_outline::Outline>> {
         let key = (crate::vfs::normalize_path(path), edition);
@@ -181,7 +197,7 @@ fn output_dir_entry(dir: &Path, name: &str) -> bool {
 
 fn directory_hash(path: &str, entries: &[(String, bool)]) -> u128 {
     let mut hash = crate::sip::Sip128::new();
-    hash.str(path);
+    hash.str(&crate::dirs::anchored(path));
     for (name, dir) in entries {
         hash.str(name);
         hash.u32(*dir as u32);
@@ -220,7 +236,7 @@ pub fn input_stamp(path: &str, hash: u128, now_ns: u64) -> Option<crate::vfs::Fi
 }
 pub fn cmd_lex(args: &[String]) -> i32 {
     let Some(path) = args.first() else {
-        eprintln!("usage: makepad lex <file>");
+        eprintln!("usage: {tool} lex <file>", tool = crate::tool_name());
         return 2;
     };
     let src = match crate::vfs::read(path) {
@@ -248,3 +264,8 @@ pub fn cmd_lex(args: &[String]) -> i32 {
     0
 }
 
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&OUTPUT_DIR, OnceLock::new());
+}

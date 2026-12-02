@@ -9,10 +9,10 @@ pub struct Reuse {
     expansions: crate::fxhash::HashMap<Vec<u8>, std::sync::Arc<crate::builtins::Expansion>>,
     rules: crate::fxhash::HashMap<Vec<u8>, std::sync::Arc<Rules>>,
 }
-/// transcription text, fragment-token origins, definition-body-token origins, opaque fragment
-/// groups (text offsets of the first token's start and the last token's end)
-/// a macro_rules expansion: its text, the tokens over it, token origins, body positions, token-tree groups
-pub type Rules = (String, Vec<crate::lexer::Tok>, Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>, Vec<(u32, u32)>);
+/// a macro_rules expansion: its text, the tokens over it, fragment-token origins,
+/// definition-body-token origins, opaque fragment groups (text offsets of the first token's start
+/// and the last token's end), and the fragments' `$x` positions (Transcript::metas)
+pub type Rules = (String, Vec<crate::lexer::Tok>, Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32, u32)>);
 struct Reusing {
     previous: std::sync::Arc<Reuse>,
     next: Reuse,
@@ -32,7 +32,7 @@ impl Session {
     }
     pub fn finish(self) -> std::sync::Arc<Reuse> {
         let s = REUSE.with(|s| s.borrow_mut().take().unwrap());
-        if std::env::var_os("MAKEPAD_RUN_RELOAD_TRACE_DETAIL").is_some() {
+        if std::env::var_os("RELAX_RELOAD_TRACE_DETAIL").is_some() {
             eprintln!("reload-parse: expansion reuse {} hits, {} entries", s.hits, s.next.expansions.len() + s.next.rules.len());
         }
         std::sync::Arc::new(s.next)
@@ -40,6 +40,23 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) { REUSE.with(|s| *s.borrow_mut() = None); }
+}
+/// A proc macro's run, outside the parse that expands it (macro_reg's runner calls). The run may
+/// build the proc-macro world on this thread: a reload after the load freed the world rebuilds it
+/// there (pmhost world_inner). That load parses the macro crates' files and outline-expands them
+/// with reuse sessions of their own. They must not meet the calling parse's session, which used
+/// to panic with "nested reload parse" and refuse the edit. They must not read or fill its reuse
+/// maps either: those hold one file's previous expansions, made under its own crate graph's
+/// macros. The calling parse's session is back in place when the run ends.
+pub struct Outside(Option<Reusing>);
+pub fn outside() -> Outside {
+    Outside(REUSE.with(|s| s.borrow_mut().take()))
+}
+impl Drop for Outside {
+    fn drop(&mut self) {
+        let held = self.0.take();
+        REUSE.with(|s| *s.borrow_mut() = held);
+    }
 }
 /// Exact source bytes (including trivia), not a hash or item identity. Context-sensitive
 /// expansions additionally include their source position and line/column, module, cfg and
@@ -221,10 +238,11 @@ mod tests {
         table.s2_fmt = true;
         let mut s = crate::program::ParseSnapshot {
             old: 0, path: "/tmp/relax-parse-reuse.rs".into(), edition: 2021,
-            kname: "test".into(), mod_path: "test".into(),
+            kname: "test".into(), mod_path: "test".into(), dir: "/tmp".into(), root: "/tmp/relax-parse-reuse.rs".into(), together: Vec::new(),
             cfg: crate::cfg::CfgSet::host(sess, &[]), macros: std::sync::Arc::new(table),
             reuse: Default::default(), previous: None,
             context: crate::source_context::Context::new("/tmp/relax-parse-reuse.rs", Default::default(), sess),
+            line_origins: Default::default(),
         };
         let initial = "#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)] struct S { x: u32 }\nmacro_rules! m { ($x:literal) => { $x + 1 }; }\nfn f() -> u32 { m!(2) }\nfn g() -> u32 { 0 }";
         for text in [initial.to_string(), initial.replace("{ 0 }", "{ 1 }"),
@@ -238,11 +256,107 @@ mod tests {
             assert_eq!(v.pf.tok_origin, full.pf.tok_origin);
             assert_eq!(v.pf.token_origins, full.pf.token_origins);
             assert_eq!(v.pf.body_origin, full.pf.body_origin);
+            assert_eq!(v.pf.meta_origin, full.pf.meta_origin);
+            assert_eq!(v.pf.pm_editions, full.pf.pm_editions);
             s.reuse = v.reuse;
         }
         assert!(s.reuse.expansions.is_empty() && s.reuse.rules.is_empty());
         assert!(s.parse(b"fn broken(".to_vec()).is_err());
         // A failed parse must release its thread-local session.
         s.parse(b"fn recovered() {}".to_vec()).unwrap();
+    }
+
+    /// A reload's parse runs a proc macro whose world is gone (freed after the load): the run
+    /// builds it on the parse's thread, and that load parses and outline-expands the macro
+    /// crates' files (live edits refused with "nested reload parse"). Here the parse of `a.rs`
+    /// holds its session as ParseSnapshot::parse does over the parser, and the macro run
+    /// (macro_reg's runner calls, parse_work::outside) parses another file and expands an outline.
+    #[test]
+    fn a_macro_run_inside_a_reload_parse_parses_other_files_on_their_own_sessions() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let snapshot = |path: &str| {
+            let mut table = crate::macros::MacroTable::default();
+            table.s2_fmt = true;
+            crate::program::ParseSnapshot {
+                old: 0, path: path.into(), edition: 2021,
+                kname: "test".into(), mod_path: "test".into(), dir: "/tmp".into(), root: path.into(), together: Vec::new(),
+                cfg: crate::cfg::CfgSet::host(sess, &[]), macros: std::sync::Arc::new(table),
+                reuse: Default::default(), previous: None,
+                context: crate::source_context::Context::new(path, Default::default(), sess),
+                line_origins: Default::default(),
+            }
+        };
+        let text = "#[derive(Debug, Clone, Copy, PartialEq)] struct S { x: u32 }\nmacro_rules! m { ($x:literal) => { $x + 1 }; }\nfn f() -> u32 { m!(2) }";
+        // a.rs's previous version: the expansions its next parse may reuse
+        let a = snapshot("/tmp/relax-nested-a.rs");
+        let previous = a.parse(text.as_bytes().to_vec()).unwrap().reuse;
+        assert!(!previous.expansions.is_empty() || !previous.rules.is_empty());
+        let outer = super::Session::new(previous.clone());
+        {
+            let _run = super::outside();
+            // the world's load: a file of the macro crates, with the same text, on a session of
+            // its own that starts empty (a.rs's expansions are not this crate graph's)
+            let world = snapshot("/tmp/relax-nested-world.rs");
+            let v = world.parse(text.as_bytes().to_vec()).unwrap();
+            assert!(!v.reuse.expansions.is_empty() || !v.reuse.rules.is_empty());
+            // and its outline expansion (lazy.rs's demand plan)
+            let mut toks = Vec::new();
+            assert!(crate::lexer::lex(text.as_bytes(), 2021, &mut toks).is_ok());
+            let cfg = crate::cfg::CfgSet::host(sess, &[]);
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", "/tmp/relax-nested-world.rs", "test", &cfg));
+            let surface = crate::parser::rs_expand::expand(text.as_bytes(), toks, 2021, ctx, Default::default());
+            assert!(surface.unknown.is_empty(), "{:?}", surface.unknown);
+        }
+        // a.rs's parse goes on with its own session: its previous expansions, nothing recorded
+        // by the macro run
+        super::REUSE.with(|s| {
+            let s = s.borrow();
+            let s = s.as_ref().expect("the reload parse's session is back after the macro run");
+            assert!(std::sync::Arc::ptr_eq(&s.previous, &previous));
+            assert_eq!(s.hits, 0);
+            assert!(s.next.expansions.is_empty() && s.next.rules.is_empty());
+        });
+        drop(outer.finish());
+        assert!(super::REUSE.with(|s| s.borrow().is_none()));
+    }
+
+    /// An edit whose text is what the crate's context already holds for the file (an app that
+    /// started on the saved text and then got that save as an edit) is parsed in that context
+    /// (ParseSnapshot::parse_full). A demand load leaves its outline expansion's reuse on the
+    /// context until its plan completes. The reload holds its own session (the file's previous
+    /// version's expansions), and the context's parse opened the load's as a second one: the
+    /// edit was refused with "nested reload parse".
+    #[test]
+    fn a_reload_of_the_loaded_text_never_opens_the_loads_outline_session() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let path = "/tmp/relax-reload-loaded-text.rs";
+        let mut table = crate::macros::MacroTable::default();
+        table.s2_fmt = true;
+        let mut s = crate::program::ParseSnapshot {
+            old: 0, path: path.into(), edition: 2021,
+            kname: "test".into(), mod_path: "test".into(), dir: "/tmp".into(), root: path.into(), together: Vec::new(),
+            cfg: crate::cfg::CfgSet::host(sess, &[]), macros: std::sync::Arc::new(table),
+            reuse: Default::default(), previous: None,
+            context: crate::source_context::Context::new(path, Default::default(), sess),
+            line_origins: Default::default(),
+        };
+        let text = "#[derive(Debug, Clone, Copy, PartialEq)] struct S { x: u32 }\nmacro_rules! m { ($x:literal) => { $x + 1 }; }\nfn f() -> u32 { m!(2) }";
+        // the load: the crate's context holds the file's text, and the demand load's outline
+        // reuse for it is still there
+        let loaded = s.parse(text.as_bytes().to_vec()).unwrap();
+        assert!(!loaded.reuse.expansions.is_empty() || !loaded.reuse.rules.is_empty());
+        loaded.context.set_outline_reuse(path, loaded.reuse.clone());
+        s.context = loaded.context.clone();
+        s.reuse = loaded.reuse.clone();
+        // the edit with that text: parsed on the reload's session alone, in a context of its own
+        let again = s.parse(text.as_bytes().to_vec()).expect("a reload of the loaded text parses");
+        assert!(!std::sync::Arc::ptr_eq(&again.context, &loaded.context), "a context still holding the load's outline reuse is not reused");
+        assert_eq!(format!("{:?}", again.pf.ast), format!("{:?}", loaded.pf.ast), "the same text parses to the same tree");
+        assert!(!again.reuse.expansions.is_empty() || !again.reuse.rules.is_empty(), "the reload's session records its expansions");
+        assert!(super::REUSE.with(|s| s.borrow().is_none()), "no session is left open");
+        // once the load's plan completed (its prescan released) the same edit keeps the context
+        loaded.context.release_prescan();
+        let kept = s.parse(text.as_bytes().to_vec()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&kept.context, &loaded.context), "the loaded text keeps the crate's context");
     }
 }

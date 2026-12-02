@@ -2,6 +2,9 @@
 //! (`cook_lexer_literal`, `unescape_error_reporting`) and rustc_literal_escaper's unescape
 //! rules: bad escapes, bare CRs, non-ASCII in byte literals, wrong digits for a base, empty
 //! exponents, unknown prefixes and non-identifier characters. Only the first error is kept.
+//! A literal's suffix and an integer's size are judged where rustc lowers the literal
+//! (`report_lit_error`), which a cfg-stripped construct never reaches: those errors go to the
+//! parser (`validate` answers them) instead of failing the file.
 
 use crate::lexer::{Tok, T};
 use std::borrow::Cow;
@@ -33,6 +36,16 @@ fn err<T>(pos: usize, msg: impl Into<Cow<'static, str>>) -> Result<T, VErr> {
     Err((pos as u32, msg.into()))
 }
 
+/// Where a literal's lowering errors go: the file's list for a literal the parser consumes, none
+/// for one in a macro's tokens (judged when an expansion's parse consumes it, cooked_*).
+type Lowered<'v> = Option<&'v mut Vec<VErr>>;
+
+fn lowered(sink: Lowered, pos: usize, msg: impl Into<Cow<'static, str>>) {
+    if let Some(v) = sink {
+        v.push((pos as u32, msg.into()));
+    }
+}
+
 fn char_at(src: &[u8], i: usize) -> Option<char> {
     let n = match src.get(i)? {
         0..=0x7f => 1,
@@ -41,17 +54,6 @@ fn char_at(src: &[u8], i: usize) -> Option<char> {
         _ => 4,
     };
     std::str::from_utf8(src.get(i..i + n)?).ok()?.chars().next()
-}
-
-static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Literal validation is a diagnostic: `makepad check` turns it on; a run never pays for it.
-pub fn set_enabled(on: bool) {
-    ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn enabled() -> bool {
-    ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// rustc_parse lexer `cook_doc_comment`: a doc comment holds no bare CR (one not followed by LF).
@@ -102,17 +104,30 @@ fn doc_comment_crs(src: &[u8], toks: &[Tok]) -> Result<(), VErr> {
     check(prev_hi, src.len())
 }
 
-/// Validates the tokens `toks[from..]` of `src`; the first error is returned.
-pub fn validate(src: &[u8], toks: &[Tok], edition: u16) -> Result<(), VErr> {
+/// `toks[name]` is the single-segment name right after an attribute's `#[` or `#![`.
+fn attr_start(toks: &[Tok], name: usize) -> bool {
+    name >= 2 && toks[name].kind == T::Ident && toks[name - 1].kind == T::OpenBracket && (toks[name - 2].kind == T::Pound || (name >= 3 && toks[name - 2].kind == T::Not && toks[name - 3].kind == T::Pound))
+}
+
+/// Validates the tokens of `src`: the first lexer error fails it; the literal errors rustc reports
+/// where it lowers a literal are the answer, by position, for the parser to report those outside
+/// cfg-stripped code.
+pub fn validate(src: &[u8], toks: &[Tok], edition: u16) -> Result<Vec<VErr>, VErr> {
+    // rustc_span source_map `read_file`: a source file is read as a `String`
+    if let Err(e) = std::str::from_utf8(src) {
+        return err(e.valid_up_to(), "stream did not contain valid UTF-8");
+    }
     doc_comment_crs(src, toks)?;
     // Delimiter stack: true inside a macro invocation/definition or an attribute, whose tokens are
     // not literals yet. rustc cooks a literal's value and suffix when the parser consumes it
     // (`report_lit_error`), so those checks are skipped there; the lexer's own (escapes, digits of a
     // base, exponents, `_` suffix, token starts) apply everywhere.
     let mut stack: Vec<bool> = Vec::new();
+    let mut lowers = Vec::new();
     for (k, t) in toks.iter().enumerate() {
         let (lo, hi) = (t.lo as usize, t.hi as usize);
-        let parse_level = !stack.last().copied().unwrap_or(false);
+        // (`#[name = value]`: rustc parses the value as an expression)
+        let parse_level = !stack.last().copied().unwrap_or(false) || (k >= 2 && toks[k - 1].kind == T::Eq && attr_start(toks, k - 2));
         match t.kind {
             T::OpenParen | T::OpenBracket | T::OpenBrace => {
                 let prev = |n: usize| if k >= n { Some(toks[k - n].kind) } else { None };
@@ -121,22 +136,26 @@ pub fn validate(src: &[u8], toks: &[Tok], edition: u16) -> Result<(), VErr> {
                 // (the std macros that parse their arguments as expressions consume the literals)
                 let parsed_args = bang && prev(1) == Some(T::Not) && k >= 2 && toks[k - 2].kind == T::Ident && matches!(&src[toks[k - 2].lo as usize..toks[k - 2].hi as usize],
                     b"println" | b"print" | b"eprintln" | b"eprint" | b"format" | b"format_args" | b"write" | b"writeln" | b"panic" | b"assert" | b"assert_eq" | b"assert_ne"
-                    | b"debug_assert" | b"debug_assert_eq" | b"debug_assert_ne" | b"vec" | b"unreachable" | b"todo" | b"unimplemented" | b"dbg");
-                stack.push(!parse_level || (bang && !parsed_args) || attr);
+                    | b"debug_assert" | b"debug_assert_eq" | b"debug_assert_ne" | b"vec" | b"unreachable" | b"todo" | b"unimplemented" | b"dbg"
+                    | b"concat" | b"env" | b"option_env" | b"include" | b"include_str" | b"include_bytes" | b"compile_error" | b"cfg");
+                // (rustc parses `#[cfg(..)]` as a predicate; any other attribute's list is its macro's tokens)
+                let cfg = t.kind == T::OpenParen && prev(1) == Some(T::Ident) && &src[toks[k - 1].lo as usize..toks[k - 1].hi as usize] == b"cfg" && attr_start(toks, k - 1);
+                stack.push(!cfg && (!parse_level || (bang && !parsed_args) || attr));
             }
             T::CloseParen | T::CloseBracket | T::CloseBrace => {
                 stack.pop();
             }
             _ => {}
         }
+        let sink = parse_level.then_some(&mut lowers);
         match t.kind {
-            T::Str => quoted(src, lo, hi, 0, b'"', Mode::Str, parse_level)?,
-            T::ByteStr if src[lo + 1] == b'"' => quoted(src, lo, hi, 1, b'"', Mode::ByteStr, parse_level)?,
-            T::CStr if src[lo + 1] == b'"' => quoted(src, lo, hi, 1, b'"', Mode::CStr, parse_level)?,
-            T::ByteStr | T::CStr | T::RawStr => raw(src, lo, hi, t.kind)?,
-            T::Char => quoted(src, lo, hi, 0, b'\'', Mode::Char, parse_level)?,
-            T::Byte => quoted(src, lo, hi, 1, b'\'', Mode::Byte, parse_level)?,
-            T::Int | T::Float => number(src, lo, hi, t.kind == T::Float, parse_level)?,
+            T::Str => quoted(src, lo, hi, 0, b'"', Mode::Str, sink)?,
+            T::ByteStr if src[lo + 1] == b'"' => quoted(src, lo, hi, 1, b'"', Mode::ByteStr, sink)?,
+            T::CStr if src[lo + 1] == b'"' => quoted(src, lo, hi, 1, b'"', Mode::CStr, sink)?,
+            T::ByteStr | T::CStr | T::RawStr => raw(src, lo, hi, t.kind, sink)?,
+            T::Char => quoted(src, lo, hi, 0, b'\'', Mode::Char, sink)?,
+            T::Byte => quoted(src, lo, hi, 1, b'\'', Mode::Byte, sink)?,
+            T::Int | T::Float => number(src, lo, hi, t.kind == T::Float, sink)?,
             T::Ident | T::RawIdent => {
                 if src[lo..hi].is_ascii() {
                     // an ASCII identifier directly followed by a quote is a reserved prefix
@@ -158,7 +177,7 @@ pub fn validate(src: &[u8], toks: &[Tok], edition: u16) -> Result<(), VErr> {
             _ => {}
         }
     }
-    Ok(())
+    Ok(lowers)
 }
 
 fn ident(src: &[u8], lo: usize, hi: usize) -> Result<(), VErr> {
@@ -202,10 +221,12 @@ fn fix_base_capitalisation(suffix: &str) -> bool {
 /// The checks rustc makes when the parser cooks a number literal (its suffix and value), for a
 /// literal the token-level validation skipped (macro arguments the parser consumes later).
 pub fn cooked_number(text: &[u8], float: bool) -> Result<(), String> {
-    number(text, 0, text.len(), float, true).map_err(|e| e.1.into_owned())
+    let mut lowers = Vec::new();
+    number(text, 0, text.len(), float, Some(&mut lowers)).map_err(|e| e.1.into_owned())?;
+    lowers.into_iter().next().map_or(Ok(()), |e| Err(e.1.into_owned()))
 }
 
-fn number(src: &[u8], lo: usize, hi: usize, float: bool, parse_level: bool) -> Result<(), VErr> {
+fn number(src: &[u8], lo: usize, hi: usize, float: bool, sink: Lowered) -> Result<(), VErr> {
     let b = &src[lo..hi];
     // the digits of the literal (suffix excluded) and, for an integer, its value
     let body_end;
@@ -264,14 +285,19 @@ fn number(src: &[u8], lo: usize, hi: usize, float: bool, parse_level: bool) -> R
     }
     // (an integer's digits are all the literal holds before the suffix)
     let suffix = std::str::from_utf8(&b[body_end..]).unwrap_or("?");
-    if parse_level && !suffix.is_empty() && !NUMBER_SUFFIXES.contains(&suffix) {
+    let Some(sink) = sink else {
+        return Ok(());
+    };
+    if !suffix.is_empty() && !NUMBER_SUFFIXES.contains(&suffix) {
         // rustc_session report_lit_error: `0X1F` is a capitalised base prefix (fix_base_capitalisation)
         if !float && &b[..body_end] == b"0" && fix_base_capitalisation(suffix) {
-            return err(lo, "invalid base prefix for number literal");
+            lowered(Some(sink), lo, "invalid base prefix for number literal");
+        } else {
+            lowered(Some(sink), lo + body_end, format!("invalid suffix `{suffix}` for {} literal", if float { "float" } else { "number" }));
         }
-        return err(lo + body_end, format!("invalid suffix `{suffix}` for {} literal", if float { "float" } else { "number" }));
+        return Ok(());
     }
-    if parse_level && !float {
+    if !float {
         let digits = if radix == 10 { &b[..body_end] } else { &b[2..body_end] };
         let mut v: u128 = 0;
         for &c in digits {
@@ -281,14 +307,17 @@ fn number(src: &[u8], lo: usize, hi: usize, float: bool, parse_level: bool) -> R
             let d = (c as char).to_digit(radix).unwrap_or(0) as u128;
             match v.checked_mul(radix as u128).and_then(|x| x.checked_add(d)) {
                 Some(x) => v = x,
-                None => return err(lo, "integer literal is too large"),
+                None => {
+                    lowered(Some(sink), lo, "integer literal is too large");
+                    return Ok(());
+                }
             }
         }
     }
     Ok(())
 }
 
-fn raw(src: &[u8], lo: usize, hi: usize, kind: T) -> Result<(), VErr> {
+fn raw(src: &[u8], lo: usize, hi: usize, kind: T, sink: Lowered) -> Result<(), VErr> {
     // prefix: r | br | cr, then #*, then the quote
     let mut i = lo;
     while src[i] != b'#' && src[i] != b'"' {
@@ -309,6 +338,11 @@ fn raw(src: &[u8], lo: usize, hi: usize, kind: T) -> Result<(), VErr> {
         end -= 1;
     }
     let body_hi = end.saturating_sub(1).max(body_lo);
+    suffix(src, (end + hashes).min(hi), hi, sink, match kind {
+        T::ByteStr => "byte string",
+        T::CStr => "C string",
+        _ => "string",
+    })?;
     let mut j = body_lo;
     while j < body_hi {
         let c = src[j];
@@ -327,7 +361,39 @@ fn raw(src: &[u8], lo: usize, hi: usize, kind: T) -> Result<(), VErr> {
     Ok(())
 }
 
-fn quoted(src: &[u8], lo: usize, hi: usize, prefix: usize, q: u8, mode: Mode, parse_level: bool) -> Result<(), VErr> {
+/// A quoted literal's suffix `src[lo..hi]`: `_` is the lexer's error, any other is judged when the
+/// literal is lowered (rustc_session `InvalidLiteralSuffix`, `kind` = `LitKind::descr`).
+fn suffix(src: &[u8], lo: usize, hi: usize, sink: Lowered, kind: &str) -> Result<(), VErr> {
+    if lo == hi {
+        return Ok(());
+    }
+    if &src[lo..hi] == b"_" {
+        return err(lo, "underscore literal suffix is not allowed");
+    }
+    lowered(sink, lo, format!("suffixes on {kind} literals are invalid"));
+    Ok(())
+}
+
+/// The suffix of a quoted literal cooked by the parser outside the file validation (an expansion's).
+pub fn cooked_quoted(text: &[u8]) -> Result<(), String> {
+    // a suffix holds no quotes, and comes after a raw string's hashes
+    let Some(q) = text.iter().rposition(|c| matches!(c, b'"' | b'\'')) else {
+        return Ok(());
+    };
+    let lo = q + 1 + text[q + 1..].iter().take_while(|c| **c == b'#').count();
+    let kind = match (text[0], text.get(1)) {
+        (b'\'', _) => "char",
+        (b'b', Some(b'\'')) => "byte",
+        (b'b', _) => "byte string",
+        (b'c', _) => "C string",
+        _ => "string",
+    };
+    let mut lowers = Vec::new();
+    suffix(text, lo, text.len(), Some(&mut lowers), kind).map_err(|(_, msg)| msg.into_owned())?;
+    lowers.into_iter().next().map_or(Ok(()), |e| Err(e.1.into_owned()))
+}
+
+fn quoted(src: &[u8], lo: usize, hi: usize, prefix: usize, q: u8, mode: Mode, sink: Lowered) -> Result<(), VErr> {
     let body_lo = lo + prefix + 1;
     // the closing quote is the last one of the token (a suffix holds no quotes)
     let mut end = hi;
@@ -335,16 +401,13 @@ fn quoted(src: &[u8], lo: usize, hi: usize, prefix: usize, q: u8, mode: Mode, pa
         end -= 1;
     }
     let body_hi = end.saturating_sub(1).max(body_lo);
-    if end < hi {
-        let suffix = String::from_utf8_lossy(&src[end..hi]).into_owned();
-        if suffix == "_" {
-            return err(end, "underscore literal suffix is not allowed");
-        }
-        // (any other suffix on a quoted literal is judged when the parser consumes it)
-        if parse_level {
-            return err(end, format!("suffixes on {} literals are invalid", if mode.is_single() { "char" } else { "string" }));
-        }
-    }
+    suffix(src, end, hi, sink, match mode {
+        Mode::Char => "char",
+        Mode::Byte => "byte",
+        Mode::Str => "string",
+        Mode::ByteStr => "byte string",
+        Mode::CStr => "C string",
+    })?;
     // fast path: nothing to check in plain ASCII text without escapes
     let body = &src[body_lo..body_hi];
     if !mode.is_single() && !body.iter().any(|&c| c == b'\\' || c == b'\r' || c >= 0x80 || c == 0) {
@@ -440,6 +503,10 @@ fn quoted(src: &[u8], lo: usize, hi: usize, prefix: usize, q: u8, mode: Mode, pa
                         if (0xD800..=0xDFFF).contains(&value) || value > 0x10FFFF {
                             return err(start, "invalid unicode character escape");
                         }
+                        // rustc_literal_escaper `CStr::char2unit`
+                        if mode == Mode::CStr && value == 0 {
+                            return err(start, "null characters in C string literals are not supported");
+                        }
                     }
                     b'\n' if !mode.is_single() => {
                         while i < body_hi && matches!(src[i], b' ' | b'\n' | b'\t' | b'\r') {
@@ -473,8 +540,14 @@ fn quoted(src: &[u8], lo: usize, hi: usize, prefix: usize, q: u8, mode: Mode, pa
                     return err(i, "bare CR not allowed in string, use `\\r` instead");
                 }
             }
-            b'\n' | b'\t' if mode.is_single() => {
-                return err(i, format!("{} constant must be escaped: `{}`", if mode == Mode::Byte { "byte" } else { "character" }, if c == b'\n' { "\\n" } else { "\\t" }));
+            // rustc_literal_escaper `unescape_single`: EscapeOnlyChar
+            b'\n' | b'\t' | b'\'' if mode.is_single() => {
+                let shown = match c {
+                    b'\n' => "\\n",
+                    b'\t' => "\\t",
+                    _ => "'",
+                };
+                return err(i, format!("{} constant must be escaped: `{shown}`", if mode == Mode::Byte { "byte" } else { "character" }));
             }
             0 if mode == Mode::CStr => return err(i, "null characters in C string literals are not supported"),
             c if c >= 0x80 => {

@@ -20,7 +20,7 @@ pub fn collect(prog: &mut Program) {
 /// that crate's dependencies, none of which changed, so its synthesized RPITIT items and
 /// trait-item links are exactly what a full pass recomputes; they are kept.
 pub fn collect_in(prog: &mut Program, visible: Option<&[bool]>) {
-    if std::env::var_os("MAKEPAD_RUN_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: assoc whole={} scoped={}", usize::from(visible.is_none()), usize::from(visible.is_some())); }
+    if std::env::var_os("RELAX_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: assoc whole={} scoped={}", usize::from(visible.is_none()), usize::from(visible.is_some())); }
     let sees = |prog: &Program, d: DefId| visible.map_or(true, |v| v.get(prog.def(d).krate as usize).copied().unwrap_or(true));
     let previous = match visible {
         None => {
@@ -71,7 +71,7 @@ pub fn collect_loaded(prog: &mut Program, first_def: usize, visible: &[bool]) {
 /// prefix whose synthesized items were dropped with the definitions after the suffix start
 /// (Program::retain_collected_prefix). They come first, as the whole pass links them in order.
 pub fn collect_loaded_with(prog: &mut Program, first_def: usize, visible: &[bool], extra_traits: &[usize], extra_impls: &[usize]) {
-    if std::env::var_os("MAKEPAD_RUN_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: assoc added=1"); }
+    if std::env::var_os("RELAX_INVALIDATION_TRACE").is_some() { eprintln!("invalidation-trace: assoc added=1"); }
     let mut traits: Vec<usize> = extra_traits.to_vec();
     let mut impls: Vec<usize> = extra_impls.to_vec();
     for di in first_def..prog.defs.len() {
@@ -128,7 +128,11 @@ fn link_trait(prog: &mut Program, ti: usize, previous: &crate::fxhash::HashMap<D
             items.push(assoc);
             synthetics.push(assoc);
         }
-        prog.associated_types_for_impl_traits.insert(method, synthetics);
+        if !synthetics.is_empty() {
+            prog.associated_types_for_impl_traits.insert(method, synthetics);
+        } else {
+            prog.associated_types_for_impl_traits.remove(&method);
+        }
     }
     prog.traits[ti] = items;
 }
@@ -137,7 +141,7 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
     prog.impls[ii].items.retain(|d| !previous.contains_key(d));
     let imp = prog.impls[ii].def;
     let def = prog.def(imp);
-    let Some(path) = ({ let ast = &prog.files[def.file as usize].ast; ast.as_impl(&ast.item(def.item).kind).and_then(|i| i.trait_) }) else { return; };
+    let Some(path) = ({ let ast = &prog.files[def.file as usize].ast; ast.as_impl(&ast.item(def.item).kind).and_then(|i| i.trait_.get()) }) else { return; };
     let segs = path_segs(prog, def.file, &path);
     let Some(trait_def) = prog.resolve_mod_path(def.scope, path.global(), &segs, false, false) else { return; };
     if prog.def(trait_def).kind != DefKind::Trait { return; }
@@ -189,7 +193,11 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
             items.push(assoc);
             synthetics.push(assoc);
         }
-        prog.associated_types_for_impl_traits.insert(item, synthetics);
+        if !synthetics.is_empty() {
+            prog.associated_types_for_impl_traits.insert(item, synthetics);
+        } else {
+            prog.associated_types_for_impl_traits.remove(&item);
+        }
     }
     prog.impls[ii].items = items;
 }
@@ -204,7 +212,7 @@ impl RPITVisitor<'_> {
         let sig = ast.fn_sig(sig);
         let mut visitor = RPITVisitor { prog, file: def.file, synthetics: Vec::new() };
         if sig.asyncness { visitor.synthetics.push(prog.node_id_to_def_id[&(def.file, NodeId::AsyncReturn(def.item))]); }
-        if let Some(ty) = sig.ret { visitor.visit_ty(ty); }
+        if let Some(ty) = sig.ret.get() { visitor.visit_ty(ty); }
         visitor.synthetics
     }
     fn visit_ty(&mut self, ty: crate::ast::TyId) {
@@ -219,12 +227,12 @@ impl RPITVisitor<'_> {
             Ty::Tuple(ts) => for &t in ast.list(ts) { self.visit_ty(t); },
             Ty::Path(p) => {
                 if let Some(q) = ast.qself(&p) { self.visit_ty(q.ty); }
-                for seg in ast.segs(p.segs) { self.visit_args(seg.args()); }
+                for seg in ast.segs(p.segs) { self.visit_args(ast.seg_args(*seg)); }
             }
             Ty::Fn(sig) => {
                 let sig = ast.fn_ptr(sig);
                 for &t in ast.list(sig.params) { self.visit_ty(t); }
-                if let Some(t) = sig.ret { self.visit_ty(t); }
+                if let Some(t) = sig.ret.get() { self.visit_ty(t); }
             }
             Ty::DynTrait(bs, _) => self.visit_bounds(bs),
             _ => {}
@@ -234,25 +242,34 @@ impl RPITVisitor<'_> {
         let ast = &self.prog.files[self.file as usize].ast;
         for bound in ast.list(bounds) {
             if let crate::ast::Bound::Trait { path, .. } = bound {
-                for seg in ast.segs(path.segs) { self.visit_args(seg.args()); }
+                for seg in ast.segs(path.segs) { self.visit_args(ast.seg_args(*seg)); }
             }
         }
     }
     fn visit_args(&mut self, args: crate::ast::GenericArgsId) {
         use crate::ast::*;
         let ast = &self.prog.files[self.file as usize].ast;
-        match ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for arg in ast.list(*args) {
-                match *arg {
-                    GenericArg::Type(t) => self.visit_ty(t),
-                    GenericArg::Binding(_, args, t) => { self.visit_args(args); self.visit_ty(t); }
-                    GenericArg::Constraint(_, args, bs) => { self.visit_args(args); self.visit_bounds(bs); },
+        match ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for arg in ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => self.visit_ty(t),
+                    GenericArgKind::Binding(row) => {
+                        let row = ast.row(row);
+                        self.visit_args(row.args);
+                        self.visit_ty(row.ty);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = ast.row(row);
+                        self.visit_args(row.args);
+                        self.visit_bounds(row.bounds);
+                    }
                     _ => {}
                 }
             },
-            Some(GenericArgs::Paren(ps, ret)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ps, ret } = ast.row(row);
                 for &t in ast.list(*ps) { self.visit_ty(t); }
-                if let Some(t) = ret { self.visit_ty(*t); }
+                if let Some(t) = &ret.get() { self.visit_ty(*t); }
             }
             None => {}
         }
@@ -328,7 +345,7 @@ mod tests {
         collect(&mut prog);
         assert_eq!(prog.defs.len(), count);
         for d in trait_assocs { assert!(prog.impl_trait_in_trait_data.contains_key(&d)); }
-        let files = prog.current_source_files().into_iter().collect();
+        let files = prog.current_source_module_files(|_| true).into_iter().collect();
         prog.recollect_check_crate(0, files).unwrap();
         assert_eq!(prog.impl_trait_in_trait_data.len(), 6);
         for (&d, _) in &prog.impl_trait_in_trait_data { assert!(d.0 as usize >= count); }

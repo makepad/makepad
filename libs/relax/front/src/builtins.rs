@@ -1,6 +1,6 @@
 //! Native built-in macros (builtins lane).
 //!
-//! - proc macros (derives and function-like) go through the sandboxed JIT host (pmhost.rs);
+//! - proc macros (derives and function-like) go through the JIT proc-macro host (pmhost.rs);
 //! - derive input preparation (cfg_eval, derive attrs removed);
 //! - the std built-ins those expansions use: file!, line!, column!, module_path!, env!,
 //!   option_env!, stringify!, concat!, include_str!, include_bytes!.
@@ -36,6 +36,9 @@ pub struct FileCtx {
     pub manifest_dir: String,
     pub pkg_name: String,
     pub pkg_version: String,
+    /// line!() and column!() in a region copied from another text count from there
+    /// (parser::LineOrigins)
+    pub line_origins: crate::parser::LineOrigins,
     lines: std::cell::OnceCell<Vec<u32>>,
     continuations: std::cell::OnceCell<Vec<u32>>,
 }
@@ -83,7 +86,7 @@ fn crate_meta_uncached(path: &str) -> (String, String, String, String) {
     let mut d = Some(mdir.clone());
     while let Some(x) = d {
         if let Ok(t) = crate::vfs::read_to_string(x.join("Cargo.toml")) {
-            if t.lines().any(|l| l.trim() == "[workspace]") {
+            if is_workspace_manifest(&t) {
                 ws = x.to_string_lossy().into_owned();
                 if ver_ws {
                     version = workspace_version(&t);
@@ -151,20 +154,31 @@ pub fn lex_stream(s: &str) -> Option<TokenStream> {
     to_stream(s.as_bytes(), &toks, 0, toks.len().saturating_sub(1), &|_lo, _hi| cs)
 }
 
-/// The path `file!()` names for source file `path` (as cargo passes it to rustc: relative to
-/// the workspace root for a workspace member, else as given); `Location::caller().file()` and
-/// panic locations name the same path.
+static ROOT: std::sync::OnceLock<Option<crate::resolve::FileRoot>> = std::sync::OnceLock::new();
+
+/// The path `file!()` names for source file `path`, as cargo passes it to rustc: a path
+/// package's file under the run's workspace root relative to that root, any other as given
+/// (resolve.rs FileRoot); `Location::caller().file()` and panic locations name the same path.
 pub fn file_macro_path(path: &str) -> String {
-    let ws = crate_meta(path).3;
-    if !ws.is_empty() {
-        if let Some(rel) = crate::vfs::relative_path(path, &ws) { return rel; }
-    }
-    path.to_string()
+    let root = ROOT.get_or_init(|| crate::zone_alloc::kept_with(|| crate::resolve::FileRoot::of(&crate::dirs::workspace_dir())));
+    root.as_ref().and_then(|r| r.relative(path)).unwrap_or_else(|| path.to_string())
+}
+
+/// A workspace root's manifest: a `[workspace]` table, as a header, a `[workspace.<x>]`
+/// sub-table or top-level dotted `workspace.<x> = ..` keys (the makepad root's spelling).
+fn is_workspace_manifest(toml: &str) -> bool {
+    let mut top = true;
+    toml.lines().map(str::trim).any(|l| {
+        if l.starts_with('[') {
+            top = false;
+            return l == "[workspace]" || l.starts_with("[workspace.");
+        }
+        top && l.strip_prefix("workspace").is_some_and(|r| r.trim_start().starts_with(['.', '=']))
+    })
 }
 
 impl FileCtx {
     pub fn new(krate: &str, path: &str, module_path: &str, cfg: &CfgSet) -> FileCtx {
-        crate::pm::set_lexer(lex_stream);
         let (manifest_dir, pkg_name, pkg_version, _ws) = crate_meta(path);
         let file_macro = file_macro_path(path);
         FileCtx {
@@ -176,6 +190,7 @@ impl FileCtx {
             manifest_dir,
             pkg_name,
             pkg_version,
+            line_origins: Default::default(),
             lines: std::cell::OnceCell::new(),
             continuations: std::cell::OnceCell::new(),
         }
@@ -363,13 +378,21 @@ pub fn lookup(name: &str) -> Builtin {
 }
 
 /// A `macro_rules!` definition Relax replaces with a native expansion: the bitflags crate's
-/// `bitflags!` (MAKEPAD_RUN_NATIVE_BITFLAGS=0 keeps the crate's macro_rules, for A/B measurement).
+/// 2.x `bitflags!` (RELAX_NATIVE_BITFLAGS=0 keeps the crate's macro_rules, for A/B measurement).
 pub fn override_rules(options: &crate::options::Options, d: crate::macros::MacroRef) -> crate::macros::MacroRef {
-    if d.name == "bitflags" && crate::crates::base_crate_name(&d.krate) == "bitflags" && options.native_bitflags {
+    // Match the implementation the native expander replaces. Version 1 declares a named
+    // `bits` field and supplies implicit derives; substituting the 2.x tuple breaks its API.
+    // Parsed transcribers also survive images, unlike cold-parse input tokens or source paths.
+    let bitflags_v2 = || d.arms.iter().any(|(_, body)| body.windows(4).any(|nodes| {
+        use crate::macros::TNode;
+        matches!(nodes, [TNode::Crate, TNode::Tok(path), TNode::Tok(helper), TNode::Tok(bang)]
+            if path.text == "::" && helper.text == "__declare_public_bitflags" && bang.text == "!")
+    }));
+    if d.name == "bitflags" && crate::crates::base_crate_name(&d.krate) == "bitflags" && options.native_bitflags && bitflags_v2() {
         crate::memo_local! {
             static BF: std::cell::OnceCell<crate::macros::MacroRef>;
         }
-        return BF.with(|b| b.get_or_init(|| std::sync::Arc::new(crate::macros::MacroDef { name: "bitflags".to_string(), krate: "bitflags".to_string(), exported: true, arms: Vec::new(), builtin: Builtin::Bitflags as u16, def_file: String::new(), def_pos: 0, def_mod: String::new(), input: None })).clone());
+        return BF.with(|b| b.get_or_init(|| std::sync::Arc::new(crate::macros::MacroDef { name: "bitflags".to_string(), krate: "bitflags".to_string(), exported: true, arms: Vec::new(), builtin: Builtin::Bitflags as u16, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(), edition: 0, input: None })).clone());
     }
     d
 }
@@ -415,7 +438,7 @@ fn def_for_id(name: &str, id: u16) -> crate::macros::MacroRef {
             d.resize(i + 1, None);
         }
         if d[i].is_none() {
-            d[i] = Some(std::sync::Arc::new(crate::macros::MacroDef { name: name.to_string(), krate: String::new(), exported: true, arms: Vec::new(), builtin: id, def_file: String::new(), def_pos: 0, def_mod: String::new(), input: None }));
+            d[i] = Some(std::sync::Arc::new(crate::macros::MacroDef { name: name.to_string(), krate: String::new(), exported: true, arms: Vec::new(), builtin: id, def_file: String::new(), def_pos: 0, scope_pos: None, def_mod: String::new(), edition: 0, input: None }));
         }
         d[i].clone().unwrap()
     })
@@ -440,6 +463,12 @@ pub fn macro_def_for(krate: &str, name: &str) -> Option<crate::macros::MacroRef>
         b => b as u16,
     };
     Some(def_for_id(name, id))
+}
+
+/// The macro definition standing for the hosted function-like proc macro with entry point `entry`.
+pub fn hosted_macro_def(entry: &crate::macro_reg::Entry) -> Option<crate::macros::MacroRef> {
+    let i = crate::macro_reg::bang_index_of(entry)?;
+    (i < (u16::MAX - HOSTED) as usize).then(|| def_for_id(&entry.fname, HOSTED + i as u16))
 }
 
 /// The macro definition standing for built-in `name` (no arms; `builtin` set), if any.
@@ -618,7 +647,13 @@ fn stringify_o(buf: Buf, toks: &(impl TokSeq + ?Sized), lo: usize, hi: usize, or
     let mut i = lo;
     while i < hi {
         let t = toks.at(i);
-        out.push_str(std::str::from_utf8(buf.get(t.lo, t.hi)).unwrap_or("?"));
+        let text = std::str::from_utf8(buf.get(t.lo, t.hi)).unwrap_or("?");
+        // rustc_span `normalize_newlines`: the source rustc reads has no CRLF
+        if text.contains('\r') {
+            out.push_str(&text.replace("\r\n", "\n"));
+        } else {
+            out.push_str(text);
+        }
         if i + 1 < hi {
             let n = toks.at(i + 1);
             // tokens that stand for source tokens: the source's spacing
@@ -641,6 +676,17 @@ fn stringify_o(buf: Buf, toks: &(impl TokSeq + ?Sized), lo: usize, hi: usize, or
                 space = false;
             }
             if t.kind == T::Pound && n.kind == T::OpenBracket {
+                space = false;
+            }
+            // IDENT|`fn`|`Self`|`pub` + `(`: `f(3)`, `fn(x: u8)`, `Self()`, `pub(crate)`; another
+            // reserved word keeps a space it had (`let (a, b)`). The keyword kinds follow the
+            // edition, as rustc's `is_reserved` does; the unused reserved words lex as idents.
+            let glues_paren = match t.kind {
+                T::RawIdent | T::KwFn | T::KwSelfType | T::KwPub => true,
+                T::Ident => !matches!(text, "_" | "abstract" | "become" | "do" | "final" | "macro" | "override" | "priv" | "typeof" | "unsized" | "virtual"),
+                _ => false,
+            };
+            if glues_paren && n.kind == T::OpenParen {
                 space = false;
             }
             // paths print without spaces around `::` (a `$p:path` / `$t:ty` fragment is
@@ -744,14 +790,19 @@ pub fn expand(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
     if let Some(x) = crate::parse_work::get(&key) { return Ok(x); }
     if id >= HOSTED {
         let i = (id - HOSTED) as usize;
-        let ts = expand_pm_ts(p, true, lo, hi, call_lo, call_hi, |input, call| crate::macro_reg::run_bang_in(p.session, &p.krate, i, input, call))?;
-        let mut out = Expansion { text: String::new(), toks: Vec::new(), origins: Vec::new() };
+        let mut call_span = None;
+        let ts = expand_pm_ts(p, true, lo, hi, call_lo, call_hi, |input, call| {
+            call_span = Some(call);
+            crate::macro_reg::run_bang_in(p.session, &p.krate, i, input, call)
+        })?;
+        let mut out = Expansion { text: String::new(), toks: Vec::new(), origins: Vec::new(), editions: Vec::new() };
         emit_tokens(&ts.trees, p.edition, &mut out, &mut Vec::new())?;
+        if let Some(call) = call_span { mark_made(&mut out, 0, call, crate::macro_reg::bang_edition(i)); }
         crate::parse_work::put(key, &out);
         return Ok(out);
     }
     if from_id(id) == Builtin::Include {
-        let (path, data) = include_input(p, lo, hi, call_lo)?;
+        let (path, data) = include_input(p, lo, hi, call_lo, false)?;
         let text = String::from_utf8(data).map_err(|_| format!("`{}` is not UTF-8", path))?;
         let sources = p.sources.as_ref().ok_or("include! requires a source registry")?;
         let file = sources.register(&path, std::sync::Arc::from(text.as_bytes()))?;
@@ -764,12 +815,7 @@ pub fn expand(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
         for t in &toks {
             // Proc macros split joint punctuation into smaller source ranges. Lifetimes
             // deliberately keep one full span for both the apostrophe and name, like rustc.
-            if t.kind == T::AtId {
-                origin(t.lo, t.lo + 1);
-                origin(t.lo + 1, t.hi);
-            } else if (T::Semi as u8..=T::LArrow as u8).contains(&(t.kind as u8))
-                || matches!(t.kind, T::ColonEq | T::PlusColon | T::OtherPunct)
-            {
+            if (T::Semi as u8..=T::LArrow as u8).contains(&(t.kind as u8)) {
                 for (i, ch) in text[t.lo as usize..t.hi as usize].char_indices() {
                     origin(t.lo + i as u32, t.lo + (i + ch.len_utf8()) as u32);
                 }
@@ -777,7 +823,7 @@ pub fn expand(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
                 origin(t.lo, t.hi);
             }
         }
-        return Ok(Expansion { text, toks, origins });
+        return Ok(Expansion { text, toks, origins, editions: Vec::new() });
     }
     let g = expand_buf(p, id, lo, hi, call_lo, call_hi)?;
     if g.origins.is_empty() { return Ok(Expansion::from_buf(g)); }
@@ -803,7 +849,7 @@ pub fn expand(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
 impl Expansion {
     /// Flatten a whole file or macro output with one spelling buffer and full token origins.
     pub fn from_stream(stream: &TokenStream, edition: u16) -> Result<Self, String> {
-        let mut out = Self { text: String::new(), toks: Vec::new(), origins: Vec::new() };
+        let mut out = Self { text: String::new(), toks: Vec::new(), origins: Vec::new(), editions: Vec::new() };
         emit_tokens(&stream.trees, edition, &mut out, &mut Vec::new())?;
         Ok(out)
     }
@@ -813,12 +859,81 @@ impl Expansion {
         if crate::parser::verify_tokens() {
             g.verify("built-in macro");
         }
-        Self { text: g.s, toks: g.toks, origins: Vec::new() }
+        Self { text: g.s, toks: g.toks, origins: Vec::new(), editions: Vec::new() }
     }
 }
 
-/// Resolve nested includes relative to the file that authored the invocation.
-fn include_input(p: &crate::parser::Parser, lo: usize, hi: usize, call_lo: u32) -> Result<(String, Vec<u8>), String> {
+/// The file an include macro of source file `current` names by `rel`.
+pub fn include_path(current: Option<&str>, rel: &str) -> String {
+    let path = if std::path::Path::new(rel).is_absolute() {
+        rel.to_string()
+    } else if let Some(path) = current {
+        format!("{}/{}", crate::program::dir_of(path), rel)
+    } else { rel.to_string() };
+    crate::vfs::normalize_path(&path)
+}
+
+static INCLUDE_SITES: relax_session::sync::Mutex<Option<crate::fxhash::HashMap<String, Vec<(u32, String)>>>> = relax_session::sync::Mutex::new(None);
+
+/// Record an expanded include's authored file, byte offset and resolved path. An offset of
+/// u32::MAX means the expansion has no call position in that file's own text.
+/// Warm stores replay the same records when they take an image without expanding its calls.
+pub fn note_include_site(includer: &str, at: u32, path: &str) {
+    let mut sites = INCLUDE_SITES.lock().unwrap();
+    let sites = sites.get_or_insert_with(Default::default).entry(includer.to_string()).or_default();
+    let site = (at, path.to_string());
+    if let Err(i) = sites.binary_search(&site) { sites.insert(i, site); }
+}
+
+/// The resolved include paths recorded for one authored file, sorted by byte offset and path.
+pub fn include_sites(includer: &str) -> Vec<(u32, String)> {
+    INCLUDE_SITES.lock().unwrap().as_ref().and_then(|m| m.get(includer).cloned()).unwrap_or_default()
+}
+
+/// A snapshot for the late-input ledger: only expansion records, never inferred includers.
+pub fn recorded_include_sites() -> Vec<(String, Vec<(u32, String)>)> {
+    INCLUDE_SITES.lock().unwrap().as_ref().map(|m| m.iter().map(|(p, s)| (p.clone(), s.clone())).collect()).unwrap_or_default()
+}
+
+/// The paths (as written) of the `include!("..")` / `include_str!("..")` / `include_bytes!("..")`
+/// calls among token texts: a plain or raw string literal argument, or `concat!` of such literals
+/// (another computed one, `env!(..)`, is not seen).
+pub fn include_literals<'a>(texts: &[&'a [u8]]) -> Vec<String> {
+    let lit = |lit: &[u8]| -> Option<String> {
+        let body = if let Some(raw) = lit.strip_prefix(b"r") {
+            let hashes = raw.iter().take_while(|&&c| c == b'#').count();
+            raw.get(hashes + 1..raw.len().saturating_sub(hashes + 1))
+        } else if lit.first() == Some(&b'"') && !lit.contains(&b'\\') {
+            lit.get(1..lit.len().saturating_sub(1))
+        } else { None };
+        body.and_then(|b| std::str::from_utf8(b).ok()).map(str::to_string)
+    };
+    let mut out = Vec::new();
+    for (i, w) in texts.windows(3).enumerate() {
+        if !matches!(w[0], b"include" | b"include_str" | b"include_bytes") || w[1] != b"!" || w[2] != b"(" { continue; }
+        let at = |k: usize| texts.get(i + k).copied().unwrap_or(b"");
+        if at(4) == b")" {
+            if let Some(s) = lit(at(3)) { out.push(s); }
+            continue;
+        }
+        // `concat!` of literals (a macro's `include_str!(concat!($dir, $name))`, expanded)
+        if at(3) != b"concat" || at(4) != b"!" || at(5) != b"(" { continue; }
+        let (mut s, mut k, mut ok) = (String::new(), 6, false);
+        while let Some(part) = lit(at(k)) {
+            s.push_str(&part);
+            k += 1;
+            if at(k) == b"," { k += 1; }
+            if at(k) == b")" && at(k + 1) == b")" { ok = true; break; }
+        }
+        if ok { out.push(s); }
+    }
+    out
+}
+
+/// Resolve nested includes relative to the file that authored the invocation, recording the
+/// resolved path and its authored position for reloads (source_span follows token origins).
+/// `literal`: include_str! / include_bytes! (Parser::late_flags).
+fn include_input(p: &crate::parser::Parser, lo: usize, hi: usize, call_lo: u32, literal: bool) -> Result<(String, Vec<u8>), String> {
     let args = lit_args(p, lo, hi)?;
     let rel = args.first().ok_or("include! takes a path")?;
     let source = p.source_span(call_lo);
@@ -826,14 +941,18 @@ fn include_input(p: &crate::parser::Parser, lo: usize, hi: usize, call_lo: u32) 
         Some(p.sources.as_ref().ok_or("include! requires a source registry")?.get(source.file)?)
     } else { None };
     let current = authored.as_ref().map(|s| s.path.as_str()).or_else(|| p.bctx.as_ref().map(|c| c.path.as_str()));
-    let path = if std::path::Path::new(rel).is_absolute() {
-        rel.clone()
-    } else if let Some(path) = current {
-        format!("{}/{}", crate::program::dir_of(path), rel)
-    } else { rel.clone() };
-    let path = crate::vfs::normalize_path(&path);
+    let path = include_path(current, rel);
+    if let Some(current) = current {
+        let text = authored.as_ref().map_or(p.src, |s| &s.src);
+        // source_span follows token origins and expansion calls into authored text. An
+        // empty or out-of-source span has no authored position: keep only the file then.
+        let at = if source.lo < source.hi && source.hi as usize <= text.len() {
+            source.lo
+        } else { u32::MAX };
+        note_include_site(current, at, &path);
+    }
     let data = crate::vfs::read(&path).map_err(|e| format!("couldn't read `{}`: {}", path, e))?;
-    crate::sip::note_late_input(p.bctx.as_ref().map_or("", |c| c.krate.as_str()), crate::sip::LATE_FILE, &path, Some(&data));
+    crate::sip::note_late_input(p.bctx.as_ref().map_or("", |c| c.krate.as_str()), crate::sip::LATE_FILE | p.late_flags(literal), &path, Some(&data));
     Ok((path, data))
 }
 
@@ -863,7 +982,12 @@ fn expand_buf(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
             }
             let pos = orig_pos(p, call_lo);
             let lc = match ctx {
-                Some(c) => line_col(p.src, c.line_starts(p.src), pos),
+                Some(c) => {
+                    let ls = c.line_starts(p.src);
+                    let lc = line_col(p.src, ls, pos);
+                    let (line, column) = c.line_origins.locate(pos, (lc.line, lc.column), |q| line_col(p.src, ls, q).line);
+                    LineColumn { line, column }
+                }
                 None => line_col(p.src, &line_starts(p.src), pos),
             };
             return Ok(one(T::Int, &if b == Builtin::Line { format!("{}u32", lc.line) } else { format!("{}u32", lc.column) }));
@@ -885,6 +1009,27 @@ fn expand_buf(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
             return Ok(one_str(&m));
         }
         Builtin::Stringify => {
+            // rustc's token printer omits invisible delimiters around forwarded
+            // expressions. Keep authored parentheses, including those inside an
+            // invisible group; only the transcriber's matching pair disappears.
+            if !p.synth_parens.is_empty() {
+                let mut visible = Vec::new();
+                let mut groups = Vec::new();
+                for i in lo..hi {
+                    let t = toks.at(i);
+                    let invisible = match t.kind {
+                        T::OpenParen | T::OpenBracket | T::OpenBrace => {
+                            let invisible = p.synth_parens.contains(&{ t.lo });
+                            groups.push(invisible);
+                            invisible
+                        }
+                        T::CloseParen | T::CloseBracket | T::CloseBrace => groups.pop().unwrap_or(false),
+                        _ => false,
+                    };
+                    if !invisible { visible.push(t); }
+                }
+                return Ok(one_str(&stringify_o(buf, &visible, 0, visible.len(), p.tok_origin.view(), p.src.len() as u32)));
+            }
             return Ok(one_str(&stringify_o(buf, toks, lo, hi, p.tok_origin.view(), p.src.len() as u32)));
         }
         Builtin::Env | Builtin::OptionEnv => {
@@ -903,7 +1048,7 @@ fn expand_buf(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
                 args.push(v);
             }
             let name = args.first().cloned().ok_or_else(|| "env! takes a variable name -- env!(\"NAME\")".to_string())?;
-            let v = env_value(ctx, &name);
+            let v = env_value(ctx, &name, p.late_flags(true));
             return if b == Builtin::OptionEnv {
                 let mut g = TokBuf::new(p.edition);
                 match v {
@@ -916,7 +1061,7 @@ fn expand_buf(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
                     Some(s) => Ok(one_str(&s)),
                     None => Err(match args.get(1) {
                         Some(m) => m.clone(),
-                        None => format!("environment variable `{}` not defined at compile time -- set it before running makepad run", name),
+                        None => format!("environment variable `{}` not defined at compile time -- set it before running {tool} run", name, tool = crate::tool_name()),
                     }),
                 }
             };
@@ -979,15 +1124,22 @@ fn expand_buf(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
                     i += 1;
                 } else {
                     body_lo = i;
-                    let mut depth = 0;
-                    while i < hi {
-                        match kind(i) {
-                            T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
-                            T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
-                            T::Comma if depth == 0 => break,
-                            _ => {}
+                    // the parser measured the expression (parser.rs cfg_select_arm_ends): a comma
+                    // inside it is not the arm's end. Not measured: up to the first comma.
+                    let measured = p.cfg_select_ends.borrow().iter().find(|e| e.0 == body_lo).map(|e| e.1);
+                    if let Some(end) = measured {
+                        i = end;
+                    } else {
+                        let mut depth = 0;
+                        while i < hi {
+                            match kind(i) {
+                                T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+                                T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
+                                T::Comma if depth == 0 => break,
+                                _ => {}
+                            }
+                            i += 1;
                         }
-                        i += 1;
                     }
                     body_hi = i;
                 }
@@ -1010,7 +1162,7 @@ fn expand_buf(p: &crate::parser::Parser, id: u16, lo: usize, hi: usize, call_lo:
             return Err("none of the predicates in this `cfg_select` evaluated to true".to_string());
         }
         Builtin::IncludeStr | Builtin::IncludeBytes => {
-            let (path, data) = include_input(p, lo, hi, call_lo)?;
+            let (path, data) = include_input(p, lo, hi, call_lo, true)?;
             return if b == Builtin::IncludeStr {
                 let s = String::from_utf8(data).map_err(|_| format!("`{}` wasn't a utf-8 file", path))?;
                 Ok(one_str(&s))
@@ -1200,30 +1352,100 @@ fn expand_pm_ts(p: &crate::parser::Parser, span_needed: bool, lo: usize, hi: usi
             Span { file: 0, lo: a, hi: z, start: indexed_line_col(src, ls, cs, &src_cursor, a), end: indexed_line_col(src, ls, cs, &src_cursor, z.min(base)) }
         }
     };
-    let input = to_stream_buf(buf, &p.toks, lo, hi, &span_of).ok_or_else(|| "unbalanced delimiters in macro input".to_string())?;
+    let mut input = to_stream_buf(buf, &p.toks, lo, hi, &span_of).ok_or_else(|| "unbalanced delimiters in macro input".to_string())?;
     let call = span_of(call_lo, call_hi);
     drop(stream_timer);
     drop(input_timer);
-    let verify = std::env::var("MAKEPAD_RUN_PARSE_VERIFY").as_deref() == Ok("1");
-    let profile = std::env::var("MAKEPAD_RUN_PARSE_INPUT_PROFILE").as_deref() == Ok("1");
+    let verify = std::env::var("RELAX_PARSE_VERIFY").as_deref() == Ok("1");
+    let profile = std::env::var("RELAX_PARSE_INPUT_PROFILE").as_deref() == Ok("1");
     if verify || profile {
         let (expected, expected_call) = legacy_pm_input(p, span_needed, lo, hi, call_lo, call_hi, profile);
         verify_pm_spans(&input, &expected);
         assert_eq!(call, expected_call, "macro call span");
     }
-    run(input, call)
+    // rustc hands a proc macro a fragment a macro_rules arm forwards in an invisible group
+    // (proc_macro bridge: `OpenInvisible(MetaVar(..))` .. `CloseInvisible` becomes
+    // `Group(Delimiter::None)`), and syn reads through one (`Expr::Group`). The parentheses the
+    // transcriber wrote around a forwarded expression (synth_parens) stand for that group. As real
+    // parentheses, sqlx's expand_query! refused `("sql" + "sql")` for its `source` ("expected
+    // string literal") and kept the cast of `(x as _)`, whose `_` it looks for in an `Expr::Group`.
+    // A group the macro hands back as it came (its span) stays one group, as under rustc, where it
+    // keeps its macro_rules origin: `same!($e * 2)` of `1 + 1` is 4. A macro's own invisible group
+    // reads as its tokens (rustc_ast token.rs InvisibleOrigin::ProcMacro; emit_tokens).
+    if !p.frag_groups.is_empty() || !p.meta_frags.is_empty() {
+        group_fragments(&mut input.trees, &p.frag_groups, &p.meta_frags, None);
+    }
+    if p.synth_parens.is_empty() {
+        return run(input, call);
+    }
+    regroup(&mut input.trees, &p.synth_parens, Delimiter::Parenthesis, Delimiter::None);
+    let mut output = run(input, call)?;
+    regroup(&mut output.trees, &p.synth_parens, Delimiter::None, Delimiter::Parenthesis);
+    Ok(output)
 }
 
-fn env_value(ctx: Option<&FileCtx>, name: &str) -> Option<String> {
+/// rustc hands a proc macro every fragment a macro_rules arm forwards in an invisible group,
+/// whatever its length, but an `ident`, a `lifetime` and a `tt` (rustc_expand mbe/transcribe.rs
+/// transcribe_pnr: `MetaVarKind`'s invisible delimiters): `$e:expr` of `"b"` is
+/// `Group(None, "b")`. const_format's `formatcp!` reads each argument as one
+/// (`parse_unwrap_group` takes the next tree as the group; a bare `"b"` was taken and the `,`
+/// after it became the argument). The fragments of `trees` with a token range (`frag_groups`: a
+/// type, a path, a block, ...) and the one-token expressions and literals (`meta_frags`) become
+/// invisible groups; an expression of several tokens is one already (`regroup`). `inside`: the
+/// fragment whose group `trees` is, which it starts.
+fn group_fragments(trees: &mut Vec<TokenTree>, ranges: &crate::fxhash::HashMap<u32, u32>, one_token: &crate::fxhash::HashMap<u32, &'static str>, inside: Option<u32>) {
+    let mut i = 0;
+    while i < trees.len() {
+        let first = trees[i].span();
+        let end = if i == 0 && inside == Some(first.lo) {
+            None
+        } else {
+            ranges.get(&first.lo).copied().or_else(|| one_token.contains_key(&first.lo).then_some(first.hi))
+        };
+        // the trees from this one to the one the fragment ends with
+        match end.and_then(|end| (i..trees.len()).find(|&j| trees[j].span().hi == end)) {
+            Some(last) => {
+                let inner: Vec<TokenTree> = trees.drain(i..=last).collect();
+                let stop = inner.last().map_or(first, TokenTree::span);
+                let span = Span { hi: stop.hi, end: stop.end, ..first };
+                let mut group = Group { delim: Delimiter::None, stream: TokenStream { trees: inner }, span };
+                group_fragments(&mut group.stream.trees, ranges, one_token, Some(first.lo));
+                trees.insert(i, TokenTree::Group(group));
+            }
+            None => {
+                if let TokenTree::Group(g) = &mut trees[i] {
+                    group_fragments(&mut g.stream.trees, ranges, one_token, None);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// The groups of `trees` whose opening parenthesis is one the transcriber wrote around a
+/// forwarded expression (`synth`: its position): delimited `from`, they become `to`.
+fn regroup(trees: &mut [TokenTree], synth: &crate::fxhash::HashSet<u32>, from: Delimiter, to: Delimiter) {
+    for t in trees {
+        if let TokenTree::Group(g) = t {
+            if g.delim == from && synth.contains(&g.span.lo) {
+                g.delim = to;
+            }
+            regroup(&mut g.stream.trees, synth, from, to);
+        }
+    }
+}
+
+fn env_value(ctx: Option<&FileCtx>, name: &str, flags: u8) -> Option<String> {
     let v = env_value_inner(ctx, name);
     // a macro input outside the source: part of the crate's cache validity (stable.rs ledger)
-    crate::sip::note_late_input(ctx.map_or("", |c| c.krate.as_str()), crate::sip::LATE_ENV, name, v.as_deref().map(|x| x.as_bytes()));
+    crate::sip::note_late_input(ctx.map_or("", |c| c.krate.as_str()), crate::sip::LATE_ENV | flags, name, v.as_deref().map(|x| x.as_bytes()));
     v
 }
 
 fn env_value_inner(ctx: Option<&FileCtx>, name: &str) -> Option<String> {
     // cargo's per-crate environment as `makepad run` registered it (unitgraph.rs), then what Relax
-    // knows from the crate's Cargo.toml, then the process environment
+    // knows from the crate's Cargo.toml, then cargo's `[env]` configuration, then the process
+    // environment
     if let Some(c) = ctx {
         if let Some(v) = crate::crates::crate_env_registered(&c.krate, name) {
             return Some(v);
@@ -1236,7 +1458,7 @@ fn env_value_inner(ctx: Option<&FileCtx>, name: &str) -> Option<String> {
             _ => {}
         }
     }
-    std::env::var(name).ok()
+    crate::crates::config_env_value(name).or_else(|| std::env::var(name).ok())
 }
 
 /// The value of tokens [a, z) when they are a literal or a literal-producing built-in call
@@ -1370,11 +1592,15 @@ pub struct Expansion {
     pub toks: Vec<Tok>,
     /// Every output token's source span, sorted by its spelling-buffer offset.
     pub origins: Vec<TokenOrigin>,
+    /// Text ranges of tokens a proc macro made, with its crate's edition (`mark_made`).
+    pub editions: Vec<(u32, u32, u16)>,
 }
 
 enum ItemOut {
     /// no derive to run (none named, or the item is cfg-disabled)
     Nothing,
+    /// Resolution depends on the parser's lexical scope, unavailable to prescan.
+    Deferred,
     Done(Expansion),
 }
 
@@ -1445,9 +1671,103 @@ fn item_tokens(p: &crate::parser::Parser, buf: &Buf, lo: usize, hi: usize, item_
     v
 }
 
+/// The outer doc comments of `gap`, the source between an item's previous token and its first
+/// (at `gap_lo`), as `#[doc = ".."]` trees, and where the first begins (`gap_lo + gap.len()`
+/// when none): rustc hands a derive the item with all its outer attributes, the doc comments
+/// before its first `#[..]` included (relax #106). The lexer drops comments, and a token stream
+/// reads docs only from the gaps between its own tokens.
+fn leading_docs(gap: &[u8], gap_lo: u32, span_of: &dyn Fn(u32, u32) -> Span) -> (u32, Vec<TokenTree>) {
+    let mut first = gap_lo + gap.len() as u32;
+    let mut docs = Vec::new();
+    if !gap.windows(2).any(|w| w == b"//" || w == b"/*") {
+        return (first, docs);
+    }
+    crate::pm_tokens::for_each_gap_doc(gap, |d| {
+        if d.inner {
+            return;
+        }
+        first = first.min(gap_lo + d.lo as u32);
+        let t = Tok { kind: T::DocComment, lo: d.lo as u32, hi: d.hi as u32 };
+        if let Ok(ts) = crate::pm_tokens::from_toks(gap, &[t], &|a, z| span_of(gap_lo + a, gap_lo + z)) {
+            docs.extend(ts.trees);
+        }
+    });
+    (first, docs)
+}
+
+/// Where an item's outer doc comments begin: rustc hands an attribute macro each of them as a
+/// `#[doc = ".."]` attribute (derives take them through `leading_docs`). The lexer keeps no
+/// comments as tokens, and expand_attr_macro reads docs from its item's text, so those before its
+/// first token (`///` lines above its first attribute) are taken in here: the first outer `///` /
+/// `/** */` between the token before the item (`gap_lo`: its end) and the item (`item_lo`), else
+/// `item_lo`.
+fn outer_docs_lo(text: &[u8], gap_lo: u32, item_lo: u32) -> u32 {
+    if gap_lo >= item_lo || item_lo as usize > text.len() {
+        return item_lo;
+    }
+    let gap = &text[gap_lo as usize..item_lo as usize];
+    if !gap.windows(2).any(|w| w == b"//" || w == b"/*") {
+        return item_lo;
+    }
+    let mut first = None;
+    crate::pm_tokens::for_each_gap_doc(gap, |d| {
+        if !d.inner && first.is_none() {
+            first = Some(gap_lo + d.lo as u32);
+        }
+    });
+    first.unwrap_or(item_lo)
+}
+
+/// `outer_docs_lo` for the parser's item starting at its token `lo` (authored source only:
+/// expansion text keeps its doc attributes as tokens).
+fn item_lo_with_docs(p: &crate::parser::Parser, lo: usize) -> u32 {
+    let item_lo = p.toks.at(lo).lo;
+    if item_lo as usize >= p.src.len() {
+        return item_lo;
+    }
+    let gap_lo = if lo > 0 { p.toks.at(lo - 1).hi } else { 0 };
+    outer_docs_lo(p.src, gap_lo, item_lo)
+}
+
+/// Registry operations used by the derive prescan and expansion.
+trait DeriveHost: Sync {
+    fn is_derive(&self, name: &str) -> bool;
+    fn has_attr(&self, name: &str) -> bool;
+    fn is_derive_helper(&self, name: &str, derives: &[String]) -> bool;
+    fn scoped_derive(&self, name: &str) -> bool;
+    fn derive_entry(&self, krate: &str, name: &str) -> Option<crate::macro_reg::Entry>;
+    fn run_derive_entry(&self, sess: &std::sync::Arc<crate::Session>, krate: &str, name: &str,
+        entry: &crate::macro_reg::Entry, item: &TokenStream, call: Span) -> Result<TokenStream, String>;
+    fn entry_edition(&self, entry: &crate::macro_reg::Entry) -> u16;
+}
+
+struct RegHost;
+
+impl DeriveHost for RegHost {
+    fn is_derive(&self, name: &str) -> bool { is_derive(name) }
+    fn has_attr(&self, name: &str) -> bool { crate::macro_reg::has_attr(name) }
+    fn is_derive_helper(&self, name: &str, derives: &[String]) -> bool { crate::macro_reg::is_derive_helper(name, derives) }
+    fn scoped_derive(&self, name: &str) -> bool { scoped_derive(name) }
+    fn derive_entry(&self, krate: &str, name: &str) -> Option<crate::macro_reg::Entry> {
+        crate::macro_reg::derive_entry(krate, name)
+    }
+    fn run_derive_entry(&self, sess: &std::sync::Arc<crate::Session>, krate: &str, name: &str,
+        entry: &crate::macro_reg::Entry, item: &TokenStream, call: Span) -> Result<TokenStream, String> {
+        crate::macro_reg::run_derive_entry(sess, krate, name, entry, item, call)
+    }
+    fn entry_edition(&self, entry: &crate::macro_reg::Entry) -> u16 { crate::macro_reg::entry_edition(entry) }
+}
+
 /// Derives of one item, from its source bytes (`item_lo`: its position, for diagnostics).
 /// Linked derives run natively, the rest through the JIT host (pmhost.rs; any thread).
-fn expand_item(sess: &std::sync::Arc<crate::Session>, krate: &str, path: &str, item: &[u8], fresh: Vec<Tok>, item_lo: u32, location: (usize, usize), cfg: Option<&CfgSet>, edition: u16, authored: Option<&dyn Fn(u32, u32) -> Option<Span>>) -> Result<ItemOut, (u32, String)> {
+/// `docs`: the item's doc comments before its first token (leading_docs), as `#[doc]` trees.
+fn expand_item_with(
+    sess: &std::sync::Arc<crate::Session>, krate: &str, path: &str, item: &[u8], fresh: Vec<Tok>,
+    docs: Vec<TokenTree>, item_lo: u32, location: (usize, usize), cfg: Option<&CfgSet>, edition: u16,
+    authored: Option<&dyn Fn(u32, u32) -> Option<Span>>,
+    resolve: Option<&dyn Fn(&str) -> Option<crate::macro_reg::Entry>>,
+    host: &impl DeriveHost, failures: &mut Vec<PreFailure>,
+) -> Result<ItemOut, (u32, String)> {
     let span_of = |a: u32, z: u32| authored.and_then(|f| f(item_lo + a, item_lo + z)).unwrap_or(Span { file: 0, lo: item_lo + a, hi: item_lo + z, start: LineColumn { line: 1, column: 1 }, end: LineColumn { line: 1, column: 1 } });
     // the item's own tokens (parsing rewrites tokens in place, `>>` closing two generic lists
     // becomes `>`: callers hand over the tokens as the source spelled them)
@@ -1457,30 +1777,44 @@ fn expand_item(sess: &std::sync::Arc<crate::Session>, krate: &str, path: &str, i
             crate::tokbuf::verify_fail(&format!("derive input tokens differ from the lexed item text at {item_lo}: lexed {:?} given {:?} in `{}`", lexed.iter().map(|t| (t.kind, t.lo, t.hi)).collect::<Vec<_>>(), fresh.iter().map(|t| (t.kind, t.lo, t.hi)).collect::<Vec<_>>(), String::from_utf8_lossy(item)));
         }
     }
-    let input = match to_stream_buf(Buf::plain(item), &fresh, 0, fresh.len(), &span_of) {
+    let mut input = match to_stream_buf(Buf::plain(item), &fresh, 0, fresh.len(), &span_of) {
         Some(s) => s,
         None => return Err((item_lo, "unbalanced delimiters in derive input".to_string())),
     };
-    let (names, item_ts) = prepare_derive_input(input, cfg);
+    input.trees.splice(0..0, docs);
+    let (mut names, item_ts) = prepare_derive_input(input, cfg);
+    // A spelling absent from the registry may be an imported alias. The
+    // parallel prescan has no lexical scope, so leave that item to the parser.
+    if resolve.is_none() && names.iter().any(|name| !host.is_derive(name)
+        && crate::parser::derive::trait_path(name.rsplit("::").next().unwrap_or(name)).is_none()) {
+        return Ok(ItemOut::Deferred);
+    }
+    names.retain(|name| host.is_derive(name) || resolve.is_some_and(|resolve| resolve(name).is_some()));
     // a `#[cfg]`-disabled item is gone before derives run (rustc strips it first)
     if names.is_empty() || !item_cfg_on(&item_ts.trees, cfg) {
         return Ok(ItemOut::Nothing);
     }
+    if resolve.is_none() && names.iter().any(|name| host.scoped_derive(name)) { return Ok(ItemOut::Deferred); }
     if trace_on("pmhost") {
         eprintln!("pmhost: derive({}) on `{}`", names.join(", "), item_ts);
     }
     let call = span_of(0, item.len() as u32);
     // leading space: expansion ranges map to call sites by an inclusive range check, so two
     // expansions must not share an endpoint
-    let mut out = Expansion { text: String::from(" "), toks: Vec::new(), origins: Vec::new() };
+    let mut out = Expansion { text: String::from(" "), toks: Vec::new(), origins: Vec::new(), editions: Vec::new() };
     let mut scratch = Vec::new();
+    let mut expanded = false;
     for name in names {
         // The host selects a source-matched linked library or the sandboxed JIT.
-        let r = match crate::macro_reg::run_derive_in(sess, krate, &name, &item_ts, call) {
+        let entry = if host.scoped_derive(&name) { resolve.and_then(|resolve| resolve(&name)) } else { host.derive_entry(krate, &name) };
+        let result = entry.as_ref().map(|entry| host.run_derive_entry(sess, krate, &name, entry, &item_ts, call));
+        let r = match result {
             Some(r) => r,
-            // no host for this derive: leave the item as it is
-            None => return Ok(ItemOut::Nothing),
+            // A builtin or an unrelated crate's same-named derive has no host
+            // here. It must not prevent later derives of this item from running.
+            None => continue,
         };
+        expanded = true;
         let ts = match r {
             Ok(ts) => ts,
             // the error stays at the item (`compile_error!` item); the file still loads
@@ -1488,21 +1822,23 @@ fn expand_item(sess: &std::sync::Arc<crate::Session>, krate: &str, path: &str, i
                 if trace_on("pmhost") {
                     eprintln!("pmhost: derive({}) failed: {}", name, m);
                 }
-                let (line,col) = location;
-                crate::macro_reg::derive_failed(path, item_lo, line as u32,col as u32, &name, &m);
                 let e = TokBuf::compile_error(edition, &format!("derive({}): {}", name, m), true);
                 emit_lexed(&e.s, &e.toks, call.into(), &mut out);
+                let (line, col) = location;
+                failures.push(PreFailure { line: line as u32, col: col as u32, name, msg: m });
                 continue;
             }
         };
         let t0 = out.text.len();
+        let o0 = out.origins.len();
         emit_tokens(&ts.trees, edition, &mut out, &mut scratch).map_err(|m| (item_lo, m))?;
+        if let Some(entry) = &entry { mark_made(&mut out, o0, call, host.entry_edition(entry)); }
         if trace_on("expand:derive") {
             eprintln!("expand derive({}) @{} => {}", name, path, &out.text[t0..]);
         }
         out.text.push('\n');
     }
-    Ok(ItemOut::Done(out))
+    Ok(if expanded { ItemOut::Done(out) } else { ItemOut::Nothing })
 }
 
 /// Appends lexed `text` (its tokens `toks`, Eof dropped) to an expansion.
@@ -1516,6 +1852,29 @@ fn emit_lexed(text: &str, toks: &[Tok], source: SourceSpan, out: &mut Expansion)
         }
     }
     out.text.push(' ');
+}
+
+/// Records which output tokens of `out` from `origins[from..]` on the proc macro made itself: the
+/// ones spanned at its call site (`Span::call_site()`, `def_site()` and `mixed_site()` are that
+/// span here, as are a parsed string's tokens and a new group's delimiters). rustc gives them
+/// the expansion's edition, the macro crate's (rustc_expand proc_macro_server.rs: the call-site
+/// context's outer expansion; ExpnData::edition), while a token taken from the input keeps its
+/// own. Consecutive made tokens share one range.
+fn mark_made(out: &mut Expansion, from: usize, call: Span, edition: u16) {
+    if edition == 0 { return; }
+    let call = SourceSpan::from(call);
+    let mut open = false;
+    for o in &out.origins[from..] {
+        if o.source != call {
+            open = false;
+            continue;
+        }
+        match out.editions.last_mut() {
+            Some(r) if open => r.1 = o.hi,
+            _ => out.editions.push((o.lo, o.hi, edition)),
+        }
+        open = true;
+    }
 }
 
 /// Proc-macro output trees straight to Relax tokens (and the text they point into): idents,
@@ -1638,7 +1997,7 @@ fn emit_tokens(trees: &[TokenTree], edition: u16, out: &mut Expansion, scratch: 
 
 /// Proc-macro style trees as tokens over their own text (no origins).
 pub fn trees_to_buf(trees: &[TokenTree], edition: u16) -> Result<TokBuf, String> {
-    let mut out = Expansion { text: String::new(), toks: Vec::new(), origins: Vec::new() };
+    let mut out = Expansion { text: String::new(), toks: Vec::new(), origins: Vec::new(), editions: Vec::new() };
     emit_tokens(trees, edition, &mut out, &mut Vec::new())?;
     Ok(TokBuf::from_parts(edition, out.text, out.toks))
 }
@@ -1678,11 +2037,59 @@ fn single_punct(c: char) -> Option<T> {
     })
 }
 
-crate::memo_local! {
-    /// derive expansions computed ahead in parallel (pre_expand_derives): (file, item byte range)
-    static PRE: std::cell::RefCell<crate::fxhash::HashMap<(String, u32, u32), Result<Option<Expansion>, (u32, String)>>>;
+/// A host failure follows its expansion until the parser takes the item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreFailure {
+    line: u32,
+    col: u32,
+    name: String,
+    msg: String,
 }
 
+fn record_derive_failures(path: &str, item_lo: u32, failures: Vec<PreFailure>) {
+    for f in failures {
+        crate::macro_reg::derive_failed(path, item_lo, f.line, f.col, &f.name, &f.msg);
+    }
+}
+
+struct PreEntry {
+    result: Result<Option<Expansion>, (u32, String)>,
+    failures: Vec<PreFailure>,
+}
+
+crate::memo_local! {
+    /// Derive expansions by file, test cfg and item byte range.
+    static PRE: std::cell::RefCell<crate::fxhash::HashMap<(String, bool, u32, u32), PreEntry>>;
+}
+
+/// Discards unconsumed expansions when the loader finishes with this crate.
+#[must_use]
+pub struct PreDerivesGuard {
+    paths: Vec<String>,
+    test_cfg: bool,
+}
+
+impl Drop for PreDerivesGuard {
+    fn drop(&mut self) {
+        if self.paths.is_empty() { return; }
+        PRE.with(|m| m.borrow_mut().retain(|(p, test, _, _), _| {
+            *test != self.test_cfg || self.paths.binary_search(p).is_err()
+        }));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_pre_derive_failure(path: &str, test_cfg: bool, item_lo: u32, item_hi: u32, name: &str, msg: &str) -> PreDerivesGuard {
+    let failure = PreFailure { line: 1, col: 1, name: name.into(), msg: msg.into() };
+    PRE.with(|m| m.borrow_mut().insert((path.into(), test_cfg, item_lo, item_hi),
+        PreEntry { result: Ok(None), failures: vec![failure] }));
+    PreDerivesGuard { paths: vec![path.into()], test_cfg }
+}
+
+#[cfg(test)]
+pub(crate) fn has_pre_derive_entries(path: &str) -> bool {
+    PRE.with(|m| m.borrow().keys().any(|(p, _, _, _)| p == path))
+}
 
 /// For an item `toks[lo..hi]` (outer attributes included) whose attributes name a derive Relax
 /// runs: the derives' expansion as tokens. `Ok(None)`: nothing to expand.
@@ -1692,7 +2099,7 @@ pub fn derive_items(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo: u
 
 fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo: usize, hi: usize) -> Result<Option<Expansion>, (u32, String)> {
     let sess = p.session;
-    // MAKEPAD_RUN_DERIVES=0: derives are not expanded at all (baseline for measurements only)
+    // RELAX_DERIVES=0: derives are not expanded at all (baseline for measurements only)
     if crate::preload::derives_off(&p.session.options) {
         return Ok(None);
     }
@@ -1702,9 +2109,10 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
     let item_hi = toks.at(hi.saturating_sub(1)).hi;
     // computed ahead on the worker threads?
     if let Some(c) = p.bctx.as_ref().filter(|_| !crate::macro_reg::declaring()) {
-        if let Some(r) = PRE.with(|m| m.borrow_mut().remove(&(c.path.clone(), item_lo, item_hi))) {
+        if let Some(entry) = PRE.with(|m| m.borrow_mut().remove(&(c.path.clone(), c.cfg.holds("test"), item_lo, item_hi))) {
             crate::macro_reg::add_pre(true);
-            return r;
+            record_derive_failures(&c.path, item_lo, entry.failures);
+            return entry.result;
         }
     }
     // quick check: any attribute containing one of our derive names
@@ -1722,7 +2130,7 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
         for i in alo..ahi {
             if toks.at(i).kind == T::Ident {
                 let w = buf.get(toks.at(i).lo, toks.at(i).hi);
-                if std::str::from_utf8(w).map_or(false, is_derive) {
+                if std::str::from_utf8(w).is_ok_and(|name| is_derive(name) || derive_entry(p, lo, name).is_some()) {
                     any = true;
                     reusable &= crate::macro_reg::reusable_derive(std::str::from_utf8(w).unwrap());
                 }
@@ -1733,10 +2141,19 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
         return Ok(None);
     }
     let _profile = crate::load_profile::span(p.session.runtime.profile, "derive", p.bctx.as_ref().map_or("", |c| c.path.as_str()));
-    let key = if reusable && !crate::macro_reg::declaring() { crate::parse_work::key_tokens(p, "hosted-derive", item_lo, item_hi, lo..hi, item_location(p, item_lo)) } else { None };
+    // the doc comments before the item's first token (an authored item's: expansion text has
+    // its docs as `#[doc]` tokens), which the reuse key covers with the item
+    let (docs_lo, docs) = if item_lo < p.src.len() as u32 {
+        let gap_lo = if lo == 0 { 0 } else { toks.at(lo - 1).hi.min(item_lo) };
+        let span_of = |a: u32, z: u32| p.input_span(a, z).unwrap_or(Span { file: 0, lo: a, hi: z, start: LineColumn { line: 1, column: 1 }, end: LineColumn { line: 1, column: 1 } });
+        leading_docs(&p.src[gap_lo as usize..item_lo as usize], gap_lo, &span_of)
+    } else {
+        (item_lo, Vec::new())
+    };
+    let key = if reusable && !crate::macro_reg::declaring() { crate::parse_work::key_tokens(p, "hosted-derive", docs_lo, item_hi, lo..hi, item_location(p, item_lo)) } else { None };
     let reused = crate::parse_work::get(&key);
-    // MAKEPAD_RUN_REUSE_VERIFY=1: every reused derive expansion is recomputed and must be identical.
-    if reused.is_some() && std::env::var_os("MAKEPAD_RUN_REUSE_VERIFY").is_none() { return Ok(reused); }
+    // RELAX_REUSE_VERIFY=1: every reused derive expansion is recomputed and must be identical.
+    if reused.is_some() && std::env::var_os("RELAX_REUSE_VERIFY").is_none() { return Ok(reused); }
     crate::macro_reg::add_pre(false);
     // an item of expansion text has its tokens (as the source spelled them); an authored item's
     // tokens are the source's own (the parser's are the configured view: `#[cfg_attr]` expanded,
@@ -1751,12 +2168,17 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
         v
     };
     let cfg = p.bctx.as_ref().map(|c| &c.cfg);
-    let r = expand_item(sess, &p.krate, p.bctx.as_ref().map_or("", |c| c.path.as_str()), buf.get(item_lo, item_hi), fresh, item_lo, item_location(p,item_lo), cfg, p.edition, Some(&|lo, hi| p.input_span(lo, hi)));
+    let path = p.bctx.as_ref().map_or("", |c| c.path.as_str());
+    let mut failures = Vec::new();
+    let r = expand_item_with(sess, &p.krate, path, buf.get(item_lo, item_hi), fresh, docs, item_lo,
+        item_location(p, item_lo), cfg, p.edition, Some(&|lo, hi| p.input_span(lo, hi)),
+        Some(&|name| derive_entry(p, lo, name)), &RegHost, &mut failures);
+    record_derive_failures(path, item_lo, failures);
     match r? {
         ItemOut::Done(x) => {
             if let Some(reused) = reused {
                 assert!(reused.text == x.text && format!("{:?}{:?}", reused.toks, reused.origins) == format!("{:?}{:?}", x.toks, x.origins),
-                    "MAKEPAD_RUN_REUSE_VERIFY: reused derive expansion differs at {item_lo}");
+                    "RELAX_REUSE_VERIFY: reused derive expansion differs at {item_lo}");
                 return Ok(Some(reused));
             }
             if !x.text.contains("compile_error") { crate::parse_work::put(key, &x); }
@@ -1770,7 +2192,11 @@ fn derive_items_inner(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], lo:
 /// a registered `#[proc_macro_attribute]` and its entry, excluding a helper attribute of
 /// one of the item's derives (rustc: an attribute in scope as both would be ambiguous; makepad's
 /// derives own many plain names). cfg_attr output is already in attribute order.
-pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr]) -> Option<(usize, crate::macro_reg::Entry)> {
+///
+/// A hint attribute of relax-api is no macro to run: Relax reads it itself. Each one met (with
+/// arguments it takes; others run the macro, which reports them) is added to `hints` by its
+/// index. The caller keeps them on the item (item_hints::mark) when no macro replaces it.
+pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], hints: &mut Vec<(usize, crate::hints::RelaxHints)>) -> Option<(usize, crate::macro_reg::Entry)> {
     let buf = Buf { src: p.src, ext: p.ext.view() };
     let toks = &p.toks;
     let text = |i: usize| std::str::from_utf8(buf.get(toks.at(i).lo, toks.at(i).hi)).unwrap_or("").trim_start_matches("r#").to_string();
@@ -1796,26 +2222,44 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr]) -> O
         // the path: idents joined by `::`
         let mut i = lo;
         let mut last = String::new();
+        let mut path = Vec::new();
         while i < hi {
             match toks.at(i).kind {
-                T::Ident | T::RawIdent | T::KwCrate | T::KwSelfValue | T::KwSuper => last = text(i),
-                T::PathSep => {}
+                T::Ident | T::RawIdent | T::KwCrate | T::KwSelfValue | T::KwSuper => {
+                    last = text(i);
+                    path.push(last.clone());
+                }
+                T::PathSep => { if i == lo { path.push(String::new()); } }
                 _ => break,
             }
             i += 1;
         }
-        // `#[relax(O2)]` / `#[relax(O3)]` / `#[relax(O3, always)]` (makepad-relax): read by Relax
+        // `#[relax(O2)]` / `#[relax(O3)]` / `#[relax(O3, always)]` (relax-attr): read by Relax
         // itself from the item's attributes (relax_level), never expanded; other arguments run
         // the macro, whose compile_error! reports them
         if last == "relax" && (relax_level_toks(&text, toks, i, hi).is_some() || relax_keep_toks(&text, toks, i, hi)) {
             continue;
         }
-        let entry = if i == lo + 1 && matches!(last.as_str(), "test" | "bench" | "test_case") {
-            test_attr_entry(p, lo, &last)
+        let entry = if i != lo + 1 {
+            // Qualified attributes resolve in their actual module. In particular, the
+            // builtin emitted by a test proc macro must not call that macro again.
+            p.macros.as_ref().and_then(|scope| scope.attr_path(&p.krate, &p.cur_module(), &path, &mut Default::default()))
+        } else if crate::builtin_attrs::is_builtin_attr(&last) {
+            // Builtin attributes are not imports from a dependency that happens to
+            // export the same name (a crate's `path` attribute on a module). Only
+            // lexical resolution may select a same-name proc macro here.
+            scoped_proc_macro_entry(p, lo, &last, crate::macro_reg::Kind::Attr)
         } else {
-            crate::macro_reg::attr_entry_for(&p.krate, &last)
+            scoped_proc_macro_entry(p, lo, &last, crate::macro_reg::Kind::Attr)
+                .or_else(|| crate::macro_reg::attr_entry_for(&p.krate, &last))
         };
         if let Some(entry) = entry {
+            if crate::macro_reg::relax_api_entry(&entry) {
+                if let Some(hint) = crate::item_hints::read_attr(&entry.fname, &text, toks, i, hi) {
+                    hints.push((k, hint));
+                    continue;
+                }
+            }
             cand = Some((k, last, entry));
         }
     }
@@ -1829,9 +2273,20 @@ pub fn attr_macro_at(p: &crate::parser::Parser, attrs: &[crate::ast::Attr]) -> O
 /// compiler/rustc_resolve/src/ident.rs `visit_scopes` / `hygienic_lexical_parent`:
 /// module/block imports, then macro_use, then the std prelude. library/core/src/macros/mod.rs
 /// defines test, bench and test_case as builtins; library/core/src/prelude/v1.rs exports them.
-fn test_attr_entry(p: &crate::parser::Parser, mut at: usize, name: &str) -> Option<crate::macro_reg::Entry> {
+fn scoped_proc_macro_entry(p: &crate::parser::Parser, at: usize, name: &str, kind: crate::macro_reg::Kind) -> Option<crate::macro_reg::Entry> {
     if crate::macro_reg::in_world() { return None; }
     let scope = p.macros.as_ref()?;
+    let module = p.cur_module();
+    if p.may_import(name, &module, kind) {
+        for uses in scoped_imports(p, at)? {
+            if let Some(entry) = scope.proc_macro_import(&p.krate, &module, &uses, name, kind) { return entry; }
+        }
+    }
+    scope.proc_macro_use(&p.krate, name, kind)
+}
+
+/// Imports visible at a token, ordered from the innermost item scope outward.
+pub(crate) fn scoped_imports(p: &crate::parser::Parser, mut at: usize) -> Option<Vec<Vec<crate::macros::UseItem>>> {
     let module = p.cur_module();
     // The prescan's CrateMods flattens block imports into modules. Scan the enclosing
     // ranges instead, including later uses (Reference names/scopes.md: item scopes),
@@ -1868,6 +2323,7 @@ fn test_attr_entry(p: &crate::parser::Parser, mut at: usize, name: &str) -> Opti
         at = call_at;
     }
     let view = crate::parser::lazy_bodies::TokView::new(p.src, &p.toks, &p.ext);
+    let mut imports = Vec::new();
     for (start, end) in ranges {
         let mut uses = Vec::new();
         let mut i = start;
@@ -1882,7 +2338,7 @@ fn test_attr_entry(p: &crate::parser::Parser, mut at: usize, name: &str) -> Opti
                     if active {
                         let toks = p.toks.range(i + 1, stop);
                         let text = |k: usize| String::from_utf8_lossy(p.tok_text(toks[k])).trim_start_matches("r#").to_string();
-                        crate::preload::use_tree(&text, &toks, 0, toks.len(), &[], &module, false, &mut uses);
+                        crate::preload::use_tree(&text, &toks, 0, toks.len(), &[], &module, &crate::macros::UseVis::Private, &mut uses);
                     }
                     i = stop + 1;
                 }
@@ -1890,9 +2346,9 @@ fn test_attr_entry(p: &crate::parser::Parser, mut at: usize, name: &str) -> Opti
                 _ => i += 1,
             }
         }
-        if let Some(entry) = scope.attr_import(&p.krate, &module, &uses, name) { return entry; }
+        imports.push(uses);
     }
-    scope.attr_macro_use(&p.krate, name)
+    Some(imports)
 }
 
 /// Optimisation level of a `relax(..)` attribute's arguments at tokens [i, hi) (i at the `(`):
@@ -1924,7 +2380,7 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
     let buf = Buf { src: p.src, ext: p.ext.view() };
     let toks = &p.toks;
     let (alo, ahi) = (attrs[k].toks.lo as usize, attrs[k].toks.hi as usize);
-    let item_lo = toks.at(lo).lo;
+    let item_lo = item_lo_with_docs(p, lo);
     let item_hi = toks.at(hi.saturating_sub(1)).hi;
     let path = p.bctx.as_ref().map_or("", |c| c.path.as_str());
     // the attribute's name and arguments
@@ -1947,8 +2403,8 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
         crate::parse_work::key_tokens(p, &format!("hosted-attr-{}-{}", entry.unit, entry.fname), item_lo, item_hi, lo..hi, item_location(p, item_lo))
     } else { None };
     let reused = crate::parse_work::get(&key);
-    // MAKEPAD_RUN_REUSE_VERIFY=1: every reused expansion is recomputed and must be identical.
-    if reused.is_some() && std::env::var_os("MAKEPAD_RUN_REUSE_VERIFY").is_none() { return Ok(reused.unwrap()); }
+    // RELAX_REUSE_VERIFY=1: every reused expansion is recomputed and must be identical.
+    if reused.is_some() && std::env::var_os("RELAX_REUSE_VERIFY").is_none() { return Ok(reused.unwrap()); }
     let span_of = |a: u32, z: u32| p.input_span(a, z).unwrap_or(Span { file: 0, lo: a, hi: z, start: LineColumn { line: 1, column: 1 }, end: LineColumn { line: 1, column: 1 } });
     let stream = |text: &[u8], offset: u32| -> Result<TokenStream, (u32, String)> {
         let mut t = Vec::new();
@@ -1966,7 +2422,7 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
     // Doc comments are attributes too, but are absent from the parser's Attr list.
     let prefix = buf.get(item_lo, body_lo);
     let mut leading = Vec::new();
-    let opts = crate::lexer::LexOptions { edition: p.edition, mode: crate::lexer::Mode::Rust, trivia: true };
+    let opts = crate::lexer::LexOptions { edition: p.edition, trivia: true };
     crate::lexer::lex_with(prefix, &opts, &mut leading).map_err(|_| (item_lo, format!("#[{}] input does not lex", name)))?;
     let mut docs = Vec::new();
     let mut depth = 0;
@@ -1990,6 +2446,12 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
             trees.extend(docs.next().unwrap().1.trees);
         }
         if j == k { continue; }
+        // A `#[cfg]` of the item, before or after this attribute, held (the item is expanded) and
+        // is gone from what the macro sees: rustc_expand expand.rs take_first_attr takes cfg
+        // attributes before any macro attribute, and expand_cfg_true leaves a `cfg_trace` in its
+        // place whose tokens are empty ("unobservable to token-based proc macros"). An item whose
+        // tokens were configured first (demand.rs active_tokens) has no such attribute either.
+        if toks.at(a.toks.lo as usize).kind == T::Ident && buf.get(start, toks.at(a.toks.lo as usize).hi) == b"cfg" { continue; }
         let end = toks.at(a.toks.hi as usize - 1).hi;
         let span = span_of(start, end);
         let mut hash = Punct::new('#', Spacing::Alone);
@@ -2003,17 +2465,18 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
     trees.extend(stream(buf.get(body_lo, item_hi), body_lo)?.trees);
     let item_ts = TokenStream { trees };
     let call = span_of(item_lo, item_hi);
-    let mut out = Expansion { text: String::from(" "), toks: Vec::new(), origins: Vec::new() };
+    let mut out = Expansion { text: String::from(" "), toks: Vec::new(), origins: Vec::new(), editions: Vec::new() };
     match crate::macro_reg::run_attr(p.session, &p.krate, entry, &attr_ts, &item_ts, call) {
         Ok(ts) => {
             emit_tokens(&ts.trees, p.edition, &mut out, &mut Vec::new()).map_err(|m| (item_lo, m))?;
+            mark_made(&mut out, 0, call, crate::macro_reg::entry_edition(entry));
             if trace_on("expand:attr") {
                 eprintln!("expand #[{}] @{} => {}", name, path, out.text);
             }
             out.text.push('\n');
             if let Some(reused) = reused {
                 assert!(reused.text == out.text && format!("{:?}{:?}", reused.toks, reused.origins) == format!("{:?}{:?}", out.toks, out.origins),
-                    "MAKEPAD_RUN_REUSE_VERIFY: reused #[{}] expansion differs at {item_lo}", name);
+                    "RELAX_REUSE_VERIFY: reused #[{}] expansion differs at {item_lo}", name);
             }
             crate::parse_work::put(key, &out);
             return Ok(out);
@@ -2032,18 +2495,23 @@ pub fn expand_attr_macro(p: &crate::parser::Parser, attrs: &[crate::ast::Attr], 
 /// Expands the derives of a crate's files ahead of parsing, in parallel (the parser takes
 /// the results by item position; anything missed is expanded when parsed). `files`: (path,
 /// source, tokens) as the macro prescan lexed them.
-pub fn pre_expand_derives(krate: &str, files: &[(&str, &[u8], &[Tok])], cfg: &CfgSet, edition: u16) {
+pub fn pre_expand_derives(krate: &str, files: &[(&str, &[u8], &[Tok])], cfg: &CfgSet, edition: u16) -> PreDerivesGuard {
+    pre_expand_derives_with(krate, files, cfg, edition, &RegHost)
+}
+
+fn pre_expand_derives_with(krate: &str, files: &[(&str, &[u8], &[Tok])], cfg: &CfgSet, edition: u16, host: &impl DeriveHost) -> PreDerivesGuard {
     let sess = &cfg.session;
-    if !cfg.session.options.derives || !cfg.session.options.pre_derives {
-        return;
+    let mut guard = PreDerivesGuard { paths: Vec::new(), test_cfg: cfg.holds("test") };
+    if !cfg.session.options.derives || !cfg.session.options.pre_derives || crate::macro_reg::in_world() {
+        return guard;
     }
     // sites: (file, item lo, item hi)
     let mut sites: Vec<(usize, u32, u32)> = Vec::new();
     for (fi, (_, src, toks)) in files.iter().enumerate() {
-        derive_sites(src, toks, |lo, hi| sites.push((fi, lo, hi)));
+        derive_sites_with(src, toks, host, |lo, hi| sites.push((fi, lo, hi)));
     }
     if sites.is_empty() {
-        return;
+        return guard;
     }
     // line starts of the files with sites, once (each site's line/column)
     let mut lines: Vec<Vec<u32>> = vec![Vec::new(); files.len()];
@@ -2055,46 +2523,73 @@ pub fn pre_expand_derives(krate: &str, files: &[(&str, &[u8], &[Tok])], cfg: &Cf
     let t_wall = std::time::Instant::now();
     let jobs = crate::preload::jobs();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Vec<(usize, Result<ItemOut, (u32, String)>)>> = crate::pool::scope(|sc| {
-        let mut hs = Vec::new();
-        for _ in 0..jobs.min(sites.len()) {
-            hs.push(sc.spawn(|| {
-                let mut out = Vec::new();
-                loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k >= sites.len() {
-                        break;
-                    }
-                    let (fi, lo, hi) = sites[k];
-                    let src = files[fi].1;
-                    out.push((k, expand_item(sess, krate, files[fi].0, &src[lo as usize..hi as usize], site_tokens(files[fi].2, lo, hi), lo, crate::lexer::line_col_at(&lines[fi], src.len(), lo), Some(cfg), edition, None)));
-                }
-                out
-            }));
-        }
-        let mut all = Vec::new();
-        for h in hs {
-            if let Ok(v) = h.join() {
-                all.push(v);
+    let expand_sites = || {
+        let mut out = Vec::new();
+        loop {
+            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k >= sites.len() {
+                break;
             }
+            let (fi, lo, hi) = sites[k];
+            let src = files[fi].1;
+            let before = files[fi].2.partition_point(|t| t.lo < lo);
+            let gap_lo = if before == 0 { 0 } else { files[fi].2[before - 1].hi.min(lo) };
+            let span_of = |a: u32, z: u32| Span { file: 0, lo: a, hi: z, start: LineColumn { line: 1, column: 1 }, end: LineColumn { line: 1, column: 1 } };
+            let (_, docs) = leading_docs(&src[gap_lo as usize..lo as usize], gap_lo, &span_of);
+            let mut failures = Vec::new();
+            let result = expand_item_with(sess, krate, files[fi].0, &src[lo as usize..hi as usize],
+                site_tokens(files[fi].2, lo, hi), docs, lo, crate::lexer::line_col_at(&lines[fi], src.len(), lo),
+                Some(cfg), edition, None, None, host, &mut failures);
+            out.push((k, result, failures));
         }
-        all
-    });
+        out
+    };
+    // One job runs on this thread: a single-thread load (`preload::SINGLE`) is the owner's while
+    // the program runs, where an expansion's host request runs in place; on a pool thread that
+    // request would wait for the owner, which waits here for that thread (a live edit's macro
+    // world build hung in this join).
+    let results = if jobs <= 1 {
+        vec![expand_sites()]
+    } else {
+        crate::pool::scope(|sc| {
+            let mut hs = Vec::new();
+            for _ in 0..jobs.min(sites.len()) {
+                hs.push(sc.spawn(&expand_sites));
+            }
+            let mut all = Vec::new();
+            for h in hs {
+                if let Ok(v) = h.join() {
+                    all.push(v);
+                }
+            }
+            all
+        })
+    };
     PRE.with(|m| {
         let mut m = m.borrow_mut();
+        let mut inserted = vec![false; files.len()];
         for v in results {
-            for (k, r) in v {
+            for (k, r, failures) in v {
                 let (fi, lo, hi) = sites[k];
                 let r = match r {
                     Ok(ItemOut::Done(x)) => Ok(Some(x)),
                     Ok(ItemOut::Nothing) => Ok(None),
+                    Ok(ItemOut::Deferred) => continue,
                     Err(e) => Err(e),
                 };
-                m.insert((files[fi].0.to_string(), lo, hi), r);
+                let path = files[fi].0;
+                m.insert((path.to_owned(), guard.test_cfg, lo, hi), PreEntry { result: r, failures });
+                if !inserted[fi] {
+                    inserted[fi] = true;
+                    guard.paths.push(path.to_owned());
+                }
             }
         }
     });
+    guard.paths.sort_unstable();
+    guard.paths.dedup();
     crate::macro_reg::add_pre_wall(t_wall.elapsed().as_nanos() as u64);
+    guard
 }
 
 /// The prescan's tokens of the byte range `lo..hi`, relative to `lo`, with a closing Eof.
@@ -2106,85 +2601,154 @@ fn site_tokens(toks: &[Tok], lo: u32, hi: u32) -> Vec<Tok> {
     v
 }
 
-/// Items carrying a `derive(..)` attribute that names a derive Relax runs (is_derive): `f(item lo, item hi)`
-/// with the byte range the parser hands to `derive_items` (first outer attribute through the
-/// item's last token). Items whose extent the scan cannot be sure of are skipped.
-fn derive_sites(src: &[u8], toks: &[Tok], mut f: impl FnMut(u32, u32)) {
+fn is_open_delim(kind: T) -> bool {
+    matches!(kind, T::OpenParen | T::OpenBracket | T::OpenBrace)
+}
+
+/// Collect derive names and possible attribute macros from one outer attribute.
+fn prescan_derive_attr<'a>(
+    src: &'a [u8], attr: &[Tok], host: &impl DeriveHost,
+    derives: &mut Vec<String>, attr_macros: &mut Vec<&'a str>,
+) -> bool {
+    let word = |t: Tok| {
+        std::str::from_utf8(&src[t.lo as usize..t.hi as usize]).unwrap_or("").trim_start_matches("r#")
+    };
+    let Some(first) = attr.first() else { return false };
+    let name = word(*first);
+    let derive = name == "derive" && attr.get(1).map_or(true, |t| t.kind == T::OpenParen);
+    if derive || name == "cfg_attr" {
+        let mut has = false;
+        for (i, t) in attr.iter().enumerate().skip(1) {
+            if !matches!(t.kind, T::Ident | T::RawIdent) { continue; }
+            let w = word(*t);
+            let registered = host.is_derive(w);
+            has |= registered;
+            if derive || registered { derives.push(w.to_owned()); }
+            if !derive && !matches!(w, "derive" | "cfg" | "cfg_attr")
+                && (attr[i - 1].kind == T::PathSep || !crate::builtin_attrs::is_builtin_attr(w))
+                && host.has_attr(w) {
+                attr_macros.push(w);
+            }
+        }
+        return has;
+    }
+    let mut last = "";
+    let mut qualified = false;
+    for t in attr {
+        match t.kind {
+            T::PathSep => qualified = true,
+            T::Ident | T::RawIdent | T::KwCrate | T::KwSelfValue | T::KwSuper => last = word(*t),
+            _ => break,
+        }
+    }
+    if !last.is_empty() && (qualified || !crate::builtin_attrs::is_builtin_attr(last)) && host.has_attr(last) {
+        attr_macros.push(last);
+    }
+    false
+}
+
+/// Exclusive end of an item. Jump over nested delimiters so only header-level angles
+/// count and a const argument's brace is never mistaken for the body.
+fn prescan_item_end(toks: &[Tok], mut at: usize, attr_macro: bool) -> Option<usize> {
+    let mut angles = 0usize;
+    let mut in_where = false;
+    while at < toks.len() {
+        match toks[at].kind {
+            T::OpenBrace if angles == 0 => return Some(match_close(toks, at)? + 1),
+            T::OpenParen | T::OpenBracket | T::OpenBrace => at = match_close(toks, at)?,
+            T::Lt => angles += 1,
+            T::Shl => angles += 2,
+            T::Gt => angles = angles.checked_sub(1)?,
+            T::Shr => angles = angles.checked_sub(2)?,
+            T::KwWhere if angles == 0 => in_where = true,
+            T::Semi if angles == 0 => return Some(at + 1),
+            T::Comma if attr_macro && angles == 0 && !in_where => return Some(at),
+            T::CloseParen | T::CloseBracket | T::CloseBrace => return attr_macro.then_some(at),
+            T::Eof => return None,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Items carrying a hosted derive, from the first outer attribute through the last item
+/// token. The parser expands any item the raw scan leaves out.
+fn derive_sites_with(src: &[u8], toks: &[Tok], host: &impl DeriveHost, mut f: impl FnMut(u32, u32)) {
     let text = |i: usize| &src[toks[i].lo as usize..toks[i].hi as usize];
-    let n = toks.len();
+    let kind = |i: usize| toks.get(i).map_or(T::Eof, |t| t.kind);
     let mut i = 0;
-    while i < n {
-        // an outer attribute run: `#[..]` `#[..]` .. then the item
-        if toks[i].kind == T::Pound && i + 1 < n && toks[i + 1].kind == T::OpenBracket && (i == 0 || toks[i - 1].kind != T::Pound) {
-            let start = i;
-            let mut j = i;
-            let mut has = false;
-            while j + 1 < n && toks[j].kind == T::Pound && toks[j + 1].kind == T::OpenBracket {
-                let close = match match_close(toks, j + 1) {
-                    Some(c) => c,
-                    None => return,
-                };
-                let first = text(j + 2);
-                if first == b"derive" || first == b"cfg_attr" {
-                    for k in j + 2..close {
-                        if toks[k].kind == T::Ident {
-                            let w = text(k);
-                            if std::str::from_utf8(w).map_or(false, is_derive) {
-                                has = true;
-                            }
-                        }
-                    }
-                }
-                j = close + 1;
+    while i < toks.len() {
+        // Macro inputs and definitions are opaque, including both groups of `macro m(..) {..}`.
+        let macro_def = kind(i) == T::Ident && text(i) == b"macro" && matches!(kind(i + 1), T::Ident | T::RawIdent);
+        let group = if kind(i) == T::Pound && kind(i + 1) == T::Not && kind(i + 2) == T::OpenBracket {
+            Some(i + 2)
+        } else if kind(i) == T::Ident && text(i) == b"macro_rules" && kind(i + 1) == T::Not
+            && kind(i + 2).is_ident_like() && is_open_delim(kind(i + 3)) {
+            Some(i + 3)
+        } else if macro_def && matches!(kind(i + 2), T::OpenBrace | T::OpenParen) {
+            Some(i + 2)
+        } else if matches!(kind(i), T::Ident | T::RawIdent) && kind(i + 1) == T::Not && is_open_delim(kind(i + 2)) {
+            Some(i + 2)
+        } else { None };
+        if let Some(open) = group {
+            let Some(close) = match_close(toks, open) else { return };
+            i = close + 1;
+            if macro_def && kind(open) == T::OpenParen && kind(i) == T::OpenBrace {
+                let Some(close) = match_close(toks, i) else { return };
+                i = close + 1;
             }
-            if has {
-                // item: vis? (struct|enum|union) .. ending at a depth-0 `;` or the close of a
-                // depth-0 `{ }`
-                let mut k = j;
-                if k < n && toks[k].kind == T::KwPub {
-                    k += 1;
-                    if k < n && toks[k].kind == T::OpenParen {
-                        k = match match_close(toks, k) {
-                            Some(c) => c + 1,
-                            None => return,
-                        };
-                    }
-                }
-                let is_adt = k < n && (matches!(toks[k].kind, T::KwStruct | T::KwEnum) || (toks[k].kind == T::Ident && text(k) == b"union"));
-                if is_adt {
-                    let mut depth = 0i32;
-                    let mut m = k;
-                    let mut end = None;
-                    while m < n {
-                        match toks[m].kind {
-                            T::OpenParen | T::OpenBracket => depth += 1,
-                            T::CloseParen | T::CloseBracket => depth -= 1,
-                            T::OpenBrace if depth == 0 => {
-                                end = match_close(toks, m);
-                                break;
-                            }
-                            T::OpenBrace => depth += 1,
-                            T::CloseBrace => depth -= 1,
-                            T::Semi if depth == 0 => {
-                                end = Some(m);
-                                break;
-                            }
-                            T::Eof => break,
-                            _ => {}
-                        }
-                        m += 1;
-                    }
-                    if let Some(e) = end {
-                        f(toks[start].lo, toks[e].hi);
-                        i = e + 1;
-                        continue;
-                    }
-                }
-            }
-            i = j.max(i + 1);
             continue;
         }
-        i += 1;
+
+        if kind(i) != T::Pound || kind(i + 1) != T::OpenBracket || (i > 0 && kind(i - 1) == T::Pound) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut has_derive = false;
+        let mut derives = Vec::new();
+        let mut attr_macros = Vec::new();
+        while kind(i) == T::Pound && kind(i + 1) == T::OpenBracket {
+            let Some(close) = match_close(toks, i + 1) else { return };
+            has_derive |= prescan_derive_attr(src, &toks[i + 2..close], host, &mut derives, &mut attr_macros);
+            i = close + 1;
+        }
+        let attr_macro = attr_macros.iter().any(|a| !host.is_derive_helper(a, &derives));
+        if !has_derive && !attr_macro { continue; }
+
+        let mut k = i;
+        if kind(k) == T::KwPub {
+            k += 1;
+            if kind(k) == T::OpenParen {
+                let Some(close) = match_close(toks, k) else { return };
+                k = close + 1;
+            }
+        }
+        if attr_macro {
+            // A registered attribute can replace the entire item, including local items inside it.
+            loop {
+                match kind(k) {
+                    T::KwAsync | T::KwConst | T::KwUnsafe => k += 1,
+                    T::KwExtern => {
+                        k += 1;
+                        if matches!(kind(k), T::Str | T::RawStr) { k += 1; }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let adt = matches!(kind(k), T::KwStruct | T::KwEnum) || (kind(k) == T::Ident && text(k) == b"union");
+        if attr_macro && (adt || matches!(kind(k), T::KwMod | T::KwFn | T::KwImpl | T::KwTrait)) {
+            let Some(end) = prescan_item_end(toks, k + 1, true) else { return };
+            i = end;
+        } else if !attr_macro && adt && matches!(kind(k + 1), T::Ident | T::RawIdent) {
+            let Some(end) = prescan_item_end(toks, k + 2, false) else { return };
+            if !toks[start..end].iter().any(|t| matches!(t.kind, T::Dollar | T::RawBody | T::Interp)) {
+                f(toks[start].lo, toks[end - 1].hi);
+            }
+            i = end;
+        }
     }
 }
 
@@ -2208,7 +2772,21 @@ fn match_close(toks: &[Tok], open: usize) -> Option<usize> {
 
 /// A derive Relax can run (through the JIT host).
 fn is_derive(name: &str) -> bool {
-    crate::macro_reg::has_derive(name)
+    crate::macro_reg::has_derive(name.rsplit("::").next().unwrap_or(name))
+}
+
+fn scoped_derive(name: &str) -> bool {
+    name.contains("::") || crate::parser::derive::EXPANDED.contains(&name) || crate::macro_reg::has_derive_collision(name) || !is_derive(name)
+}
+
+/// rustc_resolve resolves compiler and hosted derives in the same macro namespace.
+/// A dependency exporting `Debug` does not put that macro in the caller's scope.
+pub(crate) fn derive_entry(p: &crate::parser::Parser, at: usize, name: &str) -> Option<crate::macro_reg::Entry> {
+    if crate::macro_reg::in_world() { return None; }
+    let path: Vec<String> = name.split("::").map(str::to_owned).collect();
+    if path.len() > 1 {
+        p.macros.as_ref()?.proc_macro_path(&p.krate, &p.cur_module(), &path, crate::macro_reg::Kind::Derive, &mut Default::default())
+    } else { scoped_proc_macro_entry(p, at, name, crate::macro_reg::Kind::Derive) }
 }
 
 /// Do the item's own leading `#[cfg(..)]` attributes hold?
@@ -2231,8 +2809,8 @@ fn item_cfg_on(trees: &[TokenTree], cfg: Option<&CfgSet>) -> bool {
     true
 }
 
-/// rustc's derive input: `cfg_attr` expanded, `#[cfg]`-false fields/variants removed (cfg_eval),
-/// the `#[derive]` attributes taken off. Returns the native derive names in order and the item.
+/// rustc's derive input: `cfg_attr` expanded, `#[cfg]`-false generics/fields/variants removed (cfg_eval),
+/// the `#[derive]` attributes taken off. Returns all derive paths in order and the item.
 fn prepare_derive_input(input: TokenStream, cfg: Option<&CfgSet>) -> (Vec<String>, TokenStream) {
     let mut names = Vec::new();
     let trees = expand_cfg_attrs(input.trees, cfg);
@@ -2246,23 +2824,20 @@ fn prepare_derive_input(input: TokenStream, cfg: Option<&CfgSet>) -> (Vec<String
                 if let Some(TokenTree::Ident(id)) = inner.first() {
                     if id.to_string() == "derive" {
                         if let Some(TokenTree::Group(args)) = inner.get(1) {
-                            // last path segment of each derive
-                            let mut last = String::new();
+                            // Keep qualification until macro-namespace resolution.
+                            let mut path = String::new();
                             for t in &args.stream().trees {
                                 match t {
-                                    TokenTree::Ident(x) => last = x.to_string(),
+                                    TokenTree::Ident(x) => path.push_str(&x.to_string()),
+                                    TokenTree::Punct(p) if p.as_char() == ':' => path.push(':'),
                                     TokenTree::Punct(p) if p.as_char() == ',' => {
-                                        if is_derive(&last) {
-                                            names.push(std::mem::take(&mut last));
-                                        }
-                                        last.clear();
+                                        if !path.is_empty() { names.push(std::mem::take(&mut path)); }
+                                        path.clear();
                                     }
                                     _ => {}
                                 }
                             }
-                            if is_derive(&last) {
-                                names.push(last);
-                            }
+                            if !path.is_empty() { names.push(path); }
                         }
                         i += 2;
                         continue;
@@ -2273,8 +2848,8 @@ fn prepare_derive_input(input: TokenStream, cfg: Option<&CfgSet>) -> (Vec<String
         out.push(trees[i].clone());
         i += 1;
     }
-    // cfg-strip fields / variants: the item's body groups
-    let out = strip_body(out, cfg);
+    // cfg-strip generic parameters, then fields / variants in the item's body groups
+    let out = strip_body(strip_generics(out, cfg), cfg);
     (names, TokenStream { trees: out })
 }
 
@@ -2362,6 +2937,38 @@ pub fn cfg_holds(pred: &[TokenTree], cfg: Option<&CfgSet>) -> bool {
         }
         _ => false,
     }
+}
+
+/// Generic parameters use the same cfg filtering and comma splitting as fields.
+fn strip_generics(mut trees: Vec<TokenTree>, cfg: Option<&CfgSet>) -> Vec<TokenTree> {
+    let Some(kw) = trees.iter().position(|t| matches!(t, TokenTree::Ident(i) if matches!(i.to_string().as_str(), "struct" | "enum" | "union"))) else {
+        return trees;
+    };
+    // The item name is followed immediately by its optional `<..>` list.
+    let start = kw + 2;
+    if !matches!(trees.get(start), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+        return trees;
+    }
+    let mut angle = 1i32;
+    for i in start + 1..trees.len() {
+        if let TokenTree::Punct(p) = &trees[i] {
+            match p.as_char() {
+                '<' => angle += 1,
+                '>' => {
+                    // `->` in a bound or default type is not a closing angle.
+                    let arrow = matches!(&trees[i - 1], TokenTree::Punct(q) if q.as_char() == '-' && q.spacing() == Spacing::Joint);
+                    if !arrow { angle -= 1; }
+                }
+                _ => {}
+            }
+        }
+        if angle == 0 {
+            let params = strip_elems(trees[start + 1..i].to_vec(), cfg, false);
+            trees.splice(start + 1..i, params);
+            break;
+        }
+    }
+    trees
 }
 
 /// Removes `#[cfg(false)]` elements from the item's body: struct fields, tuple fields, enum
@@ -2548,6 +3155,8 @@ fn prescan_rules(tb: &[u8], krate: &str, cfg: &CfgSet) -> Vec<crate::macros::Mac
             let mt: Vec<crate::macros::MTok> =
                 t2[open + 1..close.min(t2.len())].iter().map(|t| crate::macros::MTok { kind: t.kind, text: String::from_utf8_lossy(&tb[t.lo as usize..t.hi as usize]).into_owned(), pos: u32::MAX }).collect();
             if let Ok(mut def) = crate::macros::parse_def(&mname, krate, 2021, &mt) {
+                // (a proc macro's output: its spans are the call site's, so is the edition)
+                def.edition = 0;
                 def.exported = exported.is_some();
                 if exported.is_some_and(|a| (a.toks.lo..a.toks.hi).any(|k| tx(k as usize) == b"local_inner_macros")) {
                     crate::macros::local_inner_macros(&mut def);
@@ -2562,6 +3171,155 @@ fn prescan_rules(tb: &[u8], krate: &str, cfg: &CfgSet) -> Vec<crate::macros::Mac
 }
 
 #[cfg(test)]
+mod pre_derive_tests {
+    use super::*;
+    use crate::macro_reg::{Entry, Kind};
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+
+    struct FakeHost {
+        derives: &'static [&'static str],
+        attrs: &'static [&'static str],
+        helpers: &'static [(&'static str, &'static str)],
+        error: &'static str,
+        calls: AtomicUsize,
+    }
+
+    impl FakeHost {
+        fn new(error: &'static str) -> Self {
+            Self {
+                derives: &["Widget", "Script"], attrs: &["rewrite", "live"],
+                helpers: &[("Widget", "live")], error, calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl DeriveHost for FakeHost {
+        fn is_derive(&self, name: &str) -> bool { self.derives.contains(&name) }
+        fn has_attr(&self, name: &str) -> bool { self.attrs.contains(&name) }
+        fn is_derive_helper(&self, name: &str, derives: &[String]) -> bool {
+            self.helpers.iter().any(|&(d, a)| a == name && derives.iter().any(|s| s == d))
+        }
+        fn scoped_derive(&self, name: &str) -> bool { name.contains("::") || !self.is_derive(name) }
+        fn derive_entry(&self, _krate: &str, name: &str) -> Option<Entry> {
+            self.is_derive(name).then(|| Entry { unit: 0, fname: name.into(), kind: Kind::Derive })
+        }
+        fn run_derive_entry(&self, _sess: &Arc<crate::Session>, _krate: &str, _name: &str,
+            _entry: &Entry, _item: &TokenStream, _call: Span) -> Result<TokenStream, String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Err(self.error.into())
+        }
+        fn entry_edition(&self, _entry: &Entry) -> u16 { 2021 }
+    }
+
+    struct TestFile(&'static str);
+
+    impl TestFile {
+        fn failures(&self) -> Vec<String> {
+            let prefix = format!("{}:", self.0);
+            crate::macro_reg::derive_failures().into_iter().filter(|m| m.starts_with(&prefix)).collect()
+        }
+        fn cached_starts(&self) -> Vec<u32> {
+            PRE.with(|m| m.borrow().keys().filter(|(p, _, _, _)| p == self.0).map(|k| k.2).collect())
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            crate::macro_reg::clear_derive_failures(&[self.0.to_owned()]);
+            PRE.with(|m| m.borrow_mut().retain(|(p, _, _, _), _| p != self.0));
+        }
+    }
+
+    fn lex(src: &str) -> Vec<Tok> {
+        let mut toks = Vec::new();
+        crate::lexer::lex(src.as_bytes(), 2021, &mut toks).map_err(|e| e.msg).unwrap();
+        toks
+    }
+
+    #[test]
+    fn derive_sites_skips_macros_attrs_and_templates() {
+        let file = TestFile("pre_derive_sites.rs");
+        let src = r#"
+            #[macro_export] macro_rules! call_view {
+                ($name:ident $(, $scoped:ident)?) => {
+                    #[derive(Script, ScriptHook, Widget)] pub struct $name {
+                        #[source] source: ScriptObjectRef, $(#[rust] $scoped: Option<u8>,)?
+                    }
+                };
+            }
+            macro_rules! p ( () => { #[derive(Widget)] pub struct P; }; );
+            macro_rules! b [ () => { #[derive(Widget)] pub struct B; }; ];
+            macro m($x:ident) { #[derive(Widget)] pub struct $x; }
+            macro m2 { () => { #[derive(Widget)] pub struct M2; }; }
+            cfg_if::cfg_if! { if #[cfg(unix)] { #[derive(Widget)] pub struct Cfg; } }
+            m!(#[derive(Widget)] pub struct InParen;);
+            m![#[derive(Widget)] pub struct InBrack;];
+            #[outer(#[derive(Widget)] pub struct InOuter;)] fn a() {}
+            #![inner(#[derive(Widget)] pub struct InInner;)]
+            #[rewrite] #[derive(Widget)] pub struct Rewritten;
+            #[cfg_attr(all(), rewrite)] #[derive(Widget)] pub struct CfgRewritten;
+            #[rewrite] mod m { #[derive(Widget)] pub struct InAttrMod; }
+            #[path::rewrite] #[derive(Widget)] pub struct Qualified;
+            #[derive(Widget)] pub struct $Bad;
+            #[derive(Widget)] pub struct BadField { $x: u32 }
+            #[derive(Widget)] #[live] pub(crate) struct VoiceRing { x: u32 }
+            #[cfg_attr(all(), derive(Widget))] pub enum E { A }
+            #[derive(Widget)] pub union U { a: u8 }
+            #[derive(Widget)] pub struct Gen<const N: usize = { 1 }> { a: [u8; N] }
+            #[derive(Widget)] pub struct Tup<T>(T) where T: Tr<{ 1 }>;
+            fn f() { if !(true) { #[derive(Widget)] struct Local; } }
+            impl Tr for ! { fn g() { #[derive(Widget)] struct NeverLocal; } }
+        "#;
+        let mut sites = Vec::new();
+        derive_sites_with(src.as_bytes(), &lex(src), &FakeHost::new("boom"), |lo, hi| {
+            sites.push(&src[lo as usize..hi as usize]);
+        });
+        assert_eq!(sites, [
+            "#[derive(Widget)] #[live] pub(crate) struct VoiceRing { x: u32 }",
+            "#[cfg_attr(all(), derive(Widget))] pub enum E { A }",
+            "#[derive(Widget)] pub union U { a: u8 }",
+            "#[derive(Widget)] pub struct Gen<const N: usize = { 1 }> { a: [u8; N] }",
+            "#[derive(Widget)] pub struct Tup<T>(T) where T: Tr<{ 1 }>;",
+            "#[derive(Widget)] struct Local;",
+            "#[derive(Widget)] struct NeverLocal;",
+        ], "derive sites in {}", file.0);
+    }
+
+    #[test]
+    fn pre_expand_derives_skips_macro_rules_template_without_failure() {
+        let file = TestFile("pre_derive_template.rs");
+        let src = "macro_rules! call_view { ($name:ident) => { #[derive(Widget)] pub struct $name {} }; }";
+        let cfg = CfgSet::host(&Arc::new(crate::Session::default()), &[]);
+        let host = FakeHost::new("Expected any ident");
+        let _guard = pre_expand_derives_with("test", &[(file.0, src.as_bytes(), &lex(src))], &cfg, 2021, &host);
+        assert_eq!(host.calls.load(Ordering::Relaxed), 0, "the template reached the derive host");
+        assert!(file.cached_starts().is_empty(), "the template has a prescan entry");
+        assert!(file.failures().is_empty(), "the template published a failure");
+    }
+
+    #[test]
+    fn pre_expand_derives_defers_failures_until_parser_consumes_entry() {
+        let file = TestFile("pre_derive_consumed.rs");
+        let src = "#[cfg(any())] mod disabled { #[derive(Widget)] pub struct Disabled { x: u32 } }\n#[derive(Widget)] pub struct Live { x: u32 }\n";
+        let sess = Arc::new(crate::Session::default());
+        let cfg = CfgSet::host(&sess, &[]);
+        let host = FakeHost::new("boom");
+        let toks = lex(src);
+        let guard = pre_expand_derives_with("test", &[(file.0, src.as_bytes(), &toks)], &cfg, 2021, &host);
+        assert_eq!(host.calls.load(Ordering::Relaxed), 2, "both item expansions must reach the host");
+        assert_eq!(file.failures().len(), 0, "prescan published a failure before parsing");
+        let scope = crate::macros::MacroScope::new(Arc::new(crate::macros::MacroTable::default()));
+        let ctx = std::rc::Rc::new(FileCtx::new("test", file.0, "test", &cfg));
+        crate::parser::parse_owned_ctx(&sess, src.as_bytes().to_vec(), Some(toks), 2021, Some(scope), "test", Some(ctx), false).unwrap();
+        assert_eq!(file.failures(), [format!("{}: derive(Widget) failed: boom", file.0)]);
+        let disabled = src.find("#[derive(Widget)] pub struct Disabled").unwrap() as u32;
+        assert_eq!(file.cached_starts(), [disabled], "only Live should have consumed its entry");
+        drop(guard);
+        assert!(file.cached_starts().is_empty(), "the crate guard left an unconsumed derive entry");
+    }
+}
+
+#[cfg(test)]
 mod pm_input_tests {
 
     /// An expansion given as text, lexed here (the parser takes tokens only).
@@ -2571,6 +3329,17 @@ mod pm_input_tests {
         p.expand_toks(text, &toks, call_lo)
     }
     use super::*;
+
+    #[test]
+    fn workspace_manifests_in_every_spelling() {
+        assert!(is_workspace_manifest("[workspace]\nmembers = []\n"));
+        assert!(is_workspace_manifest("workspace.members = [\n    \"a\",\n]\n[workspace.dependencies]\n"));
+        assert!(is_workspace_manifest("[package]\nname = \"a\"\n[workspace.dependencies]\n"));
+        assert!(is_workspace_manifest("workspace = { members = [] }\n"));
+        assert!(!is_workspace_manifest("[package]\nname = \"a\"\nworkspace = \"..\"\n"));
+        assert!(!is_workspace_manifest("[package]\nname = \"a\"\n[dependencies]\nb = { workspace = true }\n"));
+        assert!(!is_workspace_manifest("workspaces = 1\n"));
+    }
 
     #[test]
     fn prescan_cfg_definitions() {
@@ -2782,4 +3551,13 @@ mod payload_tests {
         assert!(payload_of(b"\0relax-include:").is_none());
         assert!(payload_of(b"\0relax-include:no key and path").is_none());
     }
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&BY_DIR, relax_session::sync::Mutex::new(None));
+    reset(&ROOT, std::sync::OnceLock::new());
+    reset(&PAYLOADS, relax_session::sync::Mutex::new(None));
+    reset(&INCLUDE_SITES, relax_session::sync::Mutex::new(None));
 }

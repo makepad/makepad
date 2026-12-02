@@ -1,4 +1,5 @@
-// std-os lane: std::fs (differential: os_diff.sh). Works in a fresh dir under $TMPDIR.
+// std-os lane: std::fs (differential: agree.sh). Works in a fresh dir under $TMPDIR. a03:
+// fs::hard_link links a symlink itself, dangling or not (relax #107).
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -50,6 +51,11 @@ fn a01_files() {
     drop(w);
     let gm = fs::metadata(&g).unwrap();
     println!("| {:?} {:o} {}", fs::read(&g).unwrap(), gm.mode() & 0o777, gm.nlink());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::fs::MetadataExt;
+        println!("| linux file type {:o} size {} links {}", gm.st_mode() & 0o170000, gm.st_size(), gm.st_nlink());
+    }
     let mut perm = gm.permissions();
     perm.set_readonly(true);
     fs::set_permissions(&g, perm).unwrap();
@@ -60,8 +66,41 @@ fn a01_files() {
     fs::remove_file(d.join("d.txt")).unwrap();
     println!("| {:?}", fs::remove_file(d.join("d.txt")).map_err(|e| e.kind()));
     println!("| {:?} {:?}", fs::exists(&f), fs::exists(d.join("nope")));
+    #[cfg(all(unix, not(target_os = "fuchsia")))]
+    {
+        let e = std::os::unix::fs::chroot(d.join("missing")).unwrap_err();
+        println!("| chroot missing {:?}", e.kind());
+    }
+    #[cfg(unix)]
+    #[allow(deprecated)]
+    {
+        use std::os::unix::raw::{gid_t, pid_t, uid_t};
+        println!("| raw sizes gid {} pid {} uid {}", std::mem::size_of::<gid_t>(),
+                 std::mem::size_of::<pid_t>(), std::mem::size_of::<uid_t>());
+    }
     fs::remove_dir_all(&d).unwrap();
     println!("| {}", d.exists());
+    // A reader opened read-only before a writer appends reads the appended bytes and the new length
+    // (a database's log reader follows its writer this way). The folder is under the current one, so
+    // in a run whose current folder is virtual (agree.sh's RELAX_SHARE leg) the file is a virtual one
+    // the run wrote.
+    let d = PathBuf::from(format!("target/hr-os-fs-follow-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let f = d.join("log.txt");
+    fs::write(&f, "one\n").unwrap();
+    let mut r = File::open(&f).unwrap();
+    let mut w = OpenOptions::new().append(true).open(&f).unwrap();
+    w.write_all(b"two\n").unwrap();
+    let mut s = String::new();
+    r.read_to_string(&mut s).unwrap();
+    println!("| follow {:?} {} {}", s, r.metadata().unwrap().len(), fs::metadata(&f).unwrap().len());
+    w.write_all(b"three\n").unwrap();
+    let mut tail = [0u8; 6];
+    std::os::unix::fs::FileExt::read_exact_at(&r, &mut tail, 8).unwrap();
+    println!("| follow at {:?} {}", std::str::from_utf8(&tail), r.metadata().unwrap().len());
+    drop((r, w));
+    fs::remove_dir_all(&d).unwrap();
 }
 
 #[test]
@@ -89,4 +128,25 @@ fn a02_dirs() {
     println!("| {:?}", fs::symlink_metadata(d.join("x/link")).unwrap().file_type().is_symlink());
     fs::remove_dir_all(&d).unwrap();
     println!("| {:?}", fs::metadata(&d).map(|_| ()).map_err(|e| e.kind() == ErrorKind::NotFound));
+}
+
+#[test]
+fn a03_hard_link() {
+    let d = scratch("hard-link");
+    let kind = |p: &str| {
+        let m = fs::symlink_metadata(d.join(p)).unwrap();
+        (m.file_type().is_symlink(), m.is_file(), m.nlink())
+    };
+    std::os::unix::fs::symlink(d.join("missing"), d.join("dangling")).unwrap();
+    println!("| {:?}", fs::hard_link(d.join("dangling"), d.join("second")));
+    println!("| {:?} {:?} {}", kind("second"), kind("dangling"), fs::read_link(d.join("second")).unwrap() == d.join("missing"));
+    fs::write(d.join("file"), "data").unwrap();
+    std::os::unix::fs::symlink("file", d.join("to-file")).unwrap();
+    println!("| {:?}", fs::hard_link(d.join("to-file"), d.join("third")));
+    println!("| {:?} {:?} {:?}", kind("third"), kind("file"), fs::read_to_string(d.join("third")));
+    println!("| {:?}", fs::hard_link(d.join("file"), d.join("fourth")));
+    println!("| {:?} {:?}", kind("fourth"), kind("file"));
+    println!("| {:?}", fs::hard_link(d.join("file"), d.join("fourth")).map_err(|e| e.kind()));
+    println!("| {:?}", fs::hard_link(d.join("nope"), d.join("fifth")).map_err(|e| e.kind()));
+    fs::remove_dir_all(&d).unwrap();
 }

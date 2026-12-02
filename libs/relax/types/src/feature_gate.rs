@@ -62,9 +62,19 @@ struct Gates<'a> {
     feats: &'a Features,
     /// the innermost position recorded so far (types and patterns keep none of their own)
     cur_pos: u32,
-    /// names a body's lexical ribs bind: (name, is a type parameter) -- for `future_proof_import`
-    binders: Vec<(String, bool)>,
+    /// what a body's lexical ribs bind, innermost last -- for `future_proof_import`
+    binders: Vec<Binder>,
     errors: Vec<String>,
+}
+
+/// One thing a body's ribs bind. A pattern's names are read only when a `use` in the body asks
+/// for one: whether each is a binding or names a constant is a name lookup, too costly to make
+/// for every pattern of every body.
+enum Binder {
+    /// a generic parameter: (name, is a type parameter)
+    Generic(String, bool),
+    /// the value bindings of a pattern, as the scope it is written in resolves its names
+    Pattern(PatId, u32),
 }
 
 impl<'a> Gates<'a> {
@@ -192,11 +202,62 @@ impl<'a> Gates<'a> {
     /// the ones it then strips, which the parser has already removed from the tree here.
     /// (A `cfg` nested in a stripped item is gated too, where rustc never evaluates it.)
     fn cfg_scan(&mut self) {
+        if self.pf.toks.is_sparse() && !self.pf.token_input {
+            let mut local = Vec::new();
+            if crate::lexer::lex(&self.pf.src[..self.pf.src_len as usize], self.pf.edition, &mut local).is_ok() {
+                let mut skip_bytes: Vec<(u32, u32)> = self.ast.items.iter().filter_map(|it| match it.kind {
+                    ItemKind::MacroRules(r) if r.hi > r.lo => {
+                        let lo = self.pf.tok(r.lo).lo;
+                        let hi = self.pf.tok(r.hi - 1).hi;
+                        (lo < self.pf.src_len && hi > lo).then_some((lo, hi))
+                    }
+                    _ => None,
+                }).collect();
+                skip_bytes.sort_unstable();
+                let n = local.len();
+                let mut i = 1;
+                while i + 2 < n {
+                    let t = local[i];
+                    if t.lo >= self.pf.src_len { break; }
+                    let name = if t.kind == T::Ident { self.pf.bytes(t.lo, t.hi) } else { &[][..] };
+                    let (is_cfg, is_attr) = (name == b"cfg", name == b"cfg_attr");
+                    if (is_cfg || is_attr) && !skip_bytes.iter().any(|&(lo, hi)| t.lo >= lo && t.lo < hi) {
+                        let after = local[i + 1].kind;
+                        let before = local[i - 1].kind;
+                        let attr = before == T::OpenBracket && after == T::OpenParen;
+                        let mac = is_cfg && after == T::Not && local[i + 2].kind == T::OpenParen;
+                        if attr || mac {
+                            let open = if attr { i + 1 } else { i + 2 };
+                            let mut depth = 0i32;
+                            let mut j = open;
+                            let mut end = n;
+                            while j < n {
+                                match local[j].kind {
+                                    T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+                                    T::CloseParen | T::CloseBracket | T::CloseBrace => {
+                                        depth -= 1;
+                                        if depth == 0 { end = j; break; }
+                                    }
+                                    T::Comma if depth == 1 && is_attr => { end = j; break; }
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                            self.cfg_gates_in_slice(&local, open + 1, end);
+                            i = end.max(i + 1);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                return;
+            }
+        }
         let mut skip: Vec<(u32, u32)> = self.ast.items.iter().filter_map(|it| match it.kind {
             ItemKind::MacroRules(r) => Some((r.lo, r.hi)),
             _ => None,
         }).collect();
-        skip.sort();
+        skip.sort_unstable();
         let n = self.pf.toks.len();
         let mut i = 1;
         while i + 2 < n {
@@ -229,6 +290,26 @@ impl<'a> Gates<'a> {
                     self.cfg_gates_in(open + 1, end);
                     i = end.max(i + 1);
                     continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn cfg_gates_in_slice(&mut self, toks: &[crate::lexer::Tok], lo: usize, hi: usize) {
+        let mut i = lo;
+        while i < hi {
+            let t = toks[i];
+            if t.kind == T::Ident {
+                let name = String::from_utf8_lossy(self.pf.bytes(t.lo, t.hi)).into_owned();
+                let call = i + 1 < hi && toks[i + 1].kind == T::OpenParen;
+                let pos = t.lo;
+                if call && name == "target" {
+                    self.gate("cfg_target_compact", pos, "compact `cfg(target(..))` is experimental and subject to change");
+                } else if !call || name == "version" {
+                    if let Some(&(cfg_name, feature)) = GATED_CFGS.iter().find(|(n, _)| *n == name) {
+                        self.gate(feature, pos, &format!("`cfg({})` is experimental and subject to change", cfg_name));
+                    }
                 }
             }
             i += 1;
@@ -458,7 +539,7 @@ impl<'a> Gates<'a> {
                 for v in ast.list(e.variants).to_vec() {
                     let Some(_) = self.attrs(v.attrs) else { continue };
                     self.variant_data(&v.data);
-                    if let Some(d) = v.disc { self.expr(d); }
+                    if let Some(d) = v.disc.get() { self.expr(d); }
                 }
             }
             ItemKind::TypeAlias(r) => {
@@ -468,7 +549,7 @@ impl<'a> Gates<'a> {
                 if ctx == Ctx::Foreign {
                     self.gate("extern_types", pos, "extern types are experimental");
                 }
-                if let Some(ty) = t.ty {
+                if let Some(ty) = t.ty.get() {
                     if ctx == Ctx::Trait {
                         self.gate("associated_type_defaults", pos, "associated type defaults are unstable");
                     }
@@ -512,7 +593,7 @@ impl<'a> Gates<'a> {
                     }
                 }
                 self.generics(&im.generics);
-                if let Some(p) = im.trait_ {
+                if let Some(p) = im.trait_.get() {
                     self.trait_path_sugar(&p);
                     self.path(&p);
                 }
@@ -520,11 +601,11 @@ impl<'a> Gates<'a> {
                 let items = ast.list(im.items).to_vec();
                 self.items(&items, Ctx::Impl);
             }
-            ItemKind::Mod(Some(list)) => {
+            ItemKind::Mod(crate::ast::Opt::Some(list)) => {
                 let items = ast.list(list).to_vec();
                 self.items(&items, Ctx::Free);
             }
-            ItemKind::Mod(None) => {
+            ItemKind::Mod(crate::ast::Opt::None) => {
                 let Some(&d) = self.prog.item_defs.get(&(self.file, id.0)) else { return };
                 let def = self.prog.def(d);
                 if def.kind != DefKind::Mod { return; }
@@ -624,10 +705,11 @@ impl<'a> Gates<'a> {
             Ty::Tuple(l) => for &t in ast.list(l) { self.impl_traits(t, out) },
             Ty::Path(p) => {
                 for seg in ast.segs(p.segs) {
-                    if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                        for ga in ast.list(*l) {
-                            match *ga {
-                                GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.impl_traits(t, out),
+                    if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                        for ga in ast.list(l) {
+                            match ga.kind() {
+                                GenericArgKind::Type(t) => self.impl_traits(t, out),
+                                GenericArgKind::Binding(row) => self.impl_traits(ast.row(row).ty, out),
                                 _ => {}
                             }
                         }
@@ -637,7 +719,7 @@ impl<'a> Gates<'a> {
             Ty::Fn(f) => {
                 let f = *ast.fn_ptr(f);
                 for &t in ast.list(f.params) { self.impl_traits(t, out) }
-                if let Some(r) = f.ret { self.impl_traits(r, out) }
+                if let Some(r) = f.ret.get() { self.impl_traits(r, out) }
             }
             _ => {}
         }
@@ -653,13 +735,13 @@ impl<'a> Gates<'a> {
 
     fn fn_sig(&mut self, sig: &FnSig) {
         self.generics(&sig.generics);
-        if let SelfParam::Typed(_, t) = sig.self_param.unwrap_or(SelfParam::Value(false)) { self.ty(t); }
+        if let SelfParam::Typed(_, t) = sig.self_param.get().unwrap_or(SelfParam::Value(false)) { self.ty(t); }
         for p in self.ast.list(sig.params).to_vec() {
             if self.attrs(p.attrs).is_none() { continue; }
             self.pat(p.pat);
             self.ty(p.ty);
         }
-        if let Some(r) = sig.ret { self.ret_ty(r); }
+        if let Some(r) = sig.ret.get() { self.ret_ty(r); }
     }
 
     /// A return type (`-> !` needs no gate).
@@ -674,11 +756,11 @@ impl<'a> Gates<'a> {
                 GenericParamKind::Lifetime(_) => {}
                 GenericParamKind::Type(b, d) => {
                     self.bounds(b);
-                    if let Some(t) = d { self.ty(t); }
+                    if let Some(t) = d.get() { self.ty(t); }
                 }
                 GenericParamKind::Const(t, d) => {
                     self.ty(t);
-                    if let Some(e) = d { self.expr(e); }
+                    if let Some(e) = d.get() { self.expr(e); }
                 }
             }
         }
@@ -719,9 +801,9 @@ impl<'a> Gates<'a> {
     fn trait_path_sugar(&mut self, path: &Path) {
         let ast = self.ast;
         let Some(last) = ast.segs(path.segs).last().copied() else { return };
-        let paren = match ast.gargs(last.args()) {
-            Some(GenericArgs::Paren(..)) => true,
-            Some(GenericArgs::Angle(_)) => false,
+        let paren = match ast.gargs_kind(ast.seg_args(last)) {
+            Some(GenericArgsKind::Paren(..)) => true,
+            Some(GenericArgsKind::Angle(_)) => false,
             None => return,
         };
         let Some(td) = self.tcx.resolve_type_path_def(self.prog, self.file, self.scope, path) else { return };
@@ -738,7 +820,7 @@ impl<'a> Gates<'a> {
         for f in self.ast.list(l).to_vec() {
             if self.attrs(f.attrs).is_none() { continue; }
             self.ty(f.ty);
-            if let Some(d) = f.default { self.expr(d); }
+            if let Some(d) = f.default.get() { self.expr(d); }
         }
     }
 
@@ -756,7 +838,7 @@ impl<'a> Gates<'a> {
     fn path_stability(&mut self, p: &Path) {
         if p.has_qself() || !matches!(self.pf.expansion_kind(p.lo), crate::parser::ExpnKind::Root | crate::parser::ExpnKind::LocalRules) { return; }
         let segs = self.ast.segs(p.segs);
-        let names: Vec<&str> = segs.iter().map(|sg| self.pf.text(sg.name)).collect();
+        let names: Vec<&str> = segs.iter().map(|sg| self.pf.seg_text(*sg)).collect();
         if !matches!(names.first(), Some(&"std" | &"core" | &"alloc")) { return; }
         // (a local item or crate of that name shadows the library's)
         if !p.global() {
@@ -765,6 +847,14 @@ impl<'a> Gates<'a> {
                     if self.prog.def(d).krate == self.krate { return; }
                 }
             }
+        }
+        if let Some(root) = relax_internal(&names) {
+            // (no module of rustc's library: its resolve error for the path)
+            // (at the segment that does not resolve, rustc's span)
+            if !self.feats.has(RELAX_INTERNALS) {
+                self.errors.push(self.prog.record_error(self.file, self.ast.seg_name(segs[1]).lo, "typeck", format!("E0433: cannot find `intrinsics_mem` in `{root}`")));
+            }
+            return;
         }
         if let Some((feature, reason)) = table_entry(&names) {
             if self.feats.has(&feature) { return; }
@@ -777,37 +867,40 @@ impl<'a> Gates<'a> {
         self.path_stability(p);
         if let Some(q) = self.ast.qself(p).copied() {
             self.ty(q.ty);
-            if let Some(tp) = q.trait_path {
+            if let Some(tp) = q.trait_path.get() {
                 self.trait_path_sugar(&tp);
                 self.path(&tp);
             }
         }
         for seg in self.ast.segs(p.segs).to_vec() {
-            self.generic_args(seg.args());
+            self.generic_args(self.ast.seg_args(seg));
         }
     }
 
     fn generic_args(&mut self, id: GenericArgsId) {
-        let Some(ga) = self.ast.gargs(id).copied() else { return };
+        let ast = self.ast;
+        let Some(ga) = ast.gargs_kind(id) else { return };
         match ga {
-            GenericArgs::Angle(l) => {
+            GenericArgsKind::Angle(l) => {
                 for a in self.ast.list(l).to_vec() {
-                    match a {
-                        GenericArg::Lifetime(_) => {}
-                        GenericArg::Type(t) => self.ty(t),
-                        GenericArg::Const(e) => self.expr(e),
-                        GenericArg::Binding(_, ga, t) => {
+                    match a.kind() {
+                        GenericArgKind::Lifetime(_) => {}
+                        GenericArgKind::Type(t) => self.ty(t),
+                        GenericArgKind::Const(e) => self.expr(e),
+                        GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { args: ga, ty: t, .. } = *ast.row(row);
                             self.generic_args(ga);
                             self.ty(t);
                         }
-                        GenericArg::Constraint(_, _, b) => self.bounds(b),
+                        GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                     }
                 }
             }
-            GenericArgs::Paren(tys, ret) => {
+            GenericArgsKind::Paren(row) => {
+                let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
                 for &t in self.ast.list(tys).to_vec().iter() { self.ty(t); }
                 // `Fn() -> !`: the one return position that gates the never type
-                if let Some(r) = ret { self.ty(r); }
+                if let Some(r) = ret.get() { self.ty(r); }
             }
         }
     }
@@ -826,12 +919,10 @@ impl<'a> Gates<'a> {
                 let f = *ast.fn_ptr(f);
                 self.late_bound_defs(f.hrtb);
                 for &x in ast.list(f.params) { self.ty(x) }
-                if let Some(r) = f.ret { self.ret_ty(r); }
+                if let Some(r) = f.ret.get() { self.ret_ty(r); }
             }
-            Ty::Never => {
-                let pos = self.ty_pos(t);
-                self.gate("never_type", pos, "the `!` type is experimental");
-            }
+            // `!` is a type everywhere since rustc 1.100.0 (never_type stabilized)
+            Ty::Never => {}
             Ty::ImplTrait(b) | Ty::DynTrait(b, _) => self.bounds(b),
             Ty::Infer | Ty::Mac(_) | Ty::ImplicitSelf | Ty::CVarArgs => {}
         }
@@ -843,21 +934,23 @@ impl<'a> Gates<'a> {
         let ast = self.ast;
         match *ast.pat(p) {
             Pat::Wild | Pat::Rest | Pat::Mac(_) => {}
-            Pat::Ident { sub, .. } => if let Some(s) = sub { self.pat(s) },
+            Pat::Ident { sub, .. } => if let Some(s) = sub.get() { self.pat(s) },
             Pat::Lit(e) => self.expr(e),
             Pat::Range(a, b, _) => {
-                if let Some(e) = a { self.expr(e) }
-                if let Some(e) = b { self.expr(e) }
+                if let Some(e) = a.get() { self.expr(e) }
+                if let Some(e) = b.get() { self.expr(e) }
             }
             Pat::Path(path) => self.path(&path),
-            Pat::TupleStruct(path, l) => {
-                self.path(&path);
-                for &x in ast.list(l) { self.pat(x) }
+            Pat::TupleStruct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for &x in ast.list(row.fields) { self.pat(x) }
             }
-            Pat::Struct(path, l, _) => {
-                self.path(&path);
-                for f in ast.list(l).to_vec() {
-                    if self.attrs(f.attrs).is_none() { continue; }
+            Pat::Struct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for f in ast.list(row.fields()).to_vec() {
+                    if self.attrs(f.attrs()).is_none() { continue; }
                     self.pat(f.pat);
                 }
             }
@@ -866,10 +959,10 @@ impl<'a> Gates<'a> {
                 for &x in ast.list(l) {
                     // `[a, X.., b]`: a half-open range in a slice
                     let inner = match *ast.pat(x) {
-                        Pat::Ident { sub: Some(s), .. } => s,
+                        Pat::Ident { sub, .. } if let Some(s) = sub.get() => s,
                         _ => x,
                     };
-                    if matches!(*ast.pat(inner), Pat::Range(Some(_), None, _)) {
+                    if matches!(*ast.pat(inner), Pat::Range(a, b, _) if a.is_some() && b.is_none()) {
                         let pos = self.cur_pos;
                         self.gate("half_open_range_patterns_in_slices", pos, "`X..` patterns in slices are experimental");
                     }
@@ -895,7 +988,14 @@ impl<'a> Gates<'a> {
         self.binders.clear();
         if self.pf.edition >= 2018 { self.body_binders(owner); }
         match item.kind {
-            ItemKind::Fn(_, Some(b), _) => self.block(b),
+            ItemKind::Fn(_, body, _) => {
+                // a deferred body (a lazy load: `makepad test`, `makepad run`) as typeck takes it, from
+                // the file's part: the check parsed every body of its crates before the gates. Only a
+                // file of this crate is asked, so nothing outside the checked crates is parsed here.
+                let ours = self.prog.file_crate.get(def.file as usize) == Some(&self.krate);
+                let b = body.get().or_else(|| if ours { self.prog.fn_body(def.file, def.item).ok().flatten() } else { None });
+                if let Some(b) = b { self.block(b) }
+            }
             ItemKind::Const(_, e) | ItemKind::Static(_, _, e) => if let Some(e) = e.get() { self.expr(e) },
             _ => {}
         }
@@ -914,8 +1014,8 @@ impl<'a> Gates<'a> {
             if let Some(g) = ast.kind_generics(&it.kind) {
                 for p in ast.list(g.params) {
                     match p.kind {
-                        GenericParamKind::Type(..) => self.binders.push((self.pf.text(p.name).to_string(), true)),
-                        GenericParamKind::Const(..) => self.binders.push((self.pf.text(p.name).to_string(), false)),
+                        GenericParamKind::Type(..) => self.binders.push(Binder::Generic(self.pf.text(p.name).to_string(), true)),
+                        GenericParamKind::Const(..) => self.binders.push(Binder::Generic(self.pf.text(p.name).to_string(), false)),
                         GenericParamKind::Lifetime(_) => {}
                     }
                 }
@@ -928,22 +1028,25 @@ impl<'a> Gates<'a> {
         }
     }
 
-    /// Names a pattern binds (an identifier that names a constant or unit struct in scope is
-    /// not a binding).
-    fn pat_binders(&mut self, p: PatId) {
+    /// A pattern's bindings enter the innermost rib.
+    fn pat_binders(&mut self, p: PatId) { self.binders.push(Binder::Pattern(p, self.scope)); }
+
+    /// Whether pattern `p`, written in `scope`, binds `name` (an identifier that names a
+    /// constant or unit struct in scope is not a binding).
+    fn pat_binds(&self, p: PatId, scope: u32, name: &str) -> bool {
         let ast = self.ast;
+        let any = |l: List<PatId>| ast.list(l).iter().any(|&x| self.pat_binds(x, scope, name));
         match *ast.pat(p) {
-            Pat::Ident { name, sub, .. } => {
-                let n = self.pf.text(name).to_string();
-                let is_const = self.prog.syms.get(&n).and_then(|s| self.prog.lookup_in_scope(self.scope, s, false))
+            Pat::Ident { name: n, sub, .. } => {
+                let is_const = || self.prog.syms.get(name).and_then(|s| self.prog.lookup_in_scope(scope, s, false))
                     .is_some_and(|d| matches!(self.prog.def(d).kind, DefKind::Const | DefKind::Static | DefKind::Struct | DefKind::Variant | DefKind::AssocConst));
-                if !is_const { self.binders.push((n, false)); }
-                if let Some(s) = sub { self.pat_binders(s); }
+                (self.pf.text(n) == name && !is_const()) || sub.get().is_some_and(|s| self.pat_binds(s, scope, name))
             }
-            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => for &x in ast.list(l).to_vec().iter() { self.pat_binders(x) },
-            Pat::Struct(_, l, _) => for f in ast.list(l).to_vec() { self.pat_binders(f.pat) },
-            Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binders(x),
-            _ => {}
+            Pat::TupleStruct(r) => any(ast.row(r).fields),
+            Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => any(l),
+            Pat::Struct(r) => ast.list(ast.row(r).fields()).iter().any(|f| self.pat_binds(f.pat, scope, name)),
+            Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binds(x, scope, name),
+            _ => false,
         }
     }
 
@@ -960,8 +1063,8 @@ impl<'a> Gates<'a> {
                 return;
             }
         };
-        if seg.kind() != SegKind::Ident { return; }
-        let name = self.pf.text(seg.name).to_string();
+        if ast.seg_kind(seg) != SegKind::Ident { return; }
+        let name = self.pf.seg_text(seg).to_string();
         // (an item of the enclosing blocks with that name wins over an outer rib)
         let declared = |ns_type: bool| items.iter().any(|&i| {
             let it = ast.item(i);
@@ -974,11 +1077,14 @@ impl<'a> Gates<'a> {
         for &ns_type in nss {
             if declared(ns_type) { continue; }
             // the innermost rib binding the name in that namespace
-            let hit = self.binders.iter().rev().find(|(n, tp)| *n == name && (*tp == ns_type || (!ns_type && !*tp)));
-            if let Some(&(_, tp)) = hit {
+            let hit = self.binders.iter().rev().find_map(|b| match *b {
+                Binder::Generic(ref n, tp) => (*n == name && (tp == ns_type || (!ns_type && !tp))).then_some(tp),
+                Binder::Pattern(p, scope) => (!ns_type && self.pat_binds(p, scope, &name)).then_some(false),
+            });
+            if let Some(tp) = hit {
                 if tp != ns_type { continue; }
                 let what = if ns_type { "type parameters" } else { "local variables" };
-                self.uncoded(seg.name.lo, &format!("imports cannot refer to {}", what));
+                self.uncoded(ast.seg_name(seg).lo, &format!("imports cannot refer to {}", what));
             }
         }
     }
@@ -986,20 +1092,21 @@ impl<'a> Gates<'a> {
     fn block(&mut self, b: BlockId) {
         let ast = self.ast;
         if !ast.has_block(b) { return; }
+        let attrs = ast.block_attrs(b);
         let blk = *ast.block(b);
-        let _ = self.attrs(blk.attrs);
+        let _ = self.attrs(attrs);
         let mark = self.binders.len();
-        let stmts = ast.list(blk.stmts).to_vec();
+        let stmts = ast.list(blk.stmts()).to_vec();
         let block_items: Vec<ItemId> = stmts.iter().filter_map(|s| if let Stmt::Item(i) = s { Some(*i) } else { None }).collect();
         for s in stmts {
             match s {
                 Stmt::Let(r) => {
                     let l = *ast.row(r);
-                    if self.attrs(l.attrs).is_none() { continue; }
+                    if self.attrs(l.attrs()).is_none() { continue; }
                     self.pat(l.pat);
-                    if let Some(t) = l.ty { self.ty(t); }
-                    if let Some(e) = l.init { self.expr(e); }
-                    if let Some(eb) = l.else_ { self.block(eb); }
+                    if let Some(t) = l.ty.get() { self.ty(t); }
+                    if let Some(e) = l.init.get() { self.expr(e); }
+                    if let Some(eb) = l.else_.get() { self.block(eb); }
                     if self.pf.edition >= 2018 { self.pat_binders(l.pat); }
                 }
                 Stmt::Item(i) => {
@@ -1011,10 +1118,10 @@ impl<'a> Gates<'a> {
                     }
                     self.item(i, Ctx::Free)
                 }
-                Stmt::Expr(e, _) => self.expr(e),
+                Stmt::Expr(_, e) => self.expr(e),
                 Stmt::Attrs(r) => {
                     let a = *ast.row(r);
-                    if self.attrs(a.attrs).is_none() { continue; }
+                    if self.attrs(a.attrs()).is_none() { continue; }
                     self.expr(a.expr);
                 }
                 Stmt::Empty => {}
@@ -1060,10 +1167,14 @@ impl<'a> Gates<'a> {
             ExprKind::MethodCall(recv, r) => {
                 self.expr(recv);
                 let m = *ast.row(r);
-                self.generic_args(m.turbofish);
+                self.generic_args(ast.seg_args(m.seg));
                 for &a in ast.list(m.args).to_vec().iter() { self.expr(a) }
             }
             ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => self.block(b),
+            ExprKind::TryBlock(b) => {
+                self.gate("try_blocks", ex.lo, "`try` expression is experimental");
+                self.block(b);
+            }
             ExprKind::If(c, b, el) => {
                 self.expr(c);
                 self.block(b);
@@ -1076,7 +1187,7 @@ impl<'a> Gates<'a> {
                     self.pat(arm.pat);
                     let mark = self.binders.len();
                     if self.pf.edition >= 2018 { self.pat_binders(arm.pat); }
-                    if let Some(g) = arm.guard { self.expr(g) }
+                    if let Some(g) = arm.guard.get() { self.expr(g) }
                     self.expr(arm.body);
                     self.binders.truncate(mark);
                 }
@@ -1098,12 +1209,12 @@ impl<'a> Gates<'a> {
                 let m = *ast.row(r);
                 // `cfg!(pred)`: the predicate's cfg gates
                 let segs = ast.segs(m.path.segs);
-                if segs.len() == 1 && self.pf.text(segs[0].name) == "cfg" {
+                if segs.len() == 1 && self.pf.seg_text(segs[0]) == "cfg" {
                     self.cfg_gates(m.toks.lo as usize, m.toks.hi as usize);
                 }
                 // rustc_ast_lowering asm.rs lower_inline_asm: `options(may_unwind)` needs asm_unwind
                 if m.args != crate::ast::NO_MAC_ARGS {
-                    if let Some(asm) = ast.mac_arg(m.args).asm {
+                    if let Some(asm) = ast.mac_arg(m.args).asm.get() {
                         if asm.options & crate::ast::ASM_MAY_UNWIND != 0 { self.gate("asm_unwind", ex.lo, "the `may_unwind` option is unstable"); }
                     }
                 }
@@ -1117,9 +1228,9 @@ impl<'a> Gates<'a> {
                 for p in ast.list(c.params).to_vec() {
                     if self.attrs(p.attrs).is_none() { continue; }
                     self.pat(p.pat);
-                    if let Some(t) = p.ty { self.ty(t) }
+                    if let Some(t) = p.ty.get() { self.ty(t) }
                 }
-                if let Some(t) = c.ret { self.ret_ty(t) }
+                if let Some(t) = c.ret.get() { self.ret_ty(t) }
                 self.expr(c.body);
                 self.binders.truncate(mark);
             }
@@ -1127,8 +1238,8 @@ impl<'a> Gates<'a> {
             ExprKind::Struct(r) => {
                 let s = *ast.row(r);
                 self.path(&s.path);
-                for f in ast.list(s.fields).to_vec() {
-                    if self.attrs(f.attrs).is_none() { continue; }
+                for f in ast.list(s.fields()).to_vec() {
+                    if self.attrs(f.attrs()).is_none() { continue; }
                     self.expr(f.expr);
                 }
                 if let Some(b) = s.base.get() { self.expr(b) }
@@ -1142,16 +1253,65 @@ impl<'a> Gates<'a> {
     }
 }
 
+/// The definitions of one pool task of a crate's bodies.
+const BODIES_PER_TASK: usize = 256;
+
+/// A pool task of one crate's gates.
+enum Part<'a> {
+    Items,
+    Bodies(&'a [crate::program::DefId]),
+    Imports,
+}
+
+/// The feature gates of each of `crates` once their bodies are loaded (`check_crate`, then
+/// `check_bodies` and `check_imports`), the crates on the pool: by crate, its errors in that order.
+pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Vec<Vec<String>> {
+    // each crate's definitions and imports, in their order
+    let mut slot = vec![usize::MAX; prog.crates.len()];
+    let mut uniq: Vec<u32> = Vec::new();
+    for &k in crates {
+        if slot[k as usize] == usize::MAX { slot[k as usize] = uniq.len(); uniq.push(k); }
+    }
+    let mut defs: Vec<Vec<crate::program::DefId>> = vec![Vec::new(); uniq.len()];
+    for i in 0..prog.defs.len() {
+        let d = crate::program::DefId(i as u32);
+        if let Some(&s) = slot.get(prog.def(d).krate as usize).filter(|&&s| s != usize::MAX) { defs[s].push(d); }
+    }
+    let mut imports: Vec<Vec<usize>> = vec![Vec::new(); uniq.len()];
+    for (i, imp) in prog.imports.iter().enumerate() {
+        let Some(&k) = prog.file_crate.get(imp.file as usize) else { continue };
+        if let Some(&s) = slot.get(k as usize).filter(|&&s| s != usize::MAX) { imports[s].push(i); }
+    }
+    let mut order: Vec<usize> = (0..uniq.len()).collect();
+    order.sort_unstable_by_key(|&s| (std::cmp::Reverse(defs[s].len()), s));
+    // each crate's parts in the order their errors take, its bodies in slices (one big crate's
+    // bodies are most of a check of it)
+    let tasks: Vec<(usize, Part)> = order.iter().flat_map(|&s| {
+        std::iter::once((s, Part::Items))
+            .chain(defs[s].chunks(BODIES_PER_TASK).map(move |c| (s, Part::Bodies(c))))
+            .chain(std::iter::once((s, Part::Imports)))
+    }).collect();
+    let mut by: Vec<Vec<String>> = vec![Vec::new(); uniq.len()];
+    for ((s, _), v) in tasks.iter().zip(crate::lint::par_each(&tasks, |(s, part)| {
+        let k = uniq[*s];
+        match part {
+            Part::Items => check_crate(prog, tcx, k),
+            Part::Bodies(c) => check_bodies(prog, tcx, k, c),
+            Part::Imports => check_imports(prog, k, &imports[*s]),
+        }
+    })) { by[*s].extend(v); }
+    crates.iter().map(|&k| by[slot[k as usize]].clone()).collect()
+}
+
 /// The bodies of a checked crate's owners (fn bodies and const / static initializers) and the
 /// items nested in them, once the bodies are loaded.
-pub fn check_bodies(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32) -> Vec<String> {
+fn check_bodies(prog: &Program, tcx: &crate::tcx::Tcx, krate: u32, defs: &[crate::program::DefId]) -> Vec<String> {
     let info = &prog.crates[krate as usize];
     let feats = info.features(prog);
     let mut out = Vec::new();
-    for i in 0..prog.defs.len() {
-        let d = crate::program::DefId(i as u32);
+    for &d in defs {
         let def = prog.def(d);
-        if def.krate != krate || !matches!(def.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::Static | DefKind::AssocConst) { continue; }
+        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::Static | DefKind::AssocConst) { continue; }
         if prog.item_defs.get(&(def.file, def.item.0)) != Some(&d) { continue; }
         let mut w = Gates::new(prog, tcx, krate, def.file, feats);
         w.scope = def.scope;
@@ -1187,16 +1347,27 @@ pub fn check_stability(prog: &Program, body: &crate::typeck::Body) -> Vec<String
 }
 
 /// `#[unstable(feature = "name", reason = "..")]` on a definition's item: (feature, reason).
-fn unstable_of(prog: &Program, d: crate::program::DefId) -> Option<(String, Option<String>)> {
+pub(crate) fn unstable_of(prog: &Program, d: crate::program::DefId) -> Option<(String, Option<String>)> {
     let def = prog.def(d);
     // (the other definitions -- primitives, locals -- have no item of their own)
     if !matches!(def.kind, DefKind::Mod | DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TypeAlias | DefKind::AssocTy) { return None; }
     unstable_in_attrs(prog, d)
 }
 
+/// The feature of Relax's own std items (`core::intrinsics_mem`), which its library crates enable.
+const RELAX_INTERNALS: &str = "relax_internals";
+
+/// A path into Relax's own intrinsics module (`core::intrinsics_mem::..`): its root, `core` or
+/// `std`. rustc's library has no such module, so a crate outside Relax's std gets rustc's resolve
+/// error for it.
+fn relax_internal<'a>(names: &[&'a str]) -> Option<&'a str> {
+    match names { [root, "intrinsics_mem", ..] if matches!(*root, "core" | "std") => Some(*root), _ => None }
+}
+
 /// The library's table entry for a path as written (`std::intrinsics::copy`): a re-export has
 /// its own stability, so the key is the written path, not the defining one.
 fn table_entry(names: &[&str]) -> Option<(String, Option<String>)> {
+    if relax_internal(names).is_some() { return Some((RELAX_INTERNALS.to_string(), None)); }
     // a stable re-export of a module or item is the definition it names (rustc checks the
     // stability of the path's final definition): rewrite the longest re-exported prefix
     let mut key: Vec<String> = names.iter().map(|s| s.to_string()).collect();
@@ -1236,15 +1407,23 @@ fn stability_table() -> &'static std::collections::HashMap<&'static str, (&'stat
 
 /// rustc_passes stability.rs `check_path` on `use` declarations: every module and item a checked
 /// crate's import names must be stable or have its feature enabled.
-pub fn check_imports(prog: &Program, krate: u32) -> Vec<String> {
+fn check_imports(prog: &Program, krate: u32, imports: &[usize]) -> Vec<String> {
     let feats = prog.crates[krate as usize].features(prog);
     let mut out = Vec::new();
-    for imp in prog.imports.iter() {
-        if imp.ext || prog.file_crate.get(imp.file as usize) != Some(&krate) { continue; }
+    for &i in imports {
+        let imp = &prog.imports[i];
+        if imp.ext { continue; }
         let pf = &*prog.files[imp.file as usize];
         if !matches!(pf.expansion_kind(imp.pos), crate::parser::ExpnKind::Root | crate::parser::ExpnKind::LocalRules) { continue; }
         let names: Vec<&str> = imp.segs.iter().map(|sg| prog.syms.str(sg.1)).collect();
         if !imp.global && !matches!(names.first(), Some(&"std" | &"core" | &"alloc")) { continue; }
+        if let Some(root) = relax_internal(&names) {
+            // (no module of rustc's library: rustc's unresolved import)
+            if !feats.has(RELAX_INTERNALS) {
+                out.push(prog.record_error(imp.file, import_segment_pos(prog, imp, "intrinsics_mem"), "typeck", format!("E0432: unresolved import `{root}::intrinsics_mem`")));
+            }
+            continue;
+        }
         if let Some((feature, reason)) = table_entry(&names) {
             if feats.has(&feature) { continue; }
             let msg = match reason { Some(r) => format!("E0658: use of unstable library feature `{}`: {}", feature, r), None => format!("E0658: use of unstable library feature `{}`", feature) };
@@ -1254,15 +1433,55 @@ pub fn check_imports(prog: &Program, krate: u32) -> Vec<String> {
     out
 }
 
+/// rustc's span for segment `name` of import `imp`, the one that does not resolve: where that word
+/// first stands in the import's text up to its `;` (as resolve places an unresolved import's name;
+/// the import keeps no segment positions), else the import's start.
+fn import_segment_pos(prog: &Program, imp: &crate::program::Import, name: &str) -> u32 {
+    let pf = &*prog.files[imp.file as usize];
+    let src = &pf.src[..(pf.src_len as usize).min(pf.src.len())];
+    let lo = pf.diagnostic_pos(imp.pos) as usize;
+    if lo >= src.len() { return imp.pos; }
+    let text = &src[lo..];
+    let end = text.iter().position(|&c| c == b';').unwrap_or(text.len());
+    text[..end].windows(name.len()).position(|w| w == name.as_bytes()).map_or(imp.pos, |n| (lo + n) as u32)
+}
+
 fn unstable_in_attrs(prog: &Program, d: crate::program::DefId) -> Option<(String, Option<String>)> {
     let def = prog.def(d);
     let pf = &*prog.files[def.file as usize];
-    let src = prog.src(def.file);
     let item = pf.ast.item(def.item);
-    for a in pf.ast.list(item.attrs) {
+    unstable_attr(prog, def.file, pf.ast.list(item.attrs)).map(|u| (u.feature, u.reason))
+}
+
+/// An `#[unstable(feature = "..", reason = "..", implied_by = "..")]` attribute.
+pub struct Unstable {
+    pub feature: String,
+    pub reason: Option<String>,
+    /// a feature that enables this one too
+    pub implied_by: Option<String>,
+}
+
+impl Unstable {
+    /// rustc's message for a use outside the feature.
+    pub fn message(&self) -> String {
+        match &self.reason {
+            Some(r) => format!("E0658: use of unstable library feature `{}`: {}", self.feature, r),
+            None => format!("E0658: use of unstable library feature `{}`", self.feature),
+        }
+    }
+
+    /// Whether the crate's features enable it (its own, or the one implying it).
+    pub fn enabled(&self, feats: &Features) -> bool {
+        feats.has(&self.feature) || self.implied_by.as_deref().is_some_and(|f| feats.has(f))
+    }
+}
+
+fn unstable_attr(prog: &Program, file: u32, attrs: &[Attr]) -> Option<Unstable> {
+    let src = prog.src(file);
+    for a in attrs {
         let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
         if hi <= lo + 3 || cfg::tok_str(src, lo) != b"unstable" { continue; }
-        let (mut feature, mut reason) = (None, None);
+        let (mut feature, mut reason, mut implied_by) = (None, None, None);
         let mut i = lo + 2;
         while i + 2 < hi {
             if src.tok(i + 1).kind == T::Eq && src.tok(i + 2).kind == T::Str {
@@ -1270,6 +1489,7 @@ fn unstable_in_attrs(prog: &Program, d: crate::program::DefId) -> Option<(String
                 match cfg::tok_str(src, i) {
                     b"feature" => feature = Some(v),
                     b"reason" => reason = Some(v),
+                    b"implied_by" => implied_by = Some(v),
                     _ => {}
                 }
                 i += 3;
@@ -1277,7 +1497,25 @@ fn unstable_in_attrs(prog: &Program, d: crate::program::DefId) -> Option<(String
                 i += 1;
             }
         }
-        return feature.map(|f| (f, reason));
+        return feature.map(|feature| Unstable { feature, reason, implied_by });
     }
     None
+}
+
+/// rustc_hir_analysis hir_ty_lowering generics.rs `lower_generic_args` (the stability check of an
+/// argument given to a parameter): a definition's `#[unstable]` type and const parameters, by their
+/// index among them (`vec::IntoIter<T, A>`'s allocator in rustc 1.100).
+pub fn unstable_generic_params(prog: &Program, d: crate::program::DefId) -> Vec<(usize, Unstable)> {
+    let def = prog.def(d);
+    let pf = &*prog.files[def.file as usize];
+    let item = pf.ast.item(def.item);
+    let Some(g) = pf.ast.kind_generics(&item.kind) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut i = 0;
+    for p in pf.ast.list(g.params) {
+        if matches!(p.kind, GenericParamKind::Lifetime(_)) { continue; }
+        if let Some(u) = unstable_attr(prog, def.file, pf.ast.list(p.attrs)) { out.push((i, u)); }
+        i += 1;
+    }
+    out
 }

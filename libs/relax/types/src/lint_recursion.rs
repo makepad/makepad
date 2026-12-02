@@ -29,7 +29,8 @@ pub const UNCONDITIONAL_RECURSION: Lint = lint::lint("unconditional_recursion");
 
 struct LoopCx {
     label: Option<String>,
-    /// `loop` / `while` / `for` (an unlabeled `break` targets it); false: a labeled block
+    /// `loop` / `while` / `for` (an unlabeled `break` targets it); false: a labeled block, or
+    /// without a label a `try` block (only its `?`s leave to it)
     is_loop: bool,
     brk: bool,
 }
@@ -190,19 +191,19 @@ impl<'a> Rec<'a> {
             match *s {
                 Stmt::Let(r) => {
                     let l = *ast.row(r);
-                    if let Some(x) = l.init {
+                    if let Some(x) = l.init.get() {
                         if !self.ev(x) { return false; }
                         // `let _ = <temporary>;`: dropped at the end of the statement
                         if self.drop_for.is_some() && matches!(ast.pat(l.pat), Pat::Wild) && self.is_rvalue(x) && self.rec_drop(x) { return false; }
-                        if matches!(*ast.pat(l.pat), Pat::Ident { by_ref: false, sub: None, .. }) && self.of_drop_for(x) {
+                        if matches!(*ast.pat(l.pat), Pat::Ident { by_ref: false, sub, .. } if sub.is_none()) && self.of_drop_for(x) {
                             if let Some(&li) = self.body.pat_local.get(&l.pat.0) {
                                 if !self.body.res.iter().any(|(_, r)| matches!(r, Res::Local(x) if *x == li)) { unnamed_locals = true; }
                             }
                         }
                     }
-                    if let Some(e) = l.else_ { self.block(e); }
+                    if let Some(e) = l.else_.get() { self.block(e); }
                 }
-                Stmt::Expr(e, _) => {
+                Stmt::Expr(_, e) => {
                     if !self.ev(e) { return false; }
                     // an expression statement's value is a temporary dropped at its end
                     if self.drop_for.is_some() && self.is_rvalue(e) && self.rec_drop(e) { return false; }
@@ -335,6 +336,12 @@ impl<'a> Rec<'a> {
                 } else { self.block(b) }
             }
             ExprKind::Unsafe(b) => self.block(b),
+            ExprKind::TryBlock(b) => {
+                self.loops.push(LoopCx { label: None, is_loop: false, brk: false });
+                let ok = self.block(b);
+                let c = self.loops.pop().unwrap();
+                ok || c.brk
+            }
             ExprKind::If(c, then, els) => {
                 let (t, f) = self.cond(c);
                 let a = t && self.block(then);
@@ -348,7 +355,7 @@ impl<'a> Rec<'a> {
                 if arms.is_empty() { return self.diverging(); }
                 let mut any = false;
                 for a in arms {
-                    if let Some(g) = a.guard {
+                    if let Some(g) = a.guard.get() {
                         let (t, _) = self.cond(g);
                         if !t { continue; }
                     }
@@ -364,7 +371,7 @@ impl<'a> Rec<'a> {
             }
             ExprKind::While(row) => {
                 let w = *ast.row(row);
-                let label = self.label_text(w.label);
+                let label = self.label_text(w.label.get());
                 self.loops.push(LoopCx { label, is_loop: true, brk: false });
                 let (t, f) = self.cond(w.cond);
                 if t && self.block(w.body) { self.cycle = true; }
@@ -377,7 +384,7 @@ impl<'a> Rec<'a> {
                 if let Some(&(d, a, _)) = self.body.for_into.get(&f.iter.0).or_else(|| self.body.for_into.get(&e.0)) {
                     if self.rec_call(d, a, 1) { return false; }
                 }
-                let label = self.label_text(f.label);
+                let label = self.label_text(f.label.get());
                 self.loops.push(LoopCx { label, is_loop: true, brk: false });
                 let mut next_ok = true;
                 if let Some(&(d, a)) = self.body.for_next.get(&f.iter.0).or_else(|| self.body.for_next.get(&e.0)) {
@@ -404,15 +411,18 @@ impl<'a> Rec<'a> {
             }
             ExprKind::Try(x) => {
                 if !self.ev(x) { return false; }
-                // the residual arm returns
-                self.escape = true;
+                // the residual arm leaves the innermost `try` block, or returns
+                match self.loops.iter_mut().rev().find(|c| !c.is_loop && c.label.is_none()) {
+                    Some(c) => c.brk = true,
+                    None => self.escape = true,
+                }
                 true
             }
             ExprKind::Await(x) => self.ev(x),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => self.exprs(xs),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) { if !self.ev(f.expr) { return false; } }
+                for f in ast.list(s.fields()) { if !self.ev(f.expr) { return false; } }
                 match s.base.get() { Some(b) => self.ev(b), None => true }
             }
             ExprKind::Range(a, b, _) => {
@@ -425,7 +435,7 @@ impl<'a> Rec<'a> {
                     let args = *ast.mac_arg(m.args);
                     if !self.exprs(args.exprs) { return false; }
                 }
-                let name = ast.segs(m.path.segs).last().map(|s| self.prog.files[self.body.file as usize].text(s.name).to_string()).unwrap_or_default();
+                let name = ast.segs(m.path.segs).last().map(|s| self.prog.files[self.body.file as usize].seg_text(*s).to_string()).unwrap_or_default();
                 match name.as_str() {
                     "panic" | "unreachable" | "todo" | "unimplemented" => self.diverging(),
                     // the failing branch panics

@@ -120,7 +120,7 @@ class Verifier:
         directory = self.runs / f"{stamp().replace(':', '')}-{os.getpid()}-{self.serial}"
         directory.mkdir()
         (directory / "pair.txt").write_text(" ".join(pair) + "\n")
-        rev = f"work@{pair[0]},main@{pair[1]}"
+        rev = f"work@{pair[0]},commercial=main@{pair[1]}"
         # Runtime legs contain timing assertions: exclusive timed leases give
         # each half a different Linux node while they overlap. Platform checks
         # have no runtime timings. ARM64 diff runs under a timed Mac lease.
@@ -263,11 +263,10 @@ class Verifier:
 
 
 def main():
-    root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.home() / "makepad")
     parser.add_argument("--devhub", type=Path, default=Path.home() / "makepad/target/host/makepad")
-    parser.add_argument("--state-dir", type=Path, default=root / "local/agent_state/relax-campaign")
+    parser.add_argument("--state-dir", type=Path, required=True, help="directory of the verifier's ledgers and logs (kept between runs)")
     parser.add_argument("--lane", default="landverify")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--pair", nargs=2, metavar=("WORK_SHA", "COMMERCIAL_SHA"))

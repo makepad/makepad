@@ -7,7 +7,7 @@
 //! Port of rustc_mir_build/src/builder/matches/mod.rs (1.97.1). Differences, all deliberate:
 //! - `BuildResult` threads through every step the builder can stop at (scope and expression lowering
 //!   return `BuildError` for what is not built), and `unpack!` is `?`-based.
-//! - No lint levels, coverage instrumentation, `ensure_sufficient_stack`, loop-match
+//! - No lint levels, coverage instrumentation, loop-match
 //!   (`static_pattern_match`) or pinned bindings (unstable); `Place` is `Clone`, not `Copy`.
 //! - `OpaqueCast` projections are not added (see `match_pair.rs`).
 use crate::mir::build::scope::DropKind;
@@ -249,7 +249,7 @@ impl<'a> Builder<'a> {
     ///
     /// For example, all of these would fail to error if borrowck could see the real CFG (examples
     /// taken from `tests/ui/nll/match-cfg-fake-edges.rs`):
-    /// ```ignore (too many errors, this is already in the test suite)
+    /// ```text
     /// let x = String::new();
     /// let _ = match true {
     ///     _ => {},
@@ -259,7 +259,7 @@ impl<'a> Builder<'a> {
     /// drop(x); //~ ERROR use of moved value
     ///
     /// let x;
-    /// # let y = true;
+    /// let y = true;
     /// match y {
     ///     _ if { x = 2; true } => {},
     ///     // Borrowck must not know the guard is always run.
@@ -267,7 +267,7 @@ impl<'a> Builder<'a> {
     /// };
     ///
     /// let x = String::new();
-    /// # let y = true;
+    /// let y = true;
     /// match y {
     ///     false if { drop(x); true } => {},
     ///     // Borrowck must not know the guard is not run in the `true` case.
@@ -994,7 +994,10 @@ impl Candidate {
 
     /// Restores the invariant that or-patterns must be sorted to the end.
     fn sort_match_pairs(&mut self) {
-        self.match_pairs.sort_by_key(|pair| matches!(pair.testable_case, TestableCase::Or { .. }));
+        let (or_patterns, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.match_pairs).into_iter()
+            .partition(|pair| matches!(pair.testable_case, TestableCase::Or { .. }));
+        self.match_pairs = others;
+        self.match_pairs.extend(or_patterns);
     }
 
     /// Returns whether the first match pair of this candidate is an or-pattern.
@@ -1253,7 +1256,8 @@ struct MatchTreeBranch {
 /// corresponding `success_block`. If none of the patterns matches, we branch to `otherwise_block`.
 ///
 /// Each branch is made of one of more sub-branches, corresponding to or-patterns. E.g.
-/// ```ignore(illustrative)
+/// ```
+/// # let foo = (true, false);
 /// match foo {
 ///     (x, false) | (false, x) => {}
 ///     (true, true) => {}
@@ -1507,7 +1511,7 @@ impl Builder<'_> {
     /// Note how we test `x` twice. This is the tradeoff of backtracking automata: we prefer smaller
     /// code size so we accept non-optimal code paths.
     fn match_candidates(&mut self, span: Span, scrutinee_span: Span, start_block: BasicBlock, candidates: &mut [&mut Candidate]) -> BuildResult<BasicBlock> {
-        self.match_candidates_inner(span, scrutinee_span, start_block, candidates)
+        crate::stack::ensure_sufficient_stack(|| self.match_candidates_inner(span, scrutinee_span, start_block, candidates))
     }
 
     /// Construct the decision tree for `candidates`. Don't call this, call `match_candidates`
@@ -1563,7 +1567,7 @@ impl Builder<'_> {
     ///
     /// For example, if we have something like this:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// ...
     /// Some(x) if cond1 => ...
     /// Some(x) => ...
@@ -2230,7 +2234,7 @@ impl Builder<'_> {
     ///
     /// So an input like:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// let place = Foo::new();
     /// match place { foo if inspect(foo)
     ///     => feed(foo), ... }
@@ -2238,7 +2242,7 @@ impl Builder<'_> {
     ///
     /// will be treated as if it were really something like:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// let place = Foo::new();
     /// match place { Foo { .. } if { let tmp1 = &place; inspect(*tmp1) }
     ///     => { let tmp2 = place; feed(tmp2) }, ... }
@@ -2246,7 +2250,7 @@ impl Builder<'_> {
     ///
     /// And an input like:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// let place = Foo::new();
     /// match place { ref mut foo if inspect(foo)
     ///     => feed(foo), ... }
@@ -2254,7 +2258,7 @@ impl Builder<'_> {
     ///
     /// will be treated as if it were really something like:
     ///
-    /// ```ignore (illustrative)
+    /// ```text
     /// let place = Foo::new();
     /// match place { Foo { .. } if { let tmp1 = & &mut place; inspect(*tmp1) }
     ///     => { let tmp2 = &mut place; feed(tmp2) }, ... }
@@ -2379,6 +2383,7 @@ impl Builder<'_> {
                 opt_match_place,
                 pat_span,
                 introductions: Vec::new(),
+                from_desugaring: self.desugaring_let,
             })),
         };
         self.local_decls.push(local);

@@ -36,6 +36,9 @@ pub(super) fn is_builtin(name: &[u8]) -> bool {
             | b"assert"
             | b"assert_eq"
             | b"assert_ne"
+            | b"debug_assert"
+            | b"debug_assert_eq"
+            | b"debug_assert_ne"
             | b"vec"
             | b"smallvec"
             | b"dbg"
@@ -127,7 +130,7 @@ fn borrow(g: &mut Gen, s: &Src) {
     match s {
         Src::Expr(e) => tg!(g; & #expr(*e)),
         Src::RefTmp => tg!(g; && __relax_tmp),
-        Src::Capture(n, at) => tg!(g; & #word_at(n, *at)),
+        Src::Capture(n, at) => tg!(g; & #ident_at(n, *at)),
         Src::Local(t) => tg!(g; & (#word(t))),
         Src::Call0(t) => tg!(g; & (#word(t) ! ())),
         Src::Nested(b) => tg!(g; & (#append(b))),
@@ -142,21 +145,28 @@ impl<'a> Parser<'a> {
             Some(m) => m.table.s2_fmt,
             None => false,
         };
-        if !s2 || path.segs.len() > 3 {
+        if !s2 {
             return Ok(None);
         }
-        let (nlo, nhi) = match self.ast.segs(path.segs).last() {
-            Some(s) => (s.name.lo, s.name.hi),
+        let ident = match self.ast.segs(path.segs).last() {
+            Some(s) => self.ast.seg_name(*s),
             None => return Ok(None),
         };
-        let name = self.bytes(nlo, nhi).to_vec();
-        if !is_builtin(&name) {
-            return Ok(None);
+        let mut name = String::from_utf8_lossy(self.bytes(ident.lo, ident.hi)).into_owned();
+        if path.segs.len() > 1 || path.global() {
+            let segs = self.ast.segs(path.segs);
+            let mut full = Vec::new();
+            if path.global() { full.push(String::new()); }
+            full.extend(segs.iter().map(|s| self.seg_text(s)));
+            let Some(resolved) = self.macros.as_ref().and_then(|m| m.builtin_macro(&self.krate, &self.cur_module(), &full)) else {
+                return Ok(None);
+            };
+            name = resolved;
         }
-        let name = String::from_utf8_lossy(&name).into_owned();
+        if !is_builtin(name.as_bytes()) { return Ok(None); }
         // rustc_resolve: `#[no_implicit_prelude]` (edition 2018 and later) takes the std prelude's macros away
         if self.no_prelude_hides(path, &name) {
-            return Err(PErr { pos: nlo, msg: format!("cannot find macro `{name}` in this scope") });
+            return Err(PErr { pos: ident.lo, msg: format!("cannot find macro `{name}` in this scope") });
         }
         let save = self.pos;
         self.pos = toks.lo as usize;
@@ -164,7 +174,10 @@ impl<'a> Parser<'a> {
         self.pos = save;
         let g = r?;
         let start = self.splice_buf(&name, &g, lo)?;
-        Ok(Some(self.in_expansion(start, |p| p.expr())?))
+        self.builtin_exp += 1;
+        let e = self.in_expansion(start, |p| p.expr());
+        self.builtin_exp -= 1;
+        Ok(Some(e?))
     }
 
     fn builtin_gen(&mut self, name: &str, hi: usize, lo: u32) -> PResult<Gen> {
@@ -172,6 +185,17 @@ impl<'a> Parser<'a> {
     }
 
     fn builtin_gen_inner(&mut self, name: &str, hi: usize, lo: u32) -> PResult<Gen> {
+        // core/src/macros/mod.rs: debug assertions expand to an ordinary
+        // assertion inside `if cfg!(debug_assertions)`. Both operands are
+        // type-checked through borrowed PartialEq even when execution is off.
+        if let Some(assertion) = name.strip_prefix("debug_") {
+            let inner = self.builtin_gen_inner(assertion, hi, lo)?;
+            let mut g = Gen::new(self.edition);
+            tg!(&mut g; if #core() :: cfg ! (debug_assertions) #open_brace());
+            g.append(&inner);
+            g.close_brace();
+            return Ok(g);
+        }
         let mut g = Gen::new(self.edition);
         match name {
             "format_args" => {
@@ -322,20 +346,26 @@ impl<'a> Parser<'a> {
                 tg!(&mut g; , #caller_location() #close() #close_brace() #close_brace() #close_brace());
             }
             "vec" => {
+                // a false `#[cfg]` removes an element (Parser::vec_elem): from the array, or from
+                // `from_elem`'s arguments, which leaves that call short (E0061) as in rustc
                 if self.pos >= hi {
                     tg!(&mut g; #core() :: vec :: Vec :: new ());
                 } else {
-                    let first = self.expr()?;
+                    let first = self.vec_elem()?;
                     if self.eat(T::Semi) {
-                        let n = self.expr()?;
-                        tg!(&mut g; #core() :: vec :: from_elem (#expr(first), #expr(n)));
+                        let n = self.vec_elem()?;
+                        tg!(&mut g; #core() :: vec :: from_elem #open());
+                        for e in [first, n].into_iter().flatten() {
+                            tg!(&mut g; #expr(e) ,);
+                        }
+                        tg!(&mut g; #close());
                     } else {
-                        let mut v = vec![first];
+                        let mut v: Vec<ExprId> = first.into_iter().collect();
                         while self.eat(T::Comma) {
                             if self.pos >= hi {
                                 break;
                             }
-                            v.push(self.expr()?);
+                            v.extend(self.vec_elem()?);
                         }
                         // rustc: `<[_]>::into_vec(box [a, b, ..])` -- the expected `Vec<T>`
                         // reaches the elements (each coerces to T: `vec![Box::new(|x| ..), ..]`
@@ -352,9 +382,9 @@ impl<'a> Parser<'a> {
                 if self.pos >= hi {
                     tg!(&mut g; smallvec :: SmallVec :: new ());
                 } else {
-                    let first = self.expr()?;
+                    let first = self.mac_list_elem()?;
                     if self.eat(T::Semi) {
-                        let n = self.expr()?;
+                        let n = self.mac_list_elem()?;
                         tg!(&mut g; smallvec :: SmallVec :: from_elem (#expr(first), #expr(n)));
                     } else {
                         let mut v = vec![first];
@@ -362,7 +392,7 @@ impl<'a> Parser<'a> {
                             if self.pos >= hi {
                                 break;
                             }
-                            v.push(self.expr()?);
+                            v.push(self.mac_list_elem()?);
                         }
                         tg!(&mut g; smallvec :: SmallVec :: from_vec #open() < [_] > :: into_vec #open() #core() :: boxed :: Box :: new #open() #open_bracket());
                         for e in v {
@@ -689,26 +719,6 @@ impl<'a> Parser<'a> {
         self.gen_pieces(g, out, srcs, flo)
     }
 
-    /// Whether the parsed expression `e` has an `.await` or a `yield` in it (a suspension point).
-    fn expr_may_yield(&self, e: ExprId) -> bool {
-        let ex = self.ast.expr(e);
-        let (lo, hi) = (ex.lo, ex.hi);
-        let n = self.toks.len();
-        let (mut a, mut b) = (0, n);
-        while a < b {
-            let mid = (a + b) / 2;
-            if self.toks.at(mid).lo < lo { a = mid + 1 } else { b = mid }
-        }
-        let mut i = a;
-        while i < n {
-            let t = self.toks.at(i);
-            if t.lo >= hi { break; }
-            if matches!(t.kind, T::KwAwait | T::KwYield) { return true; }
-            i += 1;
-        }
-        false
-    }
-
     /// Emits `Arguments::new_const / new_v1 / new_v1_formatted` for resolved pieces
     /// (`Ph` indices are slots into `srcs`).
     fn gen_pieces(&mut self, g: &mut Gen, pieces: Vec<Piece>, srcs: Vec<Src>, _lo: u32) -> PResult<()> {
@@ -748,21 +758,6 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let formatted = phs.iter().any(|(_, s)| !is_default(s));
-        // each slot evaluated once, in slot order: inline when the placeholders use every slot
-        // exactly once in order and nothing else refers to them; otherwise bind them first
-        let mut inline = !formatted && phs.len() == srcs.len();
-        // rustc ast_lowering format.rs: the arguments of the later slots are evaluated before any `Argument` is
-        // made (`super let args = (&arg0, &arg1)`), so none of them is held across a suspension point in them
-        if inline && srcs.iter().skip(1).any(|s| matches!(s, Src::Expr(e) if self.expr_may_yield(*e))) {
-            inline = false;
-        }
-        if inline {
-            for (k, (i, _)) in phs.iter().enumerate() {
-                if *i != k {
-                    inline = false;
-                }
-            }
-        }
         // args array: one entry per placeholder, then width/precision params
         let mut args: Vec<(usize, &'static str)> = Vec::new();
         for (i, s) in &phs {
@@ -794,49 +789,30 @@ impl<'a> Parser<'a> {
                 specs.push((k, s, prec, width));
             }
         }
-        if formatted {
-            tg!(g; #core() :: fmt :: Arguments :: new_v1_formatted #open());
-        } else {
-            tg!(g; #core() :: fmt :: Arguments :: new_v1 #open());
+        // rustc ast_lowering format.rs (a format_args! with arguments):
+        //     { super let args = (&arg0, &arg1, ..); super let args = [Argument::new_display(args.0), ..];
+        //       Arguments::new(template, &args) }
+        // Every argument is evaluated and borrowed, in slot order, before any `Argument` is made, and the
+        // `super let`s give the borrowed temporaries the lifetime of the block's value: as long as the
+        // variable in `let a = format_args!(..);`, to the end of the enclosing statement otherwise.
+        // rustc's template is static data; Relax's pieces are a promoted literal array and its
+        // placeholders a third `super let`, so a stored `Arguments` keeps them as long as its arguments.
+        g.open_brace();
+        tg!(g; super let __relax_args = #open());
+        for s in srcs.iter() {
+            borrow(g, s);
+            g.punct(T::Comma);
         }
-        emit_lits(g);
-        g.punct(T::Comma);
-        // rustc (pre-`super let`) lowering: the arguments array is `&[..]` when the placeholders use
-        // every slot once in order, else `&match (&a0, &a1) { (a0, a1) => [..] }`; either way the
-        // array temporary belongs to the enclosing expression, not to a match arm.
-        if inline {
-            tg!(g; & #open_bracket());
-        } else {
-            tg!(g; & match #open());
-            for s in srcs.iter() {
-                borrow(g, s);
-                g.punct(T::Comma);
-            }
-            tg!(g; #close() #open_brace() #open());
-            for i in 0..srcs.len() {
-                g.word(&format!("__relax_a{}", i));
-                g.punct(T::Comma);
-            }
-            tg!(g; #close() => #open_bracket());
-        }
+        tg!(g; #close() ; super let __relax_args = #open_bracket());
         for (k, (i, ctor)) in args.iter().enumerate() {
             if k > 0 {
                 g.punct(T::Comma);
             }
-            tg!(g; #core() :: fmt :: rt :: Argument :: #word(ctor) #open());
-            if inline {
-                borrow(g, &srcs[*i]);
-            } else {
-                g.word(&format!("__relax_a{}", i));
-            }
-            g.close();
+            tg!(g; #core() :: fmt :: rt :: Argument :: #word(ctor) #open() __relax_args . #int(*i) #close());
         }
-        g.punct(T::CloseBracket);
-        if !inline {
-            g.punct(T::CloseBrace);
-        }
+        tg!(g; #close_bracket() ;);
         if formatted {
-            tg!(g; , & #open_bracket());
+            tg!(g; super let __relax_specs = #open_bracket());
             for (n, (k, s, prec, width)) in specs.iter().enumerate() {
                 if n > 0 {
                     g.punct(T::Comma);
@@ -847,9 +823,18 @@ impl<'a> Parser<'a> {
                 width.emit(g);
                 g.close();
             }
-            g.punct(T::CloseBracket);
+            tg!(g; #close_bracket() ;);
+            tg!(g; #core() :: fmt :: Arguments :: new_v1_formatted #open());
+        } else {
+            tg!(g; #core() :: fmt :: Arguments :: new_v1 #open());
+        }
+        emit_lits(g);
+        tg!(g; , & __relax_args);
+        if formatted {
+            tg!(g; , & __relax_specs);
         }
         g.close();
+        g.close_brace();
         Ok(())
     }
 
@@ -1089,7 +1074,13 @@ fn arg_ref(a: &str) -> Result<ArgRef, String> {
     if let Ok(n) = a.parse::<usize>() {
         return Ok(ArgRef::Index(n));
     }
-    let a = a.strip_prefix("r#").unwrap_or(a);
+    // (rustc_parse_format `position` and `word`: a raw identifier and a lone `_` are no names)
+    if a.starts_with("r#") {
+        return Err("invalid format string: raw identifiers are not supported".to_string());
+    }
+    if a == "_" {
+        return Err("invalid format string: invalid argument name `_`".to_string());
+    }
     let ok = a.chars().next().map_or(false, |c| c.is_alphabetic() || c == '_') && a.chars().all(|c| c.is_alphanumeric() || c == '_');
     if !ok {
         return Err(format!("invalid format argument `{}` -- use a name, an index or nothing", a));

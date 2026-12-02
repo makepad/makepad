@@ -34,6 +34,7 @@ extern "C" {
     pub fn round(x: f64) -> f64;
     pub fn fma(x: f64, y: f64, z: f64) -> f64;
     pub fn fmod(x: f64, y: f64) -> f64;
+    pub fn fdim(x: f64, y: f64) -> f64;
     pub fn sinf(x: f32) -> f32;
     pub fn cosf(x: f32) -> f32;
     pub fn tanf(x: f32) -> f32;
@@ -63,6 +64,7 @@ extern "C" {
     pub fn roundf(x: f32) -> f32;
     pub fn fmaf(x: f32, y: f32, z: f32) -> f32;
     pub fn fmodf(x: f32, y: f32) -> f32;
+    pub fn fdimf(x: f32, y: f32) -> f32;
 }
 
 #[cfg(any(relax_web, target_os = "linux"))]
@@ -73,5 +75,5 @@ mod math;
 pub use self::math::cbrt;
 #[cfg(relax_web)]
 pub use self::math::{
-    sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, exp, exp2, expm1, log, log2, log10, log1p, pow, cbrt, hypot, round, fma, fmod, sinf, cosf, tanf, asinf, acosf, atanf, atan2f, sinhf, coshf, tanhf, expf, exp2f, expm1f, logf, log2f, log10f, log1pf, powf, cbrtf, hypotf, roundf, fmaf, fmodf
+    sin, cos, tan, asin, acos, asinh, acosh, atan, atan2, sinh, cosh, tanh, exp, exp2, expm1, log, log2, log10, log1p, pow, cbrt, hypot, round, fma, fmod, fdim, sinf, cosf, tanf, asinf, acosf, asinhf, acoshf, atanf, atan2f, sinhf, coshf, tanhf, expf, exp2f, expm1f, logf, log2f, log10f, log1pf, powf, cbrtf, hypotf, roundf, fmaf, fmodf, fdimf
 };

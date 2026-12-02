@@ -1,16 +1,11 @@
 //! Threads: ids (what the unit lock records as owner), names, stack bounds, the watchdog's
-//! interrupt, priorities, fork hooks.
+//! interrupt, realtime policy queries, fork hooks.
 //!
 //! - `current()`: the calling thread's id (nonzero; pthread_t on unix).
 //! - `name(t)`: a thread's name for diagnostics.
-//! - `kick(t)`: interrupts thread `t` for the hang watchdog / MAKEPAD_RUN_COMPILE_WATCH: the fault
+//! - `set_own_name(name)`: names the calling thread at the OS (and for `name`).
+//! - `kick(t)`: interrupts thread `t` for the hang watchdog / RELAX_COMPILE_WATCH: the fault
 //!   layer's handler then runs on that thread (jit::on_watchdog decides what it does).
-//! - `lower_priority(utility)`: background compile workers below the program's threads.
-//! - `background()`: the OS background class (aot-min's compile workers: macOS QOS_CLASS_BACKGROUND,
-//!   Linux SCHED_IDLE, Windows EcoQoS).
-//! - `interactive()`: the sampler thread asks not to have its timers coalesced.
-//! - `performance_cores()`: logical CPUs of the performance class (macOS: hw.perflevel0; elsewhere
-//!   every CPU this process may run on).
 //! - `realtime()`: the calling thread runs under a real-time policy (an audio callback thread:
 //!   SCHED_FIFO/RR on Linux, a time-constraint policy on macOS).
 //! - `fork()`: the C library's fork (unix), for the fork the loader hands to programs.
@@ -24,6 +19,10 @@ mod unix {
         pub fn pthread_self() -> usize;
         fn pthread_kill(t: usize, sig: i32) -> i32;
         fn pthread_getname_np(t: usize, name: *mut u8, len: usize) -> i32;
+        #[cfg(target_vendor = "apple")]
+        fn pthread_setname_np(name: *const std::ffi::c_char) -> i32;
+        #[cfg(not(target_vendor = "apple"))]
+        fn pthread_setname_np(t: usize, name: *const std::ffi::c_char) -> i32;
         #[link_name = "fork"]
         fn libc_fork() -> i32;
         fn _exit(code: i32) -> !;
@@ -33,7 +32,8 @@ mod unix {
         unsafe { pthread_self() as u64 }
     }
 
-    fn own_name(b: &mut [u8; 64]) -> usize {
+    /// The calling thread's name into `b`: its length (no allocation; a fault report's).
+    pub fn own_name(b: &mut [u8; 64]) -> usize {
         unsafe { pthread_getname_np(pthread_self(), b.as_mut_ptr(), b.len()) };
         b.iter().position(|&c| c == 0).unwrap_or(0)
     }
@@ -85,6 +85,24 @@ mod unix {
         static NOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    /// Names the calling thread at the OS, cut to what it keeps (Linux 15 bytes, macOS 63), and
+    /// for `name`.
+    pub fn set_own_name(name: &str) {
+        let keep = if cfg!(target_vendor = "apple") { 63 } else { 15 };
+        let mut k = name.len().min(keep);
+        while !name.is_char_boundary(k) {
+            k -= 1;
+        }
+        let mut b = [0u8; 64];
+        b[..k].copy_from_slice(&name.as_bytes()[..k]);
+        #[cfg(target_vendor = "apple")]
+        unsafe { pthread_setname_np(b.as_ptr().cast()) };
+        #[cfg(not(target_vendor = "apple"))]
+        unsafe { pthread_setname_np(pthread_self(), b.as_ptr().cast()) };
+        names::put(current(), &b[..k]);
+        let _ = NOTED.try_with(|n| n.set(true));
+    }
+
     /// Records the calling thread's name for `name` (once per thread; one thread-local read after).
     #[inline]
     pub fn note_current() {
@@ -113,10 +131,154 @@ mod unix {
         }
     }
 
-    pub fn kick(t: u64) {
-        unsafe {
-            pthread_kill(t as usize, crate::os::fault::watchdog_signal());
+    /// The kicks on their way to each thread. A delivery of the watchdog's signal is a kick
+    /// only when its thread has one pending here (`take_kick`); any other is the program's own and
+    /// goes to its handler (`os::fault::not_a_kick`). Real-time signals queue (Linux, Android):
+    /// each kick is one delivery and the count is exact. macOS's SIGEMT does not: two kicks
+    /// pending at once are one delivery and leave one counted, so a later SIGEMT of the program's
+    /// on that thread is taken as a kick (only a program that handles SIGEMT can see that).
+    /// The kicker claims a thread's entry (a full chunk links another: nothing allocates in a
+    /// handler); the handler only reads and counts down; the thread gives its entries back at its
+    /// end with the signal blocked first (`kicks_done`), so no kick counted there arrives on it.
+    /// Linux drops a signal still pending on a thread that ends; Darwin hands it to the process,
+    /// and another thread takes it: there it is a kick on its way that no thread counts
+    /// (`take_moved_kick`).
+    mod kicks {
+        use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::SeqCst};
+        const N: usize = 64;
+        pub struct Entry {
+            pub thread: AtomicU64,
+            pub pending: AtomicU64,
         }
+        struct Chunk {
+            entries: [Entry; N],
+            next: AtomicPtr<Chunk>,
+        }
+        #[allow(clippy::declare_interior_mutable_const)]
+        const FREE: Entry = Entry { thread: AtomicU64::new(0), pending: AtomicU64::new(0) };
+        static FIRST: Chunk = Chunk { entries: [FREE; N], next: AtomicPtr::new(std::ptr::null_mut()) };
+
+        pub fn entries() -> impl Iterator<Item = &'static Entry> {
+            let mut c: Option<&'static Chunk> = Some(&FIRST);
+            std::iter::from_fn(move || {
+                let this = c?;
+                c = unsafe { this.next.load(SeqCst).as_ref() };
+                Some(this)
+            })
+            .flat_map(|c| c.entries.iter())
+        }
+
+        /// `t`'s entry, claimed when it has none: a free one, else one of a new chunk.
+        pub fn claim(t: u64) -> &'static Entry {
+            loop {
+                if let Some(e) = entries().find(|e| e.thread.load(SeqCst) == t) {
+                    return e;
+                }
+                if let Some(e) = entries().find(|e| e.thread.compare_exchange(0, t, SeqCst, SeqCst).is_ok()) {
+                    return e;
+                }
+                let mut last = &FIRST;
+                while let Some(next) = unsafe { last.next.load(SeqCst).as_ref() } {
+                    last = next;
+                }
+                let new = Box::into_raw(Box::new(Chunk { entries: [FREE; N], next: AtomicPtr::new(std::ptr::null_mut()) }));
+                if last.next.compare_exchange(std::ptr::null_mut(), new, SeqCst, SeqCst).is_err() {
+                    drop(unsafe { Box::from_raw(new) });
+                }
+            }
+        }
+    }
+
+    /// Interrupts thread `t` for the hang watchdog / RELAX_COMPILE_WATCH / a run's end: the
+    /// watchdog's signal, counted as a kick on its way (`kicks`).
+    pub fn kick(t: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let e = loop {
+            let e = kicks::claim(t);
+            e.pending.fetch_add(1, SeqCst);
+            // (the thread gave the entry back at its end meanwhile: the count goes with it)
+            if e.thread.load(SeqCst) == t {
+                break e;
+            }
+            e.pending.fetch_sub(1, SeqCst);
+        };
+        ON_THE_WAY.fetch_add(1, SeqCst);
+        if unsafe { pthread_kill(t as usize, crate::os::fault::watchdog_signal()) } != 0 {
+            e.pending.fetch_sub(1, SeqCst);
+            ON_THE_WAY.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Kicks sent and not yet taken, on any thread (two that macOS made one delivery stay counted).
+    static ON_THE_WAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn taken() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = ON_THE_WAY.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+    }
+
+    /// In the watchdog signal's handler, for a delivery that is no kick of this thread's: is it a
+    /// kick sent to a thread that ended before it came? Darwin hands a signal still pending on an
+    /// ending thread to the process, and any thread may take it (the kick of a run's end races its
+    /// threads' ends). It is taken while kicks sent are not all taken. Linux drops such a signal:
+    /// never one there. Async-signal-safe.
+    pub fn take_moved_kick() -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        cfg!(target_vendor = "apple") && ON_THE_WAY.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
+    }
+
+    /// In the watchdog signal's handler: is this delivery a kick? (One is counted off.)
+    /// Async-signal-safe.
+    pub fn take_kick() -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let me = current();
+        let kick = kicks::entries().any(|e| e.thread.load(SeqCst) == me && e.pending.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok());
+        if kick {
+            taken();
+        }
+        kick
+    }
+
+    /// The calling thread ends: the watchdog's signal is blocked on it from here (a kick sent now
+    /// is never delivered) and its kick entries go back.
+    pub fn kicks_done() {
+        use std::sync::atomic::Ordering::SeqCst;
+        crate::os::progsig::block_here(crate::os::fault::watchdog_signal());
+        let me = current();
+        for e in kicks::entries().filter(|e| e.thread.load(SeqCst) == me) {
+            ENDED_UNTAKEN.fetch_add(e.pending.swap(0, SeqCst), SeqCst);
+            e.thread.store(0, SeqCst);
+        }
+    }
+
+    /// Kicks still counted on their threads when those ended (`kicks_done`): sent, never taken.
+    static ENDED_UNTAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// What the kick count knows, for a delivery of the watchdog's signal that is no kick
+    /// (async-signal-safe): kicks counted on threads now, entries given back with kicks still
+    /// counted, kicks still counted on threads that ended, and kicks sent and not yet taken.
+    pub fn kick_counts() -> (u64, u64, u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (mut pending, mut freed) = (0, 0);
+        for e in kicks::entries() {
+            let n = e.pending.load(SeqCst);
+            pending += n;
+            if e.thread.load(SeqCst) == 0 && n != 0 {
+                freed += 1;
+            }
+        }
+        (pending, freed, ENDED_UNTAKEN.load(SeqCst), ON_THE_WAY.load(SeqCst))
+    }
+
+    /// A run's end: ends the system call thread `t` is waiting in (EINTR: no handler restarts one).
+    /// The thread itself does the rest.
+    pub fn end_kick(t: u64, _waiting: usize) {
+        kick(t);
+    }
+
+    /// (`end_kick`'s second argument: only Windows needs it)
+    pub fn waiting_cell() -> usize {
+        0
     }
 
     pub fn fork() -> i32 {
@@ -130,37 +292,7 @@ mod unix {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
-    pub use super::unix::{current, exit_now, fork, kick, name, note_current};
-
-    pub fn lower_priority(_utility: bool) {
-        extern "C" {
-            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
-        }
-        // who 0: the calling thread (Linux nices threads one by one)
-        unsafe {
-            setpriority(0, 0, 5);
-        }
-    }
-
-    /// The OS background class for this thread: SCHED_IDLE (runs only when a CPU is otherwise idle).
-    pub fn background() {
-        #[repr(C)]
-        struct SchedParam { priority: i32 }
-        extern "C" {
-            fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
-        }
-        const SCHED_IDLE: i32 = 5;
-        // pid 0: the calling thread
-        unsafe {
-            sched_setscheduler(0, SCHED_IDLE, &SchedParam { priority: 0 });
-        }
-    }
-
-    pub fn interactive() {}
-
-    pub fn performance_cores() -> usize {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
-    }
+    pub use super::unix::{current, end_kick, waiting_cell, exit_now, fork, kick, kick_counts, kicks_done, name, note_current, own_name, set_own_name, take_kick, take_moved_kick};
 
     pub fn realtime() -> bool {
         extern "C" {
@@ -171,55 +303,10 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod imp {
-    pub use super::unix::{current, exit_now, fork, kick, name, note_current};
+    pub use super::unix::{current, end_kick, waiting_cell, exit_now, fork, kick, kick_counts, kicks_done, name, note_current, own_name, set_own_name, take_kick, take_moved_kick};
     use super::unix::pthread_self;
-
-    extern "C" {
-        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    }
-
-    pub fn lower_priority(utility: bool) {
-        const QOS_CLASS_DEFAULT: u32 = 0x15;
-        const QOS_CLASS_UTILITY: u32 = 0x11;
-        unsafe {
-            if utility {
-                pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-            } else {
-                pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15);
-            }
-        }
-    }
-
-    /// The OS background class for this thread: QOS_CLASS_BACKGROUND (efficiency cores,
-    /// throttled, low power).
-    pub fn background() {
-        const QOS_CLASS_BACKGROUND: u32 = 0x09;
-        unsafe {
-            pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
-        }
-    }
-
-    /// macOS coalesces the timers of background-QoS threads (a process started from a daemon or
-    /// a script): a 2 ms sleep then lasts tens of ms. Interactive QoS has no coalescing.
-    pub fn interactive() {
-        unsafe {
-            pthread_set_qos_class_self_np(0x21, 0); // QOS_CLASS_USER_INTERACTIVE
-        }
-    }
-
-    /// Performance-core logical CPUs (hw.perflevel0.logicalcpu; Intel Macs have no levels: every CPU).
-    pub fn performance_cores() -> usize {
-        extern "C" {
-            fn sysctlbyname(name: *const u8, old: *mut u8, oldlen: *mut usize, new: *const u8, newlen: usize) -> i32;
-        }
-        let mut n: i32 = 0;
-        let mut len = std::mem::size_of::<i32>();
-        let r = unsafe { sysctlbyname(b"hw.perflevel0.logicalcpu\0".as_ptr(), &mut n as *mut i32 as *mut u8, &mut len, std::ptr::null(), 0) };
-        let all = std::thread::available_parallelism().map_or(1, |n| n.get());
-        if r == 0 && n > 0 { (n as usize).min(all) } else { all }
-    }
 
     /// A thread with a time-constraint policy (CoreAudio's IO threads, audio workgroups).
     pub fn realtime() -> bool {
@@ -270,39 +357,27 @@ mod imp {
         }
     }
 
+    /// Names the calling thread (its description, which `name` reads).
+    pub fn set_own_name(name: &str) {
+        let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        unsafe { SetThreadDescription(GetCurrentThread(), w.as_ptr()) };
+    }
 
-    /// The watchdog / MAKEPAD_RUN_COMPILE_WATCH interrupt: the thread is suspended and its context read
+    /// The watchdog / RELAX_COMPILE_WATCH interrupt: the thread is suspended and its context read
     /// from this (the watching) thread; the fault layer decides (os::fault::interrupt).
     pub fn kick(t: u64) {
         crate::os::fault::interrupt(t);
     }
 
-    pub fn lower_priority(_utility: bool) {
-        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-        unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
+    /// A run's end: ends the wait thread `t` is in (os::fault::end_interrupt; `waiting`: its
+    /// `waiting_cell`).
+    pub fn end_kick(t: u64, waiting: usize) {
+        crate::os::fault::end_interrupt(t, waiting)
     }
 
-    /// The OS background class for this thread: EcoQoS (execution-speed power throttling) at idle
-    /// priority.
-    pub fn background() {
-        #[repr(C)]
-        struct ThreadPowerThrottlingState { version: u32, control_mask: u32, state_mask: u32 }
-        const THREAD_POWER_THROTTLING: i32 = 3;
-        const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 1;
-        const THREAD_PRIORITY_IDLE: i32 = -15;
-        let state = ThreadPowerThrottlingState { version: 1, control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED, state_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED };
-        unsafe {
-            SetThreadInformation(GetCurrentThread(), THREAD_POWER_THROTTLING, &state as *const _ as *const u8, std::mem::size_of::<ThreadPowerThrottlingState>() as u32);
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
-        }
-    }
-
-    pub fn interactive() {}
-
-    pub fn performance_cores() -> usize {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+    /// Where the calling thread says what it waits on, for `end_kick`.
+    pub fn waiting_cell() -> usize {
+        crate::domain_threads::waits::cell()
     }
 
     /// A time-critical thread (WASAPI render threads run at THREAD_PRIORITY_TIME_CRITICAL or

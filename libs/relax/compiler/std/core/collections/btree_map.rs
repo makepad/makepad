@@ -200,9 +200,13 @@ impl<K, V> BTreeMap<K, V> {
         }
     }
 
-    pub fn extract_if<F: FnMut(&K, &mut V) -> bool>(&mut self, pred: F) -> ExtractIf<'_, K, V, F> {
-        let first = self.first_node();
-        ExtractIf { map: self, cur: first, pred }
+    /// The entries of `range`, in key order, for which `pred` holds: each is removed as the
+    /// iterator yields it (real std 1.91's range-taking form; an entry the iterator does not reach
+    /// stays).
+    pub fn extract_if<R: RangeBounds<K>, F: FnMut(&K, &mut V) -> bool>(&mut self, range: R, pred: F) -> ExtractIf<'_, K, V, R, F>
+    where K: Ord,
+    {
+        ExtractIf { inner: ExtractIfInner::new(self, range), pred }
     }
 }
 
@@ -596,6 +600,29 @@ impl<'a, K: Ord, V> Entry<'a, K, V> {
             Entry::Vacant(entry) => Entry::Vacant(entry),
         }
     }
+
+    /// Sets the value of the entry, and returns an `OccupiedEntry`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    ///
+    /// let mut map: BTreeMap<&str, String> = BTreeMap::new();
+    /// let entry = map.entry("poneyland").insert_entry("hoho".to_string());
+    ///
+    /// assert_eq!(entry.key(), &"poneyland");
+    /// ```
+    #[inline]
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
+        match self {
+            Entry::Occupied(mut entry) => {
+                entry.insert(value);
+                entry
+            }
+            Entry::Vacant(entry) => entry.insert_entry(value),
+        }
+    }
 }
 
 impl<'a, K: Ord, V: Default> Entry<'a, K, V> {
@@ -615,9 +642,29 @@ impl<'a, K: Ord, V> VacantEntry<'a, K, V> {
         self.key
     }
     pub fn insert(self, value: V) -> &'a mut V {
-        let map: &'a mut BTreeMap<K, V> = self.map;
-        let n = map.insert_at(self.at, self.key, value);
-        map.kv_at_mut(n).1
+        self.insert_entry(value).into_mut()
+    }
+
+    /// Sets the value of the entry with the `VacantEntry`'s key,
+    /// and returns an `OccupiedEntry`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::BTreeMap;
+    /// use std::collections::btree_map::Entry;
+    ///
+    /// let mut map: BTreeMap<&str, u32> = BTreeMap::new();
+    ///
+    /// if let Entry::Vacant(o) = map.entry("poneyland") {
+    ///     let entry = o.insert_entry(37);
+    ///     assert_eq!(entry.get(), &37);
+    /// }
+    /// assert_eq!(map["poneyland"], 37);
+    /// ```
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
+        let node = self.map.insert_at(self.at, self.key, value);
+        OccupiedEntry { map: self.map, node }
     }
 }
 
@@ -669,6 +716,7 @@ impl<'a, K: fmt::Debug + Ord, V: fmt::Debug> fmt::Debug for OccupiedEntry<'a, K,
 
 // ---------------------------------------------------------------- iterators
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Iter<'a, K: 'a, V: 'a> {
     map: &'a BTreeMap<K, V>,
     front: Cursor,
@@ -741,12 +789,20 @@ impl<'a, K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'a, K, V> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct IterMut<'a, K: 'a, V: 'a> {
     map: *mut BTreeMap<K, V>,
     front: Cursor,
     back: Cursor,
     remaining: usize,
     _m: PhantomData<&'a mut (K, V)>,
+}
+
+impl<'a, K, V> IterMut<'a, K, V> {
+    fn iter(&self) -> Iter<'_, K, V> {
+        // SAFETY: the map lives for this borrow, and the cursors only visit unyielded entries.
+        Iter { map: unsafe { &*self.map }, front: self.front, back: self.back, remaining: self.remaining }
+    }
 }
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
@@ -790,6 +846,12 @@ impl<'a, K, V> DoubleEndedIterator for IterMut<'a, K, V> {
 impl<'a, K, V> ExactSizeIterator for IterMut<'a, K, V> {}
 impl<'a, K, V> FusedIterator for IterMut<'a, K, V> {}
 
+impl<'a, K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'a, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 pub struct IntoIter<K, V> {
     map: BTreeMap<K, V>,
 }
@@ -813,6 +875,13 @@ impl<K, V> DoubleEndedIterator for IntoIter<K, V> {
 impl<K, V> ExactSizeIterator for IntoIter<K, V> {}
 impl<K, V> FusedIterator for IntoIter<K, V> {}
 
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IntoIter<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.map.iter()).finish()
+    }
+}
+
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Range<'a, K: 'a, V: 'a> {
     map: &'a BTreeMap<K, V>,
     front: Cursor,
@@ -865,6 +934,7 @@ impl<'a, K, V> DoubleEndedIterator for Range<'a, K, V> {
 
 impl<'a, K, V> FusedIterator for Range<'a, K, V> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct RangeMut<'a, K: 'a, V: 'a> {
     map: *mut BTreeMap<K, V>,
     front: Cursor,
@@ -910,20 +980,37 @@ impl<'a, K, V> DoubleEndedIterator for RangeMut<'a, K, V> {
     }
 }
 
-pub struct ExtractIf<'a, K, V, F> {
-    map: &'a mut BTreeMap<K, V>,
-    cur: Cursor,
+#[must_use = "iterators are lazy and do nothing unless consumed; \
+    use `retain` or `extract_if().for_each(drop)` to remove and discard elements"]
+pub struct ExtractIf<'a, K, V, R, F> {
+    inner: ExtractIfInner<'a, K, V, R>,
     pred: F,
 }
 
-impl<'a, K, V, F: FnMut(&K, &mut V) -> bool> Iterator for ExtractIf<'a, K, V, F> {
-    type Item = (K, V);
-    fn next(&mut self) -> Option<(K, V)> {
+/// What a map's and a set's extract_if share (real std's ExtractIfInner): the next entry of the
+/// range the predicate takes, removed.
+pub(super) struct ExtractIfInner<'a, K, V, R> {
+    map: &'a mut BTreeMap<K, V>,
+    cur: Cursor,
+    range: R,
+}
+
+impl<'a, K: Ord, V, R: RangeBounds<K>> ExtractIfInner<'a, K, V, R> {
+    pub(super) fn new(map: &'a mut BTreeMap<K, V>, range: R) -> Self {
+        let cur = map.lower_bound(range.start_bound());
+        ExtractIfInner { map, cur, range }
+    }
+    pub(super) fn next<F: FnMut(&K, &mut V) -> bool>(&mut self, pred: &mut F) -> Option<(K, V)> {
         while self.cur != NIL {
             let n = self.cur;
             let hit = {
                 let (k, v) = self.map.kv_at_mut(n);
-                (self.pred)(k, v)
+                // past the range's end: done (real std stops at the first key it does not contain)
+                if !self.range.contains(k) {
+                    self.cur = NIL;
+                    return None;
+                }
+                pred(k, v)
             };
             if hit {
                 let (pair, next) = self.map.remove_tracking(n);
@@ -934,8 +1021,24 @@ impl<'a, K, V, F: FnMut(&K, &mut V) -> bool> Iterator for ExtractIf<'a, K, V, F>
         }
         None
     }
+    pub(super) fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.map.len()))
+    }
 }
 
+impl<'a, K: Ord, V, R: RangeBounds<K>, F: FnMut(&K, &mut V) -> bool> Iterator for ExtractIf<'a, K, V, R, F> {
+    type Item = (K, V);
+    fn next(&mut self) -> Option<(K, V)> {
+        self.inner.next(&mut self.pred)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, K: Ord, V, R: RangeBounds<K>, F: FnMut(&K, &mut V) -> bool> FusedIterator for ExtractIf<'a, K, V, R, F> {}
+
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Keys<'a, K: 'a, V: 'a> {
     inner: Iter<'a, K, V>,
 }
@@ -975,6 +1078,7 @@ impl<'a, K, V> DoubleEndedIterator for Keys<'a, K, V> {
 impl<'a, K, V> ExactSizeIterator for Keys<'a, K, V> {}
 impl<'a, K, V> FusedIterator for Keys<'a, K, V> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Values<'a, K: 'a, V: 'a> {
     inner: Iter<'a, K, V>,
 }
@@ -1009,6 +1113,7 @@ impl<'a, K, V> DoubleEndedIterator for Values<'a, K, V> {
 
 impl<'a, K, V> ExactSizeIterator for Values<'a, K, V> {}
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ValuesMut<'a, K: 'a, V: 'a> {
     inner: IterMut<'a, K, V>,
 }
@@ -1037,6 +1142,13 @@ impl<'a, K, V> DoubleEndedIterator for ValuesMut<'a, K, V> {
 
 impl<'a, K, V> ExactSizeIterator for ValuesMut<'a, K, V> {}
 
+impl<'a, K, V: fmt::Debug> fmt::Debug for ValuesMut<'a, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.inner.iter().map(|(_, v)| v)).finish()
+    }
+}
+
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct IntoKeys<K, V> {
     inner: IntoIter<K, V>,
 }
@@ -1066,6 +1178,13 @@ impl<K, V> DoubleEndedIterator for IntoKeys<K, V> {
 impl<K, V> ExactSizeIterator for IntoKeys<K, V> {}
 impl<K, V> FusedIterator for IntoKeys<K, V> {}
 
+impl<K: fmt::Debug, V> fmt::Debug for IntoKeys<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.inner.map.keys()).finish()
+    }
+}
+
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct IntoValues<K, V> {
     inner: IntoIter<K, V>,
 }
@@ -1094,6 +1213,12 @@ impl<K, V> DoubleEndedIterator for IntoValues<K, V> {
 
 impl<K, V> ExactSizeIterator for IntoValues<K, V> {}
 impl<K, V> FusedIterator for IntoValues<K, V> {}
+
+impl<K, V: fmt::Debug> fmt::Debug for IntoValues<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.inner.map.values()).finish()
+    }
+}
 
 impl<'a, K, V> IntoIterator for &'a BTreeMap<K, V> {
     type Item = (&'a K, &'a V);
@@ -1142,8 +1267,8 @@ unsafe impl<'a, K: Send, V: Send> Send for OccupiedEntry<'a, K, V> {}
 unsafe impl<'a, K: Sync, V: Sync> Sync for OccupiedEntry<'a, K, V> {}
 unsafe impl<'a, K: Send, V: Send> Send for VacantEntry<'a, K, V> {}
 unsafe impl<'a, K: Sync, V: Sync> Sync for VacantEntry<'a, K, V> {}
-unsafe impl<'a, K: Send, V: Send, F: Send> Send for ExtractIf<'a, K, V, F> {}
-unsafe impl<'a, K: Sync, V: Sync, F: Sync> Sync for ExtractIf<'a, K, V, F> {}
+unsafe impl<'a, K: Send, V: Send, R: Send> Send for ExtractIfInner<'a, K, V, R> {}
+unsafe impl<'a, K: Sync, V: Sync, R: Sync> Sync for ExtractIfInner<'a, K, V, R> {}
 
 // alloc/src/collections/btree/map.rs: the borrowing iterators print their remaining items
 // (matrix-sdk-crypto's `debug!(users = ?request.device_keys.keys())`)
@@ -1166,5 +1291,14 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Range<'_, K, V> {
             l.entry(&super::KvDebug(k, v));
         }
         l.finish()
+    }
+}
+
+// A range that yields `&mut V` prints the entries it has not yielded yet, read through a
+// borrowing range over the same span, as the other mutable and owning iterators here do.
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for RangeMut<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let range = Range { map: unsafe { &*self.map }, front: self.front, back: self.back, done: self.done };
+        fmt::Debug::fmt(&range, f)
     }
 }

@@ -39,7 +39,7 @@ pub fn check_body(prog: &Program, tcx: &Tcx, body: &Body, block: Option<BlockId>
     if let Some(b) = block {
         // the fn itself
         let ret_ptr = match ast.item(d.item).kind {
-            ItemKind::Fn(s, _, _) => ast.fn_sig(s).ret.filter(|&t| matches!(ast.ty(t), Ty::Ptr(..))).map(|t| (t, ast_ty_pos(ast, t))),
+            ItemKind::Fn(s, _, _) => ast.fn_sig(s).ret.get().filter(|&t| matches!(ast.ty(t), Ty::Ptr(..))).map(|t| (t, ast_ty_pos(ast, t))),
             _ => None,
         };
         let kind = if d.kind == DefKind::AssocFn { "method" } else { "function" };
@@ -129,12 +129,14 @@ impl<'w, 'a> Visitor<'a> for Pre<'w, 'a> {
     fn stmt(&mut self, s: &Stmt, b: BlockId) {
         if let Stmt::Let(r) = *s {
             let l = *self.w.ast.row(r);
-            if let (Pat::Ident { by_ref: false, mutbl: false, sub: None, .. }, Some(init)) = (*self.w.ast.pat(l.pat), l.init) {
-                if let Some(&loc) = self.w.body.pat_local.get(&l.pat.0) { self.w.init.insert(loc, init); }
+            if let (Pat::Ident { by_ref: false, mutbl: false, sub, .. }, Some(init)) = (*self.w.ast.pat(l.pat), l.init.get()) {
+                if sub.is_none() {
+                    if let Some(&loc) = self.w.body.pat_local.get(&l.pat.0) { self.w.init.insert(loc, init); }
+                }
             }
         }
         match *s {
-            Stmt::Expr(e, _) => { let e = unparen(self.w.ast, e); self.w.stmt_like.insert(e.0); }
+            Stmt::Expr(_, e) => { let e = unparen(self.w.ast, e); self.w.stmt_like.insert(e.0); }
             Stmt::Attrs(r) => { let e = unparen(self.w.ast, self.w.ast.row(r).expr); self.w.stmt_like.insert(e.0); }
             _ => {}
         }
@@ -151,8 +153,8 @@ fn unparen(ast: &Ast, mut e: ExprId) -> ExprId {
 /// The tail expression of a block (`Block::expr`).
 fn block_tail(ast: &Ast, b: BlockId) -> Option<ExprId> {
     match *ast.stmts(b).last()? {
-        Stmt::Expr(e, false) => Some(e),
-        Stmt::Attrs(r) => { let a = *ast.row(r); if a.semi { None } else { Some(a.expr) } }
+        Stmt::Expr(false, e) => Some(e),
+        Stmt::Attrs(r) => { let a = *ast.row(r); if a.semi() { None } else { Some(a.expr) } }
         _ => None,
     }
 }
@@ -375,7 +377,7 @@ impl<'a> L2<'a> {
         if !self.owns_allocation(ty) { return; }
         let Some(m) = self.body.methods.get(&e.0) else { return };
         if !has_def_attr(self.prog, m.def, "rustc_as_ptr") { return; }
-        let name = self.ast.row(row).name;
+        let name = self.ast.seg_name(self.ast.row(row).seg);
         let tys = crate::typeck::ty_to_string(false, self.prog, self.tcx, ty);
         self.emit(&DANGLING_POINTERS_FROM_TEMPORARIES, name.lo, &format!("this creates a dangling pointer because temporary `{}` is dropped at end of statement", tys));
     }
@@ -469,21 +471,21 @@ impl<'a> Visitor<'a> for L2<'a> {
     fn block(&mut self, b: BlockId) {
         let ast = self.ast;
         let reset = std::mem::replace(&mut self.reset_block, false);
-        let blk = *ast.block(b);
+        let attrs = ast.block_attrs(b);
         let saved_module = self.module;
         if let Some(&m) = self.prog.block_mods.get(&(self.body.file, b.0)) { self.module = m; }
-        self.enter_attrs(blk.attrs);
+        self.enter_attrs(attrs);
         let saved = self.inside_call_args;
         let stmts = ast.stmts(b);
         for (i, s) in stmts.iter().enumerate() {
             if reset {
-                let tail = i + 1 == stmts.len() && matches!(*s, Stmt::Expr(_, false));
+                let tail = i + 1 == stmts.len() && matches!(*s, Stmt::Expr(false, _));
                 self.inside_call_args = if tail { saved } else { false };
             }
             self.stmt(s, b);
         }
         self.inside_call_args = saved;
-        self.leave_attrs(blk.attrs);
+        self.leave_attrs(attrs);
         self.module = saved_module;
     }
 
@@ -542,7 +544,7 @@ impl<'a> Visitor<'a> for L2<'a> {
             }
             ExprKind::Closure(row) => {
                 let c = *ast.row(row);
-                let ret_ptr = c.ret.filter(|&t| matches!(ast.ty(t), Ty::Ptr(..)));
+                let ret_ptr = c.ret.get().filter(|&t| matches!(ast.ty(t), Ty::Ptr(..)));
                 let ret = self.body.closure_sigs.get(&e.0).and_then(|s| match self.kind(s.liberated) { TyKind::FnPtr(_, r, _, _) => Some(r), _ => None });
                 let cx = match (ret_ptr, ret) { (Some(_), Some(r)) => self.fn_cx(r, Some(0), "closure", e.0), _ => None };
                 let saved = (std::mem::replace(&mut self.inside_call_args, false), std::mem::replace(&mut self.closure, e.0), std::mem::replace(&mut self.active, true));
@@ -601,7 +603,7 @@ impl<'a> L2<'a> {
         let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
         let ed = self.edition();
         if ed >= 2024 { return; }
-        let name = self.prog.files[self.body.file as usize].text(self.ast.row(row).name);
+        let name = self.prog.files[self.body.file as usize].seg_text(self.ast.row(row).seg);
         if !matches!(name, "try_into" | "poll" | "into_future" | "into_iter") { return; }
         let Some(self_ty) = self.expr_ty(recv) else { return };
         let (lint, edition) = match name {
@@ -645,7 +647,7 @@ impl<'a> L2<'a> {
         }
         let pos = self.ast.expr(recv).lo;
         // an inherent pick lints at the receiver, a trait pick at the whole call (whose span is not the macro-expanded receiver's)
-        let check = if inherent_like { pos } else { self.ast.row(row).name.lo };
+        let check = if inherent_like { pos } else { self.ast.seg_name(self.ast.row(row).seg).lo };
         if lint::external(self.prog, self.body.file, check) { return; }
         lint::emit_in(self.prog, self.body.def, &self.stack, lint, self.body.file, pos, &format!("trait method `{}` will become ambiguous in Rust {}", name, edition));
     }
@@ -671,6 +673,7 @@ impl<'a> L2<'a> {
             if let Some(tr) = fi {
                 let self_ty = self.body.res_args.get(&e.0).and_then(|l| self.tcx.tys.list(*l).first().copied());
                 if let Some(st) = self_ty {
+                    let _scratch = self.tcx.tys.enter_scratch_if_none();
                     let infcx = crate::infer::InferCtxt::new(self.tcx, self.env.mode, self.env.limit);
                     let var = infcx.next_ty_var();
                     let r = infcx.type_implements_trait(self.prog, self.env.param_env, crate::next_solver::TraitRef { def_id: tr, args: vec![crate::consts::GenericArg::Type(self.tcx.tys.erase_regions(st)), crate::consts::GenericArg::Type(var)] });
@@ -718,7 +721,7 @@ impl<'a> L2<'a> {
             (&BOXED_SLICE_INTO_ITER, "Box<[T]>", "2024", idx == 0)
         } else { return };
         let _ = ufcs;
-        let pos = self.ast.row(row).name.lo;
+        let pos = self.ast.seg_name(self.ast.row(row).seg).lo;
         self.emit(lint, pos, &format!("this method call resolves to `<&{target} as IntoIterator>::into_iter` (due to backwards compatibility), but will resolve to `<{target} as IntoIterator>::into_iter` in Rust {edition}"));
     }
 }
@@ -788,7 +791,7 @@ impl<'a> L2<'a> {
             ExprKind::If(..) | ExprKind::Closure(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_) | ExprKind::Lit(_) | ExprKind::Path(_)
             | ExprKind::Underscore | ExprKind::Continue(_) | ExprKind::While(_) => return false,
             ExprKind::Match(s, _) => return self.find_significant_dropper(s),
-            ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::Loop(b, _) => {
+            ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) | ExprKind::Loop(b, _) => {
                 return block_tail(ast, b).is_some_and(|t| self.find_significant_dropper(t));
             }
             ExprKind::MethodCall(r, row) => {
@@ -810,7 +813,7 @@ impl<'a> L2<'a> {
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => kids.extend_from_slice(ast.list(xs)),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                kids.extend(ast.list(s.fields).iter().map(|f| f.expr));
+                kids.extend(ast.list(s.fields()).iter().map(|f| f.expr));
                 if let Some(b) = s.base.get() { kids.push(b); }
             }
             ExprKind::Range(a, b, _) => { if let Some(x) = a.get() { kids.push(x); } if let Some(x) = b.get() { kids.push(x); } }
@@ -1209,18 +1212,18 @@ impl<'a> L2<'a> {
         let module = if self.module == u32::MAX { self.tcx.item_module(self.prog, self.body.def) } else { self.module };
         let Some(Res::Def(target)) = self.body.res.get(&e.0).copied() else { return };
         // segments after the first one with generic arguments are not considered
-        let end = segs.iter().position(|s| ast.gargs(s.args()).is_some()).map_or(segs.len(), |i| i + 1);
+        let end = segs.iter().position(|s| ast.gargs(ast.seg_args(*s)).is_some()).map_or(segs.len(), |i| i + 1);
         for i in (1..end).rev() {
             let last = i + 1 == segs.len();
             let seg = &segs[i];
-            if seg.kind() != SegKind::Ident { continue; }
+            if ast.seg_kind(*seg) != SegKind::Ident { continue; }
             let res = if last {
                 target
             } else {
-                let prefix: Vec<(SegKind, crate::program::Sym)> = segs[..=i].iter().map(|s| (s.kind(), self.prog.syms.intern_late(pf.text(s.name)))).collect();
+                let prefix: Vec<(SegKind, crate::program::Sym)> = segs[..=i].iter().map(|s| (ast.seg_kind(*s), self.prog.syms.intern_late(pf.seg_text(*s)))).collect();
                 match self.prog.resolve_mod_path(module, false, &prefix, false, false) { Some(d) => d, None => continue }
             };
-            let name = self.prog.syms.intern_late(pf.text(seg.name));
+            let name = self.prog.syms.intern_late(pf.seg_text(*seg));
             if self.prog.lookup_in_scope(module, name, !last) == Some(res) {
                 self.emit(&UNUSED_QUALIFICATIONS, p.lo, "unnecessary qualification");
                 return;
@@ -1403,18 +1406,23 @@ impl<'a> L2<'a> {
 
 // ---------------------------------------------------------------- unsafe_code (rustc_lint builtin.rs UnsafeCode)
 
-/// The first attribute named `name` of an item: the position of its `#`.
-fn attr_pos(prog: &Program, file: u32, attrs: &[Attr], name: &str) -> Option<u32> {
-    let a = attrs.iter().find(|a| lint::attr_path(prog, file, a) == name.as_bytes())?;
-    let p = prog.src(file);
-    let at = a.toks.lo as usize;
-    Some(p.tok(at.saturating_sub(if a.inner { 3 } else { 2 })).lo)
+/// The builtin attributes rustc parses as unsafe ones (rustc_attr_parsing: each parser whose
+/// `SAFETY` is `AttributeSafety::Unsafe`).
+const UNSAFE_ATTRS: [&str; 7] = ["no_mangle", "export_name", "link_section", "naked", "ffi_const", "ffi_pure", "force_target_feature"];
+
+/// rustc_attr_parsing safety.rs check_attribute_safety: every use of an unsafe builtin attribute is
+/// `unsafe_code`, written `#[unsafe(..)]` or not, at the attribute (inside its `#[`).
+fn unsafe_attrs(prog: &Program, file: u32, attrs: &[Attr], emit: &dyn Fn(u32, &str)) {
+    for a in attrs {
+        let name = lint::attr_path(prog, file, a);
+        if let Some(n) = UNSAFE_ATTRS.iter().find(|n| n.as_bytes() == &name[..]) {
+            emit(prog.src(file).tok(a.toks.lo as usize).lo, &format!("usage of the unsafe `{n}` attribute"));
+        }
+    }
 }
 
 /// The item-level `unsafe_code` checks over the definitions of the checked crates marked in `own`.
 pub fn check_items(prog: &Program, own: &[bool]) {
-    const NOTE_MANGLE: &str = "";
-    let _ = NOTE_MANGLE;
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
         if !own.get(d.krate as usize).copied().unwrap_or(false) { continue; }
@@ -1427,7 +1435,6 @@ pub fn check_items(prog: &Program, own: &[bool]) {
             if lint::external(prog, d.file, pos) { return; }
             lint::emit(prog, id, &lint::UNSAFE_CODE, d.file, pos, msg);
         };
-        let in_impl = d.parent != crate::program::NO_DEF && prog.def(d.parent).kind == DefKind::Impl;
         match item.kind {
             ItemKind::Trait(r) => if ast.row(r).unsafe_ { emit(item.lo, "declaration of an `unsafe` trait"); },
             ItemKind::Impl(r) => {
@@ -1436,14 +1443,7 @@ pub fn check_items(prog: &Program, own: &[bool]) {
             }
             ItemKind::Fn(sig, body, _) => {
                 let sig = *ast.fn_sig(sig);
-                if d.kind == DefKind::AssocFn && in_impl {
-                    if let Some(p) = attr_pos(prog, d.file, attrs, "no_mangle") { emit(p, "declaration of a `no_mangle` method"); }
-                    if let Some(p) = attr_pos(prog, d.file, attrs, "export_name") { emit(p, "declaration of a method with `export_name`"); }
-                } else if d.kind == DefKind::Fn {
-                    if let Some(p) = attr_pos(prog, d.file, attrs, "no_mangle") { emit(p, "declaration of a `no_mangle` function"); }
-                    if let Some(p) = attr_pos(prog, d.file, attrs, "export_name") { emit(p, "declaration of a function with `export_name`"); }
-                    if let Some(p) = attr_pos(prog, d.file, attrs, "link_section") { emit(p, "declaration of a function with `link_section`"); }
-                }
+                unsafe_attrs(prog, d.file, attrs, &emit);
                 if sig.unsafe_ {
                     let has_body = body.is_some() || sig.lazy_body.is_some();
                     match d.kind {
@@ -1454,11 +1454,7 @@ pub fn check_items(prog: &Program, own: &[bool]) {
                     }
                 }
             }
-            ItemKind::Static(..) => {
-                if let Some(p) = attr_pos(prog, d.file, attrs, "no_mangle") { emit(p, "declaration of a `no_mangle` static"); }
-                if let Some(p) = attr_pos(prog, d.file, attrs, "export_name") { emit(p, "declaration of a static with `export_name`"); }
-                if let Some(p) = attr_pos(prog, d.file, attrs, "link_section") { emit(p, "declaration of a static with `link_section`"); }
-            }
+            ItemKind::Static(..) => unsafe_attrs(prog, d.file, attrs, &emit),
             _ => {}
         }
     }
@@ -1497,7 +1493,7 @@ pub fn check_eq_impls(prog: &Program, tcx: &Tcx, own: &[bool]) {
 use crate::lint_late::Dp;
 
 fn use_leaves(ast: &Ast, prog: &Program, file: u32, t: &UseTree, prefix: &mut Vec<(crate::ast::SegKind, crate::program::Sym)>, out: &mut Vec<Vec<(crate::ast::SegKind, crate::program::Sym)>>) {
-    let sym = |seg: &PathSeg| prog.syms.get(prog.files[file as usize].text(seg.name)).map(|s| (seg.kind(), s));
+    let sym = |seg: &PathSeg| prog.syms.get(prog.files[file as usize].seg_text(*seg)).map(|s| (ast.seg_kind(*seg), s));
     match *t {
         UseTree::Name(seg, _) => {
             if let Some(s) = sym(&seg) { prefix.push(s); out.push(prefix.clone()); prefix.pop(); }
@@ -1516,7 +1512,7 @@ fn use_leaves(ast: &Ast, prog: &Program, file: u32, t: &UseTree, prefix: &mut Ve
 
 fn first_use_pos(ast: &Ast, t: &UseTree) -> Option<u32> {
     match *t {
-        UseTree::Name(seg, _) | UseTree::Path(seg, _) => Some(seg.name.lo),
+        UseTree::Name(seg, _) | UseTree::Path(seg, _) => Some(ast.seg_name(seg).lo),
         UseTree::Group(l) => ast.list(l).first().and_then(|c| first_use_pos(ast, c)),
         UseTree::Glob => None,
     }
@@ -1784,7 +1780,7 @@ pub fn check_refining_impls(prog: &Program, tcx: &Tcx, own: &[bool]) {
         let item = *ast.item(d.item);
         let ItemKind::Fn(sig, _, _) = item.kind else { continue };
         let sig = *ast.fn_sig(sig);
-        let pos = match sig.ret {
+        let pos = match sig.ret.get() {
             Some(r) => match *ast.ty(r) {
                 Ty::ImplTrait(bs) => ast.list(bs).iter().find_map(|b| if let Bound::Trait { path, .. } = *b { Some(path.lo) } else { None }).unwrap_or(item.name.lo),
                 _ => crate::lint_late::ast_ty_pos(ast, r).unwrap_or(item.name.lo),

@@ -3,7 +3,8 @@
 //! CAP, u32 length, panic messages, CapacityError); ported from it (Copyright (c) Ulrik Sverdrup
 //! "bluss" 2015-2023, MIT/Apache-2.0; see libs/relax/compiler/std/CREDITS.md).
 //! Includes ArrayString's API without optional external trait integrations.
-//! The rustc path keeps the real crate and std/check_ext tests this file against it.
+//! The rustc path keeps the real crate and Makepad's tools/run/tests/check_ext tests this file
+//! against it.
 
 use core::borrow::{Borrow, BorrowMut};
 use core::cmp;
@@ -689,5 +690,19 @@ impl<T: PartialOrd, const CAP: usize> PartialOrd for ArrayVec<T, CAP> {
 impl<T: Ord, const CAP: usize> Ord for ArrayVec<T, CAP> {
     fn cmp(&self, other: &ArrayVec<T, CAP>) -> cmp::Ordering {
         (**self).cmp(other)
+    }
+}
+
+// arrayvec 0.7.6 src/arrayvec.rs, feature `std`: written data is appended, as much as fits.
+#[cfg(feature = "std")]
+impl<const CAP: usize> std::io::Write for ArrayVec<u8, CAP> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let len = cmp::min(self.remaining_capacity(), data.len());
+        let _result = self.try_extend_from_slice(&data[..len]);
+        debug_assert!(_result.is_ok());
+        Ok(len)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

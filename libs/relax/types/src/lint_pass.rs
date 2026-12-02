@@ -14,15 +14,27 @@ use crate::typeck::{Body, Res};
 /// Runs the passes over the definitions of the crates marked in `own`.
 pub fn check_items(prog: &Program, tcx: &Tcx, own: &[bool]) {
     if !lint::enabled() { return; }
-    crate::lint_early::check_items(prog, tcx, own);
-    crate::lint_late::check_items(prog, tcx, own);
-    for i in 0..prog.defs.len() {
-        let def = prog.defs[i];
-        if !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
-        let d = DefId(i as u32);
-        if lint::generated(prog, d) { continue; }
-        nonstandard_style_item(prog, d);
-    }
+    let defs: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| own.get(prog.def(d).krate as usize).copied().unwrap_or(false)).collect();
+    let defs = &defs;
+    // the passes side by side on the pool (each splits its own work there): each reports lints
+    // only, and the check's sort orders them by place and text (check_order.rs), never by the
+    // order they came in
+    let early = || crate::lint_early::check_items(prog, tcx, own, defs);
+    let style = || {
+        let named: Vec<DefId> = defs.iter().copied().filter(|&d| !lint::generated(prog, d)).collect();
+        lint::par_each(&named, |&d| nonstandard_style_item(prog, d));
+    };
+    let mut passes: Vec<(&'static str, &(dyn Fn() + Sync))> = vec![("lint_early", &early), ("nonstandard_style", &style)];
+    let late = crate::lint_late::item_passes(prog, tcx, own);
+    passes.extend(late.iter().map(|(name, pass)| (*name, &**pass)));
+    let mut pt = crate::lint_dead::PartTimes::new("lint_pass::check_items");
+    for t in lint::par_each(&passes, |(name, pass)| {
+        let mut pt = crate::lint_dead::PartTimes::new("lint_pass::check_items");
+        pass();
+        pt.mark(name);
+        pt
+    }) { pt.add(t); }
+    pt.report(own.iter().filter(|&&o| o).count());
 }
 
 // ---------------------------------------------------------------- nonstandard_style
@@ -152,7 +164,7 @@ fn nonstandard_style_item(prog: &Program, d: DefId) {
         DefKind::Fn | DefKind::AssocFn => {
             let ItemKind::Fn(sig, _, _) = item.kind else { return };
             let sig = *ast.fn_sig(sig);
-            let rust_abi = match sig.abi { None => true, Some(None) => false, Some(Some(a)) => site.text(a).trim_matches('"') == "Rust" };
+            let rust_abi = match sig.abi.get() { None => true, Some(None) => false, Some(Some(a)) => site.text(a).trim_matches('"') == "Rust" };
             if kind == DefKind::Fn {
                 if rust_abi || !no_mangle() { site.snake("function", item.name); }
             } else if parent_kind == DefKind::Trait {
@@ -161,7 +173,7 @@ fn nonstandard_style_item(prog: &Program, d: DefId) {
                 if rust_abi || !no_mangle() { site.snake("method", item.name); }
             }
             // a trait method without a body names its parameters here (they are no patterns of a body)
-            if parent_kind == DefKind::Trait && !matches!(item.kind, ItemKind::Fn(_, Some(_), _)) && sig.lazy_body.is_none() {
+            if parent_kind == DefKind::Trait && !matches!(item.kind, ItemKind::Fn(_, body, _) if body.is_some()) && sig.lazy_body.is_none() {
                 for p in ast.list(sig.params) { snake_pat_idents(&site, ast, p.pat); }
             }
         }
@@ -206,7 +218,7 @@ fn nonstandard_style_item(prog: &Program, d: DefId) {
     // fields and variants
     let fields = |list: List<FieldDef>, inner_extra: &[Attr]| {
         for f in ast.list(list) {
-            if let Some(n) = f.name {
+            if let Some(n) = f.name.get() {
                 let mut inner = inner_extra.to_vec();
                 inner.extend_from_slice(ast.list(f.attrs));
                 let s = Site { prog, def: d, file, inner: &inner };
@@ -312,11 +324,11 @@ impl<'a> Visitor<'a> for Late<'a> {
                     if self.prog.def(*c).kind == DefKind::Const { self.site().upper("constant in pattern", name); }
                 }
             }
-            Pat::Struct(_, fs, _) => {
-                for f in self.ast.list(fs) {
-                    self.enter_attrs(f.attrs);
-                    if !(f.shorthand && matches!(self.ast.pat(f.pat), Pat::Ident { .. })) { self.pat(f.pat); }
-                    self.leave_attrs(f.attrs);
+            Pat::Struct(r) => {
+                for f in self.ast.list(self.ast.row(r).fields()) {
+                    self.enter_attrs(f.attrs());
+                    if !(f.is_shorthand() && matches!(self.ast.pat(f.pat), Pat::Ident { .. })) { self.pat(f.pat); }
+                    self.leave_attrs(f.attrs());
                 }
                 return;
             }
@@ -325,7 +337,7 @@ impl<'a> Visitor<'a> for Late<'a> {
                     if let Some(Res::Def(c)) = self.body.pat_res.get(&p.0) {
                         if self.prog.def(*c).kind == DefKind::Const {
                             let seg = self.ast.segs(path.segs)[0];
-                            self.site().upper("constant in pattern", seg.name);
+                            self.site().upper("constant in pattern", self.ast.seg_name(seg));
                         }
                     }
                 }

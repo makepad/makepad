@@ -21,7 +21,7 @@
 //! A compare the facts decide becomes a constant (`simplify` then folds its branch), and
 //! `d = (b + k) - b` becomes `k`. rustc's LLVM removes these checks the same way (correlated
 //! value propagation + instcombine); without it every masked index into a fixed array keeps its
-//! bounds check (deflate: four per hash-chain probe). MAKEPAD_RUN_NO_RANGES=1 turns it off.
+//! bounds check (deflate: four per hash-chain probe). RELAX_NO_RANGES=1 turns it off.
 use relax_backend::regalloc::{for_defs, reachable};
 use relax_backend::rir::*;
 /// Maps keyed by vreg numbers and block pairs: a multiply-rotate hash (SipHash's per-key cost
@@ -644,22 +644,26 @@ fn ranges_off(options: &relax_session::Options) -> bool {
     options.no_ranges
 }
 
+/// The canonicalizing conversion following a narrow increment copies the same typed result.
+fn counter_step(insts: &[Inst], k: usize) -> Option<(VReg, IntTy, i64)> {
+    match insts[k] {
+        Inst::IBinI(IOp::Add, it, d, x, c) if d == x && c > 0 => Some((d, it, c)),
+        Inst::Mov(d, t) | Inst::Conv(Conv::IntToInt(_), d, t) if k > 0 => {
+            let Inst::IBinI(IOp::Add, it, tmp, x, c) = insts[k - 1] else { return None };
+            let same_type = !matches!(insts[k], Inst::Conv(Conv::IntToInt(to), ..) if to != it);
+            (tmp == t && x == d && c > 0 && same_type).then_some((d, it, c))
+        }
+        _ => None,
+    }
+}
+
 /// The pass (see the module doc). Returns whether anything changed.
 pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
     if ranges_off(options) || f.blocks.len() < 2 {
         return false;
     }
     // a counting-up loop variable anywhere (v = v + k, or v = t after t = v + k)?
-    let mut any_iv = false;
-    for b in &f.blocks {
-        for (k, i) in b.insts.iter().enumerate() {
-            match *i {
-                Inst::IBinI(IOp::Add, _, d, x, c) if d == x && c >= 1 => any_iv = true,
-                Inst::Mov(d, t) if k > 0 && matches!(b.insts[k - 1], Inst::IBinI(IOp::Add, _, t2, x, c) if t2 == t && x == d && c >= 1) => any_iv = true,
-                _ => {}
-            }
-        }
-    }
+    let any_iv = f.blocks.iter().any(|b| (0..b.insts.len()).any(|k| counter_step(&b.insts, k).is_some()));
     let mut res = Vec::new();
     if !any_iv || iv_off(options) {
         let mut ed = Edges::default();
@@ -701,7 +705,7 @@ pub fn fold_ranges(options: &relax_session::Options, f: &mut Func) -> bool {
 
 fn iv_trace() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("MAKEPAD_RUN_IV_TRACE").is_ok())
+    *E.get_or_init(|| std::env::var("RELAX_IV_TRACE").is_ok())
 }
 
 fn iv_off(options: &relax_session::Options) -> bool {
@@ -842,22 +846,14 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
                         if !spec {
                             continue;
                         }
-                        match *i {
-                            Inst::IBinI(IOp::Add, it, d, x2, c) if d == x2 && c >= 1 => {
-                                let e = ivk.entry(d.0).or_insert((it, c));
-                                e.1 = e.1.max(c);
-                            }
-                            Inst::Mov(d, t) if k > 0 && matches!(blk.insts[k - 1], Inst::IBinI(IOp::Add, _, t2, x2, c) if t2 == t && x2 == d && c >= 1) => {
-                                if let Inst::IBinI(IOp::Add, it, _, _, c) = blk.insts[k - 1] {
-                                    let e = ivk.entry(d.0).or_insert((it, c));
-                                    e.1 = e.1.max(c);
-                                }
-                            }
-                            Inst::Mov(d, s0) => {
+                        if let Some((d, it, c)) = counter_step(&blk.insts, k) {
+                            let e = ivk.entry(d.0).or_insert((it, c));
+                            e.1 = e.1.max(c);
+                        } else {
+                            if let Inst::Mov(d, s0) = *i {
                                 copies.push((d.0, s0.0));
-                                bad.push(d.0);
                             }
-                            _ => for_defs(i, |d| bad.push(d.0)),
+                            for_defs(i, |d| bad.push(d.0));
                         }
                         for_defs(i, |d| *loop_defs.entry(d.0).or_insert(0) += 1);
                     }
@@ -897,9 +893,10 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
                         if !ok {
                             continue;
                         }
+                        // These are candidate bounds. Every back edge must prove the hypothesis.
                         let lim = match *i {
-                            Inst::ICmpI(Cond::Lt, false, _, _, c) if c > 0 => Some(c as u64 - 1),
-                            Inst::ICmpI(Cond::Le, false, _, _, c) if c >= 0 => Some(c as u64),
+                            Inst::ICmpI(Cond::Lt, _, _, _, c) if c > 0 => Some(c as u64 - 1),
+                            Inst::ICmpI(Cond::Le, _, _, _, c) if c >= 0 => Some(c as u64),
                             Inst::ICmp(Cond::Lt, false, _, _, y) => st.get(y.0).and_then(|r| r.hi.checked_sub(1)),
                             Inst::ICmp(Cond::Le, false, _, _, y) => st.get(y.0).map(|r| r.hi),
                             _ => None,
@@ -968,7 +965,7 @@ fn run(f: &mut Func, lv: &HashMap<(u32, u32), u8>, spec: bool, res: &mut Vec<((u
         // the instructions
         let blk = &mut f.blocks[bi];
         for k in 0..blk.insts.len() {
-            nonneg_div(&mut blk.insts, k, &st, &nuse);
+            changed |= nonneg_div(&mut blk.insts, k, &st, &nuse);
             changed |= step(&mut st, &mut blk.insts[k], &marks);
         }
         // out-edges
@@ -1026,7 +1023,7 @@ const THREAD_INSTS: usize = 8;
 /// B is never a loop header (nor entered by irreducible flow): a copy of a header would enter its
 /// loop past it.
 fn thread_decided(f: &mut Func, ed: &Edges) -> bool {
-    // MAKEPAD_RUN_OPT=-threadedge: off (bisection)
+    // RELAX_OPT=-threadedge: off (bisection)
     if relax_backend::stats::opt_env_off("-threadedge") {
         return false;
     }
@@ -1091,6 +1088,33 @@ fn thread_decided(f: &mut Func, ed: &Edges) -> bool {
 /// `i` into a constant, then applies its definitions to the state. Returns whether `i` changed.
 fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>) -> bool {
     let mut changed = false;
+    // A narrowing conversion is an identity when the full source value fits
+    // in the nonnegative part of the destination. This includes comparisons
+    // materialized as narrow enum discriminants.
+    if let Inst::Conv(Conv::IntToInt(to), d, src) = *i {
+        if st.get(src.0).is_some_and(|r| r.hi <= nat_max(to)) {
+            *i = Inst::Mov(d, src);
+            changed = true;
+        }
+    }
+    let division = match *i {
+        Inst::IBinI(op @ (IOp::Div | IOp::Rem), it, d, x, k) => Some((op, it, d, x, k as u64)),
+        Inst::IBin(op @ (IOp::Div | IOp::Rem), it, d, x, y) => st.get(y.0)
+            .filter(|r| r.lo == r.hi).map(|r| (op, it, d, x, r.lo)),
+        _ => None,
+    };
+    if let Some((op, it, d, x, k)) = division {
+        if it.signed && k > 1 && k.is_power_of_two() && k <= nat_max(it)
+            && st.get(x.0).is_some_and(|r| r.hi <= nat_max(it)) {
+            *i = match op {
+                IOp::Div => Inst::IBinI(IOp::Shr, it, d, x, i64::from(k.trailing_zeros())),
+                IOp::Rem if k - 1 <= i32::MAX as u64 => Inst::IBinI(IOp::And, it, d, x, (k - 1) as i64),
+                // Bzhi keeps the low bits and takes their count as a small immediate.
+                _ => Inst::IBinI(IOp::Bzhi, it, d, x, i64::from(k.trailing_zeros())),
+            };
+            changed = true;
+        }
+    }
     // decide compares first (the state before the instruction)
     let fold = match &*i {
         Inst::ICmpI(c, s, d, x, k) => {
@@ -1227,20 +1251,20 @@ fn step(st: &mut State, i: &mut Inst, marks: &HashMap<u32, (u8, R)>) -> bool {
 /// bias = sg >>> (64 - sh); t = x + bias; then d = t >> sh, or m = t & -c; d = x - m) with x
 /// known non-negative: bias is 0, so d = x >>> sh, or d = x & (c - 1). The temporaries become
 /// dead constants (simplify removes them).
-fn nonneg_div(insts: &mut [Inst], k: usize, st: &State, nuse: &[u32]) {
-    let Inst::IBinI(IOp::Shr, it0, sg, x, 63) = insts[k] else { return };
+fn nonneg_div(insts: &mut [Inst], k: usize, st: &State, nuse: &[u32]) -> bool {
+    let Inst::IBinI(IOp::Shr, it0, sg, x, 63) = insts[k] else { return false };
     if it0 != I64 || k + 3 >= insts.len() {
-        return;
+        return false;
     }
     match st.get(x.0) {
         Some(r) if r.hi <= i64::MAX as u64 => {}
-        _ => return,
+        _ => return false,
     }
     let once = |v: VReg| nuse.get(v.0 as usize) == Some(&1);
-    let Inst::IBinI(IOp::Shr, it1, bias, sg2, s2) = insts[k + 1] else { return };
-    let Inst::IBin(IOp::Add, it2, t, x2, bias2) = insts[k + 2] else { return };
-    if it1 != U64 || it2 != I64 || sg2 != sg || bias2 != bias || x2 != x || !(1..63).contains(&s2) || !once(sg) || !once(bias) || !once(t) || t == x || sg == x || bias == x {
-        return;
+    let Inst::IBinI(IOp::Shr, it1, bias, sg2, s2) = insts[k + 1] else { return false };
+    let Inst::IBin(IOp::Add, it2, t, x2, bias2) = insts[k + 2] else { return false };
+    if it1 != U64 || it2 != I64 || sg2 != sg || bias2 != bias || x2 != x || !(34..64).contains(&s2) || !once(sg) || !once(bias) || !once(t) || t == x || sg == x || bias == x {
+        return false;
     }
     let sh = 64 - s2;
     match insts[k + 3] {
@@ -1249,6 +1273,7 @@ fn nonneg_div(insts: &mut [Inst], k: usize, st: &State, nuse: &[u32]) {
             insts[k + 1] = Inst::Iconst(bias, 0);
             insts[k + 2] = Inst::Iconst(t, 0);
             insts[k + 3] = Inst::IBinI(IOp::Shr, it, d, x, sh);
+            return true;
         }
         Inst::IBinI(IOp::And, it3, m, t2, mk) if k + 4 < insts.len() && t2 == t && it3 == I64 && mk == -(1i64 << sh) && once(m) && m != x => {
             if let Inst::IBin(IOp::Sub, it, d, x3, m2) = insts[k + 4] {
@@ -1258,11 +1283,13 @@ fn nonneg_div(insts: &mut [Inst], k: usize, st: &State, nuse: &[u32]) {
                     insts[k + 2] = Inst::Iconst(t, 0);
                     insts[k + 3] = Inst::Iconst(m, 0);
                     insts[k + 4] = Inst::IBinI(IOp::And, it, d, x, (1i64 << sh) - 1);
+                    return true;
                 }
             }
         }
         _ => {}
     }
+    false
 }
 
 /// Fact lists keep their newest MAX_FACTS entries (joins compare them pairwise).
@@ -1296,6 +1323,18 @@ mod tests {
         assert_eq!(decide(Cond::Eq, false, a, konst(40000)), Some(false));
         // signed compares only of natural intervals
         assert_eq!(decide(Cond::Lt, true, R { lo: 0, hi: u64::MAX }, konst(3)), None);
+    }
+
+    #[test]
+    fn narrowing_requires_a_representable_source() {
+        let (src, dst) = (VReg(0), VReg(1));
+        for (signed, hi, keep_value) in [(true, 1, true), (true, 127, true), (true, 128, false), (false, 255, true), (false, 256, false)] {
+            let mut state = State::default();
+            state.rng.insert(src.0, R { lo: 0, hi });
+            let mut i = Inst::Conv(Conv::IntToInt(IntTy { bits: 8, signed }), dst, src);
+            assert_eq!(step(&mut state, &mut i, &HashMap::default()), keep_value);
+            assert_eq!(matches!(i, Inst::Mov(d, s) if d == dst && s == src), keep_value);
+        }
     }
 
     #[test]

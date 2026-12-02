@@ -56,11 +56,21 @@ impl Tcx {
         trait_to_impl_args.extend_from_slice(&method_args[parent_count..]);
         let mut clauses = self.clauses_of(prog, imp);
         for p in self.own_clauses_of(prog, trait_method) { clauses.push(self.instantiate_predicate(prog, trait_method, &trait_to_impl_args, &p)); }
-        let infcx = InferCtxt::for_item(self, prog, TypingMode::non_body_analysis(), method);
+        let _scratch = self.tys.enter_scratch_if_none();
+        let mut infcx = InferCtxt::for_item(self, prog, TypingMode::non_body_analysis(), method);
 
         let env = super::param_env::normalize_param_env_or_error(
             self, prog, ParamEnv { clauses: clauses.into() }, infcx.cause);
         let env = self.intern_param_env(env);
+        // :472-488: the environment is normalized at the method, the comparison at the impl
+        // method's return type (return_span): its obligations, and the region obligations they
+        // register (origin_span), whose errors are reported there
+        let def = prog.def(method);
+        let ret = match prog.files[def.file as usize].ast.item(def.item).kind { crate::ast::ItemKind::Fn(s, ..) => prog.files[def.file as usize].ast.fn_sig(s).ret.get(), _ => None };
+        if let Some(at) = ret.and_then(|t| crate::lint_early::W::new(prog, def.file, method).ty_start(t)) {
+            infcx.cause.span = at;
+            infcx.origin_span.set(at);
+        }
         let mut ocx = ObligationCtxt::new(&infcx, prog);
         for p in self.own_clauses_of(prog, method) { let p = ocx.normalize_predicate(&env, &p); ocx.register_obligation(Goal { param_env: env.clone(), predicate: p }); }
         let impl_fn = self.tys.intern(TyKind::FnPtr(self.tys.mk_list(&impl_sig.params), impl_sig.ret, impl_sig.header, impl_sig.bound_regions));
@@ -95,7 +105,18 @@ impl Tcx {
         ocx.eq(&env, trait_fn, impl_fn)?;
         for (_, ty, _) in &collected { ocx.register_obligation(Goal { param_env: env.clone(), predicate: Predicate::dummy(PredicateKind::Clause(ClauseKind::WellFormed(Term::Ty(*ty)))) }); }
         ocx.evaluate_obligations_error_on_ambiguity()?;
-        if !infcx.resolve_regions(prog, env, &wf_tys).is_empty() { return Err(NoSolution); }
+        // :704-706 (resolve_regions_and_report_errors): a region error is reported here, by its origin
+        // (an item bound the hidden type does not meet is E0477), and the hidden types are errors (the
+        // ErrorGuaranteed of type_of), so the method's comparison reports nothing more
+        let errors = infcx.resolve_regions(prog, env, &wf_tys);
+        if !errors.is_empty() {
+            if !infcx.tainted_by_errors() {
+                for (span, message) in crate::wfcheck::obligations::region_error_messages(prog, self, &infcx, method, errors) {
+                    self.dcx.report(super::fulfill::ObligationCause { body_id: method, span: if span == 0 { infcx.cause.span } else { span } }, message);
+                }
+            }
+            return Ok(prog.associated_types_for_impl_traits.get(&trait_method).into_iter().flatten().map(|&def| (def, self.tys.error)).collect());
+        }
         let mut result = Vec::new();
         // compare_impl_item.rs:717-719: only the RPITIT's own (captured) lifetimes are mapped;
         // the trait method's full generics (parent + own) are skipped.
@@ -176,11 +197,37 @@ impl crate::type_queries::Providers<'_> {
             q.read_def_declarations(self.prog, def)?;
             let owner = self.prog.opaque_owner(def);
             if !self.tcx.defining_opaques(self.tcx.opaque_types_defined_by(self.prog, owner)).contains(&def) { return Ok(Ok(self.tcx.tys.error)); }
-            let body = self.tcx.typeck(self.prog, owner);
+            let body = match self.typeck(crate::type_queries::typeck_root_def_id(self.prog, owner)) {
+                Ok(body) => body,
+                Err(crate::query::QueryError::Cycle(cycle)) => {
+                    self.report_opaque_cycle(def, &cycle);
+                    return Ok(Ok(self.tcx.tys.error));
+                }
+                Err(e) => return Err(e),
+            };
             if !body.errors.is_empty() { return Ok(Ok(self.tcx.tys.error)); }
             // Under the next solver every defining owner publishes a hidden type or
             // reports an error (opaque.rs:256-266).
             Ok(Ok(*body.hidden_types.get(&def).expect("defining owner published no hidden type")))
         }, &|id| self.force(id))
+    }
+
+    /// rustc_middle/src/query/mod.rs type_of_opaque (cycle_stash) and
+    /// rustc_trait_selection/src/error_reporting/traits/fulfillment_errors.rs
+    /// report_opaque_type_auto_trait_leakage: the owner's typeck is in progress below this
+    /// request (an auto trait of the opaque asked for while its own owner is checked): E0391, the
+    /// hidden type an error. The error goes to the check that asked (this thread's), so its own
+    /// opaques are errors too (tainted_by_errors), as rustc's cycle taints the typeck that
+    /// emitted it. Which thread closes a cycle of two bodies is timing: the cycle is named by its
+    /// first opaque in definition order (what a check in that order meets first), so the one
+    /// error is the same whichever body carries it.
+    fn report_opaque_cycle(&self, def: DefId, cycle: &crate::query::Cycle) {
+        let q = &self.tcx.queries;
+        // (kind 9: opaque_hidden_type, Providers::force)
+        let first = cycle.stack.iter().filter(|id| id.kind == 9).filter_map(|id| q.opaque_hidden_type.key(id.key)).fold(def, DefId::min);
+        let d = self.prog.def(first);
+        let pos = self.prog.files[d.file as usize].ast.item(d.item).lo;
+        self.tcx.dcx.report(super::fulfill::ObligationCause { span: pos, body_id: first },
+            format!("E0391: cycle detected when computing type of opaque `{}`", self.prog.def_path(first)));
     }
 }

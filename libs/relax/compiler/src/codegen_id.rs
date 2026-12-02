@@ -17,7 +17,7 @@
 //! a store of another rustc was read with this one's type layouts, and a check panicked on garbage
 //! tree ids after a rustc upgrade on a Mac node (2026-10-31).
 //!
-//! Anything else linked into the binary (devhub, platform glue, Desk Link, the loader's UI) is
+//! Anything else linked into the binary (devhub, platform glue, the remote desktop link, the loader's UI) is
 //! not in it: changing it keeps every stored build. Provided crates (provided.rs) are keyed by
 //! their binding identity (provided.rs binding_identity; cache/items.rs apply_bound), their source
 //! is checked against the loader's at bind time. Stored
@@ -60,6 +60,16 @@ pub fn front_id() -> u128 {
     })
 }
 
+/// The target a stored code entry runs on: `<arch>-<os>`, and on arm64 the atomics the backend
+/// emits (`lse` on ARMv8.1+, `llsc` exclusive-access loops without it): code stored on one CPU
+/// class must never be loaded on the other (a cache seed shipped in an APK, a copied home).
+pub fn target_tag() -> String {
+    let t = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    #[cfg(target_arch = "aarch64")]
+    let t = t + if relax_backend::arm64::lse_atomics() { "-lse" } else { "-llsc" };
+    t
+}
+
 /// This build's codegen identity.
 pub fn id() -> u128 {
     static ID: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
@@ -67,9 +77,20 @@ pub fn id() -> u128 {
         let mut h = Sip128::new();
         h.str("relax-codegen-id");
         h.str(&compiled_by());
+        // a runtime Relax compiled emits another thread-local block fetch than a native one of the
+        // same source (relax_backend x64::TLS_TWO_LOAD, arm64::TLS_TWO_LOAD): their stored code
+        // never mixes
+        h.u8(cfg!(relax) as u8);
         for (name, stamp) in CODEGEN_PARTS {
             h.str(name);
             h.u128(*stamp);
+        }
+        // the native macro sets the host registered (relax_native_macros::register), by name: their
+        // crates are outside this closure (the base set's stamp is relax-native-macros' part above).
+        // Reading the sets here fixes them, so a set registered after this read is refused.
+        for set in relax_native_macros::sets().iter().filter(|s| !std::ptr::eq(**s, &relax_native_macros::BASE)) {
+            h.str(set.name);
+            h.u128(set.stamp);
         }
         h.finish128()
     })

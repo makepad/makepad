@@ -23,7 +23,9 @@
 //!   dev-dependencies are not part of a build;
 //! - targets: `[lib]` (name, path, proc-macro, crate-type, edition), `[[bin]]` plus discovered
 //!   bins (src/main.rs, src/bin/*.rs, src/bin/*/main.rs) unless `autobins = false`, bins whose
-//!   `required-features` are off are skipped; build scripts (`build = ..` or build.rs): a compile
+//!   `required-features` are off are skipped; `[[example]]` plus discovered examples
+//!   (examples/*.rs, examples/*/main.rs) unless `autoexamples = false`, one of which `--example`
+//!   runs as a bin with the package's dev-dependencies (as `cargo run --example` builds it); build scripts (`build = ..` or build.rs): a compile
 //!   unit on the host side (deps = build-dependencies) and a run unit that the lib depends on
 //!   (deps = the compile unit and the run units of dependencies with `links`).
 //! - registry packages neither vendored nor in $CARGO_HOME: fetched from crates.io (registry.rs:
@@ -38,19 +40,20 @@
 //!   checked out). The commit: Cargo.lock's `git+<url>?<ref>#<commit>` source when it lists the
 //!   source (the lockfile wins); else the pin Relax recorded in `<relax dir>/git.lock` (the user's
 //!   Cargo.lock is never written); else the commit the remote's ref names now, recorded there.
-//!   Offline (Cargo's env/config, --offline/--frozen, MAKEPAD_RUN_OFFLINE or no answer), a pinned
+//!   Offline (Cargo's env/config, --offline/--frozen, RELAX_OFFLINE or no answer), a pinned
 //!   commit must be local; an unpinned ref uses the store's newest fetch of it. The package is
 //!   found in the repository as cargo does it: every Cargo.toml of the tree (not under hidden
 //!   folders, a package's `target` folder or a nested repository), the root first, the first
 //!   `[package]` of that name; `workspace = true` fields inherit from the repository's own
 //!   workspace; a path dependency inside the repository is part of the same git source. Package
-//!   ids are cargo's `git+<url>[?<ref>]#<name>@<version>`.
-//! Unsupported (an error naming it): ssh and file git URLs, registry packages missing from the vendored
+//!   ids are cargo's `git+<url>[?<ref>]#<name>@<version>`. An `ssh://` source is read from
+//!   Cargo's checkout or bare db, or reused from the Relax store. Relax never connects over ssh.
+//! Unsupported (an error naming it): scp-style ssh and file git URLs, registry packages missing from the vendored
 //! directory (never looked up anywhere else, never fetched, then), registry packages that compile C
 //! (a cc/cmake build-dependency), unknown command-line flags.
 
 use crate::toml::{parse_toml, Toml, TomlTable};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One dependency entry of a manifest (a key may have several: normal + build + per platform).
 #[derive(Clone, Debug)]
@@ -69,6 +72,10 @@ struct Dep {
     platform: Option<String>,
     /// a path package directory, or None for a registry or git package
     path: Option<String>,
+    /// `path` is the manifest's own `path` key (not the root workspace's [patch] or
+    /// [workspace.dependencies]): what a third-party manifest names is no path package of the
+    /// person's (`Graph::follow`)
+    own_path: bool,
     /// a git package's source
     git: Option<GitSrc>,
     /// the version requirement (`version = ..`; "*" when none)
@@ -84,6 +91,23 @@ struct Target {
     required_features: Vec<String>,
     /// a test target built with the libtest harness (`harness = false`: its own `main`)
     harness: bool,
+    /// `test = false`: `cargo test` leaves it out unless it is named
+    test: bool,
+    /// `doctest = false` (a lib): `cargo test` runs none of its doc tests
+    doctest: bool,
+}
+
+impl Target {
+    fn enabled(&self, features: &BTreeSet<String>, explicit: bool) -> Result<bool, String> {
+        if self.required_features.iter().all(|f| features.contains(f)) {
+            return Ok(true);
+        }
+        if explicit {
+            return Err(format!("target `{}` requires the features: {}\nConsider enabling them by passing, e.g., `--features=\"{}\"`",
+                self.name, self.required_features.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", "), self.required_features.join(" ")));
+        }
+        Ok(false)
+    }
 }
 
 /// A git dependency's source: its repository (as the manifest spells the URL) and reference.
@@ -186,9 +210,7 @@ fn git_src(st: &TomlTable, at: &str, key: &str) -> Result<Option<GitSrc>, String
     if refs.len() > 1 {
         return Err(format!("{}: dependency ({}) specification is ambiguous. Only one of `branch`, `tag` or `rev` is allowed.", at, key));
     }
-    if crate::git::fetch::check_url(&url).is_err() {
-        return Err(format!("{}: `{}` is a git dependency on {}: makepad run fetches git repositories over https only", at, key, url));
-    }
+    crate::git::fetch::check_source_url(&url).map_err(|e| format!("{at}: `{key}` is a git dependency on {e}"))?;
     Ok(Some(GitSrc { url, reference: refs.pop().unwrap_or(GitRef::DefaultBranch) }))
 }
 
@@ -212,6 +234,8 @@ struct Manifest {
     bins: Vec<Target>,
     /// integration test targets: `[[test]]` plus discovered tests/*.rs, tests/*/main.rs
     tests: Vec<Target>,
+    /// examples: `[[example]]` plus discovered examples/*.rs, examples/*/main.rs
+    examples: Vec<Target>,
     features: BTreeMap<String, Vec<String>>,
     deps: Vec<Dep>,
     /// the keys of a registry package's dev-dependencies, which are not read (never built): a
@@ -248,6 +272,13 @@ impl Manifest {
     fn has_dep(&self, key: &str) -> bool {
         self.deps.iter().any(|d| d.key == key)
     }
+    fn optional_deps(&self) -> BTreeSet<String> {
+        self.deps.iter().filter(|d| d.optional).map(|d| d.key.clone()).collect()
+    }
+    fn implicit_features(&self) -> BTreeSet<String> {
+        let hidden: BTreeSet<&str> = self.features.values().flatten().filter_map(|v| v.strip_prefix("dep:")).collect();
+        self.deps.iter().filter(|d| d.optional && !hidden.contains(d.key.as_str())).map(|d| d.key.clone()).collect()
+    }
 }
 
 /// Lexical normalisation of an absolute path (`.` and `..` removed, no symlinks followed: cargo's
@@ -282,6 +313,22 @@ fn table<'a>(t: &'a TomlTable, k: &str) -> Option<&'a TomlTable> {
     t.get(k).and_then(|v| v.as_table())
 }
 
+/// The manifest's targets of one kind (`bin`, `test`, `example`, `bench`), as cargo reads them:
+/// `[[bin]]` headers or an inline array of tables (`bin = [{ name = "x" }]`), both in source
+/// order. Anything else under the key is an error, as in cargo, never a package without them.
+fn target_tables<'a>(t: &'a TomlTable, kind: &str, manifest: &str) -> Result<Vec<&'a TomlTable>, String> {
+    match t.get(kind) {
+        None => Ok(Vec::new()),
+        Some(Toml::ArrayOfTables(tables)) => Ok(tables.iter().collect()),
+        Some(Toml::Array(values)) => values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v.as_table().ok_or_else(|| format!("{manifest}: `{kind}` entry {} is not a table: each target is `{{ name = .. }}`", i + 1)))
+            .collect(),
+        Some(_) => Err(format!("{manifest}: `{kind}` is not an array of tables: write `[[{kind}]]` or `{kind} = [{{ name = .. }}]`")),
+    }
+}
+
 /// A `[patch]` replacement: a path package or a git source.
 #[derive(Clone, Debug)]
 enum Patch {
@@ -289,8 +336,18 @@ enum Patch {
     Git(GitSrc),
 }
 
+/// A package in Cargo.lock, with its source and dependency entries.
+struct LockPkg {
+    name: String,
+    version: String,
+    /// the full source string, or None for a path package
+    source: Option<String>,
+    /// the dependency entries as Cargo.lock spells them
+    deps: Vec<String>,
+}
+
 /// The workspace: root manifest dir, `[workspace.dependencies]`, `[workspace.package]`,
-/// `[patch.crates-io]` / `[patch."<git url>"]`, Cargo.lock's registry versions and git commits.
+/// `[patch.crates-io]` / `[patch."<git url>"]`, Cargo.lock's packages, registry versions and git commits.
 struct Workspace {
     root: String,
     ws_deps: TomlTable,
@@ -300,6 +357,10 @@ struct Workspace {
     lock: HashMap<String, Vec<String>>,
     /// Cargo.lock's git sources with their commits
     lock_git: Vec<(GitSrc, crate::gitstore::Oid)>,
+    /// all packages in Cargo.lock, including their dependency edges
+    lock_pkgs: Vec<LockPkg>,
+    /// package name to indices in lock_pkgs
+    lock_by_name: HashMap<String, Vec<usize>>,
     members: Vec<String>,
     excludes: Vec<String>,
     /// the root manifest has a `[package]`: cargo makes the root package a member
@@ -344,6 +405,9 @@ pub struct Resolver {
     /// crates-io's replacement (a vendored directory or a git repository) and the config file
     /// that names it
     vendor: Option<(Vendor, String)>,
+    /// the registry/src folder of CARGO_HOME, or $HOME/.cargo without it, where locked registry
+    /// packages are unpacked; a field so tests can give their own
+    registry_src: String,
     /// registry packages fetched for a program with neither a vendored directory nor a locked
     /// version: name -> (version, sources, the requirements that chose it)
     fetched: std::cell::RefCell<HashMap<String, (String, String, Vec<String>)>>,
@@ -352,11 +416,14 @@ pub struct Resolver {
     cfg: crate::cfg::CfgSet,
     /// `--allow-c`: registry packages that compile C are accepted (cargo builds them, native.rs)
     allow_c: bool,
+    /// Metadata describes packages without compiling them: keep their declared dev dependencies
+    /// and unify host/target features into the one node cargo metadata exposes per package.
+    metadata: bool,
 }
 
 fn read_toml(path: &str) -> Result<TomlTable, String> {
     let text = crate::vfs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
-    parse_toml(&text).map(|d| d.root).map_err(|e| format!("{}: {}", path, e))
+    parse_toml(&text).map(|d| d.root).map_err(|e| e.in_file(path))
 }
 
 impl Workspace {
@@ -389,6 +456,8 @@ impl Workspace {
         }
         let mut lock: HashMap<String, Vec<String>> = HashMap::new();
         let mut lock_git = Vec::new();
+        let mut lock_pkgs = Vec::new();
+        let mut lock_by_name: HashMap<String, Vec<usize>> = HashMap::new();
         if let Ok(l) = read_toml(&format!("{}/Cargo.lock", root)) {
             if let Some(pkgs) = l.get("package").and_then(|p| p.as_array_of_tables()) {
                 for p in pkgs {
@@ -401,6 +470,11 @@ impl Workspace {
                         if !lock_git.iter().any(|x: &(GitSrc, crate::gitstore::Oid)| x.0.same(&g.0)) {
                             lock_git.push(g);
                         }
+                    }
+                    if let (Some(name), Some(version)) = (s(p, "name"), s(p, "version")) {
+                        let pkg = LockPkg { name, version, source: src, deps: strs(p, "dependencies") };
+                        lock_by_name.entry(pkg.name.clone()).or_default().push(lock_pkgs.len());
+                        lock_pkgs.push(pkg);
                     }
                 }
             }
@@ -415,6 +489,8 @@ impl Workspace {
             patches,
             lock,
             lock_git,
+            lock_pkgs,
+            lock_by_name,
         })
     }
 
@@ -460,7 +536,7 @@ impl Workspace {
     /// Is `dir` a member? Cargo's members are the listed ones plus every path dependency of a
     /// member that lies inside the workspace root and is not excluded, transitively, through any
     /// dependency table (normal, dev, build, `[target.*]`; `workspace = true` entries by the
-    /// workspace's own path): apps/commercial names Stage's and Sandbox's crates that way.
+    /// workspace's own path): apps/commercial names two apps' crates that way.
     fn has_member(&self, dir: &str) -> bool {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut todo = self.member_dirs();
@@ -518,29 +594,83 @@ impl Resolver {
     pub fn with(sess: &std::sync::Arc<crate::Session>, dir: &str, git: GitPlaces) -> Result<Resolver, String> {
         let offline = crate::git::cargo::offline(std::path::Path::new(dir))?;
         let git = std::cell::RefCell::new(GitDeps { places: git, pins: None, mounts: Vec::new(), found: HashMap::new() });
-        Ok(Resolver { ws: std::rc::Rc::new(Workspace::load(&find_root(dir)?)?), git, offline, owners: HashMap::new(), vendor: vendor_dir(dir)?, fetched: Default::default(), manifests: Vec::new(), by_dir: HashMap::new(), cfg: crate::cfg::CfgSet::host(sess, &[]), // a check resolves C-compiling packages too: their scripts are not run without --allow-c
+        let home = std::env::var("CARGO_HOME").ok().or_else(|| std::env::var("HOME").ok().map(|h| format!("{}/.cargo", h))).unwrap_or_default();
+        let registry_src = format!("{}/registry/src", home);
+        Ok(Resolver { ws: std::rc::Rc::new(Workspace::load(&find_root(dir)?)?), git, offline, owners: HashMap::new(), vendor: vendor_dir(dir)?, registry_src, fetched: Default::default(), manifests: Vec::new(), by_dir: HashMap::new(), cfg: crate::cfg::CfgSet::host(sess, &[]), // a check resolves C-compiling packages too: their scripts are not run without --allow-c
             // (unitgraph::run_build_scripts) and a check links nothing (`const_fuel` is check-only)
-            allow_c: sess.options.allow_c || sess.options.const_fuel })
+            allow_c: sess.options.allow_c || sess.options.const_fuel, metadata: false })
     }
 
-    fn registry_dir(&self, name: &str, req: &str) -> Result<String, String> {
+    /// Return the sole registry version selected by the requesting package's lock edges and the
+    /// requirement. Ignore explicit non-registry sources. Every other versioned edge for this
+    /// dependency must name a package present in Cargo.lock.
+    fn locked_edge(&self, from: (&str, &str), dep: &str, req: &str) -> Result<Option<String>, String> {
+        let mut parents = self.ws.lock_by_name.get(from.0).into_iter().flatten().map(|&i| &self.ws.lock_pkgs[i]).filter(|p| p.version == from.1);
+        let Some(parent) = parents.next() else { return Ok(None) };
+        if parents.next().is_some() {
+            return Ok(None);
+        }
+        let targets = self.ws.lock_by_name.get(dep).map(Vec::as_slice).unwrap_or_default();
+        let mut versions = BTreeSet::new();
+        for edge in &parent.deps {
+            let (id, source) = match edge.split_once(" (") {
+                Some((id, source)) => {
+                    let Some(source) = source.strip_suffix(')') else { continue };
+                    (id, Some(source))
+                }
+                None => (edge.as_str(), None),
+            };
+            let mut parts = id.split_whitespace();
+            if parts.next() != Some(dep) || source.is_some_and(|s| !s.starts_with("registry+")) {
+                continue;
+            }
+            let version = parts.next();
+            if parts.next().is_some() {
+                continue;
+            }
+            let mut named = targets.iter().map(|&i| &self.ws.lock_pkgs[i]).filter(|p| {
+                (version.is_none() || version == Some(p.version.as_str())) && (source.is_none() || source == p.source.as_deref())
+            }).peekable();
+            if version.is_some() && named.peek().is_none() {
+                return Err(format!(
+                    "Cargo.lock has no package matching `{edge}` for dependency `{dep}` of `{} {}`. Regenerate the lock entry with `cargo update -p {dep}`.",
+                    parent.name, parent.version
+                ));
+            }
+            let mut registry = named.filter(|p| p.source.as_deref().is_some_and(|s| s.starts_with("registry+")));
+            let Some(pkg) = registry.next() else { continue };
+            if registry.next().is_some() {
+                continue;
+            }
+            if crate::registry::Version::parse(&pkg.version).is_some_and(|ver| crate::registry::matches(req, &ver)) {
+                versions.insert(pkg.version.as_str());
+            }
+        }
+        Ok(if versions.len() == 1 { versions.into_iter().next().map(str::to_string) } else { None })
+    }
+
+    fn registry_dir(&self, name: &str, req: &str, from: Option<(&str, &str)>) -> Result<String, String> {
+        let exact = from.map(|f| self.locked_edge(f, name, req)).transpose()?.flatten();
         match &self.vendor {
-            Some((Vendor::Dir(vdir), config)) => return self.vendored_dir(vdir, config, name),
+            Some((Vendor::Dir(vdir), config)) => return self.vendored_dir(vdir, config, name, req, exact.as_deref()),
             // the repository's package of that name (cargo's discovery, as for a git dependency)
             Some((Vendor::Git(src), config)) => return self.git_dir(src, name).map_err(|e| format!("{} (crates-io's replacement, {})", e, config)),
             None => {}
         }
-        let Some(vers) = self.ws.lock.get(name) else {
-            return self.fetched_dir(name, req);
+        let vers = if let Some(v) = exact {
+            vec![v]
+        } else {
+            let Some(vers) = self.ws.lock.get(name) else {
+                return self.fetched_dir(name, req);
+            };
+            // Cargo.lock may hold several versions of one package (bitflags 1 and 2 in one graph):
+            // only the ones the requirement accepts are candidates; without a parsable match, all.
+            let matching: Vec<String> = vers.iter().filter(|v| crate::registry::Version::parse(v).is_some_and(|ver| crate::registry::matches(req, &ver))).cloned().collect();
+            if matching.is_empty() { vers.clone() } else { matching }
         };
-        // Cargo.lock may hold several versions of one package (bitflags 1 and 2 in one graph):
-        // only the ones the requirement accepts are candidates; without a parsable match, all.
-        let matching: Vec<String> = vers.iter().filter(|v| crate::registry::Version::parse(v).is_some_and(|ver| crate::registry::matches(req, &ver))).cloned().collect();
-        let vers: &Vec<String> = if matching.is_empty() { vers } else { &matching };
-        let home = std::env::var("CARGO_HOME").ok().or_else(|| std::env::var("HOME").ok().map(|h| format!("{}/.cargo", h))).unwrap_or_default();
-        let src = format!("{}/registry/src", home);
-        for v in vers {
-            if let Ok(rd) = std::fs::read_dir(&src) {
+        let src = &self.registry_src;
+        for v in &vers {
+            if let Ok(rd) = std::fs::read_dir(src) {
                 for e in rd.flatten() {
                     let d = format!("{}/{}/{}-{}", src, e.file_name().to_string_lossy(), name, v);
                     if std::path::Path::new(&d).join("Cargo.toml").is_file() {
@@ -551,7 +681,7 @@ impl Resolver {
         }
         // the locked version from the crates.io index (registry.rs: cache first)
         let mut last = String::new();
-        for v in vers {
+        for v in &vers {
             match crate::registry::exact(name, v, self.offline).and_then(|r| crate::registry::sources(name, &r, self.offline)) {
                 Ok(d) => return Ok(d),
                 Err(e) => last = e,
@@ -578,9 +708,9 @@ impl Resolver {
     }
 
     /// Registry package `name` in the vendored directory `vdir`: `<name>` (one version) or
-    /// `<name>-<version>` (cargo vendor's names when it holds several); with Cargo.lock, the locked
-    /// version, without, the only one there.
-    fn vendored_dir(&self, vdir: &str, config: &str, name: &str) -> Result<String, String> {
+    /// `<name>-<version>` (cargo vendor's names when it holds several); only versions the requirement
+    /// accepts, with Cargo.lock, the locked version, without, the only matching one there.
+    fn vendored_dir(&self, vdir: &str, config: &str, name: &str, req: &str, exact: Option<&str>) -> Result<String, String> {
         let mut found: Vec<(String, String)> = Vec::new();
         for (entry, is_dir) in crate::vfs::read_dir(vdir).map_err(|e| format!("{} (crates-io's replacement, {}): {}", vdir, config, e))? {
             if !is_dir || !(entry == name || entry.strip_prefix(name).is_some_and(|r| r.starts_with('-') && r[1..].starts_with(|c: char| c.is_ascii_digit()))) {
@@ -594,6 +724,13 @@ impl Resolver {
                     }
                 }
             }
+        }
+        found.retain(|(v, _)| crate::registry::Version::parse(v).is_some_and(|ver| crate::registry::matches(req, &ver)));
+        if let Some(v) = exact {
+            return found.iter().find(|(version, _)| version == v).map(|(_, d)| d.clone()).ok_or_else(|| format!(
+                "registry package `{}` locked at {} is not vendored in {} (crates-io's replacement, {}): a vendored workspace never fetches from crates.io",
+                name, v, vdir, config
+            ));
         }
         let locked = self.ws.lock.get(name);
         let pick: Vec<&(String, String)> = match locked {
@@ -694,11 +831,14 @@ impl Resolver {
                 kind,
                 required_features: lt.map(|l| strs(l, "required-features")).unwrap_or_default(),
                 harness: lt.and_then(|l| b(l, "harness")).unwrap_or(true),
+                test: lt.and_then(|l| b(l, "test")).unwrap_or(true),
+                doctest: lt.and_then(|l| b(l, "doctest")).unwrap_or(true),
             }
         });
         // [[bin]] + discovered bins
         let mut bins: Vec<Target> = Vec::new();
-        let explicit = t.get("bin").and_then(|b| b.as_array_of_tables()).map(|v| v.to_vec()).unwrap_or_default();
+        let manifest = format!("{}/Cargo.toml", dir);
+        let explicit = target_tables(&t, "bin", &manifest)?;
         for bt in &explicit {
             let Some(bname) = s(bt, "name") else { continue };
             let path = match s(bt, "path") {
@@ -712,7 +852,7 @@ impl Resolver {
                     }
                 }
             };
-            bins.push(Target { name: bname, path, edition: s(bt, "edition").unwrap_or_else(|| edition.clone()), kind: vec!["bin".to_string()], required_features: strs(bt, "required-features"), harness: b(bt, "harness").unwrap_or(true) });
+            bins.push(Target { name: bname, path, edition: s(bt, "edition").unwrap_or_else(|| edition.clone()), kind: vec!["bin".to_string()], required_features: strs(bt, "required-features"), harness: b(bt, "harness").unwrap_or(true), test: b(bt, "test").unwrap_or(true), doctest: false });
         }
         // autobins: default on, except for edition 2015 packages with explicit [[bin]] targets
         let autobins = match b(pkg, "autobins") {
@@ -741,7 +881,7 @@ impl Resolver {
             for (n, p) in found {
                 // an explicit target with that name or path replaces the discovered one
                 if !bins.iter().any(|b| b.name == n || b.path == p) {
-                    bins.push(Target { name: n, path: p, edition: edition.clone(), kind: vec!["bin".to_string()], required_features: Vec::new(), harness: true });
+                    bins.push(Target { name: n, path: p, edition: edition.clone(), kind: vec!["bin".to_string()], required_features: Vec::new(), harness: true, test: true, doctest: false });
                 }
             }
         }
@@ -749,7 +889,7 @@ impl Resolver {
         // unless `autotests = false`; an explicit target replaces the discovered one of its name
         // or path; edition 2015 packages with explicit [[test]] targets discover none)
         let mut tests: Vec<Target> = Vec::new();
-        let explicit_tests = t.get("test").and_then(|b| b.as_array_of_tables()).map(|v| v.to_vec()).unwrap_or_default();
+        let explicit_tests = target_tables(&t, "test", &manifest)?;
         for tt in &explicit_tests {
             let Some(tname) = s(tt, "name") else { continue };
             let path = match s(tt, "path") {
@@ -762,7 +902,7 @@ impl Resolver {
                     }
                 }
             };
-            tests.push(Target { name: tname, path, edition: s(tt, "edition").unwrap_or_else(|| edition.clone()), kind: vec!["test".to_string()], required_features: strs(tt, "required-features"), harness: b(tt, "harness").unwrap_or(true) });
+            tests.push(Target { name: tname, path, edition: s(tt, "edition").unwrap_or_else(|| edition.clone()), kind: vec!["test".to_string()], required_features: strs(tt, "required-features"), harness: b(tt, "harness").unwrap_or(true), test: b(tt, "test").unwrap_or(true), doctest: false });
         }
         let autotests = match b(pkg, "autotests") {
             Some(v) => v,
@@ -785,7 +925,53 @@ impl Resolver {
             found.sort();
             for (n, p) in found {
                 if !tests.iter().any(|x| x.name == n || x.path == p) {
-                    tests.push(Target { name: n, path: p, edition: edition.clone(), kind: vec!["test".to_string()], required_features: Vec::new(), harness: true });
+                    tests.push(Target { name: n, path: p, edition: edition.clone(), kind: vec!["test".to_string()], required_features: Vec::new(), harness: true, test: true, doctest: false });
+                }
+            }
+        }
+        // [[example]] + discovered examples (cargo's target discovery: examples/*.rs and
+        // examples/*/main.rs unless `autoexamples = false`, as for tests). A `crate-type` other
+        // than `bin` is a library example: no program to run.
+        let mut examples: Vec<Target> = Vec::new();
+        let explicit_examples = target_tables(&t, "example", &manifest)?;
+        for et in &explicit_examples {
+            let Some(ename) = s(et, "name") else { continue };
+            let path = match s(et, "path") {
+                Some(p) => join(&dir, &p),
+                None => {
+                    let cands = [format!("{}/examples/{}.rs", dir, ename), format!("{}/examples/{}/main.rs", dir, ename)];
+                    match cands.iter().find(|c| crate::vfs::is_file(c)) {
+                        Some(p) => p.clone(),
+                        None => continue,
+                    }
+                }
+            };
+            let types = strs(et, "crate-type");
+            let kind = if types.is_empty() || types.iter().any(|t| t == "bin") { vec!["example".to_string()] } else { types };
+            examples.push(Target { name: ename, path, edition: s(et, "edition").unwrap_or_else(|| edition.clone()), kind, required_features: strs(et, "required-features"), harness: b(et, "harness").unwrap_or(true), test: b(et, "test").unwrap_or(false), doctest: false });
+        }
+        let autoexamples = match b(pkg, "autoexamples") {
+            Some(v) => v,
+            None => edition != "2015" || explicit_examples.is_empty(),
+        };
+        if autoexamples {
+            let mut found: Vec<(String, String)> = Vec::new();
+            if let Ok(rd) = crate::vfs::read_dir(format!("{}/examples", dir)) {
+                for (n, is_dir) in rd {
+                    if is_dir {
+                        let p = format!("{}/examples/{}/main.rs", dir, n);
+                        if crate::vfs::is_file(&p) {
+                            found.push((n, p));
+                        }
+                    } else if let Some(stem) = n.strip_suffix(".rs") {
+                        found.push((stem.to_string(), format!("{}/examples/{}", dir, n)));
+                    }
+                }
+            }
+            found.sort();
+            for (n, p) in found {
+                if !examples.iter().any(|x| x.name == n || x.path == p) {
+                    examples.push(Target { name: n, path: p, edition: edition.clone(), kind: vec!["example".to_string()], required_features: Vec::new(), harness: true, test: false, doctest: false });
                 }
             }
         }
@@ -835,6 +1021,7 @@ impl Resolver {
                 let package = s(&st, "package").unwrap_or_else(|| key.clone());
                 let mut git = git_src(&st, &format!("{}/Cargo.toml", dir), key)?;
                 let mut path = s(&st, "path").map(|p| join(&base_dir, &p));
+                let own_path = path.is_some() && !from_ws;
                 // the root workspace's [patch] of the dependency's source (crates-io or its repository)
                 if path.is_none() && (git.is_some() || !st.contains_key("registry")) {
                     let src = git.as_ref().map_or_else(|| "crates-io".to_string(), |g| canonical_url(&g.url));
@@ -856,6 +1043,7 @@ impl Resolver {
                     default_features: b(&st, "default-features").or_else(|| b(&st, "default_features")).unwrap_or(true),
                     features: strs(&st, "features"),
                     platform: platform.clone(),
+                    own_path,
                     path,
                     git,
                     req: s(&st, "version").unwrap_or_else(|| "*".to_string()),
@@ -865,11 +1053,11 @@ impl Resolver {
         };
         add(&mut deps, table(&t, "dependencies"), false, false, None)?;
         add(&mut deps, table(&t, "build-dependencies").or_else(|| table(&t, "build_dependencies")), true, false, None)?;
-        // a registry package's dev-dependencies are never built (only the root package's tests are):
-        // only their keys are kept
+        // A registry package's dev-dependencies are never built (only the root package's tests
+        // are): keep just their keys, except when metadata needs the declared dependencies.
         let mut dev_keys: Vec<String> = Vec::new();
         let dev_tbl = table(&t, "dev-dependencies").or_else(|| table(&t, "dev_dependencies"));
-        if !registry {
+        if !registry || self.metadata {
             add(&mut deps, dev_tbl, false, true, None)?;
         } else if let Some(d) = dev_tbl {
             dev_keys.extend(d.keys().cloned());
@@ -880,7 +1068,7 @@ impl Resolver {
                     add(&mut deps, table(v, "dependencies"), false, false, Some(plat.clone()))?;
                     add(&mut deps, table(v, "build-dependencies").or_else(|| table(v, "build_dependencies")), true, false, Some(plat.clone()))?;
                     let dev_tbl = table(v, "dev-dependencies").or_else(|| table(v, "dev_dependencies"));
-                    if !registry {
+                    if !registry || self.metadata {
                         add(&mut deps, dev_tbl, false, true, Some(plat.clone()))?;
                     } else if let Some(d) = dev_tbl {
                         dev_keys.extend(d.keys().cloned());
@@ -889,7 +1077,7 @@ impl Resolver {
             }
         }
         let i = self.manifests.len();
-        self.manifests.push(Manifest { dir: dir.clone(), name, version, edition, links, build, lib, bins, tests, features, deps, dev_keys, proc_macro, source });
+        self.manifests.push(Manifest { dir: dir.clone(), name, version, edition, links, build, lib, bins, tests, examples, features, deps, dev_keys, proc_macro, source });
         self.by_dir.insert(dir, i);
         Ok(i)
     }
@@ -906,7 +1094,7 @@ impl Resolver {
     /// The package directory a dependency entry names, and the package's source. A path inside a
     /// mounted repository is part of that git source (cargo: a git package's path dependencies
     /// in its repository share its source id).
-    fn dep_dir(&self, d: &Dep) -> Result<(String, Source), String> {
+    fn dep_dir(&self, d: &Dep, from: Option<(&str, &str)>) -> Result<(String, Source), String> {
         if let Some(p) = &d.path {
             let g = self.git.borrow();
             return Ok(match g.mounts.iter().find(|m| *p == m.1 || p.starts_with(&format!("{}/", m.1))) {
@@ -917,7 +1105,7 @@ impl Resolver {
         if let Some(src) = &d.git {
             return self.git_dir(src, &d.package).map(|r| (r, Source::Git(src.clone())));
         }
-        self.registry_dir(&d.package, &d.req).map(|r| (r, Source::Registry))
+        self.registry_dir(&d.package, &d.req, from).map(|r| (r, Source::Registry))
     }
 
     /// The folder of package `package` in the git source `src` (fetched and mounted once).
@@ -1023,7 +1211,7 @@ impl Resolver {
             let mut g = self.git.borrow_mut();
             let pins = g.pins.get_or_insert_with(BTreeMap::new);
             pins.insert(src.id(), crate::gitstore::hex(commit));
-            let mut text = String::from("# makepad run's pins of git dependencies Cargo.lock does not list: <source id>\t<commit>\n");
+            let mut text = String::from("# Relax's pins of git dependencies Cargo.lock does not list: <source id>\t<commit>\n");
             for (id, c) in pins.iter() {
                 text.push_str(&format!("{}\t{}\n", id, c));
             }
@@ -1039,17 +1227,22 @@ impl Resolver {
     }
 
     /// The workspace member named `package` (members, and path dependencies under the root).
+    /// A manifest that does not load is passed over while another may be the package; when none
+    /// is, its error is the answer (a duplicate key in the package's own manifest read as "not a
+    /// member"), the ones whose text names the package first.
     fn find_member(&mut self, package: &str) -> Result<usize, String> {
         let mut queue: Vec<String> = self.ws.member_dirs();
+        // manifests that did not load: (names the package, error), in the order met
+        let mut broken: Vec<(bool, String)> = Vec::new();
         // fast path: a member whose manifest names the package (parsed only when the text matches)
         let needle = format!("\"{}\"", package);
         for d in &queue {
             let path = format!("{}/Cargo.toml", d);
             if crate::vfs::read_to_string(&path).is_ok_and(|t| t.contains(&needle)) {
-                if let Ok(i) = self.load(d, Source::Path) {
-                    if self.manifests[i].name == package {
-                        return Ok(i);
-                    }
+                match self.load(d, Source::Path) {
+                    Ok(i) if self.manifests[i].name == package => return Ok(i),
+                    Ok(_) => {}
+                    Err(e) => broken.push((true, e)),
                 }
             }
         }
@@ -1059,7 +1252,15 @@ impl Resolver {
             if !seen.insert(d.clone()) || !crate::vfs::is_file(format!("{}/Cargo.toml", d)) {
                 continue;
             }
-            let Ok(i) = self.load(&d, Source::Path) else { continue };
+            let i = match self.load(&d, Source::Path) {
+                Ok(i) => i,
+                Err(e) => {
+                    if !broken.iter().any(|b| b.1 == e) {
+                        broken.push((false, e));
+                    }
+                    continue;
+                }
+            };
             if self.manifests[i].name == package {
                 return Ok(i);
             }
@@ -1071,23 +1272,89 @@ impl Resolver {
                 }
             }
         }
-        Err(format!("package `{}` is not a member of the workspace at {}", package, self.ws.root))
+        if !broken.is_empty() {
+            broken.sort_by_key(|b| !b.0);
+            let errs: Vec<&str> = broken.iter().map(|b| b.1.as_str()).collect();
+            return Err(format!(
+                "{}\n(package `{}` was not found in the workspace at {}: {} see above)",
+                errs.join("\n"),
+                package,
+                self.ws.root,
+                if errs.len() == 1 {
+                    "a member's manifest does not load,".to_string()
+                } else {
+                    format!("{} members' manifests do not load,", errs.len())
+                }
+            ));
+        }
+        Err(format!(
+            "package `{}` is not a member of the workspace at {}: no member or path dependency there has that name (check the name; a private repository's package needs that repository checked out under apps/, e.g. apps/commercial)",
+            package, self.ws.root
+        ))
     }
 }
 
-/// The test programs of the workspace member `package`: whether it has a lib target, its bin
-/// targets with `harness = true`, and its integration test targets by name with their source paths
+/// The enabled test programs of the workspace member `package`: its lib target, bin targets,
+/// and integration test targets by name with their source paths
 /// (cargo test's order: the lib's unit tests, the bins' unit tests, then the test targets by name).
-/// The package's lib path, bins and integration tests: (name, path, harness) each.
-pub fn test_targets(sess: &std::sync::Arc<crate::Session>, dir: &str, package: &str) -> Result<(Option<String>, Vec<(String, String, bool)>, Vec<(String, String, bool)>), String> {
+/// The package's lib path, bins and integration tests: (name, path, harness) each. Missing
+/// required features skip implicit targets and reject explicitly named targets before any run.
+pub fn test_targets(sess: &std::sync::Arc<crate::Session>, dir: &str, package: &str, flags: &[String], bin_names: &[String], test_names: &[String], example_names: &[String]) -> Result<TestTargets, String> {
+    let o = parse_flags(flags)?;
     let mut r = Resolver::new(sess, dir)?;
     let i = r.find_member(package)?;
     let m = &r.manifests[i];
-    let mut bins: Vec<(String, String, bool)> = m.bins.iter().map(|t| (t.name.clone(), t.path.clone(), t.harness)).collect();
-    bins.sort();
-    let mut tests: Vec<(String, String, bool)> = m.tests.iter().map(|t| (t.name.clone(), t.path.clone(), t.harness)).collect();
-    tests.sort();
-    Ok((m.lib.as_ref().map(|l| l.path.clone()), bins, tests))
+    let features = enabled_features(&m.features, &m.implicit_features(), &m.optional_deps(), &o).map_err(|e| format!("package `{package}`: {e}"))?;
+    let enabled = |targets: &[Target], names: &[String]| -> Result<Vec<(String, String, bool)>, String> {
+        let mut out = Vec::new();
+        for t in targets {
+            let named = names.contains(&t.name);
+            if (t.test || named) && t.enabled(&features, named)? {
+                out.push((t.name.clone(), t.path.clone(), t.harness));
+            }
+        }
+        out.sort();
+        Ok(out)
+    };
+    let bins = enabled(&m.bins, bin_names)?;
+    let tests = enabled(&m.tests, test_names)?;
+    let examples = enabled(&m.examples, example_names)?;
+    let every = |targets: &[Target]| -> Result<Vec<(String, String, bool)>, String> {
+        let mut out = Vec::new();
+        for t in targets {
+            if t.enabled(&features, false)? {
+                out.push((t.name.clone(), t.path.clone(), t.harness));
+            }
+        }
+        out.sort();
+        Ok(out)
+    };
+    let all_bins = every(&m.bins)?;
+    let all_examples = every(&m.examples)?;
+    Ok(TestTargets { lib: m.lib.as_ref().map(|l| LibTarget { path: l.path.clone(), test: l.test, doctest: l.doctest }), bins, tests, examples, all_bins, all_examples })
+}
+
+/// A package's targets as `cargo test` selects them (`test_targets`): the lib, and (name, source
+/// path, harness) of each bin, integration test and example with `test = true` or named.
+pub struct TestTargets {
+    pub lib: Option<LibTarget>,
+    pub bins: Vec<(String, String, bool)>,
+    pub tests: Vec<(String, String, bool)>,
+    pub examples: Vec<(String, String, bool)>,
+    /// every bin whose required features are on, `test = false` ones too: what cargo builds
+    /// beside an integration test (its CARGO_BIN_EXE_<name>)
+    pub all_bins: Vec<(String, String, bool)>,
+    /// every example whose required features are on (`--examples`, cargo's "all example targets")
+    pub all_examples: Vec<(String, String, bool)>,
+}
+
+/// The package's lib as `cargo test` sees it.
+pub struct LibTarget {
+    pub path: String,
+    /// `[lib] test = false`: its unit tests run only when asked for (`--lib`)
+    pub test: bool,
+    /// `[lib] doctest = false`: it has no doc tests to run
+    pub doctest: bool,
 }
 
 /// The folder of the workspace member `package` of the workspace containing `dir`.
@@ -1097,16 +1364,19 @@ pub fn package_dir(sess: &std::sync::Arc<crate::Session>, dir: &str, package: &s
     Ok(r.manifests[i].dir.clone())
 }
 
-/// What a package asks of its run's environment: its manifest's
-/// `[package.metadata.makepad.run-env]` table of `NAME = "value"` lines. The loader applies it to every run of the package, from a
-/// checkout or from the stores; a variable the environment already sets wins.
-pub fn run_env(manifest: &str) -> Vec<(String, String)> {
+/// What a package asks of its program's environment: its manifest's
+/// `[package.metadata.relax.run-env]` table of `NAME = "value"` lines. The loader gives it to the
+/// program of every run of the package, from a checkout or from the stores, and to the program
+/// alone (progenv `set_run_env`); a variable the environment already sets wins. A name that
+/// steers Relax or the tools it runs (`run_env_refused`) is an error naming it: a package does
+/// not grant itself `--allow-c` or load a library into the loader.
+pub fn run_env(manifest: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     let mut inside = false;
     for line in manifest.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') {
-            inside = line == "[package.metadata.makepad.run-env]";
+            inside = line == "[package.metadata.relax.run-env]";
             continue;
         }
         if !inside {
@@ -1116,12 +1386,49 @@ pub fn run_env(manifest: &str) -> Vec<(String, String)> {
             let (k, v) = (k.trim(), v.trim());
             if let Some(v) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
                 if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    if run_env_refused(k) {
+                        return Err(format!("[package.metadata.relax.run-env] sets {k}, which a package may not set: Relax's own settings (RELAX_*, such as RELAX_ALLOW_C: `--allow-c` is the person's) and the names the loader, the C toolchain and cargo read (LD_*, DYLD_*, CC, CXX, AR, LINKER, C/CXX/CPP/LD FLAGS, RUSTC*, RUSTFLAGS, CARGO*)"));
+                    }
                     out.push((k.to_string(), v.to_string()));
                 }
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// The names a package's run-env may not set: Relax's own (`RELAX_*`: its options, such as
+/// `RELAX_ALLOW_C`, and its run's facts), the dynamic loader's (`LD_*`, `DYLD_*`), the C
+/// toolchain's (`CC`, `CXX`, `AR`, `LINKER`, the C flags, and their per-target forms such as
+/// `CC_<target>` and `TARGET_CC`), cargo's and rustc's (`CARGO*`, `RUSTC*`, `RUSTFLAGS`,
+/// `RUSTDOC*`). Without case: a
+/// Windows name has none.
+pub fn run_env_refused(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    let tool = |t: &str| n == t || n.starts_with(&format!("{t}_")) || n.ends_with(&format!("_{t}"));
+    ["RELAX_", "LD_", "DYLD_", "RUSTC", "RUSTFLAGS", "RUSTDOC", "CARGO"].iter().any(|p| n.starts_with(p))
+        || ["CC", "CXX", "AR", "LINKER", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"].iter().any(|t| tool(t))
+}
+
+/// What a confined build script's `rustc-env` says of a refused name (`script_env_refused`).
+pub const SCRIPT_ENV_PRINCIPLE: &str = "a third-party build script sets variables for the program, never for Relax, makepad, the loader or the tools they start";
+
+/// The names a confined build script's `rustc-env` may not set. The value lands in the host
+/// process, which the program shares with Relax, makepad, the dynamic loader and every tool they
+/// start (a rebuild's scripts, a self-exec run, git, ssh, a linker): a third-party script sets
+/// variables for the program, never for them (SCRIPT_ENV_PRINCIPLE). So every name that steers
+/// one of them is refused: `run_env_refused`'s, the program search (`PATH`, the Windows loader's
+/// too), the loader's (`LD_*`, `DYLD_*`), Relax's and makepad's (`RELAX_*`, `MAKEPAD_*`), cargo's,
+/// rustc's and rustup's (`CARGO*`, `RUSTC*`, `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTUP_*`), git's and
+/// ssh's (`GIT_*`, `SSH_*`), the home and temp folders (`HOME`, `TMPDIR`, `TMP`, `TEMP`,
+/// `XDG_*`), the shell (`SHELL`) and the network's route (`HTTP_PROXY`, `HTTPS_PROXY`,
+/// `ALL_PROXY`, `NO_PROXY`). Without case: a Windows name has none, and the proxies are read in
+/// either.
+pub fn script_env_refused(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    run_env_refused(name)
+        || ["LD_", "DYLD_", "RELAX_", "MAKEPAD_", "CARGO", "RUSTC", "RUSTUP_", "GIT_", "SSH_", "XDG_"].iter().any(|p| n.starts_with(p))
+        || ["PATH", "RUSTFLAGS", "RUSTDOCFLAGS", "HOME", "TMPDIR", "TMP", "TEMP", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"].contains(&n.as_str())
 }
 
 /// The folders of a repository's tree (a commit's path table) whose Cargo.toml cargo's package
@@ -1213,7 +1520,7 @@ fn vendor_dir(dir: &str) -> Result<Option<(Vendor, String)>, String> {
     }
     match s(src, "directory") {
         Some(p) => Ok(Some((Vendor::Dir(join(d, &p)), config))),
-        None => Err(format!("{}/.cargo: [source.{}] is neither a `directory` nor a `git` source: makepad run reads vendored crates and git repositories only", d, with)),
+        None => Err(format!("{}/.cargo: [source.{}] is neither a `directory` nor a `git` source: Relax reads vendored crates and git repositories only", d, with)),
     }
 }
 
@@ -1225,9 +1532,9 @@ enum Vendor {
 
 /// cargo's target directory for a start folder (what `cargo metadata` reports as
 /// `target_directory`): CARGO_TARGET_DIR, else CARGO_BUILD_TARGET_DIR (relative to the current
-/// folder), else `[build] target-dir` of the nearest `.cargo/config.toml` (or `.cargo/config`)
-/// at or above `dir`, then of $CARGO_HOME's config (relative to the folder holding that
-/// `.cargo`), else `<workspace root>/target` (find_root).
+/// folder), else `[build] target-dir` of the first cargo config file that sets it
+/// (cargo_config_files: the nearest at or above `dir`, then $CARGO_HOME's; relative to the folder
+/// holding that `.cargo`), else `<workspace root>/target` (find_root).
 pub fn target_dir(dir: &str) -> Result<String, String> {
     for k in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
         if let Some(v) = std::env::var(k).ok().filter(|v| !v.is_empty()) {
@@ -1235,34 +1542,9 @@ pub fn target_dir(dir: &str) -> Result<String, String> {
             return Ok(join(&cwd, &v));
         }
     }
-    let config_target = |d: &str, path: &str| -> Result<Option<String>, String> {
-        Ok(table(&read_toml(path)?, "build").and_then(|b| s(b, "target-dir")).map(|t| join(d, &t)))
-    };
-    let mut cur = Some(normalize(dir));
-    while let Some(d) = cur {
-        for f in ["config.toml", "config"] {
-            let path = format!("{}/.cargo/{}", d, f);
-            if crate::vfs::is_file(&path) {
-                if let Some(t) = config_target(&d, &path)? {
-                    return Ok(t);
-                }
-                break;
-            }
-        }
-        cur = parent(&d);
-    }
-    let home = std::env::var("CARGO_HOME").ok().filter(|h| !h.is_empty()).map(|h| normalize(&h)).or_else(|| {
-        std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok().map(|h| format!("{}/.cargo", normalize(&h)))
-    });
-    if let Some(home) = home {
-        for f in ["config.toml", "config"] {
-            let path = format!("{}/{}", home, f);
-            if crate::vfs::is_file(&path) {
-                if let Some(t) = config_target(&parent(&home).unwrap_or_default(), &path)? {
-                    return Ok(t);
-                }
-                break;
-            }
+    for (d, path) in cargo_config_files(dir) {
+        if let Some(t) = table(&read_toml(&path)?, "build").and_then(|b| s(b, "target-dir")) {
+            return Ok(join(&d, &t));
         }
     }
     Ok(format!("{}/target", find_root(dir)?))
@@ -1270,6 +1552,408 @@ pub fn target_dir(dir: &str) -> Result<String, String> {
 
 pub fn find_root(dir: &str) -> Result<String, String> {
     find_root_in(dir, None)
+}
+
+/// The cargo config files for a start folder, in cargo's order (GlobalContext::walk_tree): the
+/// `.cargo/config` (else `.cargo/config.toml`) of `dir` and of every folder above it, then
+/// $CARGO_HOME's when none of those is it. Each with the folder its relative paths resolve
+/// against: the one holding that `.cargo` (the folder above CARGO_HOME for its config).
+pub fn cargo_config_files(dir: &str) -> Vec<(String, String)> {
+    let in_dir = |d: &str| ["config", "config.toml"].iter().map(|f| format!("{}/{}", d, f)).find(|p| crate::vfs::is_file(p));
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut cur = Some(normalize(dir));
+    while let Some(d) = cur {
+        if let Some(path) = in_dir(&format!("{}/.cargo", d)) { files.push((d.clone(), path)); }
+        cur = parent(&d);
+    }
+    let home = std::env::var("CARGO_HOME").ok().filter(|h| !h.is_empty()).map(|h| normalize(&h)).or_else(|| {
+        std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok().map(|h| format!("{}/.cargo", normalize(&h)))
+    });
+    if let Some(path) = home.as_deref().and_then(in_dir) {
+        if !files.iter().any(|(_, p)| *p == path) { files.push((parent(home.as_deref().unwrap_or_default()).unwrap_or_default(), path)); }
+    }
+    files
+}
+
+/// cargo's `[env]` configuration as it applies for a start folder (GlobalContext::env_config):
+/// what cargo hands its rustc, build scripts and `cargo run` programs beside the variables it sets
+/// itself. The `[env]` tables of the config files (cargo_config_files) merge as cargo merges
+/// config: the nearest file's value wins, a `{ value, force, relative }` entry merges field by
+/// field, and a string in one file against a table in another is an error. A `relative` value is
+/// joined to the folder of the file its `value` comes from (Path::join: unnormalized, an absolute
+/// value stands). An entry applies when it is `force`d or the process environment lacks the
+/// variable. CARGO_HOME, RUSTUP_HOME and RUSTUP_TOOLCHAIN may not be set there. Nor are Relax's
+/// own names (`RELAX_*`, progenv `reserved`): a repository's configuration does not set what a
+/// Relax host or a build script's host reads, such as its trust settings; each is left out and
+/// named in the second list (`<file>: [env] `<name>``), for the run to say so.
+pub fn cargo_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+    // a plain string, or the table's (value and its file's folder, force, relative)
+    enum Entry { Plain(String), Options(Option<(String, String)>, Option<bool>, Option<bool>) }
+    let mut env: BTreeMap<String, (Entry, String)> = BTreeMap::new();
+    for (base, path) in cargo_config_files(dir) {
+        let t = read_toml(&path)?;
+        let Some(tab) = t.get("env") else { continue };
+        let Toml::Table(tab) = tab else { return Err(format!("{}: `env` is not a table", path)) };
+        for (k, v) in tab {
+            let flag = |e: &TomlTable, f: &str| match e.get(f) {
+                None => Ok(None),
+                Some(Toml::Bool(x, _)) => Ok(Some(*x)),
+                Some(_) => Err(format!("{}: [env] `{}`: `{}` is not a boolean", path, k, f)),
+            };
+            let new = match v {
+                Toml::Str(value, _) => Entry::Plain(value.clone()),
+                Toml::Table(e) => {
+                    let value = match e.get("value") {
+                        None => None,
+                        Some(Toml::Str(value, _)) => Some((value.clone(), base.clone())),
+                        Some(_) => return Err(format!("{}: [env] `{}`: `value` is not a string", path, k)),
+                    };
+                    Entry::Options(value, flag(e, "force")?, flag(e, "relative")?)
+                }
+                _ => return Err(format!("{}: [env] `{}` is neither a string nor a table", path, k)),
+            };
+            match env.get_mut(k) {
+                None => { env.insert(k.clone(), (new, path.clone())); }
+                Some((Entry::Plain(_), _)) if matches!(new, Entry::Plain(_)) => {}
+                Some((Entry::Options(value, force, relative), _)) if matches!(new, Entry::Options(..)) => {
+                    let Entry::Options(v2, f2, r2) = new else { unreachable!() };
+                    if value.is_none() { *value = v2; }
+                    if force.is_none() { *force = f2; }
+                    if relative.is_none() { *relative = r2; }
+                }
+                Some((_, first)) => return Err(format!("failed to merge [env] `{}` between {} and {}: a string against a table", k, first, path)),
+            }
+        }
+    }
+    let (mut out, mut ignored) = (Vec::new(), Vec::new());
+    for (k, (e, path)) in env {
+        if ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"].contains(&k.as_str()) {
+            return Err(format!("{}: setting the `{}` environment variable is not supported in the `[env]` configuration table", path, k));
+        }
+        if crate::progenv::reserved(k.as_bytes()) {
+            ignored.push(format!("{}: [env] `{}`", path, k));
+            continue;
+        }
+        let (value, force) = match e {
+            Entry::Plain(value) => (value, false),
+            Entry::Options(None, _, _) => return Err(format!("{}: [env] `{}` is a table without a `value`", path, k)),
+            Entry::Options(Some((value, base)), force, relative) => {
+                let value = if relative == Some(true) { std::path::Path::new(&base).join(&value).to_string_lossy().into_owned() } else { value };
+                (value, force == Some(true))
+            }
+        };
+        if force || std::env::var_os(&k).is_none() { out.push((k, value)); }
+    }
+    Ok((out, ignored))
+}
+
+/// What a cargo profile sets that changes what a program's code does: `debug-assertions`
+/// (cfg(debug_assertions): `debug_assert!`, and the items and tests under the cfg) and
+/// `overflow-checks` (cfg(overflow_checks), and the overflow panics of arithmetic, shifts and
+/// negation). rustc sets each cfg when its check is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProfileChecks {
+    pub debug_assertions: bool,
+    pub overflow_checks: bool,
+}
+
+impl ProfileChecks {
+    /// The cfg names these settings turn on (rustc_session config.rs default_configuration).
+    pub fn cfgs(self) -> impl Iterator<Item = &'static str> {
+        [(self.debug_assertions, "debug_assertions"), (self.overflow_checks, "overflow_checks")].into_iter().filter_map(|(on, name)| on.then_some(name))
+    }
+}
+
+/// What a package's build script is told of the profile it builds for, as cargo tells it
+/// (custom_build.rs): PROFILE (`release` when the profile is `release` or inherits it, else
+/// `debug`), OPT_LEVEL and DEBUG (whether debug info is on) as the package's profile sets them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScriptProfile {
+    pub release: bool,
+    /// `0`-`3`, `s` or `z`
+    pub opt_level: char,
+    pub debuginfo: bool,
+}
+
+impl ScriptProfile {
+    /// A `relax run`'s: it builds as the release profile does (no debug assertions or overflow
+    /// checks), whatever `cargo run`'s dev profile would.
+    pub const RUN: ScriptProfile = ScriptProfile { release: true, opt_level: '3', debuginfo: false };
+
+    pub fn env(self) -> [(&'static str, String); 3] {
+        [("PROFILE", if self.release { "release" } else { "debug" }.to_string()), ("OPT_LEVEL", self.opt_level.to_string()), ("DEBUG", self.debuginfo.to_string())]
+    }
+}
+
+/// The settings as one profile table, or one package's override in it, sets them.
+#[derive(Clone, Copy, Default, Debug)]
+struct ChecksSet {
+    debug_assertions: Option<bool>,
+    overflow_checks: Option<bool>,
+    opt_level: Option<char>,
+    debuginfo: Option<bool>,
+}
+
+impl ChecksSet {
+    /// `self`, with what it leaves unset taken from `lower`.
+    fn over(self, lower: ChecksSet) -> ChecksSet {
+        ChecksSet {
+            debug_assertions: self.debug_assertions.or(lower.debug_assertions),
+            overflow_checks: self.overflow_checks.or(lower.overflow_checks),
+            opt_level: self.opt_level.or(lower.opt_level),
+            debuginfo: self.debuginfo.or(lower.debuginfo),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.debug_assertions.is_none() && self.overflow_checks.is_none() && self.opt_level.is_none() && self.debuginfo.is_none()
+    }
+
+    fn apply(self, to: ProfileChecks) -> ProfileChecks {
+        ProfileChecks { debug_assertions: self.debug_assertions.unwrap_or(to.debug_assertions), overflow_checks: self.overflow_checks.unwrap_or(to.overflow_checks) }
+    }
+
+    fn apply_script(self, to: ScriptProfile) -> ScriptProfile {
+        ScriptProfile { release: to.release, opt_level: self.opt_level.unwrap_or(to.opt_level), debuginfo: self.debuginfo.unwrap_or(to.debuginfo) }
+    }
+
+    /// The settings of a profile's table (or a package's table in it) in the file `path`.
+    fn read(t: &TomlTable, path: &str, what: &str) -> Result<ChecksSet, String> {
+        let flag = |k: &str| match t.get(k) {
+            None => Ok(None),
+            Some(Toml::Bool(x, _)) => Ok(Some(*x)),
+            Some(_) => Err(format!("{path}: {what} `{k}` is not a boolean")),
+        };
+        let opt_level = match t.get("opt-level") {
+            None => None,
+            Some(Toml::Num(n, _)) if n.fract() == 0.0 && (0.0..=3.0).contains(n) => Some(char::from(b'0' + *n as u8)),
+            Some(Toml::Str(v, _)) => Some(opt_level(v).ok_or_else(|| format!("{path}: {what} `opt-level` `{v}` is none of 0-3, s, z"))?),
+            Some(_) => return Err(format!("{path}: {what} `opt-level` is none of 0-3, s, z")),
+        };
+        let debuginfo = match t.get("debug") {
+            None => None,
+            Some(Toml::Bool(x, _)) => Some(*x),
+            Some(Toml::Num(n, _)) if n.fract() == 0.0 && (0.0..=2.0).contains(n) => Some(*n != 0.0),
+            Some(Toml::Str(v, _)) => Some(debuginfo(v).ok_or_else(|| format!("{path}: {what} `debug` `{v}` is no debug info level"))?),
+            Some(_) => return Err(format!("{path}: {what} `debug` is no debug info level")),
+        };
+        Ok(ChecksSet { debug_assertions: flag("debug-assertions")?, overflow_checks: flag("overflow-checks")?, opt_level, debuginfo })
+    }
+}
+
+/// A profile's `opt-level` as written (`3`, `"s"`).
+fn opt_level(v: &str) -> Option<char> {
+    matches!(v, "0" | "1" | "2" | "3" | "s" | "z").then(|| v.chars().next()).flatten()
+}
+
+/// Whether a profile's `debug` as written turns debug info on (cargo DebugInfo::is_turned_on).
+fn debuginfo(v: &str) -> Option<bool> {
+    match v {
+        "false" | "0" | "none" => Some(false),
+        "true" | "1" | "2" | "line-directives-only" | "line-tables-only" | "limited" | "full" => Some(true),
+        _ => None,
+    }
+}
+
+/// A cargo profile's checks for the packages of a workspace, as cargo resolves the profile
+/// (core/profiles.rs): the root profile's own values (dev: both checks on; release: both off),
+/// under each profile of the `inherits` chain up to the named one (`test` and `doc` inherit
+/// `dev`, `bench` `release`, another profile names its parent), the profile nearer the named one
+/// first. A profile's value is CARGO_PROFILE_<NAME>_<KEY>'s, else the first cargo config file's
+/// `[profile.<name>]` that sets it (the nearest first), else the workspace root manifest's. A
+/// host unit (a build script, a proc macro and what they depend on) then takes the chain's
+/// `build-override` (CARGO_PROFILE_<NAME>_BUILD_OVERRIDE_<KEY> first), a package the chain's
+/// `package."*"` overrides when it is no workspace member, then its own `package.<name>` (or
+/// `<name>@<version>`) ones.
+pub struct Profile {
+    root: String,
+    checks: ProfileChecks,
+    script: ScriptProfile,
+    build: ChecksSet,
+    any: ChecksSet,
+    /// (package name, version or any, overrides)
+    named: Vec<(String, Option<String>, ChecksSet)>,
+    /// the workspace, for whether a package is a member (`package."*"`): read when first asked
+    ws: std::cell::OnceCell<Option<Workspace>>,
+}
+
+/// The profile `name` of the workspace that the start folder `dir` belongs to (find_root).
+/// A folder with no Cargo.toml in or above it (a unit graph given as a file, `--units`) has cargo's
+/// own profiles, as the config files and the environment set them: no manifest tables, no members.
+pub fn profile(dir: &str, name: &str) -> Result<Profile, String> {
+    let mut up = Some(normalize(dir));
+    let manifest_above = std::iter::from_fn(|| { let d = up.take()?; up = parent(&d); Some(d) }).any(|d| crate::vfs::is_file(format!("{d}/Cargo.toml")));
+    let root = if manifest_above { find_root(dir)? } else { normalize(dir) };
+    let manifest = format!("{}/Cargo.toml", root);
+    // the `[profile]` tables, the highest precedence first: the config files', then the manifest's
+    let mut files: Vec<(String, TomlTable)> = Vec::new();
+    for (_, path) in cargo_config_files(dir) {
+        if let Some(p) = table(&read_toml(&path)?, "profile") {
+            files.push((path, p.clone()));
+        }
+    }
+    if manifest_above {
+        if let Some(p) = table(&read_toml(&manifest)?, "profile") {
+            files.push((manifest, p.clone()));
+        }
+    }
+    let env = |p: &str, key: &str| {
+        let var = format!("CARGO_PROFILE_{}_{}", p.to_uppercase().replace('-', "_"), key);
+        std::env::var(&var).ok().map(|v| (var, v))
+    };
+    let env_flag = |p: &str, key: &str| match env(p, key) {
+        None => Ok(None),
+        Some((_, v)) if v == "true" => Ok(Some(true)),
+        Some((_, v)) if v == "false" => Ok(Some(false)),
+        Some((var, v)) => Err(format!("{var}: `{v}` is not a boolean")),
+    };
+    // the inherits chain, the named profile first
+    let env_value = |p: &str, key: &str, value: fn(&str) -> Option<char>| match env(p, key) {
+        None => Ok(None),
+        Some((var, v)) => value(&v).map(Some).ok_or_else(|| format!("{var}: `{v}` is none of 0-3, s, z")),
+    };
+    let env_debug = |p: &str, key: &str| match env(p, key) {
+        None => Ok(None),
+        Some((var, v)) => debuginfo(&v).map(Some).ok_or_else(|| format!("{var}: `{v}` is no debug info level")),
+    };
+    let mut chain = vec![name.to_string()];
+    loop {
+        let p = chain[chain.len() - 1].clone();
+        if p == "dev" || p == "release" {
+            break;
+        }
+        let set = env(&p, "INHERITS").map(|(_, v)| v).or_else(|| files.iter().find_map(|(_, t)| table(t, &p).and_then(|t| s(t, "inherits"))));
+        let parent = match (set, p.as_str()) {
+            (Some(parent), _) => parent,
+            (None, "test" | "doc") => "dev".to_string(),
+            (None, "bench") => "release".to_string(),
+            (None, _) if files.iter().any(|(_, t)| t.contains_key(&p)) => {
+                return Err(format!("profile `{p}` is missing an `inherits` directive (`inherits` is required for all profiles except `dev` or `release`)"));
+            }
+            (None, _) => return Err(format!("profile `{p}` is not defined")),
+        };
+        if chain.contains(&parent) {
+            return Err(format!("profile inheritance loop detected with profile `{p}` inheriting `{parent}`"));
+        }
+        chain.push(parent);
+    }
+    let on = chain[chain.len() - 1] == "dev";
+    let (mut level, mut build, mut any) = (ChecksSet::default(), ChecksSet::default(), ChecksSet::default());
+    let mut named: Vec<(String, Option<String>, ChecksSet)> = Vec::new();
+    for p in &chain {
+        let mut here = ChecksSet { debug_assertions: env_flag(p, "DEBUG_ASSERTIONS")?, overflow_checks: env_flag(p, "OVERFLOW_CHECKS")?, opt_level: env_value(p, "OPT_LEVEL", opt_level)?, debuginfo: env_debug(p, "DEBUG")? };
+        let mut host = ChecksSet {
+            debug_assertions: env_flag(p, "BUILD_OVERRIDE_DEBUG_ASSERTIONS")?,
+            overflow_checks: env_flag(p, "BUILD_OVERRIDE_OVERFLOW_CHECKS")?,
+            opt_level: env_value(p, "BUILD_OVERRIDE_OPT_LEVEL", opt_level)?,
+            debuginfo: env_debug(p, "BUILD_OVERRIDE_DEBUG")?,
+        };
+        for (path, t) in &files {
+            let Some(pt) = table(t, p) else { continue };
+            here = here.over(ChecksSet::read(pt, path, &format!("[profile.{p}]"))?);
+            if let Some(b) = table(pt, "build-override") {
+                host = host.over(ChecksSet::read(b, path, &format!("[profile.{p}.build-override]"))?);
+            }
+            for (spec, v) in table(pt, "package").into_iter().flatten() {
+                let Some(v) = v.as_table() else { continue };
+                let set = ChecksSet::read(v, path, &format!("[profile.{p}.package.\"{spec}\"]"))?;
+                if spec == "*" {
+                    any = any.over(set);
+                    continue;
+                }
+                // `<name>`, `<name>@<version>`, or a source URL's `#<name>@<version>`
+                let spec = spec.rsplit('#').next().unwrap_or(spec);
+                let (n, v) = match spec.split_once('@') {
+                    Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                    None => (spec.to_string(), None),
+                };
+                match named.iter_mut().find(|x| x.0 == n && x.1 == v) {
+                    Some(x) => x.2 = x.2.over(set),
+                    None => named.push((n, v, set)),
+                }
+            }
+        }
+        level = level.over(here);
+        build = build.over(host);
+    }
+    // dev: no optimisation, debug info; release: opt-level 3, none. A host unit's build-override
+    // defaults to opt-level 0 and no debug info (cargo profiles.rs default_build_override)
+    let script = level.apply_script(if on { ScriptProfile { release: false, opt_level: '0', debuginfo: true } } else { ScriptProfile::RUN });
+    let build = build.over(ChecksSet { opt_level: Some('0'), debuginfo: Some(false), ..ChecksSet::default() });
+    Ok(Profile { root, checks: level.apply(ProfileChecks { debug_assertions: on, overflow_checks: on }), script, build, any, named, ws: std::cell::OnceCell::new() })
+}
+
+impl Profile {
+    /// The checks of the package `name` `version` in the folder `dir`; `registry`: a registry or
+    /// git package (never a member); `host`: its unit for the host (build-override).
+    pub fn checks(&self, dir: &str, name: &str, version: &str, registry: bool, host: bool) -> ProfileChecks {
+        let mut c = self.checks;
+        if host {
+            c = self.build.apply(c);
+        }
+        if (self.any.debug_assertions.is_some() || self.any.overflow_checks.is_some()) && (registry || !self.member(dir)) {
+            c = self.any.apply(c);
+        }
+        for (n, v, set) in &self.named {
+            if n == name && v.as_deref().is_none_or(|v| v == version) {
+                c = set.apply(c);
+            }
+        }
+        c
+    }
+
+    /// What the build script of the package `name` `version` in `dir` is told of the profile
+    /// (`registry` and `host` as for `checks`: a host unit's profile is its build-override's).
+    pub fn script(&self, dir: &str, name: &str, version: &str, registry: bool, host: bool) -> ScriptProfile {
+        let mut s = self.script;
+        if host {
+            s = self.build.apply_script(s);
+        }
+        if !self.any.is_empty() && (registry || !self.member(dir)) {
+            s = self.any.apply_script(s);
+        }
+        for (n, v, set) in &self.named {
+            if n == name && v.as_deref().is_none_or(|v| v == version) {
+                s = set.apply_script(s);
+            }
+        }
+        s
+    }
+
+    fn member(&self, dir: &str) -> bool {
+        let dir = normalize(dir);
+        self.ws.get_or_init(|| Workspace::load(&self.root).ok()).as_ref().is_some_and(|ws| ws.has_member(&dir) && !ws.excluded(&dir))
+    }
+}
+
+/// What `file!()` names a source file relative to, as cargo decides it (`path_args`): a file of a
+/// path package under the workspace root of the run is named relative to that root; a file of a
+/// registry, git or vendored package, or of a path package outside the root, as given. The
+/// folders under the root that hold no path package are where the resolver reads the others
+/// from: Relax's registry store (inside the target folder), the cargo home and a vendored folder.
+pub struct FileRoot {
+    root: String,
+    not_path: Vec<String>,
+}
+
+impl FileRoot {
+    /// The workspace of a run started in `dir`.
+    pub fn of(dir: &str) -> Option<FileRoot> {
+        let root = find_root(dir).ok()?;
+        let mut not_path = vec![normalize(&crate::dirs::relax_dir().join("registry").display().to_string()), normalize(&crate::git::cargo::home().display().to_string())];
+        if let Ok(Some((Vendor::Dir(v), _))) = vendor_dir(dir) {
+            not_path.push(normalize(&v));
+        }
+        Some(FileRoot { root, not_path })
+    }
+
+    /// `path` relative to the root when it is a path package's file under it.
+    pub fn relative(&self, path: &str) -> Option<String> {
+        if self.not_path.iter().any(|n| crate::vfs::relative_path(path, n).is_some()) {
+            return None;
+        }
+        crate::vfs::relative_path(path, &self.root).filter(|r| !r.is_empty())
+    }
 }
 
 /// `find_root` looking no higher than `ceiling` (a mounted repository's root).
@@ -1290,19 +1974,21 @@ fn find_root_in(dir: &str, ceiling: Option<&str>) -> Result<String, String> {
     while let Some(d) = cur {
         let path = format!("{}/Cargo.toml", d);
         if crate::vfs::is_file(&path) {
-            if let Ok(t) = read_toml(&path) {
-                if t.contains_key("workspace") {
-                    if d == current {
+            // a manifest on the way up that does not parse is the answer, as cargo's workspace
+            // search reads each one (find_workspace_root_with_loader): skipped, its members were
+            // resolved as standalone packages and named a missing [workspace.dependencies] entry
+            let t = read_toml(&path)?;
+            if t.contains_key("workspace") {
+                if d == current {
+                    return Ok(d);
+                }
+                if let Ok(ws) = Workspace::load(&d) {
+                    if !ws.excluded(&current) && ws.has_member(&current) {
                         return Ok(d);
                     }
-                    if let Ok(ws) = Workspace::load(&d) {
-                        if !ws.excluded(&current) && ws.has_member(&current) {
-                            return Ok(d);
-                        }
-                    }
-                    // a workspace that does not hold this package: keep looking above (cargo
-                    // would refuse; a standalone package is what is meant)
                 }
+                // a workspace that does not hold this package: keep looking above (cargo
+                // would refuse; a standalone package is what is meant)
             }
         }
         cur = up(&d);
@@ -1371,7 +2057,7 @@ fn cfg_holds(expr: &str, cfg: &crate::cfg::CfgSet) -> bool {
 
 /// One node of the feature resolution: a package on one side (host = build-dependency / proc
 /// macro side).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Node {
     features: BTreeSet<String>,
     /// optional dependency keys switched on
@@ -1390,35 +2076,167 @@ enum Req {
     DepFeature(String, String, bool),
 }
 
+impl Req {
+    fn parse(value: &str) -> Self {
+        if let Some(d) = value.strip_prefix("dep:") {
+            Self::Dep(d.to_string())
+        } else if let Some((d, f)) = value.split_once("?/") {
+            Self::DepFeature(d.to_string(), f.to_string(), true)
+        } else if let Some((d, f)) = value.split_once('/') {
+            Self::DepFeature(d.to_string(), f.to_string(), false)
+        } else {
+            Self::Feature(value.to_string())
+        }
+    }
+}
+
+fn feature_requests(features: &BTreeMap<String, Vec<String>>, implicit: &BTreeSet<String>, o: &Options) -> Vec<Req> {
+    let mut work = Vec::new();
+    if !o.no_default_features {
+        work.push(Req::Feature("default".to_string()));
+    }
+    if o.all_features {
+        work.extend(features.keys().chain(implicit).cloned().map(Req::Feature));
+    }
+    work.extend(o.features.iter().map(|f| Req::parse(f)));
+    work
+}
+
+/// Package-local feature closure for target selection, without resolving or fetching dependencies.
+/// Dependency features are not local features; a strong `dep/feature` on an optional dependency
+/// (a key of `optional`) enables the feature named `dep` when there is one, the implicit one or an
+/// explicit `dep = ["dep:dep"]` (as Feat::run), while `dep:dep` and `dep?/feature` do not.
+fn enabled_features(features: &BTreeMap<String, Vec<String>>, implicit: &BTreeSet<String>, optional: &BTreeSet<String>, o: &Options) -> Result<BTreeSet<String>, String> {
+    let mut enabled = BTreeSet::new();
+    let mut work = feature_requests(features, implicit, o);
+    while let Some(req) = work.pop() {
+        match req {
+            Req::Feature(f) => {
+                if enabled.contains(&f) { continue; }
+                if let Some(values) = features.get(&f) {
+                    enabled.insert(f);
+                    work.extend(values.iter().map(|v| Req::parse(v)));
+                } else if implicit.contains(&f) {
+                    enabled.insert(f);
+                } else if f != "default" {
+                    return Err(format!("has no feature `{f}`"));
+                }
+            }
+            Req::DepFeature(d, _, false) if implicit.contains(&d) || (optional.contains(&d) && features.contains_key(&d)) => work.push(Req::Feature(d)),
+            _ => {}
+        }
+    }
+    Ok(enabled)
+}
+
 pub struct Options {
     pub offline: bool,
     pub no_default_features: bool,
     pub all_features: bool,
     pub features: Vec<String>,
     pub bin: Option<String>,
-    /// `--lib`, `--tests`, `--test <name>` (cargo test's target selection): the graph of the
-    /// package's test harness. The lib's unit tests and the integration tests are separate
-    /// programs (the lib is cfg(test) in the first and plain in the second), so one graph holds
-    /// either the lib test or the integration tests.
+    /// `--example <name>`: that example is the program (a bin built with the dev-dependencies)
+    pub example: Option<String>,
+    /// `--lib`, `--bins`, `--bin <name>`, `--tests`, `--test <name>` (cargo test's target
+    /// selection): the graph of the package's test harness. The lib's unit tests are a program of
+    /// their own (the lib is cfg(test) there and plain beside the bins' unit tests and the
+    /// integration tests), so one graph holds either the lib test or bin and integration tests.
     pub test: Option<TestSel>,
+    /// `makepad check`'s target flags, which are cargo check's (parse_check_flags); None: none
+    /// given (the lib and every bin) or a run's or test's graph.
+    pub check: Option<CheckSel>,
+}
+
+/// `makepad check`'s target selection, read as `cargo check` reads its target flags (cargo
+/// ops/cargo_compile/compile_filter.rs): `--lib` the lib, `--bins` / `--bin <name>` the bins,
+/// `--tests` every target with `test = true` built with `--test` (the lib's unit tests, the bins'
+/// unit tests and the integration tests), `--test <name>` that integration test, in one graph.
+/// `makepad test` (parse_flags) picks test programs instead: there `--lib` is the lib's unit tests.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckSel {
+    pub lib: bool,
+    pub all_bins: bool,
+    pub bins: Vec<String>,
+    pub all_tests: bool,
+    pub tests: Vec<String>,
+}
+
+impl CheckSel {
+    /// A target of it is built with `--test` (the graph resolves the dev-dependencies).
+    fn tests_anything(&self) -> bool {
+        self.all_tests || !self.tests.is_empty()
+    }
+}
+
+/// `makepad check`'s flags: cargo check's target selection (CheckSel), the rest as parse_flags.
+pub fn parse_check_flags(flags: &[String]) -> Result<Options, String> {
+    let mut sel = CheckSel::default();
+    let mut any = false;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < flags.len() {
+        let f = flags[i].as_str();
+        let value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            flags.get(*i).cloned().ok_or_else(|| format!("{} needs a value", f))
+        };
+        match f {
+            "--lib" => sel.lib = true,
+            "--bins" => sel.all_bins = true,
+            "--bin" => sel.bins.push(value(&mut i)?),
+            "--tests" => sel.all_tests = true,
+            "--test" => sel.tests.push(value(&mut i)?),
+            // (a flag's value is no target flag: `--features lib`)
+            "--features" | "-F" => {
+                rest.push(f.to_string());
+                rest.push(value(&mut i)?);
+                i += 1;
+                continue;
+            }
+            _ => {
+                if let Some(v) = f.strip_prefix("--bin=") {
+                    sel.bins.push(v.to_string());
+                } else if let Some(v) = f.strip_prefix("--test=") {
+                    sel.tests.push(v.to_string());
+                } else {
+                    rest.push(f.to_string());
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        any = true;
+        i += 1;
+    }
+    let mut o = parse_flags(&rest)?;
+    if any {
+        o.check = Some(sel);
+    }
+    Ok(o)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TestSel {
     /// the lib target built with `--test`
     Lib,
-    /// these bin targets built with `--test` (empty: all of them)
-    Bins(Vec<String>),
-    /// these integration test targets (empty: all of them)
-    Integration(Vec<String>),
+    /// these bin targets built with `--test` and these integration test targets, beside the plain
+    /// lib: one graph, as `cargo test` builds them in one go with one feature resolution (`makepad
+    /// test` runs each target out of it in a process of its own, run.rs `--subject`), and these
+    /// examples built with `--test` (`--examples`; cargo tests an example with `test = true` by
+    /// default). None: no target of that kind; empty: all of them.
+    Targets { bins: Option<Vec<String>>, tests: Option<Vec<String>>, examples: Option<Vec<String>> },
 }
 
 pub fn parse_flags(flags: &[String]) -> Result<Options, String> {
-    let mut o = Options { offline: false, no_default_features: false, all_features: false, features: Vec::new(), bin: None, test: None };
+    let mut o = Options { offline: false, no_default_features: false, all_features: false, features: Vec::new(), bin: None, example: None, test: None, check: None };
     let mut lib = false;
     let mut bins = false;
     let mut bin_names: Vec<String> = Vec::new();
     let mut tests: Option<Vec<String>> = None;
+    // `--examples` (with the names that follow it as `--example <name>`, as `makepad test` writes
+    // a test graph): examples built with `--test`; `--example <name>` alone: the one example run
+    let mut examples = false;
+    let mut example_names: Vec<String> = Vec::new();
     let mut i = 0;
     while i < flags.len() {
         let f = flags[i].as_str();
@@ -1431,10 +2249,12 @@ pub fn parse_flags(flags: &[String]) -> Result<Options, String> {
             "--all-features" => o.all_features = true,
             "--features" | "-F" => {
                 let v = value(&mut i)?;
-                o.features.extend(v.split([',', ' ']).filter(|x| !x.is_empty()).map(str::to_string));
+                o.features.extend(v.split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()).map(str::to_string));
             }
             "--bins" => bins = true,
             "--bin" => bin_names.push(value(&mut i)?),
+            "--example" => example_names.push(value(&mut i)?),
+            "--examples" => examples = true,
             "--lib" => lib = true,
             "--tests" => {
                 tests.get_or_insert_with(Vec::new);
@@ -1446,18 +2266,30 @@ pub fn parse_flags(flags: &[String]) -> Result<Options, String> {
             "--release" => {}
             "--offline" | "--frozen" => o.offline = true,
             _ => {
-                if let Some(v) = f.strip_prefix("--features=") {
-                    o.features.extend(v.split([',', ' ']).filter(|x| !x.is_empty()).map(str::to_string));
+                if let Some(v) = f.strip_prefix("--features=").or_else(|| f.strip_prefix("-F").map(|v| v.trim_start_matches('='))) {
+                    o.features.extend(v.split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()).map(str::to_string));
                 } else if let Some(v) = f.strip_prefix("--bin=") {
                     bin_names.push(v.to_string());
+                } else if let Some(v) = f.strip_prefix("--example=") {
+                    example_names.push(v.to_string());
                 } else if let Some(v) = f.strip_prefix("--test=") {
                     tests.get_or_insert_with(Vec::new).push(v.to_string());
                 } else {
-                    return Err(format!("unit graph: flag `{}` is not supported by makepad run's resolver", f));
+                    return Err(format!("unit graph: flag `{}` is not supported by Relax's resolver", f));
                 }
             }
         }
         i += 1;
+    }
+    let examples = if examples {
+        Some(example_names)
+    } else {
+        o.example = example_names.into_iter().last();
+        None
+    };
+    // (cargo run takes one target: a bin or an example)
+    if o.example.is_some() && (bins || !bin_names.is_empty() || lib || tests.is_some()) {
+        return Err("unit graph: `--example` runs one example; it takes no other target flag (--bin, --bins, --lib, --tests, --test)".to_string());
     }
     let bins = if bins {
         Some(bin_names)
@@ -1465,20 +2297,21 @@ pub fn parse_flags(flags: &[String]) -> Result<Options, String> {
         o.bin = bin_names.into_iter().last();
         None
     };
-    o.test = match (lib, bins, tests) {
-        (true, None, None) => Some(TestSel::Lib),
-        (false, Some(b), None) => Some(TestSel::Bins(b)),
-        (false, None, Some(t)) => Some(TestSel::Integration(t)),
-        (false, None, None) => None,
-        _ => return Err("unit graph: --lib, --bins and integration tests are separate test programs; select one".to_string()),
+    o.test = match (lib, bins, tests, examples) {
+        (true, None, None, None) => Some(TestSel::Lib),
+        (false, None, None, None) => None,
+        (false, bins, tests, examples) => Some(TestSel::Targets { bins, tests, examples }),
+        _ => return Err("unit graph: the lib's unit tests (--lib) are a test program of their own; select them alone".to_string()),
     };
     Ok(o)
 }
 
 struct Feat<'a> {
     r: &'a mut Resolver,
-    /// the node whose dev-dependencies are part of the graph (the root of a test graph)
-    dev_of: Option<(usize, bool)>,
+    /// Test roots, or all workspace members for metadata.
+    dev_of: BTreeSet<(usize, bool)>,
+    /// Metadata without --filter-platform follows dependencies for every platform.
+    all_platforms: bool,
     nodes: HashMap<(usize, bool), Node>,
     work: Vec<((usize, bool), Req)>,
     order: Vec<(usize, bool)>,
@@ -1498,7 +2331,7 @@ impl<'a> Feat<'a> {
         self.order.push(k);
         let deps = self.r.manifests[k.0].deps.clone();
         for (di, d) in deps.iter().enumerate() {
-            if !d.optional && (!d.dev || self.dev_of == Some(k)) {
+            if !d.optional && (!d.dev || self.dev_of.contains(&k)) {
                 self.follow(k, di, d)?;
             }
         }
@@ -1507,7 +2340,7 @@ impl<'a> Feat<'a> {
 
     /// Follows dependency entry `di` of node `k`: the target node, its requested features.
     fn follow(&mut self, k: (usize, bool), di: usize, d: &Dep) -> Result<(), String> {
-        if !self.r.platform_ok(&d.platform) {
+        if !self.all_platforms && !self.r.platform_ok(&d.platform) {
             return Ok(());
         }
         if self.node(k).edges.iter().any(|e| e.0 == di) {
@@ -1524,7 +2357,23 @@ impl<'a> Feat<'a> {
                 return Err(format!("registry package `{}` {} compiles C or C++ (build-dependency `{}`): it {}", m.name, m.version, c, relax_session::options::C_GATE));
             }
         }
-        let (dir, source) = self.r.dep_dir(d)?;
+        let m = &self.r.manifests[k.0];
+        let (dir, mut source) = self.r.dep_dir(d, Some((&m.name, &m.version)))?;
+        // a path dependency a third-party manifest names is third-party too: a registry package's
+        // in its vendored folder is a registry package (its build script and macros confined as
+        // its owner's are); one anywhere else, or a git package's outside its repository (a mount
+        // keeps the ones inside git: dep_dir), would make a folder of this machine the person's
+        // own package, unconfined, so it is an error
+        let owner = &self.r.manifests[k.0];
+        if d.own_path && source == Source::Path && owner.source != Source::Path {
+            let vendored = matches!(&self.r.vendor, Some((Vendor::Dir(v), _)) if dir.starts_with(&format!("{}/", v)));
+            if owner.source != Source::Registry || !vendored {
+                return Err(format!("{} package `{}` {} names the path dependency `{}` ({}), outside its {}: a third-party package's path dependency is never a package of the person's",
+                    if owner.source == Source::Registry { "registry" } else { "git" }, owner.name, owner.version, d.key, dir,
+                    if owner.source == Source::Registry { "vendored folder" } else { "repository" }));
+            }
+            source = Source::Registry;
+        }
         let t = self.r.load(&dir, source)?;
         if self.r.manifests[t].name != d.package {
             return Err(format!("{}/Cargo.toml: dependency `{}` names package `{}`, but {} holds `{}`", self.r.manifests[k.0].dir, d.key, d.package, dir, self.r.manifests[t].name));
@@ -1536,7 +2385,7 @@ impl<'a> Feat<'a> {
                 return Err(format!("{}/Cargo.toml: git package `{}` {} ({}) does not satisfy the requirement `{}`", self.r.manifests[k.0].dir, m.name, m.version, g.id(), d.req));
             }
         }
-        let host = k.1 || d.build || self.r.manifests[t].proc_macro;
+        let host = !self.r.metadata && (k.1 || d.build || self.r.manifests[t].proc_macro);
         let tk = (t, host);
         self.node(k).edges.push((di, tk));
         self.activate(tk)?;
@@ -1573,8 +2422,8 @@ impl<'a> Feat<'a> {
             let m = &self.r.manifests[k.0];
             let mname = m.name.clone();
             let fvals = if let Req::Feature(f) = &req { m.features.get(f).cloned() } else { None };
-            let (opt, syntax, has) = match &req {
-                Req::Feature(x) | Req::Dep(x) | Req::DepFeature(x, _, _) => (m.is_optional_dep(x), m.dep_syntax(x), m.has_dep(x)),
+            let (opt, syntax, has, named) = match &req {
+                Req::Feature(x) | Req::Dep(x) | Req::DepFeature(x, _, _) => (m.is_optional_dep(x), m.dep_syntax(x), m.has_dep(x), m.features.contains_key(x)),
             };
             match req {
                 Req::Feature(f) => {
@@ -1584,16 +2433,7 @@ impl<'a> Feat<'a> {
                     if let Some(vals) = fvals {
                         self.node(k).features.insert(f);
                         for v in vals {
-                            let r = if let Some(d) = v.strip_prefix("dep:") {
-                                Req::Dep(d.to_string())
-                            } else if let Some((d, f2)) = v.split_once("?/") {
-                                Req::DepFeature(d.to_string(), f2.to_string(), true)
-                            } else if let Some((d, f2)) = v.split_once('/') {
-                                Req::DepFeature(d.to_string(), f2.to_string(), false)
-                            } else {
-                                Req::Feature(v)
-                            };
-                            self.work.push((k, r));
+                            self.work.push((k, Req::parse(&v)));
                         }
                     } else if opt && !syntax {
                         // the implicit feature of an optional dependency
@@ -1616,7 +2456,12 @@ impl<'a> Feat<'a> {
                         return Err(format!("package `{}`: feature value `{}/{}` names no dependency", mname, d, f));
                     }
                     if !weak && opt {
-                        if !syntax {
+                        // cargo features.rs activate_dep_feature: a strong `x/f` turns optional
+                        // dependency x on and, for compatibility, the feature named x when the
+                        // package has one: an explicit `x = ["dep:x"]` (num-rational's `num-bigint`,
+                        // which its `num-bigint-std = ["num-bigint/std"]` turns on) or the implicit
+                        // one no `dep:x` hides (cargo#10788)
+                        if named || !syntax {
                             self.work.push((k, Req::Feature(d.clone())));
                         }
                         self.switch_dep(k, &d)?;
@@ -1632,10 +2477,71 @@ impl<'a> Feat<'a> {
         }
         Ok(())
     }
+
+    /// The program's resolution unified with the loader's build ([`Unify`]): every target-side
+    /// package of a provided crate's closure, once that crate's own target-side node is active,
+    /// gets the features the loader's build turned on, to a fixpoint (a feature can switch on a
+    /// dependency that reaches another provided crate). A feature the package's manifest no
+    /// longer defines is skipped, and a unification that does not resolve leaves the program's
+    /// own resolution as it was: either is a source change of the provided crate, which the
+    /// source check reports (relax-compiler provided.rs). Returns what was added to the packages
+    /// the program's own resolution reached.
+    fn unify(&mut self, unify: &[Unify]) -> Result<Vec<Unified>, String> {
+        if unify.is_empty() {
+            return Ok(Vec::new());
+        }
+        let before: HashMap<(usize, bool), BTreeSet<String>> = self.nodes.iter().filter(|(_, n)| n.active).map(|(k, n)| (*k, n.features.clone())).collect();
+        let saved = (self.nodes.clone(), self.order.clone());
+        let mut asked: HashSet<((usize, bool), String)> = HashSet::new();
+        let outcome = loop {
+            let ids: Vec<((usize, bool), (String, String))> = self.order.iter().filter(|k| !k.1).map(|k| {
+                let m = &self.r.manifests[k.0];
+                (*k, (m.name.replace('-', "_"), m.version.clone()))
+            }).collect();
+            let on: HashSet<&(String, String)> = ids.iter().map(|(_, id)| id).collect();
+            let mut want: HashMap<&(String, String), Vec<&String>> = HashMap::new();
+            for g in unify.iter().filter(|g| on.contains(&g.root)) {
+                for (p, fs) in &g.pkgs {
+                    want.entry(p).or_default().extend(fs);
+                }
+            }
+            for (k, id) in &ids {
+                let Some(fs) = want.get(id) else { continue };
+                let m = &self.r.manifests[k.0];
+                for f in fs {
+                    let defined = m.features.contains_key(*f) || (m.is_optional_dep(f) && !m.dep_syntax(f));
+                    if defined && asked.insert((*k, (*f).clone())) {
+                        self.work.push((*k, Req::Feature((*f).clone())));
+                    }
+                }
+            }
+            if self.work.is_empty() {
+                break Ok(());
+            }
+            if let Err(e) = self.run() {
+                break Err(e);
+            }
+        };
+        if outcome.is_err() {
+            self.work.clear();
+            (self.nodes, self.order) = saved;
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for (k, had) in &before {
+            let added: Vec<String> = self.nodes[k].features.difference(had).cloned().collect();
+            if !added.is_empty() {
+                let m = &self.r.manifests[k.0];
+                out.push(Unified { name: m.name.clone(), version: m.version.clone(), dir: m.dir.clone(), host: k.1, features: added });
+            }
+        }
+        out.sort_by(|a, b| (&a.name, &a.version, a.host).cmp(&(&b.name, &b.version, b.host)));
+        Ok(out)
+    }
 }
 
 /// One unit of a unit graph: the fields of cargo's `--unit-graph` JSON unit that Relax reads.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GraphUnit {
     pub pkg_id: String,
     /// target kinds (lib, rlib, proc-macro, bin, custom-build)
@@ -1643,25 +2549,104 @@ pub struct GraphUnit {
     pub name: String,
     pub src_path: String,
     pub edition: String,
-    /// a host-side unit (build-dependency / proc-macro side: cargo's opt-level 0 copy)
+    /// a host-side unit (build-dependency / proc-macro side)
     pub host: bool,
+    /// the profile's checks the unit is built with, when its graph names them (`profile`'s
+    /// `debug_assertions` and `overflow_checks`: a build script's run, which its parent gives its
+    /// host checks, front unitgraph.rs script_units); else the run's profile decides (run.rs)
+    pub checks: Option<ProfileChecks>,
     /// build | run-custom-build
     pub mode: String,
+    /// built with rustc's `--test`: libtest's generated main replaces the crate's own
+    /// (a lib's or bin's unit tests, an integration test without `harness = false`)
+    pub harness: bool,
+    /// Relax's own sysroot crate of its name (run.rs with_sysroot_proc_macro); no package's unit is
+    pub sysroot: bool,
     pub features: Vec<String>,
     /// (unit index, extern crate name)
     pub deps: Vec<(usize, String)>,
 }
 
 /// A unit graph: its units and the indexes of its roots.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Units {
     pub units: Vec<GraphUnit>,
     pub roots: Vec<usize>,
+    /// The workspace root cargo runs rustc in for path targets under it (unitgraph.rs rustc_dir).
+    /// Empty when unknown.
+    pub workspace_root: String,
     /// binary target names of the root package when building integration tests (`CARGO_BIN_EXE_<name>`)
     pub bins: Vec<String>,
+    /// a build script's units: its parent confined its run, with these folders (`relax_script`)
+    pub script: Option<ScriptFolders>,
+    /// what the loader's build added to the packages the program's own resolution reached
+    /// ([`Unify`]); empty for a graph resolved without it
+    pub unified: Vec<Unified>,
+}
+
+/// A provided crate's closure as the loader's own build resolved it: the JIT binds the crate to
+/// the loader's compiled copy, so the program's graph builds the closure's packages with the
+/// loader's features, as cargo unifies a package's features across a workspace with the program
+/// and the loader as members. The crate and each package are (name with `_` for `-`, version);
+/// the features are the loader's target-side ones, `host-shims` aside (srchash.rs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unify {
+    pub root: (String, String),
+    pub pkgs: Vec<((String, String), Vec<String>)>,
+}
+
+/// A package of the program's graph and the features [`Unify`] turned on in it that the program's
+/// own resolution left off. Only packages that resolution reached: one that only the added
+/// features bring in is code the program never had another build of.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unified {
+    pub name: String,
+    pub version: String,
+    pub dir: String,
+    pub host: bool,
+    pub features: Vec<String>,
+}
+
+/// The folders of a confined build script's run, as its parent names them (relax-front
+/// unitgraph.rs `script_units`): a store's or a folder mount's path stays virtual. OUT_DIR, the
+/// one it writes, is its environment's.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScriptFolders {
+    /// its package's source root, which it reads
+    pub read: Vec<String>,
+    /// folders it never reaches (the run's target folder, Relax's dir)
+    pub excluded: Vec<String>,
+    /// its current folder at the start (its package's)
+    pub cwd: String,
 }
 
 impl Units {
+    /// Cargo's unit-graph JSON for the packages in this build. Roots and library edges
+    /// use the new indices after removing Relax's sysroot units.
+    pub fn to_json(&self) -> String {
+        use crate::diag::quote;
+        let strings = |xs: &[String]| xs.iter().map(|x| quote(x)).collect::<Vec<_>>().join(",");
+        let mut index = vec![None; self.units.len()];
+        for (new, (old, _)) in self.units.iter().enumerate().filter(|(_, u)| !u.sysroot).enumerate() {
+            index[old] = Some(new);
+        }
+        let mut units = Vec::new();
+        for u in self.units.iter().filter(|u| !u.sysroot) {
+            let deps = u.deps.iter().filter_map(|(i, name)| index[*i].map(|i|
+                format!(r#"{{"index":{i},"extern_crate_name":{}}}"#, quote(name)))).collect::<Vec<_>>().join(",");
+            let profile = u.checks.map(|c| format!(r#","profile":{{"debug_assertions":{},"overflow_checks":{}}}"#,
+                c.debug_assertions, c.overflow_checks)).unwrap_or_default();
+            units.push(format!(concat!(r#"{{"pkg_id":{},"target":{{"kind":[{}],"name":{},"src_path":{},"edition":{}}},"#,
+                r#""mode":{},"relax_host":{},"features":[{}],"dependencies":[{}]{}}}"#),
+                quote(&u.pkg_id), strings(&u.kind), quote(&u.name), quote(&u.src_path), quote(&u.edition),
+                quote(&u.mode), u.host, strings(&u.features), deps, profile));
+        }
+        let roots = self.roots.iter().filter_map(|&r| index[r].map(|i| i.to_string())).collect::<Vec<_>>().join(",");
+        let script = self.script.as_ref().map(|s| format!(r#","relax_script":{{"read":[{}],"excluded":[{}],"cwd":{}}}"#,
+            strings(&s.read), strings(&s.excluded), quote(&s.cwd))).unwrap_or_default();
+        format!(r#"{{"version":1,"units":[{}],"roots":[{roots}],"workspace_root":{}{script}}}"#, units.join(","), quote(&self.workspace_root))
+    }
+
     /// A unit graph from cargo's `--unit-graph` JSON (a build script's child gets its units so).
     pub fn from_json(data: &[u8]) -> Result<Units, String> {
         let j = crate::json::parse(data)?;
@@ -1671,7 +2656,7 @@ impl Units {
         };
         let s = |x: Option<&crate::json::Json>| x.map(|v| v.str().to_string()).unwrap_or_default();
         let list = |x: Option<&crate::json::Json>| x.map(|v| v.arr().iter().map(|s| s.str().to_string()).collect()).unwrap_or_default();
-        let units = units
+        let mut units: Vec<GraphUnit> = units
             .iter()
             .map(|u| {
                 let t = u.get("target");
@@ -1681,15 +2666,33 @@ impl Units {
                     name: s(t.and_then(|t| t.get("name"))),
                     src_path: s(t.and_then(|t| t.get("src_path"))),
                     edition: s(t.and_then(|t| t.get("edition"))),
-                    host: u.get("profile").and_then(|p| p.get("opt_level")).map(|o| o.str() == "0").unwrap_or(false) || matches!(u.get("relax_host"), Some(crate::json::Json::Bool(true))),
+                    host: matches!(u.get("relax_host"), Some(crate::json::Json::Bool(true))),
+                    checks: u.get("profile").and_then(|p| match (p.get("debug_assertions"), p.get("overflow_checks")) {
+                        (Some(crate::json::Json::Bool(d)), Some(crate::json::Json::Bool(o))) => Some(ProfileChecks { debug_assertions: *d, overflow_checks: *o }),
+                        _ => None,
+                    }),
                     mode: s(u.get("mode")),
+                    harness: u.get("mode").is_some_and(|m| m.str() == "test"),
+                    sysroot: false,
                     features: list(u.get("features")),
                     deps: u.get("dependencies").map(|d| d.arr().iter().filter_map(|dep| Some((dep.get("index")?.num() as usize, s(dep.get("extern_crate_name"))))).collect()).unwrap_or_default(),
                 }
             })
             .collect();
+        // Cargo may optimize host dependencies and may leave target dependencies
+        // unoptimized. Their compilation side follows edges from proc macros and
+        // build scripts, independently of either profile or target triple.
+        let mut pending: Vec<usize> = units.iter().enumerate().filter_map(|(i, u)|
+            (u.host || u.kind.iter().any(|k| matches!(k.as_str(), "proc-macro" | "custom-build"))).then_some(i)).collect();
+        let mut seen = vec![false; units.len()];
+        while let Some(i) = pending.pop() {
+            if i >= units.len() || std::mem::replace(&mut seen[i], true) { continue; }
+            units[i].host = true;
+            pending.extend(units[i].deps.iter().map(|d| d.0));
+        }
         let roots = j.get("roots").map(|r| r.arr().iter().map(|x| x.num() as usize).collect()).unwrap_or_default();
-        Ok(Units { units, roots, bins: Vec::new() })
+        let script = j.get("relax_script").map(|r| ScriptFolders { read: list(r.get("read")), excluded: list(r.get("excluded")), cwd: s(r.get("cwd")) });
+        Ok(Units { units, roots, workspace_root: s(j.get("workspace_root")), bins: Vec::new(), script, unified: Vec::new() })
     }
 }
 
@@ -1734,6 +2737,216 @@ pub fn package_meta_env(dir: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The package's `links` value: cargo gives it to the package's build script alone, as
+/// CARGO_MANIFEST_LINKS (custom_build.rs; its crates and targets do not see it).
+pub fn package_links(dir: &str) -> Option<String> {
+    let t = read_toml(&format!("{}/Cargo.toml", dir)).ok()?;
+    match table(&t, "package")?.get("links")? {
+        Toml::Str(l, _) => Some(l.clone()),
+        _ => None,
+    }
+}
+
+/// The cargo metadata subset used by build scripts, from the same manifests and VFS as the
+/// unit graph. No script is run and Cargo.lock is never written. `dir` is the caller's virtual cwd.
+pub fn cargo_metadata(sess: &std::sync::Arc<crate::Session>, dir: &str, flags: &[String]) -> Result<String, String> {
+    use crate::diag::quote as q;
+    let (mut manifest, mut platform) = (None, None);
+    let (mut offline, mut no_deps) = (false, false);
+    let mut i = 0;
+    while i < flags.len() {
+        let arg = flags[i].as_str();
+        let (flag, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let value = |i: &mut usize| -> Result<String, String> {
+            if let Some(v) = inline { return Ok(v.to_string()); }
+            *i += 1;
+            let v = flags.get(*i).ok_or_else(|| format!("metadata: {flag} needs a value"))?;
+            if v.starts_with('-') { return Err(format!("metadata: {flag} needs a value, found {v:?}")); }
+            Ok(v.clone())
+        };
+        match flag {
+            "--format-version" => {
+                let v = value(&mut i)?;
+                if v != "1" { return Err(format!("metadata: unsupported --format-version {v:?}")); }
+            }
+            "--manifest-path" => manifest = Some(join(dir, &value(&mut i)?)),
+            "--filter-platform" => platform = Some(value(&mut i)?),
+            "--offline" | "--frozen" if inline.is_none() => offline = true,
+            "--locked" if inline.is_none() => {}
+            "--no-deps" if inline.is_none() => no_deps = true,
+            _ => return Err(format!("metadata: unsupported argument {arg:?}")),
+        }
+        i += 1;
+    }
+    let manifest = match manifest {
+        Some(p) if p.ends_with("/Cargo.toml") => p,
+        Some(p) => return Err(format!("metadata: --manifest-path must name Cargo.toml: {p}")),
+        None => {
+            let mut cur = Some(normalize(dir));
+            loop {
+                let d = cur.ok_or_else(|| format!("no Cargo.toml in {dir} or any folder above it"))?;
+                let p = format!("{d}/Cargo.toml");
+                if crate::vfs::is_file(&p) { break p; }
+                cur = parent(&d);
+            }
+        }
+    };
+    let current = read_toml(&manifest)?;
+    let start = parent(&manifest).unwrap();
+    let mut r = Resolver::new(sess, &start)?;
+    r.offline |= offline;
+    r.metadata = true;
+    // C-compiling packages are valid metadata; no compilation is requested here.
+    r.allow_c = true;
+    if let Some(t) = &platform {
+        use crate::options::CheckTarget as C;
+        r.cfg = match C::from_triple(t).ok_or_else(|| format!("metadata: unsupported --filter-platform {t:?}"))? {
+            C::MacosArm64 => crate::cfg::CfgSet::macos_arm64(sess, &[]),
+            C::LinuxX64 => crate::cfg::CfgSet::linux_x64(sess, &[]),
+            C::WindowsX64 => crate::cfg::CfgSet::windows_x64(sess, &[]),
+            C::AndroidArm64 => crate::cfg::CfgSet::android_arm64(sess, &[]),
+            C::IosArm64 => crate::cfg::CfgSet::ios_arm64(sess, &[]),
+            C::Web(w) => crate::cfg::CfgSet::web(sess, w, &[]),
+            C::Host => unreachable!("from_triple names a target"),
+        };
+    }
+    let root = if current.contains_key("package") { Some(r.load(&start, Source::Path)?) } else { None };
+    // As in Workspace::has_member, membership follows every in-workspace path dependency,
+    // including optional, dev, build and inactive platform entries. --no-deps still lists them.
+    let mut todo = r.ws.member_dirs();
+    let mut members = BTreeSet::new();
+    if let Some(root) = root { todo.push(r.manifests[root].dir.clone()); }
+    while let Some(dir) = todo.pop() {
+        let p = r.load(&dir, Source::Path)?;
+        if !members.insert(p) { continue; }
+        for d in &r.manifests[p].deps {
+            if let Some(path) = &d.path {
+                if path.starts_with(&format!("{}/", r.ws.root)) && !r.ws.excluded(path) {
+                    todo.push(path.clone());
+                }
+            }
+        }
+    }
+    let nodes = if no_deps {
+        HashMap::new()
+    } else {
+        let mut f = Feat { r: &mut r, dev_of: members.iter().map(|p| (*p, false)).collect(), all_platforms: platform.is_none(), nodes: HashMap::new(), work: Vec::new(), order: Vec::new() };
+        for &p in &members {
+            let k = (p, false);
+            f.activate(k)?;
+            f.work.push((k, Req::Feature("default".to_string())));
+        }
+        f.run()?;
+        f.nodes
+    };
+    let ids: Vec<String> = r.manifests.iter().map(|m| {
+        if m.source != Source::Path { return m.pkg_id(); }
+        // Always include the name, including when the last directory component matches it.
+        let path = if m.dir.starts_with('/') { m.dir.clone() } else { format!("/{}", m.dir) };
+        let mut url = String::new();
+        for b in path.bytes() {
+            if b.is_ascii_alphanumeric() || b"/-._~:@!$&'()*+,;=".contains(&b) { url.push(b as char); }
+            else { url.push_str(&format!("%{b:02X}")); }
+        }
+        format!("path+file://{}#{}@{}", url, m.name, m.version)
+    }).collect();
+    let mut packages: Vec<usize> = if no_deps { members.iter().copied().collect() } else { nodes.keys().map(|k| k.0).collect() };
+    packages.sort_by(|a, b| ids[*a].cmp(&ids[*b]));
+    let mut pkgs = Vec::new();
+    let mut resolved = Vec::new();
+    for &p in &packages {
+        let m = &r.manifests[p];
+        let dependencies: Vec<String> = m.deps.iter().map(|d| format!("{{\"name\":{},\"kind\":{},\"optional\":{}}}", q(&d.package), metadata_dep_kind(d), d.optional)).collect();
+        pkgs.push(format!("{{\"id\":{},\"name\":{},\"version\":{},\"manifest_path\":{},\"targets\":[{}],\"dependencies\":[{}]}}",
+            q(&ids[p]), q(&m.name), q(&m.version), q(&format!("{}/Cargo.toml", m.dir)), metadata_targets(m)?.join(","), dependencies.join(",")));
+        let Some(node) = nodes.get(&(p, false)) else { continue };
+        let mut deps: BTreeMap<(String, usize), BTreeSet<(&str, Option<&str>)>> = BTreeMap::new();
+        for (di, (to, _)) in &node.edges {
+            let d = &m.deps[*di];
+            // A dependency names a library (including proc macros), never a binary target.
+            let Some(lib) = &r.manifests[*to].lib else { continue };
+            let name = if d.key != d.package { &d.key } else { &lib.name }.replace('-', "_");
+            deps.entry((name, *to)).or_default().insert((metadata_dep_kind(d), d.platform.as_deref()));
+        }
+        let deps: Vec<String> = deps.into_iter().map(|((name, to), kinds)| {
+            let kinds: Vec<String> = kinds.into_iter().map(|(kind, target)| format!("{{\"kind\":{},\"target\":{}}}", kind, target.map(q).unwrap_or_else(|| "null".into()))).collect();
+            format!("{{\"name\":{},\"pkg\":{},\"dep_kinds\":[{}]}}", q(&name), q(&ids[to]), kinds.join(","))
+        }).collect();
+        let features: Vec<String> = node.features.iter().map(|f| q(f)).collect();
+        resolved.push(format!("{{\"id\":{},\"deps\":[{}],\"features\":[{}]}}", q(&ids[p]), deps.join(","), features.join(",")));
+    }
+    let resolve = if no_deps { "null".to_string() } else {
+        format!("{{\"nodes\":[{}],\"root\":{}}}", resolved.join(","), root.map(|p| q(&ids[p])).unwrap_or_else(|| "null".into()))
+    };
+    let mut members: Vec<String> = members.iter().map(|p| q(&ids[*p])).collect();
+    members.sort();
+    // A relative target-dir environment value is relative to the script's virtual cwd, not
+    // the real cwd inherited by this native loader process.
+    let target = match ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+        Some(t) => join(dir, &t),
+        None => target_dir(&start)?,
+    };
+    Ok(format!("{{\"packages\":[{}],\"resolve\":{},\"workspace_root\":{},\"workspace_members\":[{}],\"target_directory\":{},\"version\":1}}",
+        pkgs.join(","), resolve, q(&r.ws.root), members.join(","), q(&target)))
+}
+
+fn metadata_dep_kind(d: &Dep) -> &'static str {
+    if d.build { "\"build\"" } else if d.dev { "\"dev\"" } else { "null" }
+}
+
+fn metadata_targets(m: &Manifest) -> Result<Vec<String>, String> {
+    use crate::diag::quote as q;
+    let target = |kind: &[String], types: &[String], name: &str, path: &str| format!(
+        "{{\"kind\":[{}],\"crate_types\":[{}],\"name\":{},\"src_path\":{}}}",
+        kind.iter().map(|s| q(s)).collect::<Vec<_>>().join(","), types.iter().map(|s| q(s)).collect::<Vec<_>>().join(","), q(name), q(path));
+    let bin = vec!["bin".to_string()];
+    let mut targets = Vec::new();
+    if let Some(lib) = &m.lib { targets.push(target(&lib.kind, &lib.kind, &lib.name, &lib.path)); }
+    for t in m.bins.iter().chain(&m.tests) { targets.push(target(&t.kind, &bin, &t.name, &t.path)); }
+    // Examples and benches have no units in a normal run, but are still manifest targets.
+    let manifest = format!("{}/Cargo.toml", m.dir);
+    let t = read_toml(&manifest)?;
+    let pkg = table(&t, "package").unwrap();
+    for (kind, folder, auto) in [("example", "examples", "autoexamples"), ("bench", "benches", "autobenches")] {
+        let explicit = target_tables(&t, kind, &manifest)?;
+        let mut found = Vec::new();
+        for e in &explicit {
+            let Some(name) = s(e, "name") else { continue };
+            let path = match s(e, "path") {
+                Some(path) => join(&m.dir, &path),
+                None => {
+                    let paths = [format!("{}/{}/{}.rs", m.dir, folder, name), format!("{}/{}/{}/main.rs", m.dir, folder, name)];
+                    let Some(path) = paths.iter().find(|p| crate::vfs::is_file(p)) else { continue };
+                    path.clone()
+                }
+            };
+            let types = strs(e, "crate-type");
+            found.push((name, path, if types.is_empty() { bin.clone() } else { types }));
+        }
+        if b(pkg, auto).unwrap_or(m.edition != "2015" || explicit.is_empty()) {
+            if let Ok(entries) = crate::vfs::read_dir(format!("{}/{}", m.dir, folder)) {
+                for (name, is_dir) in entries {
+                    let (name, path) = if is_dir {
+                        let path = format!("{}/{}/{}/main.rs", m.dir, folder, name);
+                        if !crate::vfs::is_file(&path) { continue; }
+                        (name, path)
+                    } else if let Some(stem) = name.strip_suffix(".rs") {
+                        (stem.to_string(), format!("{}/{}/{}", m.dir, folder, name))
+                    } else { continue };
+                    if !found.iter().any(|(n, p, _)| *n == name || *p == path) { found.push((name, path, bin.clone())); }
+                }
+            }
+        }
+        found.sort();
+        for (name, path, types) in found { targets.push(target(&[kind.to_string()], &types, &name, &path)); }
+    }
+    if let Some(path) = &m.build {
+        let stem = path.rsplit('/').next().unwrap_or("build.rs").trim_end_matches(".rs");
+        targets.push(target(&["custom-build".to_string()], &bin, &format!("build-script-{stem}"), path));
+    }
+    Ok(targets)
+}
+
 /// The unit graph of `package` in the workspace at `workspace` (see the module comment).
 pub fn unit_graph(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String]) -> Result<Units, String> {
     unit_graph_with(sess, workspace, package, flags, GitPlaces::run())
@@ -1741,38 +2954,38 @@ pub fn unit_graph(sess: &std::sync::Arc<crate::Session>, workspace: &str, packag
 
 /// `unit_graph` with git dependencies kept in `git` (tests: a private home and pin file).
 pub fn unit_graph_with(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String], git: GitPlaces) -> Result<Units, String> {
-    let o = parse_flags(flags)?;
+    graph_of(sess, workspace, package, &parse_flags(flags)?, git, &[])
+}
+
+/// A run's (`check`: `makepad check`'s) unit graph with the features of the provided crates'
+/// closures unified with the loader's build ([`Unify`]; empty: none).
+pub fn unit_graph_for(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String], check: bool, unify: &[Unify]) -> Result<Units, String> {
+    let o = if check { parse_check_flags(flags)? } else { parse_flags(flags)? };
+    graph_of(sess, workspace, package, &o, GitPlaces::run(), unify)
+}
+
+/// `makepad check`'s unit graph: its target flags are cargo check's (parse_check_flags).
+pub fn check_unit_graph(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, flags: &[String]) -> Result<Units, String> {
+    graph_of(sess, workspace, package, &parse_check_flags(flags)?, GitPlaces::run(), &[])
+}
+
+fn graph_of(sess: &std::sync::Arc<crate::Session>, workspace: &str, package: &str, o: &Options, git: GitPlaces, unify: &[Unify]) -> Result<Units, String> {
     let mut r = Resolver::with(sess, workspace, git)?;
     r.offline |= o.offline;
     let root = r.find_member(package)?;
     let rk = (root, false);
-    let mut f = Feat { r: &mut r, dev_of: o.test.as_ref().map(|_| rk), nodes: HashMap::new(), work: Vec::new(), order: Vec::new() };
+    // (the dev-dependencies are resolved for a graph with a target built with `--test`)
+    let dev = o.test.is_some() || o.example.is_some() || o.check.as_ref().is_some_and(CheckSel::tests_anything);
+    let mut f = Feat { r: &mut r, dev_of: dev.then_some(rk).into_iter().collect(), all_platforms: false, nodes: HashMap::new(), work: Vec::new(), order: Vec::new() };
     f.activate(rk)?;
-    if !o.no_default_features {
-        f.work.push((rk, Req::Feature("default".to_string())));
-    }
-    if o.all_features {
-        let m = &f.r.manifests[root];
-        let mut all: Vec<String> = m.features.keys().cloned().collect();
-        for d in &m.deps {
-            if d.optional && !m.dep_syntax(&d.key) {
-                all.push(d.key.clone());
-            }
-        }
-        for x in all {
-            f.work.push((rk, Req::Feature(x)));
-        }
-    }
-    for x in &o.features {
-        let req = match x.split_once('/') {
-            Some((d, ft)) => Req::DepFeature(d.to_string(), ft.to_string(), false),
-            None => Req::Feature(x.clone()),
-        };
-        f.work.push((rk, req));
-    }
+    let m = &f.r.manifests[root];
+    f.work.extend(feature_requests(&m.features, &m.implicit_features(), o).into_iter().map(|req| (rk, req)));
     f.run()?;
+    let unified = f.unify(unify)?;
     let (nodes, order) = (std::mem::take(&mut f.nodes), std::mem::take(&mut f.order));
-    emit(&r, &nodes, &order, root, &o)
+    let mut units = emit(&r, &nodes, &order, root, o)?;
+    units.unified = unified;
+    Ok(units)
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1785,6 +2998,10 @@ enum UKind {
     BinTest(usize),
     /// the root's integration test target
     Test(usize),
+    /// the root's example (`--example`): a bin with the dev-dependencies
+    Example(usize),
+    /// the root's example built with `--test` (its unit tests; `makepad test --examples`)
+    ExampleTest(usize),
     BuildCompile,
     BuildRun,
 }
@@ -1801,14 +3018,27 @@ fn emit(r: &Resolver, nodes: &HashMap<(usize, bool), Node>, order: &[(usize, boo
     };
     // every active node with a lib gets a lib unit; the root's bins; build scripts
     let mut roots = Vec::new();
+    let check = o.check.as_ref();
     for &k in order {
         let m = &r.manifests[k.0];
-        if m.lib.is_some() {
-            if k == (root, false) && o.test == Some(TestSel::Lib) {
+        if let Some(lib) = &m.lib {
+            let check_lib_test = check.is_some_and(|c| c.all_tests && lib.test);
+            if k == (root, false) && (o.test == Some(TestSel::Lib) || check_lib_test) {
                 roots.push(add(k, UKind::LibTest, &mut units));
+                // Dependencies link the plain library, not its test harness: other packages', and
+                // a check's bins and integration tests (the lib itself when it is checked too).
+                let check_plain = check.is_some_and(|c| c.lib || c.all_bins || !c.bins.is_empty() || c.tests_anything());
+                if check_plain || nodes.iter().any(|(other, node)| *other != k && node.edges.iter().any(|(di, target)| {
+                    *target == k && !r.manifests[other.0].deps[*di].build
+                })) {
+                    let i = add(k, UKind::Lib, &mut units);
+                    if check.is_some_and(|c| c.lib) {
+                        roots.push(i);
+                    }
+                }
             } else {
                 let i = add(k, UKind::Lib, &mut units);
-                if k == (root, false) && o.test.is_none() {
+                if k == (root, false) && ((o.test.is_none() && check.is_none()) || check.is_some_and(|c| c.lib)) {
                     roots.push(i);
                 }
             }
@@ -1822,60 +3052,144 @@ fn emit(r: &Resolver, nodes: &HashMap<(usize, bool), Node>, order: &[(usize, boo
     let rm = &r.manifests[root];
     match &o.test {
         Some(TestSel::Lib) if rm.lib.is_none() => return Err(format!("no library targets found in package `{}`", rm.name)),
-        Some(TestSel::Bins(names)) => {
-            if rm.bins.is_empty() {
-                return Err(format!("no bin targets found in package `{}`", rm.name));
-            }
-            for n in names {
-                if !rm.bins.iter().any(|t| &t.name == n) {
-                    return Err(format!("no bin target named `{}` in package `{}`", n, rm.name));
+        Some(TestSel::Targets { bins, tests, examples }) => {
+            if let Some(names) = examples {
+                if rm.examples.is_empty() {
+                    return Err(format!("no example targets found in package `{}`", rm.name));
+                }
+                for n in names {
+                    if !rm.examples.iter().any(|t| &t.name == n) {
+                        return Err(format!("no example target named `{}` in package `{}`", n, rm.name));
+                    }
+                }
+                for (ei, et) in rm.examples.iter().enumerate() {
+                    if !names.is_empty() && !names.contains(&et.name) {
+                        continue;
+                    }
+                    if !et.enabled(&rn.features, !names.is_empty())? {
+                        continue;
+                    }
+                    // as the bins: `--examples` builds the harness ones; `makepad test` names
+                    // the targets it runs, `harness = false` ones included
+                    if !et.harness && names.is_empty() {
+                        continue;
+                    }
+                    roots.push(add((root, false), UKind::ExampleTest(ei), &mut units));
                 }
             }
-            for (bi, bt) in rm.bins.iter().enumerate() {
-                if !names.is_empty() && !names.contains(&bt.name) {
-                    continue;
+            if let Some(names) = bins {
+                if rm.bins.is_empty() {
+                    return Err(format!("no bin targets found in package `{}`", rm.name));
                 }
-                if !bt.required_features.iter().all(|f| rn.features.contains(f)) {
-                    continue;
+                for n in names {
+                    if !rm.bins.iter().any(|t| &t.name == n) {
+                        return Err(format!("no bin target named `{}` in package `{}`", n, rm.name));
+                    }
                 }
-                // `harness = false` bins (no libtest main): `--bins` builds the harness ones; `makepad
-                // test` runs each of the others as a program of its own (`--bin <name>`, test_targets)
-                if !bt.harness && names.is_empty() {
-                    continue;
+                for (bi, bt) in rm.bins.iter().enumerate() {
+                    if !names.is_empty() && !names.contains(&bt.name) {
+                        continue;
+                    }
+                    if !bt.enabled(&rn.features, !names.is_empty())? {
+                        continue;
+                    }
+                    // `harness = false` bins (no libtest main): `--bins` builds the harness ones;
+                    // `makepad test` names the targets it runs (test_pkg.rs), these included
+                    if !bt.harness && names.is_empty() {
+                        continue;
+                    }
+                    roots.push(add((root, false), UKind::BinTest(bi), &mut units));
                 }
-                roots.push(add((root, false), UKind::BinTest(bi), &mut units));
             }
-        }
-        Some(TestSel::Integration(names)) => {
-            for n in names {
-                if !rm.tests.iter().any(|t| &t.name == n) {
-                    return Err(format!("no test target named `{}` in package `{}`", n, rm.name));
+            if let Some(names) = tests {
+                for n in names {
+                    if !rm.tests.iter().any(|t| &t.name == n) {
+                        return Err(format!("no test target named `{}` in package `{}`", n, rm.name));
+                    }
                 }
-            }
-            for (ti, tt) in rm.tests.iter().enumerate() {
-                if !names.is_empty() && !names.contains(&tt.name) {
-                    continue;
+                for (ti, tt) in rm.tests.iter().enumerate() {
+                    if !names.is_empty() && !names.contains(&tt.name) {
+                        continue;
+                    }
+                    if !tt.enabled(&rn.features, !names.is_empty())? {
+                        continue;
+                    }
+                    // `harness = false` (cargo: `--cfg test`, no `--test`, run as a plain program):
+                    // `--tests` builds the harness ones; `makepad test` names the targets it runs
+                    if !tt.harness && names.is_empty() {
+                        continue;
+                    }
+                    roots.push(add((root, false), UKind::Test(ti), &mut units));
                 }
-                if !tt.required_features.iter().all(|f| rn.features.contains(f)) {
-                    continue;
-                }
-                // `harness = false` (cargo: `--cfg test`, no `--test`, run as a plain program): `--tests`
-                // builds the harness ones; `makepad test` runs each of the others alone (`--test <name>`)
-                if !tt.harness && names.is_empty() {
-                    continue;
-                }
-                roots.push(add((root, false), UKind::Test(ti), &mut units));
             }
         }
         _ => {}
     }
     let mut bins = Vec::new();
+    if let Some(c) = check {
+        if c.lib && rm.lib.is_none() {
+            return Err(format!("no library targets found in package `{}`", rm.name));
+        }
+        if (c.all_bins || !c.bins.is_empty()) && rm.bins.is_empty() {
+            return Err(format!("no bin target found in package `{}`", rm.name));
+        }
+        for n in &c.bins {
+            if !rm.bins.iter().any(|t| &t.name == n) {
+                return Err(format!("no bin target named `{}` in package `{}`", n, rm.name));
+            }
+        }
+        for n in &c.tests {
+            if !rm.tests.iter().any(|t| &t.name == n) {
+                return Err(format!("no test target named `{}` in package `{}`", n, rm.name));
+            }
+        }
+        for (bi, bt) in rm.bins.iter().enumerate() {
+            let named = c.bins.contains(&bt.name);
+            if (c.all_bins || named) && bt.enabled(&rn.features, named)? {
+                roots.push(add((root, false), UKind::Bin(bi), &mut units));
+            }
+            if c.all_tests && bt.test && bt.enabled(&rn.features, false)? {
+                roots.push(add((root, false), UKind::BinTest(bi), &mut units));
+            }
+        }
+        for (ti, tt) in rm.tests.iter().enumerate() {
+            let named = c.tests.contains(&tt.name);
+            if ((c.all_tests && tt.test) || named) && tt.enabled(&rn.features, named)? {
+                roots.push(add((root, false), UKind::Test(ti), &mut units));
+            }
+        }
+        // the integration tests' CARGO_BIN_EXE_<name>: every bin cargo would build for them
+        if c.tests_anything() {
+            for bt in &rm.bins {
+                if bt.enabled(&rn.features, false)? {
+                    bins.push(bt.name.clone());
+                }
+            }
+        }
+    }
+    if let Some(e) = &o.example {
+        let rm = &r.manifests[root];
+        let Some(ei) = rm.examples.iter().position(|t| &t.name == e) else {
+            let names: Vec<&str> = rm.examples.iter().map(|t| t.name.as_str()).collect();
+            return Err(if names.is_empty() { format!("no example targets found in package `{}`", rm.name) }
+                else { format!("no example target named `{}` in package `{}` (available: {})", e, rm.name, names.join(", ")) });
+        };
+        let et = &rm.examples[ei];
+        if et.kind.iter().all(|k| k != "example") {
+            return Err(format!("example target `{}` is a library and cannot be executed", e));
+        }
+        et.enabled(&rn.features, true)?;
+        roots.push(add((root, false), UKind::Example(ei), &mut units));
+    }
     for (bi, bt) in r.manifests[root].bins.iter().enumerate() {
-        if !bt.required_features.iter().all(|f| rn.features.contains(f)) {
+        if check.is_some() || o.example.is_some() {
+            break;
+        }
+        if !bt.enabled(&rn.features, o.test.is_none() && o.bin.as_ref() == Some(&bt.name))? {
             continue;
         }
         if o.test.is_some() {
-            if matches!(o.test, Some(TestSel::Integration(_))) {
+            if matches!(o.test, Some(TestSel::Targets { tests: Some(_), .. })) {
                 bins.push(bt.name.clone());
             }
             continue;
@@ -1910,6 +3224,10 @@ fn emit(r: &Resolver, nodes: &HashMap<(usize, bool), Node>, order: &[(usize, boo
                 let b = &m.bins[*bi];
                 (b.kind.clone(), b.name.clone(), b.path.clone(), b.edition.clone(), if matches!(u, UKind::BinTest(_)) { "test" } else { "build" })
             }
+            UKind::Example(ei) | UKind::ExampleTest(ei) => {
+                let e = &m.examples[*ei];
+                (e.kind.clone(), e.name.clone(), e.path.clone(), e.edition.clone(), if matches!(u, UKind::ExampleTest(_)) { "test" } else { "build" })
+            }
             UKind::BuildCompile | UKind::BuildRun => {
                 let p = m.build.clone().unwrap();
                 let stem = p.rsplit('/').next().unwrap_or("build.rs").trim_end_matches(".rs").to_string();
@@ -1919,8 +3237,9 @@ fn emit(r: &Resolver, nodes: &HashMap<(usize, bool), Node>, order: &[(usize, boo
         };
         // dependencies
         let mut deps: Vec<(usize, String)> = Vec::new();
-        // dev-dependencies: only the test targets' (the plain lib of a test graph has none)
-        let dev = matches!(u, UKind::LibTest | UKind::BinTest(_) | UKind::Test(_));
+        // dev-dependencies: only the test targets' and an example's (the plain lib of a test
+        // graph has none)
+        let dev = matches!(u, UKind::LibTest | UKind::BinTest(_) | UKind::Test(_) | UKind::Example(_) | UKind::ExampleTest(_));
         let normal_edges = |deps: &mut Vec<(usize, String)>, build: bool| {
             for (di, tk) in &node.edges {
                 let d = &m.deps[*di];
@@ -1942,7 +3261,7 @@ fn emit(r: &Resolver, nodes: &HashMap<(usize, bool), Node>, order: &[(usize, boo
                     deps.push((bi, "build_script_build".to_string()));
                 }
             }
-            UKind::Bin(_) | UKind::BinTest(_) | UKind::Test(_) => {
+            UKind::Bin(_) | UKind::BinTest(_) | UKind::Test(_) | UKind::Example(_) | UKind::ExampleTest(_) => {
                 if let Some(&li) = index.get(&(*k, UKind::Lib)) {
                     deps.push((li, lib_name(k.0)));
                 }
@@ -1956,9 +3275,10 @@ fn emit(r: &Resolver, nodes: &HashMap<(usize, bool), Node>, order: &[(usize, boo
                 if let Some(&ci) = index.get(&(*k, UKind::BuildCompile)) {
                     deps.push((ci, "build_script_build".to_string()));
                 }
-                // the run units of dependencies with `links` (their DEP_* variables)
+                // the run units of the normal dependencies with `links` (their DEP_* variables;
+                // cargo connects no build- or dev-dependency's script to this one)
                 for (di, tk) in &node.edges {
-                    if m.deps[*di].build || r.manifests[tk.0].links.is_none() {
+                    if m.deps[*di].build || m.deps[*di].dev || r.manifests[tk.0].links.is_none() {
                         continue;
                     }
                     if let Some(&ri) = index.get(&(*tk, UKind::BuildRun)) {
@@ -1978,12 +3298,20 @@ fn emit(r: &Resolver, nodes: &HashMap<(usize, bool), Node>, order: &[(usize, boo
             src_path: if cfg!(windows) { path.replace('/', "\\") } else { path },
             edition,
             host,
+            checks: None,
             mode: mode.to_string(),
+            harness: match u {
+                UKind::LibTest | UKind::BinTest(_) => true,
+                UKind::Test(ti) => m.tests[*ti].harness,
+                UKind::ExampleTest(ei) => m.examples[*ei].harness,
+                _ => false,
+            },
+            sysroot: false,
             features: node.features.iter().cloned().collect(),
             deps,
         });
     }
-    if std::env::var("MAKEPAD_RUN_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "units")) {
+    if std::env::var("RELAX_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "units")) {
         for (i, u) in out.iter().enumerate() {
             let (k, _) = &units[i];
             let m = &r.manifests[k.0];
@@ -1992,12 +3320,159 @@ fn emit(r: &Resolver, nodes: &HashMap<(usize, bool), Node>, order: &[(usize, boo
                 if u.host { "host" } else { "target" }, u.name, u.mode, u.features.join(","), deps.join(","));
         }
     }
-    Ok(Units { units: out, roots, bins })
+    Ok(Units { units: out, roots, workspace_root: r.ws.root.clone(), bins, script: None, unified: Vec::new() })
 }
 
 #[cfg(test)]
 mod root_tests {
     use super::*;
+
+    /// A strong `x/f` on an optional dependency enables the package's feature `x` when it has one,
+    /// an explicit `x = ["dep:x"]` included (num-rational's `num-bigint-std = ["num-bigint/std"]`
+    /// beside `num-bigint = ["dep:num-bigint"]`; relax issue 63, from makepad/relax#66).
+    #[test]
+    fn a_strong_dependency_feature_enables_an_explicit_feature_of_that_name() {
+        let manifest = parse_toml(r#"
+[dependencies]
+extra = { version = "1", optional = true }
+[features]
+extra = ["dep:extra"]
+fast = ["extra/boost"]
+weak = ["extra?/boost"]
+"#).unwrap().root;
+        let definitions = table(&manifest, "features").unwrap();
+        let features = definitions.keys().map(|k| (k.clone(), strs(definitions, k))).collect();
+        let optional = BTreeSet::from(["extra".to_string()]);
+        let enabled = |feature: &str| {
+            let flags: Vec<String> = ["--features", feature].iter().map(|f| f.to_string()).collect();
+            enabled_features(&features, &BTreeSet::new(), &optional, &parse_flags(&flags).unwrap()).unwrap()
+        };
+        assert!(enabled("fast").contains("extra"), "a strong `extra/boost` enables the explicit feature `extra`");
+        assert!(!enabled("weak").contains("extra"), "a weak `extra?/boost` does not");
+    }
+
+    #[test]
+    fn required_features_follow_package_feature_flags() {
+        let manifest = parse_toml(r#"
+[dependencies]
+optional = { version = "1", optional = true }
+hidden = { version = "1", optional = true }
+[features]
+default = ["a"]
+a = ["b"]
+b = ["a"]
+manual = []
+forwarded = ["dep:hidden", "optional?/foreign"]
+strong = ["optional/foreign"]
+[[test]]
+name = "gated"
+required-features = ["b", "manual"]
+"#).unwrap().root;
+        let definitions = table(&manifest, "features").unwrap();
+        let features = definitions.keys().map(|k| (k.clone(), strs(definitions, k))).collect();
+        let implicit = BTreeSet::from(["optional".to_string()]);
+        let optional = BTreeSet::from(["optional".to_string(), "hidden".to_string()]);
+        let target = &manifest.get("test").unwrap().as_array_of_tables().unwrap()[0];
+        let target = Target {
+            name: s(target, "name").unwrap(), path: String::new(), edition: "2021".into(),
+            kind: vec!["test".into()], required_features: strs(target, "required-features"), harness: true, test: true, doctest: false,
+        };
+        let enabled = |flags: &[&str]| {
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            enabled_features(&features, &implicit, &optional, &parse_flags(&flags).unwrap()).unwrap()
+        };
+        assert_eq!(enabled(&[]), BTreeSet::from(["default".into(), "a".into(), "b".into()]));
+        assert!(enabled(&["--no-default-features"]).is_empty());
+        assert!(!target.enabled(&enabled(&[]), false).unwrap());
+        assert_eq!(target.enabled(&enabled(&[]), true).unwrap_err(),
+            "target `gated` requires the features: `b`, `manual`\nConsider enabling them by passing, e.g., `--features=\"b manual\"`");
+        for flags in [
+            vec!["--features", "manual"],
+            vec!["-F", "manual"],
+            vec!["--features=manual"],
+            vec!["-Fmanual"],
+            vec!["--no-default-features", "--features", "a,manual"],
+            vec!["--no-default-features", "-F", "a\tmanual"],
+            vec!["--no-default-features", "-F", "a", "--features", "manual"],
+            vec!["--no-default-features", "--all-features"],
+        ] {
+            let set = enabled(&flags);
+            assert!(target.enabled(&set, false).unwrap(), "{flags:?}");
+            assert!(target.enabled(&set, true).unwrap(), "{flags:?}");
+        }
+        assert!(!target.enabled(&enabled(&["--no-default-features", "-F", "manual"]), false).unwrap());
+        assert_eq!(enabled(&["--no-default-features", "-F", "forwarded"]), BTreeSet::from(["forwarded".into()]));
+        assert_eq!(enabled(&["--no-default-features", "-F", "strong"]), BTreeSet::from(["strong".into(), "optional".into()]));
+        assert_eq!(enabled(&["--no-default-features", "-F", "optional/foreign"]), BTreeSet::from(["optional".into()]));
+        let all = enabled(&["--all-features"]);
+        assert!(all.contains("default") && all.contains("optional"));
+        assert!(!all.contains("hidden") && !all.contains("foreign"));
+        let mut bin = target.clone();
+        bin.kind = vec!["bin".into()];
+        bin.harness = false;
+        assert!(!bin.enabled(&enabled(&[]), false).unwrap());
+        assert!(bin.enabled(&all, true).unwrap());
+        bin.required_features.clear();
+        assert!(bin.enabled(&BTreeSet::new(), false).unwrap());
+        assert!(bin.enabled(&BTreeSet::new(), true).unwrap());
+    }
+
+    /// Targets written as inline arrays of tables (`bin = [{ .. }]`, cargo's other spelling of
+    /// `[[bin]]`) are the package's targets with their settings, in the unit graph's targets and
+    /// in the metadata's; a key that holds anything but tables is the manifest's error, as in cargo
+    /// (relax PR 232: an inline bin had been dropped, and with it its CARGO_BIN_EXE_<name>).
+    #[test]
+    fn inline_target_arrays_are_targets() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let root = tree("inline-targets", &[
+            ("Cargo.toml", r#"
+bin = [{ name = "tool", path = "other/tool.rs", test = false, required-features = ["extra"] }]
+test = [{ name = "checks", path = "other/checks.rs", harness = false }]
+example = [{ name = "demo", path = "other/demo.rs", crate-type = ["rlib"] }]
+bench = [{ name = "speed", path = "other/speed.rs", harness = false }]
+
+[package]
+name = "inline"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+extra = []
+"#),
+            ("src/lib.rs", ""),
+            ("other/tool.rs", "fn main() {}"),
+            ("other/checks.rs", "fn main() {}"),
+            ("other/demo.rs", "pub fn demo() {}"),
+            ("other/speed.rs", "fn main() {}"),
+        ]);
+        let mut r = Resolver::new(sess, &root).unwrap();
+        let i = r.load(&root, Source::Path).unwrap();
+        let m = &r.manifests[i];
+        let bins: Vec<_> = m.bins.iter().map(|t| (t.name.as_str(), t.test, t.required_features.clone())).collect();
+        assert_eq!(bins, [("tool", false, vec!["extra".to_string()])], "the inline bin, its `test` and `required-features`");
+        let tests: Vec<_> = m.tests.iter().map(|t| (t.name.as_str(), t.harness, t.path.ends_with("/other/checks.rs"))).collect();
+        assert_eq!(tests, [("checks", false, true)], "the inline test, at its path, with its `harness`");
+        let examples: Vec<_> = m.examples.iter().map(|t| (t.name.as_str(), t.kind.clone())).collect();
+        assert_eq!(examples, [("demo", vec!["rlib".to_string()])], "the inline example with its crate type");
+        let meta = metadata_targets(m).unwrap();
+        for (kind, name) in [("bin", "tool"), ("test", "checks"), ("example", "demo"), ("bench", "speed")] {
+            let (kind_field, name_field) = (format!("\"kind\":[\"{kind}\"]"), format!("\"name\":\"{name}\""));
+            assert!(meta.iter().any(|t| t.contains(&kind_field) && t.contains(&name_field)), "metadata names the inline {kind} `{name}`: {meta:?}");
+        }
+        for (text, why) in [("bin = 1", "not an array"), ("bin = { name = 'a' }", "a table"), ("bin = [{ name = 'a' }, 'b']", "an entry that is not a table")] {
+            assert!(target_tables(&parse_toml(text).unwrap().root, "bin", "Cargo.toml").is_err(), "{why}: {text}");
+        }
+        assert!(target_tables(&parse_toml("bin = []").unwrap().root, "bin", "Cargo.toml").unwrap().is_empty(), "an empty inline array");
+        let names = |text: &str| target_tables(&parse_toml(text).unwrap().root, "bin", "Cargo.toml").unwrap().iter().filter_map(|t| s(t, "name")).collect::<Vec<_>>();
+        assert_eq!(names("[[bin]]\nname = 'a'\n[[bin]]\nname = 'b'"), ["a", "b"], "headers, in source order");
+        assert_eq!(names("bin = [{ name = 'b' }, { name = 'a' }]"), ["b", "a"], "an inline array, in source order");
+        let _ = std::fs::remove_dir_all(&root);
+        // a malformed target key fails the package's load, naming its manifest
+        let bad = tree("inline-targets-bad", &[("Cargo.toml", "test = 'checks'\n[package]\nname = \"bad\"\nversion = \"0.1.0\"\n"), ("src/lib.rs", "")]);
+        let err = Resolver::new(sess, &bad).unwrap().load(&bad, Source::Path).err().expect("a string `test` is refused");
+        assert!(err.contains("Cargo.toml") && err.contains("`test`"), "{err}");
+        let _ = std::fs::remove_dir_all(&bad);
+    }
 
     fn tree(name: &str, files: &[(&str, &str)]) -> String {
         let root = std::env::temp_dir().join(format!("relax-resolve-{}-{}", name, std::process::id()));
@@ -2072,6 +3547,149 @@ mod root_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `makepad check`'s target flags are cargo check's (cargo compile_filter.rs): `--tests` is
+    /// every target with `test = true` built with `--test` -- the lib's and the bins' unit tests
+    /// and the integration tests, a `test = false` bin left out -- beside the plain lib they link,
+    /// with the dev-dependencies; `--lib` and `--bins` are the plain targets, without them. A
+    /// `makepad check --tests` had checked the integration tests only, and so reported none of
+    /// the bins' unit tests' lints (`unused_mut` in a binary's unit tests, cargo check's 11-05).
+    #[test]
+    fn check_target_flags_are_cargo_checks() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let root = tree("check-targets", &[
+            ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"tool\"\ntest = false\n[dev-dependencies]\nhelper = { path = \"../helper\" }\n"),
+            ("app/src/lib.rs", ""),
+            ("app/src/main.rs", "fn main() {}\n"),
+            ("app/src/bin/tool.rs", "fn main() {}\n"),
+            ("app/tests/it.rs", ""),
+            ("app/tests/other.rs", ""),
+            ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n"),
+            ("helper/src/lib.rs", ""),
+        ]);
+        // each root: target name and mode; then whether the dev-dependency is in the graph
+        let check = |flags: &[&str]| -> (Vec<String>, bool) {
+            let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+            let g = check_unit_graph(sess, &root, "app", &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+            let mut r: Vec<String> = g.roots.iter().map(|&i| format!("{} {}", g.units[i].name, g.units[i].mode)).collect();
+            r.sort();
+            (r, g.units.iter().any(|u| u.name == "helper"))
+        };
+        assert_eq!(check(&["--tests"]), (vec!["app test".to_string(), "app test".to_string(), "it test".to_string(), "other test".to_string()], true));
+        assert_eq!(check(&["--test", "it"]), (vec!["it test".to_string()], true));
+        assert_eq!(check(&["--lib"]), (vec!["app build".to_string()], false));
+        assert_eq!(check(&["--bins"]), (vec!["app build".to_string(), "tool build".to_string()], false));
+        assert_eq!(check(&["--bin", "tool", "--tests"]), (vec!["app test".to_string(), "app test".to_string(), "it test".to_string(), "other test".to_string(), "tool build".to_string()], true));
+        assert_eq!(check(&["--lib", "--tests"]), (vec!["app build".to_string(), "app test".to_string(), "app test".to_string(), "it test".to_string(), "other test".to_string()], true));
+        // no target flag: the lib and every bin, as before
+        assert_eq!(check(&[]), (vec!["app build".to_string(), "app build".to_string(), "tool build".to_string()], false));
+        // the lib's and the bin's unit tests and the integration tests link the plain lib
+        let g = check_unit_graph(sess, &root, "app", &["--tests".to_string()]).unwrap();
+        let plain = g.units.iter().position(|u| u.name == "app" && u.mode == "build" && u.kind.iter().any(|k| k == "lib")).expect("the plain lib");
+        for &i in &g.roots {
+            let u = &g.units[i];
+            if u.kind.iter().any(|k| k == "lib") { continue; }
+            assert!(u.deps.iter().any(|(d, _)| *d == plain), "{} links the plain lib", u.name);
+        }
+        // makepad test's flags stay test programs: `--lib` is the lib's unit tests
+        let g = unit_graph(sess, &root, "app", &["--lib".to_string()]).unwrap();
+        assert_eq!(g.roots.iter().map(|&i| g.units[i].mode.as_str()).collect::<Vec<_>>(), ["test"]);
+        let e = check_unit_graph(sess, &root, "app", &["--test".to_string(), "nope".to_string()]).err().unwrap();
+        assert!(e.contains("no test target named `nope`"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--example <name>` (cargo run --example): the example is the root, a bin that links the
+    /// package's lib and its dev-dependencies (the plain lib has none); explicit `[[example]]`
+    /// targets and discovered examples/*.rs, examples/*/main.rs; a library example, an unknown
+    /// name and another target flag beside it are errors.
+    #[test]
+    fn an_example_runs_as_a_bin_with_the_dev_dependencies() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let root = tree("examples", &[
+            ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[example]]\nname = \"named\"\npath = \"demo/named.rs\"\n[[example]]\nname = \"plugin\"\ncrate-type = [\"cdylib\"]\n[dev-dependencies]\nhelper = { path = \"../helper\" }\n"),
+            ("app/src/lib.rs", ""),
+            ("app/src/main.rs", "fn main() {}\n"),
+            ("app/examples/smoke.rs", "fn main() {}\n"),
+            ("app/examples/multi/main.rs", "fn main() {}\n"),
+            ("app/examples/plugin.rs", ""),
+            ("app/demo/named.rs", "fn main() {}\n"),
+            ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n"),
+            ("helper/src/lib.rs", ""),
+        ]);
+        let graph = |flags: &[&str]| unit_graph(sess, &root, "app", &flags.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+        for (name, path) in [("smoke", "examples/smoke.rs"), ("multi", "examples/multi/main.rs"), ("named", "demo/named.rs")] {
+            for flags in [vec!["--example", name], vec![]] {
+                let flags: Vec<String> = if flags.is_empty() { vec![format!("--example={name}")] } else { flags.iter().map(|f| f.to_string()).collect() };
+                let g = unit_graph(sess, &root, "app", &flags).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+                let ex: Vec<usize> = g.roots.iter().copied().filter(|&i| g.units[i].kind.iter().any(|k| k == "example")).collect();
+                assert_eq!(ex.len(), 1, "{flags:?}: one example root");
+                let u = &g.units[ex[0]];
+                assert_eq!((u.name.as_str(), u.mode.as_str()), (name, "build"));
+                assert!(u.src_path.replace('\\', "/").ends_with(path), "{}", u.src_path);
+                // no bin of the package is a root
+                assert!(!g.roots.iter().any(|&i| g.units[i].kind.iter().any(|k| k == "bin")), "{flags:?}");
+                let lib = g.units.iter().position(|x| x.name == "app" && x.kind.iter().any(|k| k == "lib")).expect("the lib");
+                let helper = g.units.iter().position(|x| x.name == "helper").expect("the dev-dependency");
+                assert!(u.deps.iter().any(|(d, _)| *d == lib) && u.deps.iter().any(|(d, _)| *d == helper), "{name} links the lib and the dev-dependency");
+                assert!(!g.units[lib].deps.iter().any(|(d, _)| *d == helper), "the plain lib has no dev-dependency");
+            }
+        }
+        // a plain run: the bin, without the dev-dependencies
+        let g = graph(&[]).unwrap();
+        assert!(!g.units.iter().any(|u| u.name == "helper" || u.kind.iter().any(|k| k == "example")));
+        let e = |flags: &[&str]| graph(flags).err().unwrap_or_else(|| panic!("{flags:?}: no error"));
+        assert!(e(&["--example", "plugin"]).contains("is a library and cannot be executed"));
+        let unknown = e(&["--example", "nope"]);
+        assert!(unknown.contains("no example target named `nope`") && unknown.contains("smoke"), "{unknown}");
+        assert!(e(&["--example", "smoke", "--bin", "app"]).contains("takes no other target flag"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The features of a provided crate's closure unified with the loader's build (Unify): a
+    /// program that builds the crate with fewer features gets the loader's, as cargo unifies a
+    /// workspace's, and what that added to its own packages is recorded for the additivity check.
+    #[test]
+    fn provided_closure_features_unify_with_the_loaders() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let root = tree("unify", &[
+            ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nspare = []\n[dependencies]\nprov = { path = \"../prov\" }\n"),
+            ("app/src/lib.rs", ""),
+            ("prov/Cargo.toml", "[package]\nname = \"prov\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[features]\ndefault = []\nwide = [\"dep:wide-dep\"]\nbroken = [\"nodep/x\"]\n[dependencies]\nwide-dep = { path = \"../wide-dep\", optional = true }\n"),
+            ("prov/src/lib.rs", ""),
+            ("wide-dep/Cargo.toml", "[package]\nname = \"wide-dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[features]\nfast = []\n"),
+            ("wide-dep/src/lib.rs", ""),
+        ]);
+        let id = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let feats = |fs: &[&str]| fs.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let group = |fs: &[&str]| Unify { root: id("prov", "1.0.0"), pkgs: vec![
+            (id("prov", "1.0.0"), feats(fs)), (id("wide_dep", "1.0.0"), feats(&["fast"])), (id("gone", "1.0.0"), feats(&["x"])),
+        ] };
+        // a crate the program does not reach unifies nothing, even with a package it does reach
+        let absent = Unify { root: id("absent", "1.0.0"), pkgs: vec![(id("app", "0.1.0"), feats(&["spare"]))] };
+        let graph = |unify: &[Unify]| unit_graph_for(sess, &root, "app", &[], false, unify).unwrap_or_else(|e| panic!("{e}"));
+        let unit = |g: &Units, name: &str| g.units.iter().find(|u| u.name == name).map(|u| u.features.clone());
+        let plain = graph(&[]);
+        assert_eq!(unit(&plain, "prov"), Some(feats(&["default"])), "the program's own resolution");
+        assert!(unit(&plain, "wide_dep").is_none() && plain.unified.is_empty());
+
+        let g = graph(&[group(&["default", "wide", "retired"]), absent.clone()]);
+        assert_eq!(unit(&g, "prov"), Some(feats(&["default", "wide"])), "the loader's features, one the manifest no longer defines skipped");
+        assert_eq!(unit(&g, "wide_dep"), Some(feats(&["fast"])), "a dependency the added feature switches on gets the loader's features too");
+        assert_eq!(unit(&g, "app"), Some(Vec::new()), "a group whose crate the program does not reach changes nothing");
+        assert_eq!(g.unified.len(), 1, "only packages the program reached are recorded: {:?}", g.unified);
+        assert_eq!((g.unified[0].name.as_str(), g.unified[0].features.clone(), g.unified[0].host), ("prov", feats(&["wide"]), false));
+        assert!(g.unified[0].dir.ends_with("prov"), "{}", g.unified[0].dir);
+
+        // a unification that does not resolve (a source change of the provided crate, which the
+        // source check reports) leaves the program's own resolution
+        let g = graph(&[group(&["wide", "broken"])]);
+        assert_eq!((unit(&g, "prov"), unit(&g, "wide_dep"), g.unified.len()), (Some(feats(&["default"])), None, 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A registry package's feature value `x/f` naming one of its dev-dependencies (vsss-rs 6.0.1:
     /// `alloc = ["rand/alloc"]` with rand a dev-dependency): cargo accepts it and enables nothing
     /// (cargo core/resolver/features.rs activate_dep_feature: no activated dependency `x`).
@@ -2098,6 +3716,212 @@ mod root_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Vendored versions must meet each dependency's requirement, even when several majors are locked.
+    #[test]
+    fn vendored_majors_resolve_per_requirement() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let app = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nold = { package = \"bitflags\", version = \"1\" }\nnew = { package = \"bitflags\", version = \"2\" }\n";
+        let root = tree("vendored-majors", &[
+            ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n"),
+            (".cargo/config.toml", "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"vendor\"\n"),
+            ("Cargo.lock", "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"bitflags 1.3.2\", \"bitflags 2.4.0\"]\n\n[[package]]\nname = \"bitflags\"\nversion = \"1.3.2\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"bitflags\"\nversion = \"2.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
+            ("app/Cargo.toml", app),
+            ("app/src/lib.rs", ""),
+            ("vendor/bitflags-1.3.2/Cargo.toml", "[package]\nname = \"bitflags\"\nversion = \"1.3.2\"\nedition = \"2021\"\n"),
+            ("vendor/bitflags-1.3.2/.cargo-checksum.json", "{\"files\":{},\"package\":null}"),
+            ("vendor/bitflags-1.3.2/src/lib.rs", ""),
+            ("vendor/bitflags-2.4.0/Cargo.toml", "[package]\nname = \"bitflags\"\nversion = \"2.4.0\"\nedition = \"2021\"\n"),
+            ("vendor/bitflags-2.4.0/.cargo-checksum.json", "{\"files\":{},\"package\":null}"),
+            ("vendor/bitflags-2.4.0/src/lib.rs", ""),
+        ]);
+        let g = unit_graph(sess, &root, "app", &[]).unwrap_or_else(|e| panic!("vendored majors did not resolve: {e}"));
+        let paths: BTreeSet<_> = g.units.iter().filter(|u| u.name == "bitflags").map(|u| u.src_path.clone()).collect();
+        assert_eq!(paths, BTreeSet::from([
+            normalize(&format!("{root}/vendor/bitflags-1.3.2/src/lib.rs")),
+            normalize(&format!("{root}/vendor/bitflags-2.4.0/src/lib.rs")),
+        ]), "each renamed dependency must resolve to its requested major");
+        std::fs::write(format!("{root}/app/Cargo.toml"), app.replace("version = \"2\"", "version = \"3\"")).unwrap();
+        assert!(unit_graph(sess, &root, "app", &[]).is_err(), "a vendored version that does not satisfy the requirement must not be a fallback");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A package's lock edge chooses among matching registry versions, in the vendor folder and cache.
+    #[test]
+    fn a_lock_edge_picks_among_matching_versions() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let one = "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n";
+        let two = "[package]\nname = \"dep\"\nversion = \"2.0.0\"\nedition = \"2021\"\n";
+        let registry = "registry+https://github.com/rust-lang/crates.io-index";
+        let registry_pkg = |version: &str| format!("[[package]]\nname = \"dep\"\nversion = \"{version}\"\nsource = \"{registry}\"\n");
+        let lock = |edge: Option<&str>, packages: &str| {
+            let deps = edge.map(|e| format!("dependencies = [\"{e}\"]\n")).unwrap_or_default();
+            format!("version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n{deps}\n{packages}")
+        };
+        let locked_one = registry_pkg("1.0.0");
+        let locked_both = format!("{locked_one}\n{}", registry_pkg("2.0.0"));
+        let root = tree("lock-edge", &[
+            ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n"),
+            (".cargo/config.toml", "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"vendor\"\n"),
+            ("Cargo.lock", &lock(Some("dep 2.0.0"), &locked_both)),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = \">=1, <3\"\n"),
+            ("app/src/lib.rs", ""),
+            ("vendor/dep-1.0.0/Cargo.toml", one),
+            ("vendor/dep-1.0.0/.cargo-checksum.json", "{\"files\":{},\"package\":null}"),
+            ("vendor/dep-1.0.0/src/lib.rs", ""),
+            ("vendor/dep-2.0.0/Cargo.toml", two),
+            ("vendor/dep-2.0.0/.cargo-checksum.json", "{\"files\":{},\"package\":null}"),
+            ("vendor/dep-2.0.0/src/lib.rs", ""),
+            ("cache/index.test-0/dep-1.0.0/Cargo.toml", one),
+            ("cache/index.test-0/dep-2.0.0/Cargo.toml", two),
+        ]);
+        let g = unit_graph(sess, &root, "app", &[]).unwrap_or_else(|e| panic!("the vendored lock edge did not resolve: {e}"));
+        let paths: Vec<_> = g.units.iter().filter(|u| u.name == "dep").map(|u| u.src_path.clone()).collect();
+        assert_eq!(paths, vec![normalize(&format!("{root}/vendor/dep-2.0.0/src/lib.rs"))], "the vendored dependency must use the version named by the requesting package's lock edge");
+
+        let mut r = Resolver::new(sess, &root).unwrap();
+        r.vendor = None;
+        r.registry_src = format!("{root}/cache");
+        assert_eq!(r.registry_dir("dep", ">=1, <3", Some(("app", "0.1.0"))).unwrap(), format!("{root}/cache/index.test-0/dep-2.0.0"), "the cached dependency must use the version named by the requesting package's lock edge");
+        assert_eq!(r.registry_dir("dep", ">=1, <3", None).unwrap(), format!("{root}/cache/index.test-0/dep-1.0.0"), "without a requesting package the first matching locked version must still win");
+
+        let resolve = |edge: Option<&str>, packages: &str, req: &str| {
+            std::fs::write(format!("{root}/Cargo.lock"), lock(edge, packages)).unwrap();
+            let mut r = Resolver::new(sess, &root).unwrap();
+            r.offline = true;
+            r.registry_src = format!("{root}/cache");
+            let from = Some(("app", "0.1.0"));
+            let vendored = r.registry_dir("dep", req, from);
+            r.vendor = None;
+            [vendored, r.registry_dir("dep", req, from)]
+        };
+        let plain = "dep 2.0.0";
+        let qualified = format!("{plain} ({registry})");
+        let other_versions = format!("{locked_one}\n{}", registry_pkg("1.1.0"));
+        let with_path = format!("{locked_one}\n[[package]]\nname = \"dep\"\nversion = \"2.0.0\"\n");
+        let missing: &[(&str, &str)] = &[
+            (plain, &locked_one),
+            (&qualified, &locked_one),
+            (plain, &other_versions),
+            (&qualified, &other_versions),
+            (plain, ""),
+            (&qualified, &with_path),
+        ];
+        for &(edge, packages) in missing {
+            for result in resolve(Some(edge), packages, ">=1, <3") {
+                let err = result.expect_err("a missing locked target must stop registry resolution");
+                assert!(err.contains(edge) && err.contains("Cargo.lock has no package") && err.contains("app 0.1.0") && err.contains("cargo update -p dep"), "{err}");
+            }
+        }
+
+        let git = "git+https://example.org/dep";
+        let git_edge = format!("{plain} ({git})");
+        let with_git = format!("{with_path}source = \"{git}#0123456789abcdef0123456789abcdef01234567\"\n");
+        let resolving: &[(Option<&str>, &str, &str)] = &[
+            (None, &locked_one, ">=1, <3"),
+            (Some("dep"), &locked_one, ">=1, <3"),
+            (Some(plain), &with_path, "1"),
+            (Some(&git_edge), &with_git, "1"),
+        ];
+        for &(edge, packages, req) in resolving {
+            let [vendored, cached] = resolve(edge, packages, req);
+            assert_eq!(vendored.unwrap(), normalize(&format!("{root}/vendor/dep-1.0.0")), "vendor lookup for {edge:?}");
+            assert_eq!(cached.unwrap(), format!("{root}/cache/index.test-0/dep-1.0.0"), "cache lookup for {edge:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A path dependency a third-party manifest names is third-party too. A vendored registry
+    /// package's, inside the vendored folder, is a registry package (its pkg_id is what makes a
+    /// unit third-party: its build script and macros run confined under `makepad run`); one
+    /// outside it is an error. It was a path package, the person's own: a vendored tree (the
+    /// repository's content) ran a build script of its choosing unconfined.
+    #[test]
+    fn a_third_party_manifests_path_dependency_is_no_path_package() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let vend = |dep: &str| format!("[package]\nname = \"vend\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[dependencies]\n{dep}\n");
+        let pkg = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\n");
+        let checksum = "{\"files\":{},\"package\":null}";
+        let (vend_inner, inner, outer) = (vend("inner = { path = \"../inner\" }"), pkg("inner"), pkg("outer"));
+        let root = tree("third-party-path", &[
+            ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n"),
+            (".cargo/config.toml", "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"vendor\"\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nvend = \"1\"\n"),
+            ("app/src/lib.rs", ""),
+            ("vendor/vend/Cargo.toml", vend_inner.as_str()),
+            ("vendor/vend/.cargo-checksum.json", checksum),
+            ("vendor/vend/src/lib.rs", ""),
+            ("vendor/inner/Cargo.toml", inner.as_str()),
+            ("vendor/inner/build.rs", "fn main() {}\n"),
+            ("vendor/inner/.cargo-checksum.json", checksum),
+            ("vendor/inner/src/lib.rs", ""),
+            ("outer/Cargo.toml", outer.as_str()),
+            ("outer/build.rs", "fn main() {}\n"),
+            ("outer/src/lib.rs", ""),
+        ]);
+        let g = unit_graph(sess, &root, "app", &[]).unwrap_or_else(|e| panic!("{e}"));
+        let ids: Vec<&str> = g.units.iter().map(|u| u.pkg_id.as_str()).collect();
+        let inner: Vec<&&str> = ids.iter().filter(|id| id.contains("inner")).collect();
+        assert!(inner.len() >= 2 && inner.iter().all(|id| id.starts_with("registry+")), "the vendored path dependency, its lib and its build script, is a registry package: {ids:?}");
+        assert!(ids.iter().any(|id| id.starts_with("path+") && id.contains("/app#")), "the member stays the person's: {ids:?}");
+        let _ = std::fs::write(format!("{root}/vendor/vend/Cargo.toml"), vend("outer = { path = \"../../outer\" }"));
+        let e = unit_graph(sess, &root, "app", &[]).err().unwrap_or_else(|| panic!("a vendored package's path dependency outside the vendored folder resolved"));
+        assert!(e.contains("registry package `vend` 1.0.0 names the path dependency `outer`") && e.contains("outside its vendored folder"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A member manifest that does not parse is the answer when no member is the package: its
+    /// file, line, column and message, not "not a member of the workspace". Another broken member
+    /// does not hide a package that loads.
+    #[test]
+    fn a_member_manifest_that_does_not_parse_is_reported() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let root = tree("broken-member", &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"slice\", \"other\"]\n"),
+            ("slice/Cargo.toml", "[package]\nname = \"tool-a\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\nsdf = { path = \"../other\" }\nsdf = { path = \"../other\" }\n"),
+            ("slice/src/lib.rs", ""),
+            ("other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\n"),
+            ("other/src/lib.rs", ""),
+        ]);
+        let mut r = Resolver::new(sess, &root).unwrap();
+        let e = r.find_member("tool-a").err().unwrap();
+        let path = format!("{}/slice/Cargo.toml", normalize(&root));
+        assert!(e.starts_with(&format!("{path}:7:1: duplicate key `sdf`\n")), "{e}");
+        assert!(!e.contains("not a member"), "{e}");
+        assert!(r.find_member("other").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// TOML 1.1 inline tables in a manifest (relax issue 36): a [workspace.dependencies] entry
+    /// over several lines, with a comment and a trailing comma, is inherited by its member, from
+    /// the workspace itself and through another workspace's path dependency. A workspace
+    /// manifest that does not parse is named by its file, line and column, not as a missing entry.
+    #[test]
+    fn multiline_inline_tables_and_a_workspace_manifest_that_does_not_parse() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let ws = "[workspace]\nresolver = \"3\"\nmembers = [\"member\", \"helper\"]\n\n[workspace.dependencies]\nhelper = {\n    path = \"helper\", # the local copy\n    version = \"0.1.0\",\n}\n";
+        let root = tree("multiline-inline", &[
+            ("dependency/Cargo.toml", ws),
+            ("dependency/member/Cargo.toml", "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhelper = { workspace = true }\n"),
+            ("dependency/member/src/lib.rs", ""),
+            ("dependency/helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            ("dependency/helper/src/lib.rs", ""),
+            ("user/Cargo.toml", "[package]\nname = \"user\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmember = {\n    path = \"../dependency/member\",\n}\n\n[workspace]\n"),
+            ("user/src/lib.rs", ""),
+        ]);
+        assert!(units(sess, &format!("{root}/dependency"), "member").iter().any(|n| n == "helper"), "the member inherits the entry");
+        let through = units(sess, &format!("{root}/user"), "user");
+        assert!(through.iter().any(|n| n == "member") && through.iter().any(|n| n == "helper"), "a path dependency on the member: {through:?}");
+        // two commas in the entry: the workspace's manifest is the error, from either side
+        let broken = ws.replace("\"helper\", #", "\"helper\",, #");
+        std::fs::write(format!("{root}/dependency/Cargo.toml"), &broken).unwrap();
+        let path = format!("{}/dependency/Cargo.toml", normalize(&root));
+        for (dir, pkg) in [("dependency", "member"), ("user", "user")] {
+            let e = unit_graph(sess, &format!("{root}/{dir}"), pkg, &[]).err().unwrap_or_else(|| panic!("{pkg}: resolved a workspace that does not parse"));
+            assert!(e.contains(&format!("{path}:7:21: ")) && !e.contains("no such entry"), "{pkg}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn standalone_and_member_packages() {
         let sess = &std::sync::Arc::new(crate::Session::default());
@@ -2116,7 +3940,7 @@ mod root_tests {
                 ("solo/Cargo.toml", "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
                 ("solo/src/main.rs", "fn main() {}\n"),
                 // a members package naming a crate only as a never-built path dependency (apps/commercial
-                // and Sandbox): cargo makes that crate a member, so the workspace's inherited deps apply
+                // and an app): cargo makes that crate a member, so the workspace's inherited deps apply
                 ("hub/Cargo.toml", "[package]\nname = \"hub\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[target.'cfg(any())'.dependencies]\ngame = { path = \"game\" }\n"),
                 ("hub/src/lib.rs", ""),
                 ("hub/game/Cargo.toml", "[package]\nname = \"game\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nlib = { workspace = true }\n"),
@@ -2157,7 +3981,12 @@ fn git_sources_as_cargo_spells_them() {
     let t = |text: &str| parse_toml(text).unwrap().root;
     assert!(git_src(&t("git = \"https://h/r\"\nbranch = \"a\"\ntag = \"b\"\n"), "x", "d").is_err());
     assert!(git_src(&t("git = \"https://h/r\"\npath = \"p\"\n"), "x", "d").is_err());
-    assert!(git_src(&t("git = \"git@github.com:a/b\"\n"), "x", "d").unwrap_err().contains("https only"));
+    let err = git_src(&t("git = \"git@github.com:a/b\"\n"), "x", "d").expect_err("scp-style dependency should be refused");
+    assert!(err.contains("git@github.com:a/b"), "scp-style refusal should name the URL: {err}");
+    let ssh = "ssh://git@relax.invalid/team/project.git";
+    let source = git_src(&t(&format!("git = \"{ssh}\"\n")), "x", "d").unwrap().unwrap();
+    assert_eq!(source.url, ssh, "ssh dependency should keep its URL as written");
+    assert!(git_src(&t("git = \"file:///a/b\"\n"), "x", "d").is_err(), "file dependency should be refused");
     assert_eq!(git_src(&t("git = \"https://h/r\"\ntag = \"v1\"\n"), "x", "d").unwrap().unwrap().reference, GitRef::Tag("v1".into()));
     // cargo's package discovery: root first, depth-first by name; hidden folders, target folders
     // beside a manifest and nested repositories skipped
@@ -2168,8 +3997,114 @@ fn git_sources_as_cargo_spells_them() {
 
 #[cfg(test)]
 #[test]
+fn file_macro_paths_as_cargo_names_them() {
+    // a workspace root spelt with dotted `workspace.` keys (as makepad's), a member, a package
+    // in Relax's registry store under the target folder, and a package outside the root
+    let base = std::env::temp_dir().join(format!("relax_file_root_{}", std::process::id()));
+    let ws = base.join("ws");
+    std::fs::create_dir_all(ws.join("m/src")).unwrap();
+    std::fs::write(ws.join("Cargo.toml"), "workspace.members = [\"m\"]\nworkspace.resolver = \"2\"\n\n[workspace.dependencies]\n").unwrap();
+    std::fs::write(ws.join("m/Cargo.toml"), "[package]\nname = \"m\"\nversion = \"0.1.0\"\n").unwrap();
+    let ws = normalize(&ws.display().to_string());
+    let registry = format!("{}/target/relax/registry", ws);
+    let r = FileRoot { root: find_root(&format!("{}/m", ws)).unwrap(), not_path: vec![registry.clone()] };
+    assert_eq!(r.relative(&format!("{}/m/src/main.rs", ws)).as_deref(), Some("m/src/main.rs"));
+    assert_eq!(r.relative(&format!("{}/src/foo-1.0.0-0123456789abcdef/src/lib.rs", registry)), None);
+    assert_eq!(r.relative(&format!("{}/other/src/lib.rs", normalize(&base.display().to_string()))), None);
+    assert_eq!(FileRoot::of(&format!("{}/m", ws)).map(|r| r.root), Some(ws));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(test)]
+#[test]
+fn unit_graph_host_side_follows_proc_macro_and_build_script_edges() {
+    // A profile that optimizes build dependencies and leaves a target dependency unoptimized:
+    // the side of a unit comes from the proc-macro and build-script edges, not from opt_level.
+    let unit = |kind: &str, opt: &str, deps: &[usize]| {
+        let deps = deps.iter().map(|d| format!("{{\"index\":{d},\"extern_crate_name\":\"d{d}\"}}")).collect::<Vec<_>>().join(",");
+        format!("{{\"pkg_id\":\"p\",\"target\":{{\"kind\":[\"{kind}\"],\"name\":\"n\",\"src_path\":\"s.rs\",\"edition\":\"2021\"}},\"profile\":{{\"opt_level\":\"{opt}\"}},\"mode\":\"build\",\"features\":[],\"dependencies\":[{deps}]}}")
+    };
+    let units = [
+        unit("bin", "0", &[1, 2]),
+        unit("lib", "0", &[]),
+        unit("proc-macro", "3", &[3]),
+        unit("lib", "3", &[]),
+        unit("custom-build", "3", &[5]),
+        unit("lib", "0", &[]),
+    ];
+    let json = format!("{{\"units\":[{}],\"roots\":[0]}}", units.join(","));
+    let graph = Units::from_json(json.as_bytes()).unwrap();
+    assert_eq!(graph.units.iter().map(|u| u.host).collect::<Vec<_>>(), [false, false, true, true, true, true]);
+}
+
+#[cfg(test)]
+#[test]
 fn run_env_reads_the_packages_table() {
-    let m = "[package]\nname = \"makepad-amp\"\n\n[package.metadata.makepad.run-env]\n# why\nMAKEPAD_LOG = \"0\"\nbad key = \"x\"\n\n[dependencies]\nX = \"1\"\n";
-    assert_eq!(run_env(m), vec![("MAKEPAD_LOG".to_string(), "0".to_string())]);
-    assert!(run_env("[package]\nname = \"a\"\n").is_empty());
+    let m = "[package]\nname = \"makepad-amp\"\n\n[package.metadata.relax.run-env]\n# why\nMAKEPAD_LOG = \"0\"\nbad key = \"x\"\n\n[dependencies]\nX = \"1\"\n";
+    assert_eq!(run_env(m), Ok(vec![("MAKEPAD_LOG".to_string(), "0".to_string())]));
+    assert_eq!(run_env("[package]\nname = \"a\"\n"), Ok(Vec::new()));
+    // a package grants itself nothing of Relax's or its tools': the run stops, naming the key
+    for key in ["RELAX_ALLOW_C", "relax_allow_c", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "CC", "CC_x86_64_unknown_linux_gnu", "TARGET_CC", "CXX", "AR", "LINKER", "CFLAGS", "RUSTC_WRAPPER", "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_HOME", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"] {
+        let refused = run_env(&format!("[package.metadata.relax.run-env]\nMAKEPAD_LOG = \"0\"\n{key} = \"1\"\n"));
+        assert!(refused.as_ref().is_err_and(|e| e.contains(&format!("sets {key},"))), "run-env must refuse {key}: {refused:?}");
+    }
+    for key in ["MAKEPAD_LOG", "APP_MODE", "PATH", "ACCOUNT", "SCALE", "RUST_LOG"] {
+        assert!(run_env(&format!("[package.metadata.relax.run-env]\n{key} = \"1\"\n")).is_ok(), "run-env takes {key}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_false_targets_run_only_when_named() {
+    let root = std::env::temp_dir().join(format!("relax-test-false-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), r#"[package]
+name = "quiet"
+version = "0.1.0"
+edition = "2021"
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+[[bin]]
+name = "quiet_bin"
+path = "src/quiet_bin.rs"
+test = false
+[[test]]
+name = "quiet_test"
+path = "tests/quiet_test.rs"
+test = false
+[[example]]
+name = "shown"
+test = true
+"#).unwrap();
+    std::fs::create_dir_all(root.join("examples")).unwrap();
+    for f in ["src/lib.rs", "src/quiet_bin.rs", "tests/quiet_test.rs", "tests/loud.rs", "examples/shown.rs", "examples/plain.rs"] { std::fs::write(root.join(f), "").unwrap(); }
+    let sess = std::sync::Arc::new(crate::Session::default());
+    let dir = root.to_str().unwrap();
+    let names = |t: &[(String, String, bool)]| t.iter().map(|t| t.0.clone()).collect::<Vec<_>>();
+    let t = test_targets(&sess, dir, "quiet", &[], &[], &[], &[]).unwrap();
+    let lib = t.lib.unwrap();
+    assert!(!lib.test && !lib.doctest);
+    assert!(t.bins.is_empty(), "{:?}", t.bins);
+    assert_eq!(names(&t.tests), ["loud"]);
+    // an example runs its tests when it says `test = true` (relax issue 120: none ran), the
+    // discovered one only when named
+    assert_eq!(names(&t.examples), ["shown"], "examples by default");
+    let t = test_targets(&sess, dir, "quiet", &[], &["quiet_bin".to_string()], &["quiet_test".to_string()], &["plain".to_string()]).unwrap();
+    assert_eq!(names(&t.bins), ["quiet_bin"]);
+    assert_eq!(names(&t.tests), ["loud", "quiet_test"]);
+    assert_eq!(names(&t.examples), ["plain", "shown"], "a named example");
+    assert_eq!(names(&t.all_examples), ["plain", "shown"], "--examples");
+    // `--examples` with the names makepad test lists is a test graph's selection; `--example`
+    // alone is the example `makepad run` runs
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let o = parse_flags(&s(&["--examples", "--example", "shown", "--test", "loud"])).unwrap();
+    assert_eq!(o.test, Some(TestSel::Targets { bins: None, tests: Some(s(&["loud"])), examples: Some(s(&["shown"])) }));
+    assert_eq!(o.example, None);
+    let o = parse_flags(&s(&["--example", "plain"])).unwrap();
+    assert_eq!((o.test, o.example.as_deref()), (None, Some("plain")));
+    let _ = std::fs::remove_dir_all(&root);
 }

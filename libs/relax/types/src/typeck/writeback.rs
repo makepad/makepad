@@ -24,10 +24,11 @@ impl WritebackCx<'_, '_> {
         // borrowck takes each erased region of a closure's signature as an external universal region of the closure.
         let tys = &self.infcx.tcx.tys;
         *ty = tys.map_regions(*ty, &|r, _| if matches!(tys.region_kind(r), crate::types::RegionKind::ReVar(_)) { tys.intern_region(crate::types::RegionKind::ReErased) } else { r }, 0);
-        if self.infcx.tcx.tys.has_infer(*ty) {
+        if self.infcx.tcx.tys.flags(*ty).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER) {
             self.unresolved = true;
             *ty = self.infcx.tcx.tys.error;
         }
+        debug_assert!(!ty.is_scratch(), "relax: scratch TyId survived writeback");
         // rustc_hir_typeck/src/writeback.rs:868-872: taint final results containing errors.
         if self.infcx.tcx.tys.flags(*ty).intersects(crate::types::TypeFlags::HAS_ERROR) { self.infcx.set_tainted_by_errors(); }
     }
@@ -89,6 +90,8 @@ impl Fcx<'_> {
                 }
             }
         }
-        if wbcx.unresolved && self.b.errors.is_empty() { self.err(self.last_lo, "E0282: type annotations needed".into()); }
+        // (writeback.rs Resolver::report_error: none when the context is tainted, by an error already
+        // reported elsewhere -- collection's -- or a deduplicated one)
+        if wbcx.unresolved && self.b.errors.is_empty() && !self.infcx.tainted_by_errors() { self.err(self.last_lo, "E0282: type annotations needed".into()); }
     }
 }

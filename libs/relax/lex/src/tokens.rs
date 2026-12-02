@@ -410,23 +410,18 @@ impl Extend<TokenStream> for TokenStream {
     }
 }
 
-/// Lexer for `str::parse::<TokenStream>()`: the host compiler installs one (`set_lexer`).
-static LEXER: std::sync::OnceLock<fn(&str) -> Option<TokenStream>> = std::sync::OnceLock::new();
-
-/// Installs the lexer behind `"..".parse::<TokenStream>()` (once per process).
-#[doc(hidden)]
-pub fn set_lexer(f: fn(&str) -> Option<TokenStream>) {
-    let _ = LEXER.set(f);
-}
-
-/// Parses Rust source text into tokens (spans: call site).
+/// Parses Rust source text into tokens (spans: call site), as rustc's `str::parse` does: text
+/// that does not lex, or whose delimiters do not balance, is a `LexError`. It needs nothing of
+/// the host: a native macro may parse before anything in its process has read a source file
+/// (the lexer was installed as a side effect of that, and a cross-target check's relax_api
+/// expansions got a LexError for `f32 , f32`).
 impl std::str::FromStr for TokenStream {
     type Err = LexError;
     fn from_str(s: &str) -> Result<TokenStream, LexError> {
-        match LEXER.get() {
-            Some(f) => f(s).ok_or(LexError),
-            None => Err(LexError),
-        }
+        let mut toks = Vec::new();
+        crate::lexer::lex(s.as_bytes(), 2021, &mut toks).map_err(|_| LexError)?;
+        let call_site = Span::call_site();
+        from_toks(s.as_bytes(), &toks, &|_, _| call_site).map_err(|_| LexError)
     }
 }
 
@@ -583,15 +578,6 @@ pub fn from_toks(
         match t.kind {
             T::Comment => {}
             T::DocComment => gap_docs(text, t.lo, span_of, &mut stack.last_mut().unwrap().2),
-            T::AtId => {
-                let mut at = Punct::new('@', Spacing::Alone);
-                at.set_span(span_of(t.lo, t.lo + 1));
-                let top = &mut stack.last_mut().unwrap().2;
-                top.push(TokenTree::Punct(at));
-                top.push(TokenTree::Ident(Ident::new(
-                    std::str::from_utf8(&text[1..]).unwrap_or("?"), span_of(t.lo + 1, t.hi),
-                )));
-            }
             T::OpenParen | T::OpenBracket | T::OpenBrace => {
                 let d = match t.kind {
                     T::OpenParen => Delimiter::Parenthesis,
@@ -655,9 +641,6 @@ pub fn from_toks(
                 // punctuation: one Punct per char; Joint inside, and on the last char when
                 // punctuation follows immediately (rustc's spacing)
                 let next_joint = i + 1 < toks.len() && toks[i + 1].lo == t.hi && is_punct_kind(toks[i + 1].kind);
-                let next_joint = next_joint || (t.kind == T::Apostrophe
-                    && toks.get(i + 1).is_some_and(|next| next.lo == t.hi
-                        && (matches!(next.kind, T::Ident | T::RawIdent) || is_keyword(next.kind))));
                 let n = text.len();
                 let top = &mut stack.last_mut().unwrap().2;
                 for (j, c) in std::str::from_utf8(text).unwrap_or("?").char_indices() {
@@ -692,9 +675,6 @@ fn is_punct_kind(k: T) -> bool {
             | T::RawStr
             | T::Char
             | T::Byte
-            | T::Colour
-            | T::Duration
-            | T::AtId
             | T::Comment
             | T::DocComment
             | T::OpenParen
@@ -711,7 +691,7 @@ fn is_keyword(k: T) -> bool {
 }
 
 fn is_literal(k: T) -> bool {
-    matches!(k, T::Int | T::Float | T::Str | T::ByteStr | T::CStr | T::RawStr | T::Char | T::Byte | T::Colour | T::Duration)
+    matches!(k, T::Int | T::Float | T::Str | T::ByteStr | T::CStr | T::RawStr | T::Char | T::Byte)
 }
 
 /// A doc comment found in a gap between tokens: byte range in the gap, inner (`//!`, `/*!`),

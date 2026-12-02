@@ -2,12 +2,17 @@
 //! the kinds of expressions the arenas hold.
 use super::Cx;
 use crate::borrowck::body::{BodyKind, CheckedBody};
-use crate::mir::build::pattern::tests::{named, program};
+use crate::mir::build::pattern::tests::{named, program, HEADER};
 use crate::mir::build::thir::{ExprKind, ThirBody};
 use crate::mir::build::{BuildCx, BuildResult, BuildRoot};
 use crate::tcx::{EvalCx, EvalState, TypingEnv};
 
 fn build<R>(source: &str, name: &str, f: impl FnOnce(BuildResult<ThirBody>) -> R) -> R {
+    build_in(source, name, |_, r| f(r))
+}
+
+/// `build`, with the types the body was built in.
+fn build_in<R>(source: &str, name: &str, f: impl FnOnce(&crate::types::Types, BuildResult<ThirBody>) -> R) -> R {
     let (prog, tcx) = program(source);
     let def = named(&prog, name);
     let body = tcx.typeck(&prog, def);
@@ -17,7 +22,7 @@ fn build<R>(source: &str, name: &str, f: impl FnOnce(BuildResult<ThirBody>) -> R
     let eval = EvalCx::new(&prog, &tcx, env, &state);
     let root = BuildRoot::new(BuildCx { prog: &prog, tcx: &tcx, env, eval: &eval }, &body).unwrap();
     let cx = Cx::new(&root, CheckedBody { owner: def, kind: if name.chars().next().unwrap().is_uppercase() { BodyKind::Const } else { BodyKind::Function } });
-    f(cx.thir_body())
+    f(&tcx.tys, cx.thir_body())
 }
 
 fn kinds(source: &str, name: &str) -> Vec<String> {
@@ -78,6 +83,54 @@ fn closures_capture() {
 fn borrows_and_casts() {
     let k = kinds("pub fn f(x: u8) -> u64 { let r = &x; let m = &mut 3u8; *m += *r; (x as u64) + 1 }", "f");
     has(&k, &["Borrow", "Cast", "Deref"]);
+    let source = "pub fn g(x: u8) -> u8 { x } pub fn f(x: u8) -> u64 { let p: fn(u8) -> u8 = ((g)); ((p(x) as u64)) + 1 }";
+    let file = format!("{HEADER}{source}");
+    // (a span of another file, as core's, can lie past this file's end)
+    let text_of = |span: crate::mir::Span| file.get(span.lo as usize..span.hi as usize);
+    build(source, "f", |r| {
+        let t = r.unwrap_or_else(|e| panic!("{e:?}"));
+        for text in ["((g))", "((p(x) as u64))"] {
+            let at = |e: &&crate::mir::build::thir::Expr| text_of(e.span) == Some(text);
+            let scopes: Vec<_> = t.thir.exprs.iter().filter(at).filter(|e| matches!(e.kind, ExprKind::Scope { .. })).collect();
+            assert_eq!(scopes.len(), 1, "one inner scope for {text}");
+            let ExprKind::Scope { value, .. } = scopes[0].kind else { panic!() };
+            let value = &t.thir.exprs[value.0 as usize];
+            assert_eq!(text_of(value.span), Some(text), "the adjusted value keeps the parenthesized span");
+            if text == "((g))" {
+                assert!(matches!(value.kind, ExprKind::PointerCoercion { .. }), "parenthesis coercion retained");
+            } else {
+                assert!(matches!(value.kind, ExprKind::Cast { .. }), "inner cast retained");
+            }
+        }
+    });
+    // `&mut [T; N] as *const T`: the reference is borrowed raw to a pointer to the array (of the
+    // reference's mutability), which is then cast to the element; so is a reference source whose
+    // type is decided after the cast, and a plain reference source is borrowed raw to the target
+    let source = "pub fn f(a: &mut [u32; 2], b: &[u32; 2]) -> (*const u32, *mut u32, *const u32) { (a as *const u32, a as *mut u32, b as *const u32) } \
+                  pub struct Slot<T>(pub T); pub fn slot<T>() -> Slot<T> { loop {} } pub fn get<T>(_: &Slot<T>) -> T { loop {} } pub fn put<T>(_: &Slot<T>, _: T) {} \
+                  pub fn open_array(b: &[u32; 2]) -> *const u32 { let s = slot(); let p = get(&s) as *const u32; put(&s, b); p } \
+                  pub fn open_plain(b: &u32) -> *const u32 { let s = slot(); let p = get(&s) as *const u32; put(&s, b); p }";
+    for (name, expected, raw_borrows) in [("f", &[(true, false), (true, true), (false, false)][..], 3), ("open_array", &[(false, false)][..], 1), ("open_plain", &[][..], 1)] {
+        build_in(source, name, |tys, r| {
+            use crate::types::TyKind;
+            let t = r.unwrap_or_else(|e| panic!("{e:?}"));
+            let mut casts = vec![];
+            for e in t.thir.exprs.iter() {
+                let ExprKind::PointerCoercion { cast: crate::mir::PointerCoercion::ArrayToPointer, source, .. } = e.kind else { continue };
+                let TyKind::Ptr(to_mut, _) = *tys.kind(e.ty) else { panic!("{name}: the cast is to a raw pointer") };
+                let mut raw = &t.thir.exprs[source.0 as usize];
+                while let ExprKind::Scope { value, .. } = raw.kind { raw = &t.thir.exprs[value.0 as usize]; }
+                let ExprKind::RawBorrow { mutability, .. } = raw.kind else { panic!("{name}: the cast's source is a raw borrow: {:?}", raw.kind) };
+                let TyKind::Ptr(from_mut, array) = *tys.kind(raw.ty) else { panic!("{name}: the raw borrow is typed as a raw pointer") };
+                assert_eq!(from_mut, mutability == crate::mir::Mutability::Mut, "{name}: the raw borrow's type has its mutability");
+                assert!(matches!(tys.kind(array), TyKind::Array(..)), "{name}: the raw borrow points to the array, not to the element");
+                casts.push((from_mut, to_mut));
+            }
+            assert_eq!(casts, expected, "{name}: one array-to-pointer cast per array `as`");
+            let borrows = t.thir.exprs.iter().filter(|e| matches!(e.kind, ExprKind::RawBorrow { .. })).count();
+            assert_eq!(borrows, raw_borrows, "{name}: every reference cast to a raw pointer borrows raw");
+        });
+    }
 }
 
 #[test]
@@ -92,17 +145,19 @@ fn fn_body_fields_are_filled() {
 
 #[test]
 fn const_body_has_no_fn_scopes() {
-    build("pub const K: u8 = 1 + 2; pub fn f() {}", "K", |r| {
-        let t = r.unwrap_or_else(|e| panic!("{e:?}"));
-        assert!(t.params.is_empty());
-        assert!(t.fn_scopes.is_none());
-    });
+    for init in ["1 + 2", "((1 + 2))"] {
+        build(&format!("pub const K: u8 = {init}; pub fn f() {{}}"), "K", |r| {
+            let t = r.unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(t.params.is_empty());
+            assert!(t.fn_scopes.is_none());
+        });
+    }
 }
 
 #[test]
 fn destructuring_assignment() {
     let k = kinds(
-        "pub struct S { a: u8, b: u8 } pub struct T(u8, u8) ; pub enum E { V(u8, u8) } pub fn f(s: S, t: T, mut a: u8, mut b: u8, mut arr: [u8; 3]) { (a, b) = (b, a); S { a, b } = s; T(a, ..) = t; (a, _) = (1, 2); [a, .., b] = arr; (a, (b, _)) = (1, (2, 3)); let _ = E::V(1, 2); }",
+        "pub struct S { a: u8, b: u8 } pub struct T(u8, u8) ; pub enum E { V(u8, u8) } pub fn f(s: S, t: T, mut a: u8, mut b: u8, mut arr: [u8; 3]) { (a, b) = (b, a); S { a, b } = s; T(a, ..) = t; (a, _) = (1, 2); [a, .., b] = arr; (a, (b, _)) = (1, (2, 3)); (..) = (a, b); ((..)) = (1, 2); let _ = E::V(1, 2); }",
         "f",
     );
     has(&k, &["Block", "Assign", "VarRef", "Tuple"]);
@@ -110,10 +165,12 @@ fn destructuring_assignment() {
 
 #[test]
 fn destructuring_assignment_binds_in_a_remainder_scope() {
-    build("pub fn f(mut a: u8, mut b: u8) { (a, b) = (b, a); }", "f", |r| {
-        let t = r.unwrap_or_else(|e| panic!("{e:?}"));
-        assert_eq!(t.thir.var_scopes.len(), 2);
-    });
+    for assignee in ["(a, b)", "(((a), (b)))"] {
+        build(&format!("pub fn f(mut a: u8, mut b: u8) {{ {assignee} = (b, a); }}"), "f", |r| {
+            let t = r.unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(t.thir.var_scopes.len(), 2);
+        });
+    }
 }
 
 #[test]

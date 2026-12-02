@@ -36,6 +36,50 @@ fn round(v: &mut [u64; 4]) {
 const K0: u64 = 0x6174_732d_6469_7061;
 const K1: u64 = 0x0031_762d_656c_6261;
 
+/// Streams derived `Hash` impls into the 128-bit hash (`finish128`); `finish` is its low half.
+/// The fixed-width writes (most of a derived impl's) put their bytes into the tail at once: the
+/// same hash as `write` of their native-endian bytes, which is what the trait's defaults pass
+/// (so only on little-endian targets, where those are `put`'s order).
+impl std::hash::Hasher for Sip128 {
+    fn write(&mut self, b: &[u8]) {
+        Sip128::write(self, b);
+    }
+    fn finish(&self) -> u64 {
+        self.finish128() as u64
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u8(&mut self, x: u8) {
+        self.put(x as u64, 1);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u16(&mut self, x: u16) {
+        self.put(x as u64, 2);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        self.put(x as u64, 4);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        self.put(x, 8);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_u128(&mut self, x: u128) {
+        self.put(x as u64, 8);
+        self.put((x >> 64) as u64, 8);
+    }
+    #[cfg(target_endian = "little")]
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        self.put(x as u64, std::mem::size_of::<usize>());
+    }
+}
+
 impl Default for Sip128 {
     fn default() -> Self {
         Sip128::new()
@@ -59,6 +103,22 @@ impl Sip128 {
             round(&mut self.v);
         }
         self.v[0] ^= m;
+    }
+
+    /// `write` of the `n` (1 to 8) low bytes of `x`, little-endian; `x` has no bits above them.
+    #[inline(always)]
+    fn put(&mut self, x: u64, n: usize) {
+        self.len = self.len.wrapping_add(n as u64);
+        let t = self.ntail;
+        self.tail |= x << (8 * t);
+        if t + n < 8 {
+            self.ntail = t + n;
+            return;
+        }
+        let m = self.tail;
+        self.word(m);
+        self.tail = if t == 0 { 0 } else { x >> (8 * (8 - t)) };
+        self.ntail = t + n - 8;
     }
 
     pub fn write(&mut self, mut b: &[u8]) {
@@ -88,16 +148,17 @@ impl Sip128 {
     }
 
     pub fn u8(&mut self, x: u8) {
-        self.write(&[x]);
+        self.put(x as u64, 1);
     }
     pub fn u32(&mut self, x: u32) {
-        self.write(&x.to_le_bytes());
+        self.put(x as u64, 4);
     }
     pub fn u64(&mut self, x: u64) {
-        self.write(&x.to_le_bytes());
+        self.put(x, 8);
     }
     pub fn u128(&mut self, x: u128) {
-        self.write(&x.to_le_bytes());
+        self.put(x as u64, 8);
+        self.put((x >> 64) as u64, 8);
     }
     /// Length-prefixed, so consecutive strings never run together.
     pub fn str(&mut self, s: &str) {
@@ -142,8 +203,37 @@ pub fn hash_bytes(b: &[u8]) -> u128 {
 /// re-checks them before trusting the world (C3).
 pub const LATE_FILE: u8 = 1;
 pub const LATE_ENV: u8 = 2;
+/// A proc macro's read of cargo's `[env]` configuration for the crate invoking it
+/// (macro_reg::call_krate_env, past the crate's own variables): present or absent, compared with
+/// that configuration alone (a confined macro never sees the process environment, as env!'s
+/// LATE_ENV value can fall through to).
+pub const LATE_CONFIG_ENV: u8 = 3;
+/// Or'ed into a late input's kind when read while parsing a hole body: a fn body that is not
+/// const, not async and returns no `impl Trait`, outside the items and constants in it (array
+/// lengths, repeat counts, inline consts, const arguments: front parser.rs anon_const); no other
+/// crate's check sees it.
+pub const LATE_HOLE: u8 = 0x80;
+/// Or'ed into a late input's kind when read while expanding an item-position macro call (an
+/// `include!` of items and its arguments): the expansion is the crate's interface text, so another
+/// crate's check sees the input through that text, not through the input.
+pub const LATE_ITEMS: u8 = 0x40;
+
+/// A late input's kind without its position bits: LATE_FILE, LATE_ENV or LATE_CONFIG_ENV.
+pub fn late_base(kind: u8) -> u8 { kind & !(LATE_HOLE | LATE_ITEMS) }
+
+/// A late input's kind as a word: `file`, `env` or `config env`.
+pub fn late_kind_name(kind: u8) -> &'static str {
+    match late_base(kind) { LATE_FILE => "file", LATE_CONFIG_ENV => "config env", _ => "env" }
+}
+
+/// Whether a late input of a checked dependency can change another crate's check by its value
+/// (read in an expression of the dependency's interface: a const, a const fn's body, an array length).
+pub fn late_reaches_callers(kind: u8) -> bool { kind & (LATE_HOLE | LATE_ITEMS) == 0 }
 
 static LATE: crate::sync::Mutex<Option<std::collections::HashMap<(String, u8, String), u128>>> = crate::sync::Mutex::new(None);
+/// The hash each late input had when this run first read it: a live edit of an included file
+/// moves its hash in LATE (the patched code read the new contents), this one stays (late_moved).
+static LATE_FIRST: crate::sync::Mutex<Option<std::collections::HashMap<(String, u8, String), u128>>> = crate::sync::Mutex::new(None);
 
 /// The content hash a late input is recorded with.
 pub fn late_hash(content: Option<&[u8]>) -> u128 {
@@ -159,11 +249,58 @@ pub fn late_hash(content: Option<&[u8]>) -> u128 {
     h.finish128()
 }
 
-pub fn note_late_input(krate: &str, kind: u8, name: &str, content: Option<&[u8]>) {
-    let v = late_hash(content);
+/// Bumped by each late input seen for the first time (a live session's watcher adds included files).
+static LATE_NEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Told of each late input seen for the first time: a live session's watcher, which sleeps until
+/// something wakes it, watches the included file from then on.
+static LATE_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `wake` runs after each late input seen for the first time (set once).
+pub fn on_late_new(wake: fn()) {
+    let _ = LATE_WAKE.set(wake);
+}
+
+pub fn note_late_hash(krate: &str, kind: u8, name: &str, hash: u128) {
     let key = (krate.to_string(), kind, name.to_string());
     let mut g = LATE.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(Default::default).insert(key, v);
+    if g.get_or_insert_with(Default::default).insert(key.clone(), hash).is_none() {
+        LATE_NEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(g);
+        LATE_FIRST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(key).or_insert(hash);
+        if let Some(wake) = LATE_WAKE.get() { wake(); }
+    }
+}
+
+/// How many late inputs have been seen (changes when a new one is: `late_files` has more).
+pub fn late_count() -> u64 {
+    LATE_NEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The files read by include_str!/include_bytes! so far (any crate), each once.
+pub fn late_files() -> Vec<String> {
+    let g = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<String> = g.as_ref().map_or(Vec::new(), |m| m.keys().filter(|k| late_base(k.1) == LATE_FILE).map(|k| k.2.clone()).collect());
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The included files' records, (crate, path, content hash): what the code compiled so far read.
+pub fn late_file_records() -> Vec<(String, String, u128)> {
+    let g = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().map_or(Vec::new(), |m| m.iter().filter(|(k, _)| late_base(k.1) == LATE_FILE).map(|((c, _, n), h)| (c.clone(), n.clone(), *h)).collect())
+}
+
+/// Puts included files' records back (a live edit whose parse read new contents was not applied:
+/// the running code still holds the contents it read).
+pub fn restore_late_files(records: &[(String, String, u128)]) {
+    let mut g = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    for (c, n, h) in records { m.insert((c.clone(), LATE_FILE, n.clone()), *h); }
+}
+
+pub fn note_late_input(krate: &str, kind: u8, name: &str, content: Option<&[u8]>) {
+    note_late_hash(krate, kind, name, late_hash(content));
 }
 
 /// The late inputs seen so far, sorted: (crate, kind, name, content hash).
@@ -172,4 +309,23 @@ pub fn late_inputs() -> Vec<(String, u8, String, u128)> {
     let mut v: Vec<_> = g.as_ref().map_or(Vec::new(), |m| m.iter().map(|((c, k, n), h)| (c.clone(), *k, n.clone(), *h)).collect());
     v.sort();
     v
+}
+
+/// The late inputs whose hash moved since this run first read them (a live edit of an included
+/// file), as (crate, kind, name): code built since read the new contents and code from before
+/// the old, so a cache store whose ledger names one holds neither alone (cache.rs writes none).
+pub fn late_moved() -> Vec<(String, u8, String)> {
+    let first = LATE_FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    let g = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(first), Some(g)) = (first.as_ref(), g.as_ref()) else { return Vec::new() };
+    let mut v: Vec<_> = g.iter().filter(|(k, h)| first.get(*k).is_some_and(|f| f != *h)).map(|(k, _)| k.clone()).collect();
+    v.sort();
+    v
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use crate::reset_static as reset;
+    reset(&LATE, crate::sync::Mutex::new(None));
+    reset(&LATE_FIRST, crate::sync::Mutex::new(None));
 }

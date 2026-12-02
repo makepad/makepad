@@ -14,7 +14,7 @@ use crate::sys::net as sn;
 pub(crate) const RAW_FIELD: &str = "fd";
 
 /// listen(2) backlog.
-pub(crate) const BACKLOG: c_int = if cfg!(target_os = "macos") { 128 } else { -1 };
+pub(crate) const BACKLOG: c_int = if cfg!(target_vendor = "apple") { 128 } else { -1 };
 
 /// A socket fd with the helpers TcpStream/TcpListener/UnixStream share.
 pub(crate) struct Socket {
@@ -31,12 +31,14 @@ pub(crate) fn cvt(r: c_int) -> io::Result<c_int> {
 
 impl Socket {
     pub(crate) fn new(family: c_int, ty: c_int) -> io::Result<Socket> {
-        let fd = cvt(unsafe { sn::socket(family, ty, 0) })?;
+        // close-on-exec from the start where the OS can, as real std (another thread's fork must
+        // not leave it open in its child: the peer would never see it close)
+        let fd = cvt(unsafe { sn::socket(family, ty | sn::SOCK_CLOEXEC, 0) })?;
         let s = Socket { fd: unsafe { OwnedFd::from_raw_fd(fd) } };
-        unsafe {
-            sys::fcntl(fd, sys::F_SETFD, sys::FD_CLOEXEC);
-        }
-        if cfg!(target_os = "macos") {
+        if cfg!(target_vendor = "apple") {
+            unsafe {
+                sys::fcntl(fd, sys::F_SETFD, sys::FD_CLOEXEC);
+            }
             s.set_int(sn::SOL_SOCKET, sn::SO_NOSIGPIPE, 1)?;
         }
         Ok(s)
@@ -84,6 +86,18 @@ impl Socket {
     }
     pub(crate) fn write(&self, buf: &[u8]) -> io::Result<usize> {
         let r = unsafe { sn::send(self.raw(), buf.as_ptr() as *const c_void, buf.len(), sn::MSG_NOSIGNAL) };
+        if r < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(r as usize)
+        }
+    }
+    /// Real std's (sys/fd/unix.rs FileDesc::write_vectored, which its TcpStream calls): one
+    /// writev(2) of the buffers, at most the OS's limit of them (the rest is the caller's next
+    /// write, as a short write is). `IoSlice` is a `struct iovec` on unix.
+    pub(crate) fn write_vectored(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let n = bufs.len().min(sys::os::MAX_IOV) as c_int;
+        let r = unsafe { sys::writev(self.raw(), bufs.as_ptr() as *const c_void, n) };
         if r < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -161,11 +175,16 @@ impl Socket {
         let mut buf = sn::zeroed();
         let mut len: sn::socklen_t = 128;
         loop {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let r = unsafe { sn::accept4(self.raw(), sn::storage_mut_ptr(&mut buf), &mut len as *mut sn::socklen_t, sn::SOCK_CLOEXEC) };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let r = unsafe { sn::accept(self.raw(), sn::storage_mut_ptr(&mut buf), &mut len as *mut sn::socklen_t) };
             if r >= 0 {
                 let s = Socket::from_fd(r);
-                unsafe {
-                    sys::fcntl(r, sys::F_SETFD, sys::FD_CLOEXEC);
+                if cfg!(target_vendor = "apple") {
+                    unsafe {
+                        sys::fcntl(r, sys::F_SETFD, sys::FD_CLOEXEC);
+                    }
                 }
                 // SO_NOSIGPIPE is inherited from the listener (setting it again fails with
                 // EINVAL once the peer has already closed)

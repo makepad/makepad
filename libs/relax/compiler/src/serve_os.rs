@@ -4,7 +4,7 @@ pub static STOP: AtomicBool = AtomicBool::new(false);
 
 pub fn token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         extern "C" { fn getentropy(p: *mut u8, n: usize) -> i32; }
         if unsafe { getentropy(bytes.as_mut_ptr(), bytes.len()) } != 0 { return Err(std::io::Error::last_os_error()); }
@@ -47,6 +47,35 @@ pub fn alive(pid: u32) -> bool {
             let mut code = 0;
             let ok = GetExitCodeProcess(h, &mut code) != 0 && code == 259;
             CloseHandle(h); ok
+        }
+    }
+}
+
+/// Stops the process `pid` (a check server's recorded pid): SIGTERM, which takes the server's
+/// own cleanup path, on unix; TerminateProcess on windows, whose stale endpoint and lock the next
+/// server replaces.
+pub fn stop(pid: u32) { send(pid, 15) }
+
+/// Ends the process `pid` without its cleanup (a server that has not taken SIGTERM): SIGKILL on
+/// unix; on windows `stop` is already this.
+pub fn stop_now(pid: u32) { send(pid, 9) }
+
+fn send(pid: u32, sig: i32) {
+    if pid == 0 || pid > i32::MAX as u32 { return; }
+    #[cfg(unix)]
+    {
+        extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+        unsafe { kill(pid as i32, sig); }
+    }
+    #[cfg(windows)]
+    {
+        let _ = sig;
+        use relax_session::win32::{CloseHandle, OpenProcess, TerminateProcess};
+        unsafe {
+            let h = OpenProcess(0x0001, 0, pid);
+            if h == 0 { return; }
+            TerminateProcess(h, 1);
+            CloseHandle(h);
         }
     }
 }

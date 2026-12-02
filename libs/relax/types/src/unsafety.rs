@@ -36,6 +36,7 @@ enum Op {
     DerefOfRawPointer,
     AccessToUnionField,
     CallToFunctionWith(DefId),
+    UseOfInlineAssembly,
 }
 
 struct V<'a> {
@@ -95,7 +96,7 @@ fn check_body_errors(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<String> {
         }
         _ => return Vec::new(),
     }
-    v.unused.sort();
+    v.unused.sort_unstable();
     for (pos, enclosing) in std::mem::take(&mut v.unused) {
         if v.external(pos) { continue; }
         let msg = match enclosing {
@@ -211,6 +212,7 @@ impl V<'_> {
             Op::UseOfExternStatic => "use of extern static".into(),
             Op::DerefOfRawPointer => "dereference of raw pointer".into(),
             Op::AccessToUnionField => "access to union field".into(),
+            Op::UseOfInlineAssembly => "use of inline assembly".into(),
             Op::CallToFunctionWith(d) => format!("call to function `{}` with `#[target_feature]`", self.fn_path(d)),
         }
     }
@@ -295,14 +297,14 @@ impl V<'_> {
             match *s {
                 Stmt::Let(r) => {
                     let LetStmt { pat, init, else_, .. } = *self.ast.row(r);
-                    if let Some(x) = init {
+                    if let Some(x) = init.get() {
                         self.expr(x);
                         self.static_mut_ref_let(pat, x);
                     }
                     self.pat(pat, init.map_or(self.ast.block(b).lo, |x| self.ast.expr(x).lo));
-                    if let Some(e) = else_ { self.block(e); }
+                    if let Some(e) = else_.get() { self.block(e); }
                 }
-                Stmt::Expr(e, _) => self.expr(e),
+                Stmt::Expr(_, e) => self.expr(e),
                 Stmt::Attrs(r) => self.expr(self.ast.row(r).expr),
                 Stmt::Item(_) | Stmt::Empty => {}
             }
@@ -312,8 +314,11 @@ impl V<'_> {
     fn pat_pos(&self, p: PatId, fallback: u32) -> u32 {
         match *self.ast.pat(p) {
             Pat::Ident { name, .. } => name.lo,
-            Pat::Lit(e) | Pat::Range(Some(e), _, _) | Pat::Range(None, Some(e), _) => self.ast.expr(e).lo,
-            Pat::Path(ref path) | Pat::TupleStruct(ref path, _) | Pat::Struct(ref path, _, _) => path.lo,
+            Pat::Lit(e) => self.ast.expr(e).lo,
+            Pat::Range(a, b, _) if let Some(e) = a.get().or(b.get()) => self.ast.expr(e).lo,
+            Pat::Path(path) => path.lo,
+            Pat::TupleStruct(r) => self.ast.row(r).path.lo,
+            Pat::Struct(r) => self.ast.row(r).path.lo,
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_pos(x, fallback),
             Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => self.ast.list(ps).first().map_or(fallback, |x| self.pat_pos(*x, fallback)),
             _ => fallback,
@@ -336,12 +341,14 @@ impl V<'_> {
             }
         }
         match pat {
-            Pat::Ident { sub: Some(s), .. } | Pat::Ref(_, s) | Pat::Paren(s) | Pat::Box(s) => self.pat(s, pos),
-            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) | Pat::TupleStruct(_, ps) => for x in self.ast.list(ps) { self.pat(*x, pos); },
-            Pat::Struct(_, fs, _) => {
+            Pat::Ident { sub, .. } if let Some(s) = sub.get() => self.pat(s, pos),
+            Pat::Ref(_, s) | Pat::Paren(s) | Pat::Box(s) => self.pat(s, pos),
+            Pat::TupleStruct(r) => for x in self.ast.list(self.ast.row(r).fields) { self.pat(*x, pos); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for x in self.ast.list(ps) { self.pat(*x, pos); },
+            Pat::Struct(r) => {
                 let union = matches!(self.body.pat_res.get(&p.0), Some(Res::Def(d)) if self.prog.def(*d).kind == DefKind::Union);
                 let old = std::mem::replace(&mut self.in_union_destructure, union);
-                for f in self.ast.list(fs) {
+                for f in self.ast.list(self.ast.row(r).fields()) {
                     // a shorthand field (`U { a }`) is a binding at the field's name
                     self.pat(f.pat, f.name.lo);
                 }
@@ -465,7 +472,7 @@ impl V<'_> {
                 self.expr(count);
                 self.ctx = saved;
             }
-            ExprKind::Block(b, _) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => self.block(b),
+            ExprKind::Block(b, _) | ExprKind::TryBlock(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => self.block(b),
             ExprKind::If(c, then, els) => {
                 self.expr(c);
                 self.block(then);
@@ -476,7 +483,7 @@ impl V<'_> {
                 self.expr(x);
                 for a in self.ast.list(arms) {
                     self.pat(a.pat, self.ast.expr(a.body).lo);
-                    if let Some(g) = a.guard { self.expr(g); }
+                    if let Some(g) = a.guard.get() { self.expr(g); }
                     self.expr(a.body);
                 }
             }
@@ -492,7 +499,9 @@ impl V<'_> {
                 self.block(body);
             }
             ExprKind::Struct(row) => {
-                let StructRow { fields, base, .. } = *self.ast.row(row);
+                let row = self.ast.row(row);
+                let StructRow { base, .. } = *row;
+                let fields = row.fields();
                 for f in self.ast.list(fields) { self.expr(f.expr); }
                 if let Some(x) = base.get() { self.expr(x); }
             }
@@ -509,9 +518,28 @@ impl V<'_> {
                 let m = *self.ast.row(m);
                 if m.args == NO_MAC_ARGS { return; }
                 let args = *self.ast.mac_arg(m.args);
-                self.exprs(args.exprs);
-                if let Some(p) = args.pat { self.pat(p, lo); }
-                if let Some(g) = args.guard { self.expr(g); }
+                // rustc check_unsafety: `asm!` is an unsafe operation (UseOfInlineAssembly);
+                // `naked_asm!` is not, its `#[unsafe(naked)]` function is the unit of unsafety
+                if args.asm.is_some() && self.ast.segs(m.path.segs).last().is_some_and(|s| self.pf.seg_text(*s) == "asm") {
+                    self.requires_unsafe(lo, Op::UseOfInlineAssembly);
+                }
+                // rustc check_unsafety: a label block of `asm!` is a safe context of its own
+                let labels: Vec<ExprId> = args.asm.get().map_or(Vec::new(), |asm| self.ast.list(asm.ops).iter().filter(|op| op.dir == AsmDir::Label).filter_map(|op| op.input.get()).collect());
+                if labels.is_empty() {
+                    self.exprs(args.exprs);
+                } else {
+                    for &x in self.ast.list(args.exprs) {
+                        if labels.contains(&x) {
+                            let saved = std::mem::replace(&mut self.ctx, Ctx::Safe);
+                            self.expr(x);
+                            self.ctx = saved;
+                        } else {
+                            self.expr(x);
+                        }
+                    }
+                }
+                if let Some(p) = args.pat.get() { self.pat(p, lo); }
+                if let Some(g) = args.guard.get() { self.expr(g); }
                 // format strings' inline `{NAME}` arguments naming a static
                 if !self.body.fmt_named.is_empty() {
                     let named: Vec<DefId> = self.body.fmt_named.iter().filter(|((x, _), _)| *x == e.0)
@@ -589,40 +617,70 @@ pub fn run_body_errors(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<String> {
 /// (an impl whose supertrait bound does not hold). `makepad check` runs these as part of its
 /// item checks; `run` used to skip them.
 pub fn run_crate_impl_errors(prog: &Program, tcx: &Tcx, krate: u32) -> std::sync::Arc<Vec<String>> {
-    static MEMO: std::sync::Mutex<Option<std::collections::HashMap<(u32, u64), std::sync::Arc<Vec<String>>>>> = std::sync::Mutex::new(None);
     let epoch = tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst);
-    if let Some(e) = MEMO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(krate, epoch))) {
+    if let Some(e) = IMPL_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(krate, epoch))) {
         return e.clone();
     }
-    // a body type-checked while these checks run (a constant a well-formedness check evaluates)
-    // does not start them again: that would ask for the query in progress (a false E0391)
-    thread_local! { static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-    if ACTIVE.with(|a| a.replace(true)) {
-        return std::sync::Arc::new(Vec::new());
-    }
-    struct Reset;
-    impl Drop for Reset { fn drop(&mut self) { ACTIVE.with(|a| a.set(false)); } }
-    let _reset = Reset;
+    let Some(_active) = ImplChecks::enter() else { return std::sync::Arc::new(Vec::new()) };
     let mut out = Vec::new();
-    for i in 0..prog.defs.len() {
-        let d = DefId(i as u32);
-        let def = prog.def(d);
-        if def.krate != krate || def.kind != DefKind::Impl { continue; }
-        out.extend(check_impl(prog, tcx, d));
-        let Some(&td) = tcx.impl_trait.get(&d) else { continue };
-        let tdef = prog.def(td);
-        let tast = &prog.files[tdef.file as usize].ast;
-        let ItemKind::Trait(tr) = tast.item(tdef.item).kind else { continue };
-        let t = tast.row(tr);
-        if t.unsafe_ || t.auto || !tast.list(t.supers).is_empty() {
-            out.extend(crate::wfcheck::obligations::check_def(prog, tcx, d));
-        }
+    for d in crate_impls(prog, tcx, &[krate]) {
+        out.extend(impl_errors_inner(prog, tcx, d.1));
     }
+    store_crate_impl_errors(krate, epoch, out)
+}
+
+/// run_crate_impl_errors' memo: (crate, collect epoch) -> its impls' errors, in definition order
+static IMPL_ERRORS: std::sync::Mutex<Option<std::collections::HashMap<(u32, u64), std::sync::Arc<Vec<String>>>>> = std::sync::Mutex::new(None);
+
+thread_local! {
+    /// this thread runs impl checks (run_crate_impl_errors, impl_errors)
+    static IMPL_CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A body type-checked while impl checks run (a constant a well-formedness check evaluates)
+/// does not start them again: that would ask for the query in progress (a false E0391).
+struct ImplChecks;
+impl ImplChecks {
+    fn enter() -> Option<ImplChecks> {
+        (!IMPL_CHECKS.with(|a| a.replace(true))).then_some(ImplChecks)
+    }
+}
+impl Drop for ImplChecks {
+    fn drop(&mut self) { IMPL_CHECKS.with(|a| a.set(false)); }
+}
+
+/// The live impls of `crates` (crate, impl), in definition order; a refused edit's impls are excluded.
+pub fn crate_impls(prog: &Program, tcx: &Tcx, crates: &[u32]) -> Vec<(u32, DefId)> {
+    (0..prog.defs.len() as u32).map(DefId).filter(|&d| { let def = prog.def(d); def.kind == DefKind::Impl && crates.contains(&def.krate) && !tcx.refused_impls.contains(&d) }).map(|d| (prog.def(d).krate, d)).collect()
+}
+
+/// Impl `d`'s part of its crate's run_crate_impl_errors (one impl, so a whole crate's can be
+/// checked on several threads: makepad run's app check). None: impl checks run on this thread.
+pub fn impl_errors(prog: &Program, tcx: &Tcx, d: DefId) -> Option<Vec<String>> {
+    let _active = ImplChecks::enter()?;
+    Some(impl_errors_inner(prog, tcx, d))
+}
+
+fn impl_errors_inner(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
+    let mut out = check_impl(prog, tcx, d);
+    let Some(&td) = tcx.impl_trait.get(&d) else { return out };
+    let tdef = prog.def(td);
+    let tast = &prog.files[tdef.file as usize].ast;
+    let ItemKind::Trait(tr) = tast.item(tdef.item).kind else { return out };
+    let t = tast.row(tr);
+    if t.unsafe_ || t.auto || !tast.list(t.supers).is_empty() {
+        out.extend(crate::wfcheck::obligations::check_def(prog, tcx, d));
+    }
+    out
+}
+
+/// Stores crate `krate`'s impl errors for collect epoch `epoch` (its impls' impl_errors in
+/// definition order); the first stored value stands.
+pub fn store_crate_impl_errors(krate: u32, epoch: u64, out: Vec<String>) -> std::sync::Arc<Vec<String>> {
     // (the memo outlives compiler generations: its contents are made in the kept heap)
     let _k = crate::zone_alloc::kept();
     let out = std::sync::Arc::new(out.clone());
-    MEMO.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((krate, epoch), out.clone());
-    out
+    IMPL_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry((krate, epoch)).or_insert(out).clone()
 }
 
 /// rustc_hir_analysis coherence/unsafety.rs (E0199, E0200), E0197 (inherent impls) and
@@ -635,7 +693,7 @@ pub fn check_impl(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
     let imp = *ast.row(r);
     let mut out = Vec::new();
     let mut err = |pos: u32, msg: String| out.push(prog.record_error(def.file, pos, "typeck", msg));
-    let Some(path) = imp.trait_ else {
+    let Some(path) = imp.trait_.get() else {
         if imp.unsafe_ { err(item.lo, "E0197: inherent impls cannot be unsafe".into()); }
         return out;
     };
@@ -723,4 +781,10 @@ mod tests {
             .flat_map(|d| super::check_impl(&prog, &tcx, d)).collect();
         assert!(impls.iter().any(|e| e.contains("E0200")) && impls.iter().any(|e| e.contains("E0199")), "{impls:?}");
     }
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&IMPL_ERRORS, std::sync::Mutex::new(None));
 }

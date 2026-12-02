@@ -283,7 +283,7 @@ impl Tcx {
         let f = &prog.files[def.file as usize];
         let item = f.ast.item(def.item);
         let ItemKind::Fn(sig_id, _, _) = item.kind else { return Vec::new() };
-        if !matches!(f.ast.fn_sig(sig_id).self_param, Some(crate::ast::SelfParam::Typed(..))) { return Vec::new(); }
+        if !matches!(f.ast.fn_sig(sig_id).self_param.get(), Some(crate::ast::SelfParam::Typed(..))) { return Vec::new(); }
         let parent = prog.def(def.parent);
         let self_ty = match parent.kind {
             DefKind::Impl => match self.impl_self.get(&def.parent) { Some(&t) => t, None => return Vec::new() },
@@ -298,6 +298,7 @@ impl Tcx {
             if self.tys.has_error(t) || self.tys.has_assoc(t) || self.tys.has_opaque(t) || self.tys.has_infer(t) { return Vec::new(); }
         }
         let Some(legacy) = self.lang_items.get(crate::lang_items::LangItem::LegacyReceiver) else { return Vec::new() };
+        let _scratch = self.tys.enter_scratch_if_none();
         let env = self.param_env_id(prog, m);
         let parent_params = self.generic_indices_of(prog, def.parent).types_consts.len() as u32;
         // 0: neither feature, 1: arbitrary_self_types, 2: with pointers. Ok: the step of the
@@ -405,6 +406,74 @@ pub mod obligations {
     use crate::types::{TyId, TyKind};
     use crate::ast::{self, ItemKind};
 
+    /// error_reporting/infer/region.rs report_region_errors (without the "nice" region errors of
+    /// try_report_nice_region_error): process_errors drops the generic bound failures when there
+    /// are other errors and orders them by span; each is reported by its origin
+    /// (report_concrete_failure, report_placeholder_failure, report_sub_sup_conflict).
+    pub(crate) fn region_error_messages(prog: &Program, tcx: &Tcx, infcx: &crate::infer::InferCtxt<'_>, def: DefId, errors: Vec<crate::infer::lexical_region_resolve::RegionResolutionError>) -> Vec<(u32, String)> {
+        use crate::infer::lexical_region_resolve::RegionResolutionError as E;
+        use crate::infer::region_constraints::SubregionOrigin as O;
+        let tys = &tcx.tys;
+        let placeholder = |r| matches!(tys.region_kind(r), crate::types::RegionKind::RePlaceholder { .. });
+        let bound_failure = |e: &E| matches!(e, E::GenericBoundFailure(..));
+        let mut errors: Vec<E> = if errors.iter().all(bound_failure) { errors } else { errors.into_iter().filter(|e| !bound_failure(e)).collect() };
+        errors.sort_by_key(|e| match *e {
+            E::ConcreteFailure(o, ..) => o.span(),
+            E::GenericBoundFailure(_, _, span) => span,
+            E::SubSupConflict(_, var_span, ..) | E::UpperBoundUniverseConflict(_, var_span, ..) => var_span,
+        });
+        // report_concrete_failure (report_placeholder_failure gives the same codes for these origins)
+        let concrete = |o: O| -> (u32, String) {
+            let msg = match o {
+                O::Subtype(_) => "E0308: lifetime mismatch".to_string(),
+                O::RelateParamBound(_, ty) => format!("E0477: the type `{}` does not fulfill the required lifetime", crate::typeck::ty_to_string(false, prog, tcx, infcx.deeply_resolve_ignoring_regions(ty))),
+                O::RelateRegionParamBound(_) | O::Misc => "E0478: lifetime bound not satisfied".to_string(),
+            };
+            (o.span(), msg)
+        };
+        let mut out = Vec::new();
+        for e in errors {
+            match e {
+                E::ConcreteFailure(o, ..) => out.push(concrete(o)),
+                E::GenericBoundFailure(ty, sub, span) => { if let Some(msg) = generic_bound_failure(prog, tcx, infcx, def, ty, sub) { out.push((span, msg)); } }
+                E::SubSupConflict(_, _, sub_origin, sub_r, _, _) if placeholder(sub_r) => out.push(concrete(sub_origin)),
+                E::SubSupConflict(_, _, _, _, sup_origin, sup_r) if placeholder(sup_r) => out.push(concrete(sup_origin)),
+                E::SubSupConflict(_, var_span, ..) => out.push((var_span, "E0803: cannot infer an appropriate lifetime due to conflicting requirements".to_string())),
+                E::UpperBoundUniverseConflict(_, _, _, sup_origin, _) => out.push(concrete(sup_origin)),
+            }
+        }
+        out
+    }
+
+    /// `construct_generic_bound_failure` (E0309, E0310, E0311): the message of a type that must outlive `sub`
+    /// and cannot be shown to.
+    fn generic_bound_failure(prog: &Program, tcx: &Tcx, infcx: &crate::infer::InferCtxt<'_>, def: DefId, ty: TyId, sub: crate::types::RegionId) -> Option<String> {
+        use crate::types::{LateParamKind, RegionKind};
+        let ty = infcx.deeply_resolve_ignoring_regions(ty);
+        let what = match tcx.tys.kind(ty) {
+            TyKind::Param(_) => "parameter type",
+            TyKind::Placeholder(..) => "placeholder type",
+            TyKind::Alias(..) => "associated type",
+            _ => return None,
+        };
+        let named = |r| -> bool {
+            match tcx.tys.region_kind(r) {
+                RegionKind::ReLateParam(_, LateParamKind::Named(_)) => true,
+                RegionKind::ReEarlyParam(_) => {
+                    let contract = tcx.fn_sig(prog, def).map(|s| &s.region_contract).or_else(|| tcx.nominal_region_contracts.get(&def));
+                    contract.and_then(|c| c.regions.iter().find(|(_, x)| *x == r)).map_or(true, |(n, _)| n != "'_")
+                }
+                _ => false,
+            }
+        };
+        let code = match tcx.tys.region_kind(sub) {
+            RegionKind::ReStatic => "E0310",
+            RegionKind::ReEarlyParam(_) | RegionKind::ReLateParam(..) if named(sub) => "E0309",
+            _ => "E0311",
+        };
+        Some(format!("{code}: the {what} `{}` may not live long enough", crate::typeck::ty_to_string(false, prog, tcx, ty)))
+    }
+
     struct Wfcx<'a, 'tcx> {
         prog: &'a Program,
         tcx: &'a Tcx,
@@ -424,7 +493,7 @@ pub mod obligations {
 
     impl<'a, 'tcx> Wfcx<'a, 'tcx> {
         fn register(&mut self, goal: Goal, pos: u32) {
-            self.ocx.engine.register_predicate_obligation(self.infcx, PredicateObligation { goal, recursion_depth: 0, cause: ObligationCause { span: pos, body_id: self.def } });
+            self.ocx.engine.register_predicate_obligation(self.infcx, self.ocx.prog, PredicateObligation { goal, recursion_depth: 0, cause: ObligationCause { span: pos, body_id: self.def } });
         }
 
         /// wfcheck.rs WfCheckingCtxt::deeply_normalize. A type that cannot be normalized stays as
@@ -567,43 +636,8 @@ pub mod obligations {
             out
         }
 
-        /// error_reporting/infer/region.rs report_region_errors (without the "nice" region errors of
-        /// try_report_nice_region_error): process_errors drops the generic bound failures when there
-        /// are other errors and orders them by span; each is reported by its origin
-        /// (report_concrete_failure, report_placeholder_failure, report_sub_sup_conflict).
         fn region_error_messages(&self, errors: Vec<crate::infer::lexical_region_resolve::RegionResolutionError>) -> Vec<(u32, String)> {
-            use crate::infer::lexical_region_resolve::RegionResolutionError as E;
-            use crate::infer::region_constraints::SubregionOrigin as O;
-            let tys = &self.tcx.tys;
-            let placeholder = |r| matches!(tys.region_kind(r), crate::types::RegionKind::RePlaceholder { .. });
-            let bound_failure = |e: &E| matches!(e, E::GenericBoundFailure(..));
-            let mut errors: Vec<E> = if errors.iter().all(bound_failure) { errors } else { errors.into_iter().filter(|e| !bound_failure(e)).collect() };
-            errors.sort_by_key(|e| match *e {
-                E::ConcreteFailure(o, ..) => o.span(),
-                E::GenericBoundFailure(_, _, span) => span,
-                E::SubSupConflict(_, var_span, ..) | E::UpperBoundUniverseConflict(_, var_span, ..) => var_span,
-            });
-            // report_concrete_failure (report_placeholder_failure gives the same codes for these origins)
-            let concrete = |o: O| -> (u32, String) {
-                let msg = match o {
-                    O::Subtype(_) => "E0308: lifetime mismatch".to_string(),
-                    O::RelateParamBound(_, ty) => format!("E0477: the type `{}` does not fulfill the required lifetime", crate::typeck::ty_to_string(false, self.prog, self.tcx, self.infcx.deeply_resolve_ignoring_regions(ty))),
-                    O::RelateRegionParamBound(_) | O::Misc => "E0478: lifetime bound not satisfied".to_string(),
-                };
-                (o.span(), msg)
-            };
-            let mut out = Vec::new();
-            for e in errors {
-                match e {
-                    E::ConcreteFailure(o, ..) => out.push(concrete(o)),
-                    E::GenericBoundFailure(ty, sub, span) => { if let Some(msg) = self.generic_bound_failure(ty, sub) { out.push((span, msg)); } }
-                    E::SubSupConflict(_, _, sub_origin, sub_r, _, _) if placeholder(sub_r) => out.push(concrete(sub_origin)),
-                    E::SubSupConflict(_, _, _, _, sup_origin, sup_r) if placeholder(sup_r) => out.push(concrete(sup_origin)),
-                    E::SubSupConflict(_, var_span, ..) => out.push((var_span, "E0803: cannot infer an appropriate lifetime due to conflicting requirements".to_string())),
-                    E::UpperBoundUniverseConflict(_, _, _, sup_origin, _) => out.push(concrete(sup_origin)),
-                }
-            }
-            out
+            region_error_messages(self.prog, self.tcx, self.infcx, self.def, errors)
         }
 
         /// rustc `OutlivesEnvironment::new` of a well-formedness check: the item's outlives clauses (an ADT's
@@ -648,36 +682,6 @@ pub mod obligations {
                 bounds.extend(pairs);
             }
             OutlivesEnvironment::from_normalized_bounds(tys, param_env, known, bounds)
-        }
-
-        /// `construct_generic_bound_failure` (E0309, E0310, E0311): the message of a type that must outlive `sub`
-        /// and cannot be shown to.
-        fn generic_bound_failure(&self, ty: TyId, sub: crate::types::RegionId) -> Option<String> {
-            use crate::types::{LateParamKind, RegionKind};
-            let tcx = self.tcx;
-            let ty = self.infcx.deeply_resolve_ignoring_regions(ty);
-            let what = match tcx.tys.kind(ty) {
-                TyKind::Param(_) => "parameter type",
-                TyKind::Placeholder(..) => "placeholder type",
-                TyKind::Alias(..) => "associated type",
-                _ => return None,
-            };
-            let named = |r| -> bool {
-                match tcx.tys.region_kind(r) {
-                    RegionKind::ReLateParam(_, LateParamKind::Named(_)) => true,
-                    RegionKind::ReEarlyParam(_) => {
-                        let contract = tcx.fn_sig(self.prog, self.def).map(|s| &s.region_contract).or_else(|| tcx.nominal_region_contracts.get(&self.def));
-                        contract.and_then(|c| c.regions.iter().find(|(_, x)| *x == r)).map_or(true, |(n, _)| n != "'_")
-                    }
-                    _ => false,
-                }
-            };
-            let code = match tcx.tys.region_kind(sub) {
-                RegionKind::ReStatic => "E0310",
-                RegionKind::ReEarlyParam(_) | RegionKind::ReLateParam(..) if named(sub) => "E0309",
-                _ => "E0311",
-            };
-            Some(format!("{code}: the {what} `{}` may not live long enough", crate::typeck::ty_to_string(false, self.prog, tcx, ty)))
         }
 
         fn message(&self, code: &str, o: &PredicateObligation) -> Option<String> {
@@ -727,7 +731,7 @@ pub mod obligations {
     pub(crate) fn fulfillment_message(infcx: &crate::infer::InferCtxt<'_>, prog: &Program, code: &str, goal: &Goal) -> Option<String> {
         let tcx = infcx.tcx;
         let goal = leaf_goal(infcx, prog, goal, 0);
-        let ty_str = |t: TyId| crate::typeck::ty_to_string(false, prog, tcx, infcx.deeply_resolve_ignoring_regions(t));
+        let ty_str = |t: TyId| crate::typeck::ty_to_diag_string(prog, tcx, infcx.deeply_resolve_ignoring_regions(t));
         match &goal.predicate.kind {
             PredicateKind::Clause(ClauseKind::Trait(p)) => {
                 let mut message = format!("{code}: {}", crate::typeck::trait_error_message(prog, tcx, code, p, &mut |t| ty_str(t)));
@@ -803,6 +807,7 @@ pub mod obligations {
     /// associated type has no item of its own: its fn's). The false global bounds of an RPITIT are
     /// its fn's, which the fn's own check reports (rustc reports the same diagnostic once).
     fn with_wfcx_of(prog: &Program, tcx: &Tcx, def: DefId, item: DefId, f: impl FnOnce(&mut Wfcx<'_, '_>)) -> Vec<String> {
+        let _scratch = tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), def);
         let env = tcx.param_env_id(prog, def);
         let mut w = Wfcx { prog, tcx, infcx: &infcx, ocx: ObligationCtxt::new(&infcx, prog), env, def, at: item, extra: Vec::new(), assumed_wf: Vec::new(), normalized: Default::default() };
@@ -848,8 +853,14 @@ pub mod obligations {
                     let bounds = tcx.explicit_item_bounds(prog, a).to_vec();
                     errors.extend(with_wfcx_of(prog, tcx, a, did, |w| for b in &bounds { w.clause_obligations(b, item.lo) }));
                 }
-                if def.kind != DefKind::ForeignFn { errors.extend(check_opaque_cycles(prog, tcx, did, item.lo)); }
-                if matches!(item.kind, ItemKind::Fn(sig, _, _) if ast.fn_sig(sig).asyncness) { errors.extend(check_async_recursion(prog, tcx, did, item.lo)); }
+                // both checks type-check the fn, which a required trait method (no body) has nothing
+                // for: it defines the hidden type of none of its opaques (an impl or a default
+                // body does), and rustc's check_item_type skips them. Typed here, each opaque
+                // reported "item does not constrain the opaque type" into a body no one reads,
+                // which left the session with an error no diagnostic showed.
+                let has_body = matches!(&item.kind, ItemKind::Fn(sig, body, _) if body.is_some() || ast.fn_sig(*sig).lazy_body.is_some());
+                if def.kind != DefKind::ForeignFn && has_body { errors.extend(check_opaque_cycles(prog, tcx, did, item.lo)); }
+                if has_body && matches!(item.kind, ItemKind::Fn(sig, _, _) if ast.fn_sig(sig).asyncness) { errors.extend(check_async_recursion(prog, tcx, did, item.lo)); }
                 errors
             }
             DefKind::Impl => {
@@ -995,7 +1006,7 @@ pub mod obligations {
             w.register_wf(ty, pos);
         }
         let ret = w.normalize(ret);
-        let ret_pos = fsig.ret.and_then(|t| ty_pos(ast, t)).unwrap_or(item.name.lo);
+        let ret_pos = fsig.ret.get().and_then(|t| ty_pos(ast, t)).unwrap_or(item.name.lo);
         w.register_wf(ret, ret_pos);
         w.check_where_clauses(item.lo);
         // If the function has a body, additionally require that the return type is sized.
@@ -1056,7 +1067,9 @@ pub mod obligations {
             let PredicateKind::Clause(ClauseKind::Trait(tc)) = &p.kind else { unreachable!() };
             let def = trait_ref.def_id;
             for q in w.tcx.clauses_of(w.prog, def) {
-                if matches!(&q.kind, PredicateKind::Clause(ClauseKind::Trait(u)) if matches!(u.trait_ref.args.first(), Some(GenericArg::Type(t)) if matches!(w.tcx.tys.kind(*t), TyKind::Alias(..)))) { continue; }
+                // a clause on a projection is left out, except a supertrait's associated type bound
+                // (`trait B: A<X: Copy>`), which the impl meets as in rustc
+                if matches!(&q.kind, PredicateKind::Clause(ClauseKind::Trait(u)) if matches!(u.trait_ref.args.first(), Some(GenericArg::Type(t)) if matches!(w.tcx.tys.kind(*t), TyKind::Alias(_, a) if !matches!(a.kind, crate::types::AliasTyKind::Projection { def_id } if w.prog.def(def_id).parent != def)))) { continue; }
                 let q = w.tcx.instantiate_predicate(w.prog, def, &tc.trait_ref.args, &q);
                 if crate::next_solver::wf::predicate_has_escaping_bound_vars(&w.tcx.tys, &q) { continue; }
                 // rustc predicates_of adds `Self: Trait` to a trait's predicates: the impl's own trait
@@ -1067,7 +1080,7 @@ pub mod obligations {
                     continue;
                 }
                 // Elaborate::All: what the trait's bounds imply holds too
-                for e in w.tcx.supertraits(w.prog, q) {
+                for e in w.tcx.elaborate(w.prog, q) {
                     if matches!(&e.kind, PredicateKind::Clause(ClauseKind::Trait(u)) if u.trait_ref.def_id == def) { continue; }
                     w.register(Goal { param_env: w.env.clone(), predicate: e }, self_pos);
                 }
@@ -1273,13 +1286,14 @@ pub mod obligations {
         let Some(term) = tcx.lang_items.get(crate::lang_items::LangItem::Termination) else { return Vec::new() };
         let Some(sig) = tcx.fn_sig(prog, main) else { return Vec::new() };
         if sig.n_generics != 0 || tcx.tys.has_error(sig.ret) { return Vec::new(); }
+        let _scratch = tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), main);
         let env = ParamEnvId::EMPTY;
         let mut ocx = ObligationCtxt::new(&infcx, prog);
         let ret = ocx.normalize_ty(&env, sig.ret);
         ocx.register_obligation(Goal { param_env: env.clone(), predicate: collect::trait_predicate(term, vec![GenericArg::Type(ret)]) });
         let bad = ocx.try_evaluate_obligations().into_iter().any(|e| matches!(e, NextSolverError::TrueError(_)));
-        let pos = ast.fn_sig(*s).ret.and_then(|t| ty_pos(ast, t)).unwrap_or(item.name.lo);
+        let pos = ast.fn_sig(*s).ret.get().and_then(|t| ty_pos(ast, t)).unwrap_or(item.name.lo);
         if !bad {
             // the region constraints of the `Termination` proof hold too (resolve_regions; a
             // placeholder one is "implementation of `..` is not general enough")
@@ -1318,6 +1332,7 @@ pub mod obligations {
     /// impl's self type are the impl's own distinct parameters (E0366), and every predicate of the impl
     /// holds in the environment of the type's definition (E0367).
     fn always_applicable(prog: &Program, tcx: &Tcx, imp: DefId, item: &ast::Item, file: u32, adt: DefId, args: crate::types::TyList, regions: crate::types::RegionArgsId) -> Vec<String> {
+        use crate::tcx::outlives::OutlivesPredicate;
         use crate::types::RegionKind;
         let tys = &tcx.tys;
         // uses_unique_generic_params(adt_to_impl_args, CheckRegions::OnlyParam)
@@ -1345,7 +1360,17 @@ pub mod obligations {
         // the predicates of the type, at the impl's arguments
         let adt_args = tcx.complete_args(prog, adt, tys.list(args), regions);
         let adt_env = tcx.param_env_id(prog, adt);
-        let clauses: Vec<_> = tcx.param_env_by_id(adt_env).clauses.iter().map(|p| tcx.instantiate_predicate(prog, adt, &adt_args, p)).collect();
+        let mut clauses: Vec<_> = tcx.param_env_by_id(adt_env).clauses.iter().map(|p| tcx.instantiate_predicate(prog, adt, &adt_args, p)).collect();
+        // rustc's `predicates_of` of an ADT includes its `inferred_outlives_of` (RFC 2093).
+        for p in crate::borrowck::implied_bounds::ImpliedBounds::inferred_outlives(tcx, prog, adt) {
+            let kind = match p {
+                OutlivesPredicate::Region(a, b) => ClauseKind::RegionOutlives(a, b),
+                OutlivesPredicate::Type(t, r) => ClauseKind::TypeOutlives(t, r),
+            };
+            let clause = tcx.instantiate_predicate(prog, adt, &adt_args, &Predicate::dummy(PredicateKind::Clause(kind)));
+            if !clauses.contains(&clause) { clauses.push(clause); }
+        }
+        let _scratch = tcx.tys.enter_scratch_if_none();
         let env = tcx.intern_param_env(crate::next_solver::ParamEnv { clauses: clauses.into() });
         let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), imp);
         let mut ocx = ObligationCtxt::new(&infcx, prog);
@@ -1535,7 +1560,7 @@ pub mod obligations {
         for p in ast.list(generics.params) {
             match p.kind {
                 ast::GenericParamKind::Lifetime(_) => continue,
-                ast::GenericParamKind::Type(_, Some(t)) => {
+                ast::GenericParamKind::Type(_, default) if let Some(t) = default.get() => {
                     let d = w.tcx.lower_ty(&cx, w.prog, def.file, def.scope, &env, t);
                     let f = w.tcx.tys.flags(d);
                     if !f.intersects(TypeFlags::HAS_PARAM) && !f.intersects(TypeFlags::HAS_ANY_INFER) && !w.tcx.tys.has_error(d) && crate::wfcheck::obligations::arity_ok(w.tcx, w.prog, d) {

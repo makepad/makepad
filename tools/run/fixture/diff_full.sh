@@ -10,7 +10,7 @@
 #            and under `makepad run` (O3 forced on with call threshold 1); the state dumps (`ui` after each
 #            checkpoint: display, tape, widget tree with rects and text) must be identical.
 # Usage: tools/run/fixture/diff_full.sh [corpus|replay]      (default both; replay-only on a machine without rustc deps)
-# Env: the JIT runs through `cargo run --profile host`, DIFF_CORPUS (dir of *.rs tests, default libs/relax/compiler/tests), DIFF_CACHE, DIFF_JOBS (default 8), DIFF_NATIVE_CALC (prebuilt native calculator;
+# Env: the JIT runs through `cargo run --profile host`, DIFF_CORPUS (dir of *.rs tests, default libs/relax/compiler/tests), DIFF_CACHE, DIFF_JOBS (default the lease's RELAX_JOBS, else 8), DIFF_NATIVE_CALC (prebuilt native calculator;
 #      else cargo build --profile host -p makepad-app-calculator -j4 runs first), DIFF_FULL_ANYWAY=1 (allow a non-Linux host).
 # Output (replay alone: `full: replay equal|DIFFERS`): `full: corpus E/N equal (A allowed, S skipped), replay equal|DIFFERS`; the diffs follow; exit 1 on any difference.
 if [ "$(uname)" != Linux ] && [ -z "$DIFF_FULL_ANYWAY" ]; then echo "full: a pool node (Linux) only; DIFF_FULL_ANYWAY=1 overrides"; exit 2; fi
@@ -42,9 +42,9 @@ if [ "$1" = "--corpus-job" ]; then
     # harness's overflow handler (overflow.rs: 30+ min on a node)
     ( cd "$(dirname "$src")" && $TO "$bin" --nocapture --test-threads=1 2>/dev/null | sed -E "$norm" | sort > "$work/$n.native" )
     for k in base o3; do
-        if [ $k = base ]; then tier="MAKEPAD_RUN_O3=0"; else tier="MAKEPAD_RUN_O3=1"; fi
-        ( cd "$(dirname "$src")" && env $tier MAKEPAD_RUN_O3_CALLS=1 MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_HOME="$d/home" TMPDIR="$d/tmp" \
-            MAKEPAD_RUN_HOME="$d/runhome" MAKEPAD_RUN_CACHE_DIR="$d/cache" MAKEPAD_RUN_STD="$root/libs/relax/compiler/std" \
+        if [ $k = base ]; then tier="RELAX_O3=0"; else tier="RELAX_O3=1"; fi
+        ( cd "$(dirname "$src")" && env $tier RELAX_O3_CALLS=1 MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_HOME="$d/home" TMPDIR="$d/tmp" \
+            RELAX_HOME="$d/runhome" RELAX_CACHE_DIR="$d/cache" RELAX_STD="$root/libs/relax/compiler/std" \
             nice -n 10 $TO $M test "$src" 2>/dev/null | sed -E "$norm" | sort > "$work/$n.$k" )
     done
     rm -r "$d"
@@ -53,7 +53,7 @@ fi
 corpus_ok=0; corpus_n=0; corpus_skip=0; corpus_allowed=0; msgs=; replay=skipped; allow_fixed=
 if [ $what = all ] || [ $what = corpus ]; then
     work=$(mktemp -d "${TMPDIR:-/tmp}/diff_full.XXXXXX")
-    ls "$corpus"/*.rs | xargs -P "${DIFF_JOBS:-8}" -n 1 "$0" --corpus-job "$work"
+    ls "$corpus"/*.rs | xargs -P "${DIFF_JOBS:-${RELAX_JOBS:-8}}" -n 1 "$0" --corpus-job "$work"
     for src in "$corpus"/*.rs; do
         n=$(basename "$src" .rs)
         if [ -f "$work/$n.skip" ]; then corpus_skip=$((corpus_skip + 1)); continue; fi
@@ -78,8 +78,8 @@ if [ $what = all ] || [ $what = replay ]; then
     for side in native jit; do
         d=$out/$side; mkdir -p "$d/home" "$d/tmp"
         if [ $side = native ]; then cmd="$nat"; set -- $nat; else set -- $M run makepad-app-calculator; fi
-        MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 SANDBOX_MUTE=1 MUSIC_MUTE=1 MAKEPAD_REMOTE=1 MAKEPAD_HOME="$d/home" TMPDIR="$d/tmp" \
-            MAKEPAD_RUN_HOME="$d/runhome" MAKEPAD_RUN_CACHE_DIR="$d/cache" MAKEPAD_WINDOW=1280x800@1 MAKEPAD_RUN_O3=1 MAKEPAD_RUN_O3_CALLS=1 \
+        MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_REMOTE=1 MAKEPAD_HOME="$d/home" TMPDIR="$d/tmp" \
+            RELAX_HOME="$d/runhome" RELAX_CACHE_DIR="$d/cache" MAKEPAD_WINDOW=1280x800@1 RELAX_O3=1 RELAX_O3_CALLS=1 \
             nice -n 10 "$@" > "$d/log" 2>&1 &
         pid=$!
         n=0

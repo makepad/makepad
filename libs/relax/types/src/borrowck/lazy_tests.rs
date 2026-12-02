@@ -8,9 +8,9 @@ const SOURCE: &str = "#[lang = \"sized\"] trait Sized {} #[lang = \"copy\"] trai
 // The worker and event bus are process-wide, as in the compiler's settle harness.
 fn child(name: &str) -> bool {
     if std::env::var_os("GANDALF_TEST_CHILD").is_some() { return false; }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let status = crate::test_child::status(std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("borrowck::lazy::lazy_tests::{name}"), "--test-threads=1"])
-        .env("GANDALF_TEST_CHILD", "1").status().unwrap();
+        .env("GANDALF_TEST_CHILD", "1"));
     assert!(status.success()); true
 }
 fn fixture(dir: &str, source: &str) -> (Program, Tcx) {
@@ -38,21 +38,24 @@ fn named(prog: &Program, name: &str) -> DefId {
 struct TestFront {
     prog: Program, tcx: Tcx, quiet: AtomicU64, calls: AtomicU64,
     block_call: u64, entered: Barrier, release: Barrier,
+    /// the next stored-verdict lookup panics (under the worker, outside the body's own check)
+    panic_stored: AtomicBool,
     /// the front end's lock: checks read under it, a live patch writes (lazy::carry_epoch)
     lock: std::sync::RwLock<()>,
 }
 impl TestFront {
-    fn new(block_call: u64) -> Arc<Self> {
-        let (prog, tcx) = fixture("app", SOURCE);
+    fn new(block_call: u64) -> Arc<Self> { Self::of(SOURCE, block_call) }
+    fn of(source: &str, block_call: u64) -> Arc<Self> {
+        let (prog, tcx) = fixture("app", source);
         Arc::new(Self { prog, tcx, quiet: AtomicU64::new(0), calls: AtomicU64::new(0), block_call,
-            entered: Barrier::new(2), release: Barrier::new(2), lock: std::sync::RwLock::new(()) })
+            entered: Barrier::new(2), release: Barrier::new(2), panic_stored: AtomicBool::new(false), lock: std::sync::RwLock::new(()) })
     }
-    /// A live patch: the next collect epoch, with `keep`'s owners carried, under the front end's
-    /// write lock as the driver does it (no check runs meanwhile, none sees the new epoch early).
-    fn patch(&self, keep: &dyn Fn(DefId) -> bool) {
+    /// A live patch: the next collect epoch, each owner carried as `owner` says, under the front
+    /// end's write lock as the driver does it (no check runs meanwhile, none sees the new epoch early).
+    fn patch(&self, owner: &dyn Fn(DefId) -> Carry) {
         let _w = self.lock.write().unwrap();
         let from = self.tcx.collect_epoch.fetch_add(1, Ordering::SeqCst);
-        carry_epoch(self.identity(), from, from + 1, keep);
+        carry_epoch(self.identity(), from, from + 1, owner);
     }
     fn epoch(&self) -> u64 { self.tcx.collect_epoch.load(Ordering::SeqCst) }
     fn enqueue(self: &Arc<Self>, name: &str, cached_clean: bool) -> DefId {
@@ -74,6 +77,10 @@ impl FrontSource for TestFront {
     fn quiet_ns(&self) -> u64 { self.quiet.load(Ordering::SeqCst) }
     fn lower_priority(&self) {}
     fn identity(&self) -> usize { self as *const Self as usize }
+    fn owner_verdict(&self, _prog: &Program, _def: DefId, _epoch: u64) -> (Option<u128>, Option<StoredVerdict>) {
+        if self.panic_stored.swap(false, Ordering::SeqCst) { panic!("stored verdict lookup panic"); }
+        (None, None)
+    }
 }
 // The waits below have no wall-clock limit: the worker's progress depends on the machine (a
 // JIT-run test binary compiles the checker on first use, and a loaded machine runs it slower);
@@ -83,6 +90,16 @@ fn wait_verdict(f: &TestFront, def: DefId) -> FnVerdict {
     loop {
         let v = verdict(f.identity(), def, &[], f.epoch());
         if v != FnVerdict::Pending { return v; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The checks the worker has counted, once they are `n` or more: a verdict shows before its check
+/// is counted.
+fn wait_checked(n: u64) -> u64 {
+    loop {
+        let checked = CHECKED.load(Ordering::SeqCst);
+        if checked >= n { return checked; }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -132,6 +149,48 @@ fn priority_order_respected() {
 }
 
 #[test]
+fn a_live_edits_check_goes_ahead_of_hot_code() {
+    if child("a_live_edits_check_goes_ahead_of_hot_code") { return; }
+    let front = TestFront::new(0);
+    let (id, rx) = subscribe();
+    // the startup queued a and b; the edit's c comes next, and hot code then promotes a and b
+    let a = front.enqueue("a", false); let b = front.enqueue("b", false);
+    let c = named(&front.prog, "c");
+    let src: Arc<dyn FrontSource> = front.clone();
+    note_compiled(&front.prog.session.options, &src, NoteFn { def: c, args: Vec::new(), cache_key: None, epoch: front.epoch(), rank: Some(RANK_EDIT), cached: None });
+    set_ranks(front.identity(), front.epoch(), &[(a, vec![], RANK_HOT), (b, vec![], RANK_HOT)]);
+    front.ungate();
+    let events = [event(&rx), event(&rx), event(&rx)];
+    assert_eq!(events.each_ref().map(|e| e.error.owner), [c, a, b]);
+    unsubscribe(id); stop();
+}
+
+/// After a start, a body no earlier run checked clean (RANK_EDITED: the one just edited) is
+/// checked while compiles go on, ahead of hot code's checks; the startup's other checks wait
+/// for the compiles to go quiet (an edited per-frame body's error came 228 s after its app's
+/// start, behind them, W14431, 11-19).
+#[test]
+fn an_edited_bodys_check_goes_ahead_of_the_startups_while_compiles_go_on() {
+    if child("an_edited_bodys_check_goes_ahead_of_the_startups_while_compiles_go_on") { return; }
+    let front = TestFront::new(0);
+    let (id, rx) = subscribe();
+    // the startup queued a, b and c; the edited bad compiles after them, and hot code promotes b
+    let (a, b) = (front.enqueue("a", false), front.enqueue("b", false));
+    front.enqueue("c", false);
+    let bad = named(&front.prog, "bad");
+    let src: Arc<dyn FrontSource> = front.clone();
+    note_compiled(&front.prog.session.options, &src, NoteFn { def: bad, args: Vec::new(), cache_key: None, epoch: front.epoch(), rank: Some(RANK_EDITED), cached: None });
+    set_ranks(front.identity(), front.epoch(), &[(b, vec![], RANK_HOT)]);
+    // (compiles go on: the quiet gate stays shut)
+    let events = [event(&rx), event(&rx)];
+    assert_eq!(events.each_ref().map(|e| e.error.owner), [bad, b], "the edited body first, then hot code, while compiles go on");
+    assert_eq!(verdict(front.identity(), a, &[], front.epoch()), FnVerdict::Pending, "the startup's other checks wait for quiet");
+    front.ungate();
+    assert_eq!(event(&rx).error.owner, a, "and run once it is quiet");
+    unsubscribe(id); stop();
+}
+
+#[test]
 fn gate_returns_app_errors() {
     if child("gate_returns_app_errors") { return; }
     let (prog, tcx) = fixture("app", SOURCE);
@@ -171,13 +230,18 @@ fn guard_filters_non_app() {
     assert!(app_crate(&prog, 0));
     set_app_scope(Vec::new());
     assert!(!app_crate(&prog, 0));
-    // The one all-crates switch applies on top of the compiled default.
+    // The one all-crates switch applies on top of the compiled default. It is read once a run: a
+    // change of the environment is seen after the run's end (reset_statics), as a fresh process
+    // sees it.
     assert!(!admit(&prog, 0));
-    std::env::set_var("MAKEPAD_RUN_GANDALF_ALL", "1");
+    std::env::set_var("RELAX_GANDALF_ALL", "1");
+    assert!(!admit(&prog, 0), "the switch is read once a run");
+    unsafe { super::super::event::reset_statics() };
     assert!(admit(&prog, 0));
-    std::env::set_var("MAKEPAD_RUN_GANDALF_ALL", "0");
+    std::env::set_var("RELAX_GANDALF_ALL", "0");
+    unsafe { super::super::event::reset_statics() };
     assert!(!admit(&prog, 0));
-    std::env::remove_var("MAKEPAD_RUN_GANDALF_ALL");
+    std::env::remove_var("RELAX_GANDALF_ALL");
     unsubscribe(id);
 }
 
@@ -225,6 +289,23 @@ fn check_before_run_decides_before_the_background() {
     unsubscribe(id); stop();
 }
 
+/// A panic around the body's check stays in that item and is reported; the worker goes on (a
+/// worker that ended left every later verdict pending for the rest of the run).
+#[test]
+fn a_panic_around_the_check_is_reported_and_the_worker_goes_on() {
+    if child("a_panic_around_the_check_is_reported_and_the_worker_goes_on") { return; }
+    let front = TestFront::new(0);
+    front.panic_stored.store(true, Ordering::SeqCst);
+    let first = front.enqueue("clean", false);
+    front.ungate();
+    assert_eq!(wait_verdict(&front, first), FnVerdict::Unchecked("checker failure: stored verdict lookup panic".into()));
+    assert_eq!(PANICS.load(Ordering::Relaxed), 1);
+    assert!(PANIC_NOTES.lock().unwrap()[0].contains("clean: stored verdict lookup panic"), "{:?}", PANIC_NOTES.lock().unwrap());
+    let next = front.enqueue("a", false);
+    assert!(matches!(wait_verdict(&front, next), FnVerdict::Errors(_)));
+    stop();
+}
+
 #[test]
 fn verdict_states() {
     if child("verdict_states") { return; }
@@ -237,6 +318,23 @@ fn verdict_states() {
     assert_eq!(wait_verdict(&front, clean), FnVerdict::Clean);
     assert!(matches!(wait_verdict(&front, bad), FnVerdict::Errors(_)));
     assert_eq!(wait_verdict(&front, fail), FnVerdict::Unchecked("typeck".into())); stop();
+}
+
+#[test]
+fn an_idle_worker_does_not_keep_its_source_alive() {
+    if child("an_idle_worker_does_not_keep_its_source_alive") { return; }
+    // the worker starts with the first enqueuer's source; once the queue is empty it waits
+    // without it, so a settle rebuild's replaced front state (and what its memos hold) can go
+    let front = TestFront::new(0);
+    let clean = front.enqueue("clean", false);
+    front.ungate();
+    assert_eq!(wait_verdict(&front, clean), FnVerdict::Clean);
+    let weak = Arc::downgrade(&front);
+    drop(front);
+    while weak.strong_count() > 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop();
 }
 
 #[test]
@@ -315,11 +413,13 @@ fn live_epoch_carries_verdicts_of_unreached_owners() {
     assert_eq!(wait_verdict(&front, clean), FnVerdict::Clean);
     assert!(matches!(wait_verdict(&front, edited), FnVerdict::Errors(_)));
     assert_eq!(wait_verdict(&front, fail), FnVerdict::Unchecked("typeck".into()));
-    let checked0 = CHECKED.load(Ordering::SeqCst);
+    // a check's verdict shows before the worker counts it: the three counted first, or the last
+    // one's count fell after the mark and read as a check of the carried owner (3 vs 2, 11-17)
+    let checked0 = wait_checked(3);
     // queued (or already running) when the patch lands: its check counts at the new epoch
     let queued = front.enqueue("c", false);
     // a live patch of `a`: every other owner reads what it read before
-    front.patch(&|d| d != edited);
+    front.patch(&|d| if d == edited { Carry::Drop } else { Carry::Keep });
     assert_eq!(verdict(front.identity(), clean, &[], front.epoch()), FnVerdict::Clean);
     assert_eq!(verdict(front.identity(), fail, &[], front.epoch()), FnVerdict::Unchecked("typeck".into()));
     assert_eq!(verdict(front.identity(), edited, &[], front.epoch()), FnVerdict::Unchecked("not queued".into()));
@@ -329,7 +429,67 @@ fn live_epoch_carries_verdicts_of_unreached_owners() {
     front.enqueue("a", false);
     assert!(matches!(wait_verdict(&front, edited), FnVerdict::Errors(_)));
     assert!(matches!(wait_verdict(&front, queued), FnVerdict::Errors(_)));
-    assert_eq!(CHECKED.load(Ordering::SeqCst) - checked0, 2, "the carried clean owner was checked again");
+    assert_eq!(wait_checked(checked0 + 2) - checked0, 2, "the carried clean owner was checked again");
+    stop();
+}
+
+#[test]
+fn a_live_patch_only_asks_about_its_own_owners() {
+    if child("a_live_patch_only_asks_about_its_own_owners") { return; }
+    let front = TestFront::new(0);
+    let world = TestFront::of(&[SOURCE, "fn helper() {} fn world_clean() {}"].concat(), 0);
+    let clean = front.enqueue("clean", false);
+    let world_clean = world.enqueue("world_clean", false);
+    assert!(world_clean.0 as usize >= front.prog.defs.len(), "the world's owner must be outside the patched program's defs");
+    front.ungate();
+    world.ungate();
+    assert_eq!(wait_verdict(&front, clean), FnVerdict::Clean);
+    assert_eq!(wait_verdict(&world, world_clean), FnVerdict::Clean);
+
+    let asked = std::cell::RefCell::new(Vec::new());
+    front.patch(&|d| {
+        asked.borrow_mut().push(d);
+        Carry::Drop
+    });
+    assert_eq!(asked.into_inner(), [clean]);
+    assert_eq!(verdict(front.identity(), clean, &[], front.epoch()), FnVerdict::Unchecked("not queued".into()));
+    assert_eq!(verdict(world.identity(), world_clean, &[], world.epoch()), FnVerdict::Clean);
+    stop();
+}
+
+/// A live patch that lands while the background pass still has checks queued: those of the owners
+/// whose text it did not change stay queued, and each gets its verdict, stored under the key it was
+/// queued with, or under none when the patch changed a declaration its owner may read. Dropped
+/// with their file's changed fn, they were never queued again (no discovery below the aot levels):
+/// the rest of an edited file went unchecked for the session, and the next start checked it (60
+/// of a fixture's 95 fns, 11-19).
+#[test]
+fn a_patch_mid_pass_keeps_the_queued_checks_of_unchanged_owners() {
+    if child("a_patch_mid_pass_keeps_the_queued_checks_of_unchanged_owners") { return; }
+    let front = TestFront::new(0);
+    // queued behind the quiet gate: none is checked before the patch
+    let note = |name: &str, key: u128| {
+        let def = named(&front.prog, name);
+        let src: Arc<dyn FrontSource> = front.clone();
+        note_compiled(&front.prog.session.options, &src, NoteFn { def, args: Vec::new(), cache_key: Some(key), epoch: front.epoch(), rank: None, cached: None });
+        def
+    };
+    let (edited, same, clean, reads) = (note("a", 1), note("b", 2), note("clean", 3), note("typefail", 4));
+    // a body edit of `a`: `b` and `clean` are its file's unchanged text; `typefail` stands for an
+    // owner that reads a declaration the patch changed
+    front.patch(&|d| if d == edited { Carry::Drop } else if d == reads { Carry::Again { keyed: false } } else { Carry::Again { keyed: true } });
+    assert_eq!(verdict(front.identity(), edited, &[], front.epoch()), FnVerdict::Unchecked("not queued".into()), "the changed owner's check goes (the patch notes its code again)");
+    for d in [same, clean, reads] {
+        assert_eq!(verdict(front.identity(), d, &[], front.epoch()), FnVerdict::Pending, "{}: an unchanged owner's queued check stays queued", front.prog.def_path(d));
+    }
+    front.ungate();
+    assert!(matches!(wait_verdict(&front, same), FnVerdict::Errors(_)), "the kept check reports its error");
+    assert_eq!(wait_verdict(&front, clean), FnVerdict::Clean);
+    assert_eq!(wait_verdict(&front, reads), FnVerdict::Unchecked("typeck".into()));
+    assert_eq!(wait_checked(3), 3, "the dropped owner is not checked");
+    let keys = take_verdict_keys();
+    assert!(keys.contains(&(3, StoredVerdict::Clean)), "kept keyed: stored under the key it was queued with: {keys:?}");
+    assert!(keys.iter().all(|(k, _)| *k != 4), "kept over a declaration it may read: stored under no key: {keys:?}");
     stop();
 }
 
@@ -354,4 +514,46 @@ fn round42_cancelled_gandalf_check_has_no_persisted_verdict() {
     assert_eq!(wait_verdict(&front, def), FnVerdict::Clean);
     assert!(take_verdict_keys().contains(&(42, StoredVerdict::Clean)));
     stop();
+}
+
+/// Two programs of one process (the application's and the proc-macro world's) each number their
+/// crates from 0: a crate's user-types decision is its own, not that of the other program's crate
+/// with the same number (an app crate after serde's derive: E0596 on `&mut self.values[i]`).
+#[test]
+fn a_crates_user_types_decision_is_not_another_programs_same_numbered_crate() {
+    if child("a_crates_user_types_decision_is_not_another_programs_same_numbered_crate") { return; }
+    use super::super::event::user_types_wanted;
+    let (framework, _) = fixture("framework", SOURCE);
+    let (app, _) = fixture("app", SOURCE);
+    assert!(!user_types_wanted(&framework, 0), "the framework crate is no app crate");
+    assert!(user_types_wanted(&app, 0), "the app's crate 0 keeps its user types");
+    assert!(!user_types_wanted(&framework, 0), "and the framework's crate 0 still does not");
+}
+
+/// An owner's lone clean verdict is held without a table of its own (a whole check keeps one for
+/// every body, so none is checked again) and reads, changes and drops as one of several does.
+#[test]
+fn an_owners_lone_clean_verdict_needs_no_table() {
+    let (here, there): (ItemKey, ItemKey) = ((1, DefId(7), 3), (2, DefId(7), 3));
+    let changed = FnVerdict::Unchecked("changed".into());
+    let mut owner = Instances::None;
+    assert!(owner.is_empty() && owner.get(&here).is_none(), "nothing recorded");
+    owner.insert(here, FnVerdict::Clean);
+    assert!(matches!(owner, Instances::Clean(_)), "a lone clean verdict made a table");
+    assert_eq!((owner.get(&here), owner.get(&there), owner.len()), (Some(&FnVerdict::Clean), None, 1), "the clean verdict read");
+    owner.insert(here, changed.clone());
+    assert_eq!(owner.get(&here), Some(&changed), "the verdict replaced");
+    owner.insert(here, FnVerdict::Clean);
+    assert!(matches!(owner, Instances::Clean(_)), "clean again, alone");
+    owner.insert(there, FnVerdict::Clean);
+    assert_eq!((owner.get(&here), owner.get(&there), owner.len()), (Some(&FnVerdict::Clean), Some(&FnVerdict::Clean), 2), "two keys of one owner");
+    owner.retain(|k| *k != there);
+    assert_eq!((owner.keys(), owner.len()), (vec![here], 1), "one key retained");
+    owner.insert(here, FnVerdict::Clean);
+    owner.set_all(&changed);
+    assert_eq!(owner.get(&here), Some(&changed), "every verdict changed");
+    owner.remove(&there);
+    assert_eq!(owner.len(), 1, "removing an absent key");
+    owner.remove(&here);
+    assert!(owner.is_empty(), "the last verdict removed");
 }

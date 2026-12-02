@@ -6,8 +6,9 @@ use crate::ops::{Deref, DerefMut};
 
 /// The primitive for interior mutability (Relax knows it: no `noalias` on what it covers).
 #[repr(transparent)]
-#[cfg_attr(not(relax_check), rustc_layout_no_niche)]
-#[cfg_attr(not(relax_check), lang = "unsafe_cell")]
+#[rustc_pub_transparent]
+#[rustc_layout_no_niche]
+#[lang = "unsafe_cell"]
 pub struct UnsafeCell<T: ?Sized> {
     value: T,
 }
@@ -31,16 +32,17 @@ impl<T: ?Sized> UnsafeCell<T> {
     pub const fn get_mut(&mut self) -> &mut T {
         &mut self.value
     }
+    // replace, as_ref_unchecked, as_mut_unchecked: const and stable since rustc 1.100.0 (unsafe_cell_access)
     #[rustc_should_not_be_called_on_const_items]
-    pub unsafe fn replace(&self, value: T) -> T where T: Sized {
-        crate::mem::replace(&mut *self.get(), value)
+    pub const unsafe fn replace(&self, value: T) -> T where T: Sized {
+        self.get().replace(value)
     }
     #[rustc_should_not_be_called_on_const_items]
-    pub unsafe fn as_ref_unchecked(&self) -> &T {
+    pub const unsafe fn as_ref_unchecked(&self) -> &T {
         &*self.get()
     }
     #[rustc_should_not_be_called_on_const_items]
-    pub unsafe fn as_mut_unchecked(&self) -> &mut T {
+    pub const unsafe fn as_mut_unchecked(&self) -> &mut T {
         &mut *self.get()
     }
     #[rustc_diagnostic_item = "unsafe_cell_raw_get"]
@@ -266,9 +268,7 @@ impl fmt::Display for BorrowMutError {
     }
 }
 
-#[cfg(not(relax_check))]
 impl crate::error::Error for BorrowError {}
-#[cfg(not(relax_check))]
 impl crate::error::Error for BorrowMutError {}
 
 #[inline(never)]
@@ -500,6 +500,15 @@ impl<'b, T: ?Sized> RefMut<'b, T> {
             None => Err(orig),
         }
     }
+    pub fn map_split<U: ?Sized, V: ?Sized, F: FnOnce(&mut T) -> (&mut U, &mut V)>(orig: RefMut<'b, T>, f: F) -> (RefMut<'b, U>, RefMut<'b, V>) {
+        let value: *mut T = &mut *orig.value;
+        let borrow = orig.borrow;
+        crate::mem::forget(orig);
+        let (a, b) = f(unsafe { &mut *value });
+        // a second writer of the cell (rustc's BorrowRefMut::clone): each guard's drop gives one back
+        borrow.set(borrow.get() - 1);
+        (RefMut { value: a, borrow }, RefMut { value: b, borrow })
+    }
 }
 
 impl<'b, T: ?Sized + fmt::Display> fmt::Display for RefMut<'b, T> {
@@ -634,6 +643,17 @@ pub struct LazyCell<T, F = fn() -> T> {
     init: Cell<Option<F>>,
 }
 
+impl<T, F> LazyCell<T, F> {
+    /// rustc 1.94.0 (lazy_get): borrows the value if initialization succeeded.
+    pub fn get(this: &LazyCell<T, F>) -> Option<&T> {
+        this.cell.get()
+    }
+    /// rustc 1.94.0 (lazy_get): mutably borrows the value if initialization succeeded.
+    pub fn get_mut(this: &mut LazyCell<T, F>) -> Option<&mut T> {
+        this.cell.get_mut()
+    }
+}
+
 impl<T, F: FnOnce() -> T> LazyCell<T, F> {
     pub const fn new(f: F) -> LazyCell<T, F> {
         LazyCell { cell: OnceCell::new(), init: Cell::new(Some(f)) }
@@ -641,6 +661,14 @@ impl<T, F: FnOnce() -> T> LazyCell<T, F> {
     #[rustc_should_not_be_called_on_const_items]
     pub fn force(this: &LazyCell<T, F>) -> &T {
         this.cell.get_or_init(|| match this.init.take() {
+            Some(f) => f(),
+            None => crate::panicking::panic_str("LazyCell instance has previously been poisoned"),
+        })
+    }
+    /// rustc 1.94.0 (lazy_get): initializes the cell if necessary and mutably borrows its value.
+    pub fn force_mut(this: &mut LazyCell<T, F>) -> &mut T {
+        let init = this.init.get_mut();
+        this.cell.inner.get_mut().get_or_insert_with(|| match init.take() {
             Some(f) => f(),
             None => crate::panicking::panic_str("LazyCell instance has previously been poisoned"),
         })

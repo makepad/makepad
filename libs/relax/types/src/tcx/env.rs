@@ -11,6 +11,12 @@ pub struct ParamEnvId(u32);
 
 impl ParamEnvId {
     pub const EMPTY: Self = Self(0);
+    #[inline(always)]
+    pub(crate) fn from_raw(raw: u32) -> Self { Self(raw) }
+    #[inline(always)]
+    pub(crate) fn raw(self) -> u32 { self.0 }
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { crate::types::scratch::is_scratch_raw(self.0) }
 }
 
 /// rustc_type_ir/src/infer_ctxt.rs:107: Analysis carries an interned owner list.
@@ -60,7 +66,7 @@ impl Envs {
         for _ in 0..BUCKETS { buckets.push(AtomicU32::new(0)); }
         for _ in 0..LOCKS { locks.push(Mutex::new(())); }
         let envs = Self { chunks: chunks.into_boxed_slice(), len: AtomicU32::new(0), grow: Mutex::new(()), buckets: buckets.into_boxed_slice(), locks: locks.into_boxed_slice() };
-        assert_eq!(envs.intern(Data::Predicates(ParamEnv::default()), None), 0);
+        assert_eq!(envs.intern_with_flags(Data::Predicates(ParamEnv::default()), 0), 0);
         envs
     }
 
@@ -82,23 +88,18 @@ impl Envs {
         None
     }
 
-    fn intern(&self, data: Data, tys: Option<&crate::types::Types>) -> u32 {
+    fn intern_with_flags(&self, data: Data, flags: u32) -> u32 {
         let mut hasher = crate::fxhash::FxHasher::default();
         data.hash(&mut hasher);
         let hash = hasher.finish();
         let bucket = (hash >> 52) as usize;
         if let Some(id) = self.find(self.buckets[bucket].load(Acquire), hash, &data) { return id; }
-        // Compute before taking the interner locks: const flags may read the const table.
-        let flags = match (&data, tys) {
-            (Data::Predicates(env), Some(tys)) => env.clauses.iter().fold(0, |flags, p| flags | p.flags(tys)),
-            _ => 0,
-        };
         let _lock = self.locks[bucket % LOCKS].lock().unwrap_or_else(|e| e.into_inner());
         let head = self.buckets[bucket].load(Acquire);
         if let Some(id) = self.find(head, hash, &data) { return id; }
         let _grow = self.grow.lock().unwrap_or_else(|e| e.into_inner());
         let i = self.len.load(Relaxed) as usize;
-        assert!(i / CHUNK < MAX_CHUNKS, "makepad: environment interner full");
+        assert!(i / CHUNK < MAX_CHUNKS, "relax: environment interner full");
         let mut chunk = self.chunks[i / CHUNK].load(Relaxed);
         if chunk.is_null() {
             let layout = std::alloc::Layout::array::<Entry>(CHUNK).unwrap();
@@ -149,27 +150,43 @@ impl Tcx {
     pub fn intern_param_env(&self, env: ParamEnv) -> ParamEnvId {
         crate::solver_work::count(crate::solver_work::ENV_INTERNS);
         if env.clauses.is_empty() { return ParamEnvId::EMPTY; }
-        ParamEnvId(self.envs.intern(Data::Predicates(env), Some(&self.tys)))
+        let flags = env.clauses.iter().fold(0u32, |flags, p| flags | p.flags(&self.tys));
+        if flags & crate::types::TypeFlags::HAS_ANY_INFER.bits() != 0 && self.tys.scratch_active() {
+            return crate::types::scratch::intern_env(self.tys.instance_id(), env, flags);
+        }
+        ParamEnvId(self.envs.intern_with_flags(Data::Predicates(env), flags))
     }
 
     #[inline]
     pub fn param_env_by_id(&self, id: ParamEnvId) -> &ParamEnv {
+        if id.is_scratch() {
+            // SAFETY: scratch env chunks never move while the owning scope is alive.
+            return unsafe { &(*crate::types::scratch::env_ptr(self.tys.instance_id(), id)).data };
+        }
         match &self.envs.entry(id.0).data {
             Data::Predicates(env) => env,
             Data::Owners(_) => unreachable!(),
         }
     }
 
-    pub(crate) fn param_env_flags(&self, id: ParamEnvId) -> u32 { self.envs.entry(id.0).flags }
+    pub(crate) fn param_env_flags(&self, id: ParamEnvId) -> u32 {
+        if id.is_scratch() {
+            return unsafe { (*crate::types::scratch::env_ptr(self.tys.instance_id(), id)).flags };
+        }
+        self.envs.entry(id.0).flags
+    }
 
     /// One canonicalization cell per interned key; no second map or global lock.
     pub(crate) fn canonical_param_env(&self, id: ParamEnvId) -> &std::sync::OnceLock<crate::next_solver::canonical::CanonicalParamEnvCacheEntry> {
+        if id.is_scratch() {
+            return unsafe { &(*crate::types::scratch::env_ptr(self.tys.instance_id(), id)).canonical };
+        }
         &self.envs.entry(id.0).canonical
     }
 
     pub fn intern_defining_opaques(&self, owners: Vec<DefId>) -> DefiningOpaquesId {
         if owners.is_empty() { return DefiningOpaquesId::default(); }
-        DefiningOpaquesId(self.envs.intern(Data::Owners(owners), None))
+        DefiningOpaquesId(self.envs.intern_with_flags(Data::Owners(owners), 0))
     }
 
     pub fn defining_opaques(&self, id: DefiningOpaquesId) -> &[DefId] {

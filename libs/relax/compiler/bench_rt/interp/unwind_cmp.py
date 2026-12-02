@@ -10,7 +10,7 @@ comparator) aborts, as under rustc (lower.rs abort_unwinding_calls). Each file i
 interpreter in several mixes; the "| " lines must be identical (compared as sorted sets per run,
 since test threads may interleave). Exit status 1 on any difference.
 """
-import os, subprocess, sys, tempfile
+import os, platform, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 comp = os.path.normpath(os.path.join(here, "../.."))
@@ -18,12 +18,15 @@ mk = os.path.abspath(sys.argv[1])
 files = sys.argv[2:] or ["tests/interp_unwind.rs", "tests/interp_unwind_abort_cleanup.rs", "tests/interp_unwind_abort_ffi.rs", "tests/unwind_drops.rs", "tests/drop_order_scopes.rs", "tests/let_chain_drops.rs", "tests/jump_temp_drops.rs", "tests/drop_elab_flags.rs", "tests/thread_panic.rs", "tests/unwind_nested_catch_restore.rs"]
 MODES = [
     ("jit", {}),
-    ("interp-all", {"MAKEPAD_RUN_INTERP": "all"}),
-    ("interp-xi", {"MAKEPAD_RUN_INTERP": "::xi_"}),
-    ("interp-xj", {"MAKEPAD_RUN_INTERP": "::xj_,{closure"}),
-    ("interp-std", {"MAKEPAD_RUN_INTERP": "std::,core::,alloc::"}),
-    ("nocodegen", {"MAKEPAD_RUN_NO_CODEGEN": "1"}),
+    ("interp-all", {"RELAX_INTERP": "all"}),
+    ("interp-xi", {"RELAX_INTERP": "::xi_"}),
+    ("interp-xj", {"RELAX_INTERP": "::xj_,{closure"}),
+    ("interp-std", {"RELAX_INTERP": "std::,core::,alloc::"}),
+    ("nocodegen", {"RELAX_NO_CODEGEN": "1"}),
 ]
+# (no-codegen mode runs on arm64 Apple targets only: jit.rs refuses RELAX_NO_CODEGEN elsewhere)
+if not (sys.platform == "darwin" and platform.machine() == "arm64"):
+    MODES = [m for m in MODES if m[0] != "nocodegen"]
 if os.environ.get("MODES"):
     MODES = [m for m in MODES if m[0] in os.environ["MODES"].split(",")]
 
@@ -54,8 +57,12 @@ for f in files:
     if aborts and rr.returncode != -6:
         print("%-42s rustc did not abort (rc %d)" % (f, rr.returncode))
         bad += 1
+    src = open(path).read()
     for name, env in MODES:
-        e = dict(os.environ, MAKEPAD_RUN_CACHE="off", **env)
+        # (RELAX_INTERP=::xi_ interprets the fns named xi_*: in a file without any it is the jit run again)
+        if name == "interp-xi" and "fn xi_" not in src:
+            continue
+        e = dict(os.environ, RELAX_CACHE="off", **env)
         p = subprocess.run(["nice", "-n", "5", mk, "test", path], cwd=comp, env=e, capture_output=True, text=True, timeout=900)
         got = lines(p.stdout + p.stderr)
         ok = got == ref and (p.returncode in (-6, 134) if aborts else p.returncode == 0)

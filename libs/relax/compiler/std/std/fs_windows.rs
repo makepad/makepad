@@ -158,12 +158,14 @@ const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 
 pub(crate) const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
 
 const FILE_BEGIN: u32 = 0;
 const FILE_CURRENT: u32 = 1;
@@ -184,7 +186,6 @@ const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_NOT_LOCKED: u32 = 158;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_DIRECTORY: u32 = 267;
-const ERROR_NEGATIVE_SEEK: u32 = 131;
 const ERROR_IO_PENDING: u32 = 997;
 const ERROR_CANT_ACCESS_FILE: u32 = 1920;
 
@@ -210,6 +211,11 @@ const FileAllocationInfo: i32 = 5;
 const FileEndOfFileInfo: i32 = 6;
 const FileAttributeTagInfo: i32 = 9;
 const FileDispositionInfoEx: i32 = 21;
+const FileRenameInfoEx: i32 = 22;
+
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+const ERROR_DIR_NOT_EMPTY: u32 = 145;
 
 const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x1;
 const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x2;
@@ -340,6 +346,11 @@ fn get_path(h: HANDLE) -> io::Result<PathBuf> {
 const INTERVALS_PER_SEC: i128 = 10_000_000;
 const INTERVALS_TO_UNIX_EPOCH: i128 = 11_644_473_600 * INTERVALS_PER_SEC;
 
+/// A FILETIME count of a time given in ns since the Unix epoch (a virtual file's stat).
+fn intervals_from_unix_ns(ns: u64) -> u64 {
+    (ns / 100).saturating_add(INTERVALS_TO_UNIX_EPOCH as u64)
+}
+
 fn filetime_u64(ft: &FILETIME) -> u64 {
     (ft.dwLowDateTime as u64) | ((ft.dwHighDateTime as u64) << 32)
 }
@@ -365,13 +376,25 @@ fn intervals_from_system_time(t: SystemTime) -> io::Result<FILETIME> {
 
 pub struct File {
     handle: OwnedHandle,
-    /// a virtual file of a git run (Relax's VFS): its bytes and cursor; the handle is NUL's
-    mem: Option<Box<Mem>>,
+    /// A virtual file's stat (its bytes are a private copy in `handle`).
+    virtual_stat: Option<vfs::Stat>,
 }
 
-struct Mem {
-    data: Arc<Vec<u8>>,
-    pos: core::sync::atomic::AtomicU64,
+fn virtual_file() -> io::Result<File> {
+    let dir = crate::env::temp_dir();
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    opts.set_custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    opts.set_attributes(FILE_ATTRIBUTE_TEMPORARY);
+    loop {
+        let mut random = [0u8; 16];
+        crate::sys::os::fill_random(&mut random);
+        let path = dir.join(alloc::format!("relax-vfs-{:032x}", u128::from_ne_bytes(random)));
+        match opts.open_native(&maybe_verbatim(&path)?) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => return result,
+        }
+    }
 }
 
 use super::vfs;
@@ -457,20 +480,33 @@ impl OpenOptions {
             if self.write || self.append || self.truncate || self.create || self.create_new {
                 // the run's edits folder, if it has one (else read-only)
                 let how = if self.truncate || (self.create_new && matches!(k, vfs::Kind::Missing)) || (!self.append && matches!(k, vfs::Kind::Missing)) { vfs::Edit::Replace } else { vfs::Edit::Keep };
-                let disk = vfs::edit_target(&abs, how).unwrap_or_else(|| Err(vfs::read_only()))?;
+                let disk = vfs::edit_target(&*abs, how).unwrap_or_else(|| Err(vfs::read_only()))?;
                 return self.open_native(&maybe_verbatim(&disk)?);
             }
+            vfs::note(&abs, b'f');
             return match k {
-                vfs::Kind::File(_) => {
-                    let data = vfs::read(&abs)?;
-                    let null: Vec<u16> = "NUL".encode_utf16().chain(core::iter::once(0)).collect();
-                    let mut f = OpenOptions::new().read(true).open_native(&null)?;
-                    f.mem = Some(Box::new(Mem { data: Arc::new(data), pos: core::sync::atomic::AtomicU64::new(0) }));
-                    Ok(f)
+                vfs::Kind::File(stat) => {
+                    // a file the run wrote (its edits folder's copy, a folder mount's file) opens on
+                    // the disk, so its reader sees later writes, as it would natively. A file only
+                    // the repository's store holds reads from a copy: the run's own first write to
+                    // it makes the edits folder's copy, which a reader opened before does not see
+                    // (an overlay's copy-up). A held landing's file reads as every read of it does.
+                    if let Some(Ok(disk)) = vfs::edit_target(&*abs, vfs::Edit::Read) {
+                        return self.open_native(&maybe_verbatim(&disk)?);
+                    }
+                    let data = vfs::read(&*abs)?;
+                    let mut file = virtual_file()?;
+                    file.write_all(&data)?;
+                    file.seek(SeekFrom::Start(0))?;
+                    file.virtual_stat = Some(vfs::Stat { len: data.len() as u64, mtime_ns: stat.mtime_ns });
+                    Ok(file)
                 }
                 vfs::Kind::Dir => Err(os_error(ERROR_ACCESS_DENIED)),
                 vfs::Kind::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
             };
+        }
+        if self.read {
+            vfs::note(path.as_ref(), b'f');
         }
         let path = maybe_verbatim(path.as_ref())?;
         self.open_native(&path)
@@ -480,44 +516,32 @@ impl OpenOptions {
         if let Some(mode) = self.access_mode {
             return Ok(mode);
         }
+        // rustc 1.100's order: the creation flags' checks come first, an explicit access mode skips them
         match (self.read, self.write, self.append) {
+            (_, false, false) if self.truncate || self.create || self.create_new => Err(needs_write()),
+            (_, _, true) if self.truncate && !self.create_new => {
+                Err(io::Error::from_string(io::ErrorKind::InvalidInput, String::from("append and truncate cannot both be enabled")))
+            }
             (true, false, false) => Ok(GENERIC_READ),
             (false, true, false) => Ok(GENERIC_WRITE),
             (true, true, false) => Ok(GENERIC_READ | GENERIC_WRITE),
             (false, _, true) => Ok(FILE_GENERIC_WRITE & !FILE_WRITE_DATA),
             (true, _, true) => Ok(GENERIC_READ | (FILE_GENERIC_WRITE & !FILE_WRITE_DATA)),
             (false, false, false) => {
-                if self.create || self.create_new || self.truncate {
-                    Err(needs_write())
-                } else {
-                    Err(io::Error::from_string(io::ErrorKind::InvalidInput, String::from("must specify at least one of read, write, or append access")))
-                }
+                Err(io::Error::from_string(io::ErrorKind::InvalidInput, String::from("must specify at least one of read, write, or append access")))
             }
         }
     }
 
-    fn get_creation_mode(&self) -> io::Result<u32> {
-        match (self.write, self.append) {
-            (true, false) => {}
-            (false, false) => {
-                if self.truncate || self.create || self.create_new {
-                    return Err(needs_write());
-                }
-            }
-            (_, true) => {
-                if self.truncate && !self.create_new {
-                    return Err(needs_write());
-                }
-            }
-        }
-        Ok(match (self.create, self.truncate, self.create_new) {
+    fn get_creation_mode(&self) -> u32 {
+        match (self.create, self.truncate, self.create_new) {
             (false, false, false) => OPEN_EXISTING,
             (true, false, false) => OPEN_ALWAYS,
             (false, true, false) => TRUNCATE_EXISTING,
             // CREATE_ALWAYS replaces attributes / streams: OPEN_ALWAYS + manual truncation (#115745)
             (true, true, false) => OPEN_ALWAYS,
             (_, _, true) => CREATE_NEW,
-        })
+        }
     }
 
     fn get_flags_and_attributes(&self) -> u32 {
@@ -526,13 +550,13 @@ impl OpenOptions {
 
     /// `path` is NUL-terminated.
     fn open_native(&self, path: &[u16]) -> io::Result<File> {
-        let creation = self.get_creation_mode()?;
         let access = self.get_access_mode()?;
+        let creation = self.get_creation_mode();
         let h = unsafe { CreateFileW(path.as_ptr(), access, self.share_mode, core::ptr::null(), creation, self.get_flags_and_attributes(), core::ptr::null_mut()) };
         if h == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        let file = File { handle: unsafe { OwnedHandle::from_raw_handle(h as RawHandle) }, mem: None };
+        let file = File { handle: unsafe { OwnedHandle::from_raw_handle(h as RawHandle) }, virtual_stat: None };
         if self.truncate && creation == OPEN_ALWAYS && last_error() == ERROR_ALREADY_EXISTS {
             // FileAllocationInfo first, FileEndOfFileInfo for filesystems without it (WINE)
             let alloc_info = FILE_ALLOCATION_INFO { AllocationSize: 0 };
@@ -605,12 +629,15 @@ impl File {
         self.sync_all()
     }
     pub fn set_len(&self, size: u64) -> io::Result<()> {
+        if self.virtual_stat.is_some() {
+            return Err(vfs::read_only());
+        }
         let info = FILE_END_OF_FILE_INFO { EndOfFile: size as i64 };
         set_info(self.raw(), FileEndOfFileInfo, &info)
     }
     pub fn metadata(&self) -> io::Result<Metadata> {
-        if let Some(m) = &self.mem {
-            return Ok(Metadata::virtual_entry(&vfs::Kind::File(m.data.len() as u64)));
+        if let Some(stat) = self.virtual_stat {
+            return Ok(Metadata::virtual_entry(&vfs::Kind::File(stat)));
         }
         unsafe {
             let mut info: BY_HANDLE_FILE_INFORMATION = core::mem::zeroed();
@@ -643,8 +670,7 @@ impl File {
         Ok(info)
     }
     pub fn try_clone(&self) -> io::Result<File> {
-        let mem = self.mem.as_ref().map(|m| Box::new(Mem { data: m.data.clone(), pos: core::sync::atomic::AtomicU64::new(m.pos.load(core::sync::atomic::Ordering::Relaxed)) }));
-        Ok(File { handle: self.handle.try_clone()?, mem })
+        Ok(File { handle: self.handle.try_clone()?, virtual_stat: self.virtual_stat })
     }
     pub fn set_permissions(&self, perm: Permissions) -> io::Result<()> {
         let info = FILE_BASIC_INFO { CreationTime: 0, LastAccessTime: 0, LastWriteTime: 0, ChangeTime: 0, FileAttributes: perm.attrs };
@@ -762,14 +788,6 @@ impl File {
     }
 
     fn read_raw(&self, buf: &mut [u8], offset: Option<u64>) -> io::Result<usize> {
-        if let Some(m) = &self.mem {
-            // a positional read moves the cursor too, as ReadFile with an OVERLAPPED offset does
-            let at = offset.unwrap_or_else(|| m.pos.load(core::sync::atomic::Ordering::Relaxed)) as usize;
-            let n = if at >= m.data.len() { 0 } else { buf.len().min(m.data.len() - at) };
-            buf[..n].copy_from_slice(&m.data[at..at + n]);
-            m.pos.store((at + n) as u64, core::sync::atomic::Ordering::Relaxed);
-            return Ok(n);
-        }
         let len = if buf.len() > u32::MAX as usize { u32::MAX } else { buf.len() as u32 };
         let mut read: DWORD = 0;
         let mut overlapped = zeroed_overlapped();
@@ -792,7 +810,7 @@ impl File {
         Ok(read as usize)
     }
     fn write_raw(&self, buf: &[u8], offset: Option<u64>) -> io::Result<usize> {
-        if self.mem.is_some() {
+        if self.virtual_stat.is_some() {
             return Err(vfs::read_only());
         }
         let len = if buf.len() > u32::MAX as usize { u32::MAX } else { buf.len() as u32 };
@@ -820,19 +838,6 @@ impl File {
         self.write_raw(buf, Some(offset))
     }
     fn seek_raw(&self, pos: SeekFrom) -> io::Result<u64> {
-        if let Some(m) = &self.mem {
-            let cur = m.pos.load(core::sync::atomic::Ordering::Relaxed) as i64;
-            let to = match pos {
-                SeekFrom::Start(o) => o as i64,
-                SeekFrom::End(o) => m.data.len() as i64 + o,
-                SeekFrom::Current(o) => cur + o,
-            };
-            if to < 0 {
-                return Err(os_error(ERROR_NEGATIVE_SEEK));
-            }
-            m.pos.store(to as u64, core::sync::atomic::Ordering::Relaxed);
-            return Ok(to as u64);
-        }
         let (whence, off) = match pos {
             SeekFrom::Start(o) => (FILE_BEGIN, o as i64),
             SeekFrom::End(o) => (FILE_END, o),
@@ -844,10 +849,6 @@ impl File {
     }
     /// Buffer sized from the file length for read_to_end (as real std does).
     fn size_hint(&self) -> Option<usize> {
-        if let Some(m) = &self.mem {
-            let pos = m.pos.load(core::sync::atomic::Ordering::Relaxed) as usize;
-            return Some(m.data.len().saturating_sub(pos));
-        }
         let mut size: i64 = 0;
         if unsafe { GetFileSizeEx(self.raw(), &mut size) } == 0 {
             return None;
@@ -944,7 +945,7 @@ impl AsHandle for File {
 }
 impl FromRawHandle for File {
     unsafe fn from_raw_handle(handle: RawHandle) -> File {
-        File { handle: OwnedHandle::from_raw_handle(handle), mem: None }
+        File { handle: OwnedHandle::from_raw_handle(handle), virtual_stat: None }
     }
 }
 impl IntoRawHandle for File {
@@ -959,7 +960,7 @@ impl From<File> for OwnedHandle {
 }
 impl From<OwnedHandle> for File {
     fn from(handle: OwnedHandle) -> File {
-        File { handle, mem: None }
+        File { handle, virtual_stat: None }
     }
 }
 
@@ -995,6 +996,16 @@ fn handle_is_console(h: HANDLE) -> bool {
 impl crate::io::IsTerminal for File {
     fn is_terminal(&self) -> bool {
         handle_is_console(self.raw())
+    }
+}
+impl crate::io::IsTerminal for BorrowedHandle<'_> {
+    fn is_terminal(&self) -> bool {
+        handle_is_console(self.as_raw_handle())
+    }
+}
+impl crate::io::IsTerminal for OwnedHandle {
+    fn is_terminal(&self) -> bool {
+        handle_is_console(self.as_raw_handle())
     }
 }
 
@@ -1079,17 +1090,17 @@ impl Metadata {
         self.file_index
     }
 
-    /// A virtual entry of a git run (Relax's VFS): a read-only file of its size, or a folder.
+    /// A virtual entry of a git run (Relax's VFS): a read-only file of its size and time, or a folder.
     fn virtual_entry(k: &vfs::Kind) -> Metadata {
-        let (attributes, file_size) = match k {
-            vfs::Kind::File(n) => (FILE_ATTRIBUTE_READONLY, *n),
-            _ => (FILE_ATTRIBUTE_DIRECTORY, 0),
+        let (attributes, file_size, last_write_time) = match k {
+            vfs::Kind::File(s) => (FILE_ATTRIBUTE_READONLY, s.len, intervals_from_unix_ns(s.mtime_ns)),
+            _ => (FILE_ATTRIBUTE_DIRECTORY, 0, 0),
         };
         Metadata {
             attributes,
             creation_time: 0,
             last_access_time: 0,
-            last_write_time: 0,
+            last_write_time,
             change_time: None,
             file_size,
             reparse_tag: 0,
@@ -1362,8 +1373,15 @@ impl DirBuilder {
         self.recursive = recursive;
         self
     }
+    /// In a virtual folder: in the edits folder, as fs_unix.rs's.
     pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         let path = path.as_ref();
+        if let Some(Ok(disk)) = vfs::edit_target(path, vfs::Edit::Dir) {
+            return DirBuilder { recursive: true }.create_on_disk(&disk);
+        }
+        self.create_on_disk(path)
+    }
+    fn create_on_disk(&self, path: &Path) -> io::Result<()> {
         if self.recursive {
             self.create_dir_all(path)
         } else {
@@ -1416,6 +1434,10 @@ impl Default for DirBuilder {
 // ---- free functions
 
 pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
+    if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
+        vfs::note(&abs, b'f');
+        return vfs::read(&*abs);
+    }
     let mut file = File::open(path.as_ref())?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -1423,6 +1445,10 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
 }
 
 pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
+    if let Some((abs, vfs::Kind::File(_))) = vfs::kind(path.as_ref()) {
+        vfs::note(&abs, b'f');
+        return String::from_utf8(vfs::read(&*abs)?).map_err(|_| io::Error::INVALID_UTF8);
+    }
     let mut file = File::open(path.as_ref())?;
     let mut s = String::new();
     file.read_to_string(&mut s)?;
@@ -1470,12 +1496,14 @@ fn stat_native(path: &[u16], reparse_flag: u32) -> io::Result<Metadata> {
 }
 
 pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
-    if let Some((_, k)) = vfs::kind(path.as_ref()) {
+    if let Some((abs, k)) = vfs::kind(path.as_ref()) {
+        vfs::note(&abs, b'p');
         return match k {
             vfs::Kind::Missing => Err(io::Error::from(io::ErrorKind::NotFound)),
             k => Ok(Metadata::virtual_entry(&k)),
         };
     }
+    vfs::note(path.as_ref(), b'p');
     let p = maybe_verbatim(path.as_ref())?;
     match stat_native(&p, 0) {
         Err(e) => {
@@ -1497,14 +1525,17 @@ pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
     if vfs::kind(path.as_ref()).is_some() {
         return metadata(path);
     }
+    vfs::note(path.as_ref(), b'p');
     let p = maybe_verbatim(path.as_ref())?;
     stat_native(&p, FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
 pub fn exists<P: AsRef<Path>>(path: P) -> io::Result<bool> {
-    if let Some((_, k)) = vfs::kind(path.as_ref()) {
+    if let Some((abs, k)) = vfs::kind(path.as_ref()) {
+        vfs::note(&abs, b'p');
         return Ok(!matches!(k, vfs::Kind::Missing));
     }
+    vfs::note(path.as_ref(), b'p');
     let p = maybe_verbatim(path.as_ref())?;
     match open_for_meta(&p, 0) {
         Ok(_) => Ok(true),
@@ -1555,8 +1586,9 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
     unlink_native(&p)
 }
 
-/// MoveFileExW(MOVEFILE_REPLACE_EXISTING). Real std additionally retries an ACCESS_DENIED rename
-/// of a readonly file through SetFileInformationByHandle(FileRenameInfoEx); not done here.
+/// real std's sys/fs/windows.rs rename(): MoveFileExW(MOVEFILE_REPLACE_EXISTING), and an
+/// ACCESS_DENIED one again through SetFileInformationByHandle(FileRenameInfoEx) with POSIX
+/// semantics: over a target that is read-only or open elsewhere (the old file stays readable there).
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
     // within a virtual folder: between the edited files on disk
     let from = match vfs::edit_target(from.as_ref(), vfs::Edit::Existing) {
@@ -1569,7 +1601,31 @@ pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> 
     };
     let a = maybe_verbatim(&from)?;
     let b = maybe_verbatim(&to)?;
-    cvt(unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_REPLACE_EXISTING) })?;
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
+        return Ok(());
+    }
+    let err = last_error();
+    if err != ERROR_ACCESS_DENIED {
+        return Err(os_error(err));
+    }
+    let mut opts = OpenOptions::new();
+    opts.set_access_mode(DELETE);
+    opts.set_custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    let Ok(f) = opts.open_native(&a) else { return Err(os_error(err)) };
+    // FILE_RENAME_INFO on x64: Flags at 0, RootDirectory at 8, FileNameLength (bytes, no NUL) at
+    // 16, FileName (with its NUL) at 20
+    let size = 20 + b.len() * 2;
+    let mut info: Vec<u64> = Vec::new();
+    info.resize((size + 7) / 8, 0);
+    unsafe {
+        let p = info.as_mut_ptr() as *mut u8;
+        (p as *mut u32).write(FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS);
+        (p.add(16) as *mut u32).write(((b.len() - 1) * 2) as u32);
+        core::ptr::copy_nonoverlapping(b.as_ptr() as *const u8, p.add(20), b.len() * 2);
+    }
+    if unsafe { SetFileInformationByHandle(f.raw(), FileRenameInfoEx, info.as_ptr() as *const c_void, size as DWORD) } == 0 {
+        return Err(os_error(if last_error() == ERROR_DIR_NOT_EMPTY { ERROR_DIR_NOT_EMPTY } else { err }));
+    }
     Ok(())
 }
 
@@ -1597,22 +1653,22 @@ pub fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<u64> {
     Ok(size as u64)
 }
 
+/// In a virtual folder: in the edits folder ([`DirBuilder::create`]).
 pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    // in a virtual folder: in the edits folder (without one, the disk as before)
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
     DirBuilder::new().create(path.as_ref())
 }
 
 pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    if let Some(Ok(disk)) = vfs::edit_target(path.as_ref(), vfs::Edit::Dir) {
-        return DirBuilder::new().recursive(true).create(&disk);
-    }
     DirBuilder::new().recursive(true).create(path.as_ref())
 }
 
 pub fn remove_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
+    // in a virtual folder: a folder the run made there (in its edits folder), as fs_unix.rs
+    if let Some(disk) = vfs::edit_target(path.as_ref(), vfs::Edit::Existing) {
+        let p = maybe_verbatim(&disk?)?;
+        cvt(unsafe { RemoveDirectoryW(p.as_ptr()) })?;
+        return Ok(());
+    }
     let p = maybe_verbatim(path.as_ref())?;
     cvt(unsafe { RemoveDirectoryW(p.as_ptr()) })?;
     Ok(())
@@ -1673,24 +1729,25 @@ fn remove_dir_all_recursive(path: &Path) -> io::Result<()> {
 pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let p = path.as_ref();
     if let Some((abs, k)) = vfs::kind(p) {
+        vfs::note(&abs, b'd');
         return match k {
             vfs::Kind::Dir => {
                 let mut virt = Vec::new();
-                for (name, is_dir) in vfs::list(&abs)? {
+                for (name, is_dir) in vfs::list(&*abs)? {
                     let name_s = String::from_utf8_lossy(&name).into_owned();
-                    let file_size = if is_dir {
-                        0
+                    let (file_size, last_write_time) = if is_dir {
+                        (0, 0)
                     } else {
                         match vfs::kind(&abs.join(&name_s)) {
-                            Some((_, vfs::Kind::File(n))) => n,
-                            _ => 0,
+                            Some((_, vfs::Kind::File(s))) => (s.len, intervals_from_unix_ns(s.mtime_ns)),
+                            _ => (0, 0),
                         }
                     };
                     virt.push(FindData {
                         attributes: if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_READONLY },
                         creation_time: 0,
                         last_access_time: 0,
-                        last_write_time: 0,
+                        last_write_time,
                         file_size,
                         reserved0: 0,
                         name: name_s.encode_utf16().collect(),
@@ -1708,6 +1765,7 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     if p.as_os_str().is_empty() {
         return Err(os_error(ERROR_PATH_NOT_FOUND));
     }
+    vfs::note(p, b'd');
     let root = p.to_path_buf();
     let star = p.join("*");
     let w = maybe_verbatim(&star)?;
@@ -1794,6 +1852,24 @@ pub fn set_permissions<P: AsRef<Path>>(path: P, perm: Permissions) -> io::Result
     let p = maybe_verbatim(path.as_ref())?;
     cvt(unsafe { SetFileAttributesW(p.as_ptr(), perm.attrs) })?;
     Ok(())
+}
+
+fn set_path_times(path: &Path, times: FileTimes, extra_flags: u32) -> io::Result<()> {
+    let p = maybe_verbatim(path)?;
+    let mut opts = OpenOptions::new();
+    opts.set_access_mode(FILE_WRITE_ATTRIBUTES);
+    opts.set_custom_flags(FILE_FLAG_BACKUP_SEMANTICS | extra_flags);
+    opts.open_native(&p)?.set_times(times)
+}
+
+/// rustc 1.99.0 (fs_set_times): Sets a file's timestamps, following symbolic links.
+pub fn set_times<P: AsRef<Path>>(path: P, times: FileTimes) -> io::Result<()> {
+    set_path_times(path.as_ref(), times, 0)
+}
+
+/// rustc 1.99.0 (fs_set_times): Sets a file's timestamps without following the final symbolic link.
+pub fn set_times_nofollow<P: AsRef<Path>>(path: P, times: FileTimes) -> io::Result<()> {
+    set_path_times(path.as_ref(), times, FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
 /// CreateSymbolicLinkW for std::os::windows::fs::symlink_file / symlink_dir: unprivileged

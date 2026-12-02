@@ -9,7 +9,7 @@
 //! The primary app of `makepad run` follows the same path as children of a window manager.
 //! Privilege is granted by the host (`--privileged`); JIT code cannot claim it.
 
-use makepad_hal::{domain_state, domain_stop, with_caps, with_launch, Caps, DomainHost, DomainLaunch, Hal};
+use makepad_hal::{domain_state, with_caps, with_launch, Caps, DomainHost, DomainLaunch, Hal};
 use relax_compiler::domain::{self, AppSpec, Around, DomainState};
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,9 +37,19 @@ impl Host {
         // The registry exists before returning to HAL, so stop can cancel the loader even
         // before it is scheduled. Never join the compiling thread ahead of cancellation.
         if let Err(e) = std::thread::Builder::new().name(format!("domain-load-{domain}")).spawn(move || {
-            if let Err(e) = domain::start_prepared_in_run(spec, domain) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| domain::start_prepared_in_run(spec, domain)));
+            let result = result.unwrap_or_else(|panic| {
+                let reason = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "domain loader panicked".into());
+                domain::loading_failed(domain, &reason);
+                Err(vec![reason])
+            });
+            if let Err(e) = result {
+                if relax_compiler::run::app_domain() == Some(domain) {
+                    relax_compiler::hot_failure::restart_failed(&e.join(" | "));
+                    relax_compiler::hot_failure::pump();
+                }
                 if !matches!(domain::state(domain), Some(DomainState::Stopped)) {
-                    eprintln!("makepad-run domain: {}: {}", launch.app, e.join(" | "));
+                    eprintln!("relax domain: {}: {}", launch.app, e.join(" | "));
                 }
             }
         }) {
@@ -55,72 +65,37 @@ impl DomainHost for Host {
         self.launch(launch)
     }
 
-    fn stop(&self, domain: u32, mode: u32) {
+    fn stop(&self, domain: u32, _mode: u32) {
         domain::begin_stop(domain);
         relax_compiler::reload::domain_stopping(domain);
         relax_compiler::inspect::stop_domain(domain);
         relax_compiler::inspect::events::release_domain(domain);
-        let how = if mode == domain_stop::KILL { domain::Stop::Kill } else { domain::Stop::Quit };
-        if let Err(e) = domain::stop(domain, how) { eprintln!("makepad-run domain: {domain}: {e}"); }
-        // A stop that timed out (`Leaked`: its threads still alive) waits once more, 5 s
-        // (`MAKEPAD_RUN_RELAUNCH_GRACE_MS`), for threads that end late. The HAL makes a relaunched
-        // domain's session again only after this returns: a late thread of the old run must never
-        // find the new run's session under its id (it took that session's events as its own and
-        // never ended).
-        if matches!(domain::state(domain), Some(DomainState::Leaked { .. })) {
-            let grace = std::env::var("MAKEPAD_RUN_RELAUNCH_GRACE_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(5000);
-            domain::wait_thread_done(domain, Duration::from_millis(grace));
-        }
+        if let Err(e) = domain::retire(domain) { eprintln!("relax domain: {domain}: {e}"); }
         report_stop(domain);
     }
 
-    // The HAL stopped the old run (`stop(QUIT)` returned, including its wait for late threads)
-    // and freed its session: start again. Threads that ended late hand the domain over and the
-    // app relaunches in place. A run that still owns its domain, or a start that fails, never
-    // leaves the app dead: the process starts again (same command line, the app's state carried
-    // over), or, where it cannot (a window manager's child, no exec), the domain ends crashed
-    // with the reason.
+    fn can_reuse_domain(&self, domain: u32) -> bool {
+        if domain::still_owned(domain).is_none() {
+            return true;
+        }
+        domain::report_retained(domain);
+        false
+    }
+
+    /// A window manager's relaunch of one of its child apps (the HAL joined the old run or gave
+    /// the child a fresh id). `makepad run`'s own app never relaunches: its restarts start the
+    /// process again (relax_compiler::reload).
     fn relaunch(&self, launch: DomainLaunch) -> Result<(), String> {
         let id = launch.domain;
-        if let Some(held) = domain::still_owned(id) {
-            return self.relaunch_failed(id, format!("domain {id} still owns its previous run ({held})"));
-        }
-        crate::hal_run::restarting(id);
-        match self.launch(launch) {
-            Ok(()) => Ok(()),
-            Err(e) => self.relaunch_failed(id, e),
-        }
+        self.launch(launch).inspect_err(|e| eprintln!("relax domain: {id}: relaunch failed: {e}"))
     }
 }
 
-impl Host {
-    fn relaunch_failed(&self, id: u32, why: String) -> Result<(), String> {
-        // the run window shows what follows (its relaunch began; the stop is over)
-        crate::hal_run::restarting(id);
-        if relax_compiler::run::app_domain() == Some(id) {
-            eprintln!("makepad-run domain: {id}: the relaunch in place failed: {why}; restarting the process instead (same command line, the app's state carried over)");
-            match relax_compiler::reload::restart_process(&why) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    let message = format!("relaunch failed: {why}; the process restart failed too: {e}; restart the app");
-                    eprintln!("makepad-run domain: {id}: {message}");
-                    crate::hal_run::observe(id, &DomainState::Crashed(message.clone()));
-                    return Err(message);
-                }
-            }
-        }
-        let message = format!("relaunch failed: {why}; start the app again");
-        eprintln!("makepad-run domain: {id}: {message}");
-        crate::hal_run::observe(id, &DomainState::Crashed(message.clone()));
-        Err(message)
-    }
-}
-
-/// `MAKEPAD_RUN_DOMAIN_REPORT=1`: each domain's start is measured on stderr: the process's memory
+/// `RELAX_DOMAIN_REPORT=1`: each domain's start is measured on stderr: the process's memory
 /// (RSS/PSS kB) when the start began, at the domain's first frame and 5 s later, and the time
 /// from the start to the first frame.
 fn report_start(id: domain::DomainId) {
-    if std::env::var_os("MAKEPAD_RUN_DOMAIN_REPORT").is_none() {
+    if std::env::var_os("RELAX_DOMAIN_REPORT").is_none() {
         return;
     }
     let before = domain::process_memory_kb();
@@ -131,7 +106,7 @@ fn report_start(id: domain::DomainId) {
         let settled = domain::process_memory_kb();
         let package = domain::info(id).map(|i| i.package).unwrap_or_default();
         eprintln!(
-            "makepad-run domain-report: id={id} pkg={package} first_frame_ms={} rss_kb={}/{}/{} pss_kb={}/{}/{}",
+            "relax domain-report: id={id} pkg={package} first_frame_ms={} rss_kb={}/{}/{} pss_kb={}/{}/{}",
             first.map_or("none".to_string(), |ms| format!("{ms:.0}")),
             before.0,
             at.0,
@@ -144,7 +119,7 @@ fn report_start(id: domain::DomainId) {
     });
 }
 
-/// `MAKEPAD_RUN_DOMAIN_REPORT=1`: the HAL ledger at that moment on stderr: the session's GPU bytes by
+/// `RELAX_DOMAIN_REPORT=1`: the HAL ledger at that moment on stderr: the session's GPU bytes by
 /// kind (count) and the device's own total, so the phone's GPU memory can be read from logcat.
 fn report_gpu(id: domain::DomainId) {
     let hal = Hal::global();
@@ -158,25 +133,25 @@ fn report_gpu(id: domain::DomainId) {
     );
 }
 
-/// `MAKEPAD_RUN_DOMAIN_REPORT=1`: what a stop left of the domain on stderr: its state, threads, arena and
+/// `RELAX_DOMAIN_REPORT=1`: what a stop left of the domain on stderr: its state, threads, arena and
 /// static-block bytes still held, the bytes teardown has freed in all so far, and the process memory.
 fn report_stop(id: domain::DomainId) {
-    if std::env::var_os("MAKEPAD_RUN_DOMAIN_REPORT").is_none() {
+    if std::env::var_os("RELAX_DOMAIN_REPORT").is_none() {
         return;
     }
     let Some(i) = domain::info(id) else { return };
     let (rss, pss) = domain::process_memory_kb();
     eprintln!(
-        "makepad-run domain-stop: id={id} pkg={} state={:?} threads={} arena_in_use={} arena_committed={} static_committed={} freed_by_teardown={} rss_kb={rss} pss_kb={pss}",
+        "relax domain-stop: id={id} pkg={} state={:?} threads={} arena_in_use={} arena_committed={} static_committed={} freed_by_teardown={} rss_kb={rss} pss_kb={pss}",
         i.package, i.state, i.threads, i.arena_in_use, i.arena_committed, i.static_committed, domain::freed_by_teardown()
     );
-    eprintln!("makepad-run domain-stop-heaps: id={id} {}", domain::process_breakdown());
+    eprintln!("relax domain-stop-heaps: id={id} {}", domain::process_breakdown());
     // the process's memory once the stop's own work and the next frames have settled
     let _ = std::thread::Builder::new().name(format!("domain-report-{id}")).spawn(move || {
         std::thread::sleep(Duration::from_secs(8));
         let (rss, pss) = domain::process_memory_kb();
-        eprintln!("makepad-run domain-after-stop: id={id} 8s later rss_kb={rss} pss_kb={pss}");
-        eprintln!("makepad-run domain-after-stop-heaps: id={id} {}", domain::process_breakdown());
+        eprintln!("relax domain-after-stop: id={id} 8s later rss_kb={rss} pss_kb={pss}");
+        eprintln!("relax domain-after-stop-heaps: id={id} {}", domain::process_breakdown());
     });
 }
 
@@ -184,7 +159,7 @@ fn report_stop(id: domain::DomainId) {
 fn observe(id: domain::DomainId, state: &DomainState) {
     let _kept = relax_compiler::zone_alloc::kept();
     crate::hal_run::observe(id, state);
-    if std::env::var_os("MAKEPAD_RUN_DOMAIN_REPORT").is_some() {
+    if std::env::var_os("RELAX_DOMAIN_REPORT").is_some() {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() % 1_000_000);
         eprintln!("domain-step: id={id} t={t} ms state={}", match state { DomainState::Compiling(p) => format!("compiling:{p}"), DomainState::Running => "running".into(), other => format!("{other:?}") });
     }
@@ -214,9 +189,6 @@ fn observe(id: domain::DomainId, state: &DomainState) {
         }
         // the HAL freed the session before it asked to stop
         DomainState::Stopped => {}
-        DomainState::Leaked { threads } => {
-            hal.report_domain(id, domain_state::CRASHED, 0, 0.0, &format!("shutdown timed out: {threads} threads still alive; domain memory retained"));
-        }
     }
 }
 
@@ -236,6 +208,9 @@ pub fn register() {
     Hal::global().set_domain_host(Arc::new(Host::default()));
     // a callback an app registers (audio entry, fence notify, main-thread work) runs in that
     // app's domain on whatever thread the HAL calls it: its statics, its heap
+    relax_api::set_app_call(relax_compiler::jit::app_call);
+    // an app's event loop waits in the HAL's pump
+    domain::set_run_end_wake(|| Hal::global().wake());
     makepad_hal::call_scope::set_call_scope(makepad_hal::call_scope::CallScope {
         capture: domain::foreign_scope,
         enter: |scope| domain::foreign_enter(scope).into_words(),

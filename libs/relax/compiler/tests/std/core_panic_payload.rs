@@ -17,11 +17,17 @@ fn describe(p: &Box<dyn Any + Send>) -> String {
     }
 }
 
-#[derive(Debug)]
 struct Custom(u8);
 
 #[test]
+#[allow(deprecated)]
 fn a01_catch_unwind_payloads() {
+    use core::panic::{PanicInfo, PanicMessage};
+    let payload: for<'a> fn(&'a PanicInfo<'static>) -> &'a (dyn Any + Send) = PanicInfo::<'static>::payload;
+    let as_str: fn(&PanicMessage<'static>) -> Option<&'static str> = PanicMessage::<'static>::as_str;
+    let message: for<'a> fn(&'a PanicInfo<'static>) -> PanicMessage<'a> = PanicInfo::<'static>::message;
+    std::hint::black_box((payload, as_str, message));
+    println!("| PanicInfo payload and message, PanicMessage as_str signatures");
     panic::set_hook(Box::new(|_| {}));
     let r = panic::catch_unwind(|| panic!("literal"));
     println!("| literal: {}", describe(&r.unwrap_err()));
@@ -32,7 +38,7 @@ fn a01_catch_unwind_payloads() {
     println!("| panic_any u32: {}", describe(&r.unwrap_err()));
     let r = panic::catch_unwind(|| panic::panic_any(Custom(3)));
     let p = r.unwrap_err();
-    println!("| panic_any custom: {} {:?}", describe(&p), p.downcast_ref::<Custom>());
+    println!("| panic_any custom: {} {:?}", describe(&p), p.downcast_ref::<Custom>().map(|c| c.0));
     let r = panic::catch_unwind(|| panic::resume_unwind(Box::new(String::from("resumed"))));
     println!("| resume_unwind: {}", describe(&r.unwrap_err()));
     let r = panic::catch_unwind(|| {

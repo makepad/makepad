@@ -40,7 +40,7 @@ fn impl_intersection_has_impossible_obligation(infcx: &InferCtxt<'_>, prog: &Pro
     for e in &errors { if matches!(e,fulfill::NextSolverError::TrueError(_)) { return None; } }
     let pending=ocx.engine.pending_obligations();
     let mut ocx=fulfill::ObligationCtxt::new(infcx,prog);
-    for obligation in pending { ocx.engine.register_predicate_obligation(infcx,obligation); }
+    for obligation in pending { ocx.engine.register_predicate_obligation(infcx,prog,obligation); }
     let mut overflowing=Vec::new();
     for error in errors.into_iter().chain(ocx.engine.evaluate_obligations_error_on_ambiguity(infcx,prog)) {
         match error {
@@ -63,9 +63,11 @@ pub fn overlapping_impls(tcx: &Tcx, prog: &Program, a: DefId, b: DefId, krate: u
         let br=tcx.impl_trait_ref(prog,b,&tcx.generic_indices_of(prog,b).identity_args(&tcx.tys));
         if !reject.args_may_unify(&ar.args,&br.args) { return None; }
     } else if !reject.types_may_unify(tcx.impl_self[&a],tcx.impl_self[&b]) { return None; }
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let mut infcx=InferCtxt::for_item(tcx,prog,TypingMode::Coherence,b);
     infcx.coherence_crate=Some(krate);
     infcx.skip_leak_check=skip_leak_check;
+    infcx.rerun_overflow_at_twice_the_limit=false;
     let a=fresh_impl_header(&infcx,prog,a,is_trait);
     let b=fresh_impl_header(&infcx,prog,b,is_trait);
     let mut goals=equate_impl_headers(&infcx,prog,&a,&b)?;
@@ -108,6 +110,17 @@ mod tests {
             if let Some(code)=code { assert!(errors.iter().any(|e|e.contains(code)),"{label}: {errors:?}"); }
             else { assert!(errors.is_empty(),"{label}: {errors:?}"); }
         }
+    }
+    #[test]
+    fn an_incoherent_traits_impls_skip_their_item_checks() {
+        // rustc check_item_type checks an impl's items against its trait only for a coherent trait:
+        // the conflicting impl is E0119 alone (no E0046 for its missing `f`), while a coherent
+        // trait's impl still reports its missing `g`
+        let (p,t,errors)=check("trait Tr { fn f(&self); } impl<T> Tr for T { fn f(&self) {} } impl Tr for u8 {} trait Ok2 { fn g(&self); } impl Ok2 for u8 {}","incoherent_items");
+        assert!(errors.iter().any(|e|e.contains("E0119")),"{errors:?}");
+        let items:Vec<String>=p.impls.iter().flat_map(|im|t.check_def_signature(&p,im.def)).collect();
+        assert!(!items.iter().any(|e|e.contains("`f`")),"the conflicting impl's items were checked: {items:?}");
+        assert!(items.iter().any(|e|e.contains("E0046")&&e.contains("`g`")),"the coherent trait's impl: {items:?}");
     }
     #[test]
     fn round34_inherent_overlap_and_duplicate_items() {

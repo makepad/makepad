@@ -49,7 +49,23 @@ pub fn origin_at(origins: &[TokenOrigin], pos: u32) -> Option<SourceSpan> {
 
 pub fn line_starts(src: &[u8]) -> Vec<u32> {
     let mut starts = vec![0];
-    starts.extend(src.iter().enumerate().filter_map(|(i, c)| (*c == b'\n').then_some(i as u32 + 1)));
+    // eight bytes at a time: a check builds these for every file whose positions it asks about
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let words = src.chunks_exact(8);
+    let tail = words.remainder();
+    let mut at = 0u32;
+    for w in words {
+        let x = u64::from_le_bytes(w.try_into().unwrap()) ^ 0x0a0a_0a0a_0a0a_0a0a;
+        // the high bit of each byte of `x` that is zero, and of no other (no borrow or carry
+        // crosses a byte: the sum of two 7-bit values stays below 256)
+        let mut found = !(((x & LOW) + LOW) | x | LOW);
+        while found != 0 {
+            starts.push(at + found.trailing_zeros() / 8 + 1);
+            found &= found - 1;
+        }
+        at += 8;
+    }
+    starts.extend(tail.iter().enumerate().filter_map(|(i, c)| (*c == b'\n').then_some(at + i as u32 + 1)));
     starts
 }
 
@@ -60,13 +76,24 @@ pub fn line_col(src: &[u8], starts: &[u32], pos: u32) -> (usize, usize) {
     (line + 1, (pos - starts[line]) as usize + 1)
 }
 
-/// Authored source bytes: shared heap bytes, or a view of a mapped image that outlives the load.
+/// Authored source bytes: shared heap bytes, a prefix of a shared buffer (e.g. `ParsedFile::src`),
+/// or a view of a mapped image that outlives the load.
 #[derive(Clone)]
-pub enum SourceBytes { Shared(Arc<[u8]>), Mapped(&'static [u8]) }
+pub enum SourceBytes {
+    Shared(Arc<[u8]>),
+    SharedPrefix(Arc<Vec<u8>>, usize),
+    Mapped(&'static [u8]),
+}
 
 impl std::ops::Deref for SourceBytes {
     type Target = [u8];
-    fn deref(&self) -> &[u8] { match self { Self::Shared(src) => src, Self::Mapped(src) => src } }
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Shared(src) => src,
+            Self::SharedPrefix(src, len) => &src[..(*len).min(src.len())],
+            Self::Mapped(src) => src,
+        }
+    }
 }
 
 impl From<Arc<[u8]>> for SourceBytes {
@@ -136,6 +163,7 @@ impl Entry {
 }
 
 struct Registry {
+    /// by `key`: one identity per file however its path is spelled
     paths: crate::fxhash::HashMap<String, u32>,
     entries: Vec<Arc<Entry>>,
     /// Image-local source IDs can be sparse; preserve them without allocating their gaps.
@@ -146,6 +174,14 @@ impl Default for Registry {
     fn default() -> Self {
         Self { paths: Default::default(), entries: Vec::new(), imported: Default::default(), first: 1 }
     }
+}
+
+/// A path's key in the registry: the VFS's one spelling (separators, the drive letter's case,
+/// `..`), as an include! names its file (builtins::include_path). A watcher's or a module's own
+/// spelling of the same file on Windows (`C:\..\app/src\lib.rs`) is the same source, so an edit's
+/// overlay is the snapshot an include of it reads, not a second one beside the load's.
+fn key(path: &str) -> String {
+    crate::vfs::normalize_path(path)
 }
 
 /// Shared by Program and parsing workers. Snapshots are immutable for the entire load, with one
@@ -192,16 +228,17 @@ impl SourceRegistry {
     /// Reserve a stable, 1-based ID, including for sources whose module is not loaded yet.
     /// Reading the snapshot is deferred until `get`, or supplied explicitly by `register`.
     pub fn source_id(&self, path: &str) -> u32 {
+        let k = key(path);
         let mut r = self.identities.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = r.paths.get(path) { return *id; }
+        if let Some(id) = r.paths.get(&k) { return *id; }
         let id = u32::try_from(r.entries.len()).ok().and_then(|n| r.first.checked_add(n)).expect("source ID overflow");
         r.entries.push(Entry::new(path, None));
-        r.paths.insert(path.into(), id);
+        r.paths.insert(k, id);
         id
     }
 
     pub fn find(&self, path: &str) -> Option<u32> {
-        self.identities.lock().unwrap_or_else(|e| e.into_inner()).paths.get(path).copied()
+        self.identities.lock().unwrap_or_else(|e| e.into_inner()).paths.get(&key(path)).copied()
     }
 
     fn entry(&self, id: u32) -> Result<Arc<Entry>, String> {
@@ -215,10 +252,11 @@ impl SourceRegistry {
     /// (its bytes are not compared: the image is certified), or if `id` is free in the
     /// image-local range and is taken now.
     pub fn adopt_mapped(&self, id: u32, path: &str, src: &'static [u8]) -> bool {
+        let k = key(path);
         let mut r = self.identities.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&have) = r.paths.get(path) { return have == id; }
+        if let Some(&have) = r.paths.get(&k) { return have == id; }
         if id == 0 || id >= r.first || r.imported.contains_key(&id) { return false; }
-        r.paths.insert(path.into(), id);
+        r.paths.insert(k, id);
         r.imported.insert(id, Entry::new(path, Some(SourceBytes::Mapped(src))));
         true
     }
@@ -228,9 +266,10 @@ impl SourceRegistry {
     pub fn from_mapped(snapshots: impl IntoIterator<Item = (u32, String, &'static [u8])>) -> Option<Self> {
         let mut r = Registry::default();
         for (id, path, src) in snapshots {
-            if id == 0 || r.imported.contains_key(&id) || r.paths.contains_key(&path) { return None; }
+            let k = key(&path);
+            if id == 0 || r.imported.contains_key(&id) || r.paths.contains_key(&k) { return None; }
             r.first = r.first.max(id.checked_add(1)?);
-            r.paths.insert(path.clone(), id);
+            r.paths.insert(k, id);
             r.imported.insert(id, Entry::new(&path, Some(SourceBytes::Mapped(src))));
         }
         Some(Self { identities: Arc::new(Mutex::new(r)), overrides: Default::default() })
@@ -277,27 +316,43 @@ impl SourceRegistry {
         Ok(source)
     }
 
-    /// The one switch from owned to mapped authored bytes: `path`'s file image is now mapped
+    /// Register a snapshot from any `SourceBytes` variant without forcing a copy.
+    pub fn register_bytes(&self, path: &str, bytes: SourceBytes) -> Result<u32, String> {
+        let id = self.source_id(path);
+        let entry = self.entry(id)?;
+        let mut st = entry.state();
+        let saved = st.snapshot.get_or_insert_with(|| bytes.clone());
+        if **saved != *bytes {
+            return Err(format!("source snapshot changed during load: {path}"));
+        }
+        Ok(id)
+    }
+
+    /// The one switch from owned to mapped/shared authored bytes: `path`'s file image is now mapped
     /// and its authored source is `src`. The registry entry (and its cached SourceFile) drops
     /// the owned bytes after they are shown identical; otherwise it stays owned and is counted.
     /// Holders of an earlier `Arc<SourceFile>` keep that file's bytes only while they hold it.
-    /// Returns true when the entry's authored bytes are now (or already were) the mapped `src`:
+    /// Returns true when the entry's authored bytes are now (or already were) backed by `src`:
     /// only then may the caller release the file's read snapshot.
     pub fn map_authored(&self, path: &str, src: &'static [u8]) -> bool {
+        self.map_authored_bytes(path, SourceBytes::Mapped(src))
+    }
+
+    pub fn map_authored_bytes(&self, path: &str, replacement: SourceBytes) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(id) = self.find(path) else { MAPPED_SOURCE_NOT_FOUND.fetch_add(1, Relaxed); return false };
         let Ok(entry) = self.entry(id) else { MAPPED_SOURCE_NOT_FOUND.fetch_add(1, Relaxed); return false };
         let mut st = entry.state();
         match &st.snapshot {
-            Some(SourceBytes::Shared(owned)) if **owned == *src => {
-                st.snapshot = Some(SourceBytes::Mapped(src));
+            Some(SourceBytes::Shared(owned)) if **owned == *replacement => {
+                st.snapshot = Some(replacement);
                 st.source = None;
                 MAPPED_SOURCES.fetch_add(1, Relaxed);
                 true
             }
             Some(SourceBytes::Shared(_)) => {
                 MAPPED_SOURCE_MISMATCH.fetch_add(1, Relaxed);
-                if std::env::var_os("MAKEPAD_RUN_LAZY_VERIFY").is_some() { panic!("mapped source differs from the registry's bytes: {path}"); }
+                if std::env::var_os("RELAX_LAZY_VERIFY").is_some() { panic!("mapped source differs from the registry's bytes: {path}"); }
                 false
             }
             Some(_) => true,
@@ -331,6 +386,8 @@ impl SourceLocation<'_> {
     pub fn diagnostic(&self, phase: &'static str, msg: String) -> crate::diag::Diagnostic {
         let (l, c) = self.source.line_col(self.span.lo);
         let (el, ec) = self.source.line_col(self.span.hi);
+        // (an error rustc words without a code is marked so in its line, not in its message)
+        let msg = match msg.strip_prefix(crate::diagnostics::UNCODED_PREFIX) { Some(m) => m.to_string(), None => msg };
         let mut d = crate::diag::Diagnostic::new(phase, self.source.path(), l as u32, c as u32, msg);
         d.end_line = el as u32;
         d.end_col = ec as u32;
@@ -366,5 +423,50 @@ mod tests {
         assert_eq!(source.hash(), crate::crate_image::file_hash(&source.path, &source.src));
         assert_ne!(edit.get(id).unwrap().hash(), source.hash());
         assert_eq!(std::mem::size_of::<TokenOrigin>(), 20);
+        // one identity per file however a Windows path spells it (separators mixed, the drive
+        // letter's case): a save's overlay under the watcher's spelling is the snapshot an
+        // include! of the VFS's spelling reads, not the load's old one
+        let inc = sources.source_id("C:\\fake\\app/src\\inc.rs");
+        assert_eq!(sources.source_id("c:/fake/app/src/inc.rs"), inc, "the same file under the VFS's spelling");
+        assert_eq!(sources.find("c:\\fake\\app\\src\\inc.rs"), Some(inc));
+        sources.register("c:/fake/app/src/inc.rs", Arc::from(&b"old"[..])).unwrap();
+        let saved = sources.overlay("C:\\fake\\app/src\\inc.rs", Arc::from(&b"new"[..]));
+        assert_eq!(saved.register("c:/fake/app/src/inc.rs", Arc::from(&b"new"[..])), Ok(inc), "an include of the saved file reads the save");
+        assert!(sources.register("c:/fake/app/src/inc.rs", Arc::from(&b"new"[..])).is_err(), "the load's own snapshot stays as it was");
+    }
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&MAPPED_SOURCE_MISMATCH, std::sync::atomic::AtomicU64::new(0));
+    reset(&MAPPED_SOURCES, std::sync::atomic::AtomicU64::new(0));
+    reset(&MAPPED_SOURCE_NOT_FOUND, std::sync::atomic::AtomicU64::new(0));
+    reset(&MAPPED_SOURCE_NO_SNAPSHOT, std::sync::atomic::AtomicU64::new(0));
+}
+
+#[cfg(test)]
+mod line_tests {
+    /// The word-at-a-time scan finds the newlines a byte-at-a-time one finds, at every alignment,
+    /// beside bytes one bit from a newline and bytes with the high bit set.
+    #[test]
+    fn line_starts_match_a_byte_scan() {
+        let bytes = [b'\n', 0x0b, 0x08, 0x02, 0x1a, 0x2a, 0x8a, 0x00, 0xff, 0x80, b'a'];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for len in 0..200usize {
+            for newlines in [1, 3, 11] {
+                let src: Vec<u8> = (0..len).map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    // the first `newlines` of the table, newline first: sparse to dense
+                    if seed % 11 < newlines { b'\n' } else { bytes[(seed >> 32) as usize % bytes.len()] }
+                }).collect();
+                let mut want = vec![0u32];
+                want.extend(src.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i as u32 + 1));
+                assert_eq!(super::line_starts(&src), want, "{src:?}");
+            }
+        }
+        assert_eq!(super::line_starts(&[b'\n'; 17]), (0..=17).collect::<Vec<u32>>());
     }
 }

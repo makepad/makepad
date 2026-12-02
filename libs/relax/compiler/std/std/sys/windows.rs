@@ -136,6 +136,8 @@ extern "system" {
     pub fn CreateThread(attrs: *mut c_void, stack: usize, start: extern "system" fn(*mut c_void) -> DWORD, arg: *mut c_void, flags: DWORD, id: *mut DWORD) -> HANDLE;
     pub fn WaitForSingleObject(h: HANDLE, ms: DWORD) -> DWORD;
     pub fn SetThreadDescription(t: HANDLE, desc: *const u16) -> i32;
+    pub fn GetThreadDescription(t: HANDLE, desc: *mut *mut u16) -> i32;
+    pub fn LocalFree(p: *mut c_void) -> *mut c_void;
     pub fn FlsAlloc(callback: extern "system" fn(*mut c_void)) -> DWORD;
     pub fn FlsFree(index: DWORD) -> BOOL;
     pub fn FlsGetValue(index: DWORD) -> *mut c_void;
@@ -317,6 +319,30 @@ pub fn set_thread_name(name: *const c_char) {
     }
 }
 
+/// The calling thread's description (UTF-8, cut to fit) into `buf`: its length (0: none).
+pub fn thread_os_name(buf: &mut [u8; 64]) -> usize {
+    let mut p: *mut u16 = core::ptr::null_mut();
+    let mut n = 0;
+    unsafe {
+        if GetThreadDescription(GetCurrentThread(), &mut p) < 0 || p.is_null() {
+            return 0;
+        }
+        let mut k = 0;
+        while *p.add(k) != 0 {
+            k += 1;
+        }
+        for c in core::char::decode_utf16(core::slice::from_raw_parts(p, k).iter().copied()) {
+            let c = c.unwrap_or(core::char::REPLACEMENT_CHARACTER);
+            if n + c.len_utf8() > buf.len() {
+                break;
+            }
+            n += c.encode_utf8(&mut buf[n..]).len();
+        }
+        LocalFree(p as *mut c_void);
+    }
+    n
+}
+
 /// The program's argv (UTF-8, as the runtime records it at boot).
 pub fn args() -> (usize, *const *const c_char) {
     super::rt::args()
@@ -443,47 +469,28 @@ pub mod portable {
     unsafe impl Send for NativeThread {}
     unsafe impl Sync for NativeThread {}
 
-    struct StartArg {
-        f: fn(*mut u8),
-        arg: *mut u8,
-        /// the starting thread's domain static block (relax domain.rs): the new thread runs in it
-        domain: u64,
-        token: u64,
+    impl NativeThread {
+        pub fn raw(&self) -> usize {
+            self.0 as usize
+        }
+        /// The handle, no longer closed by this value.
+        pub fn into_raw(self) -> usize {
+            let t = core::mem::ManuallyDrop::new(self);
+            t.0 as usize
+        }
     }
 
     extern "C" {
-        fn __relax_on_program_stack(f: extern "C" fn(*mut u8), arg: *mut u8);
-        fn __relax_domain_base() -> u64;
-        fn __relax_domain_enter(base: u64, token: u64);
-        fn __relax_domain_reserve(base: u64) -> u64;
-        fn __relax_domain_failed(base: u64, token: u64);
+        fn __relax_thread_spawn(out: *mut *mut c_void, stack_size: usize, f: fn(*mut u8), arg: *mut u8) -> i32;
     }
 
-    extern "system" fn windows_thread_start(p: *mut c_void) -> DWORD {
-        // first, before anything that may name a static
-        unsafe { __relax_domain_enter((*(p as *const StartArg)).domain, (*(p as *const StartArg)).token) };
-        // the thread's body runs on a program stack (relax_base::stack::on_program_stack)
-        unsafe { __relax_on_program_stack(start_body, p as *mut u8) };
-        0
-    }
-
-    extern "C" fn start_body(p: *mut u8) {
-        let a = unsafe { alloc::boxed::Box::from_raw(p as *mut StartArg) };
-        (a.f)(a.arg);
-    }
-
-    /// CreateThread with `stack_size` reserved (STACK_SIZE_PARAM_IS_A_RESERVATION, as real std).
+    /// Starts a thread running `f(arg)` with `stack_size` bytes reserved; Err(os error). (The
+    /// runtime starts it: its native code runs around the thread's JIT code.)
     pub fn spawn_thread(stack_size: usize, f: fn(*mut u8), arg: *mut u8) -> Result<NativeThread, i32> {
-        const STACK_SIZE_PARAM_IS_A_RESERVATION: DWORD = 0x0001_0000;
-        let domain = unsafe { __relax_domain_base() };
-        let token = unsafe { __relax_domain_reserve(domain) };
-        let start = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(StartArg { f, arg, domain, token })) as *mut c_void;
-        let h = unsafe { CreateThread(core::ptr::null_mut(), stack_size, windows_thread_start, start, STACK_SIZE_PARAM_IS_A_RESERVATION, core::ptr::null_mut()) };
-        if h.is_null() {
-            let e = errno();
-            drop(unsafe { alloc::boxed::Box::from_raw(start as *mut StartArg) });
-            unsafe { __relax_domain_failed(domain, token); }
-            return Err(e);
+        let mut h: *mut c_void = core::ptr::null_mut();
+        let r = unsafe { __relax_thread_spawn(&mut h as *mut *mut c_void, stack_size, f, arg) };
+        if r != 0 {
+            return Err(r);
         }
         Ok(NativeThread(h))
     }
@@ -515,7 +522,8 @@ pub mod portable {
     pub fn key_get(key: Key) -> *mut c_void { unsafe { __relax_key_get(key) } }
     pub fn key_set(key: Key, value: *const c_void) { unsafe { __relax_key_set(key, value); } }
 
-    fn std_handle(fd: i32) -> HANDLE {
+    /// GetStdHandle for fd 0, 1 or 2 (null when no console is attached).
+    pub fn std_handle(fd: i32) -> HANDLE {
         let which = match fd {
             0 => STD_INPUT_HANDLE,
             1 => STD_OUTPUT_HANDLE,

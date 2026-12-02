@@ -19,10 +19,17 @@ name = "relax"
 path = "src/bin/relax.rs"
 
 [dependencies]
+makepad-loader-switch = { path = "../../../libs/loader_switch" }
+relax-base = { workspace = true }
 relax-compiler = { workspace = true }
+# `makepad inspect`: the commands a run's endpoint answers and the client
+relax-inspect = { workspace = true }
+# a provided crate's read of the program's environment (relax-api env), pointed at the program's
+relax-api = { workspace = true }
+relax-native-macros = { workspace = true }
 makepad-remote = { workspace = true }
 # fetching sources (`run <git url>`): Relax's git client (relax's `git` module) on the
 # system's HTTP stack
-relax-light-http = { workspace = true }
 makepad-network = { path = "../../../platform/network" }
-makepad-devhub = { path = "../../../libs/devhub" }
+makepad-core-util = { path = "../../../libs/core_util" }
+makepad-filesystem-watcher = { path = "../../../libs/filesystem_watcher" }

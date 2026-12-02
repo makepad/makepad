@@ -25,7 +25,7 @@
 //!   passed as `&mut self` escapes like any slot); a C body with aggregate parameters rebuilt in
 //!   its frame makes none.
 //!
-//! MAKEPAD_RUN_OPT=-tailcall: every call stays a call. MAKEPAD_RUN_TAIL_TRACE=<fn name suffix>: why
+//! RELAX_OPT=-tailcall: every call stays a call. RELAX_TAIL_TRACE=<fn name suffix>: why
 //! a matching fn's calls in tail position stay calls.
 
 use crate::cabi::{self, ArgPlan, PLoc, RetPlan};
@@ -59,10 +59,9 @@ impl Arch {
 /// Per block: the index of its call made as a jump (what follows it -- moves of the results, the
 /// jumps to the Ret, the Ret -- is not emitted). Empty when the function has none.
 pub fn sibling_calls(options: &relax_session::Options, f: &Func, reach: &[bool], arch: Arch) -> Vec<Option<usize>> {
-    // a checked program's constants run as native code whose recursion ends in a stack overflow
-    // the checker reports (rustc: the interpreter's frame limit); a sibling call would make an
-    // endless recursion an endless loop (loop heads count fuel, calls do not)
-    if f.naked || options.const_fuel || crate::stats::opt_off(options, "-tailcall") {
+    // a constant's evaluation (Func::keep_frames) ends an endless recursion in a stack overflow
+    // (rustc: the interpreter's frame limit); a sibling call would turn it into an endless loop
+    if f.naked || f.keep_frames || crate::stats::opt_off(options, "-tailcall") {
         return Vec::new();
     }
     let mut cands = Vec::new();
@@ -73,7 +72,7 @@ pub fn sibling_calls(options: &relax_session::Options, f: &Func, reach: &[bool],
         // the block's last call, followed by moves only
         let Some(k) = b.insts.iter().rposition(|i| !matches!(i, Inst::Mov(..))) else { continue };
         let Inst::Call(c, _, rets) = &b.insts[k] else { continue };
-        if !matches!(c, Callee::Asm(_) | Callee::Host(_) | Callee::CHost(..)) && returns_results(f, bi, k + 1, rets) {
+        if !matches!(c, Callee::Part(_) | Callee::Asm(_) | Callee::Host(_) | Callee::CHost(..)) && returns_results(f, bi, k + 1, rets) {
             cands.push((bi, k));
         }
     }
@@ -106,6 +105,7 @@ pub fn sibling_calls(options: &relax_session::Options, f: &Func, reach: &[bool],
             }
         }
         if callee_ok(f, arch, c, args, rets) {
+            assert!(!matches!(c, Callee::Part(_)), "a private part call must keep the host frame");
             out[bi] = Some(k);
             any = true;
         } else if trace {
@@ -146,10 +146,10 @@ pub fn returns_results(f: &Func, mut b: usize, mut at: usize, rets: &[VReg]) -> 
     false
 }
 
-/// MAKEPAD_RUN_TAIL_TRACE=<fn name suffix>: why a matching fn's calls in tail position stay calls.
+/// RELAX_TAIL_TRACE=<fn name suffix>: why a matching fn's calls in tail position stay calls.
 fn trace_on(name: &str) -> bool {
     static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    relax_session::phase::env_once(&P, "MAKEPAD_RUN_TAIL_TRACE").is_some_and(|p| name.ends_with(p))
+    relax_session::phase::env_once(&P, "RELAX_TAIL_TRACE").is_some_and(|p| name.ends_with(p))
 }
 
 /// The caller's own convention allows its frame to be replaced: Relax's, or a C body in a
@@ -329,7 +329,7 @@ pub fn tail_shaped(f: &Func, reach: &[bool]) -> Vec<usize> {
         }
         let Some(k) = b.insts.iter().rposition(|i| !matches!(i, Inst::Mov(..))) else { continue };
         let Inst::Call(c, _, rets) = &b.insts[k] else { continue };
-        if matches!(c, Callee::Asm(_) | Callee::Host(_) | Callee::CHost(..)) {
+        if matches!(c, Callee::Part(_) | Callee::Asm(_) | Callee::Host(_) | Callee::CHost(..)) {
             continue;
         }
         let shaped = match b.term {
@@ -341,4 +341,24 @@ pub fn tail_shaped(f: &Func, reach: &[bool]) -> Vec<usize> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tail_shaped_part_call_keeps_its_record_frame() {
+        let mut f = Func::new("host".into(), 0);
+        let slot = f.slot(16, 16);
+        let (record, result) = (f.vreg(Cls::I), f.vreg(Cls::I));
+        f.rets.push(Cls::I);
+        f.block();
+        f.blocks[0].insts = vec![Inst::SlotAddr(record, slot), Inst::Call(Callee::Part(Some(2)), vec![record], vec![result])];
+        f.blocks[0].term = Term::Ret(vec![result]);
+        assert!(returns_results(&f, 0, 2, &[result]));
+        for arch in [Arch::X64, Arch::Arm64] {
+            assert!(sibling_calls(&relax_session::Options::default(), &f, &[true], arch).is_empty());
+        }
+    }
 }

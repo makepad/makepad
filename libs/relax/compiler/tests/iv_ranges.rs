@@ -77,3 +77,24 @@ fn iv_ranges() {
     }
     println!("| {:016x}", h);
 }
+
+#[inline(never)]
+fn signed_parts(x: i32) -> (i32, i32) {
+    (x / 8, x % 1024)
+}
+
+#[test]
+fn signed_power_of_two_edges() {
+    for x in (-1000..1000).chain([i32::MIN, -1, 0, i32::MAX]) {
+        let (div, rem) = signed_parts(x);
+        assert_eq!(div, x / std::hint::black_box(8));
+        assert_eq!(rem, x % std::hint::black_box(1024));
+    }
+    for x in [0i64, 1, (1i64 << 44) - 1, 1i64 << 44, i64::MAX] {
+        let x = std::hint::black_box(x) & i64::MAX;
+        assert_eq!(x % (1i64 << 44), x % std::hint::black_box(1i64 << 44));
+    }
+    for x in 0..std::hint::black_box(2051) {
+        assert_eq!((x / 8, x % 1024), signed_parts(std::hint::black_box(x)));
+    }
+}

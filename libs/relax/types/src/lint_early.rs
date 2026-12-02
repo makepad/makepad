@@ -9,6 +9,7 @@
 //! walker (`W`) serves both; it keeps the attributes of the enclosing statements, arms, fields
 //! and parameters so lint levels follow rustc's lint level builder.
 
+use crate::ast::{GenericArgKind, GenericArgsKind};
 use crate::ast::*;
 use crate::lint::{self, Lint};
 use crate::parser::{ExpnKind, ParsedFile};
@@ -43,34 +44,48 @@ pub const SINGLE_USE_LIFETIMES: Lint = lint::lint("single_use_lifetimes");
 pub const UNUSED_VISIBILITIES: Lint = lint::lint("unused_visibilities");
 
 /// Item-level passes over the definitions of the checked crates marked in `own`.
-pub fn check_items(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub(crate) fn check_items(prog: &Program, tcx: &Tcx, own: &[bool], defs: &[DefId]) {
     if !lint::enabled() { return; }
-    for i in 0..prog.defs.len() {
-        let def = prog.defs[i];
-        if !own.get(def.krate as usize).copied().unwrap_or(false) { continue; }
-        if lint::generated(prog, DefId(i as u32)) {
-            // (rustc's wfcheck lints a derive's impl too: its lifetime parameters carry the spans of the
-            // type's own, outside the expansion)
-            if def.kind == DefKind::Impl && lint::derived(prog, DefId(i as u32)) { redundant_lifetimes(prog, tcx, DefId(i as u32)); }
-            continue;
+    // the definitions on the pool (each one's lints are its own), the crates' module and token
+    // passes beside them
+    let items = || { lint::par_each(defs, |&d| check_item(prog, tcx, d)); };
+    let modules = || {
+        for (k, o) in own.iter().enumerate() {
+            if *o { special_module_name(prog, k as u32); }
         }
-        attr_lints(prog, DefId(i as u32));
-        check_def_item(prog, tcx, DefId(i as u32));
-        if matches!(def.kind, DefKind::Fn | DefKind::ForeignFn | DefKind::Impl | DefKind::Trait | DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::TypeAlias | DefKind::Const | DefKind::Static) { lifetime_lints(prog, DefId(i as u32)); }
-        if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn | DefKind::Struct | DefKind::Union
-            | DefKind::Enum | DefKind::TypeAlias | DefKind::AssocTy | DefKind::ForeignTy | DefKind::Trait | DefKind::Impl
-            | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic) { continue; }
-        let d = DefId(i as u32);
-        let mut w = W::new(prog, def.file, d);
-        w.names = Some(names(prog, tcx, d));
-        w.item(def.item, def.kind);
-        item_lints(prog, d);
+        check_module_items(prog, own);
+    };
+    let tokens = || token_lints(prog, own);
+    let passes: [(&'static str, &(dyn Fn() + Sync)); 3] = [("items", &items), ("modules", &modules), ("token_lints", &tokens)];
+    let mut pt = crate::lint_dead::PartTimes::new("lint_early::check_items");
+    for t in lint::par_each(&passes, |(name, pass)| {
+        let mut pt = crate::lint_dead::PartTimes::new("lint_early::check_items");
+        pass();
+        pt.mark(name);
+        pt
+    }) { pt.add(t); }
+    pt.report(own.iter().filter(|&&o| o).count());
+}
+
+/// check_items of one definition.
+fn check_item(prog: &Program, tcx: &Tcx, d: DefId) {
+    let def = *prog.def(d);
+    if lint::generated(prog, d) {
+        // (rustc's wfcheck lints a derive's impl too: its lifetime parameters carry the spans of the
+        // type's own, outside the expansion)
+        if def.kind == DefKind::Impl && lint::derived(prog, d) { redundant_lifetimes(prog, tcx, d); }
+        return;
     }
-    for (k, o) in own.iter().enumerate() {
-        if *o { special_module_name(prog, k as u32); }
-    }
-    check_module_items(prog, own);
-    token_lints(prog, own);
+    attr_lints(prog, d);
+    check_def_item(prog, tcx, d);
+    if matches!(def.kind, DefKind::Fn | DefKind::ForeignFn | DefKind::Impl | DefKind::Trait | DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::TypeAlias | DefKind::Const | DefKind::Static) { lifetime_lints(prog, d); }
+    if !matches!(def.kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn | DefKind::Struct | DefKind::Union
+        | DefKind::Enum | DefKind::TypeAlias | DefKind::AssocTy | DefKind::ForeignTy | DefKind::Trait | DefKind::Impl
+        | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic) { return; }
+    let mut w = W::new(prog, def.file, d);
+    w.names = Some(names(prog, tcx, d));
+    w.item(def.item, def.kind);
+    item_lints(prog, d);
 }
 
 /// Body-level passes over one typed body owner.
@@ -130,16 +145,6 @@ fn lifetime_lints(prog: &Program, d: DefId) {
     }
 }
 
-/// The name an attribute sets: `no_mangle` of `#[no_mangle]` and of `#[unsafe(no_mangle)]`.
-fn attr_name(prog: &Program, file: u32, a: &Attr) -> Vec<u8> {
-    let p = prog.src(file);
-    let (lo, hi) = (a.toks.lo as usize, a.toks.hi as usize);
-    if hi > lo + 2 && crate::cfg::tok_str(p, lo) == b"unsafe" && crate::cfg::tok_str(p, lo + 1) == b"(" {
-        return crate::cfg::tok_str(p, lo + 2).to_vec();
-    }
-    lint::attr_path(prog, file, a)
-}
-
 /// rustc `InvalidNoMangleItems` (late) and the `const _` visibility check of ast_validation.
 fn item_lints(prog: &Program, d: DefId) {
     let def = prog.def(d);
@@ -152,7 +157,7 @@ fn item_lints(prog: &Program, d: DefId) {
             // `check_item` of fns and `check_impl_item`; trait methods are not checked
             let parent = prog.def(def.parent);
             if def.kind == DefKind::AssocFn && parent.kind != DefKind::Impl { return; }
-            if !attrs.iter().any(|a| matches!(&attr_name(prog, def.file, a)[..], b"no_mangle" | b"export_name")) { return; }
+            if !attrs.iter().any(|a| matches!(&lint::attr_path(prog, def.file, a)[..], b"no_mangle" | b"export_name")) { return; }
             let ItemKind::Fn(sig, _, _) = item.kind else { return };
             let sig = *ast.fn_sig(sig);
             let mono = |g: Generics| ast.list(g.params).iter().any(|p| !matches!(p.kind, GenericParamKind::Lifetime(_)));
@@ -167,11 +172,11 @@ fn item_lints(prog: &Program, d: DefId) {
             }
         }
         DefKind::Const => {
-            if attrs.iter().any(|a| attr_name(prog, def.file, a) == b"no_mangle") && !lint::external(prog, def.file, item.lo) {
+            if attrs.iter().any(|a| lint::attr_path(prog, def.file, a) == b"no_mangle") && !lint::external(prog, def.file, item.lo) {
                 emit(prog, d, &NO_MANGLE_CONST_ITEMS, def.file, item.lo, "const items should never be `#[no_mangle]`");
             }
             // `pub const _: () = ..;`: the visibility has no effect
-            if pf.text(item.name) == "_" && !matches!(item.vis, Vis::Private)
+            if pf.text(item.name) == "_" && !item.vis().is_private()
                 && pf.hyg_ctxt(item.name.lo) == pf.hyg_ctxt(item.lo)
                 && !lint::external(prog, def.file, item.lo) {
                 emit(prog, d, &UNUSED_VISIBILITIES, def.file, item.lo, "visibility qualifiers have no effect on `const _` declarations");
@@ -227,7 +232,7 @@ fn attr_lints(prog: &Program, d: DefId) {
         if name == b"inline" {
             let Some(item) = item else { continue };
             let bodiless_trait_method = def.kind == DefKind::AssocFn && prog.def(def.parent).kind == DefKind::Trait
-                && matches!(item.kind, ItemKind::Fn(sig, None, _) if ast.fn_sig(sig).lazy_body.is_none());
+                && matches!(item.kind, ItemKind::Fn(sig, body, _) if body.is_none() && ast.fn_sig(sig).lazy_body.is_none());
             if bodiless_trait_method { emit("`#[inline]` attribute cannot be used on required trait methods"); }
             else if def.kind == DefKind::ForeignFn { emit("`#[inline]` attribute cannot be used on foreign functions"); }
         }
@@ -262,7 +267,7 @@ fn special_module_name(prog: &Program, krate: u32) {
     let ast = &pf.ast;
     for it in ast.root_items.iter() {
         let item = ast.item(*it);
-        let ItemKind::Mod(None) = item.kind else { continue };
+        let ItemKind::Mod(crate::ast::Opt::None) = item.kind else { continue };
         if lint::has_attr(prog, m.file, ast.list(item.attrs), "path") { continue; }
         let msg = match pf.text(item.name) {
             "lib" => "found module declaration for lib.rs",
@@ -285,21 +290,37 @@ fn token_lints(prog: &Program, own: &[bool]) {
         let krate = prog.file_crate.get(f).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         let edition = pf.edition;
-        let n = pf.toks.len();
+        // For sparse/compact mapped token tables, re-lex only this own file's authored prefix
+        // into a temporary Vec (dropped at loop end) so we never materialize the full token table.
+        let mut local_toks: Option<Vec<crate::lexer::Tok>> = None;
+        if pf.toks.is_sparse() && !pf.token_input {
+            let mut v = Vec::new();
+            if crate::lexer::lex(&pf.src[..pf.src_len as usize], edition, &mut v).is_ok() {
+                local_toks = Some(v);
+            }
+        }
+        let eof = crate::lexer::Tok { kind: T::Eof, lo: u32::MAX, hi: u32::MAX };
+        let get_tok = |i: usize| -> crate::lexer::Tok {
+            match &local_toks {
+                Some(v) => v.get(i).copied().unwrap_or(eof),
+                None => tk(pf, i),
+            }
+        };
+        let n = local_toks.as_ref().map_or_else(|| pf.toks.len(), Vec::len);
         // delimiters: whether each open one belongs to a macro definition or call
         let mut delims: Vec<bool> = Vec::new();
         let mut spans: Option<Vec<(u32, u32, DefId)>> = None;
         let mut root: Option<DefId> = None;
         let mut prev = T::Eof;
         for i in 0..n {
-            let t = tk(pf, i);
+            let t = get_tok(i);
             if t.lo >= pf.src_len { break; }
             let under_macro = delims.last().copied().unwrap_or(false);
             match t.kind {
                 T::OpenParen | T::OpenBracket | T::OpenBrace => {
                     // `name!(` and `macro_rules! name {`
-                    let is_call = prev == T::Not && i >= 2 && matches!(tk(pf, i - 2).kind, T::Ident | T::RawIdent | T::KwTry | T::KwAsync | T::KwAwait | T::KwDyn);
-                    let is_def = prev == T::Ident && i >= 3 && tk(pf, i - 2).kind == T::Not && pf.bytes(tk(pf, i - 3).lo, tk(pf, i - 3).hi) == b"macro_rules";
+                    let is_call = prev == T::Not && i >= 2 && matches!(get_tok(i - 2).kind, T::Ident | T::RawIdent | T::KwTry | T::KwAsync | T::KwAwait | T::KwDyn);
+                    let is_def = prev == T::Ident && i >= 3 && get_tok(i - 2).kind == T::Not && pf.bytes(get_tok(i - 3).lo, get_tok(i - 3).hi) == b"macro_rules";
                     delims.push(under_macro || is_call || is_def);
                 }
                 T::CloseParen | T::CloseBracket | T::CloseBrace => { delims.pop(); }
@@ -310,7 +331,7 @@ fn token_lints(prog: &Program, own: &[bool]) {
                     let kw = match name {
                         b"async" | b"await" | b"try" if edition < 2018 => Some((&KEYWORD_IDENTS_2018, "2018")),
                         // `dyn` as a keyword of a type is no identifier; inside macros it is left alone
-                        b"dyn" if edition < 2018 && !under_macro && !(t.kind == T::Ident && !matches!(prev, T::PathSep | T::Dot) && matches!(tk(pf, i + 1).kind, T::Ident | T::PathSep | T::KwFor | T::Question | T::Lifetime | T::OpenParen)) => Some((&KEYWORD_IDENTS_2018, "2018")),
+                        b"dyn" if edition < 2018 && !under_macro && !(t.kind == T::Ident && !matches!(prev, T::PathSep | T::Dot) && matches!(get_tok(i + 1).kind, T::Ident | T::PathSep | T::KwFor | T::Question | T::Lifetime | T::OpenParen)) => Some((&KEYWORD_IDENTS_2018, "2018")),
                         b"gen" if edition < 2024 => Some((&KEYWORD_IDENTS_2024, "2024")),
                         _ => None,
                     };
@@ -369,6 +390,7 @@ fn def_spans(prog: &Program, file: u32) -> Vec<(u32, u32, DefId)> {
         let named_mod = d.kind == DefKind::Mod && d.parent != crate::program::NO_DEF && prog.block_owner.get(&d.sub).is_none();
         if !(named_mod || matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn | DefKind::Struct | DefKind::Union | DefKind::Enum
             | DefKind::TypeAlias | DefKind::AssocTy | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::Static | DefKind::AssocConst | DefKind::ForeignStatic)) { continue; }
+        crate::lint::parse_owner(prog, file, d.item);
         let it = ast.item(d.item);
         out.push((it.lo, it.hi, DefId(i as u32)));
     }
@@ -568,7 +590,7 @@ impl<'a> W<'a> {
                 Some(at)
             }
             Pat::Lit(e) => Some(ast.expr(e).lo),
-            Pat::Range(a, b, _) => match (a, b) {
+            Pat::Range(a, b, _) => match (a.get(), b.get()) {
                 (Some(a), _) => Some(ast.expr(a).lo),
                 (None, Some(b)) => {
                     let mut at = ast.expr(b).lo;
@@ -580,7 +602,9 @@ impl<'a> W<'a> {
                 }
                 _ => None,
             },
-            Pat::Path(path) | Pat::TupleStruct(path, _) | Pat::Struct(path, _, _) => Some(path.lo),
+            Pat::Path(path) => Some(path.lo),
+            Pat::TupleStruct(r) => Some(ast.row(r).path.lo),
+            Pat::Struct(r) => Some(ast.row(r).path.lo),
             Pat::Mac(m) => Some(ast.row(m).path.lo),
             Pat::Tuple(ps) => ast.list(ps).first().and_then(|x| self.pat_start(*x)).map(|s| self.back_char(s, b'(')),
             Pat::Slice(ps) => ast.list(ps).first().and_then(|x| self.pat_start(*x)).map(|s| self.back_char(s, b'[')),
@@ -635,10 +659,10 @@ impl<'a> W<'a> {
         match *ast.ty(t) {
             Ty::Path(p) => Some(p.lo),
             Ty::Mac(m) => Some(ast.row(m).path.lo),
-            Ty::Ref(lt, m, x) => {
+            Ty::Ref(m, lt, x) => {
                 let mut at = self.ty_start(x)?;
                 if m { at = self.back_kw(at, "mut"); }
-                if let Some(l) = lt { at = l.lo; }
+                if let Some(l) = lt.get() { at = l.lo; }
                 Some(self.back_char(at, b'&'))
             }
             Ty::Ptr(m, x) => {
@@ -728,7 +752,7 @@ impl<'a> W<'a> {
     /// rustc `classify::expr_requires_semi_to_be_stmt`.
     fn requires_semi(&self, e: ExprId) -> bool {
         !matches!(self.kind(e), ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(..) | ExprKind::Unsafe(_)
-            | ExprKind::While(_) | ExprKind::Loop(..) | ExprKind::For(_) | ExprKind::ConstBlock(_))
+            | ExprKind::While(_) | ExprKind::Loop(..) | ExprKind::For(_) | ExprKind::ConstBlock(_) | ExprKind::TryBlock(_))
     }
 
     /// rustc `classify::expr_trailing_brace(e).is_some()`.
@@ -742,7 +766,7 @@ impl<'a> W<'a> {
                     None => return false,
                 },
                 ExprKind::Closure(r) => self.ast.row(r).body,
-                ExprKind::Block(..) | ExprKind::Unsafe(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_) | ExprKind::For(_)
+                ExprKind::Block(..) | ExprKind::Unsafe(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_) | ExprKind::TryBlock(_) | ExprKind::For(_)
                 | ExprKind::If(..) | ExprKind::Loop(..) | ExprKind::Match(..) | ExprKind::Struct(_) | ExprKind::While(_) => return true,
                 _ => return false,
             };
@@ -792,12 +816,12 @@ impl<'a> W<'a> {
                 ExprKind::Block(b, label) if label.is_none() => {
                     let blk = *self.ast.block(b);
                     let stmts = self.ast.stmts(b);
-                    if stmts.len() != 1 || !self.ast.list(blk.attrs).is_empty() { return; }
+                    if stmts.len() != 1 || blk.has_attrs() { return; }
                     let expr = match stmts[0] {
-                        Stmt::Expr(e, false) => e,
+                        Stmt::Expr(false, e) => e,
                         Stmt::Attrs(r) => {
                             let a = *self.ast.row(r);
-                            if a.semi { return; }
+                            if a.semi() { return; }
                             a.expr
                         }
                         _ => return,
@@ -846,13 +870,15 @@ impl<'a> W<'a> {
         let ast = self.ast;
         let at = self.pat_start(p).unwrap_or(fallback);
         match *ast.pat(p) {
-            Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.pat_parens(x, false, false, at); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
                 for &x in ast.list(ps) { self.pat_parens(x, false, false, at); }
             }
-            Pat::Struct(_, fs, _) => {
-                for f in ast.list(fs) { self.pat_parens(f.pat, false, false, at); }
+            Pat::Struct(r) => {
+                for f in ast.list(ast.row(r).fields()) { self.pat_parens(f.pat, false, false, at); }
             }
-            Pat::Ident { sub: Some(x), .. } | Pat::Box(x) => self.pat_parens(x, true, false, at),
+            Pat::Ident { sub, .. } if let Some(x) = sub.get() => self.pat_parens(x, true, false, at),
+            Pat::Box(x) => self.pat_parens(x, true, false, at),
             Pat::Ref(m, x) => self.pat_parens(x, true, !m, at),
             _ => {}
         }
@@ -995,12 +1021,12 @@ impl<'a> W<'a> {
             ExprKind::MethodCall(recv, row) => {
                 let m = *ast.row(row);
                 self.expr(recv);
-                self.generic_args(m.turbofish);
+                self.generic_args(ast.seg_args(m.seg));
                 self.exprs(m.args);
             }
             ExprKind::Block(b, label) => self.labeled(label, |w| w.block(b)),
             ExprKind::Loop(b, label) => self.labeled(label, |w| w.block(b)),
-            ExprKind::Unsafe(b) | ExprKind::ConstBlock(b) => self.block(b),
+            ExprKind::Unsafe(b) | ExprKind::ConstBlock(b) | ExprKind::TryBlock(b) => self.block(b),
             ExprKind::Async(_, b) => {
                 self.labels.push(LabelScope { name: Vec::new(), pos: 0, used: true, barrier: true });
                 self.block(b);
@@ -1021,14 +1047,14 @@ impl<'a> W<'a> {
                     self.enter(a.attrs);
                     self.pat_parens(a.pat, false, false, ex.lo);
                     self.pat(a.pat, ex.lo);
-                    if let Some(g) = a.guard { self.expr(g); }
+                    if let Some(g) = a.guard.get() { self.expr(g); }
                     self.expr(a.body);
                     self.leave(a.attrs);
                 }
             }
             ExprKind::While(r) => {
                 let w = *ast.row(r);
-                self.labeled(OptIdent::from(w.label), |s| {
+                self.labeled(w.label, |s| {
                     s.expr(w.cond);
                     s.block(w.body);
                 });
@@ -1037,7 +1063,7 @@ impl<'a> W<'a> {
                 let f = *ast.row(r);
                 self.expr(f.iter);
                 self.pat(f.pat, ex.lo);
-                self.labeled(OptIdent::from(f.label), |s| s.block(f.body));
+                self.labeled(f.label, |s| s.block(f.body));
             }
             ExprKind::Break(l, x) => {
                 self.use_label(l);
@@ -1068,10 +1094,10 @@ impl<'a> W<'a> {
                     self.enter(p.attrs);
                     self.pat_parens(p.pat, true, false, ex.lo);
                     self.pat(p.pat, ex.lo);
-                    if let Some(t) = p.ty { self.ty(t); }
+                    if let Some(t) = p.ty.get() { self.ty(t); }
                     self.leave(p.attrs);
                 }
-                if let Some(t) = c.ret { self.ty(t); }
+                if let Some(t) = c.ret.get() { self.ty(t); }
                 self.expr(c.body);
                 self.labels.pop();
             }
@@ -1079,10 +1105,10 @@ impl<'a> W<'a> {
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
                 self.path(&s.path);
-                for f in ast.list(s.fields) {
-                    self.enter(f.attrs);
+                for f in ast.list(s.fields()) {
+                    self.enter(f.attrs());
                     self.expr(f.expr);
-                    self.leave(f.attrs);
+                    self.leave(f.attrs());
                 }
                 if let Some(x) = s.base.get() { self.expr(x); }
             }
@@ -1095,8 +1121,8 @@ impl<'a> W<'a> {
                 if m.args == NO_MAC_ARGS { return; }
                 let args = *ast.mac_arg(m.args);
                 self.exprs(args.exprs);
-                if let Some(p) = args.pat { self.pat(p, ex.lo); }
-                if let Some(g) = args.guard { self.expr(g); }
+                if let Some(p) = args.pat.get() { self.pat(p, ex.lo); }
+                if let Some(g) = args.guard.get() { self.expr(g); }
             }
         }
     }
@@ -1134,11 +1160,12 @@ impl<'a> W<'a> {
 
     fn block(&mut self, b: BlockId) {
         let ast = self.ast;
+        let attrs = ast.block_attrs(b);
         let blk = *ast.block(b);
-        self.enter(blk.attrs);
+        self.enter(attrs);
         self.redundant_semicolons(b, &blk);
         for s in ast.stmts(b) { self.stmt(s, &blk); }
-        self.leave(blk.attrs);
+        self.leave(attrs);
     }
 
     fn stmt(&mut self, s: &Stmt, blk: &Block) {
@@ -1146,10 +1173,10 @@ impl<'a> W<'a> {
         match *s {
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                self.enter(l.attrs);
+                self.enter(l.attrs());
                 // UnusedParens::check_stmt
                 self.pat_parens(l.pat, true, false, blk.lo);
-                if let Some(init) = l.init {
+                if let Some(init) = l.init.get() {
                     let els = l.else_.is_some();
                     let skip = els && match self.kind(init) {
                         ExprKind::Paren(inner) => self.pf.hyg_ctxt(ast.expr(init).lo) != self.pf.hyg_ctxt(ast.expr(inner).lo),
@@ -1158,12 +1185,12 @@ impl<'a> W<'a> {
                     if !skip { self.delims(true, init, if els { Ctx::AssignedValueLetElse } else { Ctx::AssignedValue }, false); }
                 }
                 self.pat(l.pat, blk.lo);
-                if let Some(t) = l.ty { self.ty(t); }
-                if let Some(x) = l.init { self.expr(x); }
-                if let Some(e) = l.else_ { self.block(e); }
-                self.leave(l.attrs);
+                if let Some(t) = l.ty.get() { self.ty(t); }
+                if let Some(x) = l.init.get() { self.expr(x); }
+                if let Some(e) = l.else_.get() { self.block(e); }
+                self.leave(l.attrs());
             }
-            Stmt::Expr(e, semi) => {
+            Stmt::Expr(semi, e) => {
                 // the lint attributes of an expression statement survive cfg stripping
                 let attrs = ast.stmt_attrs(e);
                 self.enter(attrs);
@@ -1183,10 +1210,10 @@ impl<'a> W<'a> {
             }
             Stmt::Attrs(r) => {
                 let a = *ast.row(r);
-                self.enter(a.attrs);
-                if !a.semi { self.both(a.expr, Ctx::BlockRetValue, false); }
+                self.enter(a.attrs());
+                if !a.semi() { self.both(a.expr, Ctx::BlockRetValue, false); }
                 self.expr(a.expr);
-                self.leave(a.attrs);
+                self.leave(a.attrs());
             }
             Stmt::Item(it) => {
                 let item = *ast.item(it);
@@ -1250,7 +1277,7 @@ impl<'a> W<'a> {
     fn stmt_start(&self, s: &Stmt) -> Option<u32> {
         let ast = self.ast;
         match *s {
-            Stmt::Expr(e, _) => Some(ast.expr(e).lo),
+            Stmt::Expr(_, e) => Some(ast.expr(e).lo),
             Stmt::Attrs(r) => Some(ast.expr(ast.row(r).expr).lo),
             Stmt::Item(i) => Some(ast.item(i).lo),
             Stmt::Let(r) => self.pat_start(ast.row(r).pat),
@@ -1261,13 +1288,13 @@ impl<'a> W<'a> {
     fn stmt_end(&self, s: &Stmt) -> Option<u32> {
         let ast = self.ast;
         match *s {
-            Stmt::Expr(e, _) => Some(ast.expr(e).hi),
+            Stmt::Expr(_, e) => Some(ast.expr(e).hi),
             Stmt::Attrs(r) => Some(ast.expr(ast.row(r).expr).hi),
             Stmt::Item(i) => Some(ast.item(i).hi),
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                if let Some(e) = l.else_ { return Some(ast.block(e).hi); }
-                if let Some(x) = l.init { return Some(ast.expr(x).hi); }
+                if let Some(e) = l.else_.get() { return Some(ast.block(e).hi); }
+                if let Some(x) = l.init.get() { return Some(ast.expr(x).hi); }
                 self.pat_start(l.pat)
             }
             Stmt::Empty => None,
@@ -1285,9 +1312,10 @@ impl<'a> W<'a> {
             Pat::Ref(_, x) => (true, *ast.pat(x)),
             other => (false, other),
         };
-        let Pat::Range(a, Some(b), true) = range else { return false };
+        let Pat::Range(a, b, true) = range else { return false };
+        let Some(b) = b.get() else { return false };
         // the tree keeps no mark of the spelling: the text between the endpoints
-        let from = match a { Some(a) => ast.expr(a).hi, None => self.pat_start(p).unwrap_or(fallback) };
+        let from = match a.get() { Some(a) => ast.expr(a).hi, None => self.pat_start(p).unwrap_or(fallback) };
         let to = ast.expr(b).lo;
         if to <= from { return false; }
         let text = self.pf.bytes(from, to);
@@ -1318,23 +1346,25 @@ impl<'a> W<'a> {
         let at = self.pat_start(p).unwrap_or(fallback);
         match *ast.pat(p) {
             Pat::Wild | Pat::Rest | Pat::Mac(_) => {}
-            Pat::Ident { sub, .. } => if let Some(s) = sub { self.pat(s, at) },
+            Pat::Ident { sub, .. } => if let Some(s) = sub.get() { self.pat(s, at) },
             Pat::Lit(e) => self.expr(e),
             Pat::Range(a, b, _) => {
-                if let Some(x) = a { self.expr(x); }
-                if let Some(x) = b { self.expr(x); }
+                if let Some(x) = a.get() { self.expr(x); }
+                if let Some(x) = b.get() { self.expr(x); }
             }
             Pat::Path(path) => self.path(&path),
-            Pat::TupleStruct(path, ps) => {
-                self.path(&path);
-                for &x in ast.list(ps) { self.pat(x, at); }
+            Pat::TupleStruct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for &x in ast.list(row.fields) { self.pat(x, at); }
             }
-            Pat::Struct(path, fs, _) => {
-                self.path(&path);
-                for f in ast.list(fs) {
-                    self.enter(f.attrs);
+            Pat::Struct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for f in ast.list(row.fields()) {
+                    self.enter(f.attrs());
                     self.pat(f.pat, at);
-                    self.leave(f.attrs);
+                    self.leave(f.attrs());
                 }
             }
             Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for &x in ast.list(ps) { self.pat(x, at); },
@@ -1350,8 +1380,8 @@ impl<'a> W<'a> {
         self.ty_pre(t, ty);
         match ty {
             Ty::Path(p) => self.path(&p),
-            Ty::Ref(lt, _, x) => {
-                if let Some(l) = lt { self.lt_use(l); }
+            Ty::Ref(_, lt, x) => {
+                if let Some(l) = lt.get() { self.lt_use(l); }
                 self.ty(x);
             }
             Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Paren(x) => self.ty(x),
@@ -1368,7 +1398,7 @@ impl<'a> W<'a> {
                 self.lt_rib(LRib::Anon(binder));
                 for &x in ast.list(f.params) { self.ty(x); }
                 self.lt_rib(LRib::Fail);
-                if let Some(r) = f.ret { self.ty(r); }
+                if let Some(r) = f.ret.get() { self.ty(r); }
                 self.lt_pop();
                 self.lt_pop();
                 self.lt_end_scope();
@@ -1432,14 +1462,21 @@ impl<'a> W<'a> {
                     let Bound::Trait { path, .. } = *b else { continue };
                     let mut fn_with_explicit_ret_ty = false;
                     if let Some(seg) = ast.segs(path.segs).last() {
-                        if let Some(GenericArgs::Paren(_, Some(ret))) = ast.gargs(seg.args()) {
-                            self.nb.insert(ret.0, if is_last { Nb::OneBound } else { Nb::None });
-                            fn_with_explicit_ret_ty = true;
+                        if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                            let ret = ast.row(row).ret;
+                            if let Some(ret) = ret.get() {
+                                self.nb.insert(ret.0, if is_last { Nb::OneBound } else { Nb::None });
+                                fn_with_explicit_ret_ty = true;
+                            }
                         }
                     }
                     let dyn2015_exception = self.pf.edition == 2015 && is_dyn && i == 0 && path.global();
+                    // a bare trait object (2015/2018 `Send + Sync`) starts with its first bound's
+                    // written path, never a parenthesized bound: a `(` right before it opens the
+                    // type around the object (`&(Shape + Sync)`)
+                    let enclosing_paren = matches!(ty, Ty::DynTrait(_, false)) && i == 0;
                     if let Some(pos) = self.bound_parens(b) {
-                        if (is_last || !fn_with_explicit_ret_ty) && !dyn2015_exception {
+                        if (is_last || !fn_with_explicit_ret_ty) && !dyn2015_exception && !enclosing_paren {
                             self.emit_delims(&UNUSED_PARENS, pos, "parentheses", "type");
                         }
                     }
@@ -1483,14 +1520,14 @@ impl<'a> W<'a> {
         if p.has_qself() {
             if let Some(q) = ast.qself(p) {
                 self.ty(q.ty);
-                if let Some(tp) = q.trait_path {
+                if let Some(tp) = q.trait_path.get() {
                     self.path(&tp);
                     // rustc resolves the trait part of a qualified path twice
                     if self.lt.is_none() { absolute_path(self.prog, self.def, &self.stack, self.file, &tp, 1); }
                 }
             }
         }
-        for seg in ast.segs(p.segs) { self.generic_args(seg.args()); }
+        for seg in ast.segs(p.segs) { self.generic_args(ast.seg_args(*seg)); }
         self.hidden_lifetimes(p);
         if lint::enabled() && self.lt.is_none() { absolute_path(self.prog, self.def, &self.stack, self.file, p, 1); }
     }
@@ -1508,9 +1545,9 @@ impl<'a> W<'a> {
                 Some(_) => {}
             }
             // with generic arguments written (`Foo<>`, `Foo<u8>`) the opening `<`, else the name
-            let mut pos = seg.name.lo;
-            if ast.gargs(seg.args()).is_some() {
-                let mut at = seg.name.hi;
+            let mut pos = ast.seg_name(*seg).lo;
+            if ast.gargs(ast.seg_args(*seg)).is_some() {
+                let mut at = ast.seg_name(*seg).hi;
                 let n = self.pf.src_len;
                 while at < n && self.pf.bytes(at, at + 1) != b"<" { at += 1; }
                 if at < n { pos = at; }
@@ -1522,32 +1559,34 @@ impl<'a> W<'a> {
     fn generic_args(&mut self, id: GenericArgsId) {
         let ast = self.ast;
         let Some(g) = ast.gargs(id) else { return };
-        match *g {
-            GenericArgs::Angle(l) => {
+        match g.kind() {
+            GenericArgsKind::Angle(l) => {
                 for a in ast.list(l) {
-                    match *a {
-                        GenericArg::Lifetime(l) => self.lt_use(l),
-                        GenericArg::Type(t) => self.ty(t),
-                        GenericArg::Const(e) => {
+                    match a.kind() {
+                        GenericArgKind::Lifetime(l) => self.lt_use(l),
+                        GenericArgKind::Type(t) => self.ty(t),
+                        GenericArgKind::Const(e) => {
                             self.delims(false, e, Ctx::AnonConst, false);
                             self.expr(e);
                         }
-                        GenericArg::Binding(_, ga, t) => {
+                        GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { args: ga, ty: t, .. } = *ast.row(row);
                             self.generic_args(ga);
                             self.ty(t);
                         }
-                        GenericArg::Constraint(_, _, b) => self.bounds(b),
+                        GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                     }
                 }
             }
-            GenericArgs::Paren(tys, ret) => {
+            GenericArgsKind::Paren(row) => {
+                let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
                 // `Fn(A) -> B`: the inputs are the anonymous lifetimes of a binder of the sugar
                 let binder = self.lt_fresh();
                 self.lt_rib(LRib::Anon(binder));
                 for &t in ast.list(tys) { self.ty(t); }
                 self.lt_pop();
                 self.lt_rib(LRib::Fail);
-                if let Some(r) = ret { self.ty(r); }
+                if let Some(r) = ret.get() { self.ty(r); }
                 self.lt_pop();
             }
         }
@@ -1563,11 +1602,11 @@ impl<'a> W<'a> {
                     let s = std::mem::replace(&mut self.bound_self, self.pf.text(p.name).to_string());
                     self.bounds(b);
                     self.bound_self = s;
-                    if let Some(t) = d { self.ty(t); }
+                    if let Some(t) = d.get() { self.ty(t); }
                 }
                 GenericParamKind::Const(t, d) => {
                     self.ty(t);
-                    if let Some(e) = d { self.expr(e); }
+                    if let Some(e) = d.get() { self.expr(e); }
                 }
             }
             self.leave(p.attrs);
@@ -1692,9 +1731,9 @@ impl<'a> W<'a> {
         let binder = self.lt_scope(sig.generics.params, true);
         self.generics(sig.generics);
         self.lt_rib(LRib::Anon(binder));
-        if let Some(sp) = sig.self_param {
+        if let Some(sp) = sig.self_param.get() {
             match sp {
-                SelfParam::Ref(Some(l), _) => self.lt_use(l),
+                SelfParam::Ref(lt, _) if let Some(l) = lt.get() => self.lt_use(l),
                 SelfParam::Typed(_, t) => self.ty(t),
                 _ => {}
             }
@@ -1704,7 +1743,7 @@ impl<'a> W<'a> {
             self.ty(p.ty);
         }
         self.lt_rib(LRib::Fail);
-        if let Some(r) = sig.ret { let s = std::mem::replace(&mut self.in_ret, true); self.ty(r); self.in_ret = s; }
+        if let Some(r) = sig.ret.get() { let s = std::mem::replace(&mut self.in_ret, true); self.ty(r); self.in_ret = s; }
         self.lt_pop();
         self.lt_pop();
         // the body: lifetimes written in it are used many times
@@ -1721,7 +1760,7 @@ impl<'a> W<'a> {
         let i = *ast.row(r);
         let binder = self.lt_scope(i.generics.params, true);
         self.lt_rib(LRib::Anon(binder));
-        if let Some(p) = i.trait_ { self.path(&p); }
+        if let Some(p) = i.trait_.get() { self.path(&p); }
         self.ty(i.self_ty);
         self.generics(i.generics);
         let outer = self.def;
@@ -1740,7 +1779,7 @@ impl<'a> W<'a> {
                     self.lt_rib(LRib::Fail);
                     let a = *ast.row(tr);
                     self.generics(a.generics);
-                    if let Some(t) = a.ty { self.ty(t); }
+                    if let Some(t) = a.ty.get() { self.ty(t); }
                     self.lt_pop();
                 }
                 _ => {}
@@ -1776,7 +1815,7 @@ impl<'a> W<'a> {
         for f in ast.list(l) {
             self.enter(f.attrs);
             self.ty(f.ty);
-            if let Some(d) = f.default { self.expr(d); }
+            if let Some(d) = f.default.get() { self.expr(d); }
             self.leave(f.attrs);
         }
     }
@@ -1797,7 +1836,7 @@ impl<'a> W<'a> {
             ItemKind::Fn(sig, _, _) => {
                 let sig = *ast.fn_sig(sig);
                 self.generics(sig.generics);
-                if let Some(SelfParam::Typed(_, t)) = sig.self_param { self.ty(t); }
+                if let Some(SelfParam::Typed(_, t)) = sig.self_param.get() { self.ty(t); }
                 for p in ast.list(sig.params) {
                     self.enter(p.attrs);
                     self.pat_parens(p.pat, true, false, item.lo);
@@ -1805,7 +1844,7 @@ impl<'a> W<'a> {
                     self.ty(p.ty);
                     self.leave(p.attrs);
                 }
-                if let Some(r) = sig.ret { let s = std::mem::replace(&mut self.in_ret, true); self.ty(r); self.in_ret = s; }
+                if let Some(r) = sig.ret.get() { let s = std::mem::replace(&mut self.in_ret, true); self.ty(r); self.in_ret = s; }
             }
             ItemKind::Struct(r) => {
                 let s = *ast.row(r);
@@ -1823,7 +1862,7 @@ impl<'a> W<'a> {
                 for v in ast.list(en.variants) {
                     self.enter(v.attrs);
                     self.variant_data(v.data);
-                    if let Some(d) = v.disc {
+                    if let Some(d) = v.disc.get() {
                         self.delims(false, d, Ctx::AnonConst, false);
                         self.expr(d);
                     }
@@ -1834,7 +1873,7 @@ impl<'a> W<'a> {
                 let a = *ast.row(r);
                 self.generics(a.generics);
                 self.bounds(a.bounds);
-                if let Some(t) = a.ty { self.ty(t); }
+                if let Some(t) = a.ty.get() { self.ty(t); }
             }
             ItemKind::Const(t, v) => {
                 if let Some(t) = t.get() { self.ty(t); }
@@ -1854,7 +1893,7 @@ impl<'a> W<'a> {
             ItemKind::Impl(r) => {
                 let i = *ast.row(r);
                 self.generics(i.generics);
-                if let Some(p) = i.trait_ { self.path(&p); }
+                if let Some(p) = i.trait_.get() { self.path(&p); }
                 self.ty(i.self_ty);
             }
             _ => {}
@@ -1930,8 +1969,8 @@ impl Collector<'_, '_> {
     fn ty(&mut self, t: TyId) {
         let ast = self.w.ast;
         match *ast.ty(t) {
-            Ty::Ref(lt, _, inner) => {
-                match lt {
+            Ty::Ref(_, lt, inner) => {
+                match lt.get() {
                     Some(l) => self.written(l, Source::Reference),
                     None => {
                         let pos = self.w.ty_start(t).unwrap_or(self.w.cur);
@@ -1945,7 +1984,7 @@ impl Collector<'_, '_> {
             Ty::Fn(f) => {
                 let f = *ast.fn_ptr(f);
                 for &x in ast.list(f.params) { self.ty(x); }
-                if let Some(r) = f.ret { self.ty(r); }
+                if let Some(r) = f.ret.get() { self.ty(r); }
             }
             Ty::Path(p) => self.path(&p, t),
             Ty::ImplTrait(b) => if !self.input { self.bounds(b, t) },
@@ -1964,8 +2003,8 @@ impl Collector<'_, '_> {
             match *b {
                 Bound::Lifetime(lt) => self.written(lt, Source::Outlives),
                 Bound::Use(args) => {
-                    if let Some(GenericArgs::Angle(l)) = ast.gargs(args) {
-                        for a in ast.list(*l) { if let GenericArg::Lifetime(lt) = *a { self.written(lt, Source::Precise); } }
+                    if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(args) {
+                        for a in ast.list(l) { if let GenericArgKind::Lifetime(lt) = a.kind() { self.written(lt, Source::Precise); } }
                     }
                 }
                 Bound::Trait { .. } => {}
@@ -1978,32 +2017,33 @@ impl Collector<'_, '_> {
         if p.has_qself() {
             if let Some(q) = ast.qself(p) {
                 self.ty(q.ty);
-                if let Some(tp) = q.trait_path { self.path(&tp, owner); }
+                if let Some(tp) = q.trait_path.get() { self.path(&tp, owner); }
             }
         }
         for (i, seg) in ast.segs(p.segs).iter().enumerate() {
             // the hidden lifetimes come first in the lowered arguments
             let mut k = 0;
             while let Some(res) = self.names.path(p.segs.lo + i as u32, k) {
-                let pos = self.w.ty_start(owner).unwrap_or(seg.name.lo);
+                let pos = self.w.ty_start(owner).unwrap_or(ast.seg_name(*seg).lo);
                 self.push(Some(res), Syntax::Implicit, Source::Path, pos);
                 k += 1;
             }
-            match ast.gargs(seg.args()) {
-                Some(GenericArgs::Angle(l)) => {
-                    for a in ast.list(*l) { if let GenericArg::Lifetime(lt) = *a { self.written(lt, Source::Path); } }
-                    for a in ast.list(*l) { if let GenericArg::Type(t) = *a { self.ty(t); } }
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Binding(_, _, t) => self.ty(t),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b, owner),
+            match ast.gargs_kind(ast.seg_args(*seg)) {
+                Some(GenericArgsKind::Angle(l)) => {
+                    for a in ast.list(l) { if let GenericArgKind::Lifetime(lt) = a.kind() { self.written(lt, Source::Path); } }
+                    for a in ast.list(l) { if let GenericArgKind::Type(t) = a.kind() { self.ty(t); } }
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Binding(row) => self.ty(ast.row(row).ty),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds, owner),
                             _ => {}
                         }
                     }
                 }
-                Some(GenericArgs::Paren(tys, ret)) => {
-                    for &t in ast.list(*tys) { self.ty(t); }
-                    if let Some(r) = ret { self.ty(*r); }
+                Some(GenericArgsKind::Paren(row)) => {
+                    let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                    for &t in ast.list(tys) { self.ty(t); }
+                    if let Some(r) = &ret.get() { self.ty(*r); }
                 }
                 None => {}
             }
@@ -2052,8 +2092,8 @@ fn mismatched_lifetime_syntaxes(prog: &Program, tcx: &Tcx, d: DefId) {
     let ItemKind::Fn(sig, _, _) = item.kind else { return };
     let sig = *ast.fn_sig(sig);
     // no output, or no input: nothing can disagree
-    let Some(ret) = sig.ret else { return };
-    if sig.self_param.is_none_or(|s| matches!(s, SelfParam::Value(_))) && ast.list(sig.params).is_empty() { return; }
+    let Some(ret) = sig.ret.get() else { return };
+    if sig.self_param.get().is_none_or(|s| matches!(s, SelfParam::Value(_))) && ast.list(sig.params).is_empty() { return; }
     let names = names(prog, tcx, d);
     let mut w = W::new(prog, def.file, d);
     w.cur = item.lo;
@@ -2062,8 +2102,8 @@ fn mismatched_lifetime_syntaxes(prog: &Program, tcx: &Tcx, d: DefId) {
     let outputs = outputs.out;
     if outputs.is_empty() { return; }
     let mut inputs = Collector { w: &w, names: &names, out: Vec::new(), input: true };
-    match sig.self_param {
-        Some(SelfParam::Ref(lt, _)) => match lt {
+    match sig.self_param.get() {
+        Some(SelfParam::Ref(lt, _)) => match lt.get() {
             Some(l) => inputs.written(l, Source::Reference),
             None => {
                 let pos = params_start(&w, &item);
@@ -2113,23 +2153,25 @@ fn opaque_types(ast: &Ast, t: TyId, out: &mut Vec<TyId>) {
         if p.has_qself() {
             if let Some(q) = ast.qself(p) {
                 opaque_types(ast, q.ty, out);
-                if let Some(tp) = q.trait_path { path_args(ast, &tp, out); }
+                if let Some(tp) = q.trait_path.get() { path_args(ast, &tp, out); }
             }
         }
         for seg in ast.segs(p.segs) {
-            match ast.gargs(seg.args()) {
-                Some(GenericArgs::Angle(l)) => {
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => opaque_types(ast, t, out),
-                            GenericArg::Constraint(_, _, b) => bounds(ast, b, out),
+            match ast.gargs_kind(ast.seg_args(*seg)) {
+                Some(GenericArgsKind::Angle(l)) => {
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Type(t) => opaque_types(ast, t, out),
+                            GenericArgKind::Binding(row) => opaque_types(ast, ast.row(row).ty, out),
+                            GenericArgKind::Constraint(row) => bounds(ast, ast.row(row).bounds, out),
                             _ => {}
                         }
                     }
                 }
-                Some(GenericArgs::Paren(tys, ret)) => {
-                    for &t in ast.list(*tys) { opaque_types(ast, t, out); }
-                    if let Some(r) = ret { opaque_types(ast, *r, out); }
+                Some(GenericArgsKind::Paren(row)) => {
+                    let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                    for &t in ast.list(tys) { opaque_types(ast, t, out); }
+                    if let Some(r) = &ret.get() { opaque_types(ast, *r, out); }
                 }
                 None => {}
             }
@@ -2141,7 +2183,7 @@ fn opaque_types(ast: &Ast, t: TyId, out: &mut Vec<TyId>) {
         Ty::Fn(f) => {
             let f = *ast.fn_ptr(f);
             for &x in ast.list(f.params) { opaque_types(ast, x, out); }
-            if let Some(r) = f.ret { opaque_types(ast, r, out); }
+            if let Some(r) = f.ret.get() { opaque_types(ast, r, out); }
         }
         Ty::Path(p) => path_args(ast, &p, out),
         Ty::ImplTrait(b) => { out.push(t); bounds(ast, b, out); }
@@ -2161,13 +2203,13 @@ fn impl_trait_redundant_captures(prog: &Program, tcx: &Tcx, d: DefId) {
     let item = *ast.item(def.item);
     let ItemKind::Fn(sig, _, _) = item.kind else { return };
     let sig = *ast.fn_sig(sig);
-    let Some(ret) = sig.ret else { return };
+    let Some(ret) = sig.ret.get() else { return };
     let mut opaques = Vec::new();
     opaque_types(ast, ret, &mut opaques);
     if !opaques.iter().any(|&t| matches!(*ast.ty(t), Ty::ImplTrait(b) if ast.list(b).iter().any(|x| matches!(x, Bound::Use(_))))) { return; }
     // a parameter-position `impl Trait` is a generic parameter nothing can capture by name
     if ast.list(sig.params).iter().any(|p| ty_has_impl_trait(ast, p.ty)) { return; }
-    if let Some(SelfParam::Typed(_, t)) = sig.self_param { if ty_has_impl_trait(ast, t) { return; } }
+    if let Some(SelfParam::Typed(_, t)) = sig.self_param.get() { if ty_has_impl_trait(ast, t) { return; } }
     // the type and const parameters in scope, by name; `Self` in a trait
     let mut params: Vec<String> = Vec::new();
     fn add(params: &mut Vec<String>, ast: &Ast, pf: &ParsedFile, g: Generics) {
@@ -2192,17 +2234,17 @@ fn impl_trait_redundant_captures(prog: &Program, tcx: &Tcx, d: DefId) {
     for t in opaques {
         let Ty::ImplTrait(b) = *ast.ty(t) else { continue };
         let Some(args) = ast.list(b).iter().find_map(|x| if let Bound::Use(a) = *x { Some(a) } else { None }) else { continue };
-        let Some(GenericArgs::Angle(l)) = ast.gargs(args) else { continue };
+        let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(args) else { continue };
         let mut lifetimes = Vec::new();
         let mut named: Vec<String> = Vec::new();
-        for a in ast.list(*l) {
-            match *a {
-                GenericArg::Lifetime(lt) => if let Some(LifetimeRes::Param(id)) = names.named(lt.lo, lt.hi) { lifetimes.push(id) },
-                GenericArg::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
-                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.text(sg.name).to_string()); }
+        for a in ast.list(l) {
+            match a.kind() {
+                GenericArgKind::Lifetime(lt) => if let Some(LifetimeRes::Param(id)) = names.named(lt.lo, lt.hi) { lifetimes.push(id) },
+                GenericArgKind::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
+                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
-                GenericArg::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind {
-                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.text(sg.name).to_string()); }
+                GenericArgKind::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind {
+                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
                 _ => {}
             }
@@ -2242,8 +2284,8 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
         fn walk(&mut self, t: TyId, ctx: V) {
             let ast = self.ast;
             match *ast.ty(t) {
-                Ty::Ref(lt, m, x) => {
-                    let r = match lt { Some(l) => self.nm.named(l.lo, l.hi), None => self.nm.reference(t.0) };
+                Ty::Ref(m, lt, x) => {
+                    let r = match lt.get() { Some(l) => self.nm.named(l.lo, l.hi), None => self.nm.reference(t.0) };
                     self.record(r, xform(ctx, V::Co));
                     self.walk(x, xform(ctx, if m { V::Inv } else { V::Co }));
                 }
@@ -2254,7 +2296,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
                 Ty::Fn(f) => {
                     let f = *ast.fn_ptr(f);
                     for &x in ast.list(f.params) { self.walk(x, xform(ctx, V::Contra)); }
-                    if let Some(r) = f.ret { self.walk(r, ctx); }
+                    if let Some(r) = f.ret.get() { self.walk(r, ctx); }
                 }
                 Ty::Path(p) => self.path(p, ctx),
                 Ty::ImplTrait(b) => {
@@ -2286,18 +2328,20 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             for (i, seg) in ast.segs(p.segs).iter().enumerate() {
                 let mut k = 0;
                 while let Some(r) = self.nm.path(p.segs.lo + i as u32, k) { self.record(Some(r), xform(ctx, V::Inv)); k += 1; }
-                match ast.gargs(seg.args()) {
-                    Some(GenericArgs::Angle(l)) => for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Lifetime(lt) => { let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, V::Inv)); }
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.inv(t, ctx),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b, ctx),
+                match ast.gargs_kind(ast.seg_args(*seg)) {
+                    Some(GenericArgsKind::Angle(l)) => for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Lifetime(lt) => { let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, V::Inv)); }
+                            GenericArgKind::Type(t) => self.inv(t, ctx),
+                            GenericArgKind::Binding(row) => self.inv(ast.row(row).ty, ctx),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds, ctx),
                             _ => {}
                         }
                     },
-                    Some(GenericArgs::Paren(tys, ret)) => {
-                        for &t in ast.list(*tys) { self.inv(t, ctx); }
-                        if let Some(r) = ret { self.inv(*r, ctx); }
+                    Some(GenericArgsKind::Paren(row)) => {
+                        let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                        for &t in ast.list(tys) { self.inv(t, ctx); }
+                        if let Some(r) = &ret.get() { self.inv(*r, ctx); }
                     }
                     None => {}
                 }
@@ -2308,7 +2352,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             // `Adt<..>` of a single segment resolves to its declaration's variances
             let segs = ast.segs(p.segs);
             if let ([seg], false) = (segs, p.has_qself()) {
-                let name = self.prog.syms.intern_late(self.pf.text(seg.name));
+                let name = self.prog.syms.intern_late(self.pf.seg_text(*seg));
                 if let Some(a) = self.prog.lookup_in_scope(self.module, name, true) {
                     let adef = self.prog.def(a);
                     if matches!(adef.kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
@@ -2322,18 +2366,18 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
                                 let v = idx.lifetimes.get(li).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                 self.record(Some(r), xform(ctx, v)); li += 1; k += 1;
                             }
-                            if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                                for a in ast.list(*l) {
-                                    match *a {
-                                        GenericArg::Lifetime(lt) => {
+                            if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                                for a in ast.list(l) {
+                                    match a.kind() {
+                                        GenericArgKind::Lifetime(lt) => {
                                             let v = idx.lifetimes.get(li).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                             let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, v)); li += 1;
                                         }
-                                        GenericArg::Type(t) => {
+                                        GenericArgKind::Type(t) => {
                                             let v = idx.types_consts.get(ti).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                             self.walk(t, xform(ctx, v)); ti += 1;
                                         }
-                                        GenericArg::Const(_) => ti += 1,
+                                        GenericArgKind::Const(_) => ti += 1,
                                         _ => {}
                                     }
                                 }
@@ -2363,9 +2407,9 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             }
         }
         let mut receiver: Vec<(TyId, V)> = Vec::new();
-        match sig.self_param {
+        match sig.self_param.get() {
             Some(SelfParam::Ref(lt, m)) => {
-                let r = match lt { Some(l) => nm.named(l.lo, l.hi), None => nm.self_reference() };
+                let r = match lt.get() { Some(l) => nm.named(l.lo, l.hi), None => nm.self_reference() };
                 cx.record(r, V::Contra);
                 if let Some((t, _, _)) = &self_ty { receiver.push((*t, xform(V::Contra, if m { V::Inv } else { V::Co }))); }
             }
@@ -2373,7 +2417,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             Some(SelfParam::Value(..)) => if let Some((t, _, _)) = &self_ty { receiver.push((*t, V::Contra)); },
             _ => {}
         }
-        if let Some(r) = sig.ret { cx.walk(r, V::Co); }
+        if let Some(r) = sig.ret.get() { cx.walk(r, V::Co); }
         let mut out = std::mem::take(&mut cx.out);
         if let Some((_, pn, pd)) = &self_ty {
             let parent = prog.def(*pd);
@@ -2401,7 +2445,7 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
     let item = *ast.item(def.item);
     let ItemKind::Fn(sig, _, _) = item.kind else { return };
     let sig = *ast.fn_sig(sig);
-    let Some(ret) = sig.ret else { return };
+    let Some(ret) = sig.ret.get() else { return };
     let mut opaques = Vec::new();
     opaque_types(ast, ret, &mut opaques);
     if opaques.is_empty() { return; }
@@ -2463,19 +2507,21 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
         }
         fn path(&mut self, p: Path) {
             let ast = self.ast;
-            if let Some(q) = ast.qself(&p) { self.ty(q.ty); if let Some(tp) = q.trait_path { self.path(tp); } }
+            if let Some(q) = ast.qself(&p) { self.ty(q.ty); if let Some(tp) = q.trait_path.get() { self.path(tp); } }
             for seg in ast.segs(p.segs) {
-                match ast.gargs(seg.args()) {
-                    Some(GenericArgs::Angle(l)) => for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.ty(t),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b),
+                match ast.gargs_kind(ast.seg_args(*seg)) {
+                    Some(GenericArgsKind::Angle(l)) => for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Type(t) => self.ty(t),
+                            GenericArgKind::Binding(row) => self.ty(ast.row(row).ty),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                             _ => {}
                         }
                     },
-                    Some(GenericArgs::Paren(tys, ret)) => {
-                        for &t in ast.list(*tys) { self.ty(t); }
-                        if let Some(r) = ret { self.ty(*r); }
+                    Some(GenericArgsKind::Paren(row)) => {
+                        let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                        for &t in ast.list(tys) { self.ty(t); }
+                        if let Some(r) = &ret.get() { self.ty(*r); }
                     }
                     None => {}
                 }
@@ -2489,7 +2535,7 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
                 Ty::Fn(f) => {
                     let f = *ast.fn_ptr(f);
                     for &x in ast.list(f.params) { self.ty(x); }
-                    if let Some(r) = f.ret { self.ty(r); }
+                    if let Some(r) = f.ret.get() { self.ty(r); }
                 }
                 Ty::Path(p) => self.path(p),
                 Ty::ImplTrait(b) => {
@@ -2535,8 +2581,8 @@ pub const REDUNDANT_LIFETIMES: Lint = lint::lint("redundant_lifetimes");
 /// The regions written in a type (references, explicit and hidden path arguments).
 fn ty_regions(ast: &Ast, names: &LifetimeResolution, t: TyId, out: &mut Vec<LifetimeRes>) {
     match *ast.ty(t) {
-        Ty::Ref(lt, _, x) => {
-            let r = match lt { Some(l) => names.named(l.lo, l.hi), None => names.reference(t.0) };
+        Ty::Ref(_, lt, x) => {
+            let r = match lt.get() { Some(l) => names.named(l.lo, l.hi), None => names.reference(t.0) };
             if let Some(r) = r { out.push(r); }
             ty_regions(ast, names, x, out);
         }
@@ -2546,11 +2592,11 @@ fn ty_regions(ast: &Ast, names: &LifetimeResolution, t: TyId, out: &mut Vec<Life
             for (i, seg) in ast.segs(p.segs).iter().enumerate() {
                 let mut k = 0;
                 while let Some(r) = names.path(p.segs.lo + i as u32, k) { out.push(r); k += 1; }
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Lifetime(lt) => if let Some(r) = names.named(lt.lo, lt.hi) { out.push(r) },
-                            GenericArg::Type(t) => ty_regions(ast, names, t, out),
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Lifetime(lt) => if let Some(r) = names.named(lt.lo, lt.hi) { out.push(r) },
+                            GenericArgKind::Type(t) => ty_regions(ast, names, t, out),
                             _ => {}
                         }
                     }
@@ -2565,8 +2611,8 @@ fn ty_regions(ast: &Ast, names: &LifetimeResolution, t: TyId, out: &mut Vec<Life
 fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edges: &mut Vec<(LifetimeRes, LifetimeRes)>) {
     let ast = &cx.0.files[cx.2 as usize].ast;
     match *ast.ty(t) {
-        Ty::Ref(lt, _, x) => {
-            let r = match lt { Some(l) => names.named(l.lo, l.hi), None => names.reference(t.0) };
+        Ty::Ref(_, lt, x) => {
+            let r = match lt.get() { Some(l) => names.named(l.lo, l.hi), None => names.reference(t.0) };
             if let Some(r) = r {
                 let mut inner = Vec::new();
                 ty_regions(ast, names, x, &mut inner);
@@ -2581,8 +2627,8 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
             let segs = ast.segs(p.segs);
             if let ([seg], false) = (segs, p.has_qself()) {
                 let (prog, module, file) = *cx;
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    let name = prog.syms.intern_late(prog.files[file as usize].text(seg.name));
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                    let name = prog.syms.intern_late(prog.files[file as usize].seg_text(*seg));
                     if let Some(a) = prog.lookup_in_scope(module, name, true) {
                         let adef = prog.def(a);
                         if matches!(adef.kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
@@ -2594,7 +2640,7 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
                                 _ => None,
                             };
                             if let Some(g) = g {
-                                let targs: Vec<TyId> = ast.list(*l).iter().filter_map(|a| if let GenericArg::Type(t) = *a { Some(t) } else { None }).collect();
+                                let targs: Vec<TyId> = ast.list(l).iter().filter_map(|a| if let GenericArgKind::Type(t) = a.kind() { Some(t) } else { None }).collect();
                                 let tparams: Vec<&GenericParam> = aast.list(g.params).iter().filter(|p| matches!(p.kind, GenericParamKind::Type(..))).collect();
                                 let apf = &prog.files[adef.file as usize];
                                 for (t, p) in targs.iter().zip(tparams) {
@@ -2612,8 +2658,8 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
                 }
             }
             for seg in segs {
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    for a in ast.list(*l) { if let GenericArg::Type(t) = *a { wf_edges(cx, names, t, edges); } }
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                    for a in ast.list(l) { if let GenericArgKind::Type(t) = a.kind() { wf_edges(cx, names, t, edges); } }
                 }
             }
         }
@@ -2663,10 +2709,10 @@ fn outlives_edges(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeResolution) 
             declared_edges(ast, nm, sig.generics, &mut edges);
             let cx = (prog, tcx.item_module(prog, d), def.file);
             for p in ast.list(sig.params) { wf_edges(&cx, nm, p.ty, &mut edges); }
-            if let Some(r) = sig.ret { wf_edges(&cx, nm, r, &mut edges); }
-            match sig.self_param {
+            if let Some(r) = sig.ret.get() { wf_edges(&cx, nm, r, &mut edges); }
+            match sig.self_param.get() {
                 Some(SelfParam::Ref(lt, _)) => {
-                    let r = match lt { Some(l) => nm.named(l.lo, l.hi), None => nm.self_reference() };
+                    let r = match lt.get() { Some(l) => nm.named(l.lo, l.hi), None => nm.self_reference() };
                     if let (Some(r), Some((st, pn))) = (r, &impl_self) {
                         let pa = &prog.files[prog.def(def.parent).file as usize].ast;
                         let mut inner = Vec::new();
@@ -3245,7 +3291,7 @@ pub fn check_module_items(prog: &Program, own: &[bool]) {
         } else {
             let ast = &prog.files[def.file as usize].ast;
             match ast.item(def.item).kind {
-                ItemKind::Mod(Some(l)) => (def.file, ast.list(l).to_vec()),
+                ItemKind::Mod(crate::ast::Opt::Some(l)) => (def.file, ast.list(l).to_vec()),
                 _ => continue,
             }
         };
@@ -3300,7 +3346,7 @@ impl Inference<'_> {
     /// rustc `push_outlives_components`: the regions and parameters of a type.
     fn components(&self, ast: &Ast, t: TyId, out: &mut Vec<Subject>) -> Option<()> {
         match *ast.ty(t) {
-            Ty::Ref(Some(l), _, inner) => {
+            Ty::Ref(_, lt, inner) if let Some(l) = lt.get() => {
                 let name = self.pf.text(l).to_string();
                 if name != "'static" && !self.lifetimes.contains(&name) { return None; }
                 let s = Subject::Region(name);
@@ -3324,8 +3370,8 @@ impl Inference<'_> {
         if p.has_qself() || p.global() { return None; }
         let segs = ast.segs(p.segs);
         let [seg] = segs else { return None };
-        if ast.gargs(seg.args()).is_some() || seg.kind() != SegKind::Ident { return None; }
-        let name = self.pf.text(seg.name).to_string();
+        if ast.gargs(ast.seg_args(*seg)).is_some() || ast.seg_kind(*seg) != SegKind::Ident { return None; }
+        let name = self.pf.seg_text(*seg).to_string();
         if self.types.contains(&name) { return Some(Some(name)); }
         const PRIMS: &[&str] = &["bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"];
         if PRIMS.contains(&name.as_str()) { return Some(None); }
@@ -3335,8 +3381,8 @@ impl Inference<'_> {
     /// rustc `insert_required_predicates_to_be_wf` over one field type: every reference in it.
     fn field(&mut self, ast: &Ast, t: TyId) -> Option<()> {
         match *ast.ty(t) {
-            Ty::Ref(lt, _, inner) => {
-                let name = self.pf.text(lt?).to_string();
+            Ty::Ref(_, lt, inner) => {
+                let name = self.pf.text(lt.get()?).to_string();
                 self.outlived_by(ast, inner, &name)?;
                 self.field(ast, inner)
             }
@@ -3488,6 +3534,17 @@ fn type_start(pf: &crate::parser::ParsedFile, ast: &Ast, t: TyId) -> u32 {
 
 /// The end of the token before `at` (whitespace and comments skipped).
 fn skip_ws_back_pos(pf: &crate::parser::ParsedFile, at: u32) -> u32 {
+    if pf.toks.is_sparse() && !pf.token_input && at <= pf.src_len {
+        let mut p = at as usize;
+        let bytes = &pf.src[..pf.src_len as usize];
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        // Fast path when no block comment or line comment precedes `at`.
+        if p < 2 || (&bytes[p - 2..p] != b"*/" && !bytes[..p].rsplit(|&b| b == b'\n').next().is_some_and(|line| line.windows(2).any(|w| w == b"//"))) {
+            return p as u32;
+        }
+    }
     let i = pf.toks.partition_point(|t| t.lo < at);
     if i == 0 { return at; }
     pf.toks.get(i - 1).map_or(at, |t| t.hi)
@@ -3702,64 +3759,112 @@ fn meta_variable_misuse(prog: &Program, own: &[bool]) {
 pub const UNUSED_MACROS: Lint = lint::lint("unused_macros");
 pub const UNUSED_MACRO_RULES: Lint = lint::lint("unused_macro_rules");
 
+/// The early lints that wait for the checked crates' bodies to be expanded (what the parser and
+/// the expansion recorded), and the unused macros.
+pub fn finish(prog: &Program, own: &[bool]) {
+    if !lint::enabled() { return; }
+    let mut pt = crate::lint_dead::PartTimes::new("lint_early::finish");
+    trailing_semis(prog, own); pt.mark("trailing_semis");
+    incomplete_includes(prog, own); pt.mark("incomplete_includes");
+    meta_variable_misuse(prog, own); pt.mark("meta_variable_misuse");
+    cfg_attr_empties(prog, own); pt.mark("cfg_attr_empties");
+    varargs_without_patterns(prog, own); pt.mark("varargs_without_patterns");
+    named_args_positional(prog, own); pt.mark("named_args_positional");
+    macro_expanded_macro_exports(prog, own); pt.mark("macro_expanded_macro_exports");
+    macro_call_ambiguities(prog, own); pt.mark("macro_call_ambiguities");
+    crate_attr_lints(prog, own); pt.mark("crate_attr_lints");
+    unused_macros(prog, own); pt.mark("unused_macros");
+    pt.report(own.iter().filter(|&&o| o).count());
+}
+
 /// rustc_resolve `check_unused_macros`, after the checked crates' bodies are all expanded: a
 /// private `macro_rules!` no invocation resolved to, and the rules of the others that no
 /// expansion matched.
-pub fn finish(prog: &Program, own: &[bool]) {
-    if !lint::enabled() { return; }
-    trailing_semis(prog, own);
-    incomplete_includes(prog, own);
-    meta_variable_misuse(prog, own);
-    cfg_attr_empties(prog, own);
-    varargs_without_patterns(prog, own);
-    named_args_positional(prog, own);
-    macro_expanded_macro_exports(prog, own);
-    macro_call_ambiguities(prog, own);
-    crate_attr_lints(prog, own);
+fn unused_macros(prog: &Program, own: &[bool]) {
     let (defs, used) = crate::macros::uses::take();
     if defs.is_empty() { return; }
+    let own_file = |i: usize| own.get(prog.file_crate.get(i).copied().unwrap_or(u32::MAX) as usize).copied().unwrap_or(false);
     // Bodies nothing demanded are never expanded, so an invocation inside one leaves no record:
-    // a macro whose `name!` is written anywhere in the checked crates counts as used.
-    let written = |name: &str| -> bool {
-        let n = name.as_bytes();
+    // a macro whose `name!` is written anywhere in the checked crates counts as used: its name
+    // after no word byte, then spaces and a `!` that is not `!=`.
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    fn src(f: &ParsedFile) -> &[u8] { &f.src[..(f.src_len as usize).min(f.src.len())] }
+    let bang_at = |s: &[u8], mut j: usize| { while j < s.len() && s[j].is_ascii_whitespace() { j += 1; } j < s.len() && s[j] == b'!' && s.get(j + 1) != Some(&b'=') };
+    let written_at = |n: &[u8]| -> bool {
         prog.files.iter().enumerate().any(|(i, f)| {
-            if !own.get(prog.file_crate.get(i).copied().unwrap_or(u32::MAX) as usize).copied().unwrap_or(false) { return false; }
-            let s = &f.src[..(f.src_len as usize).min(f.src.len())];
+            if !own_file(i) { return false; }
+            let s = src(f);
             let mut from = 0;
             while let Some(k) = s[from..].windows(n.len()).position(|w| w == n) {
                 let at = from + k;
                 from = at + 1;
-                if at > 0 && (s[at - 1].is_ascii_alphanumeric() || s[at - 1] == b'_') { continue; }
-                let mut j = at + n.len();
-                while j < s.len() && s[j].is_ascii_whitespace() { j += 1; }
-                if j < s.len() && s[j] == b'!' && s.get(j + 1) != Some(&b'=') { return true; }
+                if at > 0 && word(s[at - 1]) { continue; }
+                if bang_at(s, at + n.len()) { return true; }
             }
             false
         })
     };
+    // For an ASCII name (`r#` and all for a raw one) the same answer from the set of the names
+    // written so, one pass over the checked crates' text when a macro first asks: every word at a
+    // word start followed by the `!`, with its `r#` too when one stands before it at a word start.
+    let mut written: Option<std::collections::HashSet<&[u8]>> = None;
+    let written_names = || {
+        let mut set = std::collections::HashSet::new();
+        for (i, f) in prog.files.iter().enumerate() {
+            if !own_file(i) { continue; }
+            let s = src(f);
+            let mut at = 0;
+            while at < s.len() {
+                if !word(s[at]) || (at > 0 && word(s[at - 1])) { at += 1; continue; }
+                let mut end = at;
+                while end < s.len() && word(s[end]) { end += 1; }
+                if bang_at(s, end) {
+                    set.insert(&s[at..end]);
+                    if at >= 2 && &s[at - 2..at] == b"r#" && (at == 2 || !word(s[at - 3])) { set.insert(&s[at - 2..end]); }
+                }
+                at = end;
+            }
+        }
+        set
+    };
+    // the files of each path, and the `macro_rules!` definitions by (file, name position)
+    let mut files_of: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, p) in prog.file_paths.iter().enumerate() { files_of.entry(p.as_str()).or_default().push(i); }
+    let mut rules_def: HashMap<(u32, u32), DefId> = HashMap::new();
+    for i in 0..prog.defs.len() {
+        let x = prog.def(DefId(i as u32));
+        if x.kind != DefKind::MacroRules { continue; }
+        let Some(pf) = prog.files.get(x.file as usize).filter(|_| x.item.0 != u32::MAX) else { continue };
+        rules_def.entry((x.file, pf.ast.item(x.item).name.lo)).or_insert(DefId(i as u32));
+    }
     for d in defs {
         if d.exported || d.file.is_empty() || d.name.starts_with('_') { continue; }
-        let Some(file) = prog.file_paths.iter().position(|p| *p == d.file) else { continue };
+        let Some(files) = files_of.get(d.file.as_str()) else { continue };
+        // A path is two files when a crate and its own test harness both parse it (`--tests`),
+        // and cfg may leave the macro in one of them only (`#[cfg(not(test))]`): the definition
+        // is the file whose `macro_rules!` item stands at its position, with that item's lint level.
+        let file = files.iter().copied().find(|&f| rules_def.contains_key(&(f as u32, d.pos))).unwrap_or(files[0]);
         let krate = prog.file_crate.get(file).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         let pf = &prog.files[file];
         // the definition's own node gives the lint level (a macro written by a macro has none:
-        // the enclosing definition does)
-        let def = (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|&i| {
-            let x = prog.def(i);
-            x.kind == DefKind::MacroRules && x.file == file as u32 && pf.ast.item(x.item).name.lo == d.pos
-        }).unwrap_or_else(|| enclosing_def(prog, file as u32, d.pos, krate));
+        // the enclosing definition does), looked up for a report only
+        let def = || rules_def.get(&(file as u32, d.pos)).copied().unwrap_or_else(|| enclosing_def(prog, file as u32, d.pos, krate));
         let resolved = used.contains(&(d.file.clone(), d.pos, crate::macros::uses::RESOLVED));
         let any_rule = (0..d.rules.len() as u32).any(|i| used.contains(&(d.file.clone(), d.pos, i)));
         if !resolved && !any_rule {
-            if written(&d.name) { continue; }
+            let n = d.name.as_bytes();
+            let plain = n.strip_prefix(b"r#").unwrap_or(n);
+            let is_written = if !plain.is_empty() && plain.iter().all(|&b| word(b)) { written.get_or_insert_with(written_names).contains(n) } else { written_at(n) };
+            if is_written { continue; }
             if pf.expansion_kind(d.pos) == crate::parser::ExpnKind::ExternalRules { continue; }
-            emit(prog, def, &UNUSED_MACROS, file as u32, d.pos, &format!("unused macro definition: `{}`", d.name));
+            emit(prog, def(), &UNUSED_MACROS, file as u32, d.pos, &format!("unused macro definition: `{}`", d.name));
             continue;
         }
+        let mut at = None;
         for (i, (pos, compile_error)) in d.rules.iter().enumerate() {
             if *compile_error || used.contains(&(d.file.clone(), d.pos, i as u32)) { continue; }
-            emit(prog, def, &UNUSED_MACRO_RULES, file as u32, *pos, &format!("rule #{} of macro `{}` is never used", i + 1, d.name));
+            emit(prog, *at.get_or_insert_with(&def), &UNUSED_MACRO_RULES, file as u32, *pos, &format!("rule #{} of macro `{}` is never used", i + 1, d.name));
         }
     }
 }
@@ -3779,7 +3884,7 @@ fn root_extern_crates(prog: &Program, krate: u32) -> Vec<String> {
     let mut out = vec!["std".to_string(), "core".to_string()];
     for it in ast.root_items.iter() {
         let item = ast.item(*it);
-        if let ItemKind::ExternCrate(None) = item.kind { out.push(pf.text(item.name).to_string()); }
+        if matches!(item.kind, ItemKind::ExternCrate(rename) if rename.is_none()) { out.push(pf.text(item.name).to_string()); }
     }
     out
 }
@@ -3793,9 +3898,9 @@ pub(crate) fn absolute_path(prog: &Program, d: DefId, inner: &[Attr], file: u32,
     let segs = ast.segs(p.segs);
     let Some(second) = segs.first() else { return };
     // the path's first segment is the one after the `::`; the lint needs one more behind it
-    if segs.len() < 1 || second.kind() != SegKind::Ident { return; }
+    if segs.len() < 1 || ast.seg_kind(*second) != SegKind::Ident { return; }
     let krate = prog.def(d).krate;
-    let name = pf.text(second.name);
+    let name = pf.seg_text(*second);
     if root_extern_crates(prog, krate).iter().any(|c| c == name) { return; }
     for _ in 0..times {
         if !lint::external(prog, file, p.lo) {
@@ -3819,8 +3924,8 @@ pub(crate) fn unused_import_braces(prog: &Program, d: DefId, file: u32, item: &I
                 let pf = &prog.files[file as usize];
                 let node = match *one {
                     UseTree::Name(seg, rename) => {
-                        if seg.kind() == SegKind::SelfValue { return; }
-                        pf.text(rename.unwrap_or(seg.name)).to_string()
+                        if ast.seg_kind(seg) == SegKind::SelfValue { return; }
+                        pf.text(rename.get().unwrap_or(ast.seg_name(seg))).to_string()
                     }
                     UseTree::Glob => "*".to_string(),
                     _ => return,
@@ -3853,16 +3958,16 @@ pub(crate) fn absolute_use_paths(prog: &Program, d: DefId, file: u32, item: &Ite
     fn collect(ast: &Ast, tree: UseTree, prefix: &mut Vec<(Ident, SegKind)>, out: &mut Vec<(Vec<(Ident, SegKind)>, Option<(Ident, SegKind)>, bool)>) {
         match tree {
             UseTree::Path(seg, rest) => {
-                prefix.push((seg.name, seg.kind()));
+                prefix.push((ast.seg_name(seg), ast.seg_kind(seg)));
                 collect(ast, *ast.use_tree(rest), prefix, out);
                 prefix.pop();
             }
             UseTree::Name(seg, _) => {
-                if seg.kind() == SegKind::SelfValue {
+                if ast.seg_kind(seg) == SegKind::SelfValue {
                     // `foo::{self}` imports `foo`
                     if let Some(&last) = prefix.last() { out.push((prefix[..prefix.len() - 1].to_vec(), Some(last), false)); }
                 } else {
-                    out.push((prefix.clone(), Some((seg.name, seg.kind())), false));
+                    out.push((prefix.clone(), Some((ast.seg_name(seg), ast.seg_kind(seg))), false));
                 }
             }
             UseTree::Glob => out.push((prefix.clone(), None, true)),

@@ -65,3 +65,36 @@ fn unroll_trip_counts() {
         }
     }
 }
+
+#[inline(never)]
+fn conditional_pairs(dst: &mut [u64; 32], n: usize, pattern: usize, stop: usize) -> u64 {
+    let mut acc = 1u64;
+    for i in 0..n {
+        if i == stop { break; }
+        if (i & pattern) == 0 { dst[i] = acc; }
+        acc = acc.rotate_left(3) ^ dst[i];
+    }
+    acc
+}
+
+#[test]
+fn conditional_pairs_and_tail() {
+    let mut hash = 0u64;
+    for n in 0..=17 {
+        for pattern in [0, 1, usize::MAX] {
+            for stop in [0, 3, 16, 32] {
+                let mut dst = [7u64; 32];
+                let got = conditional_pairs(&mut dst, n, pattern, stop);
+                let mut acc = 1u64;
+                for i in 0..32 {
+                    let v = if i < n.min(stop) && (i & pattern) == 0 { acc } else { 7 };
+                    assert_eq!(dst[i], v);
+                    if i < n.min(stop) { acc = acc.rotate_left(3) ^ v; }
+                }
+                assert_eq!(got, acc);
+                hash = hash.rotate_left(5) ^ got;
+            }
+        }
+    }
+    println!("branches {hash:016x}");
+}

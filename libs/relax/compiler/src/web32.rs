@@ -1,5 +1,5 @@
-//! The wasm32 web target run on this machine (`MAKEPAD_RUN_CHECK_TARGET=wasm32-unknown-unknown`,
-//! local/agent_state/wasm/web32.DESIGN.md): the runtime half. The program's pointers are 32-bit
+//! The wasm32 web target run on this machine (`RELAX_CHECK_TARGET=wasm32-unknown-unknown`): the
+//! runtime half (codegen's web32.rs is the compile half). The program's pointers are 32-bit
 //! offsets into the linear memory's 4 GB window at `BASE` (zone_alloc/web.rs), so everything it
 //! can address is placed in the window (offsets):
 //! - `UNIT_AT`: the program unit's reservation (code, data, statics, the symbol table);
@@ -73,27 +73,28 @@ pub fn offset(a: u64) -> u64 {
 /// region). Panics when the window is taken (one wasm32 program per process).
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn reserve_unit(_code: usize, _rest: usize) -> u64 {
-    panic!("makepad run: the wasm32 web target runs on macOS and Linux only")
+    panic!("relax run: the wasm32 web target runs on macOS and Linux only")
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn reserve_unit(code: usize, rest: usize) -> u64 {
     if !crate::zone_alloc::web::active() {
         if let Err(e) = crate::web::activate() {
-            panic!("makepad run: {}", e);
+            panic!("relax run: {}", e);
         }
     }
     let at = crate::os::mem::reserve_at(BASE + UNIT_AT, code, rest);
     if at == 0 {
-        panic!("makepad run: the wasm32 window's unit range {:#x}+{:#x} is taken (one wasm32 program per process)", BASE + UNIT_AT, code + rest);
+        panic!("relax run: the wasm32 window's unit range {:#x}+{:#x} is taken (one wasm32 program per process)", BASE + UNIT_AT, code + rest);
     }
     assert!(UNIT_AT + (code + rest) as u64 <= SLOTS_AT, "web32: unit reservation overlaps the slots");
     let misc = map_rw(BASE + MISC_AT, (MISC_END - MISC_AT) as usize);
     if misc == 0 {
-        panic!("makepad run: the wasm32 window's misc range {:#x} is taken", BASE + MISC_AT);
+        panic!("relax run: the wasm32 window's misc range {:#x} is taken", BASE + MISC_AT);
     }
     MISC_NEXT.store(BASE + MISC_AT, Ordering::Release);
     ON.store(true, Ordering::Release);
+    crate::jit::window_tls_block();
     at
 }
 
@@ -103,11 +104,11 @@ pub fn reserve_slots(code: usize, rest: usize) -> u64 {
     let len = ((code + rest) as u64 + 0xffff) & !0xffff;
     let at = SLOTS_NEXT.fetch_add(len, Ordering::AcqRel);
     if at + len > SLOTS_END {
-        panic!("makepad run: the wasm32 window's function slots are full");
+        panic!("relax run: the wasm32 window's function slots are full");
     }
     let r = crate::os::mem::reserve_at(BASE + at, code, rest);
     if r == 0 {
-        panic!("makepad run: the wasm32 window's slot range {:#x} is taken", BASE + at);
+        panic!("relax run: the wasm32 window's slot range {:#x} is taken", BASE + at);
     }
     r
 }
@@ -138,8 +139,18 @@ fn map_rw(at: u64, len: usize) -> u64 {
             return 0;
         }
     }
-    crate::memstat::name_mapping(at as usize, len, c"makepad-run-web32-misc");
+    crate::memstat::name_mapping(at as usize, len, c"relax-web32-misc");
     at
+}
+
+/// Whether native address `a` is in the window (a program pointer can name it).
+pub fn in_window(a: u64) -> bool {
+    a >= BASE && a - BASE <= 0xffff_ffff
+}
+
+/// Whether native address `a` is in the window's misc region (where `alloc` places blocks).
+pub fn in_misc(a: u64) -> bool {
+    a >= BASE + MISC_AT && a < BASE + MISC_END
 }
 
 /// Zeroed read-write memory in the window's misc region (native address; page granular).
@@ -156,17 +167,18 @@ pub fn alloc(size: usize) -> u64 {
     let a = MISC_NEXT.fetch_add(len, Ordering::AcqRel);
     if a + len > BASE + MISC_END {
         // called from runtime entries (no unwinding): fatal, said plainly
-        eprintln!("makepad run: the wasm32 window's misc region is full ({} bytes asked)", size);
+        eprintln!("relax run: the wasm32 window's misc region is full ({} bytes asked)", size);
         std::process::abort();
     }
     a
 }
 
+static NEXT: relax_session::sync::Mutex<(u64, u64)> = relax_session::sync::Mutex::new((0, 0));
+
 /// Zeroed 8-byte words in the window's misc region for the life of the process (native address):
 /// a counted body's block counters (profile::instrument), which the program's code increments
 /// through its window addressing. Carved from 64 KB `alloc` chunks (counted code is never freed).
 pub fn alloc_counters(words: usize) -> u64 {
-    static NEXT: relax_session::sync::Mutex<(u64, u64)> = relax_session::sync::Mutex::new((0, 0));
     let len = (words.max(1) * 8) as u64;
     let mut g = NEXT.lock().unwrap_or_else(|e| e.into_inner());
     if g.0 + len > g.1 {
@@ -185,9 +197,18 @@ pub fn free(a: u64, size: usize) {
     FREE.lock().unwrap_or_else(|e| e.into_inner()).push((a, len));
 }
 
-/// Names the thread-local words of the shadow stack (Unit::new).
-pub fn set_ss_off(off: u32) {
-    SS_OFF.store(off as u64, Ordering::Release);
+/// The thread-local words of the shadow stack (Unit::new): the run's first unit places them
+/// (`alloc`), the others use them there.
+pub fn ss_off_or(alloc: impl FnOnce() -> u32) -> u32 {
+    let at = SS_OFF.load(Ordering::Acquire);
+    if at != 0 {
+        return at as u32;
+    }
+    let off = alloc() as u64;
+    match SS_OFF.compare_exchange(0, off, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => off as u32,
+        Err(placed) => placed as u32,
+    }
 }
 
 fn ss_words() -> *mut u64 {
@@ -210,7 +231,7 @@ pub fn rt_w32_stack(frame: u64) -> u64 {
         let (sp, lim) = (*w, *w.add(1));
         if sp < lim + frame {
             // as a native stack overflow: fatal
-            eprintln!("makepad run: wasm32 shadow stack overflow (recursion too deep)");
+            eprintln!("relax run: wasm32 shadow stack overflow (recursion too deep)");
             std::process::abort();
         }
         sp - frame
@@ -264,10 +285,10 @@ pub fn w32_panic_impl(msg: u64, len: u64, file: u64, file_len: u64, line: u64, c
 }
 
 rt_fn! {
-pub fn w32_catch_panic(f: u64, data: u64) -> u64 {
+pub fn w32_catch_panic(f: u64, data: u64, caught: u64) -> u64 {
     // an unwind skips the frames' returns: the shadow stack is put back at the recovery point
     let s = ss_save();
-    let r = crate::jit::rt_catch_panic(native(f), data);
+    let r = crate::jit::rt_catch_panic(native(f), data, caught);
     ss_restore(s);
     r
 }
@@ -364,4 +385,16 @@ pub fn symbol(name: &[u8]) -> Option<usize> {
 /// A runtime key whose destructor is program code (a code offset).
 extern "C" fn w32_key_create(dtor: u64, late: u32) -> u32 {
     crate::domain_threads::key_create(native(dtor) as usize, late)
+}
+
+/// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
+pub(crate) unsafe fn reset_statics() {
+    use relax_session::reset_static as reset;
+    reset(&ON, AtomicBool::new(false));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    reset(&SLOTS_NEXT, AtomicU64::new(SLOTS_AT));
+    reset(&MISC_NEXT, AtomicU64::new(0));
+    reset(&FREE, relax_session::sync::Mutex::new(Vec::new()));
+    reset(&SS_OFF, AtomicU64::new(0));
+    reset(&NEXT, relax_session::sync::Mutex::new((0, 0)));
 }

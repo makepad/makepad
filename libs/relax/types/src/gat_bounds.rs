@@ -36,6 +36,7 @@ fn gat_args(tcx: &Tcx, gat: DefId, tys: &[TyId]) -> (Vec<(RegionId, usize)>, Vec
 /// test_region_obligations: does the region check of `env` and the well-formed `wf` types
 /// prove the constraint `add` registers?
 fn holds(prog: &Program, tcx: &Tcx, item: DefId, env: &ParamEnvId, wf: &[TyId], add: impl FnOnce(&crate::infer::InferCtxt<'_>)) -> bool {
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), item);
     add(&infcx);
     infcx.resolve_regions(prog, env.clone(), wf).is_empty()

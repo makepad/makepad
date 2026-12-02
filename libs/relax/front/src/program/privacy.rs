@@ -25,7 +25,7 @@ impl Program {
             let def = self.def(d);
             if def.krate == md.krate && def.scope == m && def.item.0 != u32::MAX {
                 if let Some(it) = self.files.get(def.file as usize).and_then(|f| f.ast.items.get(def.item.0 as usize)) {
-                    return self.vis_module(def.file, def.scope, &it.vis);
+                    return self.vis_module(def.file, def.scope, &it.vis());
                 }
             }
         }
@@ -63,7 +63,9 @@ impl Program {
             };
             let mut next = None;
             let mut hidden = None;
-            let mut visible = false;
+            // A use imports every accessible namespace. An exported macro
+            // remains public when a private module has the same spelling.
+            let mut visible = last && in_use && last_ns.is_none() && self.lookup_macro_in_container(cur, name);
             for &ns in nss {
                 let mut q = GlobQuery { precise: true, ..Default::default() };
                 let Some((fd, v)) = self.lookup_in_module_vis(m, name, ns, &mut q) else { continue };
@@ -78,9 +80,17 @@ impl Program {
                 for &ns in nss {
                     let ambig = self.glob_ambiguity(m, name, ns, from, false);
                     if ambig != 0 {
-                        return Some(PrivacyError { name, def: next.unwrap_or(cur), import: true, ext: false, ambiguous: true, lint: ambig == 2 });
+                        // another crate's ambiguous name is an extern one to `from`'s: rustc reads it
+                        // from metadata as the lint (build_reduced_graph.rs `define_extern`)
+                        let lint = ambig == 2 || self.mods[m as usize].krate != self.mods[from as usize].krate;
+                        return Some(PrivacyError { name, def: next.unwrap_or(cur), import: true, ext: false, ambiguous: true, lint });
                     }
                 }
+            }
+            // rustc_resolve imports.rs finalize_import: an inaccessible binding is an error only when
+            // no namespace resolves, and the macro namespace is one of them
+            if !visible && last && last_ns.is_none() && (self.macro_binding_visible(m, name, from) || self.ext_proc_macro_public(m, name)) {
+                return None;
             }
             if !visible {
                 if let Some((fd, ns)) = hidden {
@@ -93,6 +103,39 @@ impl Program {
         None
     }
 
+    /// A proc macro `name` that module `m` binds publicly, `m` being of a crate the replay of rustc's
+    /// import resolution did not cover: a registry dependency, or a checked crate whose verdict was
+    /// reused, whose names rustc reads from metadata (rsim.rs ExtTable). Its macro namespace has no
+    /// replayed binding (`macro_binding_visible`), and a `pub use` of a proc macro there makes the
+    /// name public beside a private module that has it too (relax issue 268). Only public bindings
+    /// count: a module whose macro of that name is not re-exported, or that has none, stays private.
+    fn ext_proc_macro_public(&self, m: u32, name: Sym) -> bool {
+        let md = &self.mods[m as usize];
+        if self.sim_own.get(md.krate as usize).copied().unwrap_or(false) {
+            return false;
+        }
+        let krate = self.syms.str(self.crates[md.krate as usize].name);
+        let module = self.def_path(md.def);
+        let n = self.syms.str(name);
+        let scope = crate::macros::MacroScope::new(self.macros.clone());
+        [crate::macro_reg::Kind::Bang, crate::macro_reg::Kind::Attr, crate::macro_reg::Kind::Derive]
+            .into_iter()
+            .any(|kind| scope.public_proc_macro(krate, &module, n, kind).is_some())
+    }
+
+    /// The replay's macro namespace (rsim.rs) binds `name` in module `m` at least as widely as `vis`:
+    /// a re-export of the binding at `vis` is no E0364.
+    fn macro_binding_reexportable(&self, m: u32, name: Sym, vis: BindVis) -> bool {
+        let Some(b) = self.sim_macros.as_ref().and_then(|t| t.get(&(m, name))) else { return false };
+        (b.non_glob.is_some() && !self.vis_wider(vis, b.non_glob_vis)) || (b.glob.is_some() && !self.vis_wider(vis, b.glob_vis))
+    }
+
+    /// The replay's macro namespace (rsim.rs) binds `name` in module `m` where `from` can see it.
+    fn macro_binding_visible(&self, m: u32, name: Sym, from: u32) -> bool {
+        let Some(b) = self.sim_macros.as_ref().and_then(|t| t.get(&(m, name))) else { return false };
+        (b.non_glob.is_some() && self.vis_visible(b.non_glob_vis, from)) || (b.glob.is_some() && self.vis_visible(b.glob_vis, from))
+    }
+
     /// Whether `name` is found in module `m` only through glob imports that bring different
     /// items (rustc_resolve: a glob binding that conflicts with another glob's is ambiguous
     /// when used; E0659). `from`: the module the name is used from.
@@ -101,15 +144,19 @@ impl Program {
     }
 
     /// 0: not ambiguous; 1: two globs of `m` bring different items; 2: only inherited through a
-    /// glob whose module is itself ambiguous for `name`.
+    /// glob whose module is itself ambiguous for `name`. In a checked module, what rustc's import
+    /// resolution has a use of the name find, a name the module binds itself included (a single
+    /// import of an ambiguous name); `skip_direct`: its glob declaration's.
     pub fn glob_ambiguity(&self, m: u32, name: Sym, ns_type: bool, _from: u32, skip_direct: bool) -> u8 {
-        // a checked module: what the replay of rustc's import resolution found
+        // a module of a crate the replay of rustc's import resolution covered: what it found
         if let Some(t) = &self.sim_ambiguity {
-            if self.own_crates.get(self.mods[m as usize].krate as usize).copied().unwrap_or(false) {
+            if self.sim_own.get(self.mods[m as usize].krate as usize).copied().unwrap_or(false) {
                 let md = &self.mods[m as usize];
-                if !skip_direct && (if ns_type { md.types.contains_key(&name) } else { md.values.contains_key(&name) }) { return 0; }
                 let v = t.get(&(m, name, ns_type)).copied().unwrap_or(0);
-                return if skip_direct { v >> 2 } else { v & 3 };
+                if skip_direct { return (v >> 2) & 3; }
+                // (a name Relax binds directly that the replay binds through a glob only: none)
+                if (if ns_type { md.types.contains_key(&name) } else { md.values.contains_key(&name) }) && v & 16 == 0 { return 0; }
+                return v & 3;
             }
         }
         let key = (m, name, ns_type, skip_direct);
@@ -139,28 +186,37 @@ impl Program {
         // a module still being judged answers 0 (glob cycles)
         if let Some(&r) = seen.get(&m) { return r; }
         seen.insert(m, 0);
-        let mut found: Option<DefId> = None;
         let mut out = 0u8;
-        for &(g, _) in &md.globs {
+        // what each glob gives `m` (its own lookup's answers: in a glob cycle a lookup entering at
+        // the glob's module can find another binding); a name `m` binds itself (`skip_direct`):
+        // each glob's module looked up on its own
+        let answers = self.glob_answers(m, name, ns_type).unwrap_or_else(|| md.globs.iter().map(|&(g, _)| {
             let gd = self.def(g);
-            let r = match gd.kind {
-                DefKind::Mod => {
-                    let r = self.glob_binding(gd.sub, name, ns_type);
-                    if r.is_some() && self.glob_ambiguity_in(gd.sub, name, ns_type, false, seen) != 0 { out = out.max(2); }
-                    r
-                }
-                DefKind::Enum => self.lookup_in_container(g, name, false).map(|d| (d, None)),
+            (g, match gd.kind {
+                DefKind::Mod => self.glob_binding(gd.sub, name, ns_type),
+                DefKind::Enum => self.lookup_in_container(g, name, ns_type).map(|d| (d, None)),
                 _ => None,
-            };
-            if let Some((d, v)) = r {
-                if !self.vis_visible(v, m) {
-                    continue;
+            })
+        }).collect());
+        // a glob's module that has the name ambiguous makes it so in `m` when `m` imports that
+        // binding: the first glob's, or a later one's of the same definition at the first one's
+        // visibility (rustc 1.100 `select_glob_decl`; rsim.rs `fold_ext` judges the same way)
+        let mut found: Option<(DefId, BindVis)> = None;
+        for (g, r) in answers {
+            let gd = self.def(g);
+            let Some((d, v)) = r else { continue };
+            if !self.vis_visible(v, m) {
+                continue;
+            }
+            let v = self.vis_min(md.globs.iter().find(|x| x.0 == g).and_then(|x| x.1), v);
+            let mut inherited = || gd.kind == DefKind::Mod && self.glob_ambiguity_in(gd.sub, name, ns_type, false, seen) != 0;
+            match found {
+                None => {
+                    found = Some((d, v));
+                    if inherited() { out = out.max(2); }
                 }
-                match found {
-                    None => found = Some(d),
-                    Some(f) if f != d => out = 1,
-                    _ => {}
-                }
+                Some((f, _)) if f != d => out = 1,
+                Some((_, fv)) => if fv == v && inherited() { out = out.max(2); },
             }
         }
         seen.insert(m, out);
@@ -175,7 +231,9 @@ impl Program {
         let mut m = from;
         loop {
             let md = &self.mods[m as usize];
-            if !skip_direct && if ns_type { md.types.contains_key(&name) } else { md.values.contains_key(&name) } {
+            let direct = !skip_direct && if ns_type { md.types.contains_key(&name) } else { md.values.contains_key(&name) };
+            // (a direct binding of a checked module can still lead to an ambiguous one: a single import)
+            if direct && !(self.sim_ambiguity.is_some() && self.sim_own.get(md.krate as usize).copied().unwrap_or(false)) {
                 return None;
             }
             let ambig = self.glob_ambiguity(m, name, ns_type, from, skip_direct);
@@ -183,9 +241,10 @@ impl Program {
                 let def = self.lookup_in_module(m, name, ns_type, &mut Vec::new())?;
                 return Some(PrivacyError { name, def, import: true, ext: false, ambiguous: true, lint: ambig == 2 });
             }
+            if direct { return None; }
             // the first scope that binds the name settles it (late resolution reports no ambiguity
             // between a scope's glob and an outer scope)
-            if self.sim_ambiguity.as_ref().is_some_and(|t| self.own_crates.get(md.krate as usize).copied().unwrap_or(false) && t.contains_key(&(m, name, ns_type))) {
+            if self.sim_ambiguity.as_ref().is_some_and(|t| self.sim_own.get(md.krate as usize).copied().unwrap_or(false) && t.contains_key(&(m, name, ns_type))) {
                 return None;
             }
             match md.lexical_parent {
@@ -227,12 +286,14 @@ impl Program {
         }
     }
 
-    /// E0603 for the `use` declarations of the own crates (`own[krate]`).
-    pub fn import_privacy_errors(&self, own: &[bool]) -> Vec<String> {
+    /// E0603 for the `use` declarations judged (those of the own crates, or of an edit's files),
+    /// each with its crate and, for an import that never binds in rustc (a path through something
+    /// private), the import's index: rustc_resolve plants a dummy binding for it and counts it used.
+    pub fn import_privacy_errors(&self, j: Judged) -> Vec<(u32, Option<usize>, String)> {
         let mut out = Vec::new();
-        for im in &self.imports {
+        for (i, im) in self.imports.iter().enumerate() {
             let krate = self.mods[im.module as usize].krate;
-            if !own.get(krate as usize).copied().unwrap_or(false) || im.bound & BOUND_INJECTED != 0 {
+            if !j.has_crate(krate) || j.files.is_some_and(|fs| !fs.contains(&im.file)) || im.bound & BOUND_INJECTED != 0 {
                 continue;
             }
             let edition = self.crates[krate as usize].edition;
@@ -250,12 +311,14 @@ impl Program {
                 None
             };
             if let Some(e) = single.or_else(|| self.path_privacy(im.module, im.global, segs, ns, edition < 2018, true)).filter(|e| !e.lint) {
-                out.push(self.record_error(im.file, im.pos, "resolve", self.privacy_message(&e)));
+                // (an ambiguous name still binds: rustc reports the import unused as well)
+                out.push((krate, (!e.ambiguous).then_some(i), self.record_error(im.file, im.pos, "resolve", self.privacy_message(&e))));
             } else if im.glob && im.bound & BOUND_PREFIX_ONLY == 0 && self.glob_of_own_module(im, segs, edition) {
-                out.push(self.record_error(im.file, im.pos, "resolve", "E0432: unresolved import -- cannot glob-import a module into itself".to_string()));
+                // (it binds nothing: rustc reports it unused as well)
+                out.push((krate, None, self.record_error(im.file, im.pos, "resolve", "E0432: unresolved import -- cannot glob-import a module into itself".to_string())));
             } else if !im.glob && im.is_pub && !im.ext {
-                if let Some(msg) = self.cannot_reexport(im, segs, edition) {
-                    out.push(self.record_error(im.file, im.pos, "resolve", msg));
+                if let Some((pos, msg)) = self.cannot_reexport(im, segs, edition) {
+                    out.push((krate, None, self.record_error(im.file, pos, "resolve", msg)));
                 }
             }
         }
@@ -289,18 +352,78 @@ impl Program {
         let def = self.def(d);
         if def.item.0 != u32::MAX {
             if let Some(it) = self.files.get(def.file as usize).and_then(|f| f.ast.items.get(def.item.0 as usize)) {
-                return self.vis_module(def.file, def.scope, &it.vis);
+                return self.vis_module(def.file, def.scope, &it.vis());
             }
         }
         if def.is_pub { None } else { Some(self.mods[def.scope as usize].normal) }
     }
 
     /// E0364 / E0365 (rustc_resolve imports.rs finalize_import): a `pub use` whose every
-    /// resolved binding is less visible than the import itself.
-    fn cannot_reexport(&self, im: &Import, segs: &[(SegKind, Sym)], edition: u16) -> Option<String> {
-        let (_, name) = *segs.last()?;
-        if segs.is_empty() || im.segs.last().map_or(false, |s| s.0 != SegKind::Ident) {
-            return None;
+    /// resolved binding is less visible than the import itself, at the import's use tree.
+    fn cannot_reexport(&self, im: &Import, segs: &[(SegKind, Sym)], edition: u16) -> Option<(u32, String)> {
+        let f = self.files.get(im.file as usize)?;
+        let item = f.ast.items.iter().find(|it| it.lo == im.pos && matches!(it.kind, ItemKind::Use(_)))?;
+        let ItemKind::Use(u) = item.kind else { return None };
+        let pos = self.import_tree_pos(f, &f.ast.row(u).tree, None, 0, im).unwrap_or(im.pos);
+        self.cannot_reexport_message(im, item, segs, edition).map(|m| (pos, m))
+    }
+
+    /// rustc's span for import `im` in `use` tree `tree` (finalize_import's `import.span`): the tree
+    /// that binds it -- the whole tree, or its own one inside a `{..}` group -- from its first
+    /// segment. `start`: where the tree being walked started; `depth`: the segments matched so far.
+    fn import_tree_pos(&self, f: &ParsedFile, tree: &UseTree, start: Option<u32>, depth: usize, im: &Import) -> Option<u32> {
+        let seg_is = |seg: &PathSeg, i: usize| im.segs.get(i).is_some_and(|&(k, s)| f.seg_text(*seg) == match k {
+            SegKind::Super => "super", SegKind::Crate => "crate", SegKind::SelfValue => "self", SegKind::SelfType => "Self", SegKind::Ident => self.syms.str(s),
+        });
+        match *tree {
+            UseTree::Path(seg, next) => {
+                if !seg_is(&seg, depth) { return None; }
+                self.import_tree_pos(f, f.ast.use_tree(next), start.or(Some(f.ast.seg_name(seg).lo)), depth + 1, im)
+            }
+            UseTree::Name(seg, rename) => {
+                let own = f.seg_text(seg);
+                // the last segment, or a `self` that names the path so far (`a::{self as m}`)
+                let leaf = if depth == im.segs.len() { own == "self" } else { depth + 1 == im.segs.len() && seg_is(&seg, depth) };
+                let bind = im.bind.map(|b| self.syms.str(b));
+                let binds = match (rename.get(), bind) { (Some(r), Some(b)) => f.text(r) == b, (None, Some(b)) => own == b || own == "self", _ => true };
+                (leaf && binds).then_some(start.unwrap_or(f.ast.seg_name(seg).lo))
+            }
+            UseTree::Glob => None,
+            UseTree::Group(list) => f.ast.list(list).iter().find_map(|t| self.import_tree_pos(f, t, None, depth, im)),
+        }
+    }
+
+    fn cannot_reexport_message(&self, im: &Import, item: &Item, segs: &[(SegKind, Sym)], edition: u16) -> Option<String> {
+        let (kind, name) = *segs.last()?;
+        let import_vis = self.vis_module(im.file, im.module, &item.vis());
+        let krate_root = self.crates[self.mods[im.module as usize].krate as usize].root_mod;
+        let message = |code: &str, n: &str, bv: BindVis| {
+            if bv == Some(self.mods[krate_root as usize].normal) {
+                format!("{code}: `{n}` is only public within the crate, and cannot be re-exported outside")
+            } else {
+                format!("{code}: `{n}` is private, and cannot be re-exported")
+            }
+        };
+        if kind != SegKind::Ident {
+            // `pub use super as p;` / `pub use super::super as a;` / `pub use super::{self as p};`:
+            // the binding is the module's own, as visible as the module (a crate root: public);
+            // rustc names the keyword the import ends in
+            let m = self.resolve_mod_path(im.module, im.global, segs, edition < 2018, true)?;
+            let d = self.def(m);
+            if d.kind != DefKind::Mod || self.mods[d.sub as usize].parent_mod.is_none() {
+                return None;
+            }
+            let v = self.def_item_vis(m);
+            if !self.vis_wider(import_vis, v) {
+                return None;
+            }
+            let n = match kind {
+                _ if im.bound & BOUND_SELF_ONLY != 0 => "self",
+                SegKind::Super => "super",
+                SegKind::Crate => "crate",
+                _ => "self",
+            };
+            return Some(message("E0365", n, v));
         }
         let parent = if segs.len() == 1 {
             // `pub use foo as bar;`: an item of this module (of the crate root before 2018)
@@ -309,12 +432,11 @@ impl Program {
         } else {
             self.resolve_mod_path(im.module, im.global, &segs[..segs.len() - 1], edition < 2018, true)?
         };
-        // the import's nominal visibility: the `use` item's
-        let f = self.files.get(im.file as usize)?;
-        let item = f.ast.items.iter().find(|it| it.lo == im.pos && matches!(it.kind, ItemKind::Use(_)))?;
-        let import_vis = self.vis_module(im.file, im.module, &item.vis);
         let pd = self.def(parent);
-        let mut any_ok = false;
+        // a macro of that name the module binds as widely re-exports it (a proc macro re-exported
+        // beside a private module of its name, relax issue 268)
+        let mut any_ok = self.lookup_macro_in_container(parent, name)
+            || (pd.kind == DefKind::Mod && (self.macro_binding_reexportable(pd.sub, name, import_vis) || self.ext_proc_macro_public(pd.sub, name)));
         let mut failed: Option<(bool, BindVis)> = None;
         for ns in [true, false] {
             let found = match pd.kind {
@@ -337,14 +459,6 @@ impl Program {
             return None;
         }
         let (ns_type, bv) = failed?;
-        let n = self.syms.str(name);
-        let krate_root = self.crates[self.mods[im.module as usize].krate as usize].root_mod;
-        let crate_private = bv == Some(self.mods[krate_root as usize].normal);
-        let code = if ns_type { "E0365" } else { "E0364" };
-        Some(if crate_private {
-            format!("{code}: `{n}` is only public within the crate, and cannot be re-exported outside")
-        } else {
-            format!("{code}: `{n}` is private, and cannot be re-exported")
-        })
+        Some(message(if ns_type { "E0365" } else { "E0364" }, self.syms.str(name), bv))
     }
 }

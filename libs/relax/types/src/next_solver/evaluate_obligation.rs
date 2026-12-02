@@ -58,6 +58,7 @@ impl Tcx {
                 GenericArg::Lifetime(_) => GenericArg::Lifetime(RegionId::ERASED),
             };
         }
+        let _scratch = self.tys.enter_scratch_if_none();
         let infcx = InferCtxt::new(self, typing_env.mode, typing_env.limit);
 
         infcx.type_implements_trait(prog, typing_env.param_env, trait_ref)

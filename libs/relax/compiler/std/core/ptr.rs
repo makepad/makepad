@@ -26,6 +26,13 @@ pub const fn without_provenance<T>(addr: usize) -> *const T {
 pub const fn without_provenance_mut<T>(addr: usize) -> *mut T {
     addr as *mut T
 }
+/// Reconstitute a pointer using provenance exposed by an earlier pointer-to-integer cast.
+pub const fn with_exposed_provenance<T>(addr: usize) -> *const T {
+    addr as *const T
+}
+pub const fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
+    addr as *mut T
+}
 #[rustc_diagnostic_item = "ptr_read"]
 pub unsafe fn read<T>(src: *const T) -> T {
     im::ptr_read(src)
@@ -64,7 +71,7 @@ pub unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize) {
 pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {
     im::copy_nonoverlapping(src, dst, count)
 }
-#[cfg_attr(not(relax_check), lang = "drop_glue")]
+#[lang = "drop_glue"]
 pub const unsafe fn drop_in_place<T: crate::marker::PointeeSized>(to_drop: *mut T) {
     im::drop_in_place(to_drop)
 }
@@ -128,13 +135,22 @@ pub const fn from_mut<T: crate::marker::PointeeSized>(r: &mut T) -> *mut T {
 #[rustc_layout_scalar_valid_range_start(1)]
 #[rustc_nonnull_optimization_guaranteed]
 #[rustc_diagnostic_item = "NonNull"]
-#[cfg_attr(not(relax_check), lang = "non_null")]
+#[lang = "non_null"]
 pub struct NonNull<T: crate::marker::PointeeSized> {
     pointer: *const T,
 }
 
 impl<T: crate::marker::PointeeSized + crate::marker::Unsize<U>, U: crate::marker::PointeeSized> crate::ops::CoerceUnsized<NonNull<U>> for NonNull<T> {}
 impl<T> NonNull<T> {
+    // library/core/src/ptr/non_null.rs
+    pub fn align_offset(self, align: usize) -> usize {
+        self.as_ptr().align_offset(align)
+    }
+    /// rustc 1.79.0 (pointer_is_aligned): checks the pointer's alignment for `T`.
+    #[must_use]
+    pub fn is_aligned(self) -> bool {
+        self.as_ptr().is_aligned()
+    }
     pub const fn dangling() -> NonNull<T> {
         NonNull { pointer: dangling::<T>() }
     }
@@ -153,17 +169,33 @@ impl<T> NonNull<T> {
     pub const unsafe fn offset(self, count: isize) -> NonNull<T> {
         NonNull { pointer: im::ptr_add(self.pointer, count as usize) }
     }
+    /// rustc 1.80.0 (non_null_convenience): returns the signed distance from the origin in elements.
+    pub const unsafe fn offset_from(self, origin: NonNull<T>) -> isize {
+        unsafe { self.as_ptr().offset_from(origin.as_ptr()) }
+    }
+    /// rustc 1.87.0 (ptr_sub_ptr): returns the unsigned distance from the origin in elements.
+    pub const unsafe fn offset_from_unsigned(self, origin: NonNull<T>) -> usize {
+        unsafe { self.as_ptr().offset_from_unsigned(origin.as_ptr()) }
+    }
     pub const unsafe fn read(self) -> T {
         im::ptr_read(self.pointer)
     }
     pub const unsafe fn read_unaligned(self) -> T {
         read_unaligned(self.pointer)
     }
+    /// rustc 1.80.0 (non_null_convenience): performs a volatile read of the pointed-to value.
+    pub unsafe fn read_volatile(self) -> T {
+        unsafe { read_volatile(self.as_ptr()) }
+    }
     pub const unsafe fn write(self, val: T) {
         im::ptr_write(self.pointer as *mut T, val)
     }
     pub const unsafe fn write_unaligned(self, val: T) {
         write_unaligned(self.pointer as *mut T, val)
+    }
+    /// rustc 1.80.0 (non_null_convenience): performs a volatile write to the pointed-to value.
+    pub unsafe fn write_volatile(self, val: T) {
+        unsafe { write_volatile(self.as_ptr(), val) }
     }
     pub const unsafe fn write_bytes(self, val: u8, count: usize) {
         im::write_bytes(self.pointer as *mut T, val, count)
@@ -218,6 +250,14 @@ impl<T: crate::marker::PointeeSized> NonNull<T> {
     }
     pub const unsafe fn byte_offset(self, count: isize) -> Self {
         NonNull { pointer: self.pointer.wrapping_byte_add(count as usize) }
+    }
+    /// rustc 1.80.0 (non_null_convenience): returns the signed distance between data pointers in bytes.
+    pub const unsafe fn byte_offset_from<U: ?Sized>(self, origin: NonNull<U>) -> isize {
+        unsafe { self.as_ptr().byte_offset_from(origin.as_ptr()) }
+    }
+    /// rustc 1.87.0 (ptr_sub_ptr): returns the unsigned distance between data pointers in bytes.
+    pub const unsafe fn byte_offset_from_unsigned<U: ?Sized>(self, origin: NonNull<U>) -> usize {
+        unsafe { self.as_ptr().byte_offset_from_unsigned(origin.as_ptr()) }
     }
     pub const unsafe fn drop_in_place(self) {
         im::drop_in_place(self.pointer as *mut T)
@@ -319,12 +359,12 @@ impl<T: crate::marker::PointeeSized> !Send for NonNull<T> {}
 impl<T: crate::marker::PointeeSized> !Sync for NonNull<T> {}
 
 // ported from library/core/src/ptr/metadata.rs:56-68,158-169 @8d1a764
-#[cfg_attr(not(relax_check), lang = "pointee_trait")]
+#[lang = "pointee_trait"]
 pub trait Pointee: crate::marker::PointeeSized {
-    #[cfg_attr(not(relax_check), lang = "metadata_type")]
+    #[lang = "metadata_type"]
     type Metadata: crate::fmt::Debug + crate::marker::Copy + crate::marker::Send + crate::marker::Sync + crate::cmp::Ord + crate::hash::Hash + crate::marker::Unpin + crate::marker::Freeze;
 }
-#[cfg_attr(not(relax_check), lang = "dyn_metadata")]
+#[lang = "dyn_metadata"]
 pub struct DynMetadata<Dyn: crate::marker::PointeeSized> {
     _vtable_ptr: NonNull<VTable>,
     _phantom: crate::marker::PhantomData<Dyn>,

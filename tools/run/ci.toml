@@ -1,0 +1,229 @@
+# CI (devhub ci): [ci] is hand-written settings; the other sections are proofs devhub writes.
+
+[job.arm64.macos]
+date = "2026-11-29"
+digest = "db65711435feeb88ec6493ba85531f733501c11bf8537a059c42e579aa7c46dc"
+main = "2e04c58129d49fb883ee2571a19942a6c91a8678"
+work = "9c09f6156e6d71a999a118ec9be7eb29f12d1c5d"
+
+[job.jit_16.linux]
+date = "2026-11-04"
+digest = "5aa540ece367681055b532e41fde3bd9dc53cbb570f62a471e4b19f2edb053b5"
+main = "5f4597d2fb65f354696542829214d4c6b99c39ab"
+work = "7d8695372c6cd232c174a43ee12e1ee51ba72023"
+
+[job.live_allow-c-cached.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_allow-c-dylib.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_allow-c-script-native.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_allow-c.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_boot-panic.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_caught-report.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_check-rustc.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_check-server.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_edit-undone.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_gates.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_hold-back.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_hot-fail-windows.windows]
+date = "2026-12-01"
+digest = "6264389eef04db82366560e132174d1c5d6c7ea47a25c233dfbe5895af81986c"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_hot-fail.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_kinds.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_landing-hold.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_landing-whole.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_reach.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_rebuild.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_relax-app.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_replay.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_restart.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_run-env.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_runner-windows.windows]
+date = "2026-12-01"
+digest = "6264389eef04db82366560e132174d1c5d6c7ea47a25c233dfbe5895af81986c"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_shared-std.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_test-dep-gaps.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_test-dep-keys.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_test-results.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_test-warnings.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_test-workspace.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_two-module-file.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_warm-image-patch.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_warm-image-union.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_warm-manifest-layout.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.live_wm-rest.linux]
+date = "2026-12-01"
+digest = "6957b4695c3cbf65b2362c0e4982b5cb5f542b4e91a538cf90b74c9517884d88"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[job.nocodegen.macos]
+date = "2026-11-29"
+digest = "db65711435feeb88ec6493ba85531f733501c11bf8537a059c42e579aa7c46dc"
+main = "2e04c58129d49fb883ee2571a19942a6c91a8678"
+work = "9c09f6156e6d71a999a118ec9be7eb29f12d1c5d"
+
+[tests.linux]
+date = "2026-11-30"
+digest = "a7183d5c37cb39c6d44c3d2388787c0edc890d471b4e1ba126d6f0a23447b509"
+main = "8743c465f1981eb09de9460f1bf575c0a7a07f83"
+work = "6f7a7f9ee7a34afbd792634971dcaf4def2aee49"

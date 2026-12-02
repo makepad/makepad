@@ -4,8 +4,10 @@
 // held at the fork and never reached exec (makepad-app-aihub: GpuCache -> nvidia-smi with a
 // PR_SET_PDEATHSIG pre_exec, 2026-10-24). Every pre_exec closure here is a fresh instantiation
 // (not compiled before its fork) so that the child is where its code is first reached.
-// Lines starting with "| " must equal real std's (os_diff.sh / core_diff.sh). The same file is the
-// `makepad run relax-fork-busy` program (tools/run/fixture/src/fork_busy.rs, fork_busy.sh).
+// Lines starting with "| " must equal real std's (agree.sh). The file is kept
+// twice, byte-identical: here, for the std diff runners, and as tools/run/fixture/src/os_fork_busy.rs,
+// the `makepad run relax-fork-busy` program (fork_busy.rs, fork_busy.sh), so the fixture crate holds
+// no file from outside itself (tests copy it alone). fork_busy.sh fails when the two differ.
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -74,6 +76,9 @@ fn in_child<const K: usize>() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The longest spawn() call so far, in microseconds (stderr: what a spawn waited for).
+static SPAWN_MAX_US: AtomicUsize = AtomicUsize::new(0);
+
 /// Starts `true` with a pre_exec closure and waits for it, at most 20 s.
 fn fork_once<const K: usize>() -> bool {
     let mut c = Command::new("true");
@@ -81,7 +86,10 @@ fn fork_once<const K: usize>() -> bool {
     unsafe {
         c.pre_exec(|| in_child::<K>());
     }
-    let mut child = match c.spawn() {
+    let t = Instant::now();
+    let spawned = c.spawn();
+    SPAWN_MAX_US.fetch_max(t.elapsed().as_micros() as usize, Ordering::Relaxed);
+    let mut child = match spawned {
         Ok(ch) => ch,
         Err(_) => return false,
     };
@@ -125,6 +133,126 @@ pub fn fork_while_jit_busy() {
     println!("| forks that reached exec: {} of 200", ok);
 }
 
+const SIBLING_SPAWNS: usize = 100;
+
+static HEAT_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Hot code for the tiers: each instantiation a slot of its own, whose calls and loop turn it hot
+/// (its O2, then O3 builds on the compile workers while the spawns below fork).
+#[inline(never)]
+fn hot<const K: usize>(n: u64) -> u64 {
+    let mut x = n ^ K as u64;
+    for i in 0..2000u64 {
+        x = x.rotate_left(5) ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    x
+}
+
+macro_rules! hots {
+    ($n:expr; $($k:literal)*) => {{ let mut s = 0u64; $( s = s.wrapping_add(hot::<$k>($n)); )* s }};
+}
+
+fn heat() {
+    let mut n = 0u64;
+    while !HEAT_STOP.load(Ordering::Relaxed) {
+        let x = hots!(n; 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
+        SINK.fetch_add(x as usize, Ordering::Relaxed);
+        n += 1;
+    }
+}
+
+/// Spawns from four threads at once (each closure new: its code is built for that spawn, through
+/// the compiler's owner, while another thread forks), with hot loops tiering up beside them. Under
+/// `makepad run` a spawn's fork once waited for every compile job to end: for O3 builds, and for
+/// good where a job waited on an owner request the pause held back (a devhub test gate hung 26 min
+/// in a spawn, 2026-11-04).
+#[test]
+fn a03_concurrent_spawns_while_tiers_build() {
+    concurrent_spawns_while_tiers_build();
+}
+
+/// The test's body (also run by `relax-fork-busy`).
+pub fn concurrent_spawns_while_tiers_build() {
+    HEAT_STOP.store(false, Ordering::Relaxed);
+    let heaters: Vec<_> = (0..3).map(|_| std::thread::spawn(heat)).collect();
+    let spawners = vec![
+        std::thread::spawn(|| { let mut ok = 0usize; forks!(ok; 101 102 103 104 105 106 107 108 109 110 111 112); ok }),
+        std::thread::spawn(|| { let mut ok = 0usize; forks!(ok; 201 202 203 204 205 206 207 208 209 210 211 212); ok }),
+        std::thread::spawn(|| { let mut ok = 0usize; forks!(ok; 301 302 303 304 305 306 307 308 309 310 311 312); ok }),
+        std::thread::spawn(|| { let mut ok = 0usize; forks!(ok; 401 402 403 404 405 406 407 408 409 410 411 412); ok }),
+    ];
+    let ok: usize = spawners.into_iter().map(|s| s.join().unwrap()).sum();
+    HEAT_STOP.store(true, Ordering::Relaxed);
+    for h in heaters {
+        h.join().unwrap();
+    }
+    println!("| concurrent spawns that reached exec: {} of 48", ok);
+    eprintln!("os_fork_busy: longest spawn {:.1} ms", SPAWN_MAX_US.load(Ordering::Relaxed) as f64 / 1e3);
+}
+
+/// Spawns from four threads at once: no child holds another spawn's descriptor. Between `pipe` and
+/// `fcntl(FD_CLOEXEC)` another thread's fork left a spawn's error pipe open in its child, and the
+/// spawn read that pipe until that child ended (a devhub test's hub held its lease table through
+/// it, and its tools waited for the run that never started, 2026-11-04). What is counted is that
+/// cause: the descriptors each child holds once it echoed a byte, beyond those a child spawned
+/// alone first holds there (what every child inherits). A spawn's duration counted a slow first
+/// build of its closure under the JIT on a loaded box as such a wait (agree, 2026-11-14). Real
+/// std's `pipe2` has no such moment on Linux; macOS has no pipe2 (in real std either) and no /proc,
+/// so nothing is counted there.
+#[test]
+fn a04_spawns_never_wait_for_each_others_children() {
+    spawns_never_wait_for_each_others_children();
+}
+
+/// `cat` through std's fork path (a pre_exec closure), with its stdin and stdout piped.
+fn echo_child() -> std::process::Child {
+    let mut c = Command::new("cat");
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    unsafe {
+        c.pre_exec(|| Ok(()));
+    }
+    c.spawn().unwrap()
+}
+
+/// The descriptors `c` holds once it echoed a byte (Linux: /proc/<pid>/fd), or None where they
+/// cannot be read; then `c` is ended. The echo comes after its exec closed what the fork copied
+/// with close-on-exec and after its own start (the dynamic loader opens its libraries as fd 3).
+fn held_fds(mut c: std::process::Child) -> Option<std::collections::BTreeSet<u32>> {
+    use std::io::{Read, Write};
+    let mut byte = [0u8; 1];
+    let echoed = c.stdin.as_mut().is_some_and(|i| i.write_all(b"x").is_ok()) && c.stdout.as_mut().is_some_and(|o| o.read_exact(&mut byte).is_ok());
+    let fds = if echoed { std::fs::read_dir(format!("/proc/{}/fd", c.id())).ok() } else { None };
+    let fds = fds.map(|d| d.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect());
+    let _ = c.kill();
+    let _ = c.wait();
+    fds
+}
+
+/// The test's body (also run by `relax-fork-busy`).
+pub fn spawns_never_wait_for_each_others_children() {
+    let inherited = held_fds(echo_child());
+    let holding = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..SIBLING_SPAWNS {
+                    if let (Some(base), Some(fds)) = (&inherited, held_fds(echo_child())) {
+                        if !fds.is_subset(base) {
+                            holding.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let holding = holding.load(Ordering::Relaxed);
+    if cfg!(target_os = "linux") {
+        println!("| children holding another spawn's descriptor: {holding}");
+    } else {
+        eprintln!("os_fork_busy: a child's descriptors are read from /proc, which only Linux has");
+    }
+}
+
 trait Probe: Sync {
     fn go(&self) -> i32;
 }
@@ -143,7 +271,7 @@ impl Probe for ParentCheck {
 /// code names): under the JIT the child ends before exec at the unbuilt fn, the spawn builds it
 /// and forks again -- the spawn succeeds as with real std, and never hangs.
 #[test]
-fn a02_pre_exec_through_a_vtable() {
+fn a05_pre_exec_through_a_vtable() {
     let o: &'static dyn Probe = Box::leak(Box::new(ParentCheck(std::env::args().count() as i32)));
     for round in 0..2 {
         let st = unsafe {

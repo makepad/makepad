@@ -19,6 +19,7 @@ impl<'a> Utf8Chunk<'a> {
     }
 }
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 #[derive(Clone)]
 pub struct Utf8Chunks<'a> {
     source: &'a [u8],

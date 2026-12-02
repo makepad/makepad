@@ -79,8 +79,15 @@ fn round11_rpitit_rejects_e0477_and_accepts_declared_outlives() {
         let source = format!("trait Copy {{}} impl<'x> Copy for &'x u32 {{}} trait Tr {{ fn f<'a, 'b>(_: &'a u32, x: &'b u32) -> impl Copy + 'a{clause}; }} struct S; impl Tr for S {{ fn f<'a, 'b>(_: &'a u32, x: &'b u32) -> &'b u32{clause} {{ x }} }}");
         let (p,t) = program(&source, if positive { "rpitit_yes" } else { "rpitit_no" });
         let method = *p.trait_item_def_id.keys().find(|&&d| p.def(d).kind == crate::program::DefKind::AssocFn).unwrap();
-        let r = t.collect_return_position_impl_trait_in_trait_tys(&p,method);
-        assert_eq!(r.is_ok(),positive,"{r:?}");
+        let r = t.collect_return_position_impl_trait_in_trait_tys(&p,method).expect("the RPITIT collection");
+        // compare_impl_item.rs:704-706: the region error is reported (E0477, the item bound `'a` the
+        // hidden type `&'b u32` does not meet), and the hidden type is an error
+        let (errors, _) = t.dcx.drain_reported();
+        assert_eq!(r.iter().all(|&(_, ty)| !t.tys.has_error(ty)), positive, "{r:?}");
+        if positive { assert!(errors.is_empty(), "{errors:?}"); } else {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].message, "E0477: the type `&u32` does not fulfill the required lifetime");
+        }
     }
 }
 #[test]
@@ -186,16 +193,33 @@ fn round12_coherence_distinguishes_upstream_downstream_and_local_ownership() {
         assert_eq!(actual,expected);
     }
     let tr=TraitRef { def_id:named(&p,"Foreign"),args:vec![GenericArg::Type(unknown),GenericArg::Type(local_ty)] };
-    let result=coherence::orphan_check_trait_ref(&t,&p,&tr,1,coherence::InCrate::Local { mode: coherence::OrphanCheckMode::Proper },&mut |ty| { let ty = infcx.shallow_resolve(ty); (ty, Ok(ty)) }).unwrap();
+    let result=coherence::orphan_check_trait_ref(&t,&p,&tr,1,coherence::InCrate::Local,&mut |ty| { let ty = infcx.shallow_resolve(ty); (ty, Ok(ty)) }).unwrap();
     assert!(matches!(result,Err(coherence::OrphanCheckErr::UncoveredTyParams { local_ty:Some(t),.. }) if t==local_ty));
 }
+/// A check of named crates builds their traits' specialization graphs on the pool: it reports
+/// the overlaps a check on one thread reports, each trait's once.
 #[test]
-fn round33_orphan_check_compat_mode_accepts_uncovered_projection() {
+fn pooled_overlap_checks_report_what_one_thread_reports() {
+    let source: String = (0..48).map(|i| format!("trait T{i} {{}} struct S{i}; impl T{i} for S{i} {{}} impl T{i} for S{i} {{}} ")).collect();
+    let reports = |crates: Option<&[u32]>| {
+        let (p, mut t) = program(&source, if crates.is_some() { "pooled-overlap" } else { "serial-overlap" });
+        t.check_coherence_of(&p, crates);
+        let (errors, warnings) = t.dcx.drain_reported();
+        let mut said: Vec<String> = errors.iter().chain(&warnings).map(|d| format!("{d:?}")).chain(t.errors.iter().cloned()).collect();
+        // (the two loads differ in their file's name alone)
+        for line in &mut said { *line = line.replace("pooled-overlap", "overlap").replace("serial-overlap", "overlap"); }
+        said.sort();
+        said
+    };
+    let pooled = reports(Some(&[0]));
+    assert_eq!(pooled.iter().filter(|e| e.contains("E0119")).count(), 48, "{pooled:#?}");
+    assert_eq!(pooled, reports(None));
+}
+#[test]
+fn round33_orphan_check_an_uncovered_parameter_in_a_projection_is_uncovered() {
     // rustc_hir_analysis/src/coherence/orphan.rs:20-50,305-385 + rustc_next_trait_solver
-    // coherence.rs (Alias arm): an uncovered type parameter inside a rigid projection fails in
-    // Proper mode and passes in Compat mode (future-compat lint); a bare `T` fails in both.
-    // (the future-compat lint goes to the lint sink, which only collects while lints are on)
-    crate::lint::enable();
+    // coherence.rs (Alias arm): an uncovered type parameter inside a rigid projection fails as a bare `T` does
+    // (rustc's Compat mode, which passes it behind a future-compat lint, is left out: rustc issue 99554).
     let sess = &std::sync::Arc::new(crate::Session::default());
     let mut prog = Program::new(sess);
     let dir = std::env::temp_dir().join(format!("relax-r33-orphan-{}", std::process::id()));
@@ -211,20 +235,16 @@ fn round33_orphan_check_compat_mode_accepts_uncovered_projection() {
     let mut t = Tcx::new(); t.collect(&prog);
     let impls: Vec<DefId> = (0..prog.defs.len() as u32).map(DefId).filter(|&d| prog.def(d).kind == crate::program::DefKind::Impl).collect();
     assert_eq!(impls.len(), 4);
+    use coherence::OrphanCheckErr;
     // coherence.rs Adt arm: a #[fundamental] type is looked through, a plain foreign one is not.
-    assert!(t.orphan_check_impl(&prog, impls[2], Proper).is_ok());
-    assert!(matches!(t.orphan_check_impl(&prog, impls[3], Proper), Err(OrphanCheckErr::NonLocalInputType(_))));
-    use coherence::{OrphanCheckMode::{Proper, Compat}, OrphanCheckErr};
-    assert!(matches!(t.orphan_check_impl(&prog, impls[0], Proper), Err(OrphanCheckErr::UncoveredTyParams { .. })));
-    assert!(t.orphan_check_impl(&prog, impls[0], Compat).is_ok());
-    for mode in [Proper, Compat] {
-        assert!(matches!(t.orphan_check_impl(&prog, impls[1], mode), Err(OrphanCheckErr::UncoveredTyParams { .. })), "{mode:?}");
+    assert!(t.orphan_check_impl(&prog, impls[2]).is_ok());
+    assert!(matches!(t.orphan_check_impl(&prog, impls[3]), Err(OrphanCheckErr::NonLocalInputType(_))));
+    for imp in [impls[0], impls[1]] {
+        assert!(matches!(t.orphan_check_impl(&prog, imp), Err(OrphanCheckErr::UncoveredTyParams { .. })));
     }
-    // The collection-time check reports E0210 for the bare parameter only and warns for the projection.
-    assert_eq!(t.errors.iter().filter(|e| e.contains("E0210")).count(), 1, "{:?}", t.errors);
+    // The collection-time check reports E0210 for the projection and the bare parameter.
+    assert_eq!(t.errors.iter().filter(|e| e.contains("E0210")).count(), 2, "{:?}", t.errors);
     assert_eq!(t.errors.iter().filter(|e| e.contains("E0117")).count(), 1, "{:?}", t.errors);
-    let (_, warnings) = crate::lint::take();
-    assert!(warnings.iter().any(|w| w.contains("uncovered_param_in_projection")), "{warnings:?}");
 }
 #[test]
 fn round33_elaboration_dedups_alpha_equivalent_supertraits() {
@@ -329,6 +349,17 @@ fn closure_clone_requires_captured_places_not_storage_roots() {
 }
 
 #[test]
+fn closure_storage_keeps_nested_owned_paths() {
+    let (p,t) = program("struct Good(u32); struct Inner { good: Good, retained: u64 } struct Outer { inner: Inner, other: u64 } fn owner(pair: Outer) { let closure = move || pair.inner.good; }", "nested_storage");
+    let state = crate::tcx::EvalState::new();
+    let cx = crate::tcx::EvalCx::new(&p, &t, crate::tcx::TypingEnv::fully_monomorphized(&p), &state);
+    let body = crate::typeck::instantiate_body(&cx, &p, &t, named(&p,"owner"), &[]);
+    assert!(body.errors.is_empty(), "{:?}", body.errors);
+    let storage = crate::layout::ClosureStorage::new(&t, &body, body.closures[0]);
+    assert_eq!(storage.owned_paths, vec![Some(vec![vec![0, 0]])]);
+}
+
+#[test]
 fn closure_storage_layout_keeps_root_slots_and_drop_flags() {
     let (p,t) = program("struct Good(u32); struct Pair { good: Good, bad: u64 } fn owner(pair: Pair) { let closure = move || pair.good; }", "storage_layout");
     let state = crate::tcx::EvalState::new();
@@ -339,7 +370,7 @@ fn closure_storage_layout_keeps_root_slots_and_drop_flags() {
     let storage = crate::layout::ClosureStorage::new(&t,&body,expr);
     assert!(storage.drop_flags); assert_eq!(storage.fields.len(),2);
     assert_eq!(storage.fields[1],t.tys.u8_);
-    assert_eq!(storage.owned_fields,vec![Some(vec![0])]);
+    assert_eq!(storage.owned_paths,vec![Some(vec![vec![0]])]);
     let layouts = crate::layout::Layouts::new(); let lcx = crate::layout::LayoutCx::new(&p);
     let record = layouts.closure_storage_layout(&lcx,&t,closure);
     let tuple = t.tys.intern(TyKind::Tuple(t.tys.mk_list(&storage.fields)));
@@ -1369,6 +1400,40 @@ fn round41_preempted_typeck_can_be_checked_later() {
     assert!(body.errors.is_empty(), "{:?}", body.errors);
 }
 
+/// A constant's typeck preempted while the borrow check qualifies it (`BuildProvider::mir_const_qualif`, a
+/// `thread_local!` initializer or a `const` the body reads) unwinds as the preemption it is: the JIT retries the
+/// body. Caught as "typeck panicked", the body was left unchecked and reported as an internal error.
+#[test]
+fn a_preempted_constant_typeck_unwinds_through_its_qualification() {
+    use crate::mir::transform::qualifs::ConstQualifsProvider;
+    let (prog, tcx) = program("const C: u32 = 1 + 2;\nfn reads() -> u32 { C }", "preempt_qualif");
+    let c = named(&prog, "C");
+    let provider = crate::mir::build::driver::BuildProvider { prog: &prog, tcx: &tcx, memo: Default::default() };
+    let writer = crate::preempt::WriterWaiting::new();
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _on = crate::preempt::Preemptible::on();
+        provider.mir_const_qualif(c)
+    }));
+    assert!(first.as_ref().is_err_and(|p| crate::preempt::is_preempted(&**p)), "the preemption became the constant's qualification: {:?}", first.as_ref().ok());
+    drop(writer);
+    let again = provider.mir_const_qualif(c);
+    assert!(again.is_ok(), "the constant is not qualified once the writer is done (a stale in-progress mark?): {again:?}");
+}
+
+/// The panic of a check that reaches an anonymous const nobody fed names it: this message is the
+/// reason of the ledger's checker_panic record. A const parameter's path (`[u8; N]`) lowers to the
+/// parameter, and its holder's lowering feeds nothing (an anonymous const of a static's type, typed
+/// before anything lowered the static, is fed by lowering it: const_eval tests
+/// an_anonymous_constant_typed_before_its_holder_is_lowered).
+#[test]
+fn an_unfed_anonymous_const_panic_names_the_const() {
+    let (prog, tcx) = program("pub fn nf<const N: usize>() -> [u8; N] { [0; N] }", "unfed_anon_const");
+    let messages: Vec<String> = (0..prog.defs.len()).map(|i| DefId(i as u32)).filter(|d| prog.def(*d).kind == crate::program::DefKind::AnonConst).filter_map(|d| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { tcx.typeck(&prog, d); })).err().map(|p| p.downcast_ref::<String>().cloned().unwrap_or_default())
+    }).collect();
+    assert!(messages.iter().any(|m| m.starts_with("anonymous const type of `unfed_anon_const::nf::{constant#") && m.contains("its holder never fed it")), "{messages:?}");
+}
+
 #[test]
 fn round42_borrowck_forwards_preemption_after_typeck() {
     let (prog, mut tcx) = program("#[lang = \"sized\"] trait Sized {} #[lang = \"copy\"] trait Copy {} fn target<T>(x: T) { let y = x; }", "borrowck_preempt");
@@ -1395,9 +1460,12 @@ fn round42_borrowck_forwards_preemption_after_typeck() {
 #[test]
 fn round50_resolve_weak_candidate_pairing() {
     // Nightly rustc_next_trait_solver/src/solve/eval_ctxt/probe.rs:33-49
-    // @8d1a764 pairs every candidate through the probe. Exercise the actual
-    // unicode-bidi body and its inferred Iterator/Index/
-    // Clone/TextSource obligations. Test assertions stay enabled in release.
+    // @8d1a764 pairs every candidate through the probe. The body has the shape of
+    // unicode-bidi's resolve_weak, the fn this was found on, and its kinds of
+    // obligations: a `?Sized` param with a lifetime-generic trait bound and an
+    // iterator associated type, `&mut Range` and flattened ranges as iterators,
+    // slice Index/IndexMut, Clone, an `impl Iterator` return, a closure and a fn
+    // item as predicates, and Vec extend. Test assertions stay enabled in release.
     let session = std::sync::Arc::new(crate::Session::default());
     let mut prog = Program::new(&session);
     let std = concat!(env!("CARGO_MANIFEST_DIR"), "/../compiler/std");
@@ -1407,10 +1475,79 @@ fn round50_resolve_weak_candidate_pairing() {
         let krate = prog.load_crate(name, &file, 2021, crate::cfg::CfgSet::host(&session, &[]), deps.clone()).unwrap();
         deps.push((prog.syms.intern(name), krate));
     }
-    let file = std::env::var("MAKEPAD_RUN_BIDI_SOURCE").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../../libs/unicode/unicode-bidi/src/lib.rs").into());
-    prog.load_crate("unicode_bidi", &file, 2018, crate::cfg::CfgSet::host(&session, &[]), deps).unwrap();
+    let source = r#"
+#![no_std]
+extern crate alloc;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Class { Strong, Weak, Neutral, Removed }
+
+pub trait Source<'t> {
+    type Chars: Iterator<Item = char>;
+    fn char_at(&self, index: usize) -> Option<(char, usize)>;
+    fn chars(&'t self) -> Self::Chars;
+}
+
+impl<'t> Source<'t> for str {
+    type Chars = core::str::Chars<'t>;
+    fn char_at(&self, index: usize) -> Option<(char, usize)> {
+        self[index..].chars().next().map(|c| (c, c.len_utf8()))
+    }
+    fn chars(&'t self) -> Self::Chars { str::chars(self) }
+}
+
+pub struct Sequence { pub runs: Vec<Range<usize>>, pub eos: Class }
+
+impl Sequence {
+    pub fn forwards_from(&self, pos: usize, run: usize) -> impl Iterator<Item = usize> + '_ {
+        self.runs[run..].iter().map(move |r| r.start.max(pos)..r.end).flatten()
+    }
+}
+
+fn kept(class: &Class) -> bool { *class != Class::Removed }
+
+pub fn resolve_weak<'a, T: Source<'a> + ?Sized>(text: &'a T, sequence: &Sequence, classes: &mut [Class]) {
+    let mut pending = Vec::new();
+    let mut removed = Vec::new();
+    for (run_index, run) in sequence.runs.iter().enumerate() {
+        for i in &mut run.clone() {
+            if classes[i] == Class::Removed {
+                removed.push(i);
+                continue;
+            }
+            if let Some((_, len)) = text.char_at(i) {
+                let next = sequence.forwards_from(i + len, run_index).map(|j| classes[j]).find(kept).unwrap_or(sequence.eos);
+                classes[i] = match (classes[i], next) {
+                    (Class::Weak, Class::Strong) => Class::Strong,
+                    (_, _) => Class::Neutral,
+                };
+            } else {
+                classes[i] = classes[i - 1];
+            }
+            pending.extend(removed.clone());
+            for j in &pending {
+                classes[*j] = Class::Neutral;
+            }
+            pending.clear();
+            removed.clear();
+        }
+    }
+    for i in sequence.runs.iter().cloned().flatten() {
+        if classes[i] == Class::Weak {
+            classes[i] = Class::Strong;
+        }
+    }
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("relax-round50-pairing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap(); let path = dir.join("lib.rs");
+    std::fs::write(&path, source).unwrap();
+    prog.load_crate("pairing", path.to_str().unwrap(), 2018, crate::cfg::CfgSet::host(&session, &[]), deps).unwrap();
     prog.prelude_crate = Some(0);
     prog.resolve_imports();
+    std::fs::remove_file(&path).unwrap(); std::fs::remove_dir(&dir).unwrap();
     assert!(prog.errors.is_empty(), "{:?}", prog.errors);
     let mut tcx = Tcx::new(); tcx.collect(&prog);
     let owner = named(&prog, "resolve_weak");

@@ -107,29 +107,29 @@ impl Tcx {
     }
 
     pub fn own_clauses_of(&self, prog: &Program, def: DefId) -> &[Predicate] {
-        &self.declaration_queries(prog, def).own_clauses.get_or_init_cyclic(|| self.own_clauses_uncached(prog, def)).0
+        &self.declaration_queries(prog, def).own_clauses.get_or_init_cyclic(|| crate::body_facts::item_text(prog, def, crate::body_facts::ItemCell::Declaration, || self.own_clauses_uncached(prog, def))).0
     }
 
     /// The errors of lowering the definition's clauses (see `own_clauses_uncached`).
     pub fn own_clauses_errors(&self, prog: &Program, def: DefId) -> &[String] {
-        &self.declaration_queries(prog, def).own_clauses.get_or_init_cyclic(|| self.own_clauses_uncached(prog, def)).1
+        &self.declaration_queries(prog, def).own_clauses.get_or_init_cyclic(|| crate::body_facts::item_text(prog, def, crate::body_facts::ItemCell::Declaration, || self.own_clauses_uncached(prog, def))).1
     }
 
     /// rustc_hir_analysis/src/collect/item_bounds.rs: elaboration belongs to the provider.
     pub fn item_bounds(&self, prog: &Program, def_id: DefId) -> &[Predicate] {
-        self.declaration_queries(prog, def_id).item_bounds.get_or_init_cyclic(|| self.item_bounds_uncached(prog, def_id))
+        self.declaration_queries(prog, def_id).item_bounds.get_or_init_cyclic(|| crate::body_facts::item_text(prog, def_id, crate::body_facts::ItemCell::Declaration, || self.item_bounds_uncached(prog, def_id)))
     }
     fn item_bounds_uncached(&self, prog: &Program, def_id: DefId) -> Vec<Predicate> {
         let mut out = Vec::new();
         for bound in self.explicit_item_bounds(prog, def_id) {
-            for predicate in self.supertraits(prog, bound.clone()) {
+            for predicate in self.elaborate(prog, bound.clone()) {
                 if !out.contains(&predicate) { out.push(predicate); }
             }
         }
         out
     }
     pub fn explicit_item_bounds(&self, prog: &Program, def_id: DefId) -> &[Predicate] {
-        self.declaration_queries(prog, def_id).explicit_item_bounds.get_or_init_cyclic(|| self.explicit_item_bounds_uncached(prog, def_id))
+        self.declaration_queries(prog, def_id).explicit_item_bounds.get_or_init_cyclic(|| crate::body_facts::item_text(prog, def_id, crate::body_facts::ItemCell::Declaration, || self.explicit_item_bounds_uncached(prog, def_id)))
     }
     pub(crate) fn explicit_item_bounds_uncached(&self, prog: &Program, def_id: DefId) -> Vec<Predicate> {
         match prog.impl_trait_in_trait_data.get(&def_id) {
@@ -317,6 +317,15 @@ impl Tcx {
             if !trait_regions.contains(&index) && !collector.used.contains(&index) { result[index as usize] = V::Bi; }
         }
         result
+    }
+}
+
+impl Tcx {
+    /// `ty` with the RPITIT projections of the trait fn `fn_def_id`'s own signature written as their opaques: what
+    /// they normalize to in its default body, whose param env has `<Self as Trait>::{synthetic} == opaque`
+    /// (ImplTraitInTraitFinder, param_env.rs). rustc's MIR takes the body's typeck-normalized signature.
+    pub(crate) fn own_rpitit_projections_as_opaques(&self, prog: &Program, fn_def_id: DefId, ty: TyId) -> TyId {
+        AssocTyToOpaque { tcx: self, prog, fn_def_id }.fold_ty(&self.tys, ty, 0)
     }
 }
 

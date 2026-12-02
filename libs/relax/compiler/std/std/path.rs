@@ -268,6 +268,7 @@ const BODY: u8 = 2;
 const DONE: u8 = 3;
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Components<'a> {
     // the path left to parse components from
     path: &'a [u8],
@@ -593,6 +594,7 @@ impl<'a> fmt::Debug for Components<'a> {
 }
 
 #[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Iter<'a> {
     inner: Components<'a>,
 }
@@ -600,6 +602,28 @@ pub struct Iter<'a> {
 impl<'a> Iter<'a> {
     pub fn as_path(&self) -> &'a Path {
         self.inner.as_path()
+    }
+}
+
+// library/std/src/path.rs: the rest of the path still to iterate, as a path.
+impl AsRef<Path> for Components<'_> {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+impl AsRef<OsStr> for Components<'_> {
+    fn as_ref(&self) -> &OsStr {
+        self.as_path().as_os_str()
+    }
+}
+impl AsRef<Path> for Iter<'_> {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+impl AsRef<OsStr> for Iter<'_> {
+    fn as_ref(&self) -> &OsStr {
+        self.as_path().as_os_str()
     }
 }
 
@@ -623,6 +647,7 @@ impl<'a> DoubleEndedIterator for Iter<'a> {
 }
 
 #[derive(Copy, Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Ancestors<'a> {
     next: Option<&'a Path>,
 }
@@ -658,6 +683,15 @@ pub struct Path {
 #[derive(Clone, Default)]
 pub struct PathBuf {
     inner: OsString,
+}
+
+/// rustc's validate_extension: `set_extension` and `add_extension` panic on a separator in the extension.
+fn validate_extension(extension: &OsStr) {
+    for &b in extension.as_encoded_bytes() {
+        if is_sep_byte(b) {
+            panic!("extension cannot contain path separators: {:?}", extension);
+        }
+    }
 }
 
 /// (stem-or-name, extension) split of a file name at its last dot.
@@ -779,11 +813,32 @@ impl Path {
             None => Err(StripPrefixError(())),
         }
     }
+    /// rustc 1.100.0 (trim_prefix_suffix): `self` without the leading `base` components, else `self`
+    pub fn trim_prefix<P: AsRef<Path>>(&self, base: P) -> &Path {
+        self.strip_prefix(base).unwrap_or(self)
+    }
     pub fn starts_with<P: AsRef<Path>>(&self, base: P) -> bool {
         iter_after(self.components(), base.as_ref().components()).is_some()
     }
     pub fn ends_with<P: AsRef<Path>>(&self, child: P) -> bool {
         iter_after_back(self.components(), child.as_ref().components())
+    }
+    /// rustc 1.91.0 (path_file_prefix): the file name up to its first dot past the first byte (`a` of
+    /// `a.tar.gz`, `.x` of `.x.y`), the whole name when there is none or it is `..`
+    pub fn file_prefix(&self) -> Option<&OsStr> {
+        let name = self.file_name()?;
+        let b = name.as_encoded_bytes();
+        if b == b".." {
+            return Some(name);
+        }
+        match b[1..].iter().position(|c| *c == b'.') {
+            Some(i) => Some(OsStr::from_raw_bytes(&b[..i + 1])),
+            None => Some(name),
+        }
+    }
+    /// rustc 1.98.0 (path_is_empty)
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
     pub fn file_stem(&self) -> Option<&OsStr> {
         match self.file_name() {
@@ -822,6 +877,12 @@ impl Path {
     pub fn with_extension<S: AsRef<OsStr>>(&self, extension: S) -> PathBuf {
         let mut buf = self.to_path_buf();
         buf.set_extension(extension);
+        buf
+    }
+    /// rustc 1.91.0 (path_add_extension): `self` with `extension` appended to its file name (`add_extension`)
+    pub fn with_added_extension<S: AsRef<OsStr>>(&self, extension: S) -> PathBuf {
+        let mut buf = self.to_path_buf();
+        buf.add_extension(extension);
         buf
     }
     pub fn components(&self) -> Components<'_> {
@@ -964,11 +1025,7 @@ impl PathBuf {
     }
     pub fn set_extension<S: AsRef<OsStr>>(&mut self, extension: S) -> bool {
         let extension = extension.as_ref();
-        for b in extension.as_encoded_bytes() {
-            if is_sep_byte(*b) {
-                panic!("extension cannot contain path separators: {:?}", extension);
-            }
-        }
+        validate_extension(extension);
         let end = match self.file_stem() {
             None => return false,
             Some(stem) => {
@@ -985,11 +1042,41 @@ impl PathBuf {
         }
         true
     }
+    /// rustc 1.91.0 (path_add_extension): `extension` appended to the file name after a dot, a trailing
+    /// separator dropped; false (nothing done) without a file name, an empty `extension` changes nothing
+    pub fn add_extension<S: AsRef<OsStr>>(&mut self, extension: S) -> bool {
+        let extension = extension.as_ref();
+        validate_extension(extension);
+        let end = match self.file_name() {
+            None => return false,
+            Some(name) => {
+                let base = self.inner.as_encoded_bytes().as_ptr() as usize;
+                name.as_encoded_bytes().as_ptr() as usize + name.len() - base
+            }
+        };
+        let new = extension.as_encoded_bytes();
+        if !new.is_empty() {
+            let v = self.inner.vec_mut();
+            v.truncate(end);
+            v.reserve_exact(new.len() + 1);
+            v.push(b'.');
+            v.extend_from_slice(new);
+        }
+        true
+    }
     pub fn as_mut_os_string(&mut self) -> &mut OsString {
         &mut self.inner
     }
     pub fn into_os_string(self) -> OsString {
         self.inner
+    }
+    /// rustc 1.98.0 (pathbuf_into_string): the path as a `String` when it is UTF-8, else itself back
+    pub fn into_string(self) -> Result<String, PathBuf> {
+        self.inner.into_string().map_err(PathBuf::from)
+    }
+    /// rustc 1.89.0 (os_string_pathbuf_leak)
+    pub fn leak<'a>(self) -> &'a mut Path {
+        unsafe { &mut *(self.inner.leak() as *mut OsStr as *mut Path) }
     }
     pub fn into_boxed_path(self) -> Box<Path> {
         let raw = Box::into_raw(self.inner.into_boxed_os_str()) as *mut Path;
@@ -1003,6 +1090,21 @@ impl PathBuf {
     }
     pub fn reserve(&mut self, additional: usize) {
         self.inner.reserve(additional)
+    }
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.inner.reserve_exact(additional)
+    }
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), core::collections::TryReserveError> {
+        self.inner.try_reserve(additional)
+    }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), core::collections::TryReserveError> {
+        self.inner.try_reserve_exact(additional)
+    }
+    pub fn shrink_to_fit(&mut self) {
+        self.inner.shrink_to_fit()
+    }
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.inner.shrink_to(min_capacity)
     }
 }
 
@@ -1095,6 +1197,13 @@ impl From<OsString> for PathBuf {
         PathBuf { inner: s }
     }
 }
+/// `"a/b".parse::<PathBuf>()`, as real std (it never fails).
+impl core::str::FromStr for PathBuf {
+    type Err = core::convert::Infallible;
+    fn from_str(s: &str) -> Result<PathBuf, core::convert::Infallible> {
+        Ok(PathBuf::from(s))
+    }
+}
 impl From<PathBuf> for OsString {
     fn from(p: PathBuf) -> OsString {
         p.inner
@@ -1176,11 +1285,49 @@ impl Ord for Path {
         Ord::cmp(&self.components(), &other.components())
     }
 }
+/// Real std's hash (std path.rs): the byte runs between separators, skipping a `.` component
+/// after a separator as `components()` does, then a mix of the run lengths, so a path hashes
+/// the same in a Relax program as in a rustc-built one.
 impl Hash for Path {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        for c in self.components() {
-            c.hash(h);
+        let bytes = self.bytes();
+        let (prefix_len, verbatim) = match parse_prefix(&self.inner) {
+            Some(prefix) => {
+                prefix.hash(h);
+                (prefix.len(), prefix.is_verbatim())
+            }
+            None => (0, false),
+        };
+        let bytes = &bytes[prefix_len..];
+        let mut component_start = 0;
+        let mut chunk_bits: usize = 0;
+        for i in 0..bytes.len() {
+            let is_sep = if verbatim { is_verbatim_sep(bytes[i]) } else { is_sep_byte(bytes[i]) };
+            if is_sep {
+                if i > component_start {
+                    let to_hash = &bytes[component_start..i];
+                    chunk_bits = chunk_bits.wrapping_add(to_hash.len());
+                    chunk_bits = chunk_bits.rotate_right(2);
+                    h.write(to_hash);
+                }
+                component_start = i + 1;
+                let tail = &bytes[component_start..];
+                if !verbatim {
+                    component_start += match tail {
+                        [b'.'] => 1,
+                        [b'.', sep, ..] if is_sep_byte(*sep) => 1,
+                        _ => 0,
+                    };
+                }
+            }
         }
+        if component_start < bytes.len() {
+            let to_hash = &bytes[component_start..];
+            chunk_bits = chunk_bits.wrapping_add(to_hash.len());
+            chunk_bits = chunk_bits.rotate_right(2);
+            h.write(to_hash);
+        }
+        h.write_usize(chunk_bits);
     }
 }
 
@@ -1205,26 +1352,84 @@ impl Hash for PathBuf {
         self.as_path().hash(h)
     }
 }
-impl PartialEq<Path> for PathBuf {
-    fn eq(&self, other: &Path) -> bool {
-        self.as_path() == other
-    }
+// Real std's impl_cmp and impl_cmp_os_str: equality and order both ways between Path's owned,
+// borrowed and Cow forms, and between those and OsStr's, as Path compares (by components).
+macro_rules! impl_cmp {
+    (<$($life:lifetime),*> $lhs:ty, $rhs:ty) => {
+        impl<$($life),*> PartialEq<$rhs> for $lhs {
+            #[inline]
+            fn eq(&self, other: &$rhs) -> bool {
+                <Path as PartialEq>::eq(self, other)
+            }
+        }
+        impl<$($life),*> PartialEq<$lhs> for $rhs {
+            #[inline]
+            fn eq(&self, other: &$lhs) -> bool {
+                <Path as PartialEq>::eq(self, other)
+            }
+        }
+        impl<$($life),*> PartialOrd<$rhs> for $lhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                <Path as PartialOrd>::partial_cmp(self, other)
+            }
+        }
+        impl<$($life),*> PartialOrd<$lhs> for $rhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$lhs) -> Option<Ordering> {
+                <Path as PartialOrd>::partial_cmp(self, other)
+            }
+        }
+    };
 }
-impl PartialEq<PathBuf> for Path {
-    fn eq(&self, other: &PathBuf) -> bool {
-        self == other.as_path()
-    }
+impl_cmp!(<> PathBuf, Path);
+impl_cmp!(<'a> PathBuf, &'a Path);
+impl_cmp!(<'a> Cow<'a, Path>, Path);
+impl_cmp!(<'a, 'b> Cow<'a, Path>, &'b Path);
+impl_cmp!(<'a> Cow<'a, Path>, PathBuf);
+
+macro_rules! impl_cmp_os_str {
+    (<$($life:lifetime),*> $lhs:ty, $rhs:ty) => {
+        impl<$($life),*> PartialEq<$rhs> for $lhs {
+            #[inline]
+            fn eq(&self, other: &$rhs) -> bool {
+                <Path as PartialEq>::eq(self, other.as_ref())
+            }
+        }
+        impl<$($life),*> PartialEq<$lhs> for $rhs {
+            #[inline]
+            fn eq(&self, other: &$lhs) -> bool {
+                <Path as PartialEq>::eq(self.as_ref(), other)
+            }
+        }
+        impl<$($life),*> PartialOrd<$rhs> for $lhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$rhs) -> Option<Ordering> {
+                <Path as PartialOrd>::partial_cmp(self, other.as_ref())
+            }
+        }
+        impl<$($life),*> PartialOrd<$lhs> for $rhs {
+            #[inline]
+            fn partial_cmp(&self, other: &$lhs) -> Option<Ordering> {
+                <Path as PartialOrd>::partial_cmp(self.as_ref(), other)
+            }
+        }
+    };
 }
-impl<'a> PartialEq<&'a Path> for PathBuf {
-    fn eq(&self, other: &&'a Path) -> bool {
-        self.as_path() == *other
-    }
-}
-impl<'a> PartialEq<PathBuf> for &'a Path {
-    fn eq(&self, other: &PathBuf) -> bool {
-        *self == other.as_path()
-    }
-}
+impl_cmp_os_str!(<> PathBuf, OsStr);
+impl_cmp_os_str!(<'a> PathBuf, &'a OsStr);
+impl_cmp_os_str!(<'a> PathBuf, Cow<'a, OsStr>);
+impl_cmp_os_str!(<> PathBuf, OsString);
+impl_cmp_os_str!(<> Path, OsStr);
+impl_cmp_os_str!(<'a> Path, &'a OsStr);
+impl_cmp_os_str!(<'a> Path, Cow<'a, OsStr>);
+impl_cmp_os_str!(<> Path, OsString);
+impl_cmp_os_str!(<'a> &'a Path, OsStr);
+impl_cmp_os_str!(<'a, 'b> &'a Path, Cow<'b, OsStr>);
+impl_cmp_os_str!(<'a> &'a Path, OsString);
+impl_cmp_os_str!(<'a> Cow<'a, Path>, OsStr);
+impl_cmp_os_str!(<'a, 'b> Cow<'a, Path>, &'b OsStr);
+impl_cmp_os_str!(<'a> Cow<'a, Path>, OsString);
 
 impl fmt::Debug for Path {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1326,7 +1531,6 @@ extern "system" {
 }
 
 /// Byte copy of the whole value (real std's CloneToUninit for Path), for Rc/Arc::make_mut.
-#[cfg(not(relax_shim))]
 unsafe impl core::clone::CloneToUninit for Path {
     unsafe fn clone_to_uninit(&self, dest: *mut u8) {
         let n = core::mem::size_of_val(self);
@@ -1337,6 +1541,12 @@ unsafe impl core::clone::CloneToUninit for Path {
 impl From<&Path> for Box<Path> {
     fn from(p: &Path) -> Box<Path> {
         p.to_path_buf().into_boxed_path()
+    }
+}
+
+impl Clone for Box<Path> {
+    fn clone(&self) -> Self {
+        self.to_path_buf().into_boxed_path()
     }
 }
 

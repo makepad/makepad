@@ -4,6 +4,7 @@ use super::{DoubleEndedIterator, ExactSizeIterator, FusedIterator, IntoIterator,
 use crate::fmt;
 use crate::marker::PhantomData;
 
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct Empty<T> {
     _m: PhantomData<fn() -> T>,
 }

@@ -1,18 +1,26 @@
 #!/bin/bash
 # arm64_leg.sh [--diff-fast]: the landing gate's arm64 leg, run from the root of the tree under test on the Mac mini
-# under a devhub lease (land.sh: `makepad devhub lease build --node mini --rev <branch>,<commercial> -- bash
+# under a devhub lease (land.sh: `makepad devhub lease build --node mini --rev <branch>,commercial=<branch> -- bash
 # tools/run/fixture/arm64_leg.sh --diff-fast`; CARGO_TARGET_DIR, offline cargo and the scratch dir come from the lease).
 #   1. cargo test --release -p relax-codegen -p relax-backend --no-fail-fast
 #   2. --diff-fast: build makepad-run and run diff_fast at o1 / base / o3 / counted
 # Prints "ARM64-OK" (nothing fails but the known asm::tests_arm64::oracle_mem) or "ARM64-FAIL: <what>", and with
 # --diff-fast a "DIFF: ..." line; exit 0 / 1.
 set -u
+# A classification pass is also a successful leg verdict. Normally the planner omits this
+# lease altogether; keep direct/replayed invocations from doing work after a recorded skip.
+if [ -n "${DEVHUB_ARM64_VERDICT:-}" ]; then
+  echo "$DEVHUB_ARM64_VERDICT"
+  case "$DEVHUB_ARM64_VERDICT" in
+    'arm64: skipped ('*) echo "ARM64-OK $DEVHUB_ARM64_VERDICT"; exit 0;;
+  esac
+fi
 export PATH=$HOME/.cargo/bin:$PATH CARGO_INCREMENTAL=0 MAKEPAD_GGML_NO_CUDA=1
 KNOWN="asm::tests_arm64::oracle_mem"
 T=${CARGO_TARGET_DIR:-$PWD/target}
 log=$(mktemp -d "${TMPDIR:-/tmp}/arm64leg.XXXXXX") || exit 2
 echo "toolchain: $(rustc -V)"
-cargo test --release -j 8 -p relax-codegen -p relax-backend --no-fail-fast > "$log/test" 2>&1
+cargo test --release -j${CARGO_BUILD_JOBS:-8} -p relax-codegen -p relax-backend --no-fail-fast > "$log/test" 2>&1
 rc=$?
 bad=$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log/test" | sort -u)
 for k in $KNOWN; do bad=$(printf '%s\n' "$bad" | grep -vx "$k"); done
@@ -28,11 +36,19 @@ fail=""
 [ "$ran" = 0 ] && [ -z "$fail" ] && fail="$fail no-test-binaries-ran"
 [ "$rc" != 0 ] && [ -z "$fail" ] && [ -z "$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log/test")" ] && fail="$fail cargo-rc-$rc"
 grep -E '^test .* FAILED$' "$log/test" | head -20
+# the JIT binary's identity around its build (diff_fast says it at its own phases): an arm64 leg's
+# package runs could not start it (ENOENT, 11-22), and nothing said what had replaced it
+binid() {
+  stat -c 'inode %i links %h size %s mtime %Y ctime %Z' "$1" 2>/dev/null || stat -f 'inode %i links %l size %z mtime %m ctime %c' "$1" 2>/dev/null || echo missing
+}
 if [ "${1:-}" = --diff-fast ]; then
-  if cargo build --profile host -j 8 -p makepad-run --bin makepad > "$log/build" 2>&1; then
+  echo "BIN before the build: at $(date -u +%s) $(binid "$T/host/makepad")"
+  if cargo build --profile host -j${CARGO_BUILD_JOBS:-8} -p makepad-run --bin makepad --bin makepad-launcher > "$log/build" 2>&1; then
+    echo "BIN after the build: at $(date -u +%s) $(binid "$T/host/makepad")"
     DIFF_PKG_TARGET=$T DIFF_CACHE=${ARM64_DIFF_CACHE:-$HOME/devhub/cache/diff_fast} DIFF_TIERS="o1 base o3 counted" \
       tools/run/fixture/diff_fast.sh > "$log/diff" 2>&1
-    tail -20 "$log/diff"
+    grep -a '^diff bin \|^diff enoent' "$log/diff" | cut -c1-240 | head -120
+    grep -av '^diff bin \|^diff enoent' "$log/diff" | tail -20
     d=$(grep '^diff: ' "$log/diff" | tail -1)
     echo "DIFF: $d |$(grep '^diff tiers:' "$log/diff" | tail -1 | sed 's/^diff tiers://')"
     echo "$d" | grep -qE '^diff: ([0-9]+)/\1 equal' || fail="$fail diff_fast"

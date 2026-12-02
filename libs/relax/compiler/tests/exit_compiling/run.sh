@@ -7,7 +7,7 @@
 # up to 2 s for the unit lock while the threads kept compiling.)
 R=$1
 H=$(cd "$(dirname "$0")" && pwd)
-C=$(mktemp -d)
+C=$(mktemp -d "${TMPDIR:-/tmp}/tmp.XXXXXXXXXX")
 chmod 700 "$C"
 mkdir "$C/p" "$C/p/src"
 printf '[package]\nname = "relax-exit-compiling"\nversion = "0.1.0"\nedition = "2021"\npublish = false\n\n[workspace]\n' > "$C/p/Cargo.toml"
@@ -38,7 +38,7 @@ fn main() {
 }""")
 open(sys.argv[1], "w").write("\n".join(out) + "\n")
 PY
-(cd "$C/p" && MAKEPAD_RUN_CACHE=off MAKEPAD_RUN_CACHE_DIR="$C/target" MAKEPAD_RUN_STD="$H/../../std" RUSTC_BOOTSTRAP=1 "$R" run --verbose relax-exit-compiling) > "$C/run.log" 2>&1
+(cd "$C/p" && RELAX_CACHE=off RELAX_CACHE_DIR="$C/target" RELAX_STD="$H/../../std" RUSTC_BOOTSTRAP=1 "$R" run --verbose relax-exit-compiling) > "$C/run.log" 2>&1
 END=$(python3 -c 'import time;print(int(time.time()*1000))')
 python3 - "$C" "$END" <<'PY'
 import os, re, shutil, sys
@@ -53,7 +53,7 @@ else:
     dt = end - int(m.group(1))
     if dt > 500:
         bad.append(f"exit took {dt} ms")
-if "makepad-run: exit at" not in t and "makepad-run: main returned" not in t:
+if "relax: exit at" not in t and "relax: main returned" not in t:
     bad.append("no exit summary")
 if "no summary" in t:
     bad.append("summary skipped: " + re.search(r"no summary[^\n]*", t).group(0))
@@ -64,4 +64,6 @@ if bad:
 # the temp dir this script made (mktemp -d), nothing else
 if os.path.dirname(c) and os.path.isdir(c) and not os.path.islink(c) and os.path.basename(c).startswith("tmp."):
     shutil.rmtree(c)
+# (the verdict is the exit status too: a check reads that)
+sys.exit(1 if bad else 0)
 PY

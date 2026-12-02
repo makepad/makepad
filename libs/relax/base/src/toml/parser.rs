@@ -1,7 +1,9 @@
-//! A dependency-free TOML 1.0 subset parser producing a hierarchical document.
+//! A dependency-free TOML 1.0 subset parser, with TOML 1.1's inline tables, producing a
+//! hierarchical document.
 //!
 //! Supported: bare, quoted and dotted keys; `[table]` and `[[array-of-tables]]`
-//! headers with the standard nesting rules; inline tables; arrays (mixed
+//! headers with the standard nesting rules; inline tables (TOML 1.1: over lines, with
+//! comments and a trailing comma); arrays (mixed
 //! element types, trailing comma, comments and newlines inside); basic and
 //! literal strings, single- and multi-line, with escapes; integers with
 //! underscores and `0x`/`0o`/`0b` radix prefixes; floats with fraction and
@@ -124,6 +126,10 @@ impl TomlDocument {
 pub struct TomlErr {
     pub msg: String,
     pub span: TomlSpan,
+    /// where the span starts, 1-based (parse_toml fills them from the text): a manifest's
+    /// error names its file, line and column as rustc does, not a byte offset
+    pub line: u32,
+    pub col: u32,
 }
 
 impl std::fmt::Debug for TomlErr {
@@ -138,12 +144,30 @@ impl std::fmt::Debug for TomlErr {
 
 impl std::fmt::Display for TomlErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} at byte {}", self.msg, self.span.start)
+        write!(f, "{} at line {} column {}", self.msg, self.line, self.col)
+    }
+}
+
+impl TomlErr {
+    /// `<path>:<line>:<col>: <message>`, a manifest's error as rustc names a source location.
+    pub fn in_file(&self, path: &str) -> String {
+        format!("{}:{}:{}: {}", path, self.line, self.col, self.msg)
     }
 }
 
 /// Parse a complete TOML text.
 pub fn parse_toml(text: &str) -> Result<TomlDocument, TomlErr> {
+    parse_toml_text(text).map_err(|mut e| {
+        let at = e.span.start.min(text.len());
+        let before = &text.as_bytes()[..at];
+        e.line = 1 + before.iter().filter(|&&b| b == b'\n').count() as u32;
+        let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        e.col = 1 + text[line_start..].char_indices().take_while(|(i, _)| line_start + i < at).count() as u32;
+        e
+    })
+}
+
+fn parse_toml_text(text: &str) -> Result<TomlDocument, TomlErr> {
     let mut parser = Parser {
         src: text,
         bytes: text.as_bytes(),
@@ -242,6 +266,8 @@ fn conflict(msg: String, span: &TomlSpan) -> TomlErr {
     TomlErr {
         msg,
         span: span.clone(),
+        line: 0,
+        col: 0,
     }
 }
 
@@ -453,6 +479,8 @@ impl<'a> Parser<'a> {
                 start,
                 len: self.pos.saturating_sub(start).max(1).min(self.bytes.len().saturating_sub(start)),
             },
+            line: 0,
+            col: 0,
         }
     }
     fn span_from(&self, start: usize) -> TomlSpan {
@@ -671,24 +699,25 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `{ key = value, key = value }` on one line: only horizontal whitespace
-    /// between the parts, no trailing comma, no comments; a value may itself
-    /// span lines (a multi-line string or an array).
+    /// `{ key = value, key = value }`, as TOML 1.1 has it (cargo reads manifests as TOML 1.1):
+    /// the entries may span lines, with comments between them and a comma after the last; a
+    /// key, its `=` and the start of its value stay on one line, and a comma separates two
+    /// entries.
     fn parse_inline_table(&mut self) -> Result<Node, TomlErr> {
         let start = self.pos;
         self.expect_byte(b'{', "expected `{`")?;
         let mut map: NodeTable = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == b'}' && !self.at_end() {
-            self.pos += 1;
-            return Ok(Node::Table {
-                map,
-                origin: Origin::Inline,
-            });
-        }
         loop {
+            self.skip_blank_lines();
             if self.at_end() {
                 return Err(self.err("unterminated inline table", start));
+            }
+            if self.peek() == b'}' {
+                self.pos += 1;
+                return Ok(Node::Table {
+                    map,
+                    origin: Origin::Inline,
+                });
             }
             let key = self.parse_key()?;
             self.skip_ws();
@@ -696,31 +725,14 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             let value = self.parse_value()?;
             insert_value(&mut map, &key, value)?;
-            self.skip_ws();
+            self.skip_blank_lines();
             match self.peek() {
-                b',' => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    if self.peek() == b'}' {
-                        let here = self.pos;
-                        self.pos += 1;
-                        return Err(self.err("trailing comma in inline table", here));
-                    }
-                }
-                b'}' => {
-                    self.pos += 1;
-                    return Ok(Node::Table {
-                        map,
-                        origin: Origin::Inline,
-                    });
-                }
+                b',' => self.pos += 1,
+                b'}' => {}
                 _ => {
                     let here = self.pos;
                     self.pos = (self.pos + 1).min(self.bytes.len());
-                    return Err(self.err(
-                        "expected `,` or `}` in inline table (entries stay on one line)",
-                        here,
-                    ));
+                    return Err(self.err("expected `,` or `}` in inline table", here));
                 }
             }
         }
@@ -1320,6 +1332,20 @@ mod tests {
         assert_eq!(err.span.start, "first = 1\nsecond = 2\n".len());
     }
 
+    /// A duplicate key in a manifest's [dev-dependencies] names the key, its line and column
+    /// (`makepad test` read it as "not a member of the workspace" with a byte offset at best).
+    #[test]
+    fn a_duplicate_key_names_its_line_and_column() {
+        let text = "[package]\nname = \"p\"\n\n[dev-dependencies]\na = { path = \"../a\" }\nmakepad-core-util = { path = \"x\" }\n  makepad-core-util = { path = \"y\" }\n";
+        let err = parse_toml(text).unwrap_err();
+        assert_eq!((err.line, err.col), (7, 3));
+        assert_eq!(err.in_file("libs/thing/Cargo.toml"), "libs/thing/Cargo.toml:7:3: duplicate key `makepad-core-util`");
+        assert_eq!(err.to_string(), "duplicate key `makepad-core-util` at line 7 column 3");
+        // columns count characters, not bytes
+        let err = parse_toml("x = 1\na = { \"\u{e9}\" = 1, \"\u{e9}\" = 2 }\n").unwrap_err();
+        assert_eq!((err.line, err.col, err.msg.as_str()), (2, 16, "duplicate key `\u{e9}`"));
+    }
+
     #[test]
     fn table_provenance_is_enforced_in_both_orders() {
         // A header-defined table cannot be extended by dotted keys later.
@@ -1337,11 +1363,22 @@ mod tests {
     }
 
     #[test]
-    fn inline_tables_are_single_line_without_trailing_comma() {
-        assert!(parse_toml("t = { a = 1, }\n").is_err());
-        assert!(parse_toml("t = { a = 1,\n b = 2 }\n").is_err());
-        assert!(parse_toml("t = { a = 1 # c\n }\n").is_err());
-        assert!(parse_toml("t = {\n}\n").is_err());
+    fn inline_tables_span_lines_with_comments_and_a_trailing_comma() {
+        // TOML 1.1: newlines and comments around the entries, a comma after the last
+        let doc = parse_toml("t = {\n    a = 1, # one\n    # between\n    b = { c = 2, },\n}\nu = {\r\n}\nv = { w = 3 # c\n }\n").unwrap();
+        assert_eq!(doc.get_path(&["t", "a"]).and_then(Toml::as_num), Some(1.0), "an entry on its own line");
+        assert_eq!(doc.get_path(&["t", "b", "c"]).and_then(Toml::as_num), Some(2.0), "a nested table with a trailing comma");
+        assert!(doc.get_path(&["u"]).and_then(Toml::as_table).is_some_and(|t| t.is_empty()), "an empty table over two lines");
+        assert_eq!(doc.get_path(&["v", "w"]).and_then(Toml::as_num), Some(3.0), "a comment before the closing brace");
+        // still errors: two entries without a comma, two commas, a lone comma, a key and its
+        // `=` on two lines, an unterminated table, a later extension of the table
+        assert!(parse_toml("t = { a = 1\n b = 2 }\n").is_err());
+        assert!(parse_toml("t = { a = 1,, }\n").is_err());
+        assert!(parse_toml("t = { , }\n").is_err());
+        assert!(parse_toml("t = { a\n = 1 }\n").is_err());
+        assert!(parse_toml("t = { a =\n 1 }\n").is_err());
+        assert!(parse_toml("t = { a = 1,\n").is_err());
+        assert!(parse_toml("t = {\n a = 1,\n}\n[t.b]\n").is_err());
         let doc = parse_toml("t = { a = 1, b = \"\"\"\nmulti\n\"\"\", c = [\n1,\n2\n] }\n").unwrap();
         assert_eq!(doc.get_path(&["t", "b"]).and_then(Toml::as_str), Some("multi\n"));
         assert_eq!(doc.get_path(&["t", "c"]).and_then(Toml::as_array).map(<[Toml]>::len), Some(2));

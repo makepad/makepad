@@ -9,7 +9,12 @@ use crate::io;
 pub type socklen_t = u32;
 
 pub const AF_UNIX: c_int = 1;
-#[cfg(target_os = "macos")]
+/// socket(), socketpair() and accept4()'s close-on-exec flag (macOS has none: fcntl after).
+#[cfg(target_vendor = "apple")]
+pub const SOCK_CLOEXEC: c_int = 0;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const SOCK_CLOEXEC: c_int = 0o2000000;
+#[cfg(target_vendor = "apple")]
 pub const AF_INET6: c_int = 30;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub const AF_INET6: c_int = 10;
@@ -18,7 +23,7 @@ pub const SHUT_WR: c_int = 1;
 pub const SHUT_RDWR: c_int = 2;
 pub const POLLOUT: i16 = 4;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod k {
     use core::ffi::c_int;
     pub const SOL_SOCKET: c_int = 0xffff;
@@ -107,7 +112,7 @@ impl AddrInfo {
         AddrInfo { ai_flags: 0, ai_family: 0, ai_socktype: socktype, ai_protocol: 0, ai_addrlen: 0, ai_p1: core::ptr::null_mut(), ai_p2: core::ptr::null_mut(), ai_next: core::ptr::null_mut() }
     }
     pub fn addr(&self) -> *const u8 {
-        if cfg!(any(target_os = "macos", target_os = "android")) {
+        if cfg!(any(target_vendor = "apple", target_os = "android")) {
             self.ai_p2 as *const u8
         } else {
             self.ai_p1 as *const u8
@@ -125,6 +130,8 @@ extern "C" {
     pub fn bind(fd: c_int, addr: *const u8, len: socklen_t) -> c_int;
     pub fn listen(fd: c_int, backlog: c_int) -> c_int;
     pub fn accept(fd: c_int, addr: *mut u8, len: *mut socklen_t) -> c_int;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn accept4(fd: c_int, addr: *mut u8, len: *mut socklen_t, flags: c_int) -> c_int;
     pub fn getsockname(fd: c_int, addr: *mut u8, len: *mut socklen_t) -> c_int;
     pub fn getpeername(fd: c_int, addr: *mut u8, len: *mut socklen_t) -> c_int;
     pub fn shutdown(fd: c_int, how: c_int) -> c_int;
@@ -192,8 +199,12 @@ pub fn encode_unix_abstract(buf: &mut SockaddrStorage, name: &[u8]) -> Option<so
 /// The path bytes of a sockaddr_un of length `len` (unnamed = empty).
 pub fn decode_unix(buf: &SockaddrStorage, len: socklen_t) -> alloc::vec::Vec<u8> {
     let mut out = alloc::vec::Vec::new();
-    // a Linux abstract name: a leading NUL, then exactly `len - 2` bytes (NULs included)
+    // a Linux abstract name: a leading NUL, then exactly `len - 2` bytes (NULs included); elsewhere a
+    // leading NUL is an unnamed socket (macOS gives a socketpair's end len 16 and a zeroed sun_path)
     if len as usize > 2 && get(buf, 2) == 0 {
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            return out;
+        }
         let mut i = 2;
         while i < len as usize && i < 2 + SUN_PATH_LEN {
             out.push(get(buf, i));

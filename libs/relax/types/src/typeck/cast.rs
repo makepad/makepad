@@ -154,11 +154,16 @@ impl Fcx<'_> {
                 if source_mut || !target_mut {
                     // cast.rs check_ref_cast: the referent is structurally resolved (an alias of an array)
                     let inner = self.norm(inner);
-                    if let TyKind::Array(element, _) = self.tcx.tys.kind(self.shallow(inner)).clone() {
+                    let inner = self.shallow(inner);
+                    if let TyKind::Array(element, _) = self.tcx.tys.kind(inner).clone() {
                         let snapshot = self.start_snapshot();
                         if self.eq(element, pointee) {
                             self.commit_from(snapshot);
-                            self.set_coerce(x.0, Coerce::RefToRaw(source_mut), target);
+                            // the coercion is to the pointer to the array (`array_ptr_type`), not to the element
+                            let array_ptr = self.tcx.tys.intern(TyKind::Ptr(source_mut, inner));
+                            self.set_coerce(x.0, Coerce::RefToRaw(source_mut), array_ptr);
+                            // (no reborrow besides: `&mut [T; N] as *const T` is `&raw mut *x`)
+                            return;
                         } else { self.rollback_to(snapshot); }
                     }
                 }
@@ -214,7 +219,7 @@ impl Fcx<'_> {
             CastError::UnknownCastPtrKind | CastError::UnknownExprPtrKind => self.err(lo, "E0641: cannot cast to a pointer of an unknown kind".to_string()),
             CastError::PtrPtrAddingAutoTrait(added) => {
                 let mut names: Vec<String> = added.iter().map(|d| self.prog.def_path(*d)).collect();
-                names.sort();
+                names.sort_unstable();
                 self.err(lo, format!("E0804: cannot add {} to dyn bound via pointer cast", names.join(", ")));
             }
         }
@@ -265,9 +270,17 @@ impl Fcx<'_> {
                 let hit = self.tcx.adts.get(&d).is_some_and(|a| a.variants.iter().any(|v| {
                     let vd = self.prog.def(v.def);
                     let ast = &self.prog.files[vd.file as usize].ast;
-                    // (a struct's own attributes are its variant's)
-                    let attrs = if vd.kind == DefKind::Variant { ast.list(ast.item(vd.item).attrs).to_vec() } else { ast.list(ast.item(self.prog.def(d).item).attrs).to_vec() };
-                    crate::lang_items::has_attr(self.prog, vd.file, &attrs, "non_exhaustive")
+                    // A variant's item is its enclosing enum. The enum's non_exhaustive
+                    // permits new variants; only the variant's own attribute permits fields.
+                    let attrs = if vd.kind == DefKind::Variant {
+                        let parent = self.prog.def(vd.parent);
+                        let Some(en) = ast.as_enum(&ast.item(parent.item).kind) else { return false };
+                        ast.list(ast.list(en.variants)[vd.sub as usize].attrs)
+                    } else {
+                        // A struct's own attributes are its variant's.
+                        ast.list(ast.item(vd.item).attrs)
+                    };
+                    crate::lang_items::has_attr(self.prog, vd.file, attrs, "non_exhaustive")
                 }));
                 if hit { return Err(CastError::ForeignNonExhaustiveAdt); }
             }

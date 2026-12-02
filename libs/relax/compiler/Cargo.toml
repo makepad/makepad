@@ -13,11 +13,43 @@ autotests = false
 [package.metadata.commercial]
 include = ["../build_stamp.rs", "../self_stamp.rs", "std"]
 
+# devhub runs these tests in the lane's tree, never a JIT overlay: the build script runs cargo
+# metadata on this manifest, and an overlay's tree is one only the JIT process reads
+[package.metadata.makepad]
+test-tree = "its build script runs cargo metadata on the checkout"
+
+# a Windows box runs all its unit tests after the landings that reach it (devhub's windows-tests
+# bucket): its Windows code (SEH, its memory, sockets, handles) is tested nowhere else. And these
+# corpus files under the JIT there (`makepad test <file>`), what Relax's std and runtime do with
+# the OS: no other run tests them on Windows
+[package.metadata.makepad.windows-tests]
+"corpus:tests/thread_name_cut.rs" = "a thread's name as Windows keeps it (its thread description)"
+"corpus:tests/thread_local_keys.rs" = "thread-local keys and their destructors as Windows threads end"
+"corpus:tests/deep_clone_stack.rs" = "a deep recursion on an 8 MB thread: Windows' stack reserve and its probes"
+"corpus:tests/fp_env.rs" = "the floating-point control register across Windows' calling convention"
+"corpus:tests/os_str_path_cow_cmp.rs" = "OsStr and Path forms compared as Windows paths"
+"corpus:tests/import_library_dlls.rs" = "an import library's imports bound to the DLLs it names (mincore: API sets)"
+"lib" = "its Windows code: SEH, its memory, sockets and handles"
+
+[package.metadata.relax]
+unit-graph = true
+
 [lib]
 name = "relax_compiler"
 path = "src/lib.rs"
 
+[[test]]
+name = "enum_tag16"
+path = "tests/enum_tag16.rs"
+
+[[test]]
+name = "build_stamp"
+path = "tests/build_stamp.rs"
+
 [dependencies]
+makepad-thread-local = { path = "../../thread_local", version = "1.0.0" }
+makepad-cpu-budget = { workspace = true }
+makepad-core-util = { path = "../../core_util", version = "0.1.0" }
 # the git store's deflate/inflate (src/inflate), the manifests' TOML (src/toml) and the
 # proc-macro token model (makepad's libs/relax/lex) need no registry dependencies.
 relax-backend = { workspace = true }
@@ -37,6 +69,13 @@ makepad-prof-stream = { workspace = true }
 # registry packages a program needs that are neither vendored nor in $CARGO_HOME (registry_net.rs)
 relax-light-http = { workspace = true }
 relax-native-macros = { workspace = true }
+# the payload a panic of JIT code takes through rustc's frames, which their shims recognise
+# (jit.rs native_raise, relax_api::caught)
+relax-api = { workspace = true }
+
+# inspect's stack capture on Windows (threads.rs, pe_unwind.rs): the generated Win32 bindings
+[target.'cfg(windows)'.dependencies]
+makepad-windows-sys = { path = "../../windows/sys", version = "0.1.0" }
 
 [lints.rust]
 # `cfg(relax)`: set when makepad run (Relax) compiles the crate

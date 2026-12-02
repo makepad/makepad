@@ -1,5 +1,4 @@
-//! Census of constructs outside the Relax subset (rules in local/plans/fast-rust.md),
-//! counted per crate from the syntax tree.
+//! Census of constructs outside the Relax subset, counted per crate from the syntax tree.
 
 use crate::ast::*;
 use crate::lexer::T;
@@ -107,7 +106,7 @@ const BUILTIN_MACROS: &[&str] = &[
 const STD_DERIVES: &[&str] = &["Clone", "Copy", "Debug", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash"];
 const OUR_DERIVES: &[&str] = &[
     "Script", "ScriptHook", "Widget", "WidgetRef", "WidgetSet", "WidgetRegister", "Animator", "SerBin", "DeBin", "SerJson",
-    "DeJson", "SerRon", "DeRon", "DefaultNone", "LiveRegisterWidget",
+    "DeJson", "SerRon", "DeRon", "LiveRegisterWidget",
 ];
 
 const KNOWN_ATTRS: &[&str] = &[
@@ -275,7 +274,7 @@ impl<'p, 'a> Walker<'p, 'a> {
 
     fn mac(&mut self, m: &MacCall) {
         let last = match self.p.ast.segs(m.path.segs).last() {
-            Some(s) => self.text(s.name),
+            Some(s) => self.text(self.p.ast.seg_name(*s)),
             None => "",
         };
         if contains(BUILTIN_MACROS, last) {
@@ -298,7 +297,7 @@ impl<'p, 'a> Walker<'p, 'a> {
             match &gp.kind {
                 GenericParamKind::Type(b, d) => {
                     self.bounds(p.ast.list(*b));
-                    if let Some(t) = d {
+                    if let Some(t) = &d.get() {
                         self.ty(*t, false);
                     }
                 }
@@ -340,24 +339,25 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
         let pp = self.p;
         for s in pp.ast.segs(p.segs) {
-            if let Some(a) = pp.ast.gargs(s.args()) {
+            if let Some(a) = pp.ast.gargs_kind(pp.ast.seg_args(*s)) {
                 match a {
-                    GenericArgs::Angle(v) => {
-                        for g in pp.ast.list(*v) {
-                            match g {
-                                GenericArg::Type(t) => self.ty(*t, false),
-                                GenericArg::Binding(_, _, t) => self.ty(*t, false),
-                                GenericArg::Constraint(_, _, b) => self.bounds(pp.ast.list(*b)),
-                                GenericArg::Const(e) => self.expr(*e),
-                                GenericArg::Lifetime(_) => {}
+                    GenericArgsKind::Angle(v) => {
+                        for g in pp.ast.list(v) {
+                            match g.kind() {
+                                GenericArgKind::Type(t) => self.ty(t, false),
+                                GenericArgKind::Binding(r) => self.ty(pp.ast.row(r).ty, false),
+                                GenericArgKind::Constraint(r) => self.bounds(pp.ast.list(pp.ast.row(r).bounds)),
+                                GenericArgKind::Const(e) => self.expr(e),
+                                GenericArgKind::Lifetime(_) => {}
                             }
                         }
                     }
-                    GenericArgs::Paren(v, r) => {
+                    GenericArgsKind::Paren(row) => {
+                        let ParenArgsRow { inputs: v, ret: r } = pp.ast.row(row);
                         for t in pp.ast.list(*v) {
                             self.ty(*t, false);
                         }
-                        if let Some(t) = r {
+                        if let Some(t) = &r.get() {
                             self.ty(*t, false);
                         }
                     }
@@ -404,7 +404,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 for t in p.ast.list(f.params) {
                     self.ty(*t, false);
                 }
-                if let Some(t) = f.ret {
+                if let Some(t) = f.ret.get() {
                     self.ty(t, false);
                 }
             }
@@ -427,14 +427,14 @@ impl<'p, 'a> Walker<'p, 'a> {
 
     fn fn_sig(&mut self, sig: &FnSig) {
         self.generics(&sig.generics);
-        if let Some(SelfParam::Typed(_, t)) = &sig.self_param {
+        if let Some(SelfParam::Typed(_, t)) = &sig.self_param.get() {
             self.ty(*t, false);
         }
         for prm in self.p.ast.list(sig.params) {
             self.pat(prm.pat);
             self.ty_pos(prm.ty, 2);
         }
-        if let Some(r) = sig.ret {
+        if let Some(r) = sig.ret.get() {
             self.ty_pos(r, 1);
         }
         if sig.asyncness {
@@ -461,7 +461,7 @@ impl<'p, 'a> Walker<'p, 'a> {
         match &it.kind {
             ItemKind::Use(r) => {
                 let UseItem { tree, .. } = p.ast.row(*r);
-                let pubvis = !matches!(it.vis, Vis::Private);
+                let pubvis = !it.vis().is_private();
                 self.use_tree(tree, pubvis);
             }
             ItemKind::Fn(sig, body, default_) => {
@@ -471,7 +471,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                     self.cen.c[C_SPECIAL] += 1;
                 }
                 self.fn_sig(sig);
-                if let Some(b) = body {
+                if let Some(b) = &body.get() {
                     let blk = p.ast.block(*b);
                     let lines = self.line(blk.hi) - self.line(blk.lo) + 1;
                     let generic = self.is_generic(&sig.generics) || in_generic_impl;
@@ -506,7 +506,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 for v in self.p.ast.list(*vars) {
                     self.attrs(self.p.ast.list(v.attrs), false);
                     self.variant_data(&v.data);
-                    if let Some(e) = v.disc {
+                    if let Some(e) = v.disc.get() {
                         self.expr(e);
                     }
                 }
@@ -515,7 +515,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 let TypeAliasItem { generics, bounds, ty } = p.ast.row(*r);
                 self.generics(generics);
                 self.bounds(p.ast.list(*bounds));
-                if let Some(t) = ty {
+                if let Some(t) = &ty.get() {
                     self.ty(*t, false);
                 }
             }
@@ -563,14 +563,14 @@ impl<'p, 'a> Walker<'p, 'a> {
                     self.cen.c[C_SPECIAL] += 1;
                 }
                 self.generics(generics);
-                if let Some(tp) = trait_ {
+                if let Some(tp) = &trait_.get() {
                     self.path(tp);
                     // blanket: self type is (a reference to / Box of) one of the impl's type params
                     if self.is_blanket(generics, *self_ty) {
                         self.cen.c[C_BLANKET] += 1;
                     }
                     if let Some(last) = self.p.ast.segs(tp.segs).last() {
-                        let tn = self.text(last.name);
+                        let tn = self.text(self.p.ast.seg_name(*last));
                         if contains(OP_TRAITS, tn) {
                             if let Ty::Ref(..) = p.ast.ty(*self_ty) {
                                 self.cen.c[C_REF_OP_IMPL] += 1;
@@ -584,7 +584,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                     self.item(i, g);
                 }
             }
-            ItemKind::Mod(Some(items)) => {
+            ItemKind::Mod(Opt::Some(items)) => {
                 for &i in self.p.ast.list(*items) {
                     self.item(i, false);
                 }
@@ -609,13 +609,16 @@ impl<'p, 'a> Walker<'p, 'a> {
             match self.p.ast.ty(t) {
                 Ty::Ref(_, _, inner) => t = *inner,
                 Ty::Path(path) => {
-                    if path.has_qself() || path.segs.len() != 1 || self.p.ast.segs(path.segs)[0].args().is_some() {
+                    let [seg] = self.p.ast.segs(path.segs) else { return false };
+                    let args = self.p.ast.seg_args(*seg);
+                    let name = self.p.ast.seg_name(*seg);
+                    if path.has_qself() || args.is_some() {
                         // Box<T>
-                        if path.segs.len() == 1 && self.text(self.p.ast.segs(path.segs)[0].name) == "Box" {
-                            if let Some(a) = self.p.ast.gargs(self.p.ast.segs(path.segs)[0].args()) {
-                                if let GenericArgs::Angle(v) = a {
+                        if self.text(name) == "Box" {
+                            if let Some(a) = self.p.ast.gargs_kind(args) {
+                                if let GenericArgsKind::Angle(v) = a {
                                     if v.len() == 1 {
-                                        if let GenericArg::Type(inner) = self.p.ast.list(*v)[0] {
+                                        if let GenericArgKind::Type(inner) = self.p.ast.list(v)[0].kind() {
                                             t = inner;
                                             continue;
                                         }
@@ -625,7 +628,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                         }
                         return false;
                     }
-                    let n = self.text(self.p.ast.segs(path.segs)[0].name);
+                    let n = self.text(name);
                     for gp in self.p.ast.list(g.params) {
                         if let GenericParamKind::Type(..) = gp.kind {
                             if self.text(gp.name) == n {
@@ -674,30 +677,32 @@ impl<'p, 'a> Walker<'p, 'a> {
     fn block(&mut self, b: BlockId) {
         let p = self.p;
         let blk = p.ast.block(b);
-        for s in p.ast.list(blk.stmts) {
+        for s in p.ast.list(blk.stmts()) {
             match s {
                 Stmt::Let(r) => {
-                    let LetStmt { attrs, pat, ty, init, else_ } = p.ast.row(*r);
-                    if !crate::cfg::active(crate::cfg::Src { src: p.src, plain: p.toks.as_slice(), ext: &[], parts: None }, p.ast.list(*attrs), self.cfg) {
+                    let row = p.ast.row(*r);
+                    let LetStmt { pat, ty, init, else_, .. } = row;
+                    let attrs = row.attrs();
+                    if !crate::cfg::active(crate::cfg::Src { src: p.src, plain: p.toks.as_slice(), ext: &[], parts: None }, p.ast.list(attrs), self.cfg) {
                         continue;
                     }
-                    self.attrs(p.ast.list(*attrs), false);
+                    self.attrs(p.ast.list(attrs), false);
                     self.pat(*pat);
-                    if let Some(t) = ty {
+                    if let Some(t) = &ty.get() {
                         self.ty(*t, false);
                     }
-                    if let Some(e) = init {
+                    if let Some(e) = &init.get() {
                         let save = self.in_annotated_let;
                         self.in_annotated_let = ty.is_some();
                         self.expr(*e);
                         self.in_annotated_let = save;
                     }
-                    if let Some(b) = else_ {
+                    if let Some(b) = &else_.get() {
                         self.block(*b);
                     }
                 }
                 Stmt::Item(i) => self.item(*i, false),
-                Stmt::Expr(e, _) => self.expr(*e),
+                Stmt::Expr(_, e) => self.expr(*e),
                 Stmt::Attrs(r) => self.expr(p.ast.row(*r).expr),
                 Stmt::Empty => {}
             }
@@ -707,14 +712,15 @@ impl<'p, 'a> Walker<'p, 'a> {
     fn pat(&mut self, id: PatId) {
         let p = self.p;
         match p.ast.pat(id) {
-            Pat::Ident { sub: Some(s), .. } => self.pat(*s),
-            Pat::TupleStruct(_, v) | Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
+            Pat::Ident { sub, .. } if let Some(s) = sub.get() => self.pat(s),
+            Pat::TupleStruct(r) => for x in p.ast.list(p.ast.row(*r).fields) { self.pat(*x); },
+            Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
                 for x in p.ast.list(*v) {
                     self.pat(*x);
                 }
             }
-            Pat::Struct(_, f, _) => {
-                for x in p.ast.list(*f) {
+            Pat::Struct(r) => {
+                for x in p.ast.list(p.ast.row(*r).fields()) {
                     self.pat(x.pat);
                 }
             }
@@ -748,8 +754,8 @@ impl<'p, 'a> Walker<'p, 'a> {
                 if let ExprKind::Path(path) = &p.ast.expr(*f).kind {
                     let n = path.segs.len();
                     if n >= 2 {
-                        let a = self.text(p.ast.segs(path.segs)[n - 2].name);
-                        let b = self.text(p.ast.segs(path.segs)[n - 1].name);
+                        let a = self.text(p.ast.seg_name(p.ast.segs(path.segs)[n - 2]));
+                        let b = self.text(p.ast.seg_name(p.ast.segs(path.segs)[n - 1]));
                         if (a == "Default" && b == "default") || (a == "From" && b == "from") {
                             self.cen.c[C_INFER] += 1;
                             if self.in_annotated_let {
@@ -764,8 +770,9 @@ impl<'p, 'a> Walker<'p, 'a> {
                 }
             }
             ExprKind::MethodCall(recv, row) => {
-                let MethodCallRow { name, turbofish, args } = p.ast.row(*row);
-                let n = self.text(*name);
+                let MethodCallRow { seg, args } = p.ast.row(*row);
+                let n = self.text(p.ast.seg_name(*seg));
+                let turbofish = p.ast.seg_args(*seg);
                 if turbofish.is_none() && contains(INFER_METHODS, n) && args.is_empty() {
                     self.cen.c[C_INFER] += 1;
                     if self.in_annotated_let {
@@ -796,7 +803,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 self.expr(*x);
                 self.ty(*t, false);
             }
-            ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::ConstBlock(b) => {
+            ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) | ExprKind::ConstBlock(b) => {
                 if let ExprKind::Unsafe(_) = &e.kind {
                     self.cen.c[C_UNSAFE] += 1;
                 }
@@ -828,7 +835,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                     }
                     self.attrs(p.ast.list(a.attrs), false);
                     self.pat(a.pat);
-                    if let Some(g) = a.guard {
+                    if let Some(g) = a.guard.get() {
                         self.expr(g);
                     }
                     self.expr(a.body);
@@ -862,11 +869,11 @@ impl<'p, 'a> Walker<'p, 'a> {
                 }
                 for prm in p.ast.list(*params) {
                     self.pat(prm.pat);
-                    if let Some(t) = prm.ty {
+                    if let Some(t) = prm.ty.get() {
                         self.ty(t, false);
                     }
                 }
-                if let Some(t) = ret {
+                if let Some(t) = &ret.get() {
                     self.ty(*t, false);
                 }
                 let save = self.in_for_head;
@@ -880,9 +887,11 @@ impl<'p, 'a> Walker<'p, 'a> {
                 }
             }
             ExprKind::Struct(row) => {
-                let StructRow { path, fields, base, .. } = p.ast.row(*row);
+                let row = p.ast.row(*row);
+                let StructRow { path, base, .. } = row;
+                let fields = row.fields();
                 self.path(path);
-                for f in p.ast.list(*fields) {
+                for f in p.ast.list(fields) {
                     self.expr(f.expr);
                 }
                 if let Some(b) = base.get() {
