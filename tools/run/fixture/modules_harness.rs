@@ -332,7 +332,7 @@ fn assert_check_target_refusal(args: &[&str], output: &std::process::Output, sta
 #[test]
 fn an_unknown_check_target_is_refused_before_checking_starts() {
     let ws = CheckTargetWorkspace::new("unknown-check-target");
-    let unknown = "aarch64-unknown-linux-gnu";
+    let unknown = "riscv64gc-unknown-linux-gnu";
     let refusal = format!("unknown RELAX_CHECK_TARGET `{unknown}`");
     for args in [
         &["check", "--no-serve", "ok-pkg"][..],

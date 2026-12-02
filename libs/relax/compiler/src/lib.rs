@@ -709,7 +709,7 @@ pub fn session_from_env(args: &[String]) -> Result<std::sync::Arc<crate::Session
 #[test]
 fn session_from_env_and_rustc_answer_refuse_unknown_check_target() {
     isolated_test!(session_from_env_and_rustc_answer_refuse_unknown_check_target);
-    let unknown = "aarch64-unknown-linux-gnu";
+    let unknown = "riscv64gc-unknown-linux-gnu";
     std::env::set_var("RELAX_CHECK_TARGET", unknown);
     let error = session_from_env(&["makepad".into(), "check".into(), "p".into()]).err().expect("unknown target accepted");
     assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{unknown}`")), "{error}");

@@ -1042,7 +1042,7 @@ mod tests {
 
     #[test]
     fn check_target_env_rejects_unknown_triple_and_lists_supported() {
-        for value in ["aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", " "] {
+        for value in ["riscv64gc-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", " "] {
             let error = Options::read(&|name| (name == "RELAX_CHECK_TARGET").then(|| value.into())).unwrap_err();
             assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{value}`")), "{error}");
             assert_lists_supported(&error);
@@ -1060,7 +1060,7 @@ mod tests {
 
     #[test]
     fn check_target_parse_triple_rejects_empty_and_unknown() {
-        for value in ["", "aarch64-unknown-linux-gnu"] {
+        for value in ["", "riscv64gc-unknown-linux-gnu"] {
             let error = CheckTarget::parse_triple(value).unwrap_err();
             assert!(error.contains(&format!("unknown target `{value}`")), "{error}");
             assert_lists_supported(&error);
