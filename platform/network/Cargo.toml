@@ -5,10 +5,23 @@ edition = "2021"
 description = "Networking runtime for Makepad UI and CLI apps"
 license = "MIT OR Apache-2.0"
 
+[package.metadata.makepad.fuzz]
+"test:fuzz" = { targets = ["stun", "words", "seal_open"], minutes = 5 }
+lib = { targets = ["punch", "stream_wire"], minutes = 5 }
+
+[lints.rust]
+# `cfg(relax)`: set when makepad run (Relax) compiles the crate (ui_signal's real-time mark)
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }
+
 [dependencies]
+makepad-base64 = { path = "../../libs/base64", version = "1.0.0" }
+makepad-thread-local = { path = "../../libs/thread_local", version = "1.0.0" }
+makepad-civil-time = { path = "../../libs/civil_time", version = "0.1.0" }
 makepad-error-log = { path = "../../libs/error_log", version = "1.0.0" }
 makepad-live-id = { path = "../../libs/live_id", version = "1.0.0" }
 makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }
+# The default gateways (p2p::portmap asks the router for a port).
+makepad-core-util = { path = "../../libs/core_util" }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
 makepad-apple-sys = { path = "../../libs/apple_sys", version = "1.0.0" }
@@ -17,6 +30,10 @@ makepad-apple-sys = { path = "../../libs/apple_sys", version = "1.0.0" }
 package = "makepad-windows-sys"
 path = "../../libs/windows/sys"
 version = "0.1.0"
+
+[dev-dependencies]
+# tests/fuzz.rs: the fuzz targets. Path only, so publishing drops it.
+makepad-fuzz = { path = "../../libs/fuzz" }
 
 [[bin]]
 name = "fleet-id"

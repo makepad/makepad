@@ -8,6 +8,20 @@
 //! system-speech-test listen [--lang en] [--seconds 8]     # mic-owning engines
 //! ```
 
+#[cfg(target_os = "macos")]
+mod macos {
+    const PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>dev.makepad.system-speech-test</string>
+    <key>CFBundleName</key><string>Makepad System Speech Test</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Transcribes the audio file you select.</string>
+</dict></plist>"#;
+
+    #[used]
+    #[link_section = "__TEXT,__info_plist"]
+    static INFO_PLIST: [u8; PLIST.len()] = *PLIST.first_chunk().unwrap();
+}
+
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 

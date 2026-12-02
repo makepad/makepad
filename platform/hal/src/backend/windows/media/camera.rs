@@ -12,7 +12,7 @@
 //! a camera without one shows up at the next list the app asks for.
 
 use super::Signal;
-use crate::media::{camera_layout, name_hash, pack_camera_frame, CameraFrameData, CameraPlane, VideoFormatInfo, VideoInputInfo, VideoPixel};
+use crate::media::{camera_layout, name_hash, pack_camera_frame, CameraCalibration, CameraExposure, CameraFrameData, CameraPlane, VideoFormatInfo, VideoInputInfo, VideoPixel};
 use makepad_windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 use makepad_windows_sys::Win32::Foundation::PROPERTYKEY;
 use makepad_windows_sys::Win32::Media::Audio::{EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClientImpl, MMDeviceEnumerator, DEVICE_STATE};
@@ -30,6 +30,8 @@ const MFVideoFormat_GRAY: GUID = GUID::from_u128(0x3030_3859_0000_0010_8000_00aa
 
 /// Slots that read cameras (the bits of `VideoInput`'s consumer mask).
 pub const MAX_VIDEO_DEVICE_INDEX: usize = 32;
+
+const MAX_PENDING_FRAMES: usize = 8;
 
 /// A packed camera frame and the slots that want it.
 pub struct Captured {
@@ -92,7 +94,6 @@ impl CameraAccess {
                 }
                 match rx.recv() {
                     Ok(Cmd::Enumerate) => {
-                        while let Ok(Cmd::Enumerate) = rx.try_recv() {}
                         pending = true;
                     }
                     Ok(Cmd::Use(pairs, consumers)) => {
@@ -116,6 +117,10 @@ impl CameraAccess {
             eprintln!("[hal-media] camera: worker thread: {e}");
         }
         CameraAccess { shared, tx }
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.tx.send(Cmd::Enumerate);
     }
 
     pub fn descs(&self) -> Vec<VideoInputInfo> {
@@ -187,7 +192,12 @@ impl IMFSourceReaderCallbackImpl for Callback {
             // no slot wants frames: no copy
             if slots != 0 {
                 if let Some(payload) = unsafe { pack_sample(sample, &format, (timestamp.max(0) as u64).saturating_mul(100)) } {
-                    lock(&c.frames).push(Captured { slots, payload });
+                    let mut frames = lock(&c.frames);
+                    if frames.len() >= MAX_PENDING_FRAMES {
+                        frames.remove(0);
+                    }
+                    frames.push(Captured { slots, payload });
+                    drop(frames);
                     c.signal.set();
                 }
             }
@@ -222,7 +232,7 @@ unsafe fn pack_sample(sample: &IMFSample, format: &VideoFormatInfo, timestamp_ns
 fn frame_payload(bytes: &[u8], format: &VideoFormatInfo, timestamp_ns: u64) -> Option<Vec<u8>> {
     let (width, height) = (format.width, format.height);
     let (w, h) = (width as usize, height as usize);
-    let frame = |layout, matrix, planes| pack_camera_frame(&CameraFrameData { timestamp_ns, width, height, layout, matrix, display_rotation: 0, planes });
+    let frame = |layout, matrix, planes| pack_camera_frame(&CameraFrameData { timestamp_ns, width, height, layout, matrix, display_rotation: 0, planes, exposure: CameraExposure::default() });
     match format.pixel {
         VideoPixel::NV12 => {
             let uv_rows = h.div_ceil(2);
@@ -376,7 +386,7 @@ impl Worker {
             let name = allocated_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME).unwrap_or_default();
             match Self::formats(&activate) {
                 Ok((formats, types)) => {
-                    let info = VideoInputInfo { id: name_hash(&symlink), name, sensor_orientation: 0, formats };
+                    let info = VideoInputInfo { id: name_hash(&symlink), name, sensor_orientation: 0, formats, calibration: CameraCalibration::default() };
                     self.inputs.push(Input { info, symlink, activate, types, running: None });
                 }
                 Err(e) => eprintln!("[hal-media] camera: \"{name}\" lists no formats: {e}"),
@@ -405,8 +415,7 @@ impl Worker {
             let rate = mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
             let frame_rate = (rate >> 32) as f64 / (rate & 0xffff_ffff) as f64;
             let pixel = pixel_of(subtype);
-            // the id the app derives the same way: "{width} {height} {fps} {pixel:?}"
-            let id = name_hash(&format!("{} {} {} {:?}", width, height, frame_rate, pixel));
+            let id = name_hash(&format!("{width} {height} {pixel:?} {frame_rate}"));
             formats.push(VideoFormatInfo { id, width, height, frame_rate: Some(frame_rate), pixel });
             types.push(mt);
         }

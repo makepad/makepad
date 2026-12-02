@@ -16,7 +16,7 @@ use {
     crate::{
         action::Actions,
         cx::Cx,
-        cx_api::{CxOsApi, OpenUrlInPlace},
+        cx_api::OpenUrlInPlace,
         event::Event,
         file_dialogs::{FileDialog, FileDialogAction, Filter},
         makepad_live_id::LiveId,
@@ -171,6 +171,7 @@ pub fn permission_name(permission: Permission) -> &'static str {
         Permission::HeadsetCamera => "headset_camera",
         Permission::SceneAccess => "scene_access",
         Permission::Location => "location",
+        Permission::ScreenCapture => "screen_capture",
     }
 }
 
@@ -181,6 +182,7 @@ pub fn permission_from_name(name: &str) -> Option<Permission> {
         "headset_camera" => Permission::HeadsetCamera,
         "scene_access" => Permission::SceneAccess,
         "location" => Permission::Location,
+        "screen_capture" => Permission::ScreenCapture,
         _ => return None,
     })
 }
@@ -201,18 +203,6 @@ pub fn permission_status_from_name(name: &str) -> PermissionStatus {
         "denied_permanent" => PermissionStatus::DeniedPermanent,
         _ => PermissionStatus::NotDetermined,
     }
-}
-
-/// Set by a host that shows the file and folder pickers for its children
-/// (the Linux WM draws them): a hosted child then relays its file dialogs
-/// instead of opening its own. Not passed on to a child's own children
-/// (`makepad_app_host::launch::configure` removes it).
-pub const HOST_FILE_DIALOGS_ENV: &str = "MAKEPAD_HOST_FILE_DIALOGS";
-
-/// Whether this process's host shows its file dialogs (`HOST_FILE_DIALOGS_ENV`).
-pub fn host_serves_file_dialogs() -> bool {
-    static SERVES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SERVES.get_or_init(|| std::env::var(HOST_FILE_DIALOGS_ENV).is_ok_and(|v| v == "1"))
 }
 
 pub fn relay_file_dialog(kind: &str, dialog: &FileDialog) -> RelayFileDialog {
@@ -280,9 +270,17 @@ pub struct HostRelayServer {
     folder_dialogs: Vec<PendingDialog>,
     /// Host clipboard read id -> (client, the child's id).
     clipboard_reads: HashMap<u64, (u64, u64)>,
+    /// The richer flavours of the clipboard answers `on_event` made, for `take_clipboard_flavours`.
+    clipboard_flavours: Vec<(u64, crate::window_controls::HostedClipboard)>,
 }
 
 impl HostRelayServer {
+    /// The flavours of the clipboard answers the last `on_event` made, per client: each goes to
+    /// its child as a `Custom` message (`HostedClipboard::to_json`) just ahead of the answer.
+    pub fn take_clipboard_flavours(&mut self) -> Vec<(u64, crate::window_controls::HostedClipboard)> {
+        std::mem::take(&mut self.clipboard_flavours)
+    }
+
     /// A relay from `client`, whose window's top-left sits at `origin` in
     /// the host's coordinates (the clipboard menu is placed over the
     /// child's rect). Returns answers to send right away (none yet: every
@@ -314,9 +312,9 @@ impl HostRelayServer {
                 }
             }
             ChildRelay::CheckPermission(p) | ChildRelay::RequestPermission(p)
-                if permission_from_name(&p.permission).is_none() =>
+                if !permission_from_name(&p.permission).is_some_and(|permission| cx.script_data.std.has_grant(permission.host_grant())) =>
             {
-                crate::error!("relay: unknown permission {:?}", p.permission);
+                crate::error!("relay: permission {:?} is unavailable to this host", p.permission);
                 return vec![(
                     client,
                     HostRelay::PermissionResult {
@@ -404,7 +402,17 @@ impl HostRelayServer {
                         Some(crate::clipboard_read::ClipboardImage::Png(png)) => png.to_vec(),
                         _ => Vec::new(),
                     };
-                    out.push((client, HostRelay::Clipboard { request_id, text: e.content.text.clone().unwrap_or_default(), png }));
+                    let text = e.content.text.clone().unwrap_or_default();
+                    let flavours = crate::window_controls::HostedClipboard {
+                        request: request_id,
+                        text: text.clone(),
+                        html: e.content.html.clone().unwrap_or_default(),
+                        markdown: e.content.markdown.clone().unwrap_or_default(),
+                    };
+                    if flavours.any() {
+                        self.clipboard_flavours.push((client, flavours));
+                    }
+                    out.push((client, HostRelay::Clipboard { request_id, text, png }));
                 }
             }
             Event::PermissionResult(PermissionResult { permission, request_id, status }) => {
@@ -516,10 +524,14 @@ impl Cx {
                 Cx::post_action(file_dialog_action_from_relay(&result));
             }
             HostRelay::Clipboard { request_id, text, png } => {
-                use crate::clipboard_read::{ClipboardContent, ClipboardEvent, ClipboardImage};
+                use crate::clipboard_read::{ClipboardContent, ClipboardEvent, ClipboardImage, ClipboardWrite};
+                let flavours = self.clipboard.hosted_flavours.take().filter(|f| f.request == request_id);
+                let write = ClipboardWrite::with_hosted(text, flavours);
                 let content = ClipboardContent {
                     supported: true,
-                    text: (!text.is_empty()).then_some(text),
+                    text: (!write.text.is_empty()).then_some(write.text),
+                    html: write.html,
+                    markdown: write.markdown,
                     image: (!png.is_empty()).then(|| ClipboardImage::Png(std::sync::Arc::new(png))),
                     files: Vec::new(),
                 };
@@ -601,8 +613,19 @@ mod tests {
 
     #[test]
     fn permission_and_picker_answers_round_trip() {
-        for p in [Permission::AudioInput, Permission::Camera, Permission::HeadsetCamera, Permission::SceneAccess, Permission::Location] {
+        assert_eq!(permission_name(Permission::ScreenCapture), "screen_capture");
+        for p in [Permission::AudioInput, Permission::Camera, Permission::HeadsetCamera, Permission::SceneAccess, Permission::Location, Permission::ScreenCapture] {
             assert_eq!(permission_from_name(permission_name(p)), Some(p));
+        }
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.script_data.std.set_grants(crate::script::HostGrants::DEVICE_IO);
+        let mut server = HostRelayServer::default();
+        let request = RelayPermission { request_id: 7, permission: "screen_capture".into() };
+        for relay in [ChildRelay::CheckPermission(request.clone()), ChildRelay::RequestPermission(request)] {
+            let answer = server.on_child(&mut cx, 19, dvec2(0., 0.), relay);
+            assert!(matches!(answer.as_slice(), [(19, HostRelay::PermissionResult { request_id: 7, permission, status })]
+                if permission == "screen_capture" && status == "denied_permanent"));
+            assert!(server.permissions.is_empty());
         }
         for st in [PermissionStatus::Granted, PermissionStatus::NotDetermined, PermissionStatus::DeniedCanRetry, PermissionStatus::DeniedPermanent] {
             assert_eq!(permission_status_from_name(permission_status_name(st)), st);

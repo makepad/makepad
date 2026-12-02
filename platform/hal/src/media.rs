@@ -9,6 +9,169 @@
 //! Ids: a video / camera preview / browser is named by the 64-bit id the app gave it
 //! (`LiveId`), a device or port by its 64-bit id; the HAL keeps them as numbers.
 
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) mod bgra_layout;
+
+/// Repetition and clip-local position of an item timestamp. Snap within half
+/// a millisecond of an edit so rounding cannot report the previous repetition.
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) fn loop_position(composition_secs: f64, clip_secs: f64) -> (u64, f64) {
+    let t = if composition_secs.is_finite() { composition_secs.max(0.0) } else { 0.0 };
+    if !clip_secs.is_finite() || clip_secs <= 0.0 {
+        return (0, t);
+    }
+    let repetition = (t / clip_secs).floor() as u64;
+    let position = (t - repetition as f64 * clip_secs).clamp(0.0, clip_secs);
+    if (repetition as f64 + 1.0) * clip_secs - t < 0.0005 {
+        (repetition.saturating_add(1), 0.0)
+    } else {
+        (repetition, position)
+    }
+}
+
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) const ITEM_SEEK_TIMESCALE: i32 = 600;
+
+/// Item time for a clip-local seek. The composition end is exclusive, so the
+/// last seekable tick is the greatest one strictly before it.
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) fn loop_seek_target(repetition: u64, target_secs: f64, clip_secs: f64, reps: u64) -> f64 {
+    let target = target_secs.max(0.0);
+    if reps == 0 || !clip_secs.is_finite() || clip_secs <= 0.0 {
+        return target;
+    }
+    let repetition = repetition.min(reps - 1);
+    let item_time = repetition as f64 * clip_secs + target.min(clip_secs);
+    if repetition == reps - 1 {
+        let scale = f64::from(ITEM_SEEK_TIMESCALE);
+        let last_tick = ((reps as f64 * clip_secs * scale).ceil() - 1.0) / scale;
+        item_time.min(last_tick.max(0.0))
+    } else {
+        item_time
+    }
+}
+
+/// With two tracks, each repetition measured 30–34 µs of item load time,
+/// 1.1–1.9 µs of main-thread swap time, about 1 KB of RSS and 1.1–1.2 µs of worker time.
+/// At 1,024 repetitions the measured per-repetition swap cost fits the 2 ms main-thread
+/// budget. The queue advances at the item's end. If the successor is late, the player
+/// seeks to the start of the item and logs the first such seek.
+#[cfg(any(test, target_vendor = "apple"))]
+pub(crate) fn loop_reps(clip_secs: f64) -> u64 {
+    if clip_secs.is_finite() && clip_secs > 0.0 { 1024 } else { 0 }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+use std::time::Instant;
+
+/// `MAKEPAD_TRACE=videoloop` measures the seam between a looping video's end and start.
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+pub(crate) struct LoopSeam {
+    #[cfg(target_vendor = "apple")]
+    created: Option<Instant>,
+    wraps: u64,
+    frame_secs: Option<f64>,
+    last: Option<(Instant, Option<f64>)>,
+    wrapped: Option<(Instant, Option<f64>)>,
+    pending: bool,
+    #[cfg(target_vendor = "apple")]
+    clock_started: Option<Instant>,
+    #[cfg(target_vendor = "apple")]
+    last_clock_secs: Option<f64>,
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+impl LoopSeam {
+    pub(crate) fn new() -> Option<Self> {
+        use std::sync::OnceLock;
+        static TRACE: OnceLock<bool> = OnceLock::new();
+        let enabled = *TRACE.get_or_init(|| {
+            relax_api::env::var("MAKEPAD_TRACE").is_ok_and(|s| s.split(',').any(|topic| topic == "videoloop"))
+        });
+        enabled.then(|| Self {
+            #[cfg(target_vendor = "apple")]
+            created: Some(Instant::now()),
+            wraps: 0,
+            frame_secs: None,
+            last: None,
+            wrapped: None,
+            pending: false,
+            #[cfg(target_vendor = "apple")]
+            clock_started: None,
+            #[cfg(target_vendor = "apple")]
+            last_clock_secs: None,
+        })
+    }
+
+    pub(crate) fn set_frame_secs(&mut self, secs: Option<f64>) {
+        self.frame_secs = secs.filter(|s| s.is_finite() && *s > 0.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn needs_frame_secs(&self) -> bool {
+        self.frame_secs.is_none()
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn prepared(&mut self) {
+        if let Some(created) = self.created.take() {
+            eprintln!("[videoloop] prepared_ms={:.1}", created.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    pub(crate) fn wrap(&mut self, pending: bool) {
+        self.wraps += 1;
+        if let Some(last) = self.last.take() {
+            self.wrapped = Some(last);
+        }
+        self.pending = pending;
+        #[cfg(target_vendor = "apple")]
+        {
+            self.clock_started = Some(Instant::now());
+            self.last_clock_secs = None;
+        }
+    }
+
+    pub(crate) fn presented(&mut self, media_secs: Option<f64>, clip_secs: f64) {
+        let now = Instant::now();
+        let media_secs = media_secs.filter(|s| s.is_finite());
+        self.last = Some((now, media_secs));
+        if self.pending {
+            // This frame was already waiting on its fence when the seek began.
+            self.pending = false;
+            self.wrapped = self.last;
+        } else if let Some((when, last_secs)) = self.wrapped.take() {
+            let seam_ms = now.duration_since(when).as_secs_f64() * 1000.0;
+            let clip = (clip_secs.is_finite() && clip_secs > 0.0).then_some(clip_secs);
+            let skipped_ms = match (clip, last_secs, self.frame_secs, media_secs) {
+                (Some(clip), Some(last), Some(frame), Some(first)) => Some(((clip - last - frame) + first) * 1000.0),
+                _ => None,
+            };
+            fn field(value: Option<f64>, decimals: usize) -> String {
+                match value {
+                    Some(v) => format!("{v:.decimals$}"),
+                    None => "?".into(),
+                }
+            }
+            eprintln!(
+                "[videoloop] wrap={} seam_ms={seam_ms:.1} frame_ms={} skipped_ms={} last_s={} first_s={} clip_s={}",
+                self.wraps, field(self.frame_secs.map(|s| s * 1000.0), 2), field(skipped_ms, 1),
+                field(last_secs, 3), field(media_secs, 3), field(clip, 3),
+            );
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn clock(&mut self, item_secs: Option<f64>) {
+        let Some(started) = self.clock_started else { return };
+        let Some(seconds) = item_secs.filter(|s| s.is_finite()) else { return };
+        if self.last_clock_secs.replace(seconds).is_some_and(|last| seconds > last) {
+            eprintln!("[videoloop] wrap={} clock_ms={:.1}", self.wraps, started.elapsed().as_secs_f64() * 1000.0);
+            self.clock_started = None;
+        }
+    }
+}
+
 /// `VideoPrepare::mode` bits (the command's `flags`).
 pub mod video_mode {
     pub const AUTOPLAY: u16 = 1;
@@ -134,17 +297,25 @@ pub struct AudioEntry {
 impl AudioEntry {
     /// The entry of an `AudioEntry` command, on the app's thread that submitted it (None: `entry`
     /// 0, the slot is cleared).
-    pub fn from_cmd(entry: u64, ctx: u64) -> Option<AudioEntry> {
+    pub(crate) fn from_cmd(entry: u64, ctx: u64) -> Option<AudioEntry> {
         // SAFETY: a non-zero `entry` is the address of the `extern "C" fn` the app registered
         (entry != 0).then(|| AudioEntry { f: unsafe { std::mem::transmute::<usize, AudioFn>(entry as usize) }, ctx: ctx as usize, scope: crate::call_scope::Scope::here() })
     }
 
     /// Calls the entry with `block` (the device's realtime thread).
     #[inline]
-    pub fn call(&self, block: &mut AudioBlock) {
+    pub(crate) fn call(&self, block: &mut AudioBlock) {
         self.scope.call(|| (self.f)(self.ctx as *mut std::ffi::c_void, block))
     }
 }
+
+/// The entry one device slot calls, shared by the thread that replaces it (the HAL's command
+/// thread) and the device's realtime thread: the realtime side never waits or locks (a block that
+/// finds a replace under way, or no entry, is skipped; its caller zeroed the output), and a
+/// replace waits only for the one block already admitted, as `AudioEntry` requires: when it
+/// returns the old entry is not called again, so the app may free its context. Every backend's
+/// slots are these.
+pub type EntrySlot = makepad_lock_free::Slot<AudioEntry>;
 
 /// One audio device as `AudioDevices` lists it.
 #[derive(Clone, Debug, PartialEq)]
@@ -303,7 +474,96 @@ pub struct VideoInputInfo {
     /// Clockwise quarter-turn rotation needed to make the delivered pixels upright.
     pub sensor_orientation: u16,
     pub formats: Vec<VideoFormatInfo>,
+    pub calibration: CameraCalibration,
 }
+
+/// What a camera tells of its optics (Android Camera2's characteristics); a platform that tells
+/// nothing leaves it empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraCalibration {
+    /// fx, fy, cx, cy, skew in pixels of `pre_correction` (LENS_INTRINSIC_CALIBRATION).
+    pub intrinsics: Option<[f32; 5]>,
+    /// Radial k1, k2, k3 and tangential p1, p2 (LENS_DISTORTION).
+    pub distortion: Option<[f32; 5]>,
+    /// The lens's rotation (x, y, z, w) and position (m) relative to `lens_reference`
+    /// (LENS_POSE_*: 0 the primary camera, 1 the gyroscope, 2 undefined).
+    pub lens_rotation: Option<[f32; 4]>,
+    pub lens_translation: Option<[f32; 3]>,
+    pub lens_reference: Option<u8>,
+    /// The sensor's arrays (left, top, width, height): the pre-correction active array the
+    /// intrinsics are in, and the active array the frames show.
+    pub pre_correction: Option<[i32; 4]>,
+    pub active: Option<[i32; 4]>,
+    /// The device's place for the camera (a headset's passthrough cameras: 0 left, 1 right).
+    pub position: Option<u8>,
+    /// A headset's passthrough camera (what the wearer's view is made from).
+    pub passthrough: bool,
+}
+
+/// What a frame's capture tells of its exposure (0: the platform does not say).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraExposure {
+    /// The first row's exposure start on the HAL clock (`clock::raw_ns`).
+    pub start_ns: u64,
+    pub exposure_ns: u32,
+    /// The first row's start to the last row's (a rolling shutter).
+    pub rolling_skew_ns: u32,
+    pub frame_duration_ns: u32,
+    /// ISO.
+    pub sensitivity: u32,
+}
+
+fn pack_f32s<const N: usize>(w: &mut PackW, v: Option<[f32; N]>) {
+    w.u8(v.is_some() as u8);
+    for x in v.unwrap_or([0.0; N]) {
+        w.u32(x.to_bits());
+    }
+}
+
+fn read_f32s<const N: usize>(r: &mut PackR) -> Option<[f32; N]> {
+    let has = r.u8() != 0;
+    let mut v = [0.0; N];
+    for x in &mut v {
+        *x = f32::from_bits(r.u32());
+    }
+    has.then_some(v)
+}
+
+fn pack_rect(w: &mut PackW, v: Option<[i32; 4]>) {
+    w.u8(v.is_some() as u8);
+    for x in v.unwrap_or_default() {
+        w.u32(x as u32);
+    }
+}
+
+fn read_rect(r: &mut PackR) -> Option<[i32; 4]> {
+    let has = r.u8() != 0;
+    let v = [r.u32() as i32, r.u32() as i32, r.u32() as i32, r.u32() as i32];
+    has.then_some(v)
+}
+
+fn pack_calibration(w: &mut PackW, c: &CameraCalibration) {
+    pack_f32s(w, c.intrinsics);
+    pack_f32s(w, c.distortion);
+    pack_f32s(w, c.lens_rotation);
+    pack_f32s(w, c.lens_translation);
+    w.u8(c.lens_reference.map_or(0xff, |v| v));
+    pack_rect(w, c.pre_correction);
+    pack_rect(w, c.active);
+    w.u8(c.position.map_or(0xff, |v| v)).u8(c.passthrough as u8);
+}
+
+fn read_calibration(r: &mut PackR) -> CameraCalibration {
+    let (intrinsics, distortion, lens_rotation, lens_translation) = (read_f32s(r), read_f32s(r), read_f32s(r), read_f32s(r));
+    let lens_reference = Some(r.u8()).filter(|v| *v != 0xff);
+    let (pre_correction, active) = (read_rect(r), read_rect(r));
+    let position = Some(r.u8()).filter(|v| *v != 0xff);
+    CameraCalibration { intrinsics, distortion, lens_rotation, lens_translation, lens_reference, pre_correction, active, position, passthrough: r.u8() != 0 }
+}
+
+/// Discovery-only VideoInput payload. Slot selection is always a sequence of
+/// 16-byte (input, format) pairs, including the empty sequence to close all slots.
+pub const REFRESH_VIDEO_INPUTS: &[u8] = &[1];
 
 pub fn pack_video_inputs(inputs: &[VideoInputInfo]) -> Vec<u8> {
     let mut w = PackW::new();
@@ -313,6 +573,7 @@ pub fn pack_video_inputs(inputs: &[VideoInputInfo]) -> Vec<u8> {
             let (code, fourcc) = f.pixel.to_code();
             w.u64(f.id).u32(f.width).u32(f.height).u8(f.frame_rate.is_some() as u8).f64(f.frame_rate.unwrap_or(0.0)).u8(code).u32(fourcc);
         }
+        pack_calibration(&mut w, &i.calibration);
     }
     w.finish()
 }
@@ -330,10 +591,11 @@ pub fn read_video_inputs(b: &[u8]) -> Vec<VideoInputInfo> {
             let (fid, width, height, has_rate, rate, code, fourcc) = (r.u64(), r.u32(), r.u32(), r.u8() != 0, r.f64(), r.u8(), r.u32());
             formats.push(VideoFormatInfo { id: fid, width, height, frame_rate: has_rate.then_some(rate), pixel: VideoPixel::from_code(code, fourcc) });
         }
+        let calibration = read_calibration(&mut r);
         if !r.ok {
             break;
         }
-        out.push(VideoInputInfo { id, name, sensor_orientation, formats });
+        out.push(VideoInputInfo { id, name, sensor_orientation, formats, calibration });
     }
     out
 }
@@ -370,6 +632,7 @@ pub struct CameraFrameData<'a> {
     /// 0 where the platform does not turn the display under the app.
     pub display_rotation: u8,
     pub planes: Vec<CameraPlane<'a>>,
+    pub exposure: CameraExposure,
 }
 
 pub fn pack_camera_frame(f: &CameraFrameData) -> Vec<u8> {
@@ -378,6 +641,8 @@ pub fn pack_camera_frame(f: &CameraFrameData) -> Vec<u8> {
     for p in &f.planes {
         w.u32(p.row_stride).u32(p.pixel_stride).bytes(p.bytes);
     }
+    let e = &f.exposure;
+    w.u64(e.start_ns).u32(e.exposure_ns).u32(e.rolling_skew_ns).u32(e.frame_duration_ns).u32(e.sensitivity);
     w.finish()
 }
 
@@ -385,14 +650,18 @@ pub fn read_camera_frame(b: &[u8]) -> Option<CameraFrameData<'_>> {
     let mut r = PackR::new(b);
     let (timestamp_ns, width, height, layout, matrix, display_rotation, n) = (r.u64(), r.u32(), r.u32(), r.u8(), r.u8(), r.u8(), r.u8());
     let mut planes = Vec::new();
-    for _ in 0..n.min(3) {
+    if n > 3 {
+        return None;
+    }
+    for _ in 0..n {
         planes.push(CameraPlane { row_stride: r.u32(), pixel_stride: r.u32(), bytes: r.bytes() });
     }
-    r.ok.then_some(CameraFrameData { timestamp_ns, width, height, layout, matrix, display_rotation, planes })
+    let exposure = CameraExposure { start_ns: r.u64(), exposure_ns: r.u32(), rolling_skew_ns: r.u32(), frame_duration_ns: r.u32(), sensitivity: r.u32() };
+    r.ok.then_some(CameraFrameData { timestamp_ns, width, height, layout, matrix, display_rotation, planes, exposure })
 }
 
 /// What VideoToolbox can do with H.264 on this machine (`video_h264_probe`).
-#[makepad_relax_api::relax_api(plain)]
+#[relax_api::relax_api(plain)]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct H264Probe {
@@ -441,6 +710,7 @@ pub mod permission_kind {
     pub const HEADSET_CAMERA: u32 = 2;
     pub const SCENE_ACCESS: u32 = 3;
     pub const LOCATION: u32 = 4;
+    pub const SCREEN_CAPTURE: u32 = 5;
 }
 
 /// `Permission` event status.
@@ -864,4 +1134,62 @@ pub fn read_ranges(b: &[u8]) -> Vec<(f64, f64)> {
         out.push((a, e));
     }
     out
+}
+
+#[cfg(test)]
+mod loop_position_tests {
+    use super::*;
+
+    #[test]
+    fn a_looped_position_stays_inside_the_clip() {
+        assert_eq!(loop_position(0.0, 5.0), (0, 0.0));
+        assert_eq!(loop_position(12.5, 5.0), (2, 2.5));
+        assert_eq!(loop_position(5.0, 5.0), (1, 0.0));
+        assert_eq!(loop_position(14.9999999, 5.0), (3, 0.0));
+        let (rep, pos) = loop_position(14.99, 5.0);
+        assert_eq!(rep, 2);
+        assert!((pos - 4.99).abs() < 1e-12);
+        for clip in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(loop_position(2.5, clip), (0, 2.5));
+            assert_eq!(loop_position(-1.0, clip), (0, 0.0));
+            assert_eq!(loop_reps(clip), 0);
+        }
+        assert_eq!(loop_seek_target(2, 4.0, 5.0, 8), 14.0);
+        assert_eq!(loop_seek_target(7, 4.0, 5.0, 8), 39.0);
+        assert_eq!(loop_seek_target(8, 6.0, 5.0, 8), 23999.0 / 600.0);
+        assert_eq!(loop_reps(5.0), 1024);
+        assert_eq!(loop_reps(86400.0), 1024);
+    }
+}
+
+#[cfg(test)]
+mod camera_wire_tests {
+    use super::*;
+
+    #[test]
+    fn camera_calibration_and_exposure_round_trip() {
+        let calibration = CameraCalibration {
+            intrinsics: Some([860.0, 861.5, 640.0, 640.5, 0.0]),
+            distortion: None,
+            lens_rotation: Some([0.0, 0.0, 0.0, 1.0]),
+            lens_translation: Some([-0.032, -0.01, -0.005]),
+            lens_reference: Some(1),
+            pre_correction: Some([0, 0, 1280, 1280]),
+            active: None,
+            position: Some(1),
+            passthrough: true,
+        };
+        let format = VideoFormatInfo { id: 3, width: 1280, height: 1280, frame_rate: Some(30.0), pixel: VideoPixel::YUV420 };
+        let inputs = vec![
+            VideoInputInfo { id: 1, name: "a".into(), sensor_orientation: 90, formats: vec![format.clone()], calibration },
+            VideoInputInfo { id: 2, name: "b".into(), sensor_orientation: 0, formats: vec![format], calibration: CameraCalibration::default() },
+        ];
+        assert_eq!(read_video_inputs(&pack_video_inputs(&inputs)), inputs);
+        let y = [7u8; 16];
+        let exposure = CameraExposure { start_ns: 123_456_789, exposure_ns: 4_000_000, rolling_skew_ns: 9_000_000, frame_duration_ns: 33_333_333, sensitivity: 800 };
+        let frame = CameraFrameData { timestamp_ns: 5, width: 4, height: 4, layout: camera_layout::I420, matrix: 1, display_rotation: 0, planes: vec![CameraPlane { row_stride: 4, pixel_stride: 1, bytes: &y }], exposure };
+        let packed = pack_camera_frame(&frame);
+        let back = read_camera_frame(&packed).unwrap();
+        assert_eq!((back.timestamp_ns, back.exposure, back.planes[0].bytes), (5, exposure, &y[..]));
+    }
 }

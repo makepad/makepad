@@ -5,20 +5,43 @@ authors = ["Makepad <info@makepad.nl>"]
 edition = "2021"
 description = "Makepad HAL: the command/event interface below Cx (windows, GPU resources, input, timers), its session tables, GPU ledger and a headless backend"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/makepad/makepad/"
 repository = "https://github.com/makepad/makepad/"
 
+[package.metadata.relax]
+# it hosts a program's windows: an app's start opens its window early, the main thread serves it
+window-host = true
+
+# a Windows box runs its unit tests after the landings that reach it (devhub's windows-tests
+# bucket): its Windows code (drag promises, the clock, the backend's choice) is tested nowhere else
+[package.metadata.makepad.windows-tests]
+lib = "its Windows code: drag promises, the clock, the backend's choice"
+
+[package.metadata.makepad.macos-tests]
+"test:confine" = "the Seatbelt profile and its kernel denials must run on macOS"
+
+# The mac bucket runs a native-declared macos-tests target under cargo on the Mac.
+[package.metadata.makepad.native-tests]
+"test:confine" = "the locked child cannot reach the JIT loader's sources and caches until runtime roots are included"
+
 [dependencies]
+makepad-thread-local = { path = "../../libs/thread_local", version = "1.0.0" }
 makepad-a11y = { path = "../../libs/a11y", version = "0.1.0" }
-makepad-relax-api = { path = "../../libs/relax_api", version = "1.0.0" }
+relax-api = { path = "../../libs/relax_api", version = "1.0.0" }
 makepad-key-code = { path = "../key_code", version = "0.1.0" }
 # The font service rasterises glyphs with the same tables and outlines the text layout shapes.
 makepad-font-core = { path = "../../libs/font_core", version = "1.0.0" }
 # FastMap (lib.rs): the object maps of the per-draw path
 fxhash = { path = "../../libs/fxhash", version = "0.2.1" }
+# window_controls.rs: the hosted window state a WM and its apps exchange (every platform builds
+# it), and the WM-hosted shell's hub protocol frames (backend/linux/wm.rs)
+makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }
+# media.rs: every backend's audio entry slot (the device thread never locks)
+makepad-lock-free = { path = "../../libs/lock_free", version = "0.1.0" }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 makepad-vulkan = { path = "../../libs/vulkan", version = "0.1.0" }
+# the Vulkan pipeline compiles run inside the process CPU budget (backend/vulkan/device.rs Compilers)
+makepad-cpu-budget = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 makepad-dbus-wire = { path = "../../libs/dbus_wire", version = "0.1.0" }
@@ -30,8 +53,6 @@ wayland-protocols = { path = "../../libs/linux/wayland-protocols", features = ["
 # WM discovery checks the hosted wire a makepad window manager speaks (wm_socket.rs), and the
 # WM-hosted shell and hosted clients share its swapchain types (hosted_ipc.rs)
 makepad-studio-protocol = { path = "../studio", version = "0.1.0" }
-# the WM-hosted shell speaks the hub protocol's binary frames (backend/linux/wm.rs)
-makepad-micro-serde = { path = "../../libs/micro_serde", version = "1.0.0" }
 
 # The Metal backend and its AppKit / UIKit shells: the shared Apple bindings and the objc runtime
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -44,7 +65,7 @@ host-shims = []
 
 [dev-dependencies]
 # tests/entries.rs reads the generated #[relax_api] table
-makepad-relax-api = { path = "../../libs/relax_api", version = "1.0.0", features = ["host-shims"] }
+relax-api = { path = "../../libs/relax_api", version = "1.0.0", features = ["host-shims"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
 makepad-shader = { path = "../shader", version = "1.0.0" }
@@ -52,6 +73,7 @@ makepad-shader = { path = "../shader", version = "1.0.0" }
 # Native inspection reads the HAL ledger directly, including when Cx runs under Relax.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 makepad-remote = { path = "../../libs/remote", version = "0.1.0" }
+makepad-core-util = { path = "../../libs/core_util", version = "0.1.0" }
 makepad-gpu-trace = { path = "../../libs/gpu_trace", version = "1.0.0" }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -62,6 +84,16 @@ makepad-math = { path = "../../libs/math", version = "1.0.0" }
 # The D3D11 backend and the Win32 shell (Windows): generated Win32/COM bindings
 [target.'cfg(windows)'.dependencies]
 makepad-windows-sys = { path = "../../libs/windows/sys", version = "0.1.0" }
+
+# Shows a window and clicks its close button: macOS, with a screen (a main loop of its own).
+[[test]]
+name = "close_source"
+harness = false
+
+# Holds an AppKit quit, then accepts or cancels it (macOS, with its own main loop and a hidden window); a stop with a code returns the main loop and ends the process with it (every platform).
+[[test]]
+name = "quit_later"
+harness = false
 
 # Real-bus Linux smoke rig; run by tools/a11y_rigs/linux_atspi.sh.
 [[test]]

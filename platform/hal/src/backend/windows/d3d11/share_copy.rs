@@ -41,6 +41,12 @@ fn slots() -> &'static Mutex<HashMap<u64, Arc<Slot>>> {
     SLOTS.get_or_init(Default::default)
 }
 
+/// (`windows::end_run`) The shared slots the ended run opened.
+pub(crate) fn end_run() {
+    let slots = std::mem::take(&mut *lock(slots()));
+    drop(slots);
+}
+
 fn device1(dev: &Device) -> Result<ID3D11Device1, String> {
     unsafe { ID3D11Device1::query(dev.device.as_raw()) }.map_err(|e| hr("ID3D11Device1", e))
 }
@@ -106,9 +112,9 @@ fn read_lock() -> std::sync::MutexGuard<'static, ()> {
 /// A staging texture of `w` x `h`, kept for the next read of that size (a recorder reads every
 /// frame of one size; a new one per frame cost a stall at the start of a capture).
 fn staging(dev: &Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
-    static CACHE: OnceLock<Mutex<Vec<([u32; 2], ID3D11Texture2D)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<Vec<([u32; 2], ID3D11Texture2D, crate::ledger::Charge)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some((_, t)) = lock(cache).iter().find(|(size, _)| *size == [w, h]) {
+    if let Some((_, t, _)) = lock(cache).iter().find(|(size, ..)| *size == [w, h]) {
         return Ok(t.clone());
     }
     let t = make_staging(dev, w, h)?;
@@ -116,7 +122,7 @@ fn staging(dev: &Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
     if c.len() >= 4 {
         c.remove(0);
     }
-    c.push(([w, h], t.clone()));
+    c.push(([w, h], t.clone(), dev.pools.charge(crate::ledger::Pool::Capture, w as u64 * h as u64 * 4)));
     Ok(t)
 }
 
@@ -441,7 +447,7 @@ fn read_impl(key: u64, region: [u32; 4]) -> Result<Vec<u8>, String> {
 /// Reads `region` (x, y, width, height) of the shared texture of wire key `key` into `out` as
 /// BGRA: the bytes written, or -1 (an unknown key, a region outside it, `out` too short, a GPU
 /// error).
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_read(key: u64, region: &[u32], out: &mut [u8]) -> i64 {
     let Ok(region) = <[u32; 4]>::try_from(region) else { return -1 };
     match read_impl(key, region) {
@@ -481,7 +487,7 @@ fn last_error() -> String {
 
 /// The text of this thread's last failed shared-texture op: its first `out.len()` bytes are
 /// written, its length is returned.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_error(out: &mut [u8]) -> u64 {
     LAST_ERROR.with(|e| {
         let e = e.borrow();
@@ -492,19 +498,19 @@ pub fn hal_shared_error(out: &mut [u8]) -> u64 {
 }
 
 /// [`prepare`].
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_prepare() -> bool {
     process_device().is_ok()
 }
 
 /// [`release`].
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_release(key: u64) {
     lock(slots()).remove(&key);
 }
 
 /// [`device`]: the device as an `ID3D11Device*` with a reference for the caller.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_device() -> u64 {
     match device_impl() {
         Ok(d) => d.into_raw() as u64,
@@ -516,7 +522,7 @@ pub fn hal_shared_device() -> u64 {
 }
 
 /// [`picture`] of `region` (x, y, width, height): an `ID3D11Texture2D*` for the caller.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_picture(key: u64, region: &[u32]) -> u64 {
     let Ok(region) = <[u32; 4]>::try_from(region) else {
         failed("a region is four numbers".into());
@@ -532,7 +538,7 @@ pub fn hal_shared_picture(key: u64, region: &[u32]) -> u64 {
 }
 
 /// [`to_nv12`] of the texture `picture` (borrowed): an `ID3D11Texture2D*` for the caller.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_to_nv12(picture: u64, width: u32, height: u32) -> u64 {
     let Ok(source) = (unsafe { ID3D11Texture2D::from_raw(picture as *mut _) }) else {
         failed("no picture".into());
@@ -551,7 +557,7 @@ pub fn hal_shared_to_nv12(picture: u64, width: u32, height: u32) -> u64 {
 }
 
 /// [`copy`]: `probes` as x, y pairs, their BGRA texels into `out` (4 bytes each).
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_copy(src: i64, key: u64, probes: &[u32], out: &mut [u8]) -> bool {
     let points: Vec<[u32; 2]> = probes.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
     match copy_impl(src as isize, key, &points) {
@@ -573,7 +579,7 @@ pub fn hal_shared_copy(src: i64, key: u64, probes: &[u32], out: &mut [u8]) -> bo
 }
 
 /// [`upload`].
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_upload(key: u64, pixels: &[u8], width: u32, height: u32, stride: u64) -> bool {
     match upload_impl(key, pixels, width, height, stride as usize) {
         Ok(()) => true,
@@ -585,7 +591,7 @@ pub fn hal_shared_upload(key: u64, pixels: &[u8], width: u32, height: u32, strid
 }
 
 /// [`nv12_picture`]: an `ID3D11Texture2D*` for the caller.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_shared_nv12_picture(key: u64) -> u64 {
     match nv12_picture_impl(key) {
         Ok(t) => t.into_raw() as u64,

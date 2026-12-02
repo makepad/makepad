@@ -34,11 +34,24 @@ impl BoolCompletedImpl for Completed {
         Ok(())
     }
 }
-unsafe fn wait_action(action: &AsyncAction) -> Result<(), HRESULT> {
+unsafe fn wait_connect(action: &AsyncAction, timeout: Option<Duration>) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
-    action.put_Completed(&ActionCompleted::implement(Box::new(Completed(tx))))?;
-    rx.recv().map_err(|_| HRESULT(0x80004005u32 as i32))?;
-    action.GetResults()
+    let connect_error = |err: HRESULT| io_other(format!("StreamSocket connect: {err}"));
+    action.put_Completed(&ActionCompleted::implement(Box::new(Completed(tx)))).map_err(connect_error)?;
+    let disconnected = || connect_error(HRESULT(0x80004005u32 as i32));
+    if let Some(limit) = timeout {
+        match rx.recv_timeout(limit) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = AsyncInfo::query(action.as_raw()).and_then(|info| info.Cancel());
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "socket connect timed out"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(disconnected()),
+        }
+    } else {
+        rx.recv().map_err(|_| disconnected())?;
+    }
+    action.GetResults().map_err(connect_error)
 }
 unsafe fn wait_count(operation: &UInt32Operation) -> Result<u32, HRESULT> {
     let (tx, rx) = mpsc::channel();
@@ -71,7 +84,11 @@ impl SocketStream {
         port: &str,
         use_tls: bool,
         ignore_ssl_cert: bool,
+        timeout: Option<Duration>,
     ) -> io::Result<Self> {
+        if timeout.is_some() {
+            crate::lan::check_host("socket stream", host)?;
+        }
         let (socket, reader, writer) = unsafe {
             // The WinRT socket is agile and used only by the networking workers.
             let host_name = HostNameFactory::factory("Windows.Networking.HostName")
@@ -111,8 +128,7 @@ impl SocketStream {
                 socket.ConnectAsync(&host_name, &service_name)
             }
             .map_err(|err| io_other(format!("StreamSocket connect: {err}")))?;
-            wait_action(&connect)
-                .map_err(|err| io_other(format!("StreamSocket connect: {err}")))?;
+            wait_connect(&connect, timeout)?;
             let input = socket
                 .get_InputStream()
                 .map_err(|err| io_other(format!("InputStream: {err}")))?;
@@ -155,27 +171,18 @@ impl SocketStream {
     }
 
     fn capture(host: &str, port: &str, resume: Option<&crate::tls::platform::ServerStream>) -> io::Result<(Self, Vec<u8>)> {
-        use std::net::ToSocketAddrs;
         let port: u16 = port.parse().map_err(|_| io_other("bad port"))?;
-        let mut last = None;
-        for addr in (host, port).to_socket_addrs()? {
-            match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
-                Ok(tcp) => {
-                    let _ = tcp.set_nodelay(true);
-                    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
-                    let (stream, der) = crate::tls::platform::connect_capture(tcp, host, resume)?;
-                    stream.tcp().set_read_timeout(None)?;
-                    return Ok((Self { socket: None, reader: None, writer: None, schannel: Some(stream) }, der));
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io_other("no address")))
+        let tcp = crate::lan::connect_host("fleet tls", host, port, Some(Duration::from_secs(5)))?;
+        let _ = tcp.set_nodelay(true);
+        tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let (stream, der) = crate::tls::platform::connect_capture(tcp, host, resume)?;
+        stream.tcp().set_read_timeout(None)?;
+        Ok((Self { socket: None, reader: None, writer: None, schannel: Some(stream) }, der))
     }
 
     pub fn connect_capture_chain(host: &str, port: &str) -> io::Result<(Self, Vec<Vec<u8>>)> {
         let (mut socket, _) = Self::connect_capture(host, port)?;
-        let result = socket.schannel.as_mut().ok_or_else(|| io_other("TLS stream required"))?.peer_chain_der();
+        let result = socket.schannel.as_mut().ok_or_else(|| io_other("TLS stream required"))?.engine.native.peer_chain_der();
         match result {
             Ok(chain) => Ok((socket, chain)),
             Err(e) => { socket.shutdown(); Err(e) }
@@ -228,6 +235,24 @@ impl SocketStream {
                 }
             }
         }
+    }
+}
+
+impl SocketStream {
+    /// The TCP socket under a pinned (Schannel) connection, to wait for input
+    /// on; a WinRT socket has none.
+    pub fn try_clone_tcp(&self) -> io::Result<std::net::TcpStream> {
+        match self.schannel.as_ref() {
+            Some(s) => s.tcp().try_clone(),
+            None => Err(io::Error::new(io::ErrorKind::Unsupported, "no TCP socket handle under a WinRT socket")),
+        }
+    }
+
+    /// Plaintext the TLS layer holds already: a read returns it without
+    /// waiting on the socket. A reader that waits for input on the socket
+    /// (`try_clone_tcp`, `peek`) reads first while this is above zero.
+    pub fn buffered(&self) -> usize {
+        self.schannel.as_ref().map_or(0, |s| s.buffered())
     }
 }
 

@@ -9,7 +9,7 @@ use crate::{
     //makepad_live_id::*,
     makepad_script::*,
     script::vm::*,
-    texture::Texture,
+    texture::{Texture, TextureFormat},
     window::WindowId,
 };
 use crate::makepad_network::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -52,15 +52,17 @@ impl Default for GpuTimeQuery {
         }
     }
 }
-// Only backends that report pass timing (Metal and D3D11 today) call the
-// recording half; the other backends still compile it.
-#[allow(dead_code)]
+// The HAL's `FrameDone` feeds the recording half (`PendingGpuTimes`); the web
+// backend takes no pass timing yet.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl GpuTimeRecorder {
     /// A sample the backend could not take (no free query, an unreliable
     /// clock) counts like one the full queue refused.
     pub(crate) fn record_dropped(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
+    // no backend reports a per-pass breakdown under the HAL yet
+    #[allow(dead_code)]
     pub(crate) fn record_breakdown(&self, tag: u64, line: String) {
         if self.breakdown.try_send((tag, line)).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -79,12 +81,44 @@ impl GpuTimeRecorder {
         self.tag.load(Ordering::Relaxed)
     }
 }
+/// Packets still on the GPU that paint a pass with GPU timing on
+/// (`set_gpu_timing_enabled`): each pass is a packet of its own, so the GPU time
+/// its `FrameDone` carries (the backend's timestamps around the packet) is the
+/// pass's, and it goes to the pass's samples under the tag the pass had when it
+/// was built.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct PendingGpuTimes(std::collections::VecDeque<(u64, GpuTimeRecorder, u64)>);
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingGpuTimes {
+    /// Packets kept waiting at most; an older one is forgotten and counts as a
+    /// dropped sample (a frame the HAL never answers).
+    const PENDING: usize = 256;
+    /// Packet `serial` paints `pass`.
+    pub(crate) fn painted(&mut self, serial: u64, pass: &CxDrawPass) {
+        let Some(query) = pass.gpu_time_query.as_ref() else { return };
+        if self.0.len() >= Self::PENDING {
+            if let Some((_, recorder, _)) = self.0.pop_front() {
+                recorder.record_dropped();
+            }
+        }
+        self.0.push_back((serial, query.recorder.clone(), query.recorder.current_tag()));
+    }
+    /// Packet `serial` is done on the GPU after `gpu_ns` (0: not measured).
+    pub(crate) fn done(&mut self, serial: u64, gpu_ns: u64) {
+        let Some(i) = self.0.iter().position(|(s, ..)| *s == serial) else { return };
+        let (_, recorder, tag) = self.0.remove(i).unwrap();
+        if gpu_ns > 0 {
+            recorder.record_seconds_tagged(tag, gpu_ns as f64 * 1e-9);
+        } else {
+            recorder.record_dropped();
+        }
+    }
+}
+
 impl GpuTimeQuery {
     fn set_tag(&self, tag: u64) {
         self.recorder.tag.store(tag, Ordering::Relaxed);
-    }
-    fn take_samples(&self) -> Vec<f64> {
-        self.receiver.try_iter().map(|(_, ms)| ms).collect()
     }
     fn take_tagged_samples(&self) -> Vec<(u64, f64)> {
         self.receiver.try_iter().collect()
@@ -96,6 +130,69 @@ pub struct DrawPass(PoolId);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DrawPassId(pub(crate) usize);
+
+impl DrawPassId {
+    /// Read the same paint receipt as a pass handle when walking a recorded pass chain.
+    pub fn holds_whole_paint_since(self, cx: &Cx, repaint: u64, asked: u64) -> bool {
+        let p = &cx.passes[self];
+        !p.incomplete
+            && p.painted_serial >= repaint
+            && p.painted_frame != 0
+            && p.painted_frame <= asked
+            && cx.textures.1.serials.completed.load(std::sync::atomic::Ordering::Acquire) >= p.painted_frame
+            && !cx.frames_partial(p.painted_frame, p.painted_frame)
+    }
+
+    /// [`DrawPass::painted_whole_once_since`] for a pass handle: whether some whole paint of a
+    /// recording made at or after `repaint` completed on the GPU, even if the pass painted again
+    /// since. A pass that paints every frame keeps its latest paint in flight, so a confirmation
+    /// asked of the latest paint ([`Self::holds_whole_paint_since`]) can wait forever.
+    pub fn painted_whole_once_since(self, cx: &Cx, repaint: u64) -> bool {
+        let completed = cx.textures.1.serials.completed.load(std::sync::atomic::Ordering::Acquire);
+        !cx.draw_shaders_pending()
+            && cx.passes[self].whole_paints.iter().any(|&(serial, frame)| {
+                serial >= repaint && frame != 0 && frame <= completed && !cx.frames_partial(frame, frame)
+            })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type LayoutKey = makepad_hal::cmds::PipelineLayout;
+#[cfg(target_arch = "wasm32")]
+type LayoutKey = ();
+
+/// The colour formats, depth format, sample count and view count a pass's pipelines
+/// are keyed on. A window's layout comes only from its pass, via [`Cx::pass_layout`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PassLayout(pub(crate) LayoutKey);
+
+impl PassLayout {
+    /// The layout of a single-sample, single-view offscreen pass, in colour attachment
+    /// order. Texture sizes do not affect pipeline readiness.
+    pub fn offscreen(colors: &[TextureFormat], depth: Option<&TextureFormat>) -> Self {
+        debug_assert!(colors.len() <= 4, "a pass has at most four colour attachments");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::frame_build::attachment_format;
+            let mut formats = [LayoutKey::ABSENT; 4];
+            for (slot, color) in formats.iter_mut().zip(colors) {
+                *slot = attachment_format(color, false, None);
+            }
+            Self(LayoutKey {
+                window: makepad_hal::Id::NONE,
+                colors: formats,
+                depth: depth.map_or(LayoutKey::ABSENT, |fmt| attachment_format(fmt, true, None)),
+                samples: 1,
+                views: 1,
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = depth;
+            Self(())
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct CxDrawPassPool(pub(crate) IdPool<CxDrawPass>);
@@ -280,6 +377,40 @@ impl DrawPass {
         cxpass.parent = CxDrawPassParent::Xr;
     }
 
+    /// Give `draw_pass.time` the owner's clock. The recording repaints when its owner
+    /// records it again, or supplies a different time while its last paint drew a shader
+    /// that reads the clock. The platform neither stamps the frame clock into this pass
+    /// nor requests frames for its time-driven shaders. `None` puts the pass back on the
+    /// frame clock.
+    pub fn set_own_time(&self, cx: &mut Cx, time: Option<f32>) {
+        let pass = &mut cx.passes[self.draw_pass_id()];
+        if pass.own_time != time {
+            pass.own_time = time;
+            // A cached picture no shader of which reads the clock is the same at any time.
+            if pass.reads_time {
+                pass.paint_dirty = true;
+            }
+        }
+    }
+
+    /// Whether this pass's colour target holds linear light (`DrawPassUniforms::linear_light`).
+    /// Every shader still writes display colour (gamma 2.2); in such a pass each draw's colour
+    /// is decoded to linear as it is written (the shaders' shared output epilogue), so the
+    /// target blends and its MSAA resolve averages in linear light, and whatever shows the
+    /// target encodes it once. Give it a float target (RGBA16F): 8 bits of linear light band in
+    /// the darks. Off by default: a pass without it is drawn as ever.
+    pub fn set_linear_light(&self, cx: &mut Cx, on: bool) {
+        let uniforms_gen = cx.next_uniform_gen();
+        let cxpass = &mut cx.passes[self.draw_pass_id()];
+        cxpass.pass_uniforms.linear_light = if on { 1.0 } else { 0.0 };
+        cxpass.mark_pass_uniforms_dirty(uniforms_gen);
+    }
+
+    /// Whether this pass holds linear light ([`Self::set_linear_light`]).
+    pub fn linear_light(&self, cx: &Cx) -> bool {
+        cx.passes[self.draw_pass_id()].holds_linear_light()
+    }
+
     /// Paint this pass before `parent` (which samples its output), without
     /// changing what attached it ([`Cx::set_pass_parent`]).
     pub fn set_pass_parent(&self, cx: &mut Cx, parent: DrawPassId) {
@@ -301,6 +432,7 @@ impl DrawPass {
         let pass = &mut cx.passes[self.draw_pass_id()];
         pass.parent = CxDrawPassParent::None;
         pass.attached_by = None;
+        pass.readers.clear();
     }
 
     /// Stop painting this pass until it is attached and recorded again: no
@@ -311,9 +443,11 @@ impl DrawPass {
         pass.main_draw_list_id = None;
         pass.parent = CxDrawPassParent::None;
         pass.attached_by = None;
+        pass.readers.clear();
         pass.paint_dirty = false;
         // nothing is drawn from it until it records again
         pass.incomplete = false;
+        pass.left_out = false;
     }
 
     /// Render without a depth attachment.
@@ -371,6 +505,17 @@ impl DrawPass {
     /// `CxDrawPass::live_with_parent`).
     pub fn set_live_with_parent(&self, cx: &mut Cx, on: bool) {
         cx.passes[self.draw_pass_id()].live_with_parent = on;
+    }
+
+    /// Long work no window frame waits for, such as one step of a progressive render. The
+    /// pass runs after every other pass of its repaint, so the windows' frames go to the GPU,
+    /// and to the display, ahead of it and the work fills the time to the next frame. A pass
+    /// that samples its targets in the same repaint reads what they held before (one step
+    /// older) and paints again after it, as it does for any producer still to paint. It paints
+    /// in every repaint it is dirty in, whether or not its window may show a frame then: what
+    /// paces it is its producer, not the window's display.
+    pub fn set_background(&self, cx: &mut Cx, background: bool) {
+        cx.passes[self.draw_pass_id()].background = background;
     }
 
     pub fn set_size(&self, cx: &mut Cx, pass_size: Vec2d) {
@@ -524,21 +669,41 @@ impl DrawPass {
     /// the next step; until then it keeps the pass attached without recording it again, and
     /// the same recording is painted when the pipelines are ready.
     pub fn painted_whole_since(&self, cx: &Cx, repaint: u64) -> bool {
-        let p = &cx.passes[self.draw_pass_id()];
-        !cx.draw_shaders_pending()
-            && !p.paint_dirty
-            && !p.incomplete
-            && p.painted_serial >= repaint
-            && p.painted_frame != 0
-            && cx.textures.1.serials.completed.load(std::sync::atomic::Ordering::Acquire) >= p.painted_frame
-            && !cx.frames_partial(p.painted_frame, p.painted_frame)
+        !cx.draw_shaders_pending() && !cx.passes[self.draw_pass_id()].paint_dirty && self.holds_whole_paint_since(cx, repaint, u64::MAX)
+    }
+
+    /// Whether a read of the pass's targets asked once frame `asked` had been submitted
+    /// (`Cx::frame_submission_serial` then; `u64::MAX`: a read asked now) returns a whole paint of
+    /// a recording made at or after `repaint` (`Cx::repaint_id` read right after recording it),
+    /// complete on the GPU: the read follows the frames submitted before it, so the paint it
+    /// shows is the latest of those; one made after it (a paint put off while a pipeline
+    /// compiled) is not what the read returned. Unlike [`Self::painted_whole_since`] it does not
+    /// ask whether the pass would paint again (marked dirty since, shaders still compiling
+    /// elsewhere): a producer that reads each recording back once asks this when the read has
+    /// come back.
+    pub fn holds_whole_paint_since(&self, cx: &Cx, repaint: u64, asked: u64) -> bool {
+        self.draw_pass_id().holds_whole_paint_since(cx, repaint, asked)
+    }
+
+    /// Whether a paint of a recording made at or after `repaint` completed whole on the GPU,
+    /// though the pass may have painted again since, or be about to. A producer whose next
+    /// recording only needs the last one to have landed once (a progressive render's step:
+    /// painting a step again writes the same picture) asks this: [`Self::painted_whole_since`]
+    /// asks it of the latest paint, and a pass painted again every frame (every pass paints
+    /// again for a buffer the GPU evicted or a pipeline that became ready) has its latest paint
+    /// on the GPU at every draw, so that answer never comes.
+    pub fn painted_whole_once_since(&self, cx: &Cx, repaint: u64) -> bool {
+        self.draw_pass_id().painted_whole_once_since(cx, repaint)
     }
 
     pub fn take_gpu_times_ms(&self, cx: &Cx) -> Vec<f64> {
-        cx.passes[self.draw_pass_id()]
-            .gpu_time_query
-            .as_ref()
-            .map_or_else(Vec::new, GpuTimeQuery::take_samples)
+        self.gpu_times_ms(cx).collect()
+    }
+
+    /// Consume completed durations in arrival order, without collecting them.
+    pub fn gpu_times_ms<'a>(&self, cx: &'a Cx) -> impl Iterator<Item = f64> + 'a {
+        cx.passes[self.draw_pass_id()].gpu_time_query.iter()
+            .flat_map(|query| query.receiver.try_iter().map(|(_, ms)| ms))
     }
 
     /// Label the pass's CURRENT content; every completion sample encoded
@@ -629,9 +794,11 @@ pub struct DrawPassUniforms {
     /// coverage; 0 or 1: single sampled).
     #[live]
     pub msaa_samples: f32,
-    // std140: the block ends on a vec4 boundary
+    /// 1: the pass's colour target holds linear light (`DrawPass::set_linear_light`): the
+    /// shaders' output epilogue decodes each draw's display colour as it is written. 0: as ever.
     #[live]
-    pub pad1: f32,
+    pub linear_light: f32,
+    // std140: the block ends on a vec4 boundary
     #[live]
     pub pad2: f32,
 }
@@ -653,7 +820,7 @@ crate::makepad_math::impl_gpu_pod!(DrawPassUniforms,
     time: f32,
     shiny_time: f32,
     msaa_samples: f32,
-    pad1: f32,
+    linear_light: f32,
     pad2: f32,
 );
 
@@ -668,6 +835,72 @@ pub enum CxDrawPassRect {
     Area(Area),
     AreaOrigin(Area, Vec2d),
     Size(Vec2d),
+}
+
+/// The clock `time_fps` frames run on, which `Cx::compute_pass_repaint_order` sets for the paint after it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TimeFpsClock {
+    pub(crate) frame_time: f64,
+    /// Half the time between presents, so a frame takes the present nearest its due.
+    pub(crate) tolerance: f64,
+    /// When the soonest `time_fps` frame is due, which the paint's own requests keep current.
+    pub(crate) next_due: Option<f64>,
+}
+
+/// A pass's `time_fps` frames, which keep coming till a paint of the pass draws no `time_fps` shader.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TimeFpsFrames {
+    pub(crate) due: Option<f64>,
+    /// Whether a `time_fps` shader asked since the pass was last queued.
+    pub(crate) asked: bool,
+    /// The shortest frame period any `time_fps` shader in the pass asked for in its latest paint.
+    period: f64,
+    /// The due and period this paint started from.
+    due_before: Option<f64>,
+    period_before: f64,
+}
+
+/// The display ticks a backend paints on, as it learns them from the ticks themselves.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TickClock {
+    /// When the last tick came, in the clock the backend runs `time_fps` frames on.
+    pub(crate) last: f64,
+    /// The median of the last three gaps between ticks in a row, or 0 till there are three.
+    pub(crate) interval: f64,
+    gaps: [f64; 3],
+    gap_count: usize,
+    in_a_row: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl TickClock {
+    /// The ticks stopped, so the next one doesn't count as following the last.
+    pub(crate) fn pause(&mut self) {
+        self.in_a_row = false;
+    }
+
+    pub(crate) fn tick(&mut self, time: f64) {
+        // A browser can serve two ticks from one display frame with the same stamp, which is no gap at all.
+        if std::mem::replace(&mut self.in_a_row, true) && time > self.last {
+            self.gaps[self.gap_count % 3] = time - self.last;
+            self.gap_count += 1;
+            if self.gap_count >= 3 {
+                let [a, b, c] = self.gaps;
+                self.interval = a.min(b).max(a.max(b).min(c));
+            }
+        }
+        self.last = time;
+    }
+}
+
+/// A pass that samples a producer, and the recording that declared the read.
+#[derive(Clone, Copy)]
+pub(crate) struct PassReader {
+    pub(crate) pass: DrawPassId,
+    /// DrawPassId names a pool slot, which a new reader can reuse.
+    pub(crate) generation: u64,
+    pub(crate) declared_by: Option<(DrawListId, u64)>,
 }
 
 #[derive(Clone)]
@@ -690,11 +923,19 @@ pub struct CxDrawPass {
     pub main_draw_list_id: Option<DrawListId>,
     pub parent: CxDrawPassParent,
     pub paint_dirty: bool,
+    /// An owner can advance the recorded shaders independently of the frame clock.
+    pub own_time: Option<f32>,
+    /// The last paint drew a shader that reads `draw_pass.time` (set by `request_time_repaint`,
+    /// cleared when the pass is queued to paint).
+    pub reads_time: bool,
     /// Opt-in liveness: when this pass's CONSUMER (its parent) repaints,
     /// this pass re-encodes too. The gauss blur chain lives on it — glass
     /// blurs the world in realtime instead of holding the last rebuild —
     /// while texture caches, which exist to NOT re-render, stay untouched.
     pub live_with_parent: bool,
+    /// Long work no window frame waits for (see `DrawPass::set_background`): the pass runs
+    /// after every other pass of its repaint.
+    pub background: bool,
     /// The draw list that last declared this pass a dependency through
     /// `make_child_pass`, with that list's redraw id at the time. The parent
     /// link above outlives the frame that made it, but the pass's output is
@@ -706,15 +947,18 @@ pub struct CxDrawPass {
     /// or by hand (`set_pass_parent`, a hand-built chain); those never go
     /// stale.
     pub attached_by: Option<(DrawListId, u64)>,
+    /// Consumers declared with `Cx::add_pass_reader`, in addition to the parent.
+    pub(crate) readers: Vec<PassReader>,
     /// Set by `Cx::repaint_pass`: the caller asked for this pass by name, so
     /// it paints once even while orphaned (a thumbnail sheet re-executed for
     /// a texture readback). Cleared when the repaint order is computed.
     pub repaint_requested: bool,
-    /// Set by a backend while painting this pass when something in it needs the
-    /// next frame too: a shader that reads `draw_pass.time`, or a draw call it had to skip.
+    /// Set by a backend while painting this pass when something in it needs the next frame
+    /// too: a shader that reads `draw_pass.time` and wants every frame, or a draw call it had to skip.
     pub repaint_next: bool,
     /// This pass still has a time-driven frame to paint, so the pass clock can't rebase.
     pub(crate) time_owed: bool,
+    pub(crate) time_fps_frames: TimeFpsFrames,
     /// The repaint that last painted this pass whole (0 before the first).
     /// A repaint the backend stopped — instances or uniforms not resident,
     /// the submitter saturated — leaves it as it was, so a producer that
@@ -727,12 +971,24 @@ pub struct CxDrawPass {
     /// for one, or it was drawn from such a picture. A pass that samples it
     /// is not painted whole either; its next whole paint clears it.
     pub(crate) incomplete: bool,
+    /// Of `incomplete`, what its own paint caused: a draw of it left out, or an older picture
+    /// kept, while a pipeline compiled. Not set for a paint that only sampled an unfinished
+    /// picture ([`crate::os::cx_shared::sampled_picture`]).
+    pub(crate) left_out: bool,
     /// The frame serial of the paint that last moved `painted_serial`, and its value before
     /// that paint: a frame the backend completes with draws left out (`FramePartial`: a
     /// pipeline variant for this target layout still compiling) takes the paint back.
     pub(crate) painted_frame: u64,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) painted_before: u64,
+    /// Its latest whole paints, newest first, as (`painted_serial`, frame serial): a paint
+    /// that went to the GPU stays known when the pass paints again before it completes
+    /// ([`DrawPass::painted_whole_once_since`]). A frame completed with draws left out drops
+    /// its entry.
+    pub(crate) whole_paints: [(u64, u64); 4],
+    /// The repaint (`Cx::repaint_id`) that last painted it, whole or not (0 before the first):
+    /// in that repaint its targets hold its picture for the passes painted after it.
+    pub(crate) painted_repaint: u64,
     /// Kept attached although its attaching list was recorded again without
     /// it: a drawing recorded it, the frame was drawn again before it painted
     /// whole, and the later drawing did not record it again (`Cx::frame_drawn_again`).
@@ -757,12 +1013,40 @@ impl CxDrawPass {
     /// A paint of it is done: whole (every draw it recorded drew, from whole
     /// pictures) moves `painted_serial` to `repaint`; one that left a draw
     /// out or sampled an unfinished picture leaves it, and the passes that
-    /// sample this one are not whole either until it paints whole.
+    /// sample this one are not whole either until it paints whole. `drew_all`:
+    /// no draw of its own was left out (whatever it sampled).
     #[allow(dead_code)]
-    pub(crate) fn painted(&mut self, whole: bool, repaint: u64) {
+    pub(crate) fn painted(&mut self, whole: bool, drew_all: bool, repaint: u64) {
         self.incomplete = !whole;
+        self.left_out = !drew_all;
+        self.painted_repaint = repaint;
         if whole {
             self.painted_serial = repaint;
+        }
+    }
+
+    /// Its whole paint went to the GPU in frame `frame`; `painted_serial` was `before`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn painted_whole_in(&mut self, frame: u64, before: u64) {
+        self.painted_frame = frame;
+        self.painted_before = before;
+        self.whole_paints.rotate_right(1);
+        self.whole_paints[0] = (self.painted_serial, frame);
+    }
+
+    /// The backend completed `frame` with draws left out (`FramePartial`): a paint of it in
+    /// that frame was not whole after all.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn frame_left_out(&mut self, frame: u64) {
+        if self.painted_frame == frame {
+            self.painted_serial = self.painted_before;
+            self.incomplete = true;
+            self.left_out = true;
+        }
+        for paint in &mut self.whole_paints {
+            if paint.1 == frame {
+                *paint = (0, 0);
+            }
         }
     }
 
@@ -773,6 +1057,7 @@ impl CxDrawPass {
     pub(crate) fn hold_picture(&mut self) {
         self.paint_dirty = false;
         self.incomplete = true;
+        self.left_out = true;
     }
 
     /// Opt in when a widget borrows its containing pass. No OS/GPU wait.
@@ -806,6 +1091,50 @@ impl CxDrawPass {
             out.extend(query.breakdown.try_iter());
         }
     }
+
+    /// A backend calls this for each draw it paints whose shader reads `draw_pass.time`, and ORs what it
+    /// returns into `Cx::demo_time_repaint`: true when the draw wants every frame.
+    pub(crate) fn request_time_repaint(&mut self, time_fps: f64, clock: &mut TimeFpsClock) -> bool {
+        self.reads_time = true;
+        if self.own_time.is_some() {
+            return false;
+        }
+        // A rate nearer every frame than every other frame repaints every frame like 0 does, since the
+        // display's own ticks pace it anyway and their measured interval jitters.
+        let period = 1.0 / time_fps;
+        if !(period > 0.0 && period.is_finite() && period >= 3.0 * clock.tolerance) {
+            self.repaint_next = true;
+            return true;
+        }
+        let frames = &mut self.time_fps_frames;
+        // The first `time_fps` draw of a paint works the pass's next frame out from the due it had.
+        if !frames.asked {
+            frames.asked = true;
+            frames.due_before = frames.due;
+            frames.period_before = frames.period;
+            frames.period = f64::INFINITY;
+        }
+        // Each `time_fps` shader in the paint picks its next frame, and the pass takes the soonest.
+        let earlier = if frames.period.is_finite() { frames.due } else { None };
+        frames.period = frames.period.min(period);
+        let now = clock.frame_time;
+        let due = match frames.due_before {
+            // This paint is the frame that came due, so the next is a step on, at the pass's own pace unless a
+            // faster shader joined. After a stall we skip the steps it missed, keeping the phase so it can't burst.
+            Some(due) if now >= due - clock.tolerance => {
+                let step = period.min(frames.period_before);
+                due + (((now + clock.tolerance - due) / step).floor() + 1.0) * step
+            }
+            // It painted early for something else, so the due stays, unless a faster shader needs it sooner.
+            Some(due) if period < frames.period_before => due.min(now + period),
+            Some(due) => due,
+            None => now + period,
+        };
+        let due = earlier.map_or(due, |earlier| earlier.min(due));
+        frames.due = Some(due);
+        clock.next_due = Some(clock.next_due.map_or(due, |next_due| next_due.min(due)));
+        false
+    }
 }
 
 impl Default for CxDrawPass {
@@ -832,15 +1161,23 @@ impl Default for CxDrawPass {
             view_scale: dvec2(1.0, 1.0),
             parent: CxDrawPassParent::None,
             paint_dirty: false,
+            own_time: None,
+            reads_time: false,
             live_with_parent: false,
+            background: false,
             attached_by: None,
+            readers: Vec::new(),
             repaint_requested: false,
             repaint_next: false,
             time_owed: false,
+            time_fps_frames: TimeFpsFrames::default(),
             painted_serial: 0,
             incomplete: false,
+            left_out: false,
             painted_frame: 0,
             painted_before: 0,
+            whole_paints: [(0, 0); 4],
+            painted_repaint: 0,
             kept_recording: false,
             pass_rect: None,
             #[cfg(target_arch = "wasm32")]
@@ -868,6 +1205,11 @@ pub enum CxDrawPassParent {
 }
 
 impl CxDrawPass {
+    /// Whether the pass's colour target holds linear light (`DrawPass::set_linear_light`).
+    pub fn holds_linear_light(&self) -> bool {
+        self.pass_uniforms.linear_light > 0.5
+    }
+
     #[inline]
     pub fn mark_pass_uniforms_dirty(&mut self, uniforms_gen: u64) {
         debug_assert_ne!(uniforms_gen, 0);
@@ -875,7 +1217,7 @@ impl CxDrawPass {
     }
 
     pub fn set_time(&mut self, time: f32, uniforms_gen: u64) {
-        self.pass_uniforms.time = time;
+        self.pass_uniforms.time = self.own_time.unwrap_or(time);
         self.mark_pass_uniforms_dirty(uniforms_gen);
     }
 

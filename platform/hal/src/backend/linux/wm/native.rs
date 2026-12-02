@@ -19,14 +19,24 @@ static PRESENTED: Mutex<Vec<(u32, Id, u64)>> = Mutex::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn active(on: bool) { ACTIVE.store(on, Ordering::Release); }
 
-#[makepad_relax_api::relax_api]
+/// (`wm::end_run`) The native-layer messages of the ended app's session, with their descriptors.
+pub(crate) fn end_run() {
+    let incoming = std::mem::take(&mut *lock(&INCOMING));
+    let outgoing = std::mem::take(&mut *lock(&OUTGOING));
+    drop((incoming, outgoing));
+    lock(&PRESENTED).clear();
+    BRIDGE.store(u32::MAX, Ordering::Release);
+    ACTIVE.store(false, Ordering::Release);
+}
+
+#[relax_api::relax_api]
 pub fn trace_enabled() -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
-    *TRACE.get_or_init(|| std::env::var("MAKEPAD_TRACE").is_ok_and(|s| s.split(',').any(|s| s == "native-app")))
+    *TRACE.get_or_init(|| relax_api::env::var("MAKEPAD_TRACE").is_ok_and(|s| s.split(',').any(|s| s == "native-app")))
 }
 
 pub(crate) fn enable_bridge(session: u32) { BRIDGE.store(session, Ordering::Release); }
-pub fn bridge_enabled() -> bool { BRIDGE.load(Ordering::Acquire) != u32::MAX }
+pub(crate) fn bridge_enabled() -> bool { BRIDGE.load(Ordering::Acquire) != u32::MAX }
 pub(crate) fn receive(incoming: Incoming) {
     let session = id(&incoming.event).session;
     lock(&INCOMING).push(incoming);

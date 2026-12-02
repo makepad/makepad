@@ -90,6 +90,14 @@ impl NetworkRuntime {
         crate::http_server::start_http_server(http_server)
     }
 
+    pub fn start_http_server_with(
+        &self,
+        http_server: HttpServer,
+        options: crate::http_server::HttpListenerOptions,
+    ) -> Option<crate::http_server::HttpServerThread> {
+        crate::http_server::start_http_server_with(http_server, options)
+    }
+
     pub fn try_recv(&self) -> Option<NetworkResponse> {
         let event = self.receiver.lock().ok()?.try_recv().ok();
         self.sink.ledger.polled(event.as_ref());

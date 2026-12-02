@@ -94,7 +94,7 @@ pub fn key(down: bool, key: u32, repeat: bool, mods: u32) {
         if let Some(c) = typed.filter(|c| !commands && !c.is_control()) {
             let mut bytes = [0; 4];
             let text = c.encode_utf8(&mut bytes);
-            shared.emit(clock_ns(), |q, id| q.text(id, crate::input::text::TYPED, text.as_bytes()));
+            shared.emit(clock_ns(), |q, id| q.text(id, crate::input::text::TYPED, text.as_bytes(), 0));
         }
     } else {
         shared.emit(clock_ns(), |q, id| q.key_up(id, key, mods));
@@ -103,5 +103,5 @@ pub fn key(down: bool, key: u32, repeat: bool, mods: u32) {
 
 /// Text typed into the app (a viewer's paste or composed text).
 pub fn text(text: &str) {
-    Shared::global().emit(clock_ns(), |q, id| q.text(id, crate::input::text::TYPED, text.as_bytes()));
+    Shared::global().emit(clock_ns(), |q, id| q.text(id, crate::input::text::TYPED, text.as_bytes(), 0));
 }

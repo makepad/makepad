@@ -30,7 +30,35 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// A one-shot capture of the main window's next presented frame, delivered in memory
+/// ([`crate::Cx::capture_next_frame`]): its PNG (or why there is none: the readback or the
+/// encoding failed) is put here on the thread that makes it, and the caller takes it with
+/// [`FrameCapture::take`] (a brief lock, no file system), so a UI thread can wait for it frame by
+/// frame without touching a file.
+#[derive(Clone, Debug)]
+pub struct FrameCapture {
+    pub(crate) request_id: u64,
+    pub(crate) result: Arc<Mutex<Option<Result<Vec<u8>, String>>>>,
+}
+
+impl FrameCapture {
+    /// The request's id, for [`crate::Cx::cancel_frame_capture`].
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    /// The frame's PNG, or why the frame could not be captured; `None` until its frame has
+    /// presented and been encoded, and after it was taken.
+    pub fn take(&self) -> Option<Result<Vec<u8>, String>> {
+        self.result.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub(crate) fn put(&self, result: Result<Vec<u8>, String>) {
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+    }
+}
 
 pub struct ScreenCaptureFrame<'a> {
     /// The window the presenting pass belongs to, when the backend knows it.
@@ -140,6 +168,17 @@ pub(crate) trait MappedCapture: Send + Sync {
 
 #[cfg(any(target_vendor = "apple", target_os = "windows", target_os = "linux"))]
 impl ScreenCaptureSurface {
+    /// Takes ownership of one retain on a BGRA desktop frame.
+    ///
+    /// # Safety
+    /// `buffer` must be a live +1 CVPixelBuffer of exactly these dimensions.
+    #[cfg(target_os = "macos")]
+    pub(crate) unsafe fn from_retained_pixel_buffer(
+        buffer: makepad_apple_sys::CVPixelBufferRef, width: u32, height: u32, time_ns: u64,
+    ) -> Self {
+        Self { inner: SurfaceInner(buffer), width, height, time_ns }
+    }
+
     /// The `CVPixelBufferRef`, valid while `self` lives.
     #[cfg(target_vendor = "apple")]
     pub fn pixel_buffer(&self) -> makepad_apple_sys::CVPixelBufferRef {

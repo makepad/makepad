@@ -192,6 +192,8 @@ pub trait MediaPlaybackSession {
     fn check_prepared(&mut self) -> Option<Result<PlaybackPrepared, String>>;
     fn poll_frame(&mut self) -> bool;
     fn take_yuv_frame(&mut self) -> Option<YuvPlaneData>;
+    /// Return the picture once playback has copied its planes or skipped the frame.
+    fn recycle_yuv_frame(&mut self, _planes: YuvPlaneData) {}
     /// Optional Android zero-copy present: OES texture id for `sample_video`.
     #[cfg(target_os = "android")]
     fn take_oes_frame(&mut self) -> Option<crate::gpu_texture::OesFrame> {

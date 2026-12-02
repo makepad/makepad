@@ -27,7 +27,7 @@ use crate::media::src_kind;
 use crate::session::Session;
 use crate::types::{format, Id};
 use makepad_windows_sys::core::{IUnknown, BSTR, GUID, PCWSTR};
-use makepad_windows_sys::Win32::Foundation::RECT;
+use makepad_windows_sys::Win32::Foundation::{RECT, S_OK};
 use makepad_windows_sys::Win32::Graphics::Direct3D11::*;
 use makepad_windows_sys::Win32::Graphics::Dxgi::Common::*;
 use makepad_windows_sys::Win32::Media::Audio::*;
@@ -498,8 +498,8 @@ impl Worker {
         loop {
             let busy = match &self.engine {
                 Engine::None => false,
-                Engine::Reader(r) => !r.fatal && (!self.prepared_sent || (self.want_play && !r.video_eos)),
-                Engine::Media(m) => m.prepared && self.want_play,
+                Engine::Reader(r) => !r.fatal && (!self.prepared_sent || r.owes_picture || (self.want_play && !r.video_eos)),
+                Engine::Media(m) => m.prepared && (self.want_play || m.owes_frame),
             };
             let cmd = if busy {
                 match rx.recv_timeout(TICK) {
@@ -528,7 +528,7 @@ impl Worker {
     /// The source reader for progressive files, the engine for the rest (or when forced with
     /// `MAKEPAD_MF_ENGINE`).
     fn open(&mut self) {
-        let force_engine = std::env::var_os("MAKEPAD_MF_ENGINE").is_some();
+        let force_engine = relax_api::env::var_os("MAKEPAD_MF_ENGINE").is_some();
         if !self.network && !self.audio_only && !force_engine && !prefers_engine(&self.url) {
             match ReaderSession::open(&self.device, &self.url) {
                 Ok(r) => {
@@ -544,7 +544,7 @@ impl Worker {
     }
 
     fn open_engine(&mut self) {
-        let bgra = std::env::var_os("MAKEPAD_MF_BGRA").is_some();
+        let bgra = relax_api::env::var_os("MAKEPAD_MF_BGRA").is_some();
         match EngineSession::open(&self.device, &self.url, self.looping, !bgra, self.tx.clone()) {
             Ok(e) => self.engine = Engine::Media(Box::new(e)),
             Err(e) => {
@@ -620,13 +620,12 @@ impl Worker {
                     self.mailbox.post(Note::Prepared(p));
                 }
             }
-            Note::Completed => {
+            terminal @ (Note::Completed | Note::Error(_)) => {
                 self.want_play = false;
-                self.mailbox.post(Note::Completed);
-            }
-            Note::Error(e) => {
-                self.want_play = false;
-                self.mailbox.post(Note::Error(e));
+                if let Engine::Media(m) = &mut self.engine {
+                    m.owes_frame = false;
+                }
+                self.mailbox.post(terminal);
             }
             frame @ Note::Frame(_) => self.mailbox.post(frame),
         }
@@ -643,25 +642,51 @@ impl Worker {
         };
         if !self.prepared_sent {
             match r.prime() {
-                Ok(true) => {
-                    let prepared = Prepared { width: r.width, height: r.height, duration_ms: r.duration_ms, has_audio: r.audio.is_some() };
-                    eprintln!("[hal-media] video: source reader NV12 ready ({}x{}, {}, {} ms)", r.width, r.height, if r.audio.is_some() { "A/V" } else { "video only" }, r.duration_ms);
-                    r.set_rate(self.rate);
-                    if let Some(ms) = self.pending_seek.take() {
-                        r.seek(ms);
-                    }
-                    if self.want_play {
-                        r.play();
-                    }
-                    self.prepared_sent = true;
-                    self.mailbox.post(Note::Prepared(prepared));
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    self.reader_failed(e, 0);
+                    return;
                 }
-                Ok(false) => {}
-                Err(e) => self.reader_failed(e, 0),
             }
-            return;
+            let prepared = Prepared { width: r.width, height: r.height, duration_ms: r.duration_ms, has_audio: r.audio.is_some() };
+            eprintln!("[hal-media] video: source reader NV12 ready ({}x{}, {}, {} ms)", r.width, r.height, if r.audio.is_some() { "A/V" } else { "video only" }, r.duration_ms);
+            self.prepared_sent = true;
+            self.mailbox.post(Note::Prepared(prepared));
+            if !self.want_play && self.pending_seek.is_none() {
+                // Leave the sample queued so play anchors its clocks to this same picture.
+                if let Some((sample, _)) = &r.pending_video {
+                    match r.frame_of(sample.clone()) {
+                        Ok(frame) => self.mailbox.post(Note::Frame(frame)),
+                        Err(e) => {
+                            self.reader_failed(e, 0);
+                            return;
+                        }
+                    }
+                }
+            }
+            r.set_rate(self.rate);
+            if let Some(ms) = self.pending_seek.take() {
+                r.seek(ms);
+            }
+            if self.want_play {
+                r.play();
+            }
         }
         if !self.want_play {
+            if r.owes_picture {
+                match r.paused_picture() {
+                    Ok(Some(frame)) => {
+                        self.mailbox.post(Note::Frame(frame));
+                        eprintln!("[hal-media] video: paused seek posted picture at {} ms after {} video reads in {} ms", r.position_ms, r.seek_reads, r.seek_started.elapsed().as_millis());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let resume = r.seek_target.map_or(r.position_ms, |pts| (pts.max(0) / 10_000) as u64);
+                        self.reader_failed(e, resume);
+                    }
+                }
+            }
             return;
         }
         match r.tick(self.looping) {
@@ -794,6 +819,8 @@ struct ReaderAudio {
     channels: usize,
     sample_rate: u32,
     pending: VecDeque<f32>,
+    /// Media time (100 ns) of the first frame in `pending`, when it was pushed into an empty queue.
+    first_ts: Option<i64>,
     /// media frames handed to the device since the last clock reset
     consumed: u64,
     muted: bool,
@@ -829,10 +856,11 @@ impl ReaderAudio {
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1_000_000, 0, &format as *const _ as *const WAVEFORMATEX, None)
                 .map_err(|e| format!("IAudioClient::Initialize: {e}"))?;
             let render: IAudioRenderClient = client.GetService(&IAudioRenderClient::IID).and_then(|raw| IAudioRenderClient::from_raw(raw)).map_err(|e| format!("IAudioRenderClient: {e}"))?;
-            Ok(ReaderAudio { client, render, channels: channels as usize, sample_rate, pending: VecDeque::new(), consumed: 0, muted: false, volume: 1.0, started: false, scratch: Vec::new() })
+            Ok(ReaderAudio { client, render, channels: channels as usize, sample_rate, pending: VecDeque::new(), first_ts: None, consumed: 0, muted: false, volume: 1.0, started: false, scratch: Vec::new() })
         }
     }
 
+    // Start when not started; Stop when started. Nothing else.
     fn set_playing(&mut self, playing: bool) {
         unsafe {
             if playing {
@@ -841,42 +869,55 @@ impl ReaderAudio {
                     self.started = true;
                 }
             } else if self.started {
-                // silence what is still queued in the device buffer, then stop
-                let padding = self.client.GetCurrentPadding().unwrap_or(0);
-                if let Ok(size) = self.client.GetBufferSize() {
-                    let avail = size.saturating_sub(padding);
-                    if avail > 0 {
-                        if let Ok(ptr) = self.render.GetBuffer(avail) {
-                            std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * self.channels).fill(0.0);
-                            let _ = self.render.ReleaseBuffer(avail, 0);
-                        }
-                    }
-                }
                 let _ = self.client.Stop();
                 self.started = false;
-                self.pending.clear();
-                self.consumed = self.consumed.saturating_sub(padding as u64);
             }
         }
     }
 
+    /// A seek: nothing queued anywhere is still wanted. Stop the device if it runs, Reset it,
+    /// clear `pending`, zero `consumed` and `first_ts`, and start it again if it ran.
     fn clear(&mut self) {
+        let was_started = self.started;
+        self.set_playing(false);
+        let _ = unsafe { self.client.Reset() };
         self.pending.clear();
+        self.first_ts = None;
         self.consumed = 0;
+        self.set_playing(was_started);
     }
 
-    /// Media seconds of audio heard (handed over minus what the device still holds).
+    /// Media seconds of audio heard. The device's count is read whether it runs or not.
     fn clock_secs(&self) -> f64 {
-        let padding = if self.started { unsafe { self.client.GetCurrentPadding() }.unwrap_or(0) as f64 } else { 0.0 };
+        let padding = unsafe { self.client.GetCurrentPadding() }.unwrap_or(0) as f64;
         (self.consumed as f64 - padding).max(0.0) / self.sample_rate.max(1) as f64
     }
 
-    fn push(&mut self, samples: &[f32]) {
-        self.pending.extend(samples.iter().copied());
+    fn advance_first_ts(&mut self, frames: usize) {
+        if self.pending.is_empty() {
+            self.first_ts = None;
+        } else if let Some(ts) = &mut self.first_ts {
+            let hns = frames as u64 * 10_000_000 / u64::from(self.sample_rate);
+            *ts = ts.saturating_add(hns as i64);
+        }
+    }
+
+    fn push(&mut self, samples: &[f32], ts: i64) {
         // a backlog past about a second (after a seek or stall) is dropped from the front
         let cap = self.channels * self.sample_rate.max(1) as usize;
+        if samples.len() >= cap {
+            // The retained frames all come from this sample, with its own timestamp.
+            self.pending.clear();
+        }
+        if self.pending.is_empty() {
+            self.first_ts = Some(ts);
+        }
+        self.pending.extend(samples.iter().copied());
         let excess = self.pending.len().saturating_sub(cap);
-        self.pending.drain(..excess);
+        if excess > 0 {
+            self.pending.drain(..excess);
+            self.advance_first_ts(excess / self.channels);
+        }
     }
 
     /// Fills what the device has room for, resampled by `rate` (nearest frame).
@@ -898,6 +939,7 @@ impl ReaderAudio {
             }
             self.scratch.clear();
             self.scratch.extend(self.pending.drain(..take * ch));
+            self.advance_first_ts(take);
             let out_frames = if (0.99..=1.01).contains(&rate) { take } else { ((take as f64) / rate).round() as usize }.clamp(1, avail);
             let Ok(ptr) = self.render.GetBuffer(out_frames as u32) else { return };
             let out = std::slice::from_raw_parts_mut(ptr as *mut f32, out_frames * ch);
@@ -924,6 +966,7 @@ enum ReaderTick {
 enum ReadVideo {
     Empty,
     Eos,
+    BeforeTarget,
     Sample(IMFSample, i64),
 }
 
@@ -938,6 +981,8 @@ struct ReaderSession {
     matrix: f32,
     full_range: bool,
     audio: Option<ReaderAudio>,
+    audio_ended: bool, // the audio stream reported its end since the last seek
+    audio_clock_handed_over: bool,
     rate: f64,
     playing: bool,
     wall_start: Option<Instant>,
@@ -946,6 +991,10 @@ struct ReaderSession {
     await_anchor: bool,
     /// accurate seek: frames and audio before this (100 ns) are dropped
     seek_target: Option<i64>,
+    /// A successful seek owes one picture even when the clock is paused.
+    owes_picture: bool,
+    seek_started: Instant,
+    seek_reads: u64,
     pending_video: Option<(IMFSample, i64)>,
     video_eos: bool,
     fatal: bool,
@@ -954,6 +1003,7 @@ struct ReaderSession {
 
 const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO_STREAM: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+const VIDEO_STEPS_PER_TICK: usize = 8;
 
 /// A DXGI device manager over the HAL's device (decoders and the engine render on it).
 fn device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, String> {
@@ -1014,12 +1064,17 @@ impl ReaderSession {
             matrix,
             full_range,
             audio,
+            audio_ended: false,
+            audio_clock_handed_over: false,
             rate: 1.0,
             playing: false,
             wall_start: None,
             pts_origin: 0,
             await_anchor: true,
             seek_target: None,
+            owes_picture: false,
+            seek_started: Instant::now(),
+            seek_reads: 0,
             pending_video: None,
             video_eos: false,
             fatal: false,
@@ -1079,9 +1134,13 @@ impl ReaderSession {
     }
 
     fn pause(&mut self) {
+        let by_audio = self.audio.as_ref().is_some_and(|a| a.started) && !self.await_anchor && !self.audio_clock_handed_over;
+        let wall = self.wall_start.take();
         self.playing = false;
-        if let Some(start) = self.wall_start.take() {
-            self.pts_origin += (start.elapsed().as_secs_f64() * self.rate.max(0.05) * 1e7) as i64;
+        if !by_audio {
+            if let Some(start) = wall {
+                self.pts_origin += (start.elapsed().as_secs_f64() * self.rate.max(0.05) * 1e7) as i64;
+            }
         }
         if let Some(a) = &mut self.audio {
             a.set_playing(false);
@@ -1090,7 +1149,7 @@ impl ReaderSession {
 
     fn set_rate(&mut self, rate: f64) {
         // the audio clock counts media frames (no re-anchor); the wall clock needs one
-        if self.audio.is_none() {
+        if self.audio.is_none() || self.audio_clock_handed_over {
             if let Some(start) = self.wall_start {
                 self.pts_origin += (start.elapsed().as_secs_f64() * self.rate.max(0.05) * 1e7) as i64;
                 self.wall_start = Some(Instant::now());
@@ -1100,6 +1159,7 @@ impl ReaderSession {
     }
 
     fn seek(&mut self, ms: u64) {
+        let started = Instant::now();
         let hns = (ms as i64).saturating_mul(10_000);
         let time_format = GUID::zeroed();
         match unsafe { self.reader.SetCurrentPosition(&time_format, &propvariant_i8(hns)) } {
@@ -1107,6 +1167,8 @@ impl ReaderSession {
                 let _ = unsafe { self.reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) };
                 self.pending_video = None;
                 self.video_eos = false;
+                self.audio_ended = false;
+                self.audio_clock_handed_over = false;
                 if let Some(a) = &mut self.audio {
                     a.clear();
                 }
@@ -1115,22 +1177,37 @@ impl ReaderSession {
                 self.wall_start = None;
                 self.pts_origin = hns;
                 self.seek_target = Some(hns);
+                self.owes_picture = true;
+                self.seek_started = started;
+                self.seek_reads = 0;
                 self.await_anchor = true;
             }
             Err(e) => eprintln!("[hal-media] video: source reader seek: {e}"),
         }
     }
 
-    fn read_video(&mut self) -> Result<ReadVideo, String> {
+    /// Take the held picture or read one video sample toward the seek target.
+    fn next_video(&mut self) -> Result<ReadVideo, String> {
+        // A seek discards the held sample, so any sample still here is already on target.
+        if let Some((sample, pts)) = self.pending_video.take() {
+            return Ok(ReadVideo::Sample(sample, pts));
+        }
         let (mut flags, mut ts, mut sample) = (0u32, 0i64, None::<IMFSample>);
+        if self.owes_picture {
+            self.seek_reads += 1;
+        }
         unsafe { self.reader.ReadSample(VIDEO_STREAM, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)) }.map_err(|e| format!("ReadSample: {e}"))?;
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             return Ok(ReadVideo::Eos);
         }
-        match sample {
-            Some(s) if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 == 0 => Ok(ReadVideo::Sample(s, ts)),
-            _ => Ok(ReadVideo::Empty),
+        let sample = match sample {
+            Some(s) if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 == 0 => s,
+            _ => return Ok(ReadVideo::Empty),
+        };
+        if self.seek_target.is_some_and(|target| ts < target) {
+            return Ok(ReadVideo::BeforeTarget);
         }
+        Ok(ReadVideo::Sample(sample, ts))
     }
 
     /// Decodes until the first frame is held (a container the DXGI path cannot decode fails
@@ -1139,7 +1216,7 @@ impl ReaderSession {
         if self.pending_video.is_some() {
             return Ok(true);
         }
-        let read = match self.read_video() {
+        let read = match self.next_video() {
             Err(e) if self.audio.is_some() => {
                 // audio negotiation can poison some demuxers (classic ASF): retry video only
                 eprintln!("[hal-media] video: first read failed ({e}); retrying without audio");
@@ -1148,7 +1225,7 @@ impl ReaderSession {
                 if let Some(mut a) = self.audio.take() {
                     a.set_playing(false);
                 }
-                self.read_video()
+                self.next_video()
             }
             other => other,
         };
@@ -1157,12 +1234,20 @@ impl ReaderSession {
                 self.pending_video = Some((s, ts));
                 Ok(true)
             }
-            ReadVideo::Empty => Ok(false),
+            ReadVideo::Empty | ReadVideo::BeforeTarget => Ok(false),
             ReadVideo::Eos => Err("end of stream before the first frame".into()),
         }
     }
 
+    fn discard_before_target_audio(&mut self) {
+        // Keep the demuxer's audio from piling up behind the dropped frames.
+        self.drain_audio();
+    }
+
     fn drain_audio(&mut self) {
+        if self.audio_ended {
+            return;
+        }
         let drop_before = self.seek_target.unwrap_or(self.pts_origin);
         for _ in 0..8 {
             let Some(a) = &self.audio else { return };
@@ -1170,7 +1255,11 @@ impl ReaderSession {
                 return;
             }
             let (mut flags, mut ts, mut sample) = (0u32, 0i64, None::<IMFSample>);
-            if unsafe { self.reader.ReadSample(AUDIO_STREAM, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)) }.is_err() || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            if unsafe { self.reader.ReadSample(AUDIO_STREAM, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)) }.is_err() {
+                return;
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                self.audio_ended = true;
                 return;
             }
             let Some(sample) = sample else { continue };
@@ -1186,7 +1275,7 @@ impl ReaderSession {
                 if !ptr.is_null() && len >= 4 {
                     let floats = std::slice::from_raw_parts(ptr as *const f32, len as usize / 4);
                     if let Some(a) = &mut self.audio {
-                        a.push(floats);
+                        a.push(floats, ts);
                     }
                 }
                 let _ = buffer.Unlock();
@@ -1196,11 +1285,33 @@ impl ReaderSession {
 
     fn clock_secs(&self) -> Option<f64> {
         if let Some(a) = &self.audio {
-            if a.started && !self.await_anchor {
+            if a.started && !self.await_anchor && !self.audio_clock_handed_over {
                 return Some(a.clock_secs());
             }
         }
         self.wall_start.map(|s| s.elapsed().as_secs_f64() * self.rate.max(0.05))
+    }
+
+    /// Hold the first picture at or after the target. Play will anchor its clocks to it.
+    fn paused_picture(&mut self) -> Result<Option<Frame>, String> {
+        for _ in 0..VIDEO_STEPS_PER_TICK {
+            match self.next_video()? {
+                ReadVideo::BeforeTarget => self.discard_before_target_audio(),
+                ReadVideo::Empty => break,
+                ReadVideo::Eos => {
+                    self.owes_picture = false;
+                    break;
+                }
+                ReadVideo::Sample(sample, pts) => {
+                    self.position_ms = (pts.max(0) / 10_000) as u64;
+                    let frame = self.frame_of(sample.clone())?;
+                    self.pending_video = Some((sample, pts));
+                    self.owes_picture = false;
+                    return Ok(Some(frame));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// One tick of playback: at most one frame presented, late frames dropped to catch the
@@ -1215,64 +1326,72 @@ impl ReaderSession {
             let rate = self.rate;
             if let Some(a) = &mut self.audio {
                 a.write(rate);
+                if self.audio_ended && a.pending.is_empty() && !self.audio_clock_handed_over {
+                    self.pts_origin += (a.clock_secs() * 1e7) as i64;
+                    self.wall_start = Some(Instant::now());
+                    self.audio_clock_handed_over = true;
+                    eprintln!("[hal-media] video: audio ended, handing the reader clock to the wall");
+                }
             }
         }
-        for _ in 0..8 {
-            if self.pending_video.is_none() {
-                match self.read_video() {
-                    Ok(ReadVideo::Empty) => return ReaderTick::Idle,
-                    Ok(ReadVideo::Eos) => {
-                        if looping {
-                            self.seek(0);
-                            self.play();
-                            return ReaderTick::Idle;
-                        }
-                        self.video_eos = true;
-                        self.pause();
-                        return ReaderTick::Eos;
-                    }
-                    Ok(ReadVideo::Sample(s, ts)) => self.pending_video = Some((s, ts)),
-                    Err(e) => {
-                        self.fatal = true;
-                        return ReaderTick::Failed(e);
-                    }
-                }
-            }
-            let Some(pts) = self.pending_video.as_ref().map(|p| p.1) else { return ReaderTick::Idle };
-            if let Some(target) = self.seek_target {
-                if pts < target {
-                    self.pending_video = None;
-                    // keep the demuxer's audio from piling up behind the dropped frames
-                    self.drain_audio();
-                    if let Some(a) = &mut self.audio {
-                        a.clear();
-                    }
+        // Only a posted paused-seek picture is held with its seek target still set.
+        let held_seek_picture = self.seek_target.is_some() && self.pending_video.is_some();
+        for _ in 0..VIDEO_STEPS_PER_TICK {
+            let (sample, pts) = match self.next_video() {
+                Ok(ReadVideo::BeforeTarget) => {
+                    self.discard_before_target_audio();
                     continue;
                 }
-                self.seek_target = None;
-            }
+                Ok(ReadVideo::Empty) => return ReaderTick::Idle,
+                Ok(ReadVideo::Eos) => {
+                    if looping {
+                        self.seek(0);
+                        self.play();
+                        return ReaderTick::Idle;
+                    }
+                    self.owes_picture = false;
+                    self.video_eos = true;
+                    self.pause();
+                    return ReaderTick::Eos;
+                }
+                Ok(ReadVideo::Sample(s, ts)) => (s, ts),
+                Err(e) => {
+                    self.fatal = true;
+                    return ReaderTick::Failed(e);
+                }
+            };
+            self.seek_target = None;
             if !self.await_anchor {
                 if let Some(clock) = self.clock_secs() {
                     let ahead = (pts - self.pts_origin) as f64 / 1e7 - clock;
                     if ahead > 0.035 {
+                        self.pending_video = Some((sample, pts));
                         return ReaderTick::Idle;
                     }
                     if ahead < -0.080 {
-                        self.pending_video = None;
                         continue;
                     }
                 }
             }
-            let Some((sample, pts)) = self.pending_video.take() else { return ReaderTick::Idle };
             if self.await_anchor {
                 self.pts_origin = pts;
                 self.wall_start = Some(Instant::now());
                 if let Some(a) = &mut self.audio {
                     a.consumed = 0;
+                    if let Some(first_ts) = a.first_ts.filter(|&ts| ts < pts) {
+                        let before_picture = u128::from(pts.abs_diff(first_ts)) * u128::from(a.sample_rate) / 10_000_000;
+                        let frames = before_picture.min((a.pending.len() / a.channels) as u128) as usize;
+                        a.pending.drain(..frames * a.channels);
+                        a.advance_first_ts(frames);
+                    }
                 }
                 self.await_anchor = false;
+                if held_seek_picture {
+                    return ReaderTick::Idle;
+                }
             }
             self.position_ms = (pts.max(0) / 10_000) as u64;
+            self.owes_picture = false;
             return match self.frame_of(sample) {
                 Ok(f) => ReaderTick::Frame(f),
                 Err(e) => {
@@ -1332,6 +1451,8 @@ struct EngineSession {
     width: u32,
     height: u32,
     prepared: bool,
+    /// After prepare or seek, keep ticking while paused until a frame is transferred.
+    owes_frame: bool,
     last_pts: Option<i64>,
     tx: Sender<Cmd>,
 }
@@ -1363,7 +1484,7 @@ impl EngineSession {
             let _ = engine.SetLoop(looping);
             let bstr = BSTR::from_str(url).map_err(|e| format!("source URL: {e}"))?;
             engine.SetSource(bstr.0).map_err(|e| format!("SetSource: {e}"))?;
-            Ok(EngineSession { engine, _manager: manager, device: device.clone(), url: url.to_string(), looping, nv12, targets: [None, None, None], write: 0, width: 0, height: 0, prepared: false, last_pts: None, tx })
+            Ok(EngineSession { engine, _manager: manager, device: device.clone(), url: url.to_string(), looping, nv12, targets: [None, None, None], write: 0, width: 0, height: 0, prepared: false, owes_frame: false, last_pts: None, tx })
         }
     }
 
@@ -1377,7 +1498,9 @@ impl EngineSession {
 
     fn seek(&mut self, ms: u64) {
         self.last_pts = None;
-        let _ = unsafe { self.engine.SetCurrentTime(ms as f64 / 1000.0) };
+        if unsafe { self.engine.SetCurrentTime(ms as f64 / 1000.0) }.is_ok() {
+            self.owes_frame = self.width > 0 && self.height > 0;
+        }
     }
 
     fn apply(&mut self, muted: bool, volume: f64, rate: f64) {
@@ -1415,6 +1538,7 @@ impl EngineSession {
             let has_audio = unsafe { (self.engine.vtable().HasAudio)(self.engine.as_raw()) }.as_bool();
             if has_video || has_audio {
                 self.prepared = true;
+                self.owes_frame = has_video;
                 self.width = w;
                 self.height = h;
                 let duration = unsafe { self.engine.GetDuration() };
@@ -1442,14 +1566,15 @@ impl EngineSession {
 
     /// A new picture of the engine, transferred into the next target.
     fn tick(&mut self) -> Option<Note> {
-        if !self.prepared || self.width == 0 || self.height == 0 || unsafe { self.engine.IsPaused() }.as_bool() {
+        if !self.prepared || self.width == 0 || self.height == 0 || (!self.owes_frame && unsafe { self.engine.IsPaused() }.as_bool()) {
             return None;
         }
-        let pts = unsafe { self.engine.OnVideoStreamTick() }.ok()?;
-        if self.last_pts == Some(pts) {
+        // The convenience binding also accepts S_FALSE, which means there is no picture yet.
+        let mut pts = 0;
+        let ready = unsafe { (self.engine.vtable().OnVideoStreamTick)(self.engine.as_raw(), &mut pts) };
+        if ready != S_OK || self.last_pts == Some(pts) {
             return None;
         }
-        self.last_pts = Some(pts);
         let i = self.write;
         if self.targets[i].is_none() {
             let fmt = if self.nv12 { DXGI_FORMAT_NV12 } else { DXGI_FORMAT_B8G8R8A8_UNORM };
@@ -1476,13 +1601,15 @@ impl EngineSession {
                         if position.is_finite() && position > 0.0 {
                             let _ = unsafe { self.engine.SetCurrentTime(position) };
                         }
-                        let _ = unsafe { self.engine.Play() };
+                        // The prepared notification applies the worker's current playback request.
                     }
                     Err(e) => return Some(Note::Error(e)),
                 }
             }
             return None;
         }
+        self.owes_frame = false;
+        self.last_pts = Some(pts);
         self.write = (i + 1) % self.targets.len();
         let secs = unsafe { self.engine.GetCurrentTime() };
         let position_ms = if secs.is_finite() && secs >= 0.0 { (secs * 1000.0) as u64 } else { 0 };

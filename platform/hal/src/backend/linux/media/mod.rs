@@ -56,7 +56,7 @@ impl Signal {
             session,
         }
     }
-    pub fn set(&self) {
+    pub(crate) fn set(&self) {
         self.flag.store(true, Ordering::Release);
         crate::Hal::global().wake_session(self.session);
     }
@@ -79,6 +79,7 @@ pub(crate) trait Sink {
 enum Request {
     Audio {
         direction: Option<usize>,
+        options: u32,
         devices: Vec<u64>,
         entries: audio::Entries,
     },
@@ -104,6 +105,7 @@ enum Request {
         video: u64,
         epoch: u64,
     },
+    RefreshVideoInputs,
     Camera {
         epoch: u64,
         consumers: u32,
@@ -118,6 +120,56 @@ enum Request {
         filters: Vec<String>,
     },
 }
+
+enum Wake {
+    Request(Request),
+    Idle,
+    Closed,
+}
+
+fn wait(receiver: &mpsc::Receiver<Request>, timeout: Duration) -> Wake {
+    let poll = || match receiver.try_recv() {
+        Ok(request) => Wake::Request(request),
+        Err(mpsc::TryRecvError::Empty) => Wake::Idle,
+        Err(mpsc::TryRecvError::Disconnected) => Wake::Closed,
+    };
+    match poll() {
+        Wake::Idle if !timeout.is_zero() => {
+            std::thread::park_timeout(timeout);
+            poll()
+        }
+        wake => wake,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wake_before_the_wait_is_kept() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let timeout = Duration::from_secs(5);
+        let start = Instant::now();
+        std::thread::current().unpark();
+        assert!(
+            matches!(wait(&receiver, timeout), Wake::Idle)
+                && start.elapsed() < Duration::from_secs(1),
+            "an early wake is not lost"
+        );
+
+        sender.send(Request::Fallback { video: 1, epoch: 2 }).unwrap();
+        let start = Instant::now();
+        assert!(
+            matches!(
+                wait(&receiver, timeout),
+                Wake::Request(Request::Fallback { video: 1, epoch: 2 })
+            ) && start.elapsed() < Duration::from_secs(1),
+            "a request is taken before the wait"
+        );
+    }
+}
+
 enum Message {
     Audio(Vec<AudioDeviceInfo>),
     MidiPorts(Vec<MidiPortInfo>),
@@ -135,6 +187,7 @@ enum Message {
 /// retains the exact request on the HAL side and retries on the next pump; no work is lost.
 struct Service {
     sender: SyncSender<Request>,
+    worker: std::thread::Thread,
     pending: VecDeque<Request>,
     inbox: Arc<Mutex<Vec<Message>>>,
     stop: Arc<AtomicBool>,
@@ -148,30 +201,24 @@ impl Service {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let signal = Signal::new(session);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name(format!("hal-linux-media-{session}-{lane}"))
             .spawn(move || {
                 let mut engine = Engine::new(session);
+                let mut timeout = Duration::ZERO;
                 while !stopped.load(Ordering::Acquire) {
-                    let mut timeout = if engine.active() {
-                        Duration::from_millis(8)
-                    } else {
-                        Duration::from_secs(1)
-                    };
-                    if let Some(cadence) = engine.camera.as_ref().and_then(|c| c.cadence()) {
-                        timeout = timeout.min(cadence);
-                    }
                     let mut messages = Vec::new();
-                    match receiver.recv_timeout(timeout) {
-                        Ok(request) => {
+                    let took_request = match wait(&receiver, timeout) {
+                        Wake::Request(request) => {
                             if stopped.load(Ordering::Acquire) {
                                 break;
                             }
                             engine.command(request, &mut messages);
+                            true
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
+                        Wake::Closed => break,
+                        Wake::Idle => false,
+                    };
                     engine.step(&mut messages);
                     if !messages.is_empty() {
                         // The HAL shares only the swap, never the scan or native payload drop.
@@ -197,6 +244,16 @@ impl Service {
                         *lock(&output) = queue;
                         signal.set();
                     }
+                    timeout = if took_request {
+                        Duration::ZERO
+                    } else if engine.active() {
+                        Duration::from_millis(8)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    if let Some(cadence) = engine.camera.as_ref().and_then(|c| c.cadence()) {
+                        timeout = timeout.min(cadence);
+                    }
                 }
                 // All native owners drop on this worker: streams, sequencers, mmap buffers,
                 // GStreamer pipelines, temporary media files and dialog child processes.
@@ -204,6 +261,7 @@ impl Service {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             sender,
+            worker: worker.thread().clone(),
             pending: VecDeque::new(),
             inbox,
             stop,
@@ -217,7 +275,7 @@ impl Service {
     fn flush(&mut self) {
         while let Some(request) = self.pending.pop_front() {
             match self.sender.try_send(request) {
-                Ok(()) => {}
+                Ok(()) => self.worker.unpark(),
                 Err(TrySendError::Full(request)) => {
                     self.pending.push_front(request);
                     if !self.pressured {
@@ -309,7 +367,7 @@ impl Media {
                 // node's, and a device that cannot be opened fails (no frames, a failed stream).
                 // Unanswered, an app waited forever ("Waiting for camera permission...").
                 let status = match kind {
-                    permission_kind::AUDIO_INPUT | permission_kind::CAMERA => permission_status::GRANTED,
+                    permission_kind::AUDIO_INPUT | permission_kind::CAMERA | permission_kind::SCREEN_CAPTURE => permission_status::GRANTED,
                     _ => permission_status::DENIED_PERMANENT,
                 };
                 s.events.permission(req, kind, status);
@@ -348,13 +406,14 @@ impl Media {
                 slot.replace(audio::Entry::from_cmd(entry, ctx));
                 Request::Audio {
                     direction: None,
+                    options: 0,
                     devices: Vec::new(),
                     entries: sm.entries.clone(),
                 }
             }
             HalCmd::AudioUse {
                 dir,
-                options: _,
+                options,
                 devices,
             } => {
                 if dir > 1 || devices.len() % 8 != 0 {
@@ -367,6 +426,7 @@ impl Media {
                 }
                 Request::Audio {
                     direction: Some(dir as usize),
+                    options,
                     devices,
                     entries: sm.entries.clone(),
                 }
@@ -382,6 +442,7 @@ impl Media {
                 data,
                 ports: read_u64s(ports),
             },
+            HalCmd::VideoInput { inputs, .. } if inputs == crate::media::REFRESH_VIDEO_INPUTS => Request::RefreshVideoInputs,
             HalCmd::VideoInput { consumers, inputs } => {
                 if inputs.len() % 16 != 0 {
                     s.bad();
@@ -701,6 +762,7 @@ impl Engine {
         match request {
             Request::Audio {
                 direction,
+                options,
                 devices,
                 entries,
             } => {
@@ -709,7 +771,7 @@ impl Engine {
                     let mut audio = alsa_audio::AlsaAudioAccess::new(self.audio_change.clone());
                     self.audio_descs = audio.get_updated_descs();
                     self.audio = Some(audio);
-                    if std::env::var_os("MAKEPAD_DISABLE_PULSE_AUDIO").is_none() {
+                    if relax_api::env::var_os("MAKEPAD_DISABLE_PULSE_AUDIO").is_none() {
                         self.pulse = pulse_audio::PulseAudioAccess::new(
                             self.audio_change.clone(),
                             &self.entries,
@@ -733,7 +795,7 @@ impl Engine {
                     );
                     if let Some(p) = &mut self.pulse {
                         if dir == 0 {
-                            p.use_audio_inputs(&self.devices[0]);
+                            p.use_audio_inputs(&self.devices[0], options);
                         } else {
                             p.use_audio_outputs(&self.devices[1]);
                         }
@@ -771,6 +833,11 @@ impl Engine {
                         _ => eprintln!("[hal-midi] unknown operation {op}"),
                     }
                 }
+            }
+            Request::RefreshVideoInputs => {
+                let camera = self.camera.get_or_insert_with(v4l2_camera::Camera::default);
+                self.camera_descs = camera.enumerate();
+                messages.push(Message::Inputs(self.camera_descs.clone()));
             }
             Request::Camera {
                 epoch,

@@ -75,6 +75,9 @@ pub const HEVC_NAL_TYPE_VPS: u8 = 32;
 pub const HEVC_NAL_TYPE_SPS: u8 = 33;
 pub const HEVC_NAL_TYPE_PPS: u8 = 34;
 pub const NAL_TYPE_IDR: u8 = 5;
+/// H.264 end of sequence and end of stream: NAL units that are a header byte and nothing else.
+pub const NAL_TYPE_END_OF_SEQUENCE: u8 = 10;
+pub const NAL_TYPE_END_OF_STREAM: u8 = 11;
 
 /// Prepends a 4-byte Annex-B start code to `nal` and appends it to `out`.
 pub fn push_annex_b_nal(out: &mut Vec<u8>, nal: &[u8]) {
@@ -106,30 +109,133 @@ pub fn avcc_to_annex_b(avcc: &[u8]) -> Vec<u8> {
 pub fn annex_b_to_avcc(nals: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for nal in nals {
-        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-        out.extend_from_slice(nal);
+        append_avc_nal(&mut out, nal);
     }
     out
 }
 
+fn append_avc_nal(out: &mut Vec<u8>, nal: &[u8]) {
+    let len = u32::try_from(nal.len()).expect("AVC sample NAL length exceeds 32 bits");
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(nal);
+}
+
+/// The parameter sets carried in one H.264 access unit, without start codes.
+pub struct AvcSets<'a> {
+    pub sps: Vec<&'a [u8]>,
+    pub pps: Vec<&'a [u8]>,
+}
+
+/// Append an MP4 sample with 4-byte NAL lengths. Return parameter sets and skip AUDs.
+pub fn avc_sample_into<'a>(access_unit: &'a [u8], out: &mut Vec<u8>) -> AvcSets<'a> {
+    let mut sets = AvcSets { sps: Vec::new(), pps: Vec::new() };
+    for nal in split_annex_b(access_unit) {
+        match nal_unit_type(nal) {
+            NAL_TYPE_SPS => sets.sps.push(nal),
+            NAL_TYPE_PPS => sets.pps.push(nal),
+            9 => {}
+            _ => append_avc_nal(out, nal),
+        }
+    }
+    sets
+}
+
+/// An AVCDecoderConfigurationRecord for 4-byte NAL lengths and the supplied parameter sets.
+pub fn avc_decoder_config(sps: &[&[u8]], pps: &[&[u8]]) -> Result<Vec<u8>, crate::VideoFileError> {
+    use crate::VideoFileError;
+    if sps.is_empty() || sps.len() > 31 || pps.is_empty() || pps.len() > 255 {
+        return Err(VideoFileError::new("invalid avcC parameter set count"));
+    }
+    let mut out = Vec::new();
+    let mut extension = None;
+    for (i, &nal) in sps.iter().enumerate() {
+        let len = u16::try_from(nal.len()).map_err(|_| VideoFileError::new("SPS exceeds avcC length field"))?;
+        let format = crate::sps::avc_format(nal).ok_or_else(|| VideoFileError::new("malformed H.264 SPS"))?;
+        if i == 0 {
+            let profile = nal[1];
+            out.extend_from_slice(&[1, profile, nal[2], nal[3], 0xff, 0xe0 | sps.len() as u8]);
+            // ISO/IEC 14496-15 omits these fields for Baseline, Main and Extended.
+            if !matches!(profile, 66 | 77 | 88) {
+                extension = Some([0xfc | format.chroma_format_idc, 0xf8 | format.bit_depth_luma_minus8,
+                    0xf8 | format.bit_depth_chroma_minus8, 0]);
+            }
+        }
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    out.push(pps.len() as u8);
+    for &nal in pps {
+        if nal.len() < 2 || nal[0] & 0x80 != 0 || nal_unit_type(nal) != NAL_TYPE_PPS {
+            return Err(VideoFileError::new("malformed H.264 PPS"));
+        }
+        let len = u16::try_from(nal.len()).map_err(|_| VideoFileError::new("PPS exceeds avcC length field"))?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    if let Some(bytes) = extension {
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
 /// The access unit with every SPS's `level_idc` (the third payload byte:
 /// profile_idc, constraint flags, level_idc) replaced, re-framed with
-/// 4-byte start codes; `None` when it carries no SPS so callers can pass
-/// the original bytes through untouched. A decoder that sizes its picture
-/// reorder buffer from the level (the Microsoft H.264 MFT) is told a
-/// lower level to make it emit pictures one access unit later.
+/// 4-byte start codes; `None` when it carries no SPS whose level can be
+/// replaced, so callers can pass the original bytes through untouched. A
+/// decoder that sizes its picture reorder buffer from the level (the
+/// Microsoft H.264 MFT) is told a lower level to make it emit pictures one
+/// access unit later. An SPS whose level byte is not a plain byte (see
+/// [`sps_with_level`]) passes through unchanged.
 pub fn with_sps_level_idc(access_unit: &[u8], level_idc: u8) -> Option<Vec<u8>> {
     let nals = split_annex_b(access_unit);
-    if !nals.iter().any(|nal| nal_unit_type(nal) == NAL_TYPE_SPS && nal.len() > 3) {
+    if !nals.iter().any(|nal| sps_with_level(nal, level_idc).is_some()) {
         return None;
     }
     let mut out = Vec::with_capacity(access_unit.len() + 4);
     for nal in nals {
-        if nal_unit_type(nal) == NAL_TYPE_SPS && nal.len() > 3 {
-            let mut sps = nal.to_vec();
-            sps[3] = level_idc;
-            push_annex_b_nal(&mut out, &sps);
-        } else {
+        match sps_with_level(nal, level_idc) {
+            Some(sps) => push_annex_b_nal(&mut out, &sps),
+            None => push_annex_b_nal(&mut out, nal),
+        }
+    }
+    Some(out)
+}
+
+/// `nal` with its level_idc (byte 3) replaced, when it is an SPS whose byte 3 is a plain byte
+/// before and after: in no `00 00 0x` (x <= 3) sequence, and not a new zero last byte. Through
+/// such a sequence the byte is an emulation-prevention byte, or the new level would form a start
+/// code inside the NAL or turn an emulation-prevention byte into data: the rewrite would change
+/// more than the level, and a peer can send any of these (profile 0 or level 0 to 3 are not real
+/// H.264, real levels are 9 to 62).
+fn sps_with_level(nal: &[u8], level_idc: u8) -> Option<Vec<u8>> {
+    if nal_unit_type(nal) != NAL_TYPE_SPS || nal.len() <= 3 {
+        return None;
+    }
+    let mut sps = nal.to_vec();
+    sps[3] = level_idc;
+    let escaped = |b: &[u8]| (1..=3).any(|i| b.get(i..i + 3).is_some_and(|w| w[0] == 0 && w[1] == 0 && w[2] <= 3));
+    if escaped(nal) || escaped(&sps) || (sps.last() == Some(&0) && nal.last() != Some(&0)) {
+        return None;
+    }
+    Some(sps)
+}
+
+/// The H.264 access unit without its end-of-sequence and end-of-stream NAL units (each with the
+/// bytes after its header, up to the next start code), the other NALs re-framed with 4-byte start
+/// codes; `None` when it has none, so callers pass the original bytes through untouched. These
+/// units carry no picture, and a live stream needs neither. GStreamer's `h264parse` takes such a
+/// unit as its header byte alone; four or more bytes after it in the same buffer, once it has
+/// seen an SPS, end in a NULL read that kills the process (1.28.7), and any peer can send that:
+/// trailing zero bytes after the end of a stream are even valid H.264.
+pub fn without_end_nals(access_unit: &[u8]) -> Option<Vec<u8>> {
+    let is_end = |header: u8| matches!(header & 0x1f, NAL_TYPE_END_OF_SEQUENCE | NAL_TYPE_END_OF_STREAM);
+    // Every NAL starts right after a `00 00 01`, as `split_annex_b` finds them.
+    if !access_unit.windows(4).any(|w| w[..3] == [0, 0, 1] && is_end(w[3])) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(access_unit.len());
+    for nal in split_annex_b(access_unit) {
+        if !is_end(nal[0]) {
             push_annex_b_nal(&mut out, nal);
         }
     }
@@ -139,6 +245,39 @@ pub fn with_sps_level_idc(access_unit: &[u8], level_idc: u8) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_access_unit_becomes_a_sample_and_its_sets() {
+        use makepad_mp4_index::VideoCodec;
+        use makepad_mp4_write::{FragmentWriter, TrackKind, TrackSpec};
+
+        let sps = &[0x67, 0x64, 0, 0x33, 0xac, 0x1a, 0xd0, 0x05, 0, 0x16, 0xb2][..];
+        let pps = &[0x68, 0xce, 0x3c, 0x80][..];
+        let mut au = Vec::new();
+        for nal in [&[9, 0xf0][..], sps, pps, &[0x65, 0x88, 0x84]] {
+            push_annex_b_nal(&mut au, nal);
+        }
+        let mut out = vec![0xaa];
+        let sets = avc_sample_into(&au, &mut out);
+        assert_eq!(out, [0xaa, 0, 0, 0, 3, 0x65, 0x88, 0x84], "only the length-prefixed IDR is appended");
+        assert_eq!(sets.sps, [sps]);
+        assert_eq!(sets.pps, [pps]);
+        let avcc = avc_decoder_config(&sets.sps, &sets.pps).unwrap();
+        assert_eq!(&avcc[6 + 2 + sps.len() + 1 + 2 + pps.len()..], [0xfd, 0xf8, 0xf8, 0],
+            "High profile carries 4:2:0, 8-bit luma and chroma, and zero SPS extensions");
+        let high10 = avc_decoder_config(&[crate::sps::tests::HIGH10_SPS], &[pps]).unwrap();
+        assert!(high10.ends_with(&[0xfd, 0xfa, 0xfa, 0]), "the extension carries the SPS's 10-bit depths");
+        let baseline = &[0x67, 66, 0, 30, 0xda, 0x79][..];
+        assert!(avc_decoder_config(&[baseline], &[pps]).unwrap().ends_with(pps));
+        assert!(avc_decoder_config(&[&sps[..4]], &[pps]).is_err(), "truncated SPS format");
+
+        let track = TrackSpec { kind: TrackKind::Avc { width: 2560, height: 1440, avcc },
+            timescale: 10_000_000, enabled: true, alternate_group: 0 };
+        let mut init = Vec::new();
+        FragmentWriter::new(vec![track]).unwrap().init(&mut init);
+        let index = makepad_mp4_index::parse_file(&init).unwrap();
+        assert_eq!(index.codec, VideoCodec::H264 { sps: vec![sps.to_vec()], pps: vec![pps.to_vec()], nal_length_size: 4 });
+    }
 
     #[test]
     fn sps_level_rewrite_touches_only_level_idc() {
@@ -152,6 +291,28 @@ mod tests {
         assert_eq!(changed, vec![7], "only level_idc may change");
         assert_eq!(rewritten[7], 10);
         assert!(with_sps_level_idc(&rewritten[4 + 6..], 10).is_none(), "no SPS -> None");
+    }
+
+    #[test]
+    fn end_nals_go_with_the_bytes_after_them() {
+        // The smallest unit that crashed GStreamer's h264parse: an SPS, then end of stream with
+        // four bytes after it.
+        let sps = [0x67, 0x00, 0x00, 0x00, 0xac, 0x00, 0x8d, 0x78, 0xcc];
+        let crashed = [&[0, 0, 1][..], &sps, &[0, 0, 1, 0x0b, 0, 0, 0, 0]].concat();
+        let mut sps_only = Vec::new();
+        push_annex_b_nal(&mut sps_only, &sps);
+        assert_eq!(without_end_nals(&crashed), Some(sps_only.clone()), "end of stream and the bytes after it go");
+        assert_eq!(without_end_nals(&sps_only), None, "a unit without end NALs passes through");
+
+        // End of sequence between two NALs, its forbidden bit and nal_ref_idc set: only it goes.
+        let idr = [0x65, 0x88, 0x84];
+        let mut au = sps_only.clone();
+        au.extend_from_slice(&[0, 0, 1, 0xea, 0xa0, 0xf9]);
+        push_annex_b_nal(&mut au, &idr);
+        let mut kept = sps_only;
+        push_annex_b_nal(&mut kept, &idr);
+        assert_eq!(without_end_nals(&au), Some(kept), "the NALs around an end of sequence stay, in order");
+        assert_eq!(without_end_nals(&[0, 0, 1, 0x0a]), Some(Vec::new()), "a unit of an end NAL alone is empty");
     }
 
     #[test]

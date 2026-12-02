@@ -378,6 +378,13 @@ pub enum AppToStudio {
     /// timer). APPENDED LAST (ordinal tags).
     WakeIn(f64),
     NativeApp(crate::NativeAppRequest),
+    /// The child drew the frame that served `req` and sent that frame's `A11yUpdate`s
+    /// before this reply. Appended to preserve existing wire tags.
+    A11yLookupDone { req: u64 },
+    /// The child refused this input. Its completion follows with the same request id.
+    InputRefused { req: u64, reason: String },
+    /// The child finished dispatching the text for this request.
+    A11yTypeDone { req: u64 },
 }
 
 #[derive(SerBin, DeBin, SerJson, DeJson, Debug, Clone)]
@@ -441,10 +448,10 @@ pub struct ScreenshotRequest {
 pub enum StudioToApp {
     Screenshot(ScreenshotRequest),
     RunViewFrameRequest(RunViewFrameRequest),
-    A11yAction { bytes: Vec<u8> },
+    A11yAction { bytes: Vec<u8>, flags: u32 },
     A11yState { consumers: u32 },
     A11yRead { req: u64, window: usize, present: bool },
-    A11yType { text: String },
+    A11yType { req: u64, text: String },
     KeepAlive,
     LiveChange {
         file_name: String,
@@ -500,6 +507,11 @@ pub enum StudioToApp {
     /// Activation of one hosted window. Appended to preserve existing wire tags.
     WindowFocus { window_id: usize, focused: bool },
     NativeApp(crate::NativeAppEvent),
+    /// A host asks the child for one lookup frame; `req` is the host's own number,
+    /// echoed back in `AppToStudio::A11yLookupDone`. Appended to preserve wire tags.
+    A11yLookup { req: u64, query: String },
+    /// Names the sender of the following injected input in this batch. None ends the bracket.
+    InputOrigin { by: Option<String> },
 }
 
 /// A batch of host messages. On the wire every message is framed with its
@@ -542,13 +554,19 @@ impl StudioToAppVec {
         let count = u64::de_bin(&mut o, d)? as usize;
         let mut msgs = Vec::with_capacity(count.min(4096));
         let mut errors = Vec::new();
+        let mut origin_open = false;
         for index in 0..count {
             let len = u64::de_bin(&mut o, d)? as usize;
             let Some(frame) = d.get(o..o.saturating_add(len)) else {
                 return Err(fail("StudioToAppVec: a frame runs past the payload", o));
             };
             match StudioToApp::de_bin(&mut 0, frame) {
-                Ok(msg) => msgs.push(msg),
+                Ok(msg) => {
+                    if let StudioToApp::InputOrigin { by } = &msg {
+                        origin_open = by.is_some();
+                    }
+                    msgs.push(msg);
+                }
                 Err(error) => errors.push(format!(
                     "host message {} of {} ({} bytes) could not be decoded and was skipped: {:?} -- \
                      the host and this app were built from different trees; rebuild the app",
@@ -559,6 +577,10 @@ impl StudioToAppVec {
         }
         if o != d.len() {
             return Err(fail("StudioToAppVec: bytes after the last frame", o));
+        }
+        // Readers can coalesce several wire batches before dispatch.
+        if origin_open {
+            msgs.push(StudioToApp::InputOrigin { by: None });
         }
         Ok((Self(msgs), errors))
     }
@@ -573,6 +595,21 @@ impl AppToStudio {
 }
 
 impl StudioToApp {
+    /// Whether a host can forward this message as the sender's input.
+    pub fn is_forwarded_input(&self) -> bool {
+        matches!(self, Self::MouseDown(_) | Self::MouseUp(_) | Self::MouseMove(_) | Self::MouseCancel(_)
+            | Self::Scroll(_) | Self::Pinch(_) | Self::KeyDown(_) | Self::KeyUp(_) | Self::TextInput(_)
+            | Self::TextCopy | Self::TextCut | Self::DropFiles(_) | Self::TweakRay(_))
+    }
+
+    /// A single-message transport cannot bracket any input with an opening marker.
+    pub fn unbatched(self) -> Self {
+        match self {
+            Self::InputOrigin { .. } => Self::InputOrigin { by: None },
+            other => other,
+        }
+    }
+
     pub fn to_json(&self) -> String {
         let mut json = self.serialize_json();
         json.push('\n');

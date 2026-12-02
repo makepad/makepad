@@ -26,7 +26,7 @@ use crate::types::{Draw as CmdDraw, Id, PipelineDesc, StrId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 static REC: AtomicBool = AtomicBool::new(false);
 
@@ -90,6 +90,8 @@ struct Ring {
 
 struct State {
     epoch: u64,
+    /// the session whose app query started the recording (None: a tool started it)
+    app: Option<u32>,
     interner: Interner,
     rings: HashMap<u32, Ring>,
     open: Vec<Open>,
@@ -128,7 +130,7 @@ fn lock() -> std::sync::MutexGuard<'static, Option<State>> {
 }
 
 /// A backend reports its device once.
-pub fn set_device(info: DeviceInfo) {
+pub(crate) fn set_device(info: DeviceInfo) {
     *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
 }
 
@@ -206,8 +208,10 @@ fn first_time(f: &Frame) -> u64 {
     f.cpu.iter().map(|c| c.start).chain(f.passes.iter().map(|p| p.start)).filter(|t| *t != 0).min().unwrap_or(0)
 }
 
+/// The app's name, its executable's stem: under the JIT the program's own, not the loader's that
+/// every app runs (relax-api current_exe), so each app's recordings say which app they are.
 fn app_name() -> String {
-    std::env::current_exe().ok().and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "app".into())
+    relax_api::env::current_exe().ok().and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "app".into())
 }
 
 fn unix_ms() -> u64 {
@@ -217,7 +221,7 @@ fn unix_ms() -> u64 {
 // ------------------------------------------------------------------ the backend's hooks
 
 /// A session's submit begins: the frame it builds. `None` when not recording.
-pub fn submit_begin(sid: u32) -> Option<FrameKey> {
+pub(crate) fn submit_begin(sid: u32) -> Option<FrameKey> {
     if !recording() {
         return None;
     }
@@ -250,7 +254,7 @@ pub fn submit_begin(sid: u32) -> Option<FrameKey> {
 }
 
 /// The frame a session's current submit builds.
-pub fn current(sid: u32) -> Option<FrameKey> {
+pub(crate) fn current(sid: u32) -> Option<FrameKey> {
     if !recording() {
         return None;
     }
@@ -260,7 +264,7 @@ pub fn current(sid: u32) -> Option<FrameKey> {
 }
 
 /// The submit ended: a frame with nothing drawn is dropped, the rest waits for its GPU times.
-pub fn submit_end(key: Option<FrameKey>) {
+pub(crate) fn submit_end(key: Option<FrameKey>) {
     let Some(key) = key else { return };
     let now = crate::clock_ns();
     let mut g = lock();
@@ -318,7 +322,7 @@ impl Build<'_> {
     /// The FramePacket `serial` belongs to the frame (the frame takes its window packet's
     /// serial, else its first).
     pub fn packet(&mut self, serial: u64, window: bool, meta: &crate::types::FrameMeta) {
-        let names = ["dispatch", "next frame", "draw", "build", "submit", "spare"];
+        let names = ["dispatch", "next frame", "draw", "build", "submit", "gpu-wait"];
         let f = &mut self.st.open[self.i].frame;
         if f.id == 0 || window {
             f.id = serial;
@@ -408,7 +412,7 @@ impl Build<'_> {
 }
 
 /// Adds to the frame `key` (still being built).
-pub fn with_frame<R>(key: FrameKey, f: impl FnOnce(&mut Build) -> R) -> Option<R> {
+pub(crate) fn with_frame<R>(key: FrameKey, f: impl FnOnce(&mut Build) -> R) -> Option<R> {
     let mut g = lock();
     let st = g.as_mut().filter(|s| s.epoch == key.epoch)?;
     let i = st.find(key)?;
@@ -416,7 +420,7 @@ pub fn with_frame<R>(key: FrameKey, f: impl FnOnce(&mut Build) -> R) -> Option<R
 }
 
 /// An encoder of frame `key` finished on the GPU (any thread).
-pub fn gpu_pass(key: FrameKey, pass: u16, g: PassGpu) {
+pub(crate) fn gpu_pass(key: FrameKey, pass: u16, g: PassGpu) {
     let mut lk = lock();
     let Some(st) = lk.as_mut().filter(|s| s.epoch == key.epoch) else { return };
     let Some(i) = st.find(key) else { return };
@@ -437,8 +441,9 @@ pub fn gpu_pass(key: FrameKey, pass: u16, g: PassGpu) {
     st.settle(i);
 }
 
-/// An encoder of frame `key` that will not answer (its command buffer failed).
-pub fn gpu_none(key: FrameKey) {
+/// An encoder of frame `key` that will not answer (its command buffer failed; Vulkan, D3D11).
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+pub(crate) fn gpu_none(key: FrameKey) {
     let mut lk = lock();
     let Some(st) = lk.as_mut().filter(|s| s.epoch == key.epoch) else { return };
     let Some(i) = st.find(key) else { return };
@@ -447,7 +452,8 @@ pub fn gpu_none(key: FrameKey) {
 }
 
 /// Frame `key` reached the display at `ns` (any thread; it may have joined the ring already).
-pub fn shown(key: FrameKey, ns: u64) {
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub(crate) fn shown(key: FrameKey, ns: u64) {
     if ns == 0 {
         return;
     }
@@ -474,7 +480,7 @@ static SHOWN_IDS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// A pipeline as the GPU profiler names it: its debug name, else its source location and Cx
 /// shader index (`file.rs:line#index`), else the index.
-pub fn shader_name(s: &Session, desc: &PipelineDesc) -> String {
+pub(crate) fn shader_name(s: &Session, desc: &PipelineDesc) -> String {
     if let Some(n) = s.string(desc.name).filter(|n| !n.is_empty()) {
         return n.to_string();
     }
@@ -494,7 +500,8 @@ pub fn shader_name(s: &Session, desc: &PipelineDesc) -> String {
 
 /// The draws that start a run of draws of one pipeline, when frame `key` is a split frame and
 /// the pass has more than one run (a pass of one run is timed whole); empty otherwise.
-pub fn split_runs<T>(key: Option<FrameKey>, pick: bool, draws: &[T], pipeline: impl Fn(&T) -> Id) -> Vec<usize> {
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub(crate) fn split_runs<T>(key: Option<FrameKey>, pick: bool, draws: &[T], pipeline: impl Fn(&T) -> Id) -> Vec<usize> {
     if !key.is_some_and(|k| k.split) || pick {
         return Vec::new();
     }
@@ -589,6 +596,7 @@ impl DrawRecord {
         let flags = if d.flags & CmdDraw::BLEND != 0 { df::BLEND } else { 0 }
             | if d.flags & CmdDraw::DEPTH_WRITE != 0 && depth { df::DEPTH_WRITE } else { 0 }
             | if d.flags & CmdDraw::CULL != 0 { df::CULL } else { 0 }
+            | if d.flags & CmdDraw::CULL_FRONT != 0 { df::CULL_FRONT } else { 0 }
             | if depth { df::DEPTH_TEST } else { 0 };
         let counts = DrawCounts { instances: instances as u32, indices: d.index[1], geo_bytes: geo + instances * stride, tex_bytes, textures: bound, area, flags };
         DrawRecord { pipeline: d.pipeline, owner: d.owner, list_name: d.list_name, list: d.list, counts }
@@ -607,7 +615,7 @@ pub struct ShaderFacts {
 /// and its draws join the frame; `timed`: its GPU result follows through [`gpu_pass`]. `shader`
 /// describes a pipeline the recording has not named yet. The pass's index in the frame.
 #[allow(clippy::too_many_arguments)]
-pub fn record_pass(key: FrameKey, s: &Session, sid: u32, name: StrId, pick: bool, w: u32, h: u32, attach: &str, bytes: u64, draws: &[DrawRecord], timed: bool, shader: impl Fn(Id) -> Option<ShaderFacts>) -> Option<u16> {
+pub(crate) fn record_pass(key: FrameKey, s: &Session, sid: u32, name: StrId, pick: bool, w: u32, h: u32, attach: &str, bytes: u64, draws: &[DrawRecord], timed: bool, shader: impl Fn(Id) -> Option<ShaderFacts>) -> Option<u16> {
     let mut name = s.string(name).filter(|n| !n.is_empty()).unwrap_or("main").to_string();
     if pick {
         name.insert_str(0, "pick ");
@@ -649,32 +657,79 @@ pub fn record_pass(key: FrameKey, s: &Session, sid: u32, name: StrId, pick: bool
 
 /// Backends keep each pipeline's generated source for `gpu prof shader` (MAKEPAD_GPU_PROF=1 at
 /// launch: the sources of pipelines made before a later `gpu prof start` are gone otherwise).
+#[relax_api]
 pub fn keep_sources() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("MAKEPAD_GPU_PROF").is_ok_and(|v| v == "1"))
+    *KEEP.get_or_init(|| relax_api::env::var("MAKEPAD_GPU_PROF").is_ok_and(|v| v == "1"))
 }
 
 /// Cost hints of a generated shader source (MSL / GLSL / HLSL text as the shader compiler emitted
 /// it; read, never changed): texture samples, transcendental calls, loops, size. One line, e.g.
 /// `samples 9, transcendentals 14 (pow 5, sin 2, sqrt 5, exp 2), loops 0, 412 lines`.
 pub fn source_stats(source: &str) -> String {
-    let count = |pat: &str| source.matches(pat).count();
-    let samples = count(".sample(") + count(".sample_compare(") + count(".read(") + count("texture(") + count("texelFetch(");
-    let mut tr: Vec<(&str, usize)> = ["pow(", "exp(", "exp2(", "log(", "log2(", "sin(", "cos(", "tan(", "sqrt(", "rsqrt(", "inversesqrt(", "atan(", "atan2(", "acos(", "asin("]
-        .iter()
-        .map(|p| (p.trim_end_matches('('), count(&format!(" {p}")) + count(&format!("({p}")) + count(&format!("::{p}")) + count(&format!(",{p}"))))
-        .filter(|x| x.1 > 0)
-        .collect();
+    use std::fmt::Write;
+
+    let mut tr = [("pow", 0usize), ("exp", 0), ("exp2", 0), ("log", 0), ("log2", 0), ("sin", 0), ("cos", 0), ("tan", 0), ("sqrt", 0), ("rsqrt", 0), ("inversesqrt", 0), ("atan", 0), ("atan2", 0), ("acos", 0), ("asin", 0)];
+    // Only the '(' prefix can overlap itself: `(sqrt(sqrt(` shares a parenthesis.
+    // Each pattern's matches advance independently, including the other three prefixes.
+    let mut paren_end = [0usize; 15];
+    let (mut samples, mut loops, mut branches, mut lines) = (0usize, 0usize, 0usize, 0usize);
+    let bytes = source.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let tail = &bytes[i..];
+        match b {
+            b'.' => samples += (tail.starts_with(b".sample(") || tail.starts_with(b".sample_compare(") || tail.starts_with(b".read(")) as usize,
+            b't' => samples += (tail.starts_with(b"texture(") || tail.starts_with(b"texelFetch(")) as usize,
+            b'f' => loops += (tail.starts_with(b"for (") || tail.starts_with(b"for(")) as usize,
+            b'w' => loops += (tail.starts_with(b"while (") || tail.starts_with(b"while(")) as usize,
+            b'i' => branches += (tail.starts_with(b"if (") || tail.starts_with(b"if(")) as usize,
+            b'\n' => lines += 1,
+            _ => {}
+        }
+        let call = match b {
+            b' ' | b'(' | b',' => &tail[1..],
+            b':' if tail.get(1) == Some(&b':') => &tail[2..],
+            _ => continue,
+        };
+        let k = match call.first() {
+            Some(b'p') if call.starts_with(b"pow(") => 0,
+            Some(b'e') if call.starts_with(b"exp(") => 1,
+            Some(b'e') if call.starts_with(b"exp2(") => 2,
+            Some(b'l') if call.starts_with(b"log(") => 3,
+            Some(b'l') if call.starts_with(b"log2(") => 4,
+            Some(b's') if call.starts_with(b"sin(") => 5,
+            Some(b'c') if call.starts_with(b"cos(") => 6,
+            Some(b't') if call.starts_with(b"tan(") => 7,
+            Some(b's') if call.starts_with(b"sqrt(") => 8,
+            Some(b'r') if call.starts_with(b"rsqrt(") => 9,
+            Some(b'i') if call.starts_with(b"inversesqrt(") => 10,
+            Some(b'a') if call.starts_with(b"atan(") => 11,
+            Some(b'a') if call.starts_with(b"atan2(") => 12,
+            Some(b'a') if call.starts_with(b"acos(") => 13,
+            Some(b'a') if call.starts_with(b"asin(") => 14,
+            _ => continue,
+        };
+        if b == b'(' {
+            if i < paren_end[k] {
+                continue;
+            }
+            paren_end[k] = i + tr[k].0.len() + 2;
+        }
+        tr[k].1 += 1;
+    }
+    lines += (!bytes.is_empty() && bytes.last() != Some(&b'\n')) as usize;
     tr.sort_by(|a, b| b.1.cmp(&a.1));
     let total: usize = tr.iter().map(|x| x.1).sum();
-    let loops = count("for (") + count("for(") + count("while (") + count("while(");
-    let branches = count("if (") + count("if(");
-    let list = tr.iter().take(4).map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ");
-    format!(
-        "samples {samples}, transcendentals {total}{}, branches {branches}, loops {loops}, {} lines",
-        if list.is_empty() { String::new() } else { format!(" ({list})") },
-        source.lines().count()
-    )
+    let mut out = format!("samples {samples}, transcendentals {total}");
+    for (k, (name, count)) in tr.iter().take(4).take_while(|x| x.1 > 0).enumerate() {
+        out.push_str(if k == 0 { " (" } else { ", " });
+        let _ = write!(out, "{name} {count}");
+    }
+    if total != 0 {
+        out.push(')');
+    }
+    let _ = write!(out, ", branches {branches}, loops {loops}, {lines} lines");
+    out
 }
 
 // ------------------------------------------------------------------ the stream
@@ -744,7 +799,7 @@ impl State {
 /// Subscribes to session `sid` (default: the busiest recorded, else the first to draw). The
 /// first message is the file prelude and header, then the strings and the frames the ring holds
 /// (`backfill`), then one message per new frame. Recording starts if it was not running.
-pub fn subscribe(sid: Option<u32>, backfill: bool) -> std::sync::mpsc::Receiver<Vec<u8>> {
+pub(crate) fn subscribe(sid: Option<u32>, backfill: bool) -> std::sync::mpsc::Receiver<Vec<u8>> {
     if !recording() {
         start(StartOptions::default());
     }
@@ -767,8 +822,9 @@ pub fn subscribe(sid: Option<u32>, backfill: bool) -> std::sync::mpsc::Receiver<
 }
 
 /// The `gpuprof` remote service (version 1): OPEN with `[sid=<n>] [backfill=0]`; every DATA
-/// message is a run of `.mkgp` chunks (see local/agent_state/relax-campaign/profproto.md).
+/// message is a run of `.mkgp` chunks.
 #[cfg(not(target_arch = "wasm32"))]
+#[relax_api::relax_api(loader = "the loader serves the `gpuprof` stream in its host: JIT code has no use for it")]
 pub fn stream_service() -> makepad_remote::endpoint::Factory {
     std::sync::Arc::new(|_conn, open| {
         let args = Args::parse(&open.args.split_whitespace().map(String::from).collect::<Vec<_>>());
@@ -809,27 +865,30 @@ impl Default for StartOptions {
 }
 
 /// What the current recording ablates: a shader name, or `owner:<a>+<b>` (see [`ablates`]).
-pub fn ablate_target() -> Option<String> {
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub(crate) fn ablate_target() -> Option<String> {
     lock().as_ref().and_then(|s| s.ablate.clone())
 }
 
 /// Whether an ablation frame leaves out a draw of pipeline `desc` noted for `owner`. The target
 /// is a shader name (as `gpu prof top by=shader` prints it), or `owner:<a>+<b>...`: every draw
 /// whose owner (`gpu prof top by=owner`) contains each `+`-separated part.
-pub fn ablates(s: &Session, desc: &PipelineDesc, owner: StrId, target: &str) -> bool {
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+pub(crate) fn ablates(s: &Session, desc: &PipelineDesc, owner: StrId, target: &str) -> bool {
     match target.strip_prefix("owner:") {
         Some(parts) => s.string(owner).is_some_and(|o| !o.is_empty() && parts.split('+').all(|p| o.contains(p))),
         None => shader_name(s, desc) == target,
     }
 }
 
-pub fn start(o: StartOptions) {
+pub(crate) fn start(o: StartOptions) {
     let epoch = EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     // string id 0 is the empty string: "none" for every name field
     let mut interner = Interner::default();
     interner.id("");
     *lock() = Some(State {
         epoch,
+        app: None,
         interner,
         rings: HashMap::new(),
         open: Vec::new(),
@@ -853,7 +912,7 @@ pub fn start(o: StartOptions) {
 }
 
 /// Freezes every session's recording (frames still on the GPU are kept without GPU times).
-pub fn stop() -> Option<HashMap<u32, Recording>> {
+pub(crate) fn stop() -> Option<HashMap<u32, Recording>> {
     REC.store(false, Ordering::Relaxed);
     let mut g = lock();
     let mut st = g.take()?;
@@ -878,8 +937,55 @@ fn sessions() -> Vec<(u32, usize)> {
     v
 }
 
+/// (`hal::end_run`) The recording and its subscribers go with the run; the device's facts stay.
+pub(crate) fn end_run() {
+    REC.store(false, Ordering::Relaxed);
+    let state = crate::lock(&STATE).take();
+    let stopped = crate::lock(&STOPPED).take();
+    crate::lock(&SHOWN_IDS).clear();
+    let subs = std::mem::take(&mut *crate::lock(&SUBS));
+    drop((state, stopped, subs));
+}
+
+/// Session `sid` ended (it exits, or relaunches empty under the same id): its frames, the ones
+/// still on the GPU and the backend names it gave leave the recording. The default session
+/// (the busiest) and an app's own readout follow the sessions that draw now, never a closed one.
+pub(crate) fn session_closed(sid: u32) {
+    let mut g = lock();
+    let Some(st) = g.as_mut() else { return };
+    st.rings.remove(&sid);
+    st.names.retain(|k, _| k.0 != sid);
+    st.building.remove(&sid);
+    let building: Vec<(u32, FrameKey)> = st.building.iter().map(|(s, i)| (*s, st.open[*i].key)).collect();
+    st.open.retain(|o| o.key.sid != sid);
+    st.building = building.into_iter().filter_map(|(s, k)| st.find(k).map(|i| (s, i))).collect();
+}
+
+/// An app's own readout (`GpuProfQuery` of session `sid`): the first query starts a recording
+/// kept `keep_s` seconds; later ones answer with that session's frames (None while it has none).
+pub(crate) fn app_query(sid: u32, keep_s: u32) -> Option<Recording> {
+    if !recording() {
+        start(StartOptions { keep_s: keep_s as u64, split_every: 0, ..Default::default() });
+        if let Some(st) = lock().as_mut() {
+            st.app = Some(sid);
+        }
+        return None;
+    }
+    let g = lock();
+    let st = g.as_ref()?;
+    st.rings.get(&sid).filter(|r| !r.frames.is_empty())?;
+    Some(st.snapshot(sid))
+}
+
+/// `GpuProfStop` of session `sid`: stops the recording when that session's query started it.
+pub(crate) fn app_stop(sid: u32) {
+    if lock().as_ref().is_some_and(|st| st.app == Some(sid)) {
+        stop();
+    }
+}
+
 /// The recording of session `sid` (default: the one with the most frames).
-pub fn recording_of(sid: Option<u32>) -> Option<Recording> {
+pub(crate) fn recording_of(sid: Option<u32>) -> Option<Recording> {
     let sid = sid.or_else(|| sessions().first().map(|s| s.0))?;
     if let Some(st) = lock().as_ref() {
         return Some(st.snapshot(sid));
@@ -888,11 +994,12 @@ pub fn recording_of(sid: Option<u32>) -> Option<Recording> {
 }
 
 /// `MAKEPAD_GPU_PROF=1` records from launch (`MAKEPAD_GPU_PROF_SPLIT`, `_S`, `_HZ`).
+#[relax_api]
 pub fn start_from_env() {
-    if std::env::var("MAKEPAD_GPU_PROF").map_or(true, |v| v != "1") || recording() {
+    if relax_api::env::var("MAKEPAD_GPU_PROF").map_or(true, |v| v != "1") || recording() {
         return;
     }
-    let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let get = |k: &str, d: u64| relax_api::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     start(StartOptions {
         keep_s: get("MAKEPAD_GPU_PROF_S", 60),
         split_every: get("MAKEPAD_GPU_PROF_SPLIT", 16) as u32,
@@ -1003,9 +1110,13 @@ fn answer(req: &makepad_remote::Req) -> Result<Answer, String> {
 }
 
 /// Answers `gpu prof ...`; false when the request is not one.
-pub fn dispatch(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> bool {
+pub(crate) fn dispatch(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> bool {
     if req.cmd != "gpu" || req.pos.first().map(String::as_str) != Some("prof") {
         return false;
+    }
+    let words = format!("gpu prof {}", req.pos.get(1).map(String::as_str).unwrap_or(""));
+    if let Some(params) = makepad_remote::params::inspect(&words) {
+        if let Err(e) = req.validate_params(params) { out.err(&e); return true; }
     }
     match answer(req) {
         Ok(a) if req.get("as") == Some("md") => {
@@ -1025,4 +1136,116 @@ pub fn dispatch(req: &makepad_remote::Req, out: &mut makepad_remote::Out) -> boo
         Err(e) => out.err(&e),
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    fn source_stats_reference(source: &str) -> String {
+        let count = |pat: &str| source.matches(pat).count();
+        let samples = count(".sample(") + count(".sample_compare(") + count(".read(") + count("texture(") + count("texelFetch(");
+        let mut tr: Vec<(&str, usize)> = ["pow(", "exp(", "exp2(", "log(", "log2(", "sin(", "cos(", "tan(", "sqrt(", "rsqrt(", "inversesqrt(", "atan(", "atan2(", "acos(", "asin("]
+            .iter()
+            .map(|p| (p.trim_end_matches('('), count(&format!(" {p}")) + count(&format!("({p}")) + count(&format!("::{p}")) + count(&format!(",{p}"))))
+            .filter(|x| x.1 > 0)
+            .collect();
+        tr.sort_by(|a, b| b.1.cmp(&a.1));
+        let total: usize = tr.iter().map(|x| x.1).sum();
+        let loops = count("for (") + count("for(") + count("while (") + count("while(");
+        let branches = count("if (") + count("if(");
+        let list = tr.iter().take(4).map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ");
+        format!(
+            "samples {samples}, transcendentals {total}{}, branches {branches}, loops {loops}, {} lines",
+            if list.is_empty() { String::new() } else { format!(" ({list})") },
+            source.lines().count()
+        )
+    }
+
+    /// A relaunch closes the app's session: the app's readout and the busiest default follow the
+    /// session that draws now (before, the readout stayed on the closed one).
+    #[test]
+    fn closed_session_leaves_the_recording() {
+        use super::*;
+        // session ids no other test draws with
+        const OLD: u32 = 0x7e57_0001;
+        const NEW: u32 = 0x7e57_0002;
+        // one drawn frame whose pipeline 7 the backend names `shader`; `timed`: its GPU answer
+        // is still to come
+        let frame = |sid: u32, shader: &str, timed: bool| {
+            let key = submit_begin(sid).expect("recording");
+            with_frame(key, |b| {
+                b.pass("main", 0, 1, 1, "", 0);
+                b.cached((sid, 0, 7), || shader.to_string());
+                b.expect(timed as usize);
+            });
+            submit_end(Some(key));
+            key
+        };
+        let frames = |sid: u32| app_query(sid, 20).map_or(0, |r| r.frames.len());
+        let name = |sid: u32| lock().as_ref().and_then(|st| st.names.get(&(sid, 0, 7)).map(|id| st.interner.strings[*id as usize].clone()));
+        start(StartOptions { keep_s: 20, split_every: 0, ..Default::default() });
+        for _ in 0..3 {
+            frame(OLD, "old", false);
+        }
+        frame(NEW, "new", false);
+        let in_flight = frame(OLD, "old", true);
+        assert_eq!((frames(OLD), frames(NEW)), (3, 1));
+        assert_eq!(sessions().iter().find(|s| s.0 == OLD || s.0 == NEW).map(|s| s.0), Some(OLD));
+        session_closed(OLD);
+        // the closed session's frame the GPU answers late does not join the recording either
+        gpu_pass(in_flight, 0, PassGpu::default());
+        assert_eq!((frames(OLD), frames(NEW)), (0, 1));
+        assert!(sessions().iter().all(|s| s.0 != OLD), "a closed session stays the busiest default");
+        // relaunched under the same id: its own frames only, its pipelines named afresh
+        frame(OLD, "relaunched", false);
+        assert_eq!((frames(OLD), frames(NEW)), (1, 1));
+        assert_eq!(name(OLD).as_deref(), Some("relaunched"));
+        assert_eq!(name(NEW).as_deref(), Some("new"));
+        // an app's stop (`Cx::gpu_prof_stop`) ends only the recording its own query started
+        app_stop(NEW);
+        assert!(recording(), "a recording a tool started runs on past an app's stop");
+        stop();
+        assert!(app_query(NEW, 20).is_none(), "the first query starts a recording");
+        app_stop(OLD);
+        assert!(recording(), "another session's stop leaves the app's recording running");
+        app_stop(NEW);
+        assert!(!recording(), "the session whose query started the recording stops it");
+    }
+
+    #[test]
+    fn source_stats_matches_reference() {
+        let check = |s: &str| assert_eq!(super::source_stats(s), source_stats_reference(s), "{s:?}");
+        for s in [
+            "", "\n", "\n\n", "\r", "\r\n", "x\r\ny\r", "x\n", "λ\u{2028}雪\n",
+            "fragment float4 shade(texture2d<float> tex, sampler smp) {\n    float x = metal::sqrt(4.0) + rsqrt(4.0);\n    if (x > 0.0) return tex.sample(smp, float2(x));\n    return tex.read(uint2(0));\n}\n",
+            "void main() {\nfor(int i=0; i<2; i++) { float v = exp2(1.0) + exp(1.0); }\nfor (int j=0; j<2; j++) while(false) {}\nwhile (false) if(true) {}\ncolor = texture(tex, uv) + texelFetch(tex, ivec2(0), 0);\n}\n",
+            "sqrt( rsqrt( inversesqrt( exp( exp2( (sqrt(rsqrt(inversesqrt(,sqrt(,rsqrt(,inversesqrt(",
+            "(sqrt(sqrt(sqrt(sqrt( (sin(sin( (exp(exp( (exp2(exp2(",
+            " asin( acos( atan2( atan( inversesqrt( rsqrt( sqrt( tan( cos( sin( log2( log( exp2( exp( pow(",
+            "pow(\nsin(\tcos( xpow( ::pow( :::pow(,pow( (pow( pow(",
+            ".sample(.sample_compare(.read(texture(texelFetch(for(for (while(while (if(if (",
+        ] {
+            check(s);
+        }
+        for p in ["pow(", "exp(", "exp2(", "log(", "log2(", "sin(", "cos(", "tan(", "sqrt(", "rsqrt(", "inversesqrt(", "atan(", "atan2(", "acos(", "asin("] {
+            for prefix in [" ", "(", "::", ","] {
+                let pat = format!("{prefix}{p}");
+                // All proper prefix/suffix matches: only the parenthesis can be shared.
+                for n in 1..pat.len() {
+                    assert_eq!(pat.as_bytes()[..n] == pat.as_bytes()[pat.len() - n..], prefix == "(" && n == 1, "{pat:?}");
+                }
+                check(&pat);
+                check(&format!("{pat}{pat}"));
+                check(&format!("{pat}{p}{p}{p}"));
+                check(&format!("λ{pat}x\r\n雪{pat}"));
+            }
+        }
+        for pat in [".sample(", ".sample_compare(", ".read(", "texture(", "texelFetch(", "for (", "for(", "while (", "while(", "if (", "if("] {
+            for n in 1..pat.len() {
+                assert_ne!(pat.as_bytes()[..n], pat.as_bytes()[pat.len() - n..], "{pat:?}");
+            }
+            check(pat);
+            check(&format!("{pat}{pat}"));
+            check(&format!("{pat}x\n{pat}"));
+        }
+    }
 }

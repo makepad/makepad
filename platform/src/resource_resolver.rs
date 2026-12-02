@@ -183,10 +183,12 @@ impl ResourceResolver {
         let canonical = path.canonicalize().map_err(|e| ResourceError::Io(format!("{shown}: {e}")))?;
         for root in roots {
             if let Ok(rest) = canonical.strip_prefix(&root.root) {
-                let rest = rest
-                    .to_str()
-                    .ok_or_else(|| ResourceError::InvalidPath(format!("{:?}: not UTF-8", truncate(&shown))))?;
-                return root.read(rest, max_bytes);
+                // the name grammar has one separator, `/`, on every platform
+                let mut parts = Vec::new();
+                for c in rest.components() {
+                    parts.push(c.as_os_str().to_str().ok_or_else(|| ResourceError::InvalidPath(format!("{:?}: not UTF-8", truncate(&shown))))?);
+                }
+                return root.read(&parts.join("/"), max_bytes);
             }
         }
         Err(ResourceError::Escape(shown))
@@ -197,6 +199,11 @@ impl ResourceResolver {
     /// grows underneath cannot exceed it).
     pub fn read(&self, name: &str, max_bytes: u64) -> Result<Vec<u8>, ResourceError> {
         let path = self.resolve(name)?;
+        // Windows refuses to open a directory with access denied, not an
+        // is-a-directory error, so ask first: every OS gives the same answer.
+        if std::fs::metadata(&path).map_err(|e| ResourceError::Io(format!("{name}: {e}")))?.is_dir() {
+            return Err(ResourceError::InvalidPath(format!("{name}: not a file")));
+        }
         let file = std::fs::File::open(&path).map_err(|e| ResourceError::Io(format!("{name}: {e}")))?;
         let meta = file.metadata().map_err(|e| ResourceError::Io(format!("{name}: {e}")))?;
         if !meta.is_file() {

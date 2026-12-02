@@ -90,7 +90,7 @@ fn check_main(key: u64, act: bool, cancelled: &std::sync::atomic::AtomicBool) ->
         }
     }
     let mut seen = HashSet::new();
-    let mut pressable = nil;
+    let mut pressable = None;
     unsafe {
         let is_element: BOOL = msg_send![v, isAccessibilityElement];
         check.test(is_element == NO, tree.root, "view is a container");
@@ -196,8 +196,8 @@ fn check_main(key: u64, act: bool, cancelled: &std::sync::atomic::AtomicBool) ->
             if n.actions.contains(activation_action(n)) && !n.states.contains(States::DISABLED) {
                 check.actions += 1;
                 // oscheck act=1 only presses/toggles; it does not summon the keyboard.
-                if pressable == nil && activation_action(n) != Actions::FOCUS {
-                    pressable = obj;
+                if pressable.is_none() && activation_action(n) != Actions::FOCUS {
+                    pressable = Some((obj, id, activation_action(n)));
                 }
             }
             if n.role.is_text_input() {
@@ -277,11 +277,10 @@ fn check_main(key: u64, act: bool, cancelled: &std::sync::atomic::AtomicBool) ->
             "tree changed during check; retry on settled UI",
         );
         if act && !cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            if pressable == nil {
-                check.test(false, tree.root, "no activatable element");
-            } else {
+            if let Some((pressable, node, action)) = pressable {
                 CHECK_REQUEST.with(|c| c.set(None));
                 CHECK_ACTION.with(|c| c.set(true));
+                hal::announce_self_check(key, node, action);
                 let accepted: BOOL = msg_send![pressable, accessibilityActivate];
                 CHECK_ACTION.with(|c| c.set(false));
                 check.request = CHECK_REQUEST.with(Cell::take);
@@ -290,6 +289,8 @@ fn check_main(key: u64, act: bool, cancelled: &std::sync::atomic::AtomicBool) ->
                     tree.root,
                     "activation rejected",
                 );
+            } else {
+                check.test(false, tree.root, "no activatable element");
             }
         }
     }

@@ -17,6 +17,7 @@ use {
         makepad_script::*,
         midi::MidiPortsEvent,
         permission::PermissionResult,
+        print::PrintResultEvent,
         storage::StorageResponsesEvent,
         video::VideoInputsEvent,
         window::WindowId,
@@ -24,10 +25,47 @@ use {
     std::{
         cell::Cell,
         collections::{HashMap, HashSet},
-        f64::consts::PI,
         rc::Rc,
     },
 };
+
+/// [`Event::ResourcesChanged`]: the changed files, absolute and lexically normalized (no `.` or
+/// `..`, not canonicalized: a live session's files may lie in a virtual folder with no real
+/// parent). Ask with [`Self::touches`] / [`Self::touches_under`], which normalize the same way.
+#[derive(Clone, Debug, Default)]
+pub struct ResourcesChangedEvent {
+    pub paths: Vec<String>,
+}
+
+impl ResourcesChangedEvent {
+    /// Whether `path` is one of the changed files.
+    pub fn touches(&self, path: &std::path::Path) -> bool {
+        let p = lexical_path(path);
+        self.paths.iter().any(|c| lexical_path(std::path::Path::new(c)) == p)
+    }
+
+    /// Whether a changed file lies in `dir` or under it (or is `dir`: a listed folder that gained
+    /// or lost a file).
+    pub fn touches_under(&self, dir: &std::path::Path) -> bool {
+        let d = lexical_path(dir);
+        self.paths.iter().any(|c| lexical_path(std::path::Path::new(c)).starts_with(&d))
+    }
+}
+
+/// `path` made absolute against the current folder and its `.` and `..` resolved by its text.
+fn lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
+    let mut out = std::path::PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Events that can be sent between the Makepad framework and the application.
 #[derive(Debug)]
@@ -150,12 +188,19 @@ pub enum Event {
     /// (e.g. `Label::set_text`) can early-return and keep their runtime
     /// value instead of being clobbered by the stale DSL literal.
     ScriptReapply,
+    /// Files the app read at run time changed under a live session (a save of a file that is no
+    /// compiled input: a level, a kit, a shader or data file it loads): a hint, raised after the
+    /// save's code patch was taken in. The app compares what it holds with the files and takes in
+    /// what differs; native builds never raise it.
+    ResourcesChanged(ResourcesChangedEvent),
     /// A window has gained focus and is now the active window receiving user input.
     WindowGotFocus(WindowId),
     /// A window has lost focus and is no longer the active window receiving user input.
     WindowLostFocus(WindowId),
     GameInputConnected(GameInputConnectedEvent),
     NextFrame(NextFrameEvent),
+    ArFrame(crate::ArFrameEvent),
+    ArState(crate::ArStateEvent),
     XrUpdate(XrUpdateEvent),
     XrLocal(XrLocalEvent),
 
@@ -177,6 +222,15 @@ pub enum Event {
     /// child): handle this to redo that work. Delivered once per reset, after
     /// the uploads were queued and before the repaint.
     GpuReset,
+    /// The GPU device was lost. Fail in-flight work now; replacement may not
+    /// succeed immediately. GpuReset announces when new work can be submitted.
+    GpuLost,
+    /// A draw shader that [`Cx::draw_shader_ready`](crate::cx::Cx::draw_shader_ready)
+    /// said cannot draw yet may have an answer now: a pipeline was made, or failed
+    /// for good, since. Ask again. Sent only after such a "not yet", at most once per
+    /// batch of the GPU's answers, so a caller that waits on a pipeline waits for this
+    /// event instead of asking every frame.
+    DrawShadersReady,
     /// Clear all hover/pressed visual state, e.g. after an overlay that
     /// swallowed the hover-outs (a context menu) has closed.
     ClearHover,
@@ -271,6 +325,8 @@ pub enum Event {
     /// Application-defined event sent via the studio/debug control protocol.
     /// Respond with `Cx::send_studio_message(AppToStudio::Custom(..))`.
     Custom(String),
+    /// A replacement window host attached. Services can register again and publish their context.
+    HostAttached,
 
     Actions(ActionsBuf),
     AudioDevices(AudioDevicesEvent),
@@ -280,6 +336,8 @@ pub enum Event {
     NetworkResponses(NetworkResponsesEvent),
     /// Results of asynchronous operations submitted through [`Cx::storage`].
     Storage(StorageResponsesEvent),
+    /// The system print UI completed a request from `Cx::print_pdf`.
+    PrintResult(PrintResultEvent),
 
     VideoPlaybackPrepared(VideoPlaybackPreparedEvent),
     VideoTextureUpdated(VideoTextureUpdatedEvent),
@@ -337,6 +395,8 @@ pub enum Event {
     TrayMenu(crate::tray::TrayMenuEvent),
     /// A primary click on one of the app's tray icons (Windows; macOS opens the menu).
     TrayClick(crate::tray::TrayClickEvent),
+    /// The person clicked one of the app's notifications (see [`crate::notification`]).
+    NotificationClick(crate::notification::NotificationClickEvent),
 
     #[cfg(target_arch = "wasm32")]
     ToWasmMsg(ToWasmMsgEvent),
@@ -380,7 +440,7 @@ impl Event {
             10 => "WindowLostFocus",
             11 => "GameInputConnected",
             12 => "NextFrame",
-            13 => "XRUpdate",
+            13 => "XrUpdate",
 
             14 => "WindowDragQuery",
             15 => "WindowCloseRequested",
@@ -389,6 +449,8 @@ impl Event {
             18 => "VirtualKeyboard",
             19 => "ClearAtlasses",
             78 => "GpuReset",
+            95 => "GpuLost",
+            97 => "DrawShadersReady",
             72 => "ClearHover",
 
             20 => "MouseDown",
@@ -428,6 +490,7 @@ impl Event {
             43 => "VideoInputs",
             44 => "NetworkResponses",
             73 => "Storage",
+            96 => "PrintResult",
 
             45 => "VideoPlaybackPrepared",
             46 => "VideoTextureUpdated",
@@ -451,6 +514,8 @@ impl Event {
             57 => "XrLocal",
             58 => "ImeAction",
             60 => "Custom",
+            101 => "HostAttached",
+            102 => "ResourcesChanged",
             61 => "PopupDismissed",
             62 => "SelectionHandleDrag",
             66 => "ScriptReapply",
@@ -467,6 +532,9 @@ impl Event {
             90 => "GpuPressure",
             91 => "TrayMenu",
             92 => "TrayClick",
+            98 => "NotificationClick",
+            99 => "ArFrame",
+            100 => "ArState",
             93 => "NativeLayer",
             _ => panic!(),
         }
@@ -500,6 +568,8 @@ impl Event {
             Self::VirtualKeyboard(_) => 18,
             Self::ClearAtlasses => 19,
             Self::GpuReset => 78,
+            Self::GpuLost => 95,
+            Self::DrawShadersReady => 97,
             Self::ClearHover => 72,
             Self::PopupDismissed(_) => 61,
 
@@ -543,6 +613,7 @@ impl Event {
             Self::VideoInputs(_) => 43,
             Self::NetworkResponses(_) => 44,
             Self::Storage(_) => 73,
+            Self::PrintResult(_) => 96,
 
             Self::VideoPlaybackPrepared(_) => 45,
             Self::VideoTextureUpdated(_) => 46,
@@ -572,6 +643,9 @@ impl Event {
             Self::GpuPressure(_) => 90,
             Self::TrayMenu(_) => 91,
             Self::TrayClick(_) => 92,
+            Self::NotificationClick(_) => 98,
+            Self::ArFrame(_) => 99,
+            Self::ArState(_) => 100,
             Self::NativeLayer(_) => 93,
 
             #[cfg(target_arch = "wasm32")]
@@ -579,6 +653,8 @@ impl Event {
 
             Self::XrLocal(_) => 57,
             Self::Custom(_) => 60,
+            Self::HostAttached => 101,
+            Self::ResourcesChanged(_) => 102,
             Self::ScriptReapply => 66,
         }
     }
@@ -763,12 +839,19 @@ impl DrawEvent {
         self.redraw_all || self.draw_lists.len() != 0 || self.draw_lists_and_children.len() != 0
     }
 
+    /// The list records in this drawing: it, or a list drawn inside it, was asked to redraw
+    /// before the frame began or during its draw before the list's turn (`Cx::redraw_list`).
     pub fn draw_list_will_redraw(&self, cx: &Cx, draw_list_id: DrawListId) -> bool {
         if self.redraw_all {
             return true;
         }
-        // figure out if areas are in some way a child of view_id, then we need to redraw
-        for check_draw_list_id in &self.draw_lists {
+        if cx.draw_lists.checked_index(draw_list_id).is_some_and(|list| list.record_when_reached) {
+            return true;
+        }
+        let asked = cx.in_draw_redraws.iter().map(|r| &r.list);
+        let asked_with_children = cx.in_draw_redraws.iter().filter(|r| r.children).map(|r| &r.list);
+        // A retained ancestor must record to visit the requested list, including a subtree request.
+        for check_draw_list_id in self.draw_lists.iter().chain(&self.draw_lists_and_children).chain(asked) {
             let mut next = Some(*check_draw_list_id);
             while let Some(vw) = next {
                 if vw == draw_list_id {
@@ -783,7 +866,7 @@ impl DrawEvent {
             }
         }
         // figure out if areas are in some way a parent of view_id, then redraw
-        for check_draw_list_id in &self.draw_lists_and_children {
+        for check_draw_list_id in self.draw_lists_and_children.iter().chain(asked_with_children) {
             let mut next = Some(draw_list_id);
             while let Some(vw) = next {
                 if vw == *check_draw_list_id {
@@ -884,325 +967,74 @@ pub enum Ease {
 }
 
 impl Ease {
+    /// The ease curve at `t`. It runs through `makepad_tween::Easing` like the Animator's `Ease`,
+    /// so there's one copy of the math.
     pub fn map(&self, t: f64) -> f64 {
-        match self {
-            Self::ExpDecay { d1, d2, max } => {
-                // there must be a closed form for this
-                if t > 0.999 {
-                    return 1.0;
-                }
+        use makepad_tween::Easing as E;
+        let easing = match *self {
+            Self::Linear => E::Linear,
+            Self::None => E::Instant,
+            Self::Constant(c) => E::Constant(c),
+            Self::InQuad => E::InQuad,
+            Self::OutQuad => E::OutQuad,
+            Self::InOutQuad => E::InOutQuad,
+            Self::InCubic => E::InCubic,
+            Self::OutCubic => E::OutCubic,
+            Self::InOutCubic => E::InOutCubic,
+            Self::InQuart => E::InQuart,
+            Self::OutQuart => E::OutQuart,
+            Self::InOutQuart => E::InOutQuart,
+            Self::InQuint => E::InQuint,
+            Self::OutQuint => E::OutQuint,
+            Self::InOutQuint => E::InOutQuint,
+            Self::InSine => E::InSine,
+            Self::OutSine => E::OutSine,
+            Self::InOutSine => E::InOutSine,
+            Self::InExp => E::InExp,
+            Self::OutExp => E::OutExp,
+            Self::InOutExp => E::InOutExp,
+            Self::InCirc => E::InCirc,
+            Self::OutCirc => E::OutCirc,
+            Self::InOutCirc => E::InOutCirc,
+            Self::InElastic => E::InElastic,
+            Self::OutElastic => E::OutElastic,
+            Self::InOutElastic => E::InOutElastic,
+            Self::InBack => E::InBack,
+            Self::OutBack => E::OutBack,
+            Self::InOutBack => E::InOutBack,
+            Self::InBounce => E::InBounce,
+            Self::OutBounce => E::OutBounce,
+            Self::InOutBounce => E::InOutBounce,
+            Self::ExpDecay { d1, d2, max } => E::exp_decay(d1, d2, max),
+            Self::Pow { begin, end } => E::pow(begin, end),
+            Self::Bezier { cp0, cp1, cp2, cp3 } => E::Bezier {
+                x1: cp0,
+                y1: cp1,
+                x2: cp2,
+                y2: cp3,
+            },
+        };
+        easing.map(t)
+    }
+}
 
-                // first we count the number of steps we'd need to decay
-                let mut di = *d1;
-                let mut dt = 1.0;
-                let max_steps = (*max).min(1000);
-                let mut steps = 0;
-                // for most of the settings we use this takes max 15 steps or so
-                while dt > 0.001 && steps < max_steps {
-                    steps = steps + 1;
-                    dt = dt * di;
-                    di *= d2;
-                }
-                // then we know how to find the step, and lerp it
-                let step = t * (steps as f64);
-                let mut di = *d1;
-                let mut dt = 1.0;
-                let max_steps = max_steps as f64;
-                let mut steps = 0.0;
-                while dt > 0.001 && steps < max_steps {
-                    steps += 1.0;
-                    if steps >= step {
-                        // right step
-                        let fac = steps - step;
-                        return 1.0 - (dt * fac + (dt * di) * (1.0 - fac));
-                    }
-                    dt = dt * di;
-                    di *= d2;
-                }
-                1.0
-            }
-            Self::Linear => {
-                return t.max(0.0).min(1.0);
-            }
-            Self::Constant(t) => {
-                return t.max(0.0).min(1.0);
-            }
-            Self::None => {
-                return 1.0;
-            }
-            Self::Pow { begin, end } => {
-                if t < 0. {
-                    return 0.;
-                }
-                if t > 1. {
-                    return 1.;
-                }
-                let a = -1. / (begin * begin).max(1.0);
-                let b = 1. + 1. / (end * end).max(1.0);
-                let t2 = (((a - 1.) * -b) / (a * (1. - b))).powf(t);
-                return (-a * b + b * a * t2) / (a * t2 - b);
-            }
+#[cfg(test)]
+mod ease_tests {
+    use super::*;
 
-            Self::InQuad => {
-                return t * t;
-            }
-            Self::OutQuad => {
-                return t * (2.0 - t);
-            }
-            Self::InOutQuad => {
-                let t = t * 2.0;
-                if t < 1. {
-                    return 0.5 * t * t;
-                } else {
-                    let t = t - 1.;
-                    return -0.5 * (t * (t - 2.) - 1.);
-                }
-            }
-            Self::InCubic => {
-                return t * t * t;
-            }
-            Self::OutCubic => {
-                let t2 = t - 1.0;
-                return t2 * t2 * t2 + 1.0;
-            }
-            Self::InOutCubic => {
-                let t = t * 2.0;
-                if t < 1. {
-                    return 0.5 * t * t * t;
-                } else {
-                    let t = t - 2.;
-                    return 1. / 2. * (t * t * t + 2.);
-                }
-            }
-            Self::InQuart => return t * t * t * t,
-            Self::OutQuart => {
-                let t = t - 1.;
-                return -(t * t * t * t - 1.);
-            }
-            Self::InOutQuart => {
-                let t = t * 2.0;
-                if t < 1. {
-                    return 0.5 * t * t * t * t;
-                } else {
-                    let t = t - 2.;
-                    return -0.5 * (t * t * t * t - 2.);
-                }
-            }
-            Self::InQuint => {
-                return t * t * t * t * t;
-            }
-            Self::OutQuint => {
-                let t = t - 1.;
-                return t * t * t * t * t + 1.;
-            }
-            Self::InOutQuint => {
-                let t = t * 2.0;
-                if t < 1. {
-                    return 0.5 * t * t * t * t * t;
-                } else {
-                    let t = t - 2.;
-                    return 0.5 * (t * t * t * t * t + 2.);
-                }
-            }
-            Self::InSine => {
-                return -(t * PI * 0.5).cos() + 1.;
-            }
-            Self::OutSine => {
-                return (t * PI * 0.5).sin();
-            }
-            Self::InOutSine => {
-                return -0.5 * ((t * PI).cos() - 1.);
-            }
-            Self::InExp => {
-                if t < 0.001 {
-                    return 0.;
-                } else {
-                    return 2.0f64.powf(10. * (t - 1.));
-                }
-            }
-            Self::OutExp => {
-                if t > 0.999 {
-                    return 1.;
-                } else {
-                    return -(2.0f64.powf(-10. * t)) + 1.;
-                }
-            }
-            Self::InOutExp => {
-                if t < 0.001 {
-                    return 0.;
-                }
-                if t > 0.999 {
-                    return 1.;
-                }
-                let t = t * 2.0;
-                if t < 1. {
-                    return 0.5 * 2.0f64.powf(10. * (t - 1.));
-                } else {
-                    let t = t - 1.;
-                    return 0.5 * (-(2.0f64.powf(-10. * t)) + 2.);
-                }
-            }
-            Self::InCirc => {
-                return -((1. - t * t).sqrt() - 1.);
-            }
-            Self::OutCirc => {
-                let t = t - 1.;
-                return (1. - t * t).sqrt();
-            }
-            Self::InOutCirc => {
-                let t = t * 2.;
-                if t < 1. {
-                    return -0.5 * ((1. - t * t).sqrt() - 1.);
-                } else {
-                    let t = t - 2.;
-                    return 0.5 * ((1. - t * t).sqrt() + 1.);
-                }
-            }
-            Self::InElastic => {
-                let p = 0.3;
-                let s = p / 4.0; // c = 1.0, b = 0.0, d = 1.0
-                if t < 0.001 {
-                    return 0.;
-                }
-                if t > 0.999 {
-                    return 1.;
-                }
-                let t = t - 1.0;
-                return -(2.0f64.powf(10.0 * t) * ((t - s) * (2.0 * PI) / p).sin());
-            }
-            Self::OutElastic => {
-                let p = 0.3;
-                let s = p / 4.0; // c = 1.0, b = 0.0, d = 1.0
-
-                if t < 0.001 {
-                    return 0.;
-                }
-                if t > 0.999 {
-                    return 1.;
-                }
-                return 2.0f64.powf(-10.0 * t) * ((t - s) * (2.0 * PI) / p).sin() + 1.0;
-            }
-            Self::InOutElastic => {
-                let p = 0.3;
-                let s = p / 4.0; // c = 1.0, b = 0.0, d = 1.0
-                if t < 0.001 {
-                    return 0.;
-                }
-                if t > 0.999 {
-                    return 1.;
-                }
-                let t = t * 2.0;
-                if t < 1. {
-                    let t = t - 1.0;
-                    return -0.5 * (2.0f64.powf(10.0 * t) * ((t - s) * (2.0 * PI) / p).sin());
-                } else {
-                    let t = t - 1.0;
-                    return 0.5 * 2.0f64.powf(-10.0 * t) * ((t - s) * (2.0 * PI) / p).sin() + 1.0;
-                }
-            }
-            Self::InBack => {
-                let s = 1.70158;
-                return t * t * ((s + 1.) * t - s);
-            }
-            Self::OutBack => {
-                let s = 1.70158;
-                let t = t - 1.;
-                return t * t * ((s + 1.) * t + s) + 1.;
-            }
-            Self::InOutBack => {
-                let s = 1.70158;
-                let t = t * 2.0;
-                if t < 1. {
-                    let s = s * 1.525;
-                    return 0.5 * (t * t * ((s + 1.) * t - s));
-                } else {
-                    let t = t - 2.;
-                    return 0.5 * (t * t * ((s + 1.) * t + s) + 2.);
-                }
-            }
-            Self::InBounce => {
-                return 1.0 - Self::OutBounce.map(1.0 - t);
-            }
-            Self::OutBounce => {
-                if t < (1. / 2.75) {
-                    return 7.5625 * t * t;
-                }
-                if t < (2. / 2.75) {
-                    let t = t - (1.5 / 2.75);
-                    return 7.5625 * t * t + 0.75;
-                }
-                if t < (2.5 / 2.75) {
-                    let t = t - (2.25 / 2.75);
-                    return 7.5625 * t * t + 0.9375;
-                }
-                let t = t - (2.625 / 2.75);
-                return 7.5625 * t * t + 0.984375;
-            }
-            Self::InOutBounce => {
-                if t < 0.5 {
-                    return Self::InBounce.map(t * 2.) * 0.5;
-                } else {
-                    return Self::OutBounce.map(t * 2. - 1.) * 0.5 + 0.5;
-                }
-            }
-            Self::Bezier { cp0, cp1, cp2, cp3 } => {
-                if t < 0. {
-                    return 0.;
-                }
-                if t > 1. {
-                    return 1.;
-                }
-
-                if (cp0 - cp1).abs() < 0.001 && (cp2 - cp3).abs() < 0.001 {
-                    return t;
-                }
-
-                let epsilon = 1.0 / 200.0 * t;
-                let cx = 3.0 * cp0;
-                let bx = 3.0 * (cp2 - cp0) - cx;
-                let ax = 1.0 - cx - bx;
-                let cy = 3.0 * cp1;
-                let by = 3.0 * (cp3 - cp1) - cy;
-                let ay = 1.0 - cy - by;
-                let mut u = t;
-
-                for _i in 0..6 {
-                    let x = ((ax * u + bx) * u + cx) * u - t;
-                    if x.abs() < epsilon {
-                        return ((ay * u + by) * u + cy) * u;
-                    }
-                    let d = (3.0 * ax * u + 2.0 * bx) * u + cx;
-                    if d.abs() < 1e-6 {
-                        break;
-                    }
-                    u = u - x / d;
-                }
-
-                if t > 1. {
-                    return (ay + by) + cy;
-                }
-                if t < 0. {
-                    return 0.0;
-                }
-
-                let mut w = 0.0;
-                let mut v = 1.0;
-                u = t;
-                for _i in 0..8 {
-                    let x = ((ax * u + bx) * u + cx) * u;
-                    if (x - t).abs() < epsilon {
-                        return ((ay * u + by) * u + cy) * u;
-                    }
-
-                    if t > x {
-                        w = u;
-                    } else {
-                        v = u;
-                    }
-                    u = (v - w) * 0.5 + w;
-                }
-
-                return ((ay * u + by) * u + cy) * u;
+    #[test]
+    fn keyboard_curves_match_the_precise_bezier() {
+        // UIKit's ease-in-out, ease-in and ease-out, which `hal_intake` sends as the keyboard's ease
+        for [x1, y1, x2, y2] in [[0.42, 0.0, 0.58, 1.0], [0.42, 0.0, 1.0, 1.0], [0.0, 0.0, 0.58, 1.0]] {
+            let ease = Ease::Bezier { cp0: x1, cp1: y1, cp2: x2, cp3: y2 };
+            let precise = makepad_tween::Easing::css(x1, y1, x2, y2);
+            let mut prev = 0.0;
+            for i in 0..=100_000 {
+                let t = i as f64 / 100_000.0;
+                let mix = ease.map(t);
+                assert!((mix - precise.map(t)).abs() < 1e-6, "{ease:?} is off at t = {t}");
+                assert!(mix >= prev, "{ease:?} steps backwards at t = {t}");
+                prev = mix;
             }
         }
     }
@@ -1358,5 +1190,29 @@ pub struct ToWasmMsgEvent {
 impl ToWasmMsgEvent {
     pub fn as_ref(&self) -> ToWasmMsgRef<'_> {
         self.msg.as_ref_at(self.offset)
+    }
+}
+
+#[cfg(test)]
+mod event_id_tests {
+    /// Every `to_u32` arm has its own id, and `name_from_u32` names that id after the same
+    /// variant: event names, recordings, the flight recorder and inspect events key on it.
+    #[test]
+    fn every_event_id_is_unique_and_named_after_its_variant() {
+        let src = include_str!("event.rs");
+        let body = src.split("pub fn to_u32(&self) -> u32 {").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let mut seen = std::collections::HashMap::new();
+        let mut gated = false;
+        for line in body.lines().map(str::trim) {
+            // an arm under a #[cfg(..)] is unique like any other; its name only exists on that target
+            if line.starts_with("#[cfg") { gated = true; continue; }
+            if !line.starts_with("Self::") { continue; }
+            let (pattern, id) = line.split_once("=>").unwrap();
+            let name: String = pattern["Self::".len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let id: u32 = id.trim().trim_end_matches(',').parse().unwrap();
+            if let Some(other) = seen.insert(id, name.clone()) { panic!("event id {id} is used by both {other} and {name}"); }
+            if !std::mem::take(&mut gated) { assert_eq!(super::Event::name_from_u32(id), name, "event id {id}"); }
+        }
+        assert!(seen.len() > 90, "parsed only {} to_u32 arms", seen.len());
     }
 }

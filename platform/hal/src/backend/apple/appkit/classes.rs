@@ -16,6 +16,7 @@ use std::os::raw::c_void;
 pub struct Classes {
     pub window: *const Class,
     pub panel: *const Class,
+    pub notice_panel: *const Class,
     pub titlebar_container: *const Class,
     pub window_delegate: *const Class,
     pub view: *const Class,
@@ -24,6 +25,7 @@ pub struct Classes {
     pub menu_delegate: *const Class,
     pub app_delegate: *const Class,
     pub pulse: *const Class,
+    pub print_delegate: *const Class,
 }
 
 impl Classes {
@@ -31,6 +33,7 @@ impl Classes {
         Classes {
             window: define_window_class(),
             panel: define_panel_class(),
+            notice_panel: define_notice_panel_class(),
             titlebar_container: define_titlebar_container_class(),
             window_delegate: define_window_delegate(),
             view: define_view_class(),
@@ -39,6 +42,7 @@ impl Classes {
             menu_delegate: define_menu_delegate(),
             app_delegate: define_app_delegate(),
             pulse: define_pulse_class(),
+            print_delegate: define_print_delegate(),
         }
     }
 }
@@ -88,13 +92,16 @@ fn define_pulse_class() -> *const Class {
 // ------------------------------------------------------------------ application, menu
 
 fn define_app_delegate() -> *const Class {
-    extern "C" fn application_should_terminate(_: &Object, _: Sel, _: ObjcId) -> isize {
-        const CANCEL: isize = 0;
+    extern "C" fn application_should_terminate(_: &Object, _: Sel, sender: ObjcId) -> isize {
         const NOW: isize = 1;
+        const LATER: isize = 2;
+        eprintln!("makepad-hal: asked to quit (applicationShouldTerminate:): sender {}, {}", super::close_why::sender(sender), super::close_why::cause());
         app::note_exit_requested();
-        // the sessions decide: each is asked to quit, the app answers with a `Quit` command
-        if app().ask_sessions_to_quit() {
-            CANCEL
+        // the sessions decide: each is asked to quit, the app answers with `Quit` or `QuitCancel`
+        // (a second ask while one is held is held too: the stop or the cancel answers it)
+        let asked = app().ask_sessions_to_quit();
+        if (asked || app::terminate_held()) && app::hold_terminate() {
+            LATER
         } else {
             app::windows_gone_before_exit();
             // NOW: AppKit calls exit() itself, past the hosts' own end of run. The HAL's driver
@@ -157,6 +164,19 @@ fn define_app_delegate() -> *const Class {
     decl.register()
 }
 
+fn define_print_delegate() -> *const Class {
+    extern "C" fn print_operation_did_run(_: &Object, _: Sel, _: ObjcId, success: BOOL, context: *mut c_void) {
+        shielded("print", std::panic::AssertUnwindSafe(|| unsafe {
+            app::print_operation_did_run(success, context);
+        }));
+    }
+    let mut decl = ClassDecl::new("HalPrintDelegate", class!(NSObject)).unwrap();
+    unsafe {
+        decl.add_method(sel!(printOperationDidRun:success:contextInfo:), print_operation_did_run as extern "C" fn(&Object, Sel, ObjcId, BOOL, *mut c_void));
+    }
+    decl.register()
+}
+
 fn define_menu_target_class() -> *const Class {
     extern "C" fn menu_action(this: &Object, _sel: Sel, _item: ObjcId) {
         shielded("menu", std::panic::AssertUnwindSafe(|| {
@@ -187,10 +207,22 @@ fn define_tray_target_class() -> *const Class {
             super::tray::click(sid as u32, tray as u64);
         }));
     }
+    // the pointer entered a tray's button: nothing to do, but the tracking area asks for
+    // entered and exited, and an owner without this selector aborts the app on hover
+    extern "C" fn tray_entered(_this: &Object, _sel: Sel, _event: ObjcId) {}
+    // the pointer left a tray's button (its tracking area's owner)
+    extern "C" fn tray_exited(this: &Object, _sel: Sel, _event: ObjcId) {
+        shielded("tray exit", std::panic::AssertUnwindSafe(|| {
+            let (sid, tray): (usize, usize) = unsafe { (*this.get_ivar("sid"), *this.get_ivar("tray_u64")) };
+            super::tray::pointer_left(sid as u32, tray as u64);
+        }));
+    }
     let mut decl = ClassDecl::new("HalTrayTarget", class!(NSObject)).unwrap();
     unsafe {
         decl.add_method(sel!(trayAction:), tray_action as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(trayClick:), tray_click as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(mouseEntered:), tray_entered as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(mouseExited:), tray_exited as extern "C" fn(&Object, Sel, ObjcId));
     }
     decl.add_ivar::<usize>("sid");
     decl.add_ivar::<usize>("tray_u64");
@@ -258,6 +290,19 @@ fn define_panel_class() -> *const Class {
         decl.add_method(sel!(makeFirstResponder:), super::super::media::web_state::make_first_responder as extern "C" fn(&Object, Sel, ObjcId) -> BOOL);
         decl.add_method(sel!(canBecomeMainWindow), yes as extern "C" fn(&Object, Sel) -> BOOL);
         decl.add_method(sel!(canBecomeKeyWindow), yes as extern "C" fn(&Object, Sel) -> BOOL);
+    }
+    decl.register()
+}
+
+fn define_notice_panel_class() -> *const Class {
+    extern "C" fn no(_: &Object, _: Sel) -> BOOL {
+        NO
+    }
+    let mut decl = ClassDecl::new("HalNoticePanel", class!(NSPanel)).unwrap();
+    unsafe {
+        decl.add_method(sel!(makeFirstResponder:), super::super::media::web_state::make_first_responder as extern "C" fn(&Object, Sel, ObjcId) -> BOOL);
+        decl.add_method(sel!(canBecomeMainWindow), no as extern "C" fn(&Object, Sel) -> BOOL);
+        decl.add_method(sel!(canBecomeKeyWindow), no as extern "C" fn(&Object, Sel) -> BOOL);
     }
     decl.register()
 }
@@ -845,9 +890,10 @@ fn define_view_class() -> *const Class {
     }
 
     extern "C" fn accepts_first_mouse(this: &Object, _: Sel, event: ObjcId) -> BOOL {
-        // The caption answer crosses the asynchronous pipe. Accept the press here, then
-        // mouseDown asks the app; only its Caption reply can start a native window drag.
-        if event != nil && !win_of(this).retired.get() { YES } else { NO }
+        // Like AppKit's own title bar, a press on an inactive window's caption bar drags it right away.
+        // The app's caption answer crosses the asynchronous pipe, so the strip stands in for it here.
+        let win = win_of(this);
+        if event != nil && !win.retired.get() && win.accepts_first_mouse(event_pos(this, event)[1]) { YES } else { NO }
     }
 
     let mut decl = ClassDecl::new("HalView", class!(NSView)).unwrap();

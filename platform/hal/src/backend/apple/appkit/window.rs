@@ -4,13 +4,18 @@
 //! Everything here runs on the main thread.
 
 use super::app::{self, app};
-use super::screen::{self, Rect, Screen};
+use crate::backend::screen::{self, Rect, Screen};
 use super::Shared;
 use crate::buffers::pack_drag_items;
 use crate::types::*;
 use makepad_apple_sys::*;
 use std::cell::Cell;
 use std::os::raw::c_void;
+
+relax_api::option_layouts! {
+    DefaultWindowButtons,
+    Rect,
+}
 
 /// The window's NSEvent kinds a window drag may start from.
 const DRAG_START_EVENTS: [NSEventType; 6] = [
@@ -30,6 +35,8 @@ pub struct Win {
     pub popup: bool,
     /// a tray app's dropdown (`window_kind::DROPDOWN`): placed by `WindowAtTray`
     pub dropdown: bool,
+    /// A panel placed by `WindowAtCorner`. It never takes the keyboard.
+    pub notice: bool,
     /// `window_style` bits the window was made with
     pub style: u32,
     pub window: ObjcId,
@@ -51,6 +58,11 @@ pub struct Win {
     touch_began: Cell<f64>,
     touch_disqualified: Cell<bool>,
     pub retired: Cell<bool>,
+    /// AppKit asked to close it (`windowShouldClose:`), and the platform sent its close
+    /// (`WindowClose`: the person's request accepted, or the app's own close): a close
+    /// without either is AppKit's own, said in the log (close_why.rs)
+    pub close_asked: Cell<bool>,
+    pub close_sent: Cell<bool>,
     effect_view: Cell<ObjcId>,
     /// the display link of the window and whether the app asked for a frame
     pub link: Cell<ObjcId>,
@@ -97,12 +109,19 @@ impl Win {
         let kind = kind & 0xff;
         let popup = kind == window_kind::POPUP;
         let dropdown = kind == window_kind::DROPDOWN;
+        let notice = kind == window_kind::NOTICE;
         let size = NSSize { width: geom[2].max(1.0) as f64, height: geom[3].max(1.0) as f64 };
         let win = unsafe {
             let pool: ObjcId = msg_send![class!(NSAutoreleasePool), new];
             // a dropdown is a non-activating panel: it takes the keyboard without activating the app
             // (a status item click never does), so a click anywhere else is its resignKey
-            let window_class = if style & window_style::PANEL != 0 || kind == window_kind::DROPDOWN { classes.panel } else { classes.window };
+            let window_class = if notice {
+                classes.notice_panel
+            } else if dropdown || style & window_style::PANEL != 0 {
+                classes.panel
+            } else {
+                classes.window
+            };
             let window: ObjcId = msg_send![window_class, alloc];
             let delegate: ObjcId = msg_send![classes.window_delegate, new];
             let view: ObjcId = msg_send![classes.view, alloc];
@@ -114,6 +133,7 @@ impl Win {
                 owner_id: id,
                 popup,
                 dropdown,
+                notice,
                 style,
                 window,
                 view,
@@ -129,6 +149,8 @@ impl Win {
                 touch_began: Cell::new(0.0),
                 touch_disqualified: Cell::new(false),
                 retired: Cell::new(false),
+                close_asked: Cell::new(false),
+                close_sent: Cell::new(false),
                 effect_view: Cell::new(nil),
                 link: Cell::new(nil),
                 want_frame: Cell::new(false),
@@ -156,6 +178,8 @@ impl Win {
                 win.init_popup(size, geom, parent);
             } else if dropdown {
                 win.init_dropdown(size);
+            } else if notice {
+                win.init_notice(size);
             } else {
                 win.init_window(kind, size, geom);
             }
@@ -231,6 +255,7 @@ impl Win {
             NSPoint { x, y }
         };
         let frame = NSRect { origin, size };
+        crate::backend::shell::window_made();
         let () = msg_send![self.window, initWithContentRect: frame styleMask: style_mask backing: NSBackingStoreType::NSBackingStoreBuffered as u64 defer: NO];
         let () = msg_send![self.window, setDelegate: self.delegate];
         let () = msg_send![self.window, setReleasedWhenClosed: NO];
@@ -278,18 +303,39 @@ impl Win {
             let () = msg_send![self.window, setAlphaValue: 0.0f64];
             let () = msg_send![self.window, setIgnoresMouseEvents: YES];
         }
+        // a restarted run's first window: the old window's place in the stacking (restack.rs)
+        let restart = if windows_hidden() { None } else { super::restack::take_restart() };
         if windows_hidden() {
             // Explicit Metal + MAKEPAD_HIDE_WINDOWS keeps real AppKit objects for native
             // inspection, without ordering their windows onto the display.
+        } else if let Some((false, above)) = restart {
+            // the old window was not key: just below the window that was above it, unfocused,
+            // and no pointer motion takes the focus (startup_focus_hack)
+            if above > 0 {
+                let () = msg_send![self.window, orderWindow: -1isize relativeTo: above];
+            } else {
+                let () = msg_send![self.window, orderFront: nil];
+            }
+            app().focus_hack_done();
         } else if self.nonactivating_panel() || !focus_allowed() {
             // visible but unfocused: never key, the app never activates
             let () = msg_send![self.window, orderFront: nil];
         } else {
             let () = msg_send![self.window, makeKeyAndOrderFront: nil];
+            // a launch the person asked to see (`devhub show`): its first window comes in front
+            // of the other apps' windows without taking the keyboard from the app the person
+            // types in (11-06: an app took the focus at its start); their click activates it
+            if first_shown_raise() {
+                let () = msg_send![self.window, orderFrontRegardless];
+            }
             if std::env::args().any(|arg| arg == "--focus") {
                 let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
                 let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
             }
+        }
+        if !windows_hidden() {
+            let number: isize = msg_send![self.window, windowNumber];
+            super::restack::window_shown(number);
         }
         let input_context: ObjcId = msg_send![self.view, inputContext];
         let () = msg_send![input_context, invalidateCharacterCoordinates];
@@ -337,6 +383,16 @@ impl Win {
     /// `WindowAtTray` (`tray::window_at`) places and shows it under the status item. It is not
     /// a document window: no Dock window-list entry, not in the Window menu.
     unsafe fn init_dropdown(&self, size: NSSize) {
+        self.init_nonactivating_panel(size, NSPopUpMenuWindowLevel, NO, 0);
+    }
+
+    /// A passing notice stays in place on every Space and waits hidden for its first placement.
+    unsafe fn init_notice(&self, size: NSSize) {
+        const STATIONARY: u64 = 1 << 4; // NSWindowCollectionBehaviorStationary
+        self.init_nonactivating_panel(size, NSStatusWindowLevel, YES, STATIONARY);
+    }
+
+    unsafe fn init_nonactivating_panel(&self, size: NSSize, level: i64, key_only_if_needed: BOOL, extra_behavior: u64) {
         let frame = NSRect { origin: NSPoint { x: 0.0, y: 0.0 }, size };
         let style = NSWindowStyleMask::NSBorderlessWindowMask as u64
             | NSWindowStyleMask::NSFullSizeContentViewWindowMask as u64
@@ -344,12 +400,12 @@ impl Win {
         let () = msg_send![self.window, initWithContentRect: frame styleMask: style backing: NSBackingStoreType::NSBackingStoreBuffered as u64 defer: NO];
         let () = msg_send![self.window, setDelegate: self.delegate];
         let () = msg_send![self.window, setReleasedWhenClosed: NO];
-        let () = msg_send![self.window, setLevel: NSPopUpMenuWindowLevel];
+        let () = msg_send![self.window, setLevel: level];
         let () = msg_send![self.window, setHasShadow: YES];
         let () = msg_send![self.window, setExcludedFromWindowsMenu: YES];
         let () = msg_send![self.window, setHidesOnDeactivate: NO];
-        let () = msg_send![self.window, setBecomesKeyOnlyIfNeeded: NO];
-        let () = msg_send![self.window, setCollectionBehavior: NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary];
+        let () = msg_send![self.window, setBecomesKeyOnlyIfNeeded: key_only_if_needed];
+        let () = msg_send![self.window, setCollectionBehavior: NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | extra_behavior];
         let () = msg_send![self.window, setAcceptsMouseMovedEvents: YES];
         let () = msg_send![self.view, setLayerContentsRedrawPolicy: 2i64];
         let () = msg_send![self.window, setContentView: self.view];
@@ -361,7 +417,53 @@ impl Win {
 
     /// A panel that does not activate the app.
     pub fn nonactivating_panel(&self) -> bool {
-        self.dropdown || self.style & window_style::PANEL != 0 && self.style & window_style::NON_ACTIVATING != 0
+        self.notice || self.dropdown || self.style & window_style::PANEL != 0 && self.style & window_style::NON_ACTIVATING != 0
+    }
+
+    /// Place a notice in AppKit screen points (y up), using the screen that owns the menu bar.
+    pub fn show_at_corner(&self, corner: u32, w: f32, h: f32, margin: f32) {
+        if !self.notice { return; }
+        unsafe {
+            let screens: ObjcId = msg_send![class!(NSScreen), screens];
+            let primary: ObjcId = msg_send![screens, firstObject];
+            if primary == nil { return; }
+            let visible: NSRect = msg_send![primary, visibleFrame];
+            let (vw, vh) = (visible.size.width, visible.size.height);
+            if vw < 1.0 || vh < 1.0 { return; }
+            // Even an oversized margin leaves one drawable point along each axis.
+            let mx = (margin as f64).min((vw - 1.0) * 0.5);
+            let my = (margin as f64).min((vh - 1.0) * 0.5);
+            let width = (w as f64).min(vw - 2.0 * mx);
+            let height = (h as f64).min(vh - 2.0 * my);
+            let right = matches!(corner, screen_corner::TOP_RIGHT | screen_corner::BOTTOM_RIGHT);
+            let top = matches!(corner, screen_corner::TOP_LEFT | screen_corner::TOP_RIGHT);
+            let x = visible.origin.x + if right { vw - mx - width } else { mx };
+            let y = visible.origin.y + if top { vh - my - height } else { my };
+            let frame = NSRect { origin: NSPoint { x, y }, size: NSSize { width, height } };
+
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            let selftest = !LOGGED.is_completed() && relax_api::env::var_os("MAKEPAD_NOTICE_SELFTEST").is_some_and(|v| v == "1");
+            let active = || -> bool {
+                let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+                let active: BOOL = msg_send![ns_app, isActive];
+                active != NO
+            };
+            let was_active = selftest && active();
+            let () = msg_send![self.window, setFrame: frame display: YES];
+            if !windows_hidden() {
+                let () = msg_send![self.window, orderFrontRegardless];
+            }
+            if selftest {
+                LOGGED.call_once(|| {
+                    let actual: NSRect = msg_send![self.window, frame];
+                    let key: BOOL = msg_send![self.window, isKeyWindow];
+                    eprintln!("notice selftest: frame {}x{} at ({}, {}), visible frame {}x{} at ({}, {}), key {}, app active {} (before {})",
+                        actual.size.width, actual.size.height, actual.origin.x, actual.origin.y,
+                        vw, vh, visible.origin.x, visible.origin.y, key != NO, active(), was_active);
+                });
+            }
+        }
+        self.send_geom();
     }
 
     /// A panel that becomes key only when a click needs a text field.
@@ -483,19 +585,31 @@ impl Win {
     }
 
     pub fn got_focus(&self) {
+        if !self.popup && !self.dropdown && !self.notice {
+            super::restack::key_changed(true);
+        }
         self.push(|q| q.focus(self.id.get(), true));
     }
 
     pub fn lost_focus(&self) {
         if self.popup || self.dropdown {
             self.push(|q| q.popup_dismissed(self.id.get()));
-        } else {
+        } else if !self.notice {
+            super::restack::key_changed(false);
             self.push(|q| q.focus(self.id.get(), false));
         }
     }
 
     /// `windowShouldClose:`. The app decides: the window stays until it sends `WindowClose`.
     pub fn close_requested(&self) -> bool {
+        self.ask_close("windowShouldClose:")
+    }
+
+    /// A close request (`by`: AppKit's `windowShouldClose:`, or the app's own request from its
+    /// drawn caption), said in the log with what AppKit handles then.
+    fn ask_close(&self, by: &str) -> bool {
+        eprintln!("makepad-hal: window {} asked to close ({by}): {}", self.id.get().index, super::close_why::cause());
+        self.close_asked.set(true);
         app::note_exit_requested();
         self.push(|q| q.close_requested(self.id.get()));
         false
@@ -505,6 +619,14 @@ impl Win {
     pub fn will_close(&self) {
         if self.retired.replace(true) {
             return;
+        }
+        if !self.close_sent.get() {
+            eprintln!(
+                "makepad-hal: window {} closes without the app's close{} (windowWillClose:): {}",
+                self.id.get().index,
+                if self.close_asked.get() { ", after a close request it did not answer" } else { " or a close request" },
+                super::close_why::cause()
+            );
         }
         super::a11y::drop_window(crate::a11y::window_key(self.sid.get(), self.id.get().index));
         Shared::global().unregister_layer(self.owner_sid, self.owner_id);
@@ -544,7 +666,9 @@ impl Win {
         }
         // a real press arrived: the current touch needs no synthesized tap
         self.touch_disqualified.set(true);
-        activate_on_pointer_down(self.window);
+        if !self.notice {
+            activate_on_pointer_down(self.window);
+        }
         let () = unsafe { msg_send![self.window, makeFirstResponder: self.view] };
         self.buttons_down.set(self.buttons_down.get() | button);
         let [x, y] = self.pointer();
@@ -633,7 +757,7 @@ impl Win {
         }
         self.touch_disqualified.set(true);
         let [x, y] = self.pointer();
-        self.push(|q| q.pinch(self.id.get(), x, y, scale, phase));
+        self.push(|q| q.pinch(self.id.get(), x, y, scale, phase, 0));
     }
 
     /// A raw trackpad touch began; `single` whether exactly one finger touches.
@@ -693,12 +817,11 @@ impl Win {
     /// A press in the caption strip that the app has not answered for CAPTION_HUNG_S while the
     /// pointer is dragged: the app is not running its event loop (a long lazy compile, a level
     /// load): the strip moves the window as a hung app's title bar does. A later answer finds
-    /// the press taken. The strip is the app's caption (twice the traffic lights' center it
-    /// asked for), else the native caption height; windows without native buttons have none.
+    /// the press taken.
     fn caption_drag_unanswered(&self, event: ObjcId) {
         const CAPTION_HUNG_S: f64 = 0.25;
         let pending = self.caption_event.get();
-        if pending == nil || self.popup || self.fullscreen.get() {
+        if pending == nil || self.popup {
             return;
         }
         let [at, y] = self.caption_press.get();
@@ -706,22 +829,29 @@ impl Win {
         if now - at < CAPTION_HUNG_S {
             return;
         }
-        let strip = match self.buttons_center_y.get() {
-            Some(center) => 2.0 * center,
-            None => match self.capture_default_window_buttons() {
-                Some(d) => d.caption_height,
-                None => return,
-            },
-        };
-        if y >= 0.0 && y < strip {
-            self.caption_answer(input::drag_query::CAPTION);
+        if self.in_caption_strip(y) {
+            self.caption_answer(input::drag_query::CAPTION, false);
         }
+    }
+
+    /// Whether `y` (points below the window's top edge) is in the strip the traffic lights are
+    /// centered in, which follows zoom. Fullscreen windows and ones without native buttons have none.
+    fn in_caption_strip(&self, y: f64) -> bool {
+        !self.fullscreen.get() && self.traffic_lights().is_some_and(|lights| y >= 0.0 && y < lights.y * 2.0 + lights.h)
+    }
+
+    /// A normal window's first click only activates it, unless it's in the caption strip.
+    /// Panels and popups don't need activating first, so every click reaches them.
+    pub fn accepts_first_mouse(&self, y: f64) -> bool {
+        self.notice || self.popup || self.dropdown || self.style & window_style::PANEL != 0 || self.in_caption_strip(y)
     }
 
     /// The app's answer to the drag query of the last press. A caption starts the window drag
     /// while the button is still down (the app has seen the press, the shell ends it with a
-    /// synthesized up); a double click on the caption does what Desktop & Dock says.
-    pub fn caption_answer(&self, answer: u32) {
+    /// synthesized up). A double click on the caption does what Desktop & Dock says, unless the
+    /// window declares its own double click (`fullscreen`): then the app toggles it and AppKit
+    /// does nothing.
+    pub fn caption_answer(&self, answer: u32, fullscreen: bool) {
         let event = self.caption_event.replace(nil);
         if event == nil {
             return;
@@ -730,24 +860,26 @@ impl Win {
             if answer == input::drag_query::CAPTION {
                 let clicks: i64 = msg_send![event, clickCount];
                 if clicks == 2 {
-                    let defaults: ObjcId = msg_send![class!(NSUserDefaults), standardUserDefaults];
-                    let action: ObjcId = msg_send![defaults, stringForKey: str_to_nsstring("AppleActionOnDoubleClick")];
-                    let action = if action == nil { String::new() } else { nsstring_to_string(action) };
-                    // Fill is the Window menu's action; AppKit exposes no public equivalent.
-                    let can_fill: bool = msg_send![self.window, respondsToSelector: sel!(_zoomFill:)];
-                    match action.as_str() {
-                        "Minimize" => {
-                            let () = msg_send![self.window, performMiniaturize: nil];
+                    if !fullscreen {
+                        let defaults: ObjcId = msg_send![class!(NSUserDefaults), standardUserDefaults];
+                        let action: ObjcId = msg_send![defaults, stringForKey: str_to_nsstring("AppleActionOnDoubleClick")];
+                        let action = if action == nil { String::new() } else { nsstring_to_string(action) };
+                        // Fill is the Window menu's action; AppKit exposes no public equivalent.
+                        let can_fill: bool = msg_send![self.window, respondsToSelector: sel!(_zoomFill:)];
+                        match action.as_str() {
+                            "Minimize" => {
+                                let () = msg_send![self.window, performMiniaturize: nil];
+                            }
+                            "None" => {}
+                            "Fill" if can_fill => {
+                                let () = msg_send![self.window, _zoomFill: nil];
+                            }
+                            _ => {
+                                let () = msg_send![self.window, performZoom: nil];
+                            }
                         }
-                        "None" => {}
-                        "Fill" if can_fill => {
-                            let () = msg_send![self.window, _zoomFill: nil];
-                        }
-                        _ => {
-                            let () = msg_send![self.window, performZoom: nil];
-                        }
+                        self.send_geom();
                     }
-                    self.send_geom();
                 } else {
                     let pressed: u64 = msg_send![class!(NSEvent), pressedMouseButtons];
                     if pressed & 1 != 0 {
@@ -813,6 +945,7 @@ impl Win {
                 (app::nsimage_from_rgba(i.w, i.h, &i.rgba, size), size)
             });
             let mut dragging_items = Vec::with_capacity(items.len());
+            super::drag_out::drag_started();
             for (index, (kind, s)) in items.iter().enumerate() {
                 let (writer, icon_path) = if *kind == input::drag_item::PROMISE {
                     (super::drag_out::promise_writer(s), crate::drag_promise::decode(s).0)
@@ -905,7 +1038,7 @@ impl Win {
         if replace {
             self.push(|q| q.ime(self.id.get(), input::ime::COMMIT, 0, 1, text.as_bytes()));
         } else {
-            self.push(|q| q.text(self.id.get(), input::text::TYPED, text.as_bytes()));
+            self.push(|q| q.text(self.id.get(), input::text::TYPED, text.as_bytes(), 0));
         }
     }
 
@@ -920,7 +1053,7 @@ impl Win {
     }
 
     pub fn paste(&self, text: &str) {
-        self.push(|q| q.text(self.id.get(), input::text::PASTE, text.as_bytes()));
+        self.push(|q| q.text(self.id.get(), input::text::PASTE, text.as_bytes(), 0));
     }
 
     pub fn key(&self, key: u32, repeat: bool, mods: u32, down: bool) {
@@ -980,7 +1113,7 @@ impl Win {
                 }
                 // the app-drawn caption's close: asked as the traffic light's close is
                 window_state::CLOSE => {
-                    self.close_requested();
+                    self.ask_close("the app's RequestCloseWindow");
                     return;
                 }
                 window_state::SHOW => {
@@ -989,7 +1122,9 @@ impl Win {
                     }
                     // shown again (a tray app's panel): in front and, when this process may
                     // take the focus, the key window
-                    if focus_allowed() {
+                    if self.notice {
+                        let () = msg_send![self.window, orderFrontRegardless];
+                    } else if focus_allowed() {
                         let () = msg_send![self.window, makeKeyAndOrderFront: nil];
                     } else {
                         let () = msg_send![self.window, orderFront: nil];
@@ -1260,6 +1395,16 @@ fn event_is_press_motion(event: ObjcId) -> bool {
 fn windows_hidden() -> bool {
     static HIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HIDDEN.get_or_init(|| std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some())
+}
+
+/// The first window of a launch the person asked to see was raised ([`super::app::shown_for_person`]).
+static RAISED_FOR_SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once, for the first window a launch the person asked to see shows: it comes in front
+/// without the keyboard. (A tray app's panel opens key as a click opens it: it is a non-activating
+/// panel the person dismisses with Escape or a click elsewhere.)
+pub(super) fn first_shown_raise() -> bool {
+    super::app::shown_for_person() && !RAISED_FOR_SHOW.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether this process may activate itself or make a window key. An agent-driven or test

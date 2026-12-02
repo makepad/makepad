@@ -6,7 +6,7 @@
 //! the kind says which lane the field uses and how many words, and the table macros generate the
 //! constructor, the decoder and the writer method from that one line.
 
-use crate::types::{Attr, Id, Range, Slice, StrId};
+use crate::types::{Attr, BufferParts, Id, PartsTable, Range, Slice, StrId};
 
 /// Words in `Cmd::a`.
 pub const CMD_WORDS: usize = 8;
@@ -115,6 +115,10 @@ impl<'a> Reader<'a> {
 /// the event queue).
 pub trait ArenaSink {
     fn put_bytes(&mut self, bytes: &[u8]) -> Range;
+    /// Copies `bytes` into memory the sink owns and that does not move until the batch has been
+    /// submitted, for the [`k::slice`] kinds (uploads). Only the command writer has such memory:
+    /// the event table asserts it has no upload field.
+    fn keep_bytes(&mut self, bytes: &[u8]) -> Slice;
 }
 
 /// One field kind of a table.
@@ -129,6 +133,8 @@ pub trait Field {
     const UW: usize;
     /// f64 used.
     const FW: usize;
+    /// The writer copies the field's bytes into its upload memory (the [`k::slice`] kinds).
+    const UPLOAD: bool = false;
     fn pack(v: Self::T, p: &mut Packer);
     fn lower<'a, S: ArenaSink>(s: &mut S, v: Self::In<'a>) -> Self::T;
     fn read<'a>(r: &mut Reader<'a>) -> Self::Out<'a>;
@@ -150,6 +156,9 @@ pub mod k {
     pub struct slice;
     /// A borrowed run whose length fits 32 bits (3 words).
     pub struct slice32;
+    /// Writes at several offsets of one buffer: a table of (offset, address, length) records in
+    /// the arena (`Cmd::data`), each over bytes the writer copied as for [`slice`].
+    pub struct parts;
     /// Header flags (`Cmd::flags`).
     pub struct flags;
     /// An id in the words (2).
@@ -270,23 +279,25 @@ impl Field for k::rng {
     }
 }
 
-/// A borrowed run of memory in the words (ptr, len): the writer points at the caller's bytes
-/// instead of copying them (texture and buffer uploads). It decodes to the raw [`Slice`]: the
-/// consumer reads it with `Slice::as_bytes` inside the `hal_submit` call, never later.
+/// An upload's bytes in the words (ptr, len): the writer copies the caller's bytes into its own
+/// upload memory at the call ([`ArenaSink::keep_bytes`]), so the caller's may change or go away
+/// before the submit. It decodes to the raw [`Slice`] over that copy: the consumer reads it with
+/// `Slice::as_bytes` inside the `hal_submit` call, never later.
 impl Field for k::slice {
     type T = Slice;
     type In<'a> = &'a [u8];
     type Out<'a> = Slice;
     const UW: usize = 4;
     const FW: usize = 0;
+    const UPLOAD: bool = true;
     #[inline]
     fn pack(v: Slice, p: &mut Packer) {
         p.put_u64(v.ptr as usize as u64);
         p.put_u64(v.len as u64);
     }
     #[inline]
-    fn lower<'a, S: ArenaSink>(_s: &mut S, v: &'a [u8]) -> Slice {
-        Slice::from_bytes(v)
+    fn lower<'a, S: ArenaSink>(s: &mut S, v: &'a [u8]) -> Slice {
+        s.keep_bytes(v)
     }
     #[inline]
     fn read<'a>(r: &mut Reader<'a>) -> Slice {
@@ -294,10 +305,45 @@ impl Field for k::slice {
         Slice { ptr, len: r.get_u64() as usize }
     }
     fn expect<'a>(v: Self::In<'a>) -> Self::Out<'a> {
-        Slice::from_bytes(v)
+        Slice { ptr: v.as_ptr(), len: v.len() }
     }
     fn sample(_n: u32) -> &'static [u8] {
         b"sample slice"
+    }
+}
+
+/// Each part's bytes go into the writer's upload memory as [`k::slice`]'s do, and its record into
+/// the arena; the command names the table ([`PartsTable`], which only a writer makes). It decodes
+/// to [`BufferParts`] over the records.
+impl Field for k::parts {
+    type T = PartsTable;
+    type In<'a> = &'a [(u64, &'a [u8])];
+    type Out<'a> = BufferParts<'a>;
+    const UW: usize = 0;
+    const FW: usize = 0;
+    const UPLOAD: bool = true;
+    #[inline]
+    fn pack(v: PartsTable, p: &mut Packer) {
+        p.data = v.0;
+    }
+    fn lower<'a, S: ArenaSink>(s: &mut S, parts: &'a [(u64, &'a [u8])]) -> PartsTable {
+        let mut records = Vec::with_capacity(parts.len() * BufferParts::RECORD);
+        for (off, bytes) in parts {
+            let kept = s.keep_bytes(bytes);
+            BufferParts::put_record(&mut records, *off, kept.ptr, kept.len);
+        }
+        PartsTable(s.put_bytes(&records))
+    }
+    #[inline]
+    fn read<'a>(r: &mut Reader<'a>) -> BufferParts<'a> {
+        BufferParts::records(r.bytes(r.data))
+    }
+    fn expect<'a>(v: Self::In<'a>) -> Self::Out<'a> {
+        BufferParts::list(v)
+    }
+    fn sample(_n: u32) -> &'static [(u64, &'static [u8])] {
+        const PARTS: &[(u64, &[u8])] = &[(0, b"first part"), (64, b"second")];
+        PARTS
     }
 }
 
@@ -309,14 +355,15 @@ impl Field for k::slice32 {
     type Out<'a> = Slice;
     const UW: usize = 3;
     const FW: usize = 0;
+    const UPLOAD: bool = true;
     #[inline]
     fn pack(v: Slice, p: &mut Packer) {
         p.put_u64(v.ptr as usize as u64);
         p.put_u32(v.len.min(u32::MAX as usize) as u32);
     }
     #[inline]
-    fn lower<'a, S: ArenaSink>(_s: &mut S, v: &'a [u8]) -> Slice {
-        Slice::from_bytes(v)
+    fn lower<'a, S: ArenaSink>(s: &mut S, v: &'a [u8]) -> Slice {
+        s.keep_bytes(&v[..v.len().min(u32::MAX as usize)])
     }
     #[inline]
     fn read<'a>(r: &mut Reader<'a>) -> Slice {
@@ -324,7 +371,7 @@ impl Field for k::slice32 {
         Slice { ptr, len: r.get_u32() as usize }
     }
     fn expect<'a>(v: Self::In<'a>) -> Self::Out<'a> {
-        Slice::from_bytes(v)
+        Slice { ptr: v.as_ptr(), len: v.len() }
     }
     fn sample(_n: u32) -> &'static [u8] {
         b"sample slice"

@@ -290,6 +290,9 @@ pub enum FileDialogAction {
     /// The user chose these files. One path unless the dialog asked for
     /// [`FileDialog::multiple`]; never empty.
     FileSelected { id: LiveId, paths: Vec<PathBuf> },
+    /// The files opened by a locked app's picker. A save dialog returns one
+    /// file open for writing. A folder dialog returns an open directory descriptor.
+    FileOpened { id: LiveId, files: Vec<crate::confine::BrokeredFile> },
     /// The selected files, loaded away from the UI thread. This is the only
     /// successful file-open result on web.
     FileLoaded { id: LiveId, files: Vec<VirtualFile> },
@@ -321,6 +324,7 @@ impl FileDialogAction {
     pub fn id(&self) -> LiveId {
         match self {
             FileDialogAction::FileSelected { id, .. }
+            | FileDialogAction::FileOpened { id, .. }
             | FileDialogAction::FileLoaded { id, .. }
             | FileDialogAction::FileCancelled { id }
             | FileDialogAction::SaveFileSelected { id, .. }
@@ -364,6 +368,9 @@ impl FileDialogState {
     }
 
     pub fn begin(&mut self, dialog: &FileDialog) {
+        // Only a path-returning picker needs a pending byte-load policy.
+        // Locked open, save, and folder dialogs all deliver descriptors.
+        if crate::confine::state().is_locked() { return; }
         self.pending.push(PendingFileDialog {
             id: dialog.id,
             want_bytes: dialog.want_bytes,

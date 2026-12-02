@@ -9,12 +9,31 @@ pub type Trees = Vec<(u64, Tree)>;
 pub type Snapshots = Mutex<HashMap<String, Trees>>;
 
 pub trait Backend {
-    fn activate(&self);
+    /// A command holds its snapshot consumer while it runs. The first hold that turns
+    /// the builder on waits for every session's built frame, bounded by the command timeout.
+    fn activate(&self, timeout: Duration);
+    fn deactivate(&self);
     fn trees(&self) -> Trees;
     fn wait_change(&self, versions: &[(u64, u64)], timeout: Duration);
-    fn action(&self, window: u64, request: ActionRequest, timeout: Duration) -> Result<ActionResult, String>;
+    /// Requests one lookup frame in every session/window covered by [`Backend::trees`],
+    /// returning a nonzero backend sequence, or zero if this backend has no lookup path.
+    /// Hosted children answer through their host's hub with `StudioToApp::A11yLookup`.
+    fn lookup(&self, _query: &str) -> u32 { 0 }
+    /// Waits on the consumer thread until every selected tree has answered `seq` (or a
+    /// newer lookup), or the timeout passes. A closed tree no longer needs an answer.
+    fn wait_lookup(&self, _seq: u32, _timeout: Duration) {}
+    /// Injects `request` and waits up to `timeout` for its result. One the app has not taken by
+    /// then fails with `action N timed out`, and stays pending: [`Backend::wait_action`] waits on.
+    fn action(&self, window: u64, request: ActionRequest, flags: u32, timeout: Duration) -> Result<ActionResult, String>;
+    /// Waits up to `timeout` for action `req`, left pending by a timed-out [`Backend::action`]:
+    /// its result, or None while the app still has not taken it; an error for no such action.
+    fn wait_action(&self, req: u64, timeout: Duration) -> Result<Option<ActionResult>, String>;
     fn present(&self, window: u64, timeout: Duration) -> Result<(), String>;
+    /// Text input into the window's focus, posted: it reaches the app in order with what is
+    /// asked after it (a `present` waits for its frame), and nothing waits for the app here.
     fn type_text(&self, window: u64, text: &str) -> Result<(), String>;
+    /// Returns the window's refusal sequence and the reason for its most recent refusal.
+    fn refusals(&self, _window: u64) -> (u64, String) { (0, String::new()) }
     fn user_seq(&self, window: u64) -> Result<u64, String>;
     /// Feeds a pointer event into the window's input queue, where the OS's arrive (`mods` marks
     /// it injected, so it is not taken for the person).
@@ -24,6 +43,35 @@ pub trait Backend {
     /// The OS adapter's self-check of `window` ([`super::OsSelfCheck`]): the process's own
     /// windows only (the HAL's adapter walks them in place).
     fn os_selfcheck(&self, window: u64, act: bool) -> Result<String, String>;
+}
+
+struct CommandHold<'a> {
+    backend: &'a dyn Backend,
+    held: bool,
+}
+impl<'a> CommandHold<'a> {
+    fn new(backend: &'a dyn Backend, timeout: Duration) -> Self {
+        let mut hold = Self { backend, held: false };
+        hold.activate(timeout);
+        hold
+    }
+    fn activate(&mut self, timeout: Duration) {
+        if !self.held {
+            self.backend.activate(timeout);
+            self.held = true;
+        }
+    }
+    fn deactivate(&mut self) {
+        if self.held {
+            self.held = false;
+            self.backend.deactivate();
+        }
+    }
+}
+impl Drop for CommandHold<'_> {
+    fn drop(&mut self) {
+        self.deactivate();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,7 +98,7 @@ fn selected(req: &Req, trees: Trees) -> Result<Trees, String> {
     Ok(trees)
 }
 
-fn query(req: &Req, verb: &str) -> Result<Query, String> {
+fn query(req: &Req, verb: &str) -> Result<(Query, String), String> {
     let mut terms = req.get("q").unwrap_or("").to_string();
     if let Some(id) = req.get("node").filter(|_| !verb.is_empty()) {
         NodeId::parse_short(id).ok_or("invalid node id")?;
@@ -68,21 +116,20 @@ fn query(req: &Req, verb: &str) -> Result<Query, String> {
             terms.push_str(&makepad_a11y::query::quote(word));
         }
     }
-    Query::parse(&terms)
+    Ok((Query::parse(&terms)?, terms))
 }
 
 pub fn find(trees: &Trees, q: &Query) -> Vec<(u64, Node)> {
-    let mut all = q.clone();
-    all.nth = None;
-    let rows: Vec<_> = trees.iter().flat_map(|(k, t)| all.find(t).into_iter().map(|n| (*k, n.clone()))).collect();
-    match q.nth {
-        Some(n) => rows.into_iter().nth(n).into_iter().collect(),
-        None => rows,
-    }
+    q.find_in(trees.iter().map(|(k, t)| (*k, t))).into_iter().map(|(k, n)| (k, n.clone())).collect()
 }
+
+/// The app builds its tree on request. Its first tree may take longer than `timeout_ms`,
+/// so a caller can retry a query or action that received this answer.
+pub const NO_TREE_YET: &str = "no tree yet (none built within timeout_ms; nothing was done)";
 
 pub fn resolve(trees: &Trees, q: &Query) -> Result<(u64, Node), String> {
     let rows = find(trees, q);
+    if rows.is_empty() && trees.iter().all(|(_, t)| t.nodes.is_empty()) { return Err(NO_TREE_YET.into()); }
     if rows.is_empty() { return Err("no such node (ui find lists matches)".into()); }
     if rows.len() != 1 { return Err(format!("ambiguous: {} nodes match; use nth=, node= or w=", rows.len())); }
     let (key, node) = rows.into_iter().next().unwrap();
@@ -148,7 +195,8 @@ fn paced_drag(req: &Req, backend: &dyn Backend, key: u64, node: &Node) -> Result
     if !(ms >= 1.0 && hz >= 1.0 && hz <= 8000.0) { return Err("drag wants ms>=1 and hz in 1..=8000".into()); }
     let legs = number(req, "legs", 1u32)?.max(1);
     let button = 1u32 << number(req, "b", 0u32)?.min(31);
-    let mods = crate::automation::modifiers(&[req.get("mods").unwrap_or("").to_string()])? | input::MOD_INJECTED;
+    // positions come from the node's bounds: the app's layout points
+    let mods = crate::automation::modifiers(&[req.get("mods").unwrap_or("").to_string()])? | input::MOD_INJECTED | input::MOD_LAYOUT_POINTS;
     let b = node.bounds;
     let x0 = b.x as f64 + number(req, "x", b.w as f64 * 0.5)?;
     let y0 = b.y as f64 + number(req, "y", b.h as f64 * 0.5)?;
@@ -196,24 +244,37 @@ fn paced_drag(req: &Req, backend: &dyn Backend, key: u64, node: &Node) -> Result
 /// Shared command interpreter. All waits and action acknowledgements happen on its caller's
 /// consumer thread, never in a widget draw or event handler.
 pub fn dispatch(req: &Req, out: &mut Out, backend: &dyn Backend, snapshots: &Snapshots) {
-    backend.activate();
-    out.limit = usize::MAX;
+    let verb = req.pos.first().map_or("", String::as_str);
+    let Some(params) = makepad_remote::params::ui(verb) else {
+        return out.err("ui: find, act, type, wait, done, present, snap, diff, speak, lint, oscheck (help lists arguments)");
+    };
+    if let Err(e) = req.validate_params(params) { return out.err(&e); }
     if let Err(e) = run(req, out, backend, snapshots) { out.err(&e); }
 }
 fn run(req: &Req, out: &mut Out, backend: &dyn Backend, snapshots: &Snapshots) -> Result<(), String> {
     let verb = req.pos.first().map_or("", String::as_str);
     let json = req.get("json") == Some("1");
     let timeout = Duration::from_millis(number(req, "timeout_ms", 5000u64)?);
-    let q = query(req, verb)?;
+    let mut hold = CommandHold::new(backend, timeout);
+    let (q, terms) = query(req, verb)?;
     let start = Instant::now();
     let mut trees = selected(req, backend.trees())?;
-    while trees.iter().all(|(_, t)| t.nodes.is_empty()) && start.elapsed() < timeout && !out.cancelled() {
-        backend.activate();
+    // (a window's present needs no tree: its window may be gone)
+    let by_window = verb == "present" && q.is_empty();
+    while !by_window && trees.iter().all(|(_, t)| t.nodes.is_empty()) && start.elapsed() < timeout && !out.cancelled() {
         backend.wait_change(&versions(&backend.trees()), timeout.saturating_sub(start.elapsed()).min(Duration::from_millis(100)));
+        trees = selected(req, backend.trees())?;
+    }
+    if q.is_lookup() {
+        let seq = backend.lookup(&terms);
+        if seq != 0 { backend.wait_lookup(seq, timeout.saturating_sub(start.elapsed())); }
         trees = selected(req, backend.trees())?;
     }
     match verb {
         "" | "find" => {
+            if (verb == "find" || json) && trees.iter().all(|(_, tree)| tree.nodes.is_empty()) {
+                return Err(NO_TREE_YET.into());
+            }
             let rows = find(&trees, &q);
             if json {
                 let rows = if verb.is_empty() {
@@ -249,14 +310,36 @@ fn run(req: &Req, out: &mut Out, backend: &dyn Backend, snapshots: &Snapshots) -
             let (key,node) = resolve(&trees, &q)?;
             let seq = backend.user_seq(key)?;
             if req.get("if_user_seq").is_some() && number(req, "if_user_seq", seq)? != seq { return Err("user_intervened: read activity and retry after inspecting the result".into()); }
+            let before = backend.refusals(key).0;
+            let check_refusal = || {
+                let (after, reason) = backend.refusals(key);
+                if after != 0 && after != before { Err(reason) } else { Ok(()) }
+            };
             let invoke = |action, arg| -> Result<ActionResult, String> {
                 if backend.user_seq(key)? != seq { return Err("user_intervened: sequence invalidated".into()); }
-                let result = backend.action(key, ActionRequest { req: 0, node: node.id, action, arg }, timeout)?;
+                let result = backend.action(key, ActionRequest { req: 0, node: node.id, action, arg }, input::MOD_INJECTED, timeout);
+                check_refusal()?;
+                let result = result?;
                 if !matches!(result, ActionResult::Handled | ActionResult::Fallback) { return Err(format!("#{}: {}", node.id.short(), result.short())); }
                 Ok(result)
             };
-            if verb == "act" && req.pos.get(1).map(String::as_str).or(req.get("action")) == Some("drag") {
-                let measured = paced_drag(req, backend, key, &node)?;
+            // text input into the window's focus, for a node without replace_text (the code editor)
+            let typed = |text: &str| -> Result<ActionResult, String> {
+                if backend.user_seq(key)? != seq { return Err("user_intervened: sequence invalidated".into()); }
+                backend.type_text(key, text)?;
+                Ok(ActionResult::Fallback)
+            };
+            let action_name = req.pos.get(1).map(String::as_str).or(req.get("action"));
+            if verb == "act" && action_name == Some("drag") {
+                hold.deactivate();
+                let measured = paced_drag(req, backend, key, &node);
+                hold.activate(timeout);
+                check_refusal()?;
+                let measured = measured?;
+                // Drain the last queued pointer event even if another consumer kept the tree active.
+                let presented = backend.present(key, timeout);
+                check_refusal()?;
+                if presented.is_err() && backend.trees().iter().any(|(k, _)| *k == key) { presented?; }
                 // the person's input during it invalidates the numbers, the way it does a sequence's
                 if backend.user_seq(key)? != seq { return Err(format!("user_intervened: the drag ran, its numbers are not evidence: {{{measured}}}")); }
                 let rows = find(&selected(req, backend.trees())?, &Query::parse(&format!("id={}", node.id.short()))?).into_iter().filter(|(k,_)| *k == key).collect::<Vec<_>>();
@@ -269,21 +352,32 @@ fn run(req: &Req, out: &mut Out, backend: &dyn Backend, snapshots: &Snapshots) -
                 invoke(Actions::FOCUS, ActionArg::None)?;
                 // Focus may move the caret; read its next semantic update before replacing.
                 backend.present(key, timeout)?;
+                if q.is_lookup() {
+                    let seq = backend.lookup(&format!("id={}", node.id.short()));
+                    if seq != 0 { backend.wait_lookup(seq, timeout); }
+                }
                 let fresh = selected(req, backend.trees())?;
                 let (_, current) = resolve(&fresh, &Query::parse(&format!("id={}", node.id.short()))?)?;
                 if current.actions.contains(Actions::REPLACE_TEXT) {
                     invoke(Actions::REPLACE_TEXT, argument(req, Actions::REPLACE_TEXT, &current)?)?
                 } else {
-                    if backend.user_seq(key)? != seq { return Err("user_intervened: sequence invalidated".into()); }
-                    backend.type_text(key, text)?;
-                    ActionResult::Fallback
+                    typed(text)?
                 }
             } else {
-                let name = req.pos.get(1).map(String::as_str).or(req.get("action")).ok_or("ui act needs an action (press, focus, toggle, set_value, ...)")?;
-                let action = Actions::from_short(name).ok_or_else(|| format!("unknown action `{name}`"))?;
-                invoke(action, argument(req, action, &node)?)?
+                let name = action_name.ok_or("ui act needs an action (press, focus, toggle, set_value, type, ...)")?;
+                // `type`: `ui type`'s last step alone, into the focus an earlier `ui act ... focus` gave the node
+                if name == "type" {
+                    typed(req.get("t").ok_or("ui act type needs t=TEXT")?)?
+                } else {
+                    let action = Actions::from_short(name).ok_or_else(|| format!("unknown action `{name}`"))?;
+                    invoke(action, argument(req, action, &node)?)?
+                }
             };
-            if req.get("wait") == Some("1") || verb == "type" { backend.present(key, timeout)?; }
+            if req.get("wait") == Some("1") || verb == "type" || action_name == Some("type") {
+                let presented = backend.present(key, timeout);
+                check_refusal()?;
+                presented?;
+            }
             if backend.user_seq(key)? != seq { return Err("user_intervened: inspect before retrying an applied action".into()); }
             let after = selected(req, backend.trees())?;
             let rows = find(&after, &Query::parse(&format!("id={}", node.id.short()))?).into_iter().filter(|(k,_)| *k == key).collect::<Vec<_>>();
@@ -309,14 +403,48 @@ fn run(req: &Req, out: &mut Out, backend: &dyn Backend, snapshots: &Snapshots) -
                 if out.cancelled() { break; }
                 let left = timeout.saturating_sub(start.elapsed());
                 if left.is_zero() { return Err(format!("ui wait timed out after {} ms ({} matches)", start.elapsed().as_millis(), rows.len())); }
-                // An outstanding wait is still a live remote consumer.
-                backend.activate();
-                // Use all versions, including windows excluded by w=, to avoid a missed wake.
-                let all = backend.trees();
-                let current = selected(req, all.clone())?;
-                if versions(&trees) != versions(&current) { trees = current; continue; }
-                backend.wait_change(&versions(&all), left.min(Duration::from_millis(100)));
+                if q.is_lookup() {
+                    // Ask again once a frame changed a tree, or after the ordinary wait's 100 ms,
+                    // so an idle app is not redrawn back to back for the whole wait.
+                    backend.wait_change(&versions(&backend.trees()), left.min(Duration::from_millis(100)));
+                    let seq = backend.lookup(&terms);
+                    if seq != 0 { backend.wait_lookup(seq, timeout.saturating_sub(start.elapsed())); }
+                } else {
+                    // Use all versions, including windows excluded by w=, to avoid a missed wake.
+                    let all = backend.trees();
+                    let current = selected(req, all.clone())?;
+                    if versions(&trees) != versions(&current) { trees = current; continue; }
+                    backend.wait_change(&versions(&all), left.min(Duration::from_millis(100)));
+                }
                 trees = selected(req, backend.trees())?;
+            }
+        }
+        // An action an `act` left waiting (its answer named `action N timed out`): its result once
+        // the app has taken it, or that answer again. The caller waits with looks of its own, and
+        // decides from the app's progress whether to wait on (makepad_test's waits).
+        "done" => {
+            let id = number::<u64>(req, "req", 0)?;
+            if id == 0 { return Err("ui done needs req=N, the number an `act` that timed out named".into()); }
+            let Some(result) = backend.wait_action(id, timeout)? else { return Err(format!("action {id} timed out; inspect before retrying")) };
+            if !matches!(result, ActionResult::Handled | ActionResult::Fallback) { return Err(format!("action {id}: {}", result.short())); }
+            if json { out.line(&format!("{{\"result\":{}}}", json_str(result.short()))); } else { out.line(result.short()); }
+        }
+        // The next present of the window a node is in: what `act wait=1` waits for, alone.
+        "present" => {
+            // A window alone (w=): what an act waits for after it, its node possibly gone (a press
+            // that closes its own button's dialog); a window gone has no present to wait for.
+            let key = if by_window {
+                if req.get("w").is_none() { return Err("ui present needs node=ID, q=QUERY or w=WINDOW".into()); }
+                trees.first().map(|(key, _)| *key)
+            } else {
+                Some(resolve(&trees, &q)?.0)
+            };
+            match key {
+                Some(key) => {
+                    backend.present(key, timeout)?;
+                    if json { out.line("{\"presented\":true}"); } else { out.line("presented"); }
+                }
+                None => if json { out.line("{\"presented\":false,\"gone\":true}"); } else { out.line("window gone: no present to wait for"); },
             }
         }
         "snap" => {
@@ -357,7 +485,140 @@ fn run(req: &Req, out: &mut Out, backend: &dyn Backend, snapshots: &Snapshots) -
             let text = backend.os_selfcheck(key, req.get("act") == Some("1"))?;
             text_result(out, json, "oscheck", &text);
         }
-        _ => return Err("ui: find, act, type, wait, snap, diff, speak, lint, oscheck (help lists arguments)".into()),
+        _ => return Err("ui: find, act, type, wait, done, present, snap, diff, speak, lint, oscheck (help lists arguments)".into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeBackend<'a> {
+        trees: Trees,
+        action: &'a dyn Fn(u64, ActionRequest, u32) -> ActionResult,
+    }
+
+    impl Backend for FakeBackend<'_> {
+        fn activate(&self, _: Duration) {}
+        fn deactivate(&self) {}
+        fn trees(&self) -> Trees { self.trees.clone() }
+        fn wait_change(&self, _: &[(u64, u64)], _: Duration) { unreachable!() }
+        fn action(&self, key: u64, request: ActionRequest, flags: u32, _: Duration) -> Result<ActionResult, String> { Ok((self.action)(key, request, flags)) }
+        fn wait_action(&self, _: u64, _: Duration) -> Result<Option<ActionResult>, String> { unreachable!() }
+        fn present(&self, _: u64, _: Duration) -> Result<(), String> { unreachable!() }
+        fn type_text(&self, _: u64, _: &str) -> Result<(), String> { unreachable!() }
+        fn refusals(&self, key: u64) -> (u64, String) { Native.refusals(key) }
+        fn user_seq(&self, _: u64) -> Result<u64, String> { Ok(0) }
+        fn pointer(&self, _: u64, _: PointerEvent, _: f64, _: f64, _: u32, _: u32) -> Result<(), String> { unreachable!() }
+        fn frames(&self, _: u64) -> u64 { unreachable!() }
+        fn os_selfcheck(&self, _: u64, _: bool) -> Result<String, String> { unreachable!() }
+    }
+
+    #[test]
+    fn find_before_the_first_tree_is_not_yet() {
+        let snapshots = Snapshots::default();
+        let ask = |backend: &dyn Backend, line: &str| -> Result<String, String> {
+            let mut bytes = Vec::new();
+            run(&Req::parse(line), &mut Out::new(&mut bytes), backend, &snapshots)?;
+            Ok(String::from_utf8(bytes).unwrap())
+        };
+        let native = &super::super::Native;
+        for line in [
+            "ui find w=4294967295 timeout_ms=0",
+            "ui find w=4294967295 timeout_ms=0 json=1",
+            "ui w=4294967295 timeout_ms=0 json=1",
+        ] {
+            assert_eq!(ask(native, line).unwrap_err(), NO_TREE_YET, "{line}");
+        }
+        let dump = ask(native, "ui w=4294967295 timeout_ms=0").unwrap();
+        assert_eq!(dump.trim(), "empty tree (nothing drawn yet)");
+
+        let mut tree = Tree::new();
+        let node = Node { id: NodeId(1), name: "Save".into(), ..Default::default() };
+        tree.apply(TreeUpdate { full: true, root: node.id, nodes: vec![node], ..Default::default() });
+        let backend = FakeBackend { trees: vec![(0, tree)], action: &|_, _, _| unreachable!() };
+        let found = ask(&backend, "ui find name=Save timeout_ms=0").unwrap();
+        assert!(found.contains("Save") && found.contains("-- 1 matches"), "{found}");
+        let missing = ask(&backend, "ui find name=Open timeout_ms=0").unwrap();
+        assert_eq!(missing.trim(), "-- 0 matches");
+    }
+
+    #[test]
+    fn act_reports_the_refusal_before_its_done() {
+        use crate::{backend_id, window_kind, CmdWriter, Id, OpenReq};
+        use std::cell::Cell;
+
+        let hal = Hal::new();
+        let sid = hal.open(&OpenReq { backend: backend_id::HEADLESS, ..Default::default() }).session;
+        let window = Id::new(1, 1);
+        let key = window_key(sid, window.index);
+        let mut writer = CmdWriter::new(sid);
+        writer.window_create(window, window_kind::NORMAL, Id::NONE, [0., 0., 100., 100.], false);
+        hal.submit(&writer.buf());
+        let node = Node { id: NodeId(1), actions: Actions::PRESS, ..Default::default() };
+        let mut tree = Tree::new();
+        tree.apply(TreeUpdate { full: true, root: node.id, nodes: vec![node], ..Default::default() });
+        let refuse = Cell::new(true);
+        let reason = "the app refused the press";
+        let action = |target, request, flags| {
+            assert_eq!(target, key);
+            let req = inject_action_in(&hal, key, request, flags);
+            let mut writer = CmdWriter::new(sid);
+            if refuse.get() { writer.input_refused(window, reason.as_bytes()); }
+            writer.a11y_action_done(req, ActionResult::Handled as u32);
+            hal.submit(&writer.buf());
+            ActionResult::from_u8(wait_done(req, Duration::ZERO).unwrap())
+        };
+        let backend = FakeBackend { trees: vec![(key, tree)], action: &action };
+        let press = || {
+            let mut bytes = Vec::new();
+            run(&Req::parse("ui act node=1 press"), &mut Out::new(&mut bytes), &backend, &Snapshots::default())?;
+            Ok(String::from_utf8(bytes).unwrap())
+        };
+        let denied = press();
+        refuse.set(false);
+        let allowed = press();
+        hal.close(sid);
+        assert_eq!(denied, Err(reason.to_string()), "the refusal precedes the completion");
+        assert!(allowed.unwrap().contains("handled"), "a later press can succeed");
+    }
+
+    #[test]
+    fn ui_rejects_unknown_parameters() {
+        let snapshots = Snapshots::default();
+        let run = |line: &str| {
+            let mut bytes = Vec::new();
+            dispatch(&Req::parse(line), &mut Out::new(&mut bytes), &super::super::Native, &snapshots);
+            String::from_utf8(bytes).unwrap()
+        };
+        let error = run("ui wait timeout=1");
+        assert!(error.contains("unknown parameter \\\"timeout\\\""), "{error}");
+        assert!(error.contains("timeout_ms"), "{error}");
+        // No tree or window is needed: a zero-count condition is already satisfied.
+        let ok = run("ui wait w=4294967295 count=0 timeout_ms=0 json=1");
+        assert!(!ok.contains("\"err\""), "{ok}");
+        assert!(ok.contains("\"count\":0"), "{ok}");
+        let timed_out = run("ui wait w=4294967295 count=1 timeout_ms=0");
+        assert!(timed_out.contains("ui wait timed out"), "{timed_out}");
+        // An act over windows with no tree yet says so, not that the node is missing: the
+        // tree may still come, and nothing was done, so the act may be sent again.
+        let early = run("ui act press q=path=button w=4294967295 timeout_ms=0");
+        assert!(early.contains(NO_TREE_YET) && !early.contains("no such node"), "{early}");
+        // An act's present by its window: a window gone (its button closed it) has none to wait
+        // for, at once; without a node or a window there is nothing to present.
+        let gone = run("ui present w=4294967295 json=1");
+        assert!(gone.contains("\"gone\":true") && !gone.contains("\"err\""), "{gone}");
+        let error = run("ui present json=1");
+        assert!(error.contains("needs node=ID, q=QUERY or w=WINDOW"), "{error}");
+        // A key valid for one verb must not leak into the others.
+        for line in ["ui find depth=1", "ui snap q=button", "ui lint node=1", "ui wait wait=1"] {
+            let error = run(line);
+            assert!(error.contains("unknown parameter"), "{line}: {error}");
+        }
+        // JSON requests use the identical validation, including query shorthand omitted by
+        // the old all-verbs schema.
+        let ok = run(r#"{"cmd":"ui wait","w":"4294967295","count":0,"timeout_ms":0,"states":"hidden","name~":"missing","actions":"press"}"#);
+        assert!(!ok.contains("\"err\""), "{ok}");
+    }
 }

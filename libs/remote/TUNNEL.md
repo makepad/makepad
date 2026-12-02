@@ -18,7 +18,13 @@ or GPU box. Clients: `makepad-remote <host> …`, `cargo makepad tunnel <host>:8
   changes, the client:
   - prints a loud warning;
   - appends it to `pins.log`;
-  - updates the record and continues.
+  - keeps the old record and refuses the connection, before sending
+    anything of its key.
+
+  To trust a new certificate, check its fingerprint on the box, then run
+  `makepad-remote pin <host> <hex>` (or delete the host's line in `pins`).
+  A `pins` file that cannot be read or saved, or has a line that is not
+  `<host> <64-hex>`, blank or a `#` comment, refuses every connection.
 - **Client authentication.** One random 32-byte key per box. Inside TLS the
   client proves it holds the key with HMAC-SHA256 over a fresh server nonce
   and the fingerprint of the certificate it was actually shown. A captured
@@ -57,7 +63,7 @@ Client (this Mac), in `~/.makepad/tunnel/` (or `$MAKEPAD_TUNNEL_DIR`):
 - `psk`: `<host> <64-hex key>` lines, mode 600. Two lines for one host mean
   a rotation is in progress; they are tried in order.
 - `pins`: known hosts, `<host> <64-hex certificate sha256>`. Recorded on
-  first contact; `pins.log` lists changes.
+  first contact; `pins.log` lists refused changes.
 - `outbox/<host>.keys`: the server key file `keygen` writes for a new box.
   Delete it once installed.
 
@@ -90,9 +96,9 @@ that does not contain the key of the session sending it.
 2. Pull `<dir>.next/tls-fingerprint.txt`.
 3. Move `<dir>.next` into place.
 4. Run `admin tunnel-restart`.
-5. The client records the new fingerprint on its next connect and warns
-   once. `makepad-remote pin <host> <hex>` records it ahead of time
-   instead.
+5. Run `makepad-remote pin <host> <hex>` with the fingerprint from step 2.
+   Until then the client refuses the new certificate. Do this after step 4:
+   the restart is sent over a session that needs the old pin.
 
 ## Adding a box
 

@@ -4,11 +4,10 @@
 //! receives the complete GLSL ES 3.00 stages with their reflection (`makepad_hal::glsl`).
 
 use crate::{
-    draw_shader::{CxDrawShader, CxDrawShaderCode, CxDrawShaderMapping, DrawShaderId},
+    draw_shader::{CxDrawShader, CxDrawShaderCode, CxDrawShaderMapping, DrawShaderId, FnCachedShader},
     draw_vars::DrawVars,
-    geometry::Geometry,
     makepad_live_id::*,
-    makepad_script::{apply::Apply, shader_backend::ShaderBackend, value::ScriptValue, ScriptVm},
+    makepad_script::{apply::Apply, shader_backend::ShaderBackend, shader_compile::CompiledShader, value::{ScriptObject, ScriptValue}, ScriptVm},
     script::vm::ScriptVmCx,
 };
 
@@ -18,23 +17,63 @@ impl DrawVars {
         let Some(io_self) = value.as_object() else { return };
         // the cache is keyed by heap as well as object: a splash isolate has its own heap
         let heap_key = vm.heap_key();
-        if let Some(&shader_id) = vm.host.cx().draw_shaders.cache_object_id_to_shader.get(&(heap_key, io_self)) {
-            self.finalize_cached_shader(vm, shader_id);
+        if let Some(&(shader_id, geometry_id)) = vm.host.cx().draw_shaders.cache_object_id_to_shader.get(&(heap_key, io_self)) {
+            self.finalize_cached_shader(vm, shader_id, geometry_id);
             return;
         }
+        // the object's own geometry: a shader of the same functions or code may draw another
+        let geometry_id = DrawVars::object_geometry(vm, io_self);
         let fnhash = crate::makepad_script::shader_compile::shader_functions_hash(vm.heap(), vm.bx.code_ref(), io_self);
         let pipe = DrawVars::pipeline_state_hash(vm.heap(), io_self);
-        if let Some(&shader_id) = vm.host.cx().draw_shaders.cache_functions_to_shader.get(&fnhash) {
-            vm.host.cx_mut().draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), shader_id);
-            self.finalize_cached_shader(vm, shader_id);
+        if let Some(shader_id) = vm.host.cx().draw_shaders.fn_cached(vm.bx.code_ref(), fnhash) {
+            vm.host.cx_mut().draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), (shader_id, geometry_id));
+            self.finalize_cached_shader(vm, shader_id, geometry_id);
             return;
         }
 
+        let _phase = crate::thread::ui_phase(crate::thread::UiPhase::ShaderCompile);
+        // MAKEPAD_TRACE=shader: why the function cache missed (a design edit that changes no
+        // shader should miss none)
+        crate::trace!("shader", "compile {} ({}): {}",
+            vm.heap().object_type_name_in_chain(io_self).map(|id| format!("{}", id)).unwrap_or_else(|| format!("<script object {}>", io_self.index())),
+            fnhash,
+            if vm.host.cx().draw_shaders.cache_functions_to_shader.contains_key(&fnhash) { "its functions' reached bodies changed" } else { "functions not seen" });
+        let Some((output, code)) = Self::compile_hal_program(vm, io_self) else { return };
+        if let Some(shader_id) = vm.host.cx().draw_shaders.code_hit(&code, pipe, output.table_consts()) {
+            let entry = FnCachedShader { shader: shader_id, reached: Some(FnCachedShader::reached(vm, &output)) };
+            let cx = vm.host.cx_mut();
+            cx.draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), (shader_id, geometry_id));
+            cx.draw_shaders.cache_functions_to_shader.insert(fnhash, entry);
+            self.finalize_cached_shader(vm, shader_id, geometry_id);
+            return;
+        }
+
+        let reached = FnCachedShader::reached(vm, &output);
+        let Some(mut mapping) = Self::hal_shader_mapping(vm, io_self, code.clone(), output, None) else { return };
+        if !self.bind_dyn_instances(vm, io_self, &mapping) {
+            return;
+        }
+
+        let index = vm.host.cx().draw_shaders.shaders.len();
+        let shader_id = DrawShaderId { index };
+        let entry = FnCachedShader { shader: shader_id, reached: Some(reached) };
+        let cx = vm.host.cx_mut();
+        mapping.scope_uniforms_gen = cx.next_uniform_gen();
+        cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: None, mapping });
+        cx.draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), (shader_id, geometry_id));
+        cx.draw_shaders.cache_functions_to_shader.insert(fnhash, entry);
+        cx.draw_shaders.cache_code_to_shader.insert((code, pipe), shader_id);
+        // the frame builder creates the HAL pipeline at the next beat
+        cx.draw_shaders.compile_set.insert(index);
+        self.draw_shader_id = Some(shader_id);
+        self.geometry_id = geometry_id;
+    }
+
+    fn compile_hal_program(vm: &mut ScriptVm, io_self: ScriptObject) -> Option<(CompiledShader, CxDrawShaderCode)> {
         // not seen: compile. Uniform buffer indices start at 3 (0 = geometry, 1 = instances,
         // 2 = dyn uniforms)
         let dialect = vm.host.cx().hal.info.map_or(makepad_hal::dialect::NONE, |i| i.dialect);
         let vulkan = dialect == makepad_hal::dialect::SPIRV;
-        let hlsl = dialect == makepad_hal::dialect::HLSL;
         let gl = dialect == makepad_hal::dialect::GLSL;
         let backend = match dialect {
             makepad_hal::dialect::SPIRV | makepad_hal::dialect::GLSL => ShaderBackend::Glsl,
@@ -48,34 +87,37 @@ impl DrawVars {
             false,
             true,
         );
+        opts.max_sampler_anisotropy = vm.cx().max_sampler_anisotropy();
         opts.gles_complete = gl;
         opts.pick = vm.host.cx().pick_variants();
+        // the GLSL is Vulkan's dedup key too, so a shader the check below finds needs no SPIR-V
+        opts.defer_spirv = vulkan;
         let output = crate::makepad_script::shader_compile::compile_shader(vm, io_self, &opts);
         if output.has_errors() {
             DrawVars::log_shader_compile_failure(vm, io_self, &output);
-            return;
+            return None;
         }
         let code = if vulkan || gl {
             let view = output.view();
             CxDrawShaderCode::Separate { vertex: view.glsl_vertex.to_owned(), fragment: view.glsl_fragment.to_owned() }
         } else { CxDrawShaderCode::Combined { code: output.combined().to_owned() } };
-        if let Some(shader_id) = vm.host.cx().draw_shaders.code_hit(&code, pipe, output.table_consts()) {
-            let cx = vm.host.cx_mut();
-            cx.draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), shader_id);
-            cx.draw_shaders.cache_functions_to_shader.insert(fnhash, shader_id);
-            self.finalize_cached_shader(vm, shader_id);
-            return;
-        }
+        Some((output, code))
+    }
 
-        // the geometry of the vertex buffer object, before the mapping is made
-        let geometry_id = output.find_vertex_buffer_object(vm, io_self).and_then(|vb_obj| {
-            let buffer_value = vm.value_trap(vb_obj, id!(buffer));
-            let handle = buffer_value.as_handle()?;
-            vm.heap().handle_ref::<Geometry>(handle).map(|g| g.geometry_id())
-        });
+    fn hal_shader_mapping(
+        vm: &mut ScriptVm, io_self: ScriptObject, code: CxDrawShaderCode,
+        mut output: CompiledShader, previous: Option<DrawShaderId>,
+    ) -> Option<CxDrawShaderMapping> {
+        let dialect = vm.cx().hal.info.map_or(makepad_hal::dialect::NONE, |i| i.dialect);
+        let vulkan = dialect == makepad_hal::dialect::SPIRV;
+        let hlsl = dialect == makepad_hal::dialect::HLSL;
+        let gl = dialect == makepad_hal::dialect::GLSL;
         let source = vm.new_object_ref(io_self);
-        let mut mapping = CxDrawShaderMapping::from_shader_output(source, code.clone(), vm, &output, geometry_id);
+        let mut mapping = CxDrawShaderMapping::from_shader_output(source, code, vm, &output);
+        mapping.anisotropic_clamp = output.view().requests_anisotropy.then(|| vm.cx().max_sampler_anisotropy());
         mapping.pick_code = output.pick_code().map(str::to_owned);
+        mapping.storage_buffers = output.view().storage_buffers.to_vec();
+        mapping.storage_push_size = output.view().storage_push_size;
         if vulkan {
             let payload = |result: &crate::makepad_script::shader_ir_draw::IrDrawSpirvResult, multiview: bool| -> Result<Vec<u8>, String> {
                 use crate::makepad_script::shader::{SamplerAddress, SamplerCoord, SamplerFilter, TextureType};
@@ -84,15 +126,15 @@ impl DrawVars {
                 let stage = &view.stages[0];
                 let textures = mapping.textures.iter().map(|t| match t.tex_type {
                     TextureType::Texture2d => Ok(0), TextureType::TextureCube => Ok(1),
-                    TextureType::Texture2dArray => Ok(2), TextureType::TextureDepth => Ok(3), TextureType::TextureDepthArray => Ok(4),
+                    TextureType::Texture3d => Ok(makepad_hal::TEXTURE_SHAPE_3D), TextureType::Texture2dArray => Ok(2), TextureType::TextureDepth => Ok(3), TextureType::TextureDepthArray => Ok(4),
                     // a combined image sampler (its sampler in the descriptor layout)
                     TextureType::TextureVideo => Ok(6),
-                    _ => Err("HAL Vulkan texture shape is not a 2D/cube/depth/video image".to_owned()),
+                    _ => Err("unsupported HAL Vulkan texture shape".to_owned()),
                 }).collect::<Result<Vec<_>, _>>()?;
                 let samplers: Vec<_> = mapping.samplers.iter().map(|s| makepad_hal::spirv::SpirvSampler {
                     filter: if s.filter == SamplerFilter::Nearest { 0 } else { 1 },
                     address: match s.address { SamplerAddress::Repeat => 0, SamplerAddress::ClampToEdge => 1, SamplerAddress::ClampToZero => 2, SamplerAddress::MirroredRepeat => 3 },
-                    compare: s.compare, pixel: s.coord == SamplerCoord::Pixel,
+                    compare: s.compare, pixel: s.coord == SamplerCoord::Pixel, anisotropy: s.anisotropy as u32,
                 }).collect();
                 // the XR variant: the multiview stages, when its bindings are the window variant's
                 // (the HAL binds one descriptor layout for both)
@@ -110,77 +152,152 @@ impl DrawVars {
                     texture_base: stage.info.texture_binding_base(), sampler_base: stage.info.sampler_binding_base(),
                     depth_binding: stage.info.xr_depth_binding(), instance_binding: stage.info.instance_binding().unwrap_or(u32::MAX),
                     pick_binding: stage.info.pick_binding().unwrap_or(u32::MAX), pick_texture_base: stage.info.pick_texture_base().unwrap_or(u32::MAX),
-                    textures, samplers }.encode())
+                    sampler_textures: stage.info.sampler_textures().to_vec(), textures, samplers }.encode())
             };
-            let Some(spirv) = output.spirv() else { return };
-            // the multiview stages where the HAL renders multiview passes
-            let multiview = vm.host.cx().hal.info.is_some_and(|i| i.flags & makepad_hal::info_flags::MULTIVIEW != 0);
-            let normal = match payload(spirv, multiview) { Ok(bytes) => bytes, Err(e) => { crate::error!("Vulkan shader: {e}"); return; } };
+            // the multiview stages only where XR passes render multiview: a headset of the HAL's own
+            // (a remote one renders its eyes side by side)
+            let flags = vm.host.cx().hal.info.map_or(0, |i| i.flags);
+            use makepad_hal::info_flags::{MULTIVIEW, XR, XR_OFFSCREEN};
+            let multiview = flags & MULTIVIEW != 0 && flags & XR != 0 && flags & XR_OFFSCREEN == 0;
+            output.build_spirv(vm, multiview);
+            let Some(spirv) = output.spirv() else { return None };
+            let normal = match payload(spirv, multiview) { Ok(bytes) => bytes, Err(e) => { crate::error!("Vulkan shader: {e}"); return None; } };
             let pick = match output.view().pick_spirv {
-                Some(result) => match payload(result, false) { Ok(bytes) => Some(bytes), Err(e) => { crate::error!("Vulkan pick shader: {e}"); return; } },
+                Some(result) => match payload(result, false) { Ok(bytes) => Some(bytes), Err(e) => { crate::error!("Vulkan pick shader: {e}"); return None; } },
                 None => None,
             };
             mapping.hal_code = Some(normal); mapping.hal_pick_code = pick;
         }
         if hlsl {
             use crate::makepad_script::shader::{SamplerAddress, SamplerFilter, TextureType};
-            let CxDrawShaderCode::Combined { code: source } = &code else { return };
+            let CxDrawShaderCode::Combined { code: source } = &mapping.code else { return None };
             let textures = match mapping.textures.iter().map(|t| match t.tex_type {
                 TextureType::Texture2d | TextureType::TextureVideo => Ok(0), TextureType::TextureCube => Ok(1),
-                TextureType::Texture2dArray => Ok(2), TextureType::TextureDepth => Ok(3), TextureType::TextureDepthArray => Ok(4),
+                TextureType::Texture3d => Ok(makepad_hal::TEXTURE_SHAPE_3D), TextureType::Texture2dArray => Ok(2), TextureType::TextureDepth => Ok(3), TextureType::TextureDepthArray => Ok(4),
                 _ => Err(()),
             }).collect::<Result<Vec<_>, _>>() {
                 Ok(t) => t,
-                Err(()) => { crate::error!("D3D11 shader: a texture shape that is not 2D/cube/array/depth"); return; }
+                Err(()) => { crate::error!("D3D11 shader: unsupported texture shape"); return None; }
             };
             let samplers: Vec<_> = mapping.samplers.iter().map(|s| makepad_hal::spirv::SpirvSampler {
                 filter: if s.filter == SamplerFilter::Nearest { 0 } else { 1 },
                 address: match s.address { SamplerAddress::Repeat => 0, SamplerAddress::ClampToEdge => 1, SamplerAddress::ClampToZero => 2, SamplerAddress::MirroredRepeat => 3 },
-                compare: s.compare, pixel: false,
+                compare: s.compare, pixel: false, anisotropy: s.anisotropy as u32,
             }).collect();
             let payload = |source: &str| makepad_hal::hlsl::HlslPipeline { source: source.to_owned(), textures: textures.clone(), samplers: samplers.clone() }.encode();
             mapping.hal_code = Some(payload(source));
             mapping.hal_pick_code = output.pick_code().map(payload);
         }
         if gl {
-            let view = output.view();
-            let Some(sources) = view.glsl else { return };
-            let payload = |sources: &crate::makepad_script::shader_ir_glsl::GlslDrawSources, pick| {
-                gl_payload(&mapping, sources, pick)
-            };
-            mapping.hal_code = Some(match payload(sources, false) {
-                Ok(bytes) => bytes, Err(e) => { crate::error!("GL shader: {e}"); return; }
-            });
-            mapping.hal_pick_code = match view.pick_glsl {
-                Some(sources) => match gl_payload(&mapping, sources, true) {
-                    Ok(bytes) => Some(bytes), Err(e) => { crate::error!("GL pick shader: {e}"); return; }
-                },
-                None => None,
-            };
+            if let Err(e) = set_gl_payloads(&mut mapping, &output) { crate::error!("{e}"); return None; }
+        }
+        if let Some(previous) = previous {
+            // A sampler change recompiles from source, which does not contain a
+            // live patch's current value. Keep it when the literal is the same.
+            let old = &vm.cx().draw_shaders[previous.index].mapping.table_consts;
+            for (current, prior) in mapping.table_consts.iter_mut().zip(old) {
+                if current.ip == prior.ip && current.site == prior.site && current.doc == prior.doc
+                    && current.initial == prior.initial && current.initial_color == prior.initial_color
+                    && current.negated == prior.negated
+                {
+                    current.value = prior.value;
+                    current.color = prior.color;
+                }
+            }
         }
         mapping.fill_scope_uniforms_buffer(vm.heap(), &vm.trap());
-        if !self.bind_dyn_instances(vm, io_self, &mapping) {
-            return;
+        Some(mapping)
+    }
+
+    fn recompile_shader_in_place(vm: &mut ScriptVm, index: usize) -> bool {
+        let id = DrawShaderId { index };
+        let source = vm.cx().draw_shaders[index].mapping.source.as_object();
+        let Some((output, code)) = Self::compile_hal_program(vm, source) else { return false };
+        let Some(mapping) = Self::hal_shader_mapping(vm, source, code, output, Some(id)) else { return false };
+        let pipe = Self::pipeline_state_hash(vm.heap(), source);
+        vm.cx_mut().replace_shader_mapping(id, pipe, mapping);
+        true
+    }
+}
+
+impl crate::cx::Cx {
+    /// Rebuild in the VM that owns each source. A draw can outlive that VM.
+    pub(crate) fn rebuild_anisotropic_shaders(&mut self, clamp: u8) -> usize {
+        let mut by_heap = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for (index, shader) in self.draw_shaders.shaders.iter().enumerate() {
+            if shader.mapping.anisotropic_clamp.is_some_and(|old| old != clamp) {
+                by_heap.entry(shader.mapping.source.heap_key()).or_default().push(index);
+            }
         }
 
-        let cx = vm.host.cx_mut();
-        mapping.scope_uniforms_gen = cx.next_uniform_gen();
-        let index = cx.draw_shaders.shaders.len();
-        cx.draw_shaders.shaders.push(CxDrawShader { debug_id: LiveId(0), pipeline_id: None, mapping });
-        let shader_id = DrawShaderId { index };
-        cx.draw_shaders.cache_object_id_to_shader.insert((heap_key, io_self), shader_id);
-        cx.draw_shaders.cache_functions_to_shader.insert(fnhash, shader_id);
-        cx.draw_shaders.cache_code_to_shader.insert((code, pipe), shader_id);
-        // the frame builder creates the HAL pipeline at the next beat
-        cx.draw_shaders.compile_set.insert(index);
-        self.draw_shader_id = Some(shader_id);
-        self.geometry_id = geometry_id;
+        let mut rebuilt = 0;
+        let mut skipped = 0;
+        for (heap, indices) in by_heap {
+            let reached = self.with_vm_of_heap(heap, &mut |vm| {
+                for &index in &indices {
+                    if DrawVars::recompile_shader_in_place(vm, index) {
+                        rebuilt += 1;
+                    }
+                }
+            });
+            if !reached {
+                skipped += indices.len();
+            }
+        }
+        if skipped > 0 {
+            crate::log!("sampler clamp {clamp}: {skipped} shaders kept their programs because their source VM was unavailable");
+        }
+        if rebuilt > 0 {
+            crate::log!("sampler clamp {clamp}: rebuilt {rebuilt} shaders in place");
+        }
+        rebuilt
     }
+
+    /// The HAL draws with GLES now (`BackendChanged`): every draw shader is compiled for it under
+    /// the same index, so the draws using it don't change, and makes its pipeline again.
+    pub(crate) fn hal_recompile_shaders(&mut self) {
+        // a shader that doesn't compile again has no pipeline, so its draws are left out
+        for shader in self.draw_shaders.shaders.iter_mut() {
+            shader.pipeline_id = None;
+        }
+        self.draw_shaders.compile_set.clear();
+        self.draw_shaders.cache_code_to_shader.clear();
+        if self.hal.info.is_none_or(|i| i.dialect != makepad_hal::dialect::GLSL) {
+            crate::error!("hal: the HAL moved to a backend shaders can't be compiled for again");
+            return;
+        }
+        // a Splash isolate's shader keeps its source in the isolate's heap, so it compiles there
+        let mut heaps: Vec<usize> = self.draw_shaders.shaders.iter().map(|s| s.mapping.source.heap_key()).collect();
+        heaps.sort_unstable();
+        heaps.dedup();
+        for heap in heaps {
+            let mut compile = |vm: &mut ScriptVm| for index in 0..vm.host.cx().draw_shaders.shaders.len() {
+                if vm.cx().draw_shaders[index].mapping.source.heap_key() == heap {
+                    DrawVars::recompile_shader_in_place(vm, index);
+                }
+            };
+            // The app's VM or a live isolate's. A heap no live VM owns compiles nothing.
+            self.with_vm_of_heap(heap, &mut compile);
+        }
+    }
+}
+
+/// GLES's `PipelineCreate` payloads of a compiled shader: its own and its pick variant's.
+fn set_gl_payloads(mapping: &mut CxDrawShaderMapping, output: &crate::makepad_script::shader_compile::CompiledShader) -> Result<(), String> {
+    let view = output.view();
+    let sources = view.glsl.ok_or("GL shader: no GLSL was generated")?;
+    mapping.hal_code = Some(gl_payload(mapping, sources, false).map_err(|e| format!("GL shader: {e}"))?);
+    mapping.hal_pick_code = match view.pick_glsl {
+        Some(sources) => Some(gl_payload(mapping, sources, true).map_err(|e| format!("GL pick shader: {e}"))?),
+        None => None,
+    };
+    Ok(())
 }
 
 fn gl_payload(mapping: &CxDrawShaderMapping, sources: &crate::makepad_script::shader_ir_glsl::GlslDrawSources, pick: bool) -> Result<Vec<u8>, String> {
     use crate::makepad_script::shader::{SamplerAddress, SamplerCoord, SamplerFilter, TextureType};
-    use makepad_hal::glsl::{Attribute, GlslPipeline, Texture};
+    use crate::makepad_script::makepad_shader::shader_output::{pick_twin_name, glsl_texture_uniform_name, GLSL_STAGE_FRAGMENT};
+    use makepad_hal::glsl::{Attribute, GlslPipeline, PickTwin, Texture};
     let info = sources.info();
     let mut attributes = Vec::new();
     for (instance, inputs, prefix) in [(false, &mapping.geometries, "geom"), (true, &mapping.instances, "inst")] {
@@ -208,22 +325,33 @@ fn gl_payload(mapping: &CxDrawShaderMapping, sources: &crate::makepad_script::sh
     let mut blocks: Vec<String> = ["draw_callUniforms", "passUniforms", "draw_listUniforms", "userUniforms", "liveUniforms"]
         .into_iter().map(str::to_owned).collect();
     blocks.extend(mapping.uniform_buffers.iter().map(|b| b.block_name.clone()));
-    let textures = mapping.textures.iter().enumerate().map(|(i, t)| {
+    let mut textures = Vec::with_capacity(mapping.glsl_texture_bindings.len());
+    let mut pick_twins = Vec::new();
+    let mut twin_mask = 0u32;
+    for b in &mapping.glsl_texture_bindings {
+        let t = mapping.textures.get(b.texture_slot as usize).ok_or("invalid GLES texture slot")?;
         let shape = match t.tex_type {
             TextureType::Texture2d | TextureType::TextureVideo => 0, TextureType::TextureCube => 1,
-            TextureType::Texture2dArray => 2, TextureType::TextureDepth => 3, TextureType::TextureDepthArray => 4,
+            TextureType::Texture3d => makepad_hal::TEXTURE_SHAPE_3D, TextureType::Texture2dArray => 2, TextureType::TextureDepth => 3, TextureType::TextureDepthArray => 4,
             _ => return Err("unsupported GLES texture shape".to_owned()),
         };
-        let sampler = mapping.texture_sampler_indices.get(i).and_then(|i| mapping.samplers.get(*i)).map_or(
-            makepad_hal::spirv::SpirvSampler { filter: 1, address: 1, compare: shape >= 3, pixel: false },
-            |s| makepad_hal::spirv::SpirvSampler {
-                filter: if s.filter == SamplerFilter::Nearest { 0 } else { 1 },
-                address: match s.address { SamplerAddress::Repeat => 0, SamplerAddress::ClampToEdge => 1, SamplerAddress::ClampToZero => 2, SamplerAddress::MirroredRepeat => 3 },
-                compare: s.compare, pixel: s.coord == SamplerCoord::Pixel,
-            });
-        Ok(Texture { name: format!("tex_{}", t.id), shape, sampler })
-    }).collect::<Result<Vec<_>, String>>()?;
-    Ok(GlslPipeline { vertex: sources.vertex().to_owned(), fragment: sources.fragment().to_owned(), blocks, attributes, textures,
+        let s = mapping.samplers.get(b.sampler_index as usize).ok_or("invalid GLES sampler index")?;
+        let sampler = makepad_hal::spirv::SpirvSampler {
+            filter: if s.filter == SamplerFilter::Nearest { 0 } else { 1 },
+            address: match s.address { SamplerAddress::Repeat => 0, SamplerAddress::ClampToEdge => 1, SamplerAddress::ClampToZero => 2, SamplerAddress::MirroredRepeat => 3 },
+            compare: s.compare, pixel: s.coord == SamplerCoord::Pixel, anisotropy: s.anisotropy as u32,
+        };
+        textures.push(Texture { name: b.uniform_name.clone(), slot: b.texture_slot, shape, stages: b.stages, sampler });
+        // A size/load-only fragment binding can have no twin at link time.
+        if pick && t.tex_type == TextureType::Texture2d && b.stages & GLSL_STAGE_FRAGMENT != 0 && b.texture_slot < 32 {
+            let bit = 1u32 << b.texture_slot;
+            if twin_mask & bit == 0 {
+                pick_twins.push(PickTwin { name: pick_twin_name(&glsl_texture_uniform_name(t.id, 0)), slot: b.texture_slot });
+                twin_mask |= bit;
+            }
+        }
+    }
+    Ok(GlslPipeline { vertex: sources.vertex().to_owned(), fragment: sources.fragment().to_owned(), blocks, attributes, textures, pick_twins,
         vertex_stride: mapping.geometry_stride_bytes() as u32,
         instance_stride: mapping.instances.total_slots as u32 * 4,
         instance_texture: info.instance_fetch_from.is_some(), pick }.encode())

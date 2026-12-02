@@ -7,28 +7,38 @@
 //! six words of `RawEvent::b`. The time of an event (`RawEvent::time_ns`) is not a field: the queue
 //! stamps it when the event is pushed.
 
-use crate::buffers::EventQueue;
+use crate::buffers::{EventQueue, Wire};
 use crate::codec::{k, Field, Packer, Reader, EVENT_FLOATS, EVENT_WORDS};
-use crate::types::RawEvent;
+use crate::types::{ArFrameInfo, Range, RawEvent, XrEye};
 
 macro_rules! hal_events {
-    ($($(#[doc = $doc:literal])* $name:ident = $tag:literal, $ctor:ident { $($f:ident : $kind:ident),* $(,)? };)*) => {
+    ($($(#[doc = $doc:literal])* $name:ident = $tag:literal, $ctor:ident { $($f:ident : $kind:ident),* $(,)? };)*
+     $(@latest $(#[doc = $wdoc:literal])* $wname:ident = $wtag:literal, $wctor:ident $record:ident { $($wf:ident : $ty:ty),+ };)*) => {
         /// Event tags.
         #[allow(non_upper_case_globals)]
         pub mod event_tag {
             $( pub const $name: u16 = $tag; )*
+            $( pub const $wname: u16 = $wtag; )*
         }
 
         /// (tag, name, field names) of every event.
-        pub const EVENT_TABLE: &[(u16, &str, &[&str])] = &[ $( ($tag, stringify!($name), &[$(stringify!($f)),*]) ),* ];
+        pub const EVENT_TABLE: &[(u16, &str, &[&str])] = &[
+            $( ($tag, stringify!($name), &[$(stringify!($f)),*]), )*
+            $( ($wtag, stringify!($wname), &[$(stringify!($wf)),+]), )*
+        ];
 
         /// An event decoded for Cx. Borrowed payloads point into the arena it was read with.
         #[derive(Clone, Copy, Debug, PartialEq)]
         pub enum HalEvent<'a> {
-            $( $(#[doc = $doc])* $name { $( $f: <k::$kind as Field>::Out<'a> ),* } ),*
+            $( $(#[doc = $doc])* $name { $( $f: <k::$kind as Field>::Out<'a> ),* }, )*
+            $( $(#[doc = $wdoc])* $wname { $( $wf: $ty ),+ }, )*
         }
 
         impl RawEvent {
+            // A record larger than the inline lanes occupies one fixed-size arena range.
+            $( pub fn $wctor(data: Range) -> RawEvent {
+                RawEvent { tag: $wtag, data, ..Default::default() }
+            } )*
             $(
                 $(#[doc = $doc])*
                 #[allow(clippy::too_many_arguments, unused_mut)]
@@ -38,6 +48,8 @@ macro_rules! hal_events {
                     const _: () = assert!(0 $(+ <k::$kind as Field>::UW)* <= EVENT_WORDS);
                     #[allow(unused_comparisons)]
                     const _: () = assert!(0 $(+ <k::$kind as Field>::FW)* <= EVENT_FLOATS);
+                    // the queue has no upload memory ([`ArenaSink::keep_bytes`])
+                    const _: () = assert!(!(false $(|| <k::$kind as Field>::UPLOAD)*), "an event field cannot be an upload");
                     let mut p = Packer::new();
                     $( <k::$kind as Field>::pack($f, &mut p); )*
                     RawEvent { tag: $tag, window: p.id, time_ns: 0, a: p.f, b: p.words_b3(), data: p.data }
@@ -52,12 +64,22 @@ macro_rules! hal_events {
                         let mut r = Reader::from_event(self, arena);
                         Some(HalEvent::$name { $( $f: <k::$kind as Field>::read(&mut r) ),* })
                     } )*
+                    $( $wtag => {
+                        let r = Reader::from_event(self, arena);
+                        let bytes = r.bytes(r.data);
+                        if bytes.len() != $record::SIZE { return None; }
+                        let $record { $( $wf ),+ } = $record::read(bytes);
+                        Some(HalEvent::$wname { $( $wf ),+ })
+                    } )*
                     _ => None,
                 }
             }
         }
 
         impl EventQueue {
+            $( $(#[doc = $wdoc])* pub fn $wctor(&mut self, frame: &$record) {
+                self.push_latest_with_payload(RawEvent::$wctor(Range::default()), &frame.wire_bytes());
+            } )*
             $(
                 $(#[doc = $doc])*
                 #[allow(clippy::too_many_arguments)]
@@ -83,6 +105,13 @@ macro_rules! hal_events {
                 expected.push(format!("{:?}", HalEvent::$name { $( $f: <k::$kind as Field>::expect($f) ),* }));
                 queue.$ctor($( $f ),*);
             } )*
+            $( {
+                let bytes: Vec<u8> = (0..$record::SIZE).map(|i| i as u8).collect();
+                let frame = $record::read(&bytes);
+                let $record { $( $wf ),+ } = frame;
+                expected.push(format!("{:?}", HalEvent::$wname { $( $wf ),+ }));
+                queue.$wctor(&frame);
+            } )*
             expected
         }
     };
@@ -96,13 +125,13 @@ hal_events! {
     MouseUp = 3, mouse_up { window: obj, x: f64, y: f64, button: u32, mods: u32 };
     MouseLeave = 4, mouse_leave { window: obj, x: f64, y: f64 };
     Scroll = 5, scroll { window: obj, x: f64, y: f64, dx: f64, dy: f64, mods: u32, precise: bool, phase: u32 };
-    Pinch = 6, pinch { window: obj, x: f64, y: f64, scale: f64, phase: u32 };
+    Pinch = 6, pinch { window: obj, x: f64, y: f64, scale: f64, phase: u32, flags: u32 };
     /// `touches`: `count` flat `TouchPoint`s.
     Touch = 7, touch { window: obj, count: u32, touches: rng };
     KeyDown = 8, key_down { window: obj, key: u32, repeat: bool, mods: u32 };
     KeyUp = 9, key_up { window: obj, key: u32, mods: u32 };
     /// `kind` is `input::text`: typed text, or the pasteboard's text on the paste chord.
-    Text = 10, text { window: obj, kind: u32, text: rng };
+    Text = 10, text { window: obj, kind: u32, text: rng, flags: u32 };
     /// Composition changes: `kind` start / update / commit / cancel, text in the payload.
     Ime = 11, ime { window: obj, kind: u32, start: u32, end: u32, text: rng };
     /// A controller's state changed (`media::game::pack_state`); polled while the app asked for
@@ -170,7 +199,15 @@ hal_events! {
     /// The packet finished: GPU busy ns, completion ns, and the GPU span in host seconds.
     /// Zero span means this backend has no GPU timestamps. Cx submits one pass per packet.
     FrameDone = 51, frame_done { window: obj, frame: u64, gpu_ns: u64, present_ns: u64, gpu_start: f64, gpu_end: f64 };
+    /// A named compute dispatch completed inside a submission.
+    DispatchTime = 71, dispatch_time { name: rng, gpu_ns: u64 };
     PipelineReady = 52, pipeline_ready { pipeline: id };
+    /// The pipeline's state for this interned layout is ready. Its base pipeline answers separately.
+    PipelineLayoutReady = 72, pipeline_layout_ready { pipeline: id, layout: u32 };
+    /// A target variant failed for this pipeline generation. A first draw can discover
+    /// the failure before a layout was interned; a later want receives its own layout id.
+    /// A missing device capability fails the base and the unprobed layout at creation.
+    PipelineLayoutFailed = 73, pipeline_layout_failed { pipeline: id, layout: u32, log: rng };
     /// The packet left draws out: a pipeline they use was still being built for its target's
     /// layout (they come with a later packet, after `PipelineReady`). Posted before its `FrameDone`.
     FramePartial = 68, frame_partial { window: obj, frame: u64 };
@@ -181,13 +218,17 @@ hal_events! {
     PipelineFailed = 53, pipeline_failed { pipeline: id, log: rng };
     BufferEvicted = 54, buffer_evicted { buffer: id };
     TextureShared = 55, texture_shared { texture: id, handle: u64 };
-    /// `status`: `readback::*`; `rect` is x, y, w, h of the pixels (RGBA8 rows).
-    Readback = 56, readback { req: u32, status: u32, rect: urect, pixels: rng };
-    PickResult = 57, pick_result { req: u32, ids: rng };
+    BufferLeases = 158, buffer_lease_records { req: u32, status: u32, records: rng };
+    /// `status`: `readback::*`; `rect` is x, y, w, h of the pixels.
+    /// The payload is zero or one `lease::Record`: none for failure or a status without pixels.
+    Readback = 56, readback_record { req: u32, status: u32, rect: urect, lease: rng };
     /// The GPU device `generation` was lost (removed, reset, driver update, adapter switch). Every
     /// event the old device still owed comes before the matching `DeviceReset`; GPU commands sent
     /// meanwhile are dropped. The app stops submitting until the reset.
-    DeviceLost = 58, device_lost { generation: u32 };
+    // `dispatches`: UTF-8 pending kernel names and workgroup dimensions; an
+    // indirect dispatch names its argument buffer/offset instead of inventing
+    // dimensions the host cannot read after a device failure.
+    DeviceLost = 58, device_lost { generation: u32, dispatches: rng };
     /// The HAL gave a transient texture's storage back after it sat unused; the object is gone
     /// and the app produces its content again when it is next needed.
     TextureEvicted = 59, texture_evicted { texture: id };
@@ -209,14 +250,17 @@ hal_events! {
     /// the font atlases are restored by the HAL, a shared texture answers with a new
     /// `TextureShared` handle and an imported one with `TextureImported { ok: false }`.
     DeviceReset = 66, device_reset { generation: u32 };
+    /// The HAL draws with another backend now (Android's GLES fallback): `info` is its `HalInfo` bytes.
+    /// The app makes its pipelines again in that dialect, since the `DeviceReset` after it rebuilds none.
+    BackendChanged = 69, backend_changed { info: rng };
     /// The device is short of memory for the UI: free memory fell under the reserve, or a
     /// create failed for lack of room (`failed`). `wanted_mb` brings the free memory back to
     /// the reserve (plus the failed allocation); 0 = the shortage is over. Sent to every
     /// session; the one owning the desktop asks other GPU users (the AI hub) for room.
     GpuPressure = 67, gpu_pressure { wanted_mb: u32, free_mb: u32, budget_mb: u32, reserve_mb: u32, failed: bool };
-    /// Announced immediately BEFORE a result whose size the client could not predict.
-    /// Grow the next pump's arena to at least `bytes`. The queue never drains an oversized
-    /// payload after another event in the same pump, so the announcement arrives first.
+    /// Announced alone in a pump BEFORE an event whose payload is larger than the caller's event
+    /// arena; the queue holds that event. Grow the next pump's arena to at least `bytes`: a pump
+    /// with the same arena gets a cut payload; lease records must always fit whole.
     PayloadSize = 65, payload_size { bytes: u32 };
 
     // ---- embedded windows and domains (to a parent session)
@@ -343,8 +387,11 @@ hal_events! {
     XrDepth = 151, xr_depth { window: obj, display_ns: u64, depth: rng };
 
     A11yState = 154, a11y_state { on: u32, consumers: u32 };
-    A11yAction = 155, a11y_action { window: obj, bytes: rng };
+    /// Automation sets MOD_INJECTED in flags.
+    A11yAction = 155, a11y_action { window: obj, bytes: rng, flags: u32 };
     TrayClick = 149, tray_click { tray: u64, x: f64, y: f64, w: f64, h: f64, screen: rect };
+    /// The person clicked notification `id` (`NotifyPost::id`).
+    NotifyClick = 162, notify_click { id: u64 };
     /// Native content's state (`native_layer::state`); strings and packed data use `data`.
     NativeLayerState = 152, native_layer_state { id: obj, what: u32, a: u64, b: u64, data: rng };
     /// A native-layer request for the WM, to relay (the bridge session, `HostedNativeBridge`):
@@ -352,4 +399,20 @@ hal_events! {
     HostedNativeOut = 156, hosted_native_out { bytes: rng };
     /// The answer to `GpuProfQuery`: a recording (`makepad_gpu_trace::Recording::encode`).
     GpuProfRecording = 157, gpu_prof_recording { bytes: rng };
+    /// An XR window's tracking space was set up again: a headset session began (a remote
+    /// headset linked) or the wearer recentered, so its origin may have moved. `generation`
+    /// counts these. The `XrFrame`s that follow are in the new space.
+    XrSpace = 159, xr_space { window: obj, generation: u32 };
+    /// The XR window's display: its view count (1 or 2, side by side in the window) and its
+    /// `xr_display_kind`. A display that never sends it has two views and is worn.
+    XrDisplay = 163, xr_display { window: obj, views: u32, kind: u32 };
+    /// A system print operation's outcome (`print_status`); `message` is UTF-8 on failure.
+    PrintResult = 160, print_result { req: u32, status: u32, message: rng };
+    /// On-demand semantic lookup for every window in the session; `query` is UTF-8.
+    A11yLookup = 161, a11y_lookup { seq: u32, query: rng };
+    /// World-tracked camera session status (`ar_state`).
+    ArState = 165, ar_state { state: u32, code: i32 };
+    @latest
+    /// The newest sample of the session's world-tracked camera.
+    ArFrame = 164, ar_frame ArFrameInfo { seq: u64, time_ns: u64, tracking: u32, camera: XrEye, intrinsics: [f32; 4], image: [u32; 2], picture: u64, depth: crate::types::XrDepth, depth_confidence: u64 };
 }

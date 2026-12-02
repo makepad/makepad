@@ -5,19 +5,28 @@
 
 use super::timing::*;
 use makepad_apple_sys::*;
-use crate::FastMap;
+use crate::ledger::{Charge, Pool, Pools};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+relax_api::option_layouts! {
+    Loc,
+    // `Metal::encode_pass`: a pick pass's draws issued, sampled pictures absent, unpainted
+    (usize, usize, usize),
+}
+
 /// What a finished piece of GPU work tells the backend thread. Completion handlers run on
 /// Metal's threads: they push here and wake the pump; `Metal::step` turns them into events.
 pub(crate) enum Done {
-    Frame { sid: u32, target: crate::Id, frame: u64, gpu_ns: u64, present_ns: u64, gpu_span: [f64; 2], failed: bool, partial: bool, window: bool, kind: u32, incarnation: Arc<crate::font::FrameProgress> },
-    Readback { sid: u32, incarnation: Arc<crate::font::FrameProgress>, req: u32, status: u32, rect: [u32; 4], pixels: Vec<u8> },
-    Pick { sid: u32, incarnation: Arc<crate::font::FrameProgress>, req: u32, ids: Vec<u32> },
+    Frame { sid: u32, target: crate::Id, frame: u64, gpu_ns: u64, present_ns: u64, gpu_span: [f64; 2], failure: Option<Failure>, partial: bool, window: bool, kind: u32, incarnation: Arc<crate::font::FrameProgress> },
+    DispatchTime { sid: u32, incarnation: Arc<crate::font::FrameProgress>, name: String, gpu_ns: u64 },
+    BufferLeases { sid: u32, incarnation: Arc<crate::font::FrameProgress>, req: u32, status: u32, leases: Vec<crate::lease::Lease> },
+    Readback { sid: u32, incarnation: Arc<crate::font::FrameProgress>, req: u32, status: u32, rect: [u32; 4], lease: Option<crate::lease::Lease> },
     PipelineReady { sid: u32, incarnation: Arc<crate::font::FrameProgress>, id: crate::Id },
+    PipelineLayoutReady { sid: u32, incarnation: Arc<crate::font::FrameProgress>, id: crate::Id, layout: u32 },
+    PipelineLayoutFailed { sid: u32, incarnation: Arc<crate::font::FrameProgress>, id: crate::Id, layout: u32, log: String },
     PipelineFailed { sid: u32, incarnation: Arc<crate::font::FrameProgress>, id: crate::Id, log: String },
     /// A recorded window frame is in its capture buffer (a retained `CVPixelBuffer`).
     Surface { sid: u32, incarnation: Arc<crate::font::FrameProgress>, window: crate::Id, w: u32, h: u32, buffer: usize },
@@ -26,8 +35,8 @@ pub(crate) enum Done {
 impl Done {
     fn sid(&self) -> u32 {
         match self {
-            Done::Frame { sid, .. } | Done::Readback { sid, .. } | Done::Pick { sid, .. } | Done::PipelineReady { sid, .. }
-            | Done::PipelineFailed { sid, .. } | Done::Surface { sid, .. } => *sid,
+            Done::Frame { sid, .. } | Done::DispatchTime { sid, .. } | Done::Readback { sid, .. } | Done::BufferLeases { sid, .. } | Done::PipelineReady { sid, .. }
+            | Done::PipelineLayoutReady { sid, .. } | Done::PipelineLayoutFailed { sid, .. } | Done::PipelineFailed { sid, .. } | Done::Surface { sid, .. } => *sid,
         }
     }
 }
@@ -51,8 +60,25 @@ impl Mailbox {
         (self.notify)(sid, window);
     }
 
+    /// Rouses the session's pump without a completion (a device the system removed).
+    #[cfg(target_os = "macos")]
+    pub fn wake(&self, sid: u32) {
+        (self.notify)(sid, false);
+    }
+
     pub(crate) fn take(&self) -> Vec<Done> {
         std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The same sessions' mailbox, empty: a replacement device's, so what the old device's
+    /// handlers still push stays apart from it (`Metal::retired`).
+    pub fn fresh(&self) -> Mailbox {
+        Mailbox::new(self.notify.clone())
+    }
+
+    /// Nothing can push here any more: no handler, compile or pipeline holds it.
+    pub fn alone(&self) -> bool {
+        Arc::strong_count(&self.queue) == 1
     }
 }
 
@@ -75,10 +101,27 @@ pub struct Submission {
 /// holds barely two frames of per-pass buffers for a compositor with a 30-pass frame.
 const QUEUE_MAX_COMMAND_BUFFERS: u64 = 256;
 
-/// The arena's chunk size: the uniforms, inline instances and upload staging of a batch.
+/// The arena's chunk size: the uniforms and upload staging of a batch.
 const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// The largest uniform block (`HalInfo::max_uniform_block`).
+const ZERO_UNIFORM_BYTES: usize = 65_536;
 /// Free arena bytes kept for the next batches; beyond it the largest free chunks are released.
 const ARENA_KEEP_BYTES: usize = 64 << 20;
+/// A free chunk no batch wrote for this long is released (`arena_trim`), down to the first two.
+const ARENA_IDLE_NS: u64 = 5_000_000_000;
+
+/// A buffer the backend made for itself (an arena chunk, readback staging, a lease block),
+/// charged to its ledger pool while it lives.
+pub struct PoolBuffer {
+    obj: RcObjcId,
+    _charge: Charge,
+}
+
+impl PoolBuffer {
+    pub fn as_id(&self) -> ObjcId {
+        self.obj.as_id()
+    }
+}
 
 /// A place in the arena.
 #[derive(Clone, Copy)]
@@ -88,20 +131,25 @@ pub struct Loc {
 }
 
 struct Chunk {
-    buffer: RcObjcId,
+    buffer: PoolBuffer,
     contents: *mut u8,
     capacity: usize,
     used: usize,
     /// the newest command buffer that reads it: reusable from offset 0 once that one completed
     lease: u64,
+    /// when a batch last wrote it (HAL clock ns)
+    used_ns: u64,
 }
 
 pub struct Device {
     pub device: ObjcId,
     pub queue: ObjcId,
-    /// 1x1 transparent texture bound where a draw's texture slot has no storage (sampling nil is
-    /// a GPU fault)
-    pub fallback: ObjcId,
+    /// Transparent one-texel textures for empty sampled slots, owned for the device's lifetime.
+    pub fallback: RcObjcId,
+    pub volume_fallback: RcObjcId,
+    /// What the backend made for itself: the ledger's backend rows (`Ledger::set_pools`).
+    pub pools: Arc<Pools>,
+    _fallback_charge: Charge,
     pub name: String,
     /// The GPU shares memory with the CPU (Apple silicon).
     pub unified_memory: bool,
@@ -110,6 +158,11 @@ pub struct Device {
     pub completed: Arc<AtomicU64>,
     /// the sequence number of the newest command buffer created
     pub seq: u64,
+    /// the most command buffers made and not completed at once: the queue keeps driver memory
+    /// for that many (1 MB and up each, outside `currentAllocatedSize`, given back only with the
+    /// queue; a panel that once had 48 at once held 384 MB of it), on the ledger as
+    /// `Pool::CommandBuffers`
+    pub peak_in_flight: u64,
     /// frame completions waiting for a command buffer number (`when_completed`)
     waiters: Arc<Mutex<Vec<(u64, crate::completion::CompletionReply)>>>,
     pub mailbox: Mailbox,
@@ -124,11 +177,16 @@ pub struct Device {
     pub in_flight: InFlightQueue,
     pub depth_write: RcObjcId,
     pub depth_no_write: RcObjcId,
+    pub depth_greater_write: RcObjcId,
+    pub depth_greater_no_write: RcObjcId,
     pub descriptor: RcObjcId,
     pub clock: Option<Option<Arc<PassClock>>>,
     chunks: Vec<Chunk>,
-    /// batch-local: where a (pointer, length) of the caller's memory already sits in the arena
-    pub dedup: FastMap<(usize, usize), Loc>,
+    /// Leased through GPU completion and retained across idle turns for later volume edits.
+    volume_chunks: Vec<Chunk>,
+    /// Zeros that an empty uniform range binds: a block the program declares reads 0, never
+    /// unbound memory.
+    pub zero_uniforms: Option<PoolBuffer>,
     pub recommended_working_set: u64,
 }
 
@@ -155,27 +213,28 @@ impl Device {
                 0
             }
         };
-        let queue: ObjcId = unsafe { msg_send![device, newCommandQueueWithMaxCommandBufferCount: QUEUE_MAX_COMMAND_BUFFERS] };
-        if queue == nil {
-            return None;
-        }
-        let fallback = unsafe {
+        let make_fallback = |kind: MTLTextureType| unsafe {
+            let storage = if cfg!(target_os = "macos") && !unified_memory { MTLStorageMode::Managed } else { MTLStorageMode::Shared };
             let descriptor: ObjcId = msg_send![class!(MTLTextureDescriptor), new];
-            let _: () = msg_send![descriptor, setTextureType: MTLTextureType::D2];
+            let _: () = msg_send![descriptor, setTextureType: kind];
             let _: () = msg_send![descriptor, setWidth: 1u64];
             let _: () = msg_send![descriptor, setHeight: 1u64];
             let _: () = msg_send![descriptor, setDepth: 1u64];
-            let _: () = msg_send![descriptor, setPixelFormat: MTLPixelFormat::BGRA8Unorm];
-            let _: () = msg_send![descriptor, setStorageMode: MTLStorageMode::Shared];
+            let _: () = msg_send![descriptor, setPixelFormat: MTLPixelFormat::RGBA8Unorm];
+            let _: () = msg_send![descriptor, setStorageMode: storage];
             let _: () = msg_send![descriptor, setUsage: MTLTextureUsage::ShaderRead];
             let tex: ObjcId = msg_send![device, newTextureWithDescriptor: descriptor];
             let _: () = msg_send![descriptor, release];
+            let tex = RcObjcId::from_owned(NonNull::new(tex)?);
             let zero: [u8; 4] = [0, 0, 0, 0];
             let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: 1, height: 1, depth: 1 } };
-            let _: () = msg_send![tex, replaceRegion: region mipmapLevel: 0u64 withBytes: zero.as_ptr() as *const std::ffi::c_void bytesPerRow: 4u64];
-            tex
+            let image_pitch = if kind == MTLTextureType::D3 { 4u64 } else { 0u64 };
+            let _: () = msg_send![tex.as_id(), replaceRegion: region mipmapLevel: 0u64 slice: 0u64 withBytes: zero.as_ptr() as *const std::ffi::c_void bytesPerRow: 4u64 bytesPerImage: image_pitch];
+            Some(tex)
         };
-        let (depth_write, depth_no_write, descriptor) = unsafe {
+        let fallback = make_fallback(MTLTextureType::D2)?;
+        let volume_fallback = make_fallback(MTLTextureType::D3)?;
+        let (depth_write, depth_no_write, depth_greater_write, depth_greater_no_write, descriptor) = unsafe {
             let desc = RcObjcId::from_owned(NonNull::new(msg_send![class!(MTLDepthStencilDescriptor), new])?);
             let _: () = msg_send![desc.as_id(), setDepthCompareFunction: MTLCompareFunction::LessEqual];
             let make = |write: bool| {
@@ -184,11 +243,18 @@ impl Device {
             };
             let write = make(true)?;
             let no_write = make(false)?;
+            let _: () = msg_send![desc.as_id(), setDepthCompareFunction: MTLCompareFunction::Greater];
+            let greater_write = make(true)?;
+            let greater_no_write = make(false)?;
             let pass = RcObjcId::from_owned(NonNull::new(msg_send![class!(MTLRenderPassDescriptor), new])?);
             let stencil: ObjcId = msg_send![pass.as_id(), stencilAttachment];
             let _: () = msg_send![stencil, setTexture: nil];
-            (write, no_write, pass)
+            (write, no_write, greater_write, greater_no_write, pass)
         };
+        let queue: ObjcId = unsafe { msg_send![device, newCommandQueueWithMaxCommandBufferCount: QUEUE_MAX_COMMAND_BUFFERS] };
+        if queue == nil {
+            return None;
+        }
         let completed = Arc::new(AtomicU64::new(0));
         let in_flight: InFlightQueue = Arc::new(Mutex::new(Default::default()));
         let (submit_tx, submit_thread) = spawn_submitter(in_flight.clone(), mailbox.clone());
@@ -201,15 +267,21 @@ impl Device {
         };
         crate::gpu_limits::set_max_gpu_buffer_bytes(unsafe { msg_send![device, maxBufferLength] });
         crate::gpu_limits::set_gpu_working_set_bytes(if recommended != 0 { recommended } else { physical / 2 });
+        let pools: Arc<Pools> = Default::default();
+        let _fallback_charge = pools.charge(Pool::Fallback, super::resources::allocated_size(fallback.as_id()) + super::resources::allocated_size(volume_fallback.as_id()));
         let mut dev = Device {
             device,
             queue,
             fallback,
+            volume_fallback,
+            pools,
+            _fallback_charge,
             name,
             unified_memory,
             completed,
             waiters: Default::default(),
             seq: 0,
+            peak_in_flight: 0,
             mailbox,
             alloc_tx: Some(alloc_tx),
             alloc_thread: Some(alloc_thread),
@@ -221,15 +293,26 @@ impl Device {
             in_flight,
             depth_write,
             depth_no_write,
+            depth_greater_write,
+            depth_greater_no_write,
             descriptor,
             clock: None,
             chunks: Vec::new(),
-            dedup: FastMap::default(),
+            volume_chunks: Vec::new(),
+            zero_uniforms: None,
             recommended_working_set: crate::gpu_limits::gpu_working_set_bytes(),
         };
+        let zeros = dev.pool_buffer(Pool::Fallback, ZERO_UNIFORM_BYTES as u64)?;
+        let contents: *mut u8 = unsafe { msg_send![zeros.as_id(), contents] };
+        if contents.is_null() {
+            return None;
+        }
+        // SAFETY: the shared buffer has `ZERO_UNIFORM_BYTES` bytes at `contents`
+        unsafe { std::ptr::write_bytes(contents, 0, ZERO_UNIFORM_BYTES) };
+        dev.zero_uniforms = Some(zeros);
         // the first batches' uniforms: two chunks, touched now so no draw waits for a page fault
         for _ in 0..2 {
-            dev.add_chunk(CHUNK_BYTES);
+            dev.add_chunk(CHUNK_BYTES, false);
         }
         Some(dev)
     }
@@ -237,7 +320,7 @@ impl Device {
     /// The pass clock of this device, probed once.
     pub fn pass_clock(&mut self) -> Option<Arc<PassClock>> {
         if self.clock.is_none() {
-            self.clock = Some(PassClock::new(self.device));
+            self.clock = Some(PassClock::new(self.device, self.pools.clone()));
         }
         self.clock.clone().flatten()
     }
@@ -266,12 +349,20 @@ impl Device {
     /// A new command buffer: enqueued at once so queue order is reserved, numbered, with the
     /// completion handler that publishes its number. Returns the buffer (owned by the caller)
     /// and its number.
-    pub fn new_command_buffer(&mut self) -> (RcObjcId, u64) {
+    ///
+    /// Nothing waits here: the caller is a session's thread (an app's UI thread) holding the
+    /// HAL's lock. What bounds the buffers in flight is the event loop, which holds a session's
+    /// next beat while its frames in flight (`FRAMES_IN_FLIGHT`) are on the GPU, so a producer
+    /// that runs ahead waits in its own pump. A cap of 16 here, waited for on a condition
+    /// variable up to 100 ms, held the UI thread inside its submit, and with it every other
+    /// session's.
+    pub fn new_command_buffer(&mut self, pass_name_pool: PassNamePool) -> (RcObjcId, u64) {
         let buffer: ObjcId = unsafe { msg_send![self.queue, commandBuffer] };
         let buffer = RcObjcId::from_unowned(NonNull::new(buffer).expect("Metal command buffer"));
         let () = unsafe { msg_send![buffer.as_id(), enqueue] };
         self.seq += 1;
         let seq = self.seq;
+        self.peak_in_flight = self.peak_in_flight.max(seq.saturating_sub(self.completed.load(Ordering::Acquire)));
         let completed = self.completed.clone();
         let in_flight = self.in_flight.clone();
         let waiters = self.waiters.clone();
@@ -284,6 +375,10 @@ impl Device {
                     queue.iter().position(|e| e.seq == seq).and_then(|at| queue.remove(at))
                 };
                 report_command_buffer_error(cb, seq, entry.as_ref());
+                if let Some(mut entry) = entry {
+                    entry.passes.clear();
+                    crate::lock(&pass_name_pool).push(entry.passes);
+                }
             })]
         };
         (buffer, seq)
@@ -310,10 +405,17 @@ impl Device {
 
     // ---- the arena
 
-    fn add_chunk(&mut self, capacity: usize) -> Option<usize> {
+    /// A shared-storage buffer of `length` bytes, charged to `pool`.
+    pub fn pool_buffer(&self, pool: Pool, length: u64) -> Option<PoolBuffer> {
+        let obj = RcObjcId::from_owned(NonNull::new(unsafe { msg_send![self.device, newBufferWithLength: length options: MTLResourceOptions::StorageModeShared] })?);
+        let charge = self.pools.charge(pool, super::resources::allocated_size(obj.as_id()));
+        Some(PoolBuffer { obj, _charge: charge })
+    }
+
+    fn add_chunk(&mut self, capacity: usize, volume: bool) -> Option<&mut Chunk> {
         // allocated right here and its pages touched, so no draw is skipped while a chunk sits
         // with a worker
-        let buffer = NonNull::new(unsafe { msg_send![self.device, newBufferWithLength: capacity as u64 options: nil] }).map(RcObjcId::from_owned)?;
+        let buffer = self.pool_buffer(Pool::UploadArena, capacity as u64)?;
         let contents: *mut u8 = unsafe { msg_send![buffer.as_id(), contents] };
         if contents.is_null() {
             return None;
@@ -321,34 +423,38 @@ impl Device {
         for offset in (0..capacity).step_by(4096) {
             unsafe { contents.add(offset).write_volatile(0) };
         }
-        self.chunks.push(Chunk { buffer, contents, capacity, used: 0, lease: 0 });
-        Some(self.chunks.len() - 1)
+        // Smallest first, as a batch takes the first with room.
+        let chunks = if volume { &mut self.volume_chunks } else { &mut self.chunks };
+        let i = chunks.partition_point(|c| c.capacity <= capacity);
+        chunks.insert(i, Chunk { buffer, contents, capacity, used: 0, lease: 0, used_ns: crate::clock_ns() });
+        Some(&mut chunks[i])
     }
 
-    /// Copies `data` into the arena for command buffer `seq` (256-byte aligned: the constant
-    /// address space needs it). The same (pointer, length) of one batch is copied once.
-    pub fn arena_put(&mut self, data: &[u8], seq: u64) -> Option<Loc> {
-        let key = (data.as_ptr() as usize, data.len());
-        if let Some(loc) = self.dedup.get(&key).copied() {
-            self.touch_lease(loc.buffer, seq);
-            return Some(loc);
-        }
-        let loc = self.arena_copy(data, seq)?;
-        self.dedup.insert(key, loc);
-        Some(loc)
+    /// Copies one packet's stream into a 256-byte-aligned window leased through `seq`.
+    pub fn arena_put_stream(&mut self, bytes: &[u8], align: usize, seq: u64) -> Option<Loc> {
+        let padded = bytes.len().checked_next_multiple_of(align.max(16))?;
+        self.arena_copy_padded(bytes, padded, seq, false)
     }
 
-    /// Like `arena_put` for data that does not live to the end of the batch (a buffer the caller
-    /// frees right after): its address says nothing about its content, as the next such buffer
-    /// of the same length is allocated at the same address, so it is never deduplicated.
+    /// Stages a transient buffer upload into storage leased through `seq`.
     pub fn arena_put_transient(&mut self, data: &[u8], seq: u64) -> Option<Loc> {
-        self.arena_copy(data, seq)
+        self.arena_copy(data, seq, false)
     }
 
-    fn arena_copy(&mut self, data: &[u8], seq: u64) -> Option<Loc> {
+    /// Volume staging has the same GPU lease as transient data, and keeps its high-water storage.
+    pub fn arena_put_volume(&mut self, data: &[u8], seq: u64) -> Option<Loc> {
+        self.arena_copy(data, seq, true)
+    }
+
+    fn arena_copy(&mut self, data: &[u8], seq: u64, volume: bool) -> Option<Loc> {
+        self.arena_copy_padded(data, data.len(), seq, volume)
+    }
+
+    fn arena_copy_padded(&mut self, data: &[u8], padded: usize, seq: u64, volume: bool) -> Option<Loc> {
         let completed = self.completed.load(Ordering::Acquire);
+        let chunks = if volume { &mut self.volume_chunks } else { &mut self.chunks };
         let mut found = None;
-        for (i, chunk) in self.chunks.iter_mut().enumerate() {
+        for chunk in chunks {
             // a chunk is an arena every command buffer appends to: a buffer still executing
             // reads only what was written before it was encoded, so later writes go past `used`;
             // it rewinds once the buffer that leased it completed
@@ -356,57 +462,79 @@ impl Device {
                 chunk.used = 0;
             }
             let offset = (chunk.used + 255) & !255;
-            if offset + data.len() <= chunk.capacity {
-                found = Some((i, offset));
+            if offset.checked_add(padded).is_some_and(|end| end <= chunk.capacity) {
+                found = Some((chunk, offset));
                 break;
             }
         }
-        let (i, offset) = match found {
+        let (chunk, offset) = match found {
             Some(f) => f,
             None => {
-                let capacity = data.len().next_power_of_two().max(CHUNK_BYTES);
-                let i = self.add_chunk(capacity)?;
-                (i, 0)
+                let capacity = padded.checked_next_power_of_two()?.max(CHUNK_BYTES);
+                (self.add_chunk(capacity, volume)?, 0)
             }
         };
-        let chunk = &mut self.chunks[i];
-        // SAFETY: offset + len <= capacity of a live shared buffer; the source is the caller's data
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), chunk.contents.add(offset), data.len()) };
-        chunk.used = offset + data.len();
+        // SAFETY: the reserved window fits both the source bytes and the padding.
+        unsafe {
+            let dst = chunk.contents.add(offset);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            if padded > data.len() {
+                std::ptr::write_bytes(dst.add(data.len()), 0, padded - data.len());
+            }
+        }
+        chunk.used = offset + padded;
         chunk.lease = chunk.lease.max(seq);
         Some(Loc { buffer: chunk.buffer.as_id(), offset: offset as u64 })
     }
 
-    fn touch_lease(&mut self, buffer: ObjcId, seq: u64) {
-        if let Some(c) = self.chunks.iter_mut().find(|c| c.buffer.as_id() == buffer) {
-            c.lease = c.lease.max(seq);
+    /// Releases free chunks beyond the keep size, largest first.
+    pub fn arena_end_batch(&mut self) {
+        let completed = self.completed.load(Ordering::Acquire);
+        let now = crate::clock_ns();
+        for chunk in self.chunks.iter_mut().filter(|c| c.lease > completed) {
+            chunk.used_ns = now;
+        }
+        let mut free: usize = self.chunks.iter().filter(|c| c.lease <= completed).map(|c| c.capacity).sum();
+        // add_chunk keeps the table in size order. Release the largest eligible buffers first.
+        for i in (0..self.chunks.len()).rev() {
+            if free <= ARENA_KEEP_BYTES { break; }
+            let c = &self.chunks[i];
+            if c.lease <= completed {
+                free -= c.capacity;
+                let chunk = self.chunks.remove(i);
+                self.retire(Box::new(chunk.buffer));
+            }
         }
     }
 
-    /// The batch is over: the dedup memory is the caller's again, and free chunks beyond the
-    /// keep size are released (largest first).
-    pub fn arena_end_batch(&mut self) {
-        self.dedup.clear();
+    /// Releases the free chunks no batch wrote for `ARENA_IDLE_NS`, keeping two of the size the
+    /// device starts with: an idle app gives back what a burst of uploads made, also while its
+    /// first chunks stay in use (the burst's larger chunks were the two kept then).
+    pub fn arena_trim(&mut self, now: u64) {
         let completed = self.completed.load(Ordering::Acquire);
-        let mut free: Vec<(usize, usize)> = self.chunks.iter().enumerate().filter(|(_, c)| c.lease <= completed).map(|(i, c)| (c.capacity, i)).collect();
-        let mut total: usize = free.iter().map(|f| f.0).sum();
-        if total <= ARENA_KEEP_BYTES {
-            return;
-        }
-        free.sort_unstable_by(|a, b| b.cmp(a));
-        let mut drop_idx = Vec::new();
-        for (cap, i) in free {
-            if total <= ARENA_KEEP_BYTES {
-                break;
+        let mut kept = 0;
+        let mut i = 0;
+        while i < self.chunks.len() {
+            let c = &self.chunks[i];
+            let idle = c.lease <= completed && now.saturating_sub(c.used_ns) > ARENA_IDLE_NS;
+            if idle && (kept >= 2 || c.capacity > CHUNK_BYTES) {
+                let chunk = self.chunks.remove(i);
+                self.retire(Box::new(chunk.buffer));
+            } else {
+                kept += usize::from(idle);
+                i += 1;
             }
-            total -= cap;
-            drop_idx.push(i);
         }
-        drop_idx.sort_unstable_by(|a, b| b.cmp(a));
-        for i in drop_idx {
-            let chunk = self.chunks.swap_remove(i);
-            self.retire(Box::new(chunk.buffer));
-        }
+    }
+
+    /// When a chunk `arena_trim` hadn't seen idle at `last_trim` (HAL clock ns) goes idle, if that
+    /// can let one go: a larger chunk, or any chunk while there are more than two.
+    pub fn arena_trim_due(&self, last_trim: u64) -> Option<u64> {
+        self.chunks.iter()
+            .filter(|c| self.chunks.len() > 2 || c.capacity > CHUNK_BYTES)
+            .map(|c| c.used_ns + ARENA_IDLE_NS + 1)
+            .filter(|due| *due > last_trim)
+            .min()
     }
 
     /// The device's own count of what this process holds on it.
@@ -437,12 +565,47 @@ impl Device {
 }
 
 impl Device {
+    /// Waits up to `limit` for every command buffer made so far to complete (a replaced
+    /// device's, its workers stopped). False when some still run.
+    pub fn settle(&self, limit: std::time::Duration) -> bool {
+        let start = Instant::now();
+        while self.completed.load(Ordering::Acquire) < self.seq {
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
     /// Answers `reply` once every command buffer up to the newest one created has completed.
     pub fn when_completed(&self, reply: crate::completion::CompletionReply) {
         crate::lock(&self.waiters).push((self.seq, reply));
         // a buffer that completed meanwhile answered nobody: answer it here
         answer_waiters(&self.waiters, self.completed.load(Ordering::Acquire));
     }
+}
+
+/// What the OS charges this process for graphics memory: the task's graphics footprint
+/// (`task_info(TASK_VM_INFO)`, `ledger_tag_graphics_footprint`). Unlike `currentAllocatedSize` it
+/// holds the driver's own allocations for the process and IOSurfaces (drawables) too.
+pub fn graphics_footprint() -> Option<u64> {
+    /// `ledger_tag_graphics_footprint` sits at byte 272 of `task_vm_info`: natural_t words 68
+    /// and 69. The kernel fills the revision-3 fields only for a count of at least
+    /// `TASK_VM_INFO_REV3_COUNT` (84 words).
+    const AT: usize = 68;
+    const REV3_COUNT: usize = 84;
+    extern "C" {
+        fn mach_task_self() -> u32;
+        fn task_info(task: u32, flavor: u32, out: *mut u32, count: *mut u32) -> i32;
+    }
+    const TASK_VM_INFO: u32 = 22;
+    let mut words = [0u32; REV3_COUNT];
+    let mut count = words.len() as u32;
+    // SAFETY: `words` has room for `count` natural_t; the kernel writes at most that many
+    let kr = unsafe { task_info(mach_task_self(), TASK_VM_INFO, words.as_mut_ptr(), &mut count) };
+    let graphics = (words[AT] as u64 | (words[AT + 1] as u64) << 32) as i64;
+    (kr == 0 && count as usize >= REV3_COUNT).then(|| graphics.max(0) as u64)
 }
 
 /// Answers the waiters whose command buffers completed (`done` and below).
@@ -470,7 +633,6 @@ impl Drop for Device {
         }
         unsafe {
             let _: () = msg_send![self.queue, release];
-            let _: () = msg_send![self.fallback, release];
         }
     }
 }
@@ -532,14 +694,51 @@ mod tests {
         unsafe { std::slice::from_raw_parts(chunk.contents.add(loc.offset as usize), len).to_vec() }
     }
 
+    #[test]
+    fn volume_region_metal_staging() {
+        use super::super::{Gpu, Metal, Pool as AutoreleasePool};
+        use crate::{format, open_flags, session::{TextureObj, World}, usage, Id};
+        use std::time::Duration;
+
+        let _pool = AutoreleasePool::new();
+        let mut metal = Metal::new(open_flags::OFFSCREEN_WINDOWS, Arc::new(|_, _| {}), Arc::new(|| {})).expect("Metal device");
+        let mut world = World::new();
+        let sid = world.open(0);
+        let session = world.session_mut(sid).unwrap();
+        let id = Id::new(1, 1);
+        let mut texture = TextureObj { format: format::R8, w: 8, h: 8, depth: 40, mips: 1,
+            usage: usage::SAMPLED | usage::VOLUME, bytes: 0, imported: false, uploaded: 0, lent: None };
+        metal.texture_create(session, id, &mut texture).unwrap();
+
+        let mut warm = None;
+        for boxes in [5, 1, 3, 5] {
+            for i in 0..boxes {
+                metal.texture_update_3d(session, id, &texture, [0, 0, i * 8], [8; 3], &[i as u8; 512]).unwrap();
+            }
+            assert_eq!(metal.uploads.len(), boxes as usize);
+            let first = &metal.uploads[0];
+            let staging = (first.staging, first.offset);
+            metal.end_batch();
+            assert!(metal.uploads.is_empty());
+            assert!(metal.dev.settle(Duration::from_secs(10)), "GPU finished reading the staging buffers");
+            metal.dev.arena_trim(u64::MAX); // include an idle interval between rounds
+            let bytes: usize = metal.dev.volume_chunks.iter().map(|chunk| chunk.capacity).sum();
+            assert!(bytes >= 5 * 512, "the warmed staging space survived GPU completion and idle trimming");
+            let storage = (metal.uploads.as_ptr(), metal.uploads.capacity(), bytes, staging);
+            assert_eq!(storage, *warm.get_or_insert(storage), "reuse upload records and the completed staging buffer");
+        }
+    }
+
     /// Texture uploads come from buffers the caller frees right after (the font service's atlas
     /// rectangles): the next one of the same length lands on the same address with other
     /// content, and must not be taken for the first (garbled and missing glyphs in small
     /// monospace labels, whose rectangles all have one size).
     #[test]
     fn transient_buffers_of_one_address_are_not_deduplicated() {
-        let Some(mut dev) = Device::new(Mailbox::new(Arc::new(|_, _| {}))) else { return };
-        let (_, seq) = dev.new_command_buffer();
+        let mut dev = Device::new(Mailbox::new(Arc::new(|_, _| {}))).expect("Metal device");
+        // An enqueued command buffer must be committed before it is released: Metal's validation
+        // layer stops the process on one destroyed uncommitted.
+        let (buffer, seq) = dev.new_command_buffer(Default::default());
         let mut seen = Vec::new();
         for i in 0..8u8 {
             let data = vec![i + 1; 400];
@@ -551,10 +750,6 @@ mod tests {
         let mut offsets: Vec<u64> = seen.iter().map(|s| s.0).collect();
         offsets.dedup();
         assert_eq!(offsets.len(), 8, "each upload has its own place");
-        // the keyed path still shares one copy of one live slice
-        let live = vec![9u8; 400];
-        let a = dev.arena_put(&live, seq).unwrap();
-        let b = dev.arena_put(&live, seq).unwrap();
-        assert_eq!((a.offset, a.buffer), (b.offset, b.buffer));
+        let () = unsafe { msg_send![buffer.as_id(), commit] };
     }
 }

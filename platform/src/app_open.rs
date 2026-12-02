@@ -8,11 +8,61 @@
 //! backend delivers it the same way and only after `Event::Startup`.
 
 use crate::cx::Cx;
+use crate::cx_api::CxOsOp;
 use crate::event::{AppOpenEvent, AppOpenItem, AppOpenSource};
 use std::path::Path;
 
 #[derive(Debug)]
 pub(crate) struct AppOpenPosted(pub AppOpenEvent);
+
+/// A launch a person asked to see (`devhub show` sets `MAKEPAD_SHOW=1`): a launch from a
+/// background process (the devhub master) opened behind the person's windows, and a tray app
+/// showed only its icon (11-06: the devhub panel, Amp, AI Hub). Its first window comes in front
+/// without taking the keyboard (the backend), and a tray app opens its panel once it started
+/// ([`Cx::open_for_shown_launch`]): the app took the focus at its start, and keys the person typed
+/// elsewhere went to it.
+pub fn shown_for_person() -> bool {
+    static SHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHOWN.get_or_init(|| std::env::var_os("MAKEPAD_SHOW").is_some_and(|v| v == "1"))
+}
+
+impl Cx {
+    /// The person asked to see the app just now (a repeat `devhub show` through the `front`
+    /// remote command, a relaunch of a single-instance app): what [`Self::open_for_person`]
+    /// opens, and the app comes to the front with the focus. A `--remote` or hidden instance
+    /// never takes the focus (the backend's rule).
+    pub(crate) fn show_to_person(&mut self) {
+        self.open_for_person();
+        self.platform_ops.push_back(CxOsOp::ActivateApp);
+    }
+
+    /// A tray app with no window on screen gets its icon's click, so it opens what a click opens
+    /// (its dropdown panel, or its window); an app with a window on screen, nothing.
+    pub(crate) fn open_for_person(&mut self) {
+        // on screen now, or after the ops queued so far (a window made and hidden at startup is not)
+        let (windows, ops) = (&self.windows, &self.platform_ops);
+        let on_screen = windows.id_iter().filter(|&id| !windows[id].notice).any(|id| {
+            ops.iter().fold(windows[id].is_created && windows[id].shown, |shown, op| match op {
+                CxOsOp::CreateWindow(w) | CxOsOp::ShowWindow(w) | CxOsOp::ShowWindowAtTray(w, ..) if *w == id => true,
+                CxOsOp::HideWindow(w) | CxOsOp::CloseWindow(w) if *w == id => false,
+                _ => shown,
+            })
+        });
+        if let (false, Some(&tray)) = (on_screen, self.trays.first()) {
+            self.call_event_handler(&crate::event::Event::TrayClick(crate::tray::TrayClickEvent { tray, anchor: Default::default(), screen: Default::default() }));
+        }
+    }
+
+    /// Opens what [`Self::open_for_person`] opens at the start of a [`shown_for_person`] launch.
+    /// The click comes from the launching process (`devhub show`). Marking it as remote input
+    /// keeps it out of the person's activity ledger and lets an app refuse it. Built where its
+    /// caller, the native HAL intake's startup, is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_for_shown_launch(&mut self) {
+        let _not_the_person = crate::remote::remote_input_scope(self);
+        self.open_for_person();
+    }
+}
 
 /// Queue an `Event::AppOpen` for the UI thread. Callable from any thread
 /// once the `Cx` exists.
@@ -98,25 +148,34 @@ mod native {
         }
     }
 
+    /// [`exempt`] for an app: this launch runs on its own, whatever its single instance (an
+    /// agent's, a test's, a host's or a window manager's launch). Such a launch must not act for
+    /// the person's instance either.
+    pub fn launch_runs_on_its_own() -> bool {
+        exempt()
+    }
+
     /// Instances started for an agent, a test or a host run on their own:
     /// a `--remote` or hidden run must never land in the user's window, and
-    /// a hosted child belongs to its host. `MAKEPAD_NEW_INSTANCE=1` asks for
-    /// the same by hand.
+    /// a hosted child belongs to its host. A window manager's launch is its
+    /// own client too: the WM shows it in a tile or a Quick Look preview of its
+    /// own, even while the person has the app open. `MAKEPAD_NEW_INSTANCE=1`
+    /// asks for the same by hand.
     fn exempt() -> bool {
         std::env::var_os("MAKEPAD_NEW_INSTANCE").is_some()
             || std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some()
             || crate::remote::requested()
             || crate::app_main::should_run_stdin_loop_from_env()
+            || crate::app_main::launched_by_window_manager()
     }
 
-    pub fn claim_single_instance(app_name: &str) -> SingleInstance {
+    /// `across_builds`: one instance whatever build runs ([`crate::AppMain::single_instance_across_builds`]).
+    pub fn claim_single_instance(app_name: &str, across_builds: bool) -> SingleInstance {
         if exempt() {
             return SingleInstance::Standalone;
         }
-        let exe = std::env::current_exe()
-            .and_then(|exe| exe.canonicalize())
-            .unwrap_or_default();
-        let key = si::instance_key(app_name, &exe);
+        let exe = (!across_builds).then(|| std::env::current_exe().and_then(|exe| exe.canonicalize()).unwrap_or_default());
+        let key = si::instance_key(app_name, exe.as_deref());
         let items: Vec<String> = launch_items().iter().map(AppOpenItem::to_arg).collect();
         #[cfg(unix)]
         let claim = match si::unix::runtime_dir() {
@@ -146,7 +205,12 @@ mod native {
         pub fn serve(self) {}
     }
 
-    pub fn claim_single_instance(_app_name: &str) -> SingleInstance {
+    /// No single instance here: every launch runs on its own.
+    pub fn launch_runs_on_its_own() -> bool {
+        true
+    }
+
+    pub fn claim_single_instance(_app_name: &str, _across_builds: bool) -> SingleInstance {
         SingleInstance::Standalone
     }
 }
@@ -156,11 +220,89 @@ mod native {
 /// instance. Before the `Cx`, so a handed-off launch costs no VM or window.
 #[doc(hidden)]
 pub use native::{claim_single_instance, SingleInstanceServer};
+pub use native::launch_runs_on_its_own;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// The person asked to see the app: a tray app with no window on screen gets its icon's
+    /// click (its panel opens) and the activation; one with a window on screen only the activation.
+    #[test]
+    fn a_tray_app_shown_to_the_person_opens_what_its_click_opens() {
+        use crate::event::Event;
+        use crate::makepad_live_id::LiveId;
+        use std::{cell::RefCell, rc::Rc};
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let seen = clicks.clone();
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            if let Event::TrayClick(e) = event {
+                seen.borrow_mut().push((e.tray, cx.injected_by().is_some()));
+            }
+        }));
+        let activations = |cx: &mut Cx| { let n = cx.platform_ops.iter().filter(|op| matches!(op, CxOsOp::ActivateApp)).count(); cx.platform_ops.clear(); n };
+        // an app with no tray: its window comes to the front
+        cx.show_to_person();
+        assert_eq!((clicks.borrow().len(), activations(&mut cx)), (0, 1));
+        let tray = LiveId(7);
+        cx.trays.push(tray);
+        cx.show_to_person();
+        assert_eq!((clicks.borrow().clone(), activations(&mut cx)), (vec![(tray, false)], 1), "no window on screen: the click");
+        // its dropdown shows: only the activation
+        let window = crate::window::WindowHandle::new(&mut cx);
+        cx.platform_ops.clear();
+        cx.windows[window.window_id()].is_created = true;
+        cx.windows[window.window_id()].shown = true;
+        cx.show_to_person();
+        assert_eq!((clicks.borrow().len(), activations(&mut cx)), (1, 1));
+        // closed to the tray: the click again
+        cx.windows[window.window_id()].shown = false;
+        cx.show_to_person();
+        assert_eq!((clicks.borrow().len(), activations(&mut cx)), (2, 1));
+        // a window made and hidden at startup, its ops not run yet, is not on screen
+        let later = crate::window::WindowHandle::new(&mut cx);
+        cx.platform_ops.push_back(CxOsOp::HideWindow(later.window_id()));
+        cx.show_to_person();
+        assert_eq!((clicks.borrow().len(), activations(&mut cx)), (3, 1));
+        assert_eq!(clicks.borrow().as_slice(), &[(tray, false); 3], "the person's opens are the person's input");
+        // a shown launch's start (native only) opens the panel, never takes the focus, and dispatches its
+        // click as remote input
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cx.open_for_shown_launch();
+            assert_eq!((clicks.borrow().len(), activations(&mut cx)), (4, 0));
+            assert_eq!(clicks.borrow().last(), Some(&(tray, true)), "only a shown launch's click is remote input");
+        }
+    }
+
+    #[test]
+    fn a_notice_window_is_not_the_app_on_screen() {
+        use std::{cell::Cell, rc::Rc};
+        let tray = crate::makepad_live_id::LiveId(7);
+        let clicks = Rc::new(Cell::new(0));
+        let seen = clicks.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if matches!(event, crate::event::Event::TrayClick(e) if e.tray == tray) {
+                seen.set(seen.get() + 1);
+            }
+        }));
+        cx.trays.push(tray);
+        let notice = crate::WindowHandle::new(&mut cx);
+        let id = notice.window_id();
+        cx.platform_ops.clear();
+        cx.windows[id].notice = true;
+        cx.windows[id].is_created = true;
+        cx.windows[id].shown = true;
+        cx.open_for_person();
+        assert_eq!(clicks.get(), 1, "a notice alone leaves the app available to open");
+        let regular = crate::WindowHandle::new(&mut cx);
+        cx.platform_ops.clear();
+        cx.windows[regular.window_id()].is_created = true;
+        cx.windows[regular.window_id()].shown = true;
+        cx.open_for_person();
+        assert_eq!(clicks.get(), 1, "the regular window is already on screen");
+    }
 
     #[test]
     fn items_from_args_takes_positionals() {

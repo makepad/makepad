@@ -12,6 +12,7 @@ const WIN: Id = Id::new(1, 1);
 const TEX: Id = Id::new(1, 1);
 const QUAD: Id = Id::new(1, 1);
 const INDEX: Id = Id::new(2, 1);
+const ROWS: Id = Id::new(3, 1);
 const SOLID: Id = Id::new(1, 1);
 const SAMPLED: Id = Id::new(2, 1);
 const W: u32 = 64;
@@ -68,8 +69,7 @@ fn until(hal: &Hal, _sid: u32, store: &mut EventStore, mut accept: impl FnMut(Ha
     }
 }
 
-/// The instance data of the three draws (red quarter, textured right half, green middle): it is
-/// the writer's borrowed memory until the submit, so it lives in a static.
+/// The instance data of the three draws (red quarter, textured right half, green middle).
 static INSTANCES: [[f32; 8]; 3] = [
     [0.0, 0.0, 0.5, 0.5, 1.0, 0.0, 0.0, 1.0],
     [0.5, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0],
@@ -83,7 +83,8 @@ fn frame(w: &mut CmdWriter, n: u64) {
     let base = Draw { vb: QUAD, ib: INDEX, index: [0, 6], scissor: [f32::NAN; 4], bounds: [f32::NAN; 4], ..Default::default() };
     let ids = w.put_ids(&[TEX]);
     for (i, (pipe, tex)) in [(SOLID, Range::default()), (SAMPLED, ids), (SOLID, Range::default())].into_iter().enumerate() {
-        w.draw(Draw { pipeline: pipe, inst: Inst::inline(Slice::of(&INSTANCES[i][..]), 1), tex, ..base });
+        let inst = Inst::buffer(ROWS, i as u32, 1);
+        w.draw(Draw { pipeline: pipe, inst, tex, ..base });
     }
     w.frame_end(WIN, target::WINDOW);
 }
@@ -92,10 +93,7 @@ fn frame(w: &mut CmdWriter, n: u64) {
 fn a_captured_frame_replays_to_the_same_pixels() {
     let hal = Hal::new();
     let info = hal.open(&OpenReq { backend: backend_id::METAL, flags: open_flags::OFFSCREEN_WINDOWS, ..Default::default() });
-    if info.backend != backend_id::METAL {
-        eprintln!("SKIP: no Metal device");
-        return;
-    }
+    assert_eq!(info.backend, backend_id::METAL, "Metal HAL initialization failed");
     let sid = info.session;
     let mut store = EventStore::new(sid, 128, 1 << 22);
     let mut w = CmdWriter::new(sid);
@@ -109,6 +107,9 @@ fn a_captured_frame_replays_to_the_same_pixels() {
     let idx: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
     w.buffer_create(INDEX, buffer_kind::INDEX, idx.len() as u64, Attr::default());
     w.buffer_update(INDEX, 0, &idx);
+    let rows: Vec<u8> = INSTANCES.iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
+    w.buffer_create(ROWS, buffer_kind::INSTANCE | buffer_kind::APPEND, rows.len() as u64, Attr::default());
+    w.buffer_update(ROWS, 0, &rows);
     let none = pipeline_binding::NONE;
     for (id, code, ntex) in [(SOLID, MSL_SOLID, 0u32), (SAMPLED, MSL_SAMPLED, 1)] {
         let blob = CmdWriter::pipeline_blob(PipelineDesc { outputs: 1, instance_stride: 8, color_formats: [format::BGRA8, 0, 0, 0], ..Default::default() }, code.as_bytes(), &[none, none, none, none, none, ntex], &[8]);
@@ -148,7 +149,9 @@ fn a_captured_frame_replays_to_the_same_pixels() {
     hal.submit(&w.buf());
     let mut live = Vec::new();
     until(&hal, sid, &mut store, |e| match e {
-        HalEvent::Readback { req: 99, status, pixels, .. } => {
+        HalEvent::Readback { req: 99, status, lease, .. } => {
+            // SAFETY: this process pumped the event and takes its lease once.
+            let pixels = unsafe { makepad_hal::lease::Held::from_payload(lease) }.unwrap();
             assert_eq!(status, readback::OK);
             live = pixels.to_vec();
             true
@@ -159,7 +162,8 @@ fn a_captured_frame_replays_to_the_same_pixels() {
     let mut cap = (*cap).clone();
     cap.backend = info.backend;
     cap.dialect = info.dialect;
-    assert_eq!((cap.passes.len(), cap.draws.len(), cap.pipelines.len(), cap.textures.len(), cap.buffers.len()), (1, 3, 2, 1, 2));
+    assert_eq!((cap.passes.len(), cap.draws.len(), cap.pipelines.len(), cap.textures.len(), cap.buffers.len()), (1, 3, 2, 1, 3));
+    assert_eq!(cap.buffer(ROWS).unwrap().contents.as_deref(), Some(rows.as_slice()));
     assert_eq!(cap.textures[0].contents.as_deref(), Some(&texels[..]), "texture contents as uploaded");
     assert_eq!(cap.size, [W, H]);
 
@@ -189,7 +193,7 @@ fn a_captured_frame_replays_to_the_same_pixels() {
         fn d(req: &makepad_remote::Req, out: &mut makepad_remote::Out) {
             framecap::dispatch(req, out);
         }
-        let (bytes, _) = makepad_remote::cmd::answer(d, &format!("{q} file={}", path.display()));
+        let bytes = makepad_remote::cmd::answer(d, &format!("{q} file={}", path.display()));
         String::from_utf8(bytes).unwrap()
     };
     let frame = ask("cap frame");
@@ -198,6 +202,8 @@ fn a_captured_frame_replays_to_the_same_pixels() {
         let a = ask(&format!("cap draw D{draw}"));
         assert!(a.contains(&format!("changed {px} px")), "{a}");
     }
+    let mesh = ask("cap mesh D2");
+    assert!(mesh.contains("| 2 | 0.250 0.250 0.500 0.500 0 1.00 0 1.00 |"), "{mesh}");
     let pixel = ask("cap pixel 20,20");
     assert!(pixel.contains("2 draws changed it; the last is D2"), "{pixel}");
     let od = ask("cap overdraw");
@@ -212,15 +218,23 @@ fn a_captured_frame_replays_to_the_same_pixels() {
     hal.submit(&w.buf());
     let two = |w: &mut CmdWriter, n: u64| {
         w.clear();
+        // The second packet appends a row after the first packet has read this slab.
+        let slab = Id::new(4, n as u32);
+        let stride = std::mem::size_of_val(&INSTANCES[0]);
+        w.buffer_create(slab, buffer_kind::INSTANCE | buffer_kind::APPEND, (2 * stride) as u64, Attr::default());
+        w.buffer_update(slab, 0, &rows[..stride]);
         w.frame_begin(n, FrameMeta::default());
         w.pass(Pass { color: [RT, Id::NONE, Id::NONE, Id::NONE], depth: Id::NONE, load: [pass_load::CLEAR; 5], clear: [[0.0, 0.0, 1.0, 1.0]; 4], viewport: [0.0, 0.0, 32.0, 32.0], dpi: 1.0, ..Default::default() });
         let base = Draw { vb: QUAD, ib: INDEX, index: [0, 6], scissor: [f32::NAN; 4], bounds: [f32::NAN; 4], ..Default::default() };
-        w.draw(Draw { pipeline: SOLID, inst: Inst::inline(Slice::of(&INSTANCES[0][..]), 1), ..base });
+        let inst = Inst::buffer(slab, 0, 1);
+        w.draw(Draw { pipeline: SOLID, inst, ..base });
         w.frame_end(RT, target::TEXTURE);
+        w.buffer_update(slab, stride as u64, &rows[stride..2 * stride]);
         w.frame_begin(n + 1, FrameMeta::default());
         w.pass(Pass { color: [Id::NONE; 4], depth: Id::NONE, load: [pass_load::CLEAR; 5], clear: [[0.0, 0.0, 0.0, 1.0]; 4], viewport: [0.0, 0.0, W as f32, H as f32], dpi: 1.0, ..Default::default() });
         let ids = w.put_ids(&[RT]);
-        w.draw(Draw { pipeline: SAMPLED, inst: Inst::inline(Slice::of(&INSTANCES[1][..]), 1), tex: ids, ..base });
+        let inst = Inst::buffer(slab, 1, 1);
+        w.draw(Draw { pipeline: SAMPLED, inst, tex: ids, ..base });
         w.frame_end(WIN, target::WINDOW);
     };
     let mut n = n + 10;
@@ -236,13 +250,22 @@ fn a_captured_frame_replays_to_the_same_pixels() {
     hal.submit(&w.buf());
     let mut live2 = Vec::new();
     until(&hal, sid, &mut store, |e| match e {
-        HalEvent::Readback { req: 98, pixels, .. } => {
+        HalEvent::Readback { req: 98, lease, .. } => {
+            // SAFETY: this process pumped the event and takes its lease once.
+            let pixels = unsafe { makepad_hal::lease::Held::from_payload(lease) }.unwrap();
             live2 = pixels.to_vec();
             true
         }
         _ => false,
     });
     let mut cap2 = (*framecap::wait(seq, Duration::from_secs(10)).expect("the two-packet capture")).clone();
+    let reply = makepad_remote::cmd::answer(|req, out| { framecap::dispatch(req, out); }, "cap frame");
+    let reply = std::str::from_utf8(&reply).unwrap();
+    let age = reply.lines().nth(1) // first answer line after the measurement header
+        .and_then(|line| line.strip_prefix(&format!("F{} was recorded ", cap2.frame)))
+        .and_then(|rest| rest.strip_suffix(" ago and is the newest capture; cap grab records the current frame."))
+        .and_then(|age| age.split_once(' '));
+    assert!(age.is_some_and(|(n, unit)| n.parse::<f64>().is_ok() && matches!(unit, "s" | "min" | "h")), "{reply}");
     cap2.backend = info.backend;
     cap2.dialect = info.dialect;
     assert_eq!((cap2.passes.len(), cap2.draws.len()), (2, 2), "both packets recorded");

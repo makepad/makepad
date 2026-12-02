@@ -22,7 +22,7 @@ use std::sync::Arc;
 /// holds N; `MAKEPAD_WIN_LATENCY=1` trades that for the lowest latency (drawing/ink).
 fn latency() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| if std::env::var("MAKEPAD_WIN_LATENCY").ok().as_deref() == Some("1") { 1 } else { 2 })
+    *V.get_or_init(|| if relax_api::env::var("MAKEPAD_WIN_LATENCY").ok().as_deref() == Some("1") { 1 } else { 2 })
 }
 
 struct Chain {
@@ -99,6 +99,11 @@ impl Chains {
         };
         shell.set_waitable(key, latency);
         Ok(Chain { swap, native, size, waitable, buffers: desc.BufferCount, logged_present: false, logged_composed: false, alpha, tree, composed: false, failed_uppers: Vec::new() })
+    }
+
+    /// The bytes and count of the back buffers of window `key`'s swapchain, if it has one.
+    pub fn back_buffers(&self, key: Key) -> Option<(u64, u32)> {
+        self.map.get(&key).map(|c| (c.size[0].max(1) as u64 * c.size[1].max(1) as u64 * 4 * c.buffers as u64, c.buffers))
     }
 
     /// Copies `image` into the window's back buffer and presents it. False when the window has
@@ -204,6 +209,9 @@ impl Chains {
         }
         // S_OK, or DXGI_STATUS_OCCLUDED (the window is not visible; the frame still counts)
         shell.presented(key);
+        if chain.waitable {
+            shell.measure_refresh(key, unsafe { chain.swap.GetFrameStatistics() }.ok());
+        }
         true
     }
 

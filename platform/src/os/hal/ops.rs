@@ -89,6 +89,13 @@ impl Cx {
         self.hal.focused.filter(|w| self.windows.is_valid(*w)).or_else(|| self.windows.id_iter().find(|w| self.hal.window_ready(*w)))
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn hal_send_pending_ime_hide(&mut self) {
+        self.hal.pending_ime_hide = false;
+        let w = self.hal_target_window();
+        self.hal.frames.w.ime_hide(w);
+    }
+
     /// Layout points of `window_id` (when it exists) in native window points.
     fn hal_native_points(&self, window_id: Option<WindowId>, p: crate::makepad_math::Vec2d) -> crate::makepad_math::Vec2d {
         match window_id {
@@ -117,7 +124,9 @@ impl Cx {
         // system or the host stands for it
         if self.hal.xr.as_ref().is_some_and(|xr| xr.window == window_id) { return; }
         if self.hal.hosted.is_some() {
-            self.hal_hosted_create_window(window_id);
+            if !self.windows[window_id].notice {
+                self.hal_hosted_create_window(window_id);
+            }
             return;
         }
         let dpi = self.hal.info.map_or(1.0, |i| i.dpi as f64);
@@ -137,7 +146,9 @@ impl Cx {
                 }
                 // no position: the window system places it (a NaN position says so)
                 let nan = crate::makepad_math::dvec2(f64::NAN, f64::NAN);
-                if window.dropdown {
+                if window.notice {
+                    (window_kind::NOTICE, Id::NONE, nan, size)
+                } else if window.dropdown {
                     // placed at its tray by `WindowAtTray`
                     (window_kind::DROPDOWN, Id::NONE, nan, size)
                 } else {
@@ -158,10 +169,16 @@ impl Cx {
         let title = window.create_title.clone();
         let visuals = window.window_visuals();
         let kind = kind | exact | macos_window_style(&window.macos);
-        let fullscreen = window.is_fullscreen;
-        // a dropdown never takes the host's window (`makepad run`'s load screen): the app's
-        // first regular window does
-        let adopt = kind & 0xff != window_kind::DROPDOWN && !std::mem::replace(&mut self.hal.window_created, true);
+        let state = if window.is_fullscreen {
+            Some(window_state::FULLSCREEN)
+        } else if window.create_maximized {
+            Some(window_state::MAXIMIZE)
+        } else {
+            None
+        };
+        // Keep the host's window (the load screen) for the app's first regular window.
+        let adopt = !matches!(kind & 0xff, window_kind::DROPDOWN | window_kind::NOTICE)
+            && !std::mem::replace(&mut self.hal.window_created, true);
         let fb = &mut self.hal.frames;
         fb.w.window_create(id, kind, parent, [position.x as f32, position.y as f32, size.x as f32, size.y as f32], adopt);
         if !title.is_empty() {
@@ -172,8 +189,8 @@ impl Cx {
         if cfg!(target_os = "macos") {
             fb.w.window_dpi_override(id, window.dpi_override.and_then(crate::window::CxWindow::valid_dpi_factor).unwrap_or(0.0));
         }
-        if fullscreen {
-            fb.w.window_state(id, window_state::FULLSCREEN);
+        if let Some(state) = state {
+            fb.w.window_state(id, state);
         }
         fb.w.window_visuals(id, visuals.transparent as u32 | (visuals.backdrop as u32) << 8, [visuals.backdrop_intensity, 0.0, 0.0, 0.0]);
         self.hal.windows.insert(window_id.0, super::HalWindow::default());
@@ -201,18 +218,8 @@ impl Cx {
     }
 
     fn hal_file_dialog(&mut self, kind: DialogKind, settings: crate::file_dialogs::FileDialog) {
-        // A host that draws the pickers for its children (the Linux WM: a hosted child has no
-        // display of its own to show one on) gets the request, and its answer arrives as the
-        // same `FileDialogAction` (hosted_relay.rs).
-        if self.hal.hosted.is_some() && crate::hosted_relay::host_serves_file_dialogs() {
-            let name = match kind {
-                DialogKind::SelectFile => "select_file",
-                DialogKind::SaveFile => "save_file",
-                DialogKind::SelectFolder => "select_folder",
-                DialogKind::SaveFolder => "save_folder",
-            };
-            let relay = crate::hosted_relay::relay_file_dialog(name, &settings);
-            Self::send_studio_message(crate::studio::AppToStudio::Relay(crate::studio::ChildRelay::FileDialog(relay)));
+        #[cfg(unix)]
+        if crate::confine::delivery::route_dialog(self, crate::confine::state(), kind, &settings) {
             return;
         }
         self.hal.next_dialog += 1;
@@ -237,11 +244,38 @@ impl Cx {
         fb.w.file_dialog(req, kind as u32 | (settings.multiple as u32) << 8, title, location, filename, strs.len() as u32, &bytes);
     }
 
+    fn hal_print_pdf(&mut self, id: crate::print::PrintId, job: crate::print::PrintJob) {
+        // Reuse wire ids only after the preceding request has completed.
+        loop {
+            self.hal.next_print = self.hal.next_print.wrapping_add(1);
+            if !self.hal.prints.contains_key(&self.hal.next_print) {
+                break;
+            }
+        }
+        let req = self.hal.next_print;
+        self.hal.prints.insert(req, id);
+        let fb = &mut self.hal.frames;
+        let title = fb.intern(&job.title);
+        fb.w.print_pdf(req, title, &job.pdf);
+    }
+
+    /// A hosted app's window `w` shows no window buttons of its own (`show`) or does: its host
+    /// gives it its own where it does not (`hosted_window_op::HOST_BUTTONS`).
+    fn hal_hosted_buttons(&mut self, w: WindowId, show: bool) {
+        if self.windows[w].is_created {
+            Self::send_hosted_window(makepad_hal::window_controls::HostedWindow { x: show as u8 as f64, ..makepad_hal::window_controls::HostedWindow::new(w.id(), makepad_hal::window_controls::hosted_window_op::HOST_BUTTONS) });
+        }
+    }
+
     /// Drains the platform ops into HAL commands. False when the app asked to quit.
     pub(crate) fn hal_handle_platform_ops(&mut self) -> bool {
+        let _phase = crate::thread::ui_phase(crate::thread::UiPhase::PlatformOps);
         self.native_layer_retire();
+        let mut tray_shown = false;
         while let Some(op) = self.platform_ops.pop_front() {
             match op {
+                CxOsOp::OpenUrl { url, .. } => self.hal_open_url(&url),
+                CxOsOp::BrowserUpdateUrl { .. } | CxOsOp::BrowserHistoryGo(_) => {}
                 CxOsOp::SetOwnChrome(own) => {
                     if let Some(window) = self.windows.id_iter().find(|w| self.windows[*w].is_created) {
                         self.hal.frames.w.window_chrome(hal_window_id(window), own);
@@ -265,7 +299,10 @@ impl Cx {
                 CxOsOp::RelaunchDomain(domain) => self.hal.frames.w.domain_relaunch(domain),
                 CxOsOp::ListDomains(request) => self.hal.frames.w.domain_list(request),
 
-                CxOsOp::CreateWindow(window_id) => self.hal_create_window(window_id, None),
+                CxOsOp::CreateWindow(window_id) => {
+                    self.windows[window_id].shown = !self.windows[window_id].notice;
+                    self.hal_create_window(window_id, None)
+                }
                 CxOsOp::CreatePopupWindow { window_id, parent_window_id, position, size, grab_keyboard } => {
                     let window = &mut self.windows[window_id];
                     window.is_popup = true;
@@ -276,8 +313,22 @@ impl Cx {
                     self.hal_create_window(window_id, Some((parent_window_id, position, size)));
                 }
                 CxOsOp::ResizeWindow(window_id, size) => {
+                    // the size is the app's, in layout points; the window system's are native
+                    // (they differ by a window's `dpi_override`); a position is never scaled
                     let p = self.windows[window_id].window_geom.position;
-                    self.hal.frames.w.window_geom(hal_window_id(window_id), [p.x as f32, p.y as f32, size.x as f32, size.y as f32]);
+                    let size = self.windows[window_id].layout_vec2d_to_native_points(size);
+                    // a hosted app's windows are the host's tiles, whose sizes the host owns: they
+                    // are asked over the hosted wire, the main window's as `HostedResize`, a later
+                    // one's with its id (Linux's hosted transport asks from the WM's shell,
+                    // linux/wm.rs; here the HAL is in-process and keeps hosted geometry)
+                    let asks_host = cfg!(not(target_os = "linux")) && self.hal.hosted.is_some();
+                    if asks_host && self.hal_hosted_extra_window(window_id) {
+                        Self::send_hosted_window(makepad_hal::window_controls::HostedWindow { x: size.x, y: size.y, ..makepad_hal::window_controls::HostedWindow::new(window_id.id(), makepad_hal::window_controls::hosted_window_op::RESIZE) });
+                    } else if asks_host {
+                        Self::send_studio_message(crate::studio::AppToStudio::Custom(makepad_hal::window_controls::HostedResize { w: size.x, h: size.y }.to_json()));
+                    } else {
+                        self.hal.frames.w.window_geom(hal_window_id(window_id), [p.x as f32, p.y as f32, size.x as f32, size.y as f32]);
+                    }
                 }
                 // A hosted app's later windows are windows of their own on the host: what the
                 // app asks of them goes to the host with the window's id; its close is local
@@ -289,17 +340,17 @@ impl Cx {
                         self.hal.close_pending = Some(std::time::Instant::now());
                     }
                 }
-                CxOsOp::MinimizeWindow(w) if self.hal_hosted_extra_window(w) => Self::send_hosted_window(crate::ime::HostedWindow::new(w.id(), crate::ime::hosted_window_op::MINIMIZE)),
-                CxOsOp::MaximizeWindow(w) if self.hal_hosted_extra_window(w) => Self::send_hosted_window(crate::ime::HostedWindow::new(w.id(), crate::ime::hosted_window_op::MAXIMIZE)),
-                CxOsOp::FullscreenWindow(w) if self.hal_hosted_extra_window(w) => Self::send_hosted_window(crate::ime::HostedWindow::new(w.id(), crate::ime::hosted_window_op::FULLSCREEN)),
+                CxOsOp::MinimizeWindow(w) if self.hal_hosted_extra_window(w) => Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::new(w.id(), makepad_hal::window_controls::hosted_window_op::MINIMIZE)),
+                CxOsOp::MaximizeWindow(w) if self.hal_hosted_extra_window(w) => Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::new(w.id(), makepad_hal::window_controls::hosted_window_op::MAXIMIZE)),
+                CxOsOp::FullscreenWindow(w) if self.hal_hosted_extra_window(w) => Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::new(w.id(), makepad_hal::window_controls::hosted_window_op::FULLSCREEN)),
                 CxOsOp::Deminiaturize(w) | CxOsOp::RestoreWindow(w) | CxOsOp::NormalizeWindow(w) if self.hal_hosted_extra_window(w) => {
-                    Self::send_hosted_window(crate::ime::HostedWindow::new(w.id(), crate::ime::hosted_window_op::RESTORE))
+                    Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::new(w.id(), makepad_hal::window_controls::hosted_window_op::RESTORE))
                 }
                 CxOsOp::SetWindowTitle(w, title) if self.hal_hosted_extra_window(w) => {
-                    Self::send_hosted_window(crate::ime::HostedWindow::title(w.id(), &title))
+                    Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::title(w.id(), &title))
                 }
                 CxOsOp::RepositionWindow(w, pos) if self.hal_hosted_extra_window(w) => {
-                    Self::send_hosted_window(crate::ime::HostedWindow { x: pos.x, y: pos.y, ..crate::ime::HostedWindow::new(w.id(), crate::ime::hosted_window_op::MOVE) })
+                    Self::send_hosted_window(makepad_hal::window_controls::HostedWindow { x: pos.x, y: pos.y, ..makepad_hal::window_controls::HostedWindow::new(w.id(), makepad_hal::window_controls::hosted_window_op::MOVE) })
                 }
                 CxOsOp::RepositionWindow(window_id, pos) => {
                     let s = self.windows[window_id].window_geom.inner_size;
@@ -355,8 +406,30 @@ impl Cx {
                 }
                 CxOsOp::MaximizeWindow(w) => self.hal.frames.w.window_state(hal_window_id(w), window_state::MAXIMIZE),
                 CxOsOp::FullscreenWindow(w) => self.hal.frames.w.window_state(hal_window_id(w), window_state::FULLSCREEN),
-                CxOsOp::HideWindow(w) => self.hal.frames.w.window_state(hal_window_id(w), window_state::HIDE),
+                CxOsOp::HideWindow(w) => {
+                    self.windows[w].shown = false;
+                    self.hal.frames.w.window_state(hal_window_id(w), window_state::HIDE)
+                }
+                CxOsOp::ShowWindowNotice(w, place) => {
+                    if self.hal.hosted.is_some() {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| crate::log!("hosted apps do not support notice windows yet"));
+                        continue;
+                    }
+                    use crate::ScreenCorner;
+                    use makepad_hal::screen_corner;
+                    let corner = match place.corner {
+                        ScreenCorner::TopLeft => screen_corner::TOP_LEFT,
+                        ScreenCorner::TopRight => screen_corner::TOP_RIGHT,
+                        ScreenCorner::BottomLeft => screen_corner::BOTTOM_LEFT,
+                        ScreenCorner::BottomRight => screen_corner::BOTTOM_RIGHT,
+                    };
+                    self.windows[w].shown = true;
+                    let size = self.windows[w].layout_vec2d_to_native_points(place.size);
+                    self.hal.frames.w.window_at_corner(hal_window_id(w), corner, size.x as f32, size.y as f32, place.margin as f32);
+                }
                 CxOsOp::ShowWindowAtTray(w, tray, size) => {
+                    self.windows[w].shown = true;
                     // A hosted app (the makepad WM adopted it): the WM places the window under its
                     // tray item (`dropdown.rs`), the size is the app's own layout points.
                     if self.hal.hosted.is_some() {
@@ -369,9 +442,14 @@ impl Cx {
                     self.hal.frames.w.window_at_tray(hal_window_id(w), tray.0, size.x as f32, size.y as f32);
                 }
                 CxOsOp::ShowWindow(w) => {
+                    self.windows[w].shown = true;
                     self.hal.frames.w.window_state(hal_window_id(w), window_state::SHOW);
-                    if self.hal.hosted.is_none() { self.hal.frames.w.activate_app(); }
+                    if self.hal.hosted.is_none() && !self.windows[w].notice { self.hal.frames.w.activate_app(); }
                 }
+                // A hosted app's host gives a window its buttons where the app shows none: it is told
+                // by window id once the window exists there.
+                CxOsOp::HideWindowButtons(w) if self.hal.hosted.is_some() => self.hal_hosted_buttons(w, false),
+                CxOsOp::ShowWindowButtons(w) if self.hal.hosted.is_some() => self.hal_hosted_buttons(w, true),
                 CxOsOp::HideWindowButtons(w) => self.hal.frames.w.window_buttons(hal_window_id(w), false),
                 CxOsOp::ShowWindowButtons(w) => self.hal.frames.w.window_buttons(hal_window_id(w), true),
                 CxOsOp::CenterWindowButtons(w, y_center) => {
@@ -391,7 +469,7 @@ impl Cx {
                 CxOsOp::SetTopmost(w, on) if self.hal.hosted.is_some() => {
                     self.windows[w].window_geom.is_topmost = on;
                     if self.windows[w].is_created {
-                        Self::send_hosted_window(crate::ime::HostedWindow::topmost(w.id(), on));
+                        Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::topmost(w.id(), on));
                     }
                 }
                 CxOsOp::SetTopmost(w, on) => self.hal.frames.w.window_topmost(hal_window_id(w), on),
@@ -425,14 +503,34 @@ impl Cx {
                     self.hal.frames.w.pointer_lock(w, pointer::REPIN)
                 }
                 CxOsOp::ShowTextIME(area, cursor_rect, config) => {
+                    // An input asking for the keyboard right after a hide (e.g., it just took
+                    // focus from another input) keeps the keyboard up.
+                    #[cfg(target_os = "android")]
+                    { self.hal.pending_ime_hide = false; }
+                    let config = ime_config(&config);
+                    // The backend forgets its last show the moment the keyboard closes, so a repeat
+                    // drawn before we've heard about that close would bring the keyboard back.
+                    #[cfg(target_os = "android")]
+                    if !self.hal_is_embedded() && self.hal.ime_shown.replace(config) == Some(config) {
+                        continue;
+                    }
                     // both corners of the caret line (area-relative layout points) in native points
                     let window_id = self.get_window_id_of(&area).unwrap_or(crate::window::CxWindowPool::id_zero());
                     let area_pos = area.clipped_rect(self).pos;
                     let tl = self.windows[window_id].layout_vec2d_to_native_points(area_pos + cursor_rect.pos);
                     let br = self.windows[window_id].layout_vec2d_to_native_points(area_pos + cursor_rect.pos + cursor_rect.size);
-                    self.hal.frames.w.ime_show(hal_window_id(window_id), [tl.x as f32, tl.y as f32, (br.x - tl.x) as f32, (br.y - tl.y) as f32], ime_config(&config));
+                    self.hal.frames.w.ime_show(hal_window_id(window_id), [tl.x as f32, tl.y as f32, (br.x - tl.x) as f32, (br.y - tl.y) as f32], config);
                 }
                 CxOsOp::HideTextIME => {
+                    #[cfg(target_os = "android")]
+                    { self.hal.ime_shown = None; }
+                    // On Android a hide waits until after the next draw, but only the non-hosted
+                    // beat in `hal_run` sends it, so a hosted or embedded session hides right away.
+                    #[cfg(target_os = "android")]
+                    if self.hal.hosted.is_none() && !self.hal.externally_driven {
+                        self.hal.pending_ime_hide = true;
+                        continue;
+                    }
                     let w = self.hal_target_window();
                     self.hal.frames.w.ime_hide(w)
                 }
@@ -479,6 +577,7 @@ impl Cx {
                     self.hal.frames.w.quit();
                     return false;
                 }
+                CxOsOp::CancelQuit => self.hal.frames.w.quit_cancel(),
                 CxOsOp::StartDragging(items) => {
                     // the in-window drag protocol: Drag / Drop are made from the pointer events
                     self.hal.internal_drag_items = Some(std::sync::Arc::new(items));
@@ -525,6 +624,8 @@ impl Cx {
                     fb.w.menu_set(items.len() as u32, &bytes);
                 }
                 CxOsOp::SetTray(tray) => {
+                    // (a tray the desktop shows: below)
+                    tray_shown |= self.trays.contains(&tray.id);
                     // A hosted app's tray is its host's to show (the makepad WM's tray area).
                     if self.hal.hosted.is_some() {
                         Self::send_studio_message(crate::studio::AppToStudio::Relay(crate::studio::ChildRelay::SetTray(crate::tray::relay_tray(&tray))));
@@ -558,6 +659,20 @@ impl Cx {
                     let flags = if tray.dropdown { makepad_hal::tray_flags::DROPDOWN } else { 0 };
                     fb.w.tray_set(tray.id.0, w, h, tooltip, count, flags, &data);
                 }
+                CxOsOp::SetAppBadge(_) if self.hal.hosted.is_some() => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| crate::log!("hosted apps do not support app icon badges"));
+                }
+                CxOsOp::SetAppBadge(label) => {
+                    self.hal.frames.w.app_badge(label.is_some(), label.as_deref().unwrap_or_default().as_bytes());
+                }
+                CxOsOp::RequestAttention if self.hal.hosted.is_some() => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| crate::log!("hosted apps do not support attention requests"));
+                }
+                CxOsOp::RequestAttention => {
+                    self.hal.frames.w.request_attention();
+                }
                 CxOsOp::RemoveTray(id) => {
                     if self.hal.hosted.is_some() {
                         Self::send_studio_message(crate::studio::AppToStudio::Relay(crate::studio::ChildRelay::RemoveTray { tray: id.0 }));
@@ -565,6 +680,17 @@ impl Cx {
                         self.hal.frames.w.tray_remove(id.0);
                     }
                 }
+                CxOsOp::PostNotification(_) | CxOsOp::RemoveNotification(_) if self.hal.hosted.is_some() => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| crate::log!("notify: hosted apps do not support notifications yet"));
+                }
+                CxOsOp::PostNotification(n) => {
+                    let fb = &mut self.hal.frames;
+                    let title = fb.intern(&n.title);
+                    let body = fb.intern(&n.body);
+                    fb.w.notify_post(n.id.0, title, body);
+                }
+                CxOsOp::RemoveNotification(id) => self.hal.frames.w.notify_remove(id.0),
                 // program-side networking, as every backend does it
                 CxOsOp::HttpRequest { request_id, request } => {
                     let _ = self.net.http_start(request_id, request);
@@ -582,13 +708,8 @@ impl Cx {
                     let w = self.hal_target_window();
                     self.hal.frames.w.clipboard_actions(w, false, [0.0; 4], false)
                 }
-                CxOsOp::CopyToClipboard(content) => {
-                    if self.hal.hosted.is_some() {
-                        Self::send_studio_message(crate::studio::AppToStudio::SetClipboard(content));
-                    } else {
-                        self.hal.frames.w.clip_set(content.as_bytes());
-                    }
-                }
+                CxOsOp::CopyToClipboard(write) => self.hal_clipboard_write(write),
+                CxOsOp::ReadClipboard(request) => self.hal_clipboard_read(request),
                 CxOsOp::ShareText(text) => self.hal.frames.w.share_text(text.as_bytes()),
                 // a hosted child's selection is its host's primary selection
                 CxOsOp::SetPrimarySelection(text) => {
@@ -629,6 +750,7 @@ impl Cx {
 
                 // the rest arrive as their own HAL modules (HAL.md phases 1b / 4 / 5)
                 CxOsOp::SelectFileDialog(settings) => self.hal_file_dialog(DialogKind::SelectFile, settings),
+                CxOsOp::PrintPdf(id, job) => self.hal_print_pdf(id, job),
                 CxOsOp::SaveFileDialog(settings) => self.hal_file_dialog(DialogKind::SaveFile, settings),
                 CxOsOp::SelectFolderDialog(settings) => self.hal_file_dialog(DialogKind::SelectFolder, settings),
                 CxOsOp::SaveFolderDialog(settings) => self.hal_file_dialog(DialogKind::SaveFolder, settings),
@@ -639,11 +761,36 @@ impl Cx {
                     self.hal.frames.w.a11y_update(hal_window_id(window), &bytes);
                     self.a11y.recycle_bytes(window, bytes);
                 }
-                CxOsOp::A11yActionDone { req, result } => {
+                CxOsOp::A11yActionDone { req, result, refused } => {
                     if self.a11y_host_consumers != 0 {
+                        if let Some(reason) = refused {
+                            Self::send_studio_message(crate::studio::AppToStudio::InputRefused { req, reason });
+                        }
                         Self::send_studio_message(crate::studio::AppToStudio::A11yActionDone { req, result });
                     }
                     self.hal.frames.w.a11y_action_done(req, result as u32);
+                }
+                CxOsOp::A11yTypeDone { req, refused } => {
+                    if self.a11y_host_consumers != 0 {
+                        if let Some(reason) = refused {
+                            Self::send_studio_message(crate::studio::AppToStudio::InputRefused { req, reason });
+                        }
+                        Self::send_studio_message(crate::studio::AppToStudio::A11yTypeDone { req });
+                    }
+                }
+                CxOsOp::A11yLookupDone { seq } => self.hal.frames.w.a11y_lookup_done(seq),
+                CxOsOp::A11yHostLookupDone { req } => Self::send_studio_message(crate::studio::AppToStudio::A11yLookupDone { req }),
+                CxOsOp::OpenPermissionSettings(permission) => {
+                    #[cfg(any(target_os = "macos", windows))]
+                    if let Some(url) = makepad_hal::confine::permission_settings_url(permission.hal_code()) {
+                        if crate::confine::state().is_locked() {
+                            self.confine_request(crate::confine::BrokerRequest::OpenPermissionSettings { id: LiveId(0), permission });
+                        } else {
+                            self.hal_open_url(url.to_str().expect("static settings URL is ASCII"));
+                        }
+                    }
+                    #[cfg(not(any(target_os = "macos", windows)))]
+                    let _ = permission;
                 }
                 CxOsOp::CheckPermission { permission, request_id } => self.hal_permission(makepad_hal::media::permission_op::CHECK, permission, request_id),
                 CxOsOp::RequestPermission { permission, request_id } => self.hal_permission(makepad_hal::media::permission_op::REQUEST, permission, request_id),
@@ -651,18 +798,36 @@ impl Cx {
                 #[cfg(target_os = "android")]
                 CxOsOp::HapticFeedback(kind) => self.hal_haptic(kind),
                 CxOsOp::StopLocationUpdates => self.hal_location(makepad_hal::media::location_op::STOP),
+                // AVPlayer and other native players send sound directly to the OS, outside the output seam.
                 CxOsOp::PrepareVideoPlayback(video_id, source, camera_preview, _gl_handle, texture_id, autoplay, looping) => {
-                    self.hal_prepare_video(video_id, source, Some(texture_id), autoplay, looping, camera_preview)
+                    self.hal_prepare_video(video_id, source, Some(texture_id), autoplay, looping, camera_preview);
+                    if crate::audio_mute::process_muted() {
+                        self.hal_video_control(video_id, makepad_hal::media::video_op::MUTE, 0);
+                    }
                 }
-                CxOsOp::PrepareAudioPlayback(video_id, source, autoplay, looping) => self.hal_prepare_video(video_id, source, None, autoplay, looping, crate::event::video_playback::CameraPreviewMode::Texture),
+                CxOsOp::PrepareAudioPlayback(video_id, source, autoplay, looping) => {
+                    self.hal_prepare_video(video_id, source, None, autoplay, looping, crate::event::video_playback::CameraPreviewMode::Texture);
+                    if crate::audio_mute::process_muted() {
+                        self.hal_video_control(video_id, makepad_hal::media::video_op::MUTE, 0);
+                    }
+                }
                 CxOsOp::BeginVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::PLAY, 0),
                 CxOsOp::PauseVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::PAUSE, 0),
                 CxOsOp::ResumeVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::RESUME, 0),
                 CxOsOp::MuteVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::MUTE, 0),
-                CxOsOp::UnmuteVideoPlayback(v) => self.hal_video_control(v, makepad_hal::media::video_op::UNMUTE, 0),
+                CxOsOp::UnmuteVideoPlayback(v) => {
+                    if !crate::audio_mute::process_muted() {
+                        self.hal_video_control(v, makepad_hal::media::video_op::UNMUTE, 0);
+                    }
+                }
                 CxOsOp::CleanupVideoPlaybackResources(v) => self.hal_video_control(v, makepad_hal::media::video_op::CLEANUP, 0),
                 CxOsOp::SeekVideoPlayback(v, position_ms) => self.hal_video_control(v, makepad_hal::media::video_op::SEEK, position_ms),
-                CxOsOp::SetVideoVolume(v, volume) => self.hal_video_control(v, makepad_hal::media::video_op::VOLUME, (volume as f32).to_bits() as u64),
+                // Some players (Android's) mute by volume, so a volume change could unmute them.
+                CxOsOp::SetVideoVolume(v, volume) => {
+                    if !crate::audio_mute::process_muted() {
+                        self.hal_video_control(v, makepad_hal::media::video_op::VOLUME, (volume as f32).to_bits() as u64);
+                    }
+                }
                 CxOsOp::SetVideoPlaybackRate(v, rate) => self.hal_video_control(v, makepad_hal::media::video_op::RATE, (rate as f32).to_bits() as u64),
                 CxOsOp::SelectVideoTrack(v, track) => self.hal_video_control(v, makepad_hal::media::video_op::SELECT_VIDEO_TRACK, track as u64),
                 CxOsOp::SelectAudioTrack(v, track) => self.hal_video_control(v, makepad_hal::media::video_op::SELECT_AUDIO_TRACK, track as u64),
@@ -677,6 +842,13 @@ impl Cx {
                 | CxOsOp::XrAdvertiseAnchor(_)
                 | CxOsOp::XrDiscoverAnchor(_) => self.hal.frames.gap("XR render scale and anchors are not on the HAL yet"),
             }
+        }
+        // A tray app shows itself with its tray: when these ops made no window, the first tray the
+        // desktop shows is its first present (the launcher, the JIT's startup and its first-frame
+        // deadline wait for one; `makepad run`'s load screen closes with it). A window app's stays
+        // its first frame, also when its window comes in the same ops as its tray, after it.
+        if tray_shown && !self.windows.id_iter().any(|w| self.windows[w].is_created) {
+            crate::startup_trace_first_present();
         }
         // A zoom queued layout geometry while handling these ops. Deliver it before the
         // next event; AppKit's moved buttons follow through the ordered Chrome/Geom pipe.
@@ -738,5 +910,75 @@ fn cursor_index(c: MouseCursor) -> u32 {
         MouseCursor::NwseResize => cursor::NWSE_RESIZE,
         MouseCursor::ColResize => cursor::COL_RESIZE,
         MouseCursor::RowResize => cursor::ROW_RESIZE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{cx::Cx, event::Event, makepad_math::dvec2, restart::RestartState, window::WindowHandle};
+    use makepad_hal::{window_state, HalCmd};
+
+    #[test]
+    fn notice_kind_reaches_the_hal() {
+        use crate::{CxOsOp, NoticePlace, ScreenCorner};
+        use makepad_hal::{screen_corner, window_kind, Id};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let notice = WindowHandle::new(&mut cx);
+        let regular = WindowHandle::new(&mut cx);
+        cx.windows[notice.window_id()].notice = true;
+        cx.hal_handle_platform_ops();
+        assert!(!cx.windows[notice.window_id()].shown, "the notice starts hidden");
+        assert!(cx.windows[regular.window_id()].shown, "the regular window starts visible");
+        let place = NoticePlace { corner: ScreenCorner::BottomLeft, size: dvec2(320.0, 72.0), margin: 10.0 };
+        cx.platform_ops.push_back(CxOsOp::ShowWindowNotice(notice.window_id(), place));
+        cx.hal_handle_platform_ops();
+        assert!(cx.windows[notice.window_id()].shown, "placing the notice shows it");
+        let w = &cx.hal.frames.w;
+        let creates: Vec<_> = w.cmds().iter().filter_map(|c| match c.decode(w.arena()) {
+            Some(HalCmd::WindowCreate { kind, parent, adopt, .. }) => Some((kind & 0xff, parent, adopt)),
+            _ => None,
+        }).collect();
+        assert_eq!(creates, [(window_kind::NOTICE, Id::NONE, false), (window_kind::NORMAL, Id::NONE, true)],
+            "the notice is parentless and leaves the host window for the first regular window");
+        assert!(w.cmds().iter().any(|c| c.decode(w.arena()) == Some(HalCmd::WindowAtCorner {
+            id: super::hal_window_id(notice.window_id()), corner: screen_corner::BOTTOM_LEFT, w: 320.0, h: 72.0, margin: 10.0
+        })), "the HAL receives the requested corner, size and margin");
+        assert!(!w.cmds().iter().any(|c| matches!(c.decode(w.arena()), Some(HalCmd::ActivateApp {}))),
+            "the show must leave the foreground app alone");
+    }
+
+    /// A restart in place reopens a window as the window system showed it, through the restart
+    /// text the next run reads: a maximized window maximized (it came back as a plain window at
+    /// its maximized frame), a fullscreen one fullscreen, a plain one with no state.
+    #[test]
+    fn a_restart_reopens_a_window_as_it_was_shown() {
+        for (shown, sent) in [
+            (window_state::MAXIMIZE, vec![window_state::MAXIMIZE]),
+            (window_state::FULLSCREEN, vec![window_state::FULLSCREEN]),
+            (window_state::RESTORE, vec![]),
+        ] {
+            let kept = {
+                let mut old = Cx::new(Box::new(|_: &mut Cx, _: &Event| {}));
+                let window = WindowHandle::new(&mut old);
+                old.windows[window.window_id()].is_created = true;
+                old.hal_window_geom(window.window_id(), dvec2(0.0, 25.0), dvec2(1512.0, 900.0), 1.0, shown);
+                RestartState { windows: old.restart_window_frames(), ..Default::default() }.to_text()
+            };
+            let restored = RestartState::from_text(&kept).expect("the kept state reads back");
+            let mut cx = Cx::new(Box::new(|_: &mut Cx, _: &Event| {}));
+            let window = WindowHandle::new(&mut cx);
+            cx.restart_apply_window_frames(&restored.windows);
+            cx.hal_create_window(window.window_id(), None);
+            let w = &cx.hal.frames.w;
+            let states: Vec<u32> = w
+                .cmds()
+                .iter()
+                .filter_map(|c| match c.decode(w.arena()) {
+                    Some(HalCmd::WindowState { state, .. }) => Some(state),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(states, sent, "a window shown in state {shown} reopens with these window states");
+        }
     }
 }

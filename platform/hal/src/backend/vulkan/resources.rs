@@ -1,11 +1,13 @@
 //! Dedicated image memory and host-visible buffer memory, ported from Vulkan's native
 //! allocation paths. Arc leases, held by each submission, retire storage after its fence.
 
+use super::blocks::Placement;
 use super::device::{error, lock, Device};
 use crate::session::TextureObj;
 use crate::types::{format, usage};
 use makepad_vulkan::vk;
-use std::sync::{Arc, Mutex};
+use crate::ledger::{Charge, Pool};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn vk_format(f: u32) -> Option<vk::Format> {
@@ -55,6 +57,7 @@ pub fn image_usage(t: &TextureObj) -> vk::ImageUsageFlags {
     // a depth image is sampled in DEPTH_STENCIL_READ_ONLY layout, which needs the attachment usage too
     if format::is_depth(t.format) { flags |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT; }
     else if t.usage & usage::RENDER_TARGET != 0 { flags |= vk::ImageUsageFlags::COLOR_ATTACHMENT; }
+    if t.usage & usage::STORAGE != 0 { flags |= vk::ImageUsageFlags::STORAGE; }
     flags
 }
 
@@ -82,9 +85,20 @@ pub struct Image {
     pub external: Option<Arc<dyn std::any::Any + Send + Sync>>,
     #[cfg(target_os = "linux")]
     pub(crate) timeline: Option<Arc<super::share::sync::Timeline>>,
+    /// The backend pool an image the backend made for itself is charged to (`in_pool`); a
+    /// handle's image is on its session's ledger instead.
+    pool: OnceLock<Charge>,
+    /// What a kept descriptor set names it by (`sets::serial`).
+    pub serial: u64,
 }
 
 impl Image {
+    /// Charges this image to a backend pool: a ledger row of its own (`Ledger::set_pools`).
+    pub fn in_pool(self: Arc<Self>, pool: Pool) -> Arc<Self> {
+        let _ = self.pool.set(self.dev.pools.charge(pool, self.bytes));
+        self
+    }
+
     /// XRGB external buffers have undefined alpha. Sampling them must still be opaque.
     #[cfg(target_os = "linux")]
     pub(super) fn sample_alpha_one(&mut self) -> Result<(), String> {
@@ -107,19 +121,23 @@ impl Image {
     }
     pub fn new(dev: Arc<Device>, desc: TextureObj) -> Result<Arc<Self>, String> {
         let usage = image_usage(&desc);
-        Self::new_with(dev, desc, vk::SampleCountFlags::TYPE_1, usage)
+        Self::new_with(dev, desc, vk::SampleCountFlags::TYPE_1, usage, false)
     }
 
     /// A multisampled render target of `samples` per pixel shaped like `like` (format, size,
     /// layers): an MSAA pass renders into it and resolves into `like`'s image. Only an
     /// attachment, never sampled or copied.
-    pub fn multisampled(dev: Arc<Device>, like: &TextureObj, samples: u32) -> Result<Arc<Self>, String> {
+    /// `transient`: it lives for one render pass (never stored): a transient attachment, in
+    /// lazily allocated memory where the device offers it (tile GPUs; desktop GPUs do not).
+    pub fn multisampled(dev: Arc<Device>, like: &TextureObj, samples: u32, transient: bool) -> Result<Arc<Self>, String> {
         let desc = TextureObj { mips: 1, lent: None, imported: false, ..like.clone() };
         let usage = if format::is_depth(desc.format) { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT };
-        Self::new_with(dev, desc, vk::SampleCountFlags(samples), usage)
+        let usage = if transient { usage | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT } else { usage };
+        Self::new_with(dev, desc, vk::SampleCountFlags(samples), usage, transient)
     }
 
-    fn new_with(dev: Arc<Device>, desc: TextureObj, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags) -> Result<Arc<Self>, String> {
+    /// `lazy`: in lazily allocated memory where the device has such a type.
+    fn new_with(dev: Arc<Device>, desc: TextureObj, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags, lazy: bool) -> Result<Arc<Self>, String> {
         let fmt = vk_format(desc.format).ok_or("unknown texture format")?;
         if desc.w == 0 || desc.h == 0 || desc.depth == 0 || desc.mips == 0
             || desc.mips > 32 - desc.w.max(desc.h).leading_zeros()
@@ -129,6 +147,7 @@ impl Image {
         }
         let features = dev.formats[desc.format as usize].optimal_tiling_features;
         let mut needed = if samples == vk::SampleCountFlags::TYPE_1 { vk::FormatFeatureFlags::SAMPLED_IMAGE } else { vk::FormatFeatureFlags::empty() };
+        if desc.usage & usage::STORAGE != 0 { needed |= vk::FormatFeatureFlags::STORAGE_IMAGE; }
         if format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT; }
         if desc.usage & usage::RENDER_TARGET != 0 {
             if !format::is_depth(desc.format) { needed |= vk::FormatFeatureFlags::COLOR_ATTACHMENT; }
@@ -145,8 +164,12 @@ impl Image {
         let image = unsafe { dev.raw.create_image(&info, None) }.map_err(error)?;
         let req = unsafe { dev.raw.get_image_memory_requirements(image) };
         let memory = (|| {
-            let ty = dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))?;
+            let lazily = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED;
+            let ty = match dev.memory_type(req.memory_type_bits, lazily) {
+                Ok(ty) if lazy => Ok(ty),
+                _ => dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            }
+            .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty()))?;
             unsafe { dev.raw.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None) }.map_err(error)
         })();
         let memory = match memory {
@@ -171,6 +194,7 @@ impl Image {
     /// An image another owner made and keeps (an XR runtime's swapchain image), in `layout`
     /// now: views of it in `desc`'s format (the image must allow that format), never destroyed
     /// here.
+    #[cfg(target_os = "android")]
     pub unsafe fn borrowed(dev: Arc<Device>, desc: TextureObj, image: vk::Image, layout: vk::ImageLayout) -> Result<Arc<Self>, String> {
         Self::adopt(dev, desc, image, vk::DeviceMemory::null(), 0, layout, None, true)
     }
@@ -179,6 +203,7 @@ impl Image {
     /// image, in its depth read-only layout), of a format the HAL has no texture format for
     /// (`format`): `desc` names a depth stand-in (DEPTH32F) for the bookkeeping, its views are
     /// `format`'s. Sampled as a plain 2D array it reads the depth in .r; never destroyed here.
+    #[cfg(target_os = "android")]
     pub unsafe fn borrowed_depth(dev: Arc<Device>, desc: TextureObj, image: vk::Image, format: vk::Format) -> Result<Arc<Self>, String> {
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(desc.depth);
         let info = vk::ImageViewCreateInfo::default().image(image).format(format).view_type(vk::ImageViewType::TYPE_2D_ARRAY).subresource_range(range);
@@ -189,11 +214,12 @@ impl Image {
         };
         Ok(Arc::new(Self { dev, image, memory: vk::DeviceMemory::null(), view, array_view, cube_view: vk::ImageView::null(), layers: Vec::new(), desc, bytes: 0,
             aspect: vk::ImageAspectFlags::DEPTH, layout: Mutex::new(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL), external_owner: AtomicBool::new(false), borrowed: true,
-            video: Default::default(), external: None, #[cfg(target_os = "linux")] timeline: None }))
+            video: Default::default(), external: None, #[cfg(target_os = "linux")] timeline: None, pool: OnceLock::new(), serial: super::sets::serial() }))
     }
 
     /// A bound external-format image (a decoder's picture) sampled through `video`'s Y'CbCr
     /// conversion: its views carry the conversion.
+    #[cfg(target_os = "android")]
     pub unsafe fn external_video(dev: Arc<Device>, desc: TextureObj, image: vk::Image, memory: vk::DeviceMemory, video: super::device::VideoSampler,
         external: Option<Arc<dyn std::any::Any + Send + Sync>>) -> Result<Arc<Self>, String> {
         let mut conversion = vk::SamplerYcbcrConversionInfo::default().conversion(video.conversion);
@@ -205,10 +231,11 @@ impl Image {
             // (the decoder's contents, acquired from the foreign queue in GENERAL: an acquire from
             // UNDEFINED lets the driver drop them; a compressed (UBWC) picture read so was noise)
             aspect: vk::ImageAspectFlags::COLOR, layout: Mutex::new(vk::ImageLayout::GENERAL), external_owner: AtomicBool::new(false), borrowed: false, video, external,
-            #[cfg(target_os = "linux")] timeline: None }))
+            #[cfg(target_os = "linux")] timeline: None, pool: OnceLock::new(), serial: super::sets::serial() }))
     }
 
     /// The layout the image is in now, as its owner says (an acquired swapchain image).
+    #[cfg(target_os = "android")]
     pub fn set_layout(&self, layout: vk::ImageLayout) {
         *lock(&self.layout) = layout;
     }
@@ -218,10 +245,9 @@ impl Image {
         bytes: u64, layout: vk::ImageLayout, external: Option<Arc<dyn std::any::Any + Send + Sync>>, borrowed: bool) -> Result<Arc<Self>, String> {
         let aspect = if desc.format == format::DEPTH24_STENCIL8 { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL }
             else if format::is_depth(desc.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        dev.charge(bytes);
         let mut out = Self { dev, image, memory, view: vk::ImageView::null(), array_view: vk::ImageView::null(), cube_view: vk::ImageView::null(),
             layers: Vec::new(), desc, bytes, aspect, layout: Mutex::new(layout), external_owner: AtomicBool::new(false), borrowed, video: Default::default(), external,
-            #[cfg(target_os = "linux")] timeline: None };
+            #[cfg(target_os = "linux")] timeline: None, pool: OnceLock::new(), serial: super::sets::serial() };
         let sampled_aspect = if format::is_depth(out.desc.format) { vk::ImageAspectFlags::DEPTH } else { aspect };
         let info = vk::ImageViewCreateInfo::default().image(image).format(vk_format(out.desc.format).ok_or("unknown image format")?)
             .view_type(vk::ImageViewType::TYPE_2D_ARRAY).subresource_range(vk::ImageSubresourceRange::default()
@@ -334,35 +360,80 @@ impl Drop for Image {
                 self.dev.raw.free_memory(self.memory, None);
             }
         }
-        self.dev.uncharge(self.bytes);
     }
 }
 
 pub(crate) struct Buffer {
     pub dev: Arc<Device>,
     pub buffer: vk::Buffer,
-    pub memory: vk::DeviceMemory,
     pub size: u64,
     pub bytes: u64,
-    mapped: usize,
+    /// its memory, mapped for as long as it lives: a range of a block (a retained buffer) or an
+    /// allocation of its own (`scratch`)
+    place: Placement,
     coherent: bool,
+    /// CPU stores to this memory cross the link to a discrete GPU.
+    pub(super) across_link: bool,
+    /// a scratch buffer's backend pool (`scratch`); a handle's buffer is on its session's ledger
+    _charge: Option<Charge>,
+    /// What a kept descriptor set names it by (`sets::serial`).
+    pub serial: u64,
 }
 
 impl Buffer {
     /// A zeroed buffer: a retained buffer is read where the app has not written yet.
     pub fn new(dev: Arc<Device>, size: u64, usage: vk::BufferUsageFlags) -> Result<Arc<Self>, String> {
-        let out = Self::scratch(dev, size, usage)?;
-        unsafe { std::ptr::write_bytes(out.mapped as *mut u8, 0, out.size.max(16) as usize); }
-        out.flush()?;
+        let out = Self::unzeroed(dev, size, usage)?;
+        out.zero(0)?;
+        Ok(Arc::new(out))
+    }
+
+    /// A buffer whose bytes are undefined until [`Self::zero`] or writes of all of them: a
+    /// retained buffer its first updates fill whole is not written twice (zeroing a 38 MB
+    /// instance buffer took as long as its upload).
+    /// Its memory is a range of a block (`blocks`) of `DEVICE_LOCAL | HOST_VISIBLE |
+    /// HOST_COHERENT` memory (ReBAR / heap 0), or of host-visible memory with a diagnostic log
+    /// naming the memory type obtained when the device has none or no room in it.
+    pub fn unzeroed(dev: Arc<Device>, size: u64, usage: vk::BufferUsageFlags) -> Result<Self, String> {
+        let buffer = unsafe { dev.raw.create_buffer(&vk::BufferCreateInfo::default().size(size.max(16)).usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE), None) }.map_err(error)?;
+        let req = unsafe { dev.raw.get_buffer_memory_requirements(buffer) };
+        let address = usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let place = |ty: u32| {
+            let flags = dev.memory.memory_types[ty as usize].property_flags;
+            lock(&dev.blocks).place(&dev, ty, address, flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT), &req).map(|p| (p, flags)).map_err(error)
+        };
+        let host = |why: String| {
+            let ty = dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+                .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE))?;
+            let placed = place(ty)?;
+            if !dev.rebar_fallback_logged.swap(true, Ordering::AcqRel) {
+                let mt = dev.memory.memory_types[ty as usize];
+                eprintln!("[hal-vulkan] Buffer::new ({size} B): no DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory ({why}); fell back to memory_type={ty} (heap={}, flags={:?}) (further fallbacks on this device suppressed)",
+                    mt.heap_index, mt.property_flags);
+            }
+            Ok(placed)
+        };
+        let preferred = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let placed = dev.memory_type(req.memory_type_bits, preferred).and_then(place).or_else(host);
+        let (place, flags) = match placed { Ok(v) => v, Err(e) => { unsafe { dev.raw.destroy_buffer(buffer, None); } return Err(e); } };
+        let out = Self::from_placement(dev, buffer, size, req.size, place, flags, None);
+        unsafe { out.dev.raw.bind_buffer_memory(buffer, place.memory, place.offset).map_err(error)?; }
         Ok(out)
     }
 
+    /// Zeroes the buffer's bytes from `from` on.
+    pub fn zero(&self, from: u64) -> Result<(), String> {
+        let len = self.size.max(16).saturating_sub(from);
+        if len == 0 { return Ok(()); }
+        unsafe { std::ptr::write_bytes((self.place.mapped as *mut u8).add(from as usize), 0, len as usize); }
+        self.flush().map(|_| ())
+    }
+
     /// A buffer whose bytes are undefined until written: upload arenas and readback staging,
-    /// which are read only where they were written (by the CPU or a GPU copy).
-    pub fn scratch(dev: Arc<Device>, size: u64, usage: vk::BufferUsageFlags) -> Result<Arc<Self>, String> {
-        let logical_size = size;
-        let size = size.max(16);
-        let buffer = unsafe { dev.raw.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage)
+    /// which are read only where they were written (by the CPU or a GPU copy). Charged to `pool`.
+    pub fn scratch(dev: Arc<Device>, pool: Pool, size: u64, usage: vk::BufferUsageFlags) -> Result<Arc<Self>, String> {
+        let buffer = unsafe { dev.raw.create_buffer(&vk::BufferCreateInfo::default().size(size.max(16)).usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE), None) }.map_err(error)?;
         let req = unsafe { dev.raw.get_buffer_memory_requirements(buffer) };
         let result = (|| {
@@ -371,76 +442,96 @@ impl Buffer {
             // hundred MB/s, a frame's readback took ~90 ms of the copy-out alone
             let readback = usage.contains(vk::BufferUsageFlags::TRANSFER_DST) && !usage.contains(vk::BufferUsageFlags::TRANSFER_SRC);
             let cached = if readback { dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED).ok() } else { None };
-            let ty = match cached {
+            // An upload arena on a discrete device should accept CPU writes in system memory,
+            // even if the driver's first host-visible coherent type is BAR memory.
+            let host_upload = if pool == Pool::UploadArena && dev.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
+                let host_bits = (0..dev.memory.memory_type_count).fold(req.memory_type_bits, |bits, i| {
+                    if dev.memory.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) { bits & !(1 << i) } else { bits }
+                });
+                dev.memory_type(host_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+                    .or_else(|_| dev.memory_type(host_bits, vk::MemoryPropertyFlags::HOST_VISIBLE)).ok()
+            } else { None };
+            let ty = match cached.or(host_upload) {
                 Some(ty) => ty,
                 None => dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
                     .or_else(|_| dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE))?,
             };
-            let memory = unsafe { dev.raw.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None) }.map_err(error)?;
-            Ok::<_, String>((memory, ty))
+            Ok::<_, String>((super::blocks::own(&dev, ty, false, req.size).map_err(error)?, ty))
         })();
-        let (memory, ty) = match result { Ok(v) => v, Err(e) => { unsafe { dev.raw.destroy_buffer(buffer, None); } return Err(e); } };
-        dev.charge(req.size);
-        let mut out = Self { dev, buffer, memory, size: logical_size, bytes: req.size, mapped: 0,
-            coherent: false };
-        out.coherent = out.dev.memory.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-        unsafe {
-            out.dev.raw.bind_buffer_memory(buffer, memory, 0).map_err(error)?;
-            out.mapped = out.dev.raw.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(error)? as usize;
-        }
+        let (place, ty) = match result { Ok(v) => v, Err(e) => { unsafe { dev.raw.destroy_buffer(buffer, None); } return Err(e); } };
+        let flags = dev.memory.memory_types[ty as usize].property_flags;
+        let charge = Some(dev.pools.charge(pool, req.size));
+        let out = Self::from_placement(dev, buffer, size, req.size, place, flags, charge);
+        unsafe { out.dev.raw.bind_buffer_memory(buffer, place.memory, 0).map_err(error)?; }
         Ok(Arc::new(out))
     }
 
+    fn from_placement(dev: Arc<Device>, buffer: vk::Buffer, size: u64, bytes: u64, place: Placement, flags: vk::MemoryPropertyFlags, charge: Option<Charge>) -> Self {
+        let across_link = dev.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU && flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        Self { dev, buffer, size, bytes, place, across_link, coherent: flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT), _charge: charge, serial: super::sets::serial() }
+    }
+
     /// Only the HAL encoder writes, to fresh storage or an unleased retained buffer.
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), String> {
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<bool, String> {
         self.write_unflushed(offset, data)?;
         self.flush()
     }
 
     pub(super) fn write_unflushed(&self, offset: u64, data: &[u8]) -> Result<(), String> {
-        if offset.checked_add(data.len() as u64).is_none_or(|end| end > self.size) { return Err("buffer write exceeds storage".into()); }
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (self.mapped as *mut u8).add(offset as usize), data.len()); }
+        if offset.checked_add(data.len() as u64).is_none_or(|end| end > self.size) { return Err(format!("Vulkan buffer upload offset={offset} bytes={} exceeds mapped buffer size={}", data.len(), self.size)); }
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (self.place.mapped as *mut u8).add(offset as usize), data.len()); }
         Ok(())
     }
 
-    pub(super) fn flush(&self) -> Result<(), String> {
-        if !self.coherent {
-            unsafe { self.dev.raw.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)]) }.map_err(error)?;
-        }
-        Ok(())
+    /// The buffer's range of its memory (whole non-coherent atoms, or up to the allocation's
+    /// end): what a flush or an invalidation names.
+    fn range(&self, offset: u64, len: u64) -> vk::MappedMemoryRange {
+        let atom = self.dev.properties.limits.non_coherent_atom_size.max(1);
+        let start = offset / atom * atom;
+        let end = (offset + len).div_ceil(atom) * atom;
+        vk::MappedMemoryRange::default().memory(self.place.memory).offset(self.place.offset + start).size(end.min(self.place.size) - start)
     }
 
+    /// Whether publishing the writes required a driver call.
+    pub(super) fn flush(&self) -> Result<bool, String> {
+        if self.coherent { return Ok(false); }
+        unsafe { self.dev.raw.flush_mapped_memory_ranges(&[self.range(0, self.place.size)]) }.map_err(error)?;
+        Ok(true)
+    }
+
+    /// Reads `length` bytes from the buffer.
     pub fn read(&self, length: usize) -> Result<Vec<u8>, String> {
         if length as u64 > self.size { return Err("read exceeds staging buffer".into()); }
-        if !self.coherent {
-            unsafe { self.dev.raw.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)]) }.map_err(error)?;
-        }
-        Ok(unsafe { std::slice::from_raw_parts(self.mapped as *const u8, length) }.to_vec())
+        self.invalidate_range(0, length as u64)?;
+        Ok(unsafe { std::slice::from_raw_parts(self.place.mapped as *const u8, length) }.to_vec())
+    }
+
+    pub(super) fn lease_ptr(&self, offset: u64) -> *const u8 {
+        assert!(offset < self.size);
+        (self.place.mapped + offset as usize) as *const u8
+    }
+
+    pub(super) fn invalidate_range(&self, offset: u64, len: u64) -> Result<(), String> {
+        if self.coherent || len == 0 { return Ok(()); }
+        unsafe { self.dev.raw.invalidate_mapped_memory_ranges(&[self.range(offset, len)]) }.map_err(error)
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn invalidate(&self) -> Result<(), String> {
-        if !self.coherent {
-            unsafe { self.dev.raw.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory).size(vk::WHOLE_SIZE)]) }.map_err(error)?;
-        }
-        Ok(())
+        self.invalidate_range(0, self.size)
     }
 
     /// Caller holds the completed allocation exclusively against writers for the slice's life.
     #[cfg(target_os = "linux")]
     pub(super) unsafe fn completed_bytes(&self, length: usize) -> &[u8] {
-        std::slice::from_raw_parts(self.mapped as *const u8, length.min(self.size as usize))
+        std::slice::from_raw_parts(self.place.mapped as *const u8, length.min(self.size as usize))
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe {
-            if self.mapped != 0 { self.dev.raw.unmap_memory(self.memory); }
-            self.dev.raw.destroy_buffer(self.buffer, None);
-            self.dev.raw.free_memory(self.memory, None);
-        }
-        self.dev.uncharge(self.bytes);
+        unsafe { self.dev.raw.destroy_buffer(self.buffer, None); }
+        lock(&self.dev.blocks).give(&self.dev, &self.place);
     }
 }
 

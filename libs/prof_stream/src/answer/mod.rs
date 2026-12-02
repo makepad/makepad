@@ -1,9 +1,9 @@
 //! The text answers of `makepad inspect`: what an agent (or a person) reads by default; `as=json`
-//! prints the protocol's JSON lines instead (programs; Scope reads the binary `prof` stream).
+//! prints the protocol's JSON lines instead (programs; an app reads the binary `prof` stream).
 //!
 //! Rendered on the client from the answer's JSON lines, so every transport (local socket, hub,
 //! native apps' endpoints) answers in the same words. The one renderer: the inspect client
-//! (relax-compiler) and Scope's Live console both call [`render`]. The rules (profproto.md §5),
+//! (relax-compiler) and an app's Live console both call [`render`]. The rules (profproto.md §5),
 //! for LLM readers first, cheap in tokens and hard to misread:
 //! - answer first: line 1 is the finding with its key number; evidence follows;
 //! - the smallest useful answer; `more:` at the end names the drill-down commands with the ids
@@ -276,6 +276,11 @@ pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 
 pub fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
     v.get(k).and_then(Value::as_arr).unwrap_or(&[])
+}
+
+/// A tally `[["Timer",16],["tasks",2]]` as "Timer 16, tasks 2".
+pub fn tally_text(v: &[Value]) -> String {
+    v.iter().filter_map(|x| x.as_arr()).filter_map(|x| Some(format!("{} {}", x.first()?.as_str()?, num(x.get(1))? as u64))).collect::<Vec<_>>().join(", ")
 }
 
 /// 2-3 significant digits, no trailing zeros: 1234 -> "1234", 12.34 -> "12.3", 0.3141 -> "0.31".

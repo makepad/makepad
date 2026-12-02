@@ -26,6 +26,10 @@ use makepad_windows_sys::Win32::UI::Shell::*;
 use makepad_windows_sys::Win32::UI::WindowsAndMessaging::*;
 use std::cell::{Cell, RefCell};
 
+relax_api::option_layouts! {
+    Place,
+}
+
 /// The icons' callback message.
 const WM_TRAY: u32 = WM_APP + 2;
 const CLASS: &str = "MakepadHalTray";
@@ -161,8 +165,24 @@ fn destroy_icon(icon: Option<HICON>) {
     }
 }
 
-/// `TraySet` of session `sid`: creates the icon or updates it in place.
+/// Whether this process runs in session 0, the services' (a task that runs whether its user is
+/// logged on or not): no desktop a person sees and no shell to show a notification icon in.
+fn services_session() -> bool {
+    use makepad_windows_sys::Win32::System::{RemoteDesktop::ProcessIdToSessionId, Threading::GetCurrentProcessId};
+    let mut session = u32::MAX;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.is_ok() && session == 0
+}
+
+/// `TraySet` of session `sid`: creates the icon or updates it in place. None in the services'
+/// session ([`services_session`]): it says so once.
 pub(super) fn set(sid: u32, id: u64, w: u32, h: u32, alpha: Vec<u8>, tooltip: String, items: Vec<(MenuItem, String)>) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if services_session() {
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[hal-win32] session {sid}: no tray: this process runs in the services' session, with no desktop to show it");
+        }
+        return;
+    }
     let Some(hwnd) = window() else { return };
     let icon = make_icon(w, h, &alpha, LIGHT.get());
     let existing = TRAYS.with_borrow(|t| t.iter().position(|t| t.sid == sid && t.id == id));
@@ -194,7 +214,7 @@ pub(super) fn set(sid: u32, id: u64, w: u32, h: u32, alpha: Vec<u8>, tooltip: St
             }
             let count = t.items.len();
             TRAYS.with_borrow_mut(|trays| trays.push(t));
-            if std::env::var_os("MAKEPAD_TRAY_SELFTEST").is_some() {
+            if relax_api::env::var_os("MAKEPAD_TRAY_SELFTEST").is_some() {
                 // the shell's own click on the new icon, through the icon's callback message
                 eprintln!("tray selftest: notify icon added={added}, {count} menu items; clicking it");
                 unsafe {
@@ -350,7 +370,7 @@ pub(super) fn window_at(sid: u32, hwnd: HWND, tray: u64, w: f32, h: f32) {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(hwnd);
     }
-    if std::env::var_os("MAKEPAD_TRAY_SELFTEST").is_some() {
+    if relax_api::env::var_os("MAKEPAD_TRAY_SELFTEST").is_some() {
         eprintln!(
             "tray selftest: dropdown {width}x{height} px at ({x}, {y}), icon {}x{} px at ({}, {}), work area ({}, {})-({}, {}), scale {}",
             icon.right - icon.left, icon.bottom - icon.top, icon.left, icon.top, work.left, work.top, work.right, work.bottom, p.scale

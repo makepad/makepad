@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 
 #[relax_api(plain)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,6 +110,16 @@ struct Samples {
 }
 static SAMPLES: Mutex<Option<Samples>> = Mutex::new(None);
 
+/// (`hal::end_run`) The recording goes with the run.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn end_run() {
+    ON.store(false, Ordering::Relaxed);
+    CREDIT.store(0, Ordering::Relaxed);
+    SUBMIT.store(0, Ordering::Relaxed);
+    let samples = lock().take();
+    drop(samples);
+}
+
 fn lock() -> std::sync::MutexGuard<'static, Option<Samples>> {
     SAMPLES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -153,6 +163,13 @@ pub fn input(input: Input) {
         Input::ButtonDown => HELD.store(true, Ordering::Relaxed),
         Input::ButtonUp => HELD.store(false, Ordering::Relaxed),
     }
+}
+
+/// What the user is doing now, as the profile files a sample taken now: 0 idle, 1 cursor,
+/// 2 drag, 3 scroll (the report's groups).
+#[relax_api]
+pub fn activity_now() -> u32 {
+    activity(crate::clock_ns()) as u32
 }
 
 fn activity(now: u64) -> usize {
@@ -230,10 +247,12 @@ pub fn count(what: &'static str) {
 /// The app was given frame credit (FrameReady) / submitted a window frame now.
 #[relax_api]
 pub fn credit() { if on() { CREDIT.store(crate::clock_ns(), Ordering::Relaxed); } }
-pub fn credit_at() -> u64 { CREDIT.load(Ordering::Relaxed) }
+#[cfg(target_os = "linux")]
+pub(crate) fn credit_at() -> u64 { CREDIT.load(Ordering::Relaxed) }
 #[relax_api]
 pub fn submitted() { if on() { SUBMIT.store(crate::clock_ns(), Ordering::Relaxed); } }
-pub fn submitted_at() -> u64 { SUBMIT.swap(0, Ordering::Relaxed) }
+#[cfg(target_os = "linux")]
+pub(crate) fn submitted_at() -> u64 { SUBMIT.swap(0, Ordering::Relaxed) }
 
 fn report(samples: &Samples) -> String {
     use std::fmt::Write;

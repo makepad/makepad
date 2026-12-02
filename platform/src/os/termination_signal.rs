@@ -4,9 +4,39 @@ use {
 };
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-static REQUESTED: AtomicBool = AtomicBool::new(false);
-/// A termination was asked for at some point (never cleared).
-static SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Termination requests: one asked for and not taken yet, and whether one ever was (never
+/// cleared). The process has one (`TERMINATION`), which the signal handler raises and every
+/// event loop takes.
+struct Requests {
+    requested: AtomicBool,
+    seen: AtomicBool,
+}
+
+static TERMINATION: Requests = Requests::new();
+
+impl Requests {
+    const fn new() -> Self {
+        Self { requested: AtomicBool::new(false), seen: AtomicBool::new(false) }
+    }
+
+    fn request(&self) {
+        self.seen.store(true, Ordering::Release);
+        self.requested.store(true, Ordering::Release);
+    }
+
+    fn seen(&self) -> bool {
+        self.seen.load(Ordering::Acquire)
+    }
+
+    fn take(&self) -> bool {
+        self.requested.swap(false, Ordering::AcqRel)
+    }
+
+    fn pending(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+}
 
 pub(crate) fn install() {
     if INSTALLED.swap(true, Ordering::AcqRel) {
@@ -18,8 +48,7 @@ pub(crate) fn install() {
 }
 
 fn request() {
-    SEEN.store(true, Ordering::Release);
-    REQUESTED.store(true, Ordering::Release);
+    TERMINATION.request();
     relax_quit_requested();
     SignalToUI::set_internal_signal();
 }
@@ -42,11 +71,16 @@ fn relax_quit_requested() {}
 
 /// Whether SIGTERM/SIGINT/SIGHUP (or the console's close) ever arrived.
 pub(crate) fn seen() -> bool {
-    SEEN.load(Ordering::Acquire)
+    TERMINATION.seen()
 }
 
 pub(crate) fn take_requested() -> bool {
-    REQUESTED.swap(false, Ordering::AcqRel)
+    TERMINATION.take()
+}
+
+/// A termination asked for and not yet taken (`take_requested`).
+pub(crate) fn requested() -> bool {
+    TERMINATION.pending()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -59,7 +93,6 @@ mod native {
         sync::{atomic::AtomicI32, OnceLock},
     };
 
-    #[cfg(target_os = "linux")]
     use std::sync::atomic::AtomicU64;
 
     // Both endpoints live for the process lifetime, including on partial setup
@@ -70,11 +103,13 @@ mod native {
     /// unless it comes within SAME_REQUEST_NS: that is one request delivered twice -- GNU
     /// timeout (and so every x64run/CI wrapper) sends SIGTERM to its child and then to its
     /// process group, and the child's _exit then cut off Relax's quit write of the cache.
-    #[cfg(target_os = "linux")]
     static FIRST_SIGNAL_NS: AtomicU64 = AtomicU64::new(0);
-    #[cfg(target_os = "linux")]
     const SAME_REQUEST_NS: u64 = 250_000_000;
+    /// The clock id differs: 1 on Linux, 6 on Darwin (where 1 is CLOCK_REALTIME-like and not monotonic).
     #[cfg(target_os = "linux")]
+    const CLOCK_MONOTONIC: c_int = 1;
+    #[cfg(target_os = "macos")]
+    const CLOCK_MONOTONIC: c_int = 6;
     #[repr(C)]
     struct Timespec {
         sec: i64,
@@ -91,22 +126,21 @@ mod native {
         #[cfg_attr(target_os = "macos", link_name = "__error")]
         #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
         fn errno_location() -> *mut c_int;
-        #[cfg(target_os = "linux")]
         fn _exit(status: c_int) -> !;
-        #[cfg(target_os = "linux")]
         fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int;
     }
 
     extern "C" fn handle(_: c_int) {
         // Only lock-free atomics and async-signal-safe C calls here. In
         // particular, the UI waker may lock or enter AppKit, so a worker runs it.
-        #[cfg(target_os = "linux")]
         {
             let mut ts = Timespec { sec: 0, nsec: 0 };
-            unsafe { clock_gettime(1, &mut ts) }; // CLOCK_MONOTONIC; async-signal-safe
+            unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) }; // async-signal-safe
             let now = (ts.sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.nsec as u64).max(1);
             if let Err(first) = FIRST_SIGNAL_NS.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire) {
                 if now.saturating_sub(first) >= SAME_REQUEST_NS {
+                    // the exit's cleanup does not run past _exit: the endpoint's files go here
+                    makepad_remote::carrier::unix::withdraw_in_signal();
                     unsafe { _exit(130) };
                 }
             }
@@ -230,11 +264,14 @@ mod native {
 mod tests {
     #[test]
     fn a_request_is_seen_for_good_and_taken_once() {
-        assert!(!super::seen());
-        super::request();
-        assert!(super::seen());
-        assert!(super::take_requested());
-        assert!(!super::take_requested());
-        assert!(super::seen(), "taking the request does not forget it");
+        // Requests of its own: the process's would quit the event loop of every other test
+        // running one (it takes the request as a signal's).
+        let requests = super::Requests::new();
+        assert!(!requests.seen());
+        requests.request();
+        assert!(requests.seen());
+        assert!(requests.take());
+        assert!(!requests.take());
+        assert!(requests.seen(), "taking the request does not forget it");
     }
 }

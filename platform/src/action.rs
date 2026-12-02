@@ -1,6 +1,5 @@
 use crate::app_open::AppOpenPosted;
 use crate::cx::Cx;
-use crate::cx_api::CxOsOp;
 use crate::event::{AppOpenSource, Event};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::file_dialogs::{load_virtual_files_action, FileDialogAction, FileDialogLoadAction};
@@ -132,7 +131,7 @@ impl Cx {
         for open in app_opens {
             // A relaunch of a single-instance app means "show me the app".
             if open.source == AppOpenSource::SecondInstance {
-                self.platform_ops.push_back(CxOsOp::ActivateApp);
+                self.show_to_person();
             }
             self.call_event_handler(&Event::AppOpen(open));
         }
@@ -141,11 +140,10 @@ impl Cx {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_native_file_dialog_action(&mut self, action: &ActionSend) -> bool {
-        let Some(action) = (&**action as &dyn ActionTrait)
-            .downcast_ref::<FileDialogAction>()
-            .cloned()
-        else {
-            return false;
+        let action = match (&**action as &dyn ActionTrait).downcast_ref::<FileDialogAction>() {
+            // Already complete. Forward the original selection without cloning every name and handle.
+            Some(FileDialogAction::FileOpened { .. }) | None => return false,
+            Some(action) => action.clone(),
         };
         match action {
             FileDialogAction::FileSelected { id, paths } => {
@@ -155,7 +153,7 @@ impl Cx {
                 if !pending.want_bytes {
                     return false;
                 }
-                match self.task_pool().submit_internal(crate::thread::Lane::Heavy, move || {
+                match self.task_pool().submit_internal(crate::thread::Class::Background, move || {
                     Cx::post_action(FileDialogLoadAction(load_virtual_files_action(
                         id,
                         paths,

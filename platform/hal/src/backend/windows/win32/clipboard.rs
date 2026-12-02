@@ -1,9 +1,8 @@
-//! The clipboard: Unicode text writes (`ClipSet`) and reads of every representation at once
-//! (`ClipRead` -> `Clipboard`): text, an image (the registered "PNG" format as it is, else a
+//! The clipboard: text and rich-flavour writes (`ClipSet`) and reads of every representation at once
+//! (`ClipRead` -> `Clipboard`): text, HTML, Markdown, an image (the registered "PNG" format as it is, else a
 //! CF_DIBV5 / CF_DIB bitmap converted to PNG on the clipboard worker, never in the WndProc) and
 //! CF_HDROP file lists (file URL + native path). All representations are copied out under one
-//! open of the clipboard. A clipboard another process holds open is tried again on a later timer
-//! turn with the same request id.
+//! open of the clipboard. When another process holds it open, reads and writes wait in order.
 
 use crate::clipboard::ClipboardData;
 use crate::Id;
@@ -14,17 +13,86 @@ use makepad_windows_sys::Win32::System::Memory::*;
 use makepad_windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use makepad_windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use makepad_windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 
-/// The dispatch window's timer that retries busy reads.
+/// The dispatch window's timer that retries a busy clipboard.
 pub(super) const RETRY_TIMER: usize = 0x4d50_0001;
 const RETRY_MS: u32 = 30;
 
+enum ClipboardOp {
+    Read { sid: u32, req: u64 },
+    Write { text: Vec<u16>, html: Option<Vec<u8>>, markdown: String },
+}
+
+#[derive(Default)]
+struct ClipboardQueue {
+    ops: RefCell<VecDeque<ClipboardOp>>,
+    draining: Cell<bool>,
+}
+
+impl ClipboardQueue {
+    /// The first request on an idle queue can run immediately.
+    fn push(&self, op: ClipboardOp) -> bool {
+        let mut ops = self.ops.borrow_mut();
+        let idle = ops.is_empty() && !self.draining.get();
+        ops.push_back(op);
+        idle
+    }
+
+    fn drain(&self, mut try_op: impl FnMut(&ClipboardOp) -> bool) -> bool {
+        // Win32 can dispatch another message during a clipboard call.
+        if self.draining.replace(true) {
+            return false;
+        }
+        let drained = loop {
+            let Some(op) = self.ops.borrow_mut().pop_front() else { break true };
+            if !try_op(&op) {
+                self.ops.borrow_mut().push_front(op);
+                break false;
+            }
+        };
+        self.draining.set(false);
+        drained
+    }
+}
+
 thread_local! {
-    /// reads waiting for the clipboard: (session, request)
-    static PENDING: RefCell<Vec<(u32, u64)>> = const { RefCell::new(Vec::new()) };
+    static PENDING: ClipboardQueue = ClipboardQueue::default();
+}
+
+#[cfg(test)]
+#[test]
+fn busy_write_keeps_its_place_between_reads() {
+    let queue = ClipboardQueue::default();
+    let read = |req| ClipboardOp::Read { sid: 1, req };
+    let write = ClipboardOp::Write { text: wide("copy"), html: None, markdown: String::new() };
+    assert!(queue.push(read(1)), "the first read can run immediately");
+    assert!(!queue.push(write), "the write waits behind the first read");
+    assert!(!queue.push(read(2)), "the second read waits behind the write");
+
+    let mut reads = Vec::new();
+    assert!(!queue.drain(|op| match op {
+        ClipboardOp::Read { req, .. } => { reads.push(*req); true }
+        ClipboardOp::Write { .. } => false,
+    }), "a refused write keeps the timer running");
+    assert_eq!(reads, [1], "the first turn stops at the busy write");
+    assert!(!queue.push(read(3)), "a new read joins the back of the queue");
+
+    let mut clipboard = Vec::new();
+    assert!(queue.drain(|op| {
+        match op {
+            ClipboardOp::Write { text, .. } => clipboard.clone_from(text),
+            ClipboardOp::Read { req, .. } => {
+                assert_eq!(clipboard, wide("copy"), "read {req} sees the retried write");
+                reads.push(*req);
+            }
+        }
+        true
+    }), "a successful retry drains the queue");
+    assert_eq!(reads, [1, 2, 3], "each read runs once in request order");
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -48,29 +116,109 @@ fn utf16_text(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-pub(super) fn set_text(text: &str) {
-    let utf16 = wide(text);
+fn html_format() -> u32 {
+    static FORMAT: OnceLock<u32> = OnceLock::new();
+    *FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(PCWSTR(wide("HTML Format").as_ptr())) })
+}
+
+fn markdown_format() -> u32 {
+    static FORMAT: OnceLock<u32> = OnceLock::new();
+    *FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(PCWSTR(wide("text/markdown").as_ptr())) })
+}
+
+fn build_cf_html(fragment: &str) -> Vec<u8> {
+    let header = |start_html, end_html, start_fragment, end_fragment| {
+        format!("Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n")
+    };
+    let prefix = "<html><body>\r\n<!--StartFragment-->";
+    let suffix = "<!--EndFragment-->\r\n</body></html>";
+    let start_html = header(0usize, 0usize, 0usize, 0usize).len();
+    let start_fragment = start_html + prefix.len();
+    let end_fragment = start_fragment + fragment.len();
+    let end_html = end_fragment + suffix.len();
+    let header = header(start_html, end_html, start_fragment, end_fragment);
+    format!("{header}{prefix}{fragment}{suffix}\0").into_bytes()
+}
+
+fn parse_cf_html(bytes: &[u8]) -> Option<String> {
+    let len = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    let bytes = &bytes[..len];
+    let header_end = bytes.iter().position(|b| *b == b'<').unwrap_or(bytes.len());
+    let header = std::str::from_utf8(&bytes[..header_end]).ok()?;
+    let offset = |name: &str| {
+        header.lines().find_map(|line| line.strip_prefix(name)).and_then(|value| value.trim().parse::<usize>().ok())
+    };
+    if let (Some(start), Some(end)) = (offset("StartFragment:"), offset("EndFragment:")) {
+        if start >= header_end {
+            if let Some(fragment) = bytes.get(start..end).and_then(|b| std::str::from_utf8(b).ok()) {
+                return Some(fragment.to_string());
+            }
+        }
+    }
+    let start_marker = b"<!--StartFragment-->";
+    let end_marker = b"<!--EndFragment-->";
+    let start = bytes.windows(start_marker.len()).position(|b| b == start_marker)? + start_marker.len();
+    let end = bytes[start..].windows(end_marker.len()).position(|b| b == end_marker)? + start;
+    std::str::from_utf8(&bytes[start..end]).ok().map(str::to_string)
+}
+
+#[cfg(test)]
+#[test]
+fn cf_html_round_trip() {
+    let fragment = "<p>Héllo 世界 🦀</p>";
+    let bytes = build_cf_html(fragment);
+    assert_eq!(parse_cf_html(&bytes).as_deref(), Some(fragment), "UTF-8 byte offsets");
+    let html = String::from_utf8(bytes).unwrap();
+    let offsets_only = html.replace("<!--StartFragment-->", "<!--StartContents-->");
+    assert_eq!(parse_cf_html(offsets_only.as_bytes()).as_deref(), Some(fragment), "offsets without a fallback marker");
+    let fallback = html.replace("StartFragment:", "MissingOffset:");
+    assert_eq!(parse_cf_html(fallback.as_bytes()).as_deref(), Some(fragment), "comment marker fallback");
+    assert_eq!(parse_cf_html(b"StartFragment:999\r\nEndFragment:1000\r\n<html></html>"), None, "out-of-range offsets");
+}
+
+unsafe fn set_bytes(format: u32, bytes: &[u8]) {
+    if format == 0 {
+        return;
+    }
+    // GMEM_MOVEABLE: ownership passes to the clipboard on success
+    if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) {
+        let p = GlobalLock(mem) as *mut u8;
+        if p.is_null() {
+            let _ = GlobalFree(Some(mem));
+        } else {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            let _ = GlobalUnlock(mem);
+            if SetClipboardData(format, Some(HANDLE(mem.0))).is_err() {
+                let _ = GlobalFree(Some(mem));
+            }
+        }
+    }
+}
+
+pub(super) fn set(dispatch: HWND, data: ClipboardData) {
+    submit(dispatch, ClipboardOp::Write {
+        text: wide(&data.text),
+        html: (!data.html.is_empty()).then(|| build_cf_html(&data.html)),
+        markdown: data.markdown,
+    });
+}
+
+fn try_write(dispatch: HWND, text: &[u16], html: Option<&[u8]>, markdown: &str) -> bool {
     unsafe {
-        if OpenClipboard(None).is_err() {
-            eprintln!("[hal-win32] clipboard busy: text not copied");
-            return;
+        if OpenClipboard(Some(dispatch)).is_err() {
+            return false;
         }
         let _ = EmptyClipboard();
-        // GMEM_MOVEABLE: ownership passes to the clipboard on success
-        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * 2) {
-            let p = GlobalLock(mem) as *mut u16;
-            if p.is_null() {
-                let _ = GlobalFree(Some(mem));
-            } else {
-                std::ptr::copy_nonoverlapping(utf16.as_ptr(), p, utf16.len());
-                let _ = GlobalUnlock(mem);
-                if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_err() {
-                    let _ = GlobalFree(Some(mem));
-                }
-            }
+        set_bytes(CF_UNICODETEXT.0 as u32, std::slice::from_raw_parts(text.as_ptr().cast(), std::mem::size_of_val(text)));
+        if let Some(html) = html {
+            set_bytes(html_format(), html);
+        }
+        if !markdown.is_empty() {
+            set_bytes(markdown_format(), markdown.as_bytes());
         }
         let _ = CloseClipboard();
     }
+    true
 }
 
 /// The clipboard's text (the paste chord); `None` when there is none or it is busy.
@@ -125,6 +273,18 @@ fn snapshot() -> Option<Snapshot> {
         let mut s = Snapshot { data: ClipboardData::default(), dib: None };
         if let Some(b) = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|h| global_bytes(h)) {
             s.data.text = utf16_text(&b);
+        }
+        let html = html_format();
+        if html != 0 {
+            if let Some(b) = GetClipboardData(html).ok().and_then(|h| global_bytes(h)) {
+                s.data.html = parse_cf_html(&b).unwrap_or_default();
+            }
+        }
+        let markdown = markdown_format();
+        if markdown != 0 {
+            if let Some(b) = GetClipboardData(markdown).ok().and_then(|h| global_bytes(h)) {
+                s.data.markdown = String::from_utf8_lossy(&b).trim_end_matches('\0').to_string();
+            }
         }
         if png_format != 0 && IsClipboardFormatAvailable(png_format).is_ok() {
             if let Some(b) = GetClipboardData(png_format).ok().and_then(|h| global_bytes(h)) {
@@ -196,41 +356,51 @@ fn try_read(sid: u32, req: u64) -> bool {
     true
 }
 
-/// `ClipRead`: answered now, or on a later turn while another process holds the clipboard.
 pub(super) fn read(dispatch: HWND, sid: u32, req: u64) {
-    let queued = PENDING.with_borrow(|p| !p.is_empty());
-    if !queued && try_read(sid, req) {
-        return;
-    }
-    PENDING.with_borrow_mut(|p| p.push((sid, req)));
-    if !queued {
-        if super::log_enabled() {
-            eprintln!("[hal-win32] clipboard busy: read {req} retries");
-        }
-        unsafe {
-            SetTimer(Some(dispatch), RETRY_TIMER, RETRY_MS, None);
-        }
+    submit(dispatch, ClipboardOp::Read { sid, req });
+}
+
+fn try_op(dispatch: HWND, op: &ClipboardOp) -> bool {
+    match op {
+        ClipboardOp::Read { sid, req } => try_read(*sid, *req),
+        ClipboardOp::Write { text, html, markdown } => try_write(dispatch, text, html.as_deref(), markdown),
     }
 }
 
-/// The retry timer: the waiting reads in order, until the clipboard is busy again.
-pub(super) fn retry(dispatch: HWND) {
-    loop {
-        let Some((sid, req)) = PENDING.with_borrow(|p| p.first().copied()) else { break };
-        if !try_read(sid, req) {
-            return;
+fn submit(dispatch: HWND, op: ClipboardOp) {
+    let read_req = match &op {
+        ClipboardOp::Read { req, .. } => Some(*req),
+        ClipboardOp::Write { .. } => None,
+    };
+    PENDING.with(|pending| {
+        if pending.push(op) {
+            if pending.drain(|op| try_op(dispatch, op)) {
+                return;
+            }
+            unsafe {
+                SetTimer(Some(dispatch), RETRY_TIMER, RETRY_MS, None);
+            }
         }
-        PENDING.with_borrow_mut(|p| {
-            p.remove(0);
-        });
-    }
-    unsafe {
-        let _ = KillTimer(Some(dispatch), RETRY_TIMER);
+        if super::log_enabled() {
+            if let Some(req) = read_req {
+                eprintln!("[hal-win32] clipboard busy: read {req} waits");
+            } else {
+                eprintln!("[hal-win32] clipboard busy: write waits");
+            }
+        }
+    });
+}
+
+pub(super) fn retry(dispatch: HWND) {
+    if PENDING.with(|pending| pending.drain(|op| try_op(dispatch, op))) {
+        unsafe {
+            let _ = KillTimer(Some(dispatch), RETRY_TIMER);
+        }
     }
 }
 
 pub(super) fn session_closed(sid: u32) {
-    PENDING.with_borrow_mut(|p| p.retain(|(s, _)| *s != sid));
+    PENDING.with(|pending| pending.ops.borrow_mut().retain(|op| !matches!(op, ClipboardOp::Read { sid: s, .. } if *s == sid)));
 }
 
 /// A device-independent bitmap (BITMAPINFOHEADER / V4 / V5 and its pixels) as RGBA8 rows,

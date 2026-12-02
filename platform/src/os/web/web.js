@@ -18,72 +18,84 @@ export function makepad_device_pixel_ratio(value) {
     return makepad_positive_number(value, 1.0);
 }
 
-// Computes one uniform scale for both axes. CSS dimensions stay untouched;
-// only the drawable is reduced to fit the shared pixel and hardware limits.
+// One uniform scale for both axes, lowered only to fit a page's pixel budget and
+// the device's limits. At the full scale the drawable is the canvas's own
+// device-pixel box: the browser snaps both CSS edges of the canvas to device
+// pixels, and a drawable a pixel smaller than that box is stretched over it and
+// resampled every frame, which blurs all text at fractional ratios. A lowered
+// drawable is floored so it stays within its bounds. The logical size handed to
+// the app is the drawable at the scale, so the app's pass is exactly the drawable.
 export function makepad_compute_webgl_size(
     width,
     height,
     scale_ceiling,
     limits = {},
     pixel_budget = MAKEPAD_WEBGL_PIXEL_BUDGET,
+    left = 0,
+    top = 0,
 ) {
-    const logical_width = Number.isFinite(Number(width)) && Number(width) > 0
+    const css_width = Number.isFinite(Number(width)) && Number(width) > 0
         ? Number(width)
         : 0;
-    const logical_height = Number.isFinite(Number(height)) && Number(height) > 0
+    const css_height = Number.isFinite(Number(height)) && Number(height) > 0
         ? Number(height)
         : 0;
     const max_width = makepad_positive_number(limits.max_width, Number.MAX_SAFE_INTEGER);
     const max_height = makepad_positive_number(limits.max_height, Number.MAX_SAFE_INTEGER);
     const budget = Number(pixel_budget) > 0 ? Number(pixel_budget) : MAKEPAD_WEBGL_PIXEL_BUDGET;
-    let scale = Number(scale_ceiling) > 0 ? Number(scale_ceiling) : 1.0;
+    const requested_scale = Number(scale_ceiling) > 0 ? Number(scale_ceiling) : 1.0;
 
-    if (logical_width === 0 || logical_height === 0) {
+    if (css_width === 0 || css_height === 0) {
         return {
-            logical_width,
-            logical_height,
+            logical_width: css_width,
+            logical_height: css_height,
             width: 0,
             height: 0,
-            scale,
+            scale: requested_scale,
         };
     }
 
     // Dividing the square roots avoids overflowing width * height for hostile
     // or accidentally enormous inputs.
     const budget_scale = Math.sqrt(budget)
-        / Math.sqrt(logical_width)
-        / Math.sqrt(logical_height);
-    scale = Math.min(
-        scale,
+        / Math.sqrt(css_width)
+        / Math.sqrt(css_height);
+    const scale = Math.min(
+        requested_scale,
         budget_scale,
-        max_width / logical_width,
-        max_height / logical_height,
+        max_width / css_width,
+        max_height / css_height,
     );
     if (!Number.isFinite(scale) || scale <= 0) {
         return {
-            logical_width,
-            logical_height,
+            logical_width: css_width,
+            logical_height: css_height,
             width: 0,
             height: 0,
             scale: 0,
         };
     }
 
-    // Flooring keeps rounding from crossing either the pixel or dimension
-    // ceiling. A visible dimension is kept drawable even for extreme aspect
-    // ratios, where exact aspect preservation is impossible at integer size.
-    const physical_width = Math.max(1, Math.min(max_width, Math.floor(logical_width * scale)));
-    const physical_height = Math.max(1, Math.min(max_height, Math.floor(logical_height * scale)));
+    let physical_width = Math.max(1, Math.min(max_width, Math.floor(css_width * scale)));
+    let physical_height = Math.max(1, Math.min(max_height, Math.floor(css_height * scale)));
+    if (scale === requested_scale) {
+        const rounded_width = Math.max(1, Math.round((left + css_width) * scale) - Math.round(left * scale));
+        const rounded_height = Math.max(1, Math.round((top + css_height) * scale) - Math.round(top * scale));
+        if (rounded_width <= max_width && rounded_height <= max_height && rounded_width * rounded_height <= budget) {
+            physical_width = rounded_width;
+            physical_height = rounded_height;
+        }
+    }
     return {
-        logical_width,
-        logical_height,
+        logical_width: physical_width / scale,
+        logical_height: physical_height / scale,
         width: physical_width,
         height: physical_height,
         scale,
     };
 }
 
-// GPU safety (local/agent_state/edits/reports/GPU-SAFETY.md). A page may at
+// GPU safety. A page may at
 // worst lose its own context; it must never queue unbounded GPU work, hold a
 // GPU busy for longer than an operating system tolerates, or leak GPU memory
 // unnoticed. Nothing here refuses work or stops drawing, and nothing is a
@@ -187,7 +199,7 @@ export function makepad_gpu_ledger_set(ledger, kind, object, part, bytes) {
     }
     let entry = ledger.objects.get(object);
     if (!entry) {
-        entry = { kind, parts: new Map(), bytes: 0 };
+        entry = { kind, instance_role: object._instance_ledger_role, parts: new Map(), bytes: 0 };
         ledger.objects.set(object, entry);
     }
     const old = entry.parts.get(part) || 0;
@@ -256,13 +268,18 @@ export function makepad_gpu_ledger_forget_all(ledger) {
 
 export function makepad_gpu_ledger_stats(ledger) {
     let textures = 0;
+    let instance_slab_bytes = 0, instance_mirror_bytes = 0;
     for (const entry of ledger.objects.values()) {
         if (entry.kind === "texture") textures += 1;
+        if (entry.instance_role === "slab") instance_slab_bytes += entry.bytes;
+        if (entry.instance_role === "mirror") instance_mirror_bytes += entry.bytes;
     }
     return {
         live_bytes: makepad_gpu_ledger_total(ledger),
         texture_bytes: ledger.bytes.texture,
         buffer_bytes: ledger.bytes.buffer,
+        instance_slab_bytes,
+        instance_mirror_bytes,
         renderbuffer_bytes: ledger.bytes.renderbuffer,
         live_textures: textures,
         peak_bytes: ledger.peak_bytes,
@@ -1036,6 +1053,8 @@ export class WasmWebBrowser extends WasmBridge {
         this.timers = [];
         // @section clipboard
         this.text_copy_response = "";
+        this.text_copy_html = "";
+        this.text_copy_markdown = "";
         // @end clipboard
         // @section websocket
         this.web_sockets = [];
@@ -1066,6 +1085,9 @@ export class WasmWebBrowser extends WasmBridge {
         this.thread_stack_arena = [];
         this.thread_stack_size = 2 * 1024 * 1024;
         this.ui_wake_queued = false;
+        this.frame_at = NaN;
+        this.frame_timer = 0;
+        this.frame_timer_at = NaN;
         this.buffer_upload_serial = 0;
         this.loader_removed = false;
         this.loader_seen_animation_frame = false;
@@ -1585,6 +1607,8 @@ export class WasmWebBrowser extends WasmBridge {
         if (this.webgl_context_lost || this.xr !== undefined || this.req_anim_frame_id) {
             return;
         }
+        // A frame asked for during an animation frame comes a display frame after it.
+        const in_a_row = this.in_animation_frame;
         this.req_anim_frame_id = window.requestAnimationFrame(time => {
             this.req_anim_frame_id = 0;
             if (this.wasm == null || this.webgl_context_lost) {
@@ -1617,7 +1641,7 @@ export class WasmWebBrowser extends WasmBridge {
             }
             this.gpu_timer_poll();
             const gpu_query = this.gpu_timer_begin();
-            this.to_wasm.ToWasmAnimationFrame({ time: time / 1000.0 });
+            this.to_wasm.ToWasmAnimationFrame({ time: time / 1000.0, in_a_row });
             this.in_animation_frame = true;
             this.do_wasm_pump();
             this.in_animation_frame = false;
@@ -1631,6 +1655,17 @@ export class WasmWebBrowser extends WasmBridge {
                 this.FromWasmRequestAnimationFrame();
             }
         })
+    }
+
+    FromWasmRequestAnimationFrameAt(args) {
+        this.frame_at = args.at;
+    }
+
+    clear_frame_timer() {
+        if (this.frame_timer) {
+            window.clearTimeout(this.frame_timer);
+            this.frame_timer = 0;
+        }
     }
 
     // GPU watchdog (see makepad_create_gpu_watchdog): polls the frames in
@@ -1836,6 +1871,46 @@ export class WasmWebBrowser extends WasmBridge {
     // @section clipboard
     FromWasmTextCopyResponse(args) {
         this.text_copy_response = args.response
+        this.text_copy_html = args.html
+        this.text_copy_markdown = args.markdown
+    }
+
+    // A copy or cut with richer flavours writes them all into the event's clipboard
+    // (text/markdown stays on this browser's clipboard for a paste into a page);
+    // a plain copy leaves the textarea's selected text to the browser.
+    write_copy_flavours(e) {
+        if (!this.text_copy_html && !this.text_copy_markdown) {
+            return;
+        }
+        e.clipboardData.setData('text/plain', this.text_copy_response);
+        if (this.text_copy_html) {
+            e.clipboardData.setData('text/html', this.text_copy_html);
+        }
+        if (this.text_copy_markdown) {
+            e.clipboardData.setData('text/markdown', this.text_copy_markdown);
+        }
+        e.preventDefault();
+    }
+
+    clear_copy_flavours() {
+        this.text_copy_response = "";
+        this.text_copy_html = "";
+        this.text_copy_markdown = "";
+    }
+
+    async FromWasmCopyToClipboard(args) {
+        try {
+            if (args.html) {
+                await navigator.clipboard.write([new ClipboardItem({
+                    'text/plain': new Blob([args.text], {type: 'text/plain'}),
+                    'text/html': new Blob([args.html], {type: 'text/html'})
+                })]);
+            } else {
+                await navigator.clipboard.writeText(args.text);
+            }
+        } catch (error) {
+            console.warn('Clipboard write failed', error);
+        }
     }
     // @end clipboard
 
@@ -3693,10 +3768,30 @@ export class WasmWebBrowser extends WasmBridge {
             let to_wasm = this.to_wasm;
             this.to_wasm = this.new_to_wasm();
             from_wasm = this.wasm_process_msg(to_wasm);
+            // The reply says when the next `time_fps` frame wants its animation frame, if it does.
+            this.frame_at = NaN;
             from_wasm.dispatch_on_app();
             const dispatched = from_wasm;
             from_wasm = null;
             dispatched.free();
+            const at = this.frame_at;
+            if (!Number.isFinite(at) || this.req_anim_frame_id || this.xr !== undefined || this.webgl_context_lost) {
+                this.clear_frame_timer();
+            } else if (!this.frame_timer || this.frame_timer_at !== at) {
+                this.clear_frame_timer();
+                this.frame_timer_at = at;
+                const wait = () => {
+                    this.frame_timer = 0;
+                    const now = this.js_monotonic_now();
+                    if (now >= at) {
+                        this.FromWasmRequestAnimationFrame();
+                        return;
+                    }
+                    // setTimeout counts whole milliseconds, so we round up and check again.
+                    this.frame_timer = window.setTimeout(wait, Math.min(Math.ceil((at - now) * 1000.0), 2147483647));
+                };
+                wait();
+            }
             this.update_startup_loader(performance.now() - started);
         } catch (error) {
             let context_lost = this.webgl_context_lost;
@@ -3782,27 +3877,26 @@ export class WasmWebBrowser extends WasmBridge {
     update_window_info() {
         var w;
         var h;
-        var canvas = this.canvas;
+        let left = 0;
+        let top = 0;
+        const canvas = this.canvas;
 
-        if (canvas.getAttribute("fullpage")) {
-            if (this.detect.is_add_to_homescreen_safari) { // extremely ugly. but whatever.
-                if (window.orientation == 90 || window.orientation == -90) {
-                    h = screen.width;
-                    w = screen.height - 90;
-                }
-                else {
-                    w = screen.width;
-                    h = screen.height - 80;
-                }
+        if (canvas.getAttribute("fullpage") && this.detect.is_add_to_homescreen_safari) { // extremely ugly. but whatever.
+            if (window.orientation == 90 || window.orientation == -90) {
+                h = screen.width;
+                w = screen.height - 90;
             }
             else {
-                w = window.innerWidth;
-                h = window.innerHeight;
+                w = screen.width;
+                h = screen.height - 80;
             }
         }
         else {
-            w = canvas.offsetWidth;
-            h = canvas.offsetHeight;
+            const rect = canvas.getBoundingClientRect();
+            w = rect.width;
+            h = rect.height;
+            left = rect.left;
+            top = rect.top;
         }
         const physical_device_dpi = makepad_device_pixel_ratio(window.devicePixelRatio);
         this.physical_device_dpi = physical_device_dpi;
@@ -3813,6 +3907,8 @@ export class WasmWebBrowser extends WasmBridge {
             Math.min(physical_device_dpi, quality.dpr_ceiling),
             this.webgl_limits,
             quality.pixel_budget,
+            left,
+            top,
         );
         if (canvas.width !== size.width) {
             canvas.width = size.width;
@@ -4274,8 +4370,10 @@ export class WasmWebBrowser extends WasmBridge {
 
         // @section clipboard
         this.handlers.on_cut = e => {
+            this.write_copy_flavours(e);
             setTimeout(_ => {
                 ta.value = "";
+                this.clear_copy_flavours();
                 last_len = 0;
             }, 0)
         }
@@ -4283,8 +4381,10 @@ export class WasmWebBrowser extends WasmBridge {
         ta.addEventListener('cut', e => this.handlers.on_cut(e));
 
         this.handlers.on_copy = e => {
+            this.write_copy_flavours(e);
             setTimeout(_ => {
                 ta.value = "";
+                this.clear_copy_flavours();
                 last_len = 0;
             }, 0)
         }
@@ -4293,6 +4393,15 @@ export class WasmWebBrowser extends WasmBridge {
 
         this.handlers.on_paste = e => {
             was_paste = true;
+            // the reads this paste asks for get what its clipboard holds
+            const data = e.clipboardData;
+            if (data) {
+                this.to_wasm.ToWasmPasteFlavours({
+                    text: data.getData('text/plain'),
+                    html: data.getData('text/html'),
+                    markdown: data.getData('text/markdown'),
+                });
+            }
         }
 
         ta.addEventListener('paste', e => this.handlers.on_paste(e));
@@ -4403,6 +4512,7 @@ export class WasmWebBrowser extends WasmBridge {
             // @section clipboard
             if ((code === 88 || code == 67) && (e.metaKey || e.ctrlKey)) { // copy or cut
                 // we need to request the clipboard
+                this.clear_copy_flavours();
                 this.to_wasm.ToWasmTextCopy();
                 this.do_wasm_pump();
                 ta.value = this.text_copy_response;

@@ -7,7 +7,6 @@
 
 use crate::{
     cx::Cx,
-    draw_list::CxDrawKind,
     texture::{TextureFormat, TextureId},
 };
 
@@ -77,8 +76,7 @@ pub struct GpuDrawListBuffers {
     /// Instance data the list holds on the CPU (recording and retained
     /// publication floats).
     pub instance_cpu_bytes: u64,
-    /// GPU instance buffer bytes of the list's items (the HAL ledger); `None` where
-    /// the backend does not report (WebGL).
+    /// Resident publication bytes attributed to this list on native targets.
     pub instance_gpu_bytes: Option<u64>,
 }
 
@@ -106,13 +104,135 @@ impl GpuInventory {
     pub fn texture_bytes(&self) -> u64 {
         self.textures.iter().map(|t| t.bytes()).sum()
     }
+    pub fn texture_cpu_bytes(&self) -> u64 {
+        self.textures.iter().map(|t| t.cpu_bytes).sum()
+    }
+    pub fn free_slot_gpu_bytes(&self) -> u64 {
+        self.textures
+            .iter()
+            .filter(|t| t.state == GpuTextureState::FreeSlotHeld)
+            .map(|t| t.bytes())
+            .sum()
+    }
+    pub fn free_slot_cpu_bytes(&self) -> u64 {
+        self.textures
+            .iter()
+            .filter(|t| t.state == GpuTextureState::FreeSlotHeld)
+            .map(|t| t.cpu_bytes)
+            .sum()
+    }
     pub fn instance_gpu_bytes(&self) -> u64 {
         self.draw_lists.iter().filter_map(|d| d.instance_gpu_bytes).sum()
     }
+    pub fn instance_cpu_bytes(&self) -> u64 {
+        self.draw_lists.iter().map(|d| d.instance_cpu_bytes).sum()
+    }
+
+    /// JSON-lines report for remote inspection (`gpu_inventory [n=15]`): a
+    /// totals line followed by the largest textures and draw lists by combined
+    /// CPU + GPU byte footprint.
+    pub fn report_json_lines(&self, limit: usize) -> String {
+        let opt_u64 = |v: Option<u64>| v.map(|b| b.to_string()).unwrap_or_else(|| "null".into());
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "{{\"texture_gpu_bytes\":{},\"texture_cpu_bytes\":{},\"free_slot_gpu_bytes\":{},\"free_slot_cpu_bytes\":{},\"retired_texture_bytes\":{},\"instance_gpu_bytes\":{},\"instance_cpu_bytes\":{},\"retained_allocation_bytes\":{},\"geometry_gpu_bytes\":{},\"geometry_cpu_bytes\":{},\"device_bytes\":{},\"textures\":{},\"draw_lists\":{},\"geometries\":{}}}",
+            self.texture_bytes(),
+            self.texture_cpu_bytes(),
+            self.free_slot_gpu_bytes(),
+            self.free_slot_cpu_bytes(),
+            self.retired_texture_bytes,
+            self.instance_gpu_bytes(),
+            self.instance_cpu_bytes(),
+            self.retained_allocation_bytes,
+            opt_u64(self.geometry_gpu_bytes),
+            self.geometry_cpu_bytes,
+            opt_u64(self.device_allocated_bytes),
+            self.textures.len(),
+            self.draw_lists.len(),
+            self.geometries,
+        ));
+
+        let mut tex_idx: Vec<usize> = (0..self.textures.len()).collect();
+        tex_idx.sort_by(|&a, &b| {
+            let ta = &self.textures[a];
+            let tb = &self.textures[b];
+            (tb.cpu_bytes + tb.bytes())
+                .cmp(&(ta.cpu_bytes + ta.bytes()))
+                .then_with(|| ta.slot.cmp(&tb.slot))
+        });
+        for i in tex_idx.into_iter().take(limit) {
+            let t = &self.textures[i];
+            let state = match t.state {
+                GpuTextureState::Live => "live",
+                GpuTextureState::FreeSlotHeld => "free_slot_held",
+            };
+            lines.push(format!(
+                "{{\"kind\":\"texture\",\"slot\":{},\"gen\":{},\"state\":\"{}\",\"format\":{},\"w\":{},\"h\":{},\"mips\":{},\"gpu_bytes\":{},\"texel_bytes\":{},\"cpu_bytes\":{},\"name\":{}}}",
+                t.slot,
+                t.generation,
+                state,
+                json_escape(t.format),
+                t.width,
+                t.height,
+                t.mip_levels,
+                opt_u64(t.gpu_bytes),
+                t.texel_bytes,
+                t.cpu_bytes,
+                json_escape(&t.name()),
+            ));
+        }
+
+        let mut list_idx: Vec<usize> = (0..self.draw_lists.len()).collect();
+        list_idx.sort_by(|&a, &b| {
+            let da = &self.draw_lists[a];
+            let db = &self.draw_lists[b];
+            (db.instance_cpu_bytes + db.instance_gpu_bytes.unwrap_or(0))
+                .cmp(&(da.instance_cpu_bytes + da.instance_gpu_bytes.unwrap_or(0)))
+                .then_with(|| da.draw_list.cmp(&db.draw_list))
+        });
+        for i in list_idx.into_iter().take(limit) {
+            let d = &self.draw_lists[i];
+            lines.push(format!(
+                "{{\"kind\":\"draw_list\",\"draw_list\":{},\"pass\":{},\"draw_calls\":{},\"gpu_bytes\":{},\"cpu_bytes\":{}}}",
+                d.draw_list,
+                json_escape(&d.pass),
+                d.draw_calls,
+                opt_u64(d.instance_gpu_bytes),
+                d.instance_cpu_bytes,
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn format_name(format: &TextureFormat) -> &'static str {
     match format {
+        TextureFormat::Storage { .. } => "Storage",
+        TextureFormat::VecVolume(v) => match v.desc.format {
+            crate::texture::VolumeFormat::R8Unorm => "VecVolumeR8Unorm",
+            crate::texture::VolumeFormat::Rgba8Unorm => "VecVolumeRgba8Unorm",
+        },
         TextureFormat::Unknown => "Unknown",
         TextureFormat::VecBGRAu8_32 { .. } => "VecBGRAu8_32",
         TextureFormat::VecCubeBGRAu8_32 { .. } => "VecCubeBGRAu8_32",
@@ -148,6 +268,11 @@ fn format_name(format: &TextureFormat) -> &'static str {
 /// Bytes per texel (per block for compressed formats, handled apart).
 fn texel_size(format: &TextureFormat) -> u64 {
     match format {
+        TextureFormat::VecVolume(v) => v.desc.format.bytes() as u64,
+        TextureFormat::Storage { format, .. } => {
+            use crate::makepad_script::shader_ir_compute::StorageTextureFormat as F;
+            match format { F::R8unorm => 1, F::R16f => 2, F::Rgba16f => 8, _ => 4 }
+        }
         TextureFormat::VecBGRAu8_32 { .. }
         | TextureFormat::VecCubeBGRAu8_32 { .. }
         | TextureFormat::VecMipBGRAu8_32 { .. }
@@ -169,14 +294,11 @@ fn texel_size(format: &TextureFormat) -> u64 {
     }
 }
 
-/// What the backend measured: allocated bytes per texture, per draw list's instance buffers,
-/// of the geometry buffers, and the device's own total. On native targets this is the HAL's
-/// ledger of the session; a web build's WebGL measures nothing.
+/// HAL allocation measurements and the frame builder's per-list publication bytes.
 #[derive(Default)]
 struct Measured {
     #[cfg(not(target_arch = "wasm32"))]
     textures: std::collections::HashMap<(u32, u32), u64>,
-    #[cfg(not(target_arch = "wasm32"))]
     instances: std::collections::HashMap<usize, u64>,
     geometry: Option<u64>,
     device: Option<u64>,
@@ -196,29 +318,27 @@ impl Measured {
             return Self::default();
         }
         items.truncate((found.count as usize).min(items.len()));
-        let mut buffers = std::collections::HashMap::new();
         let mut m = Self { device: found.has_device.then_some(found.device_allocated), ..Self::default() };
         for item in &items {
             if item.texture {
                 m.textures.insert((item.index, item.gen), item.bytes);
-            } else {
-                buffers.insert((item.index, item.gen), item.bytes);
-                if item.geometry {
-                    *m.geometry.get_or_insert(0) += item.bytes;
-                }
+            } else if item.geometry {
+                *m.geometry.get_or_insert(0) += item.bytes;
             }
         }
-        for (list, id) in cx.hal.frames.instance_buffers() {
-            if let Some(bytes) = buffers.get(&(id.index, id.gen)) {
-                *m.instances.entry(list).or_default() += bytes;
-            }
+        for (list, bytes) in cx.hal.frames.instance_bytes() {
+            *m.instances.entry(list).or_default() += bytes;
         }
         m
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn of(_cx: &Cx) -> Self {
-        Self::default()
+    fn of(cx: &Cx) -> Self {
+        let mut m = Self::default();
+        for (list, bytes) in cx.os.regions.instance_bytes() {
+            *m.instances.entry(list).or_default() += bytes;
+        }
+        m
     }
 
     /// The allocated GPU bytes of a pool texture, where the backend measured them.
@@ -233,15 +353,9 @@ impl Measured {
         None
     }
 
-    /// The GPU bytes of a draw list's instance buffers, where the backend measured them.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The bytes in this list's resident publication regions.
     fn instances(&self, list: usize) -> Option<u64> {
         Some(self.instances.get(&list).copied().unwrap_or(0))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn instances(&self, _list: usize) -> Option<u64> {
-        None
     }
 }
 
@@ -291,6 +405,7 @@ impl Cx {
                 .and_then(|p| pass_names.get(p.0).cloned())
                 .unwrap_or_default();
             let mut buffers = GpuDrawListBuffers { draw_list: index, pass: pass.clone(), ..Default::default() };
+            // what the list holds, up to its high-water mark of items
             for item in &list.draw_items.buffer {
                 if let Some(instances) = &item.instances {
                     buffers.instance_cpu_bytes += (instances.capacity() * 4) as u64;
@@ -298,13 +413,17 @@ impl Cx {
                 if let Some(retained) = &item.retained_instances {
                     buffers.instance_cpu_bytes += (retained.float_len() * 4) as u64;
                 }
-                if let CxDrawKind::DrawCall(call) = &item.kind {
-                    buffers.draw_calls += 1;
-                    for texture in call.texture_slots.iter().flatten() {
-                        if let Some(list) = sampled.get_mut(texture.texture_id().0) {
-                            if !pass.is_empty() && !list.contains(&pass) {
-                                list.push(pass.clone());
-                            }
+            }
+            // what it draws this frame: its recorded items that draw
+            for order in 0..list.draw_item_order_len() {
+                let Some(id) = list.draw_item_id_at_order_index(order) else { continue };
+                let item = &list.draw_items[id];
+                let Some(call) = item.kind.draw_call().filter(|call| self.drawn_instances(item, call) > 0) else { continue };
+                buffers.draw_calls += 1;
+                for texture in call.texture_slots.iter().flatten() {
+                    if let Some(list) = sampled.get_mut(texture.texture_id().0) {
+                        if !pass.is_empty() && !list.contains(&pass) {
+                            list.push(pass.clone());
                         }
                     }
                 }
@@ -322,7 +441,7 @@ impl Cx {
             let gpu_bytes = measured.texture(self, id);
             let (width, height) = texture.alloc.as_ref().map_or((0, 0), |a| (a.width, a.height));
             let cpu_bytes = texture.format.cpu_data_bytes() as u64;
-            if free && gpu_bytes.unwrap_or(0) == 0 && texture.alloc.is_none() {
+            if free && gpu_bytes.unwrap_or(0) == 0 && texture.alloc.is_none() && cpu_bytes == 0 {
                 continue;
             }
             if !free && texture.alloc.is_none() && gpu_bytes.unwrap_or(0) == 0 && cpu_bytes == 0 {
@@ -340,6 +459,7 @@ impl Cx {
                 _ => 1,
             };
             let faces: u64 = match &texture.format {
+                TextureFormat::VecVolume(v) => u64::from(v.desc.extent[2]),
                 TextureFormat::VecCubeBGRAu8_32 { .. } | TextureFormat::RenderCubeBGRAu8 { .. } => 6,
                 TextureFormat::VecArrayMipBGRAu8_32 { layers, .. } | TextureFormat::VecArrayMipCompressed { layers, .. } => (*layers).max(1) as u64,
                 _ => 1,
@@ -385,7 +505,7 @@ impl Cx {
             inv.geometries += 1;
             inv.geometry_cpu_bytes += g.vertices.byte_len() as u64 + g.indices.capacity_bytes() as u64;
         }
-        inv.retained_allocation_bytes = self.draw_lists.1.allocations.bytes() as u64;
+        inv.retained_allocation_bytes = self.draw_lists.1.allocations.physical_bytes();
         inv.geometry_gpu_bytes = measured.geometry;
         inv.device_allocated_bytes = measured.device;
         inv

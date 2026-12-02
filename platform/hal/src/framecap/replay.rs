@@ -74,9 +74,10 @@ pub struct Opts {
 pub struct Replayer {
     hal: Arc<Hal>,
     sid: u32,
+    uniform_align: u32,
     store: EventStore,
     tex: HashMap<Id, Id>,
-    buf: HashMap<Id, Id>,
+    buf: HashMap<Id, Vec<(u32, Id)>>,
     pipe: HashMap<Id, Id>,
     /// the texture the window's passes draw into
     rt: Id,
@@ -100,8 +101,37 @@ fn backend_name(b: u32) -> &'static str {
     }
 }
 
+fn restore_contents(w: &mut CmdWriter, id: Id, t: &CapTexture, bytes: &[u8]) -> Result<(), String> {
+    let volume = t.usage & usage::VOLUME != 0;
+    if volume {
+        let plane = format::level_bytes(t.format, t.w, t.h);
+        if t.depth == 0 || u16::try_from(t.depth).is_err() || t.mips != 1 || u32::try_from(plane).is_err()
+            || plane.checked_mul(u64::from(t.depth)) != Some(bytes.len() as u64) {
+            return Err("invalid captured volume contents".into());
+        }
+    }
+    let mut at = 0usize;
+    for level in 0..t.mips.max(1) {
+        let (lw, lh) = ((t.w >> level).max(1), (t.h >> level).max(1));
+        let n = format::level_bytes(t.format, lw, lh) as usize;
+        for layer in 0..t.depth.max(1) {
+            let Some(part) = bytes.get(at..at + n) else { break };
+            if volume {
+                // A captured plane of a volume is spatial z at level zero.
+                w.texture_update_3d(id, [0, 0, lw, lh], [layer as u16, 1], part);
+            } else {
+                w.texture_update(id, level as u16, [0, 0, lw, lh], layer, part);
+            }
+            at += n;
+        }
+    }
+    Ok(())
+}
+
+#[relax_api::relax_api(loader = "the loader replays a capture on a private HAL: JIT code has no use for it")]
 impl Replayer {
     /// A private HAL with every resource of the capture created and every pipeline compiled.
+    #[relax_api::relax_api(loader = "the loader replays a capture on a private HAL: JIT code has no use for it")]
     pub fn new(c: &Capture) -> Result<Replayer, String> {
         let hal = Hal::new();
         let info = hal.open(&OpenReq { backend: c.backend, flags: open_flags::OFFSCREEN_WINDOWS, dpi_hint: c.dpi.max(1.0), ..Default::default() });
@@ -116,7 +146,7 @@ impl Replayer {
         let biggest = c.textures.iter().map(|t| format::level_bytes(t.format, t.w, t.h) as usize).max().unwrap_or(0);
         let window = format::level_bytes(format::BGRA8, c.size[0], c.size[1]) as usize;
         let store = EventStore::new(sid, 256, biggest.max(window) + (1 << 20));
-        let mut r = Replayer { hal, sid, store, tex: HashMap::new(), buf: HashMap::new(), pipe: HashMap::new(), rt: Id::NONE, frame: 1, req: 1, backend: info.backend, failed: Vec::new(), last_gpu_ns: 0 };
+        let mut r = Replayer { hal, sid, uniform_align: info.effective_uniform_align(), store, tex: HashMap::new(), buf: HashMap::new(), pipe: HashMap::new(), rt: Id::NONE, frame: 1, req: 1, backend: info.backend, failed: Vec::new(), last_gpu_ns: 0 };
         let mut w = CmdWriter::new(sid);
         let mut next = 1u32;
         let mut fresh = || {
@@ -129,26 +159,15 @@ impl Replayer {
             r.tex.insert(t.id, id);
             w.texture_create(id, t.usage | usage::SAMPLED, t.format, t.w, t.h, [t.depth.min(u16::MAX as u32) as u16, t.mips.min(u16::MAX as u32) as u16], Attr::default());
             let Some(bytes) = t.contents.as_ref().filter(|_| !format::is_depth(t.format)) else { continue };
-            let mut at = 0usize;
-            for level in 0..t.mips.max(1) {
-                let (lw, lh) = ((t.w >> level).max(1), (t.h >> level).max(1));
-                let n = format::level_bytes(t.format, lw, lh) as usize;
-                for layer in 0..t.depth.max(1) {
-                    let Some(part) = bytes.get(at..at + n) else { break };
-                    w.texture_update(id, level as u16, [0, 0, lw, lh], layer, part);
-                    at += n;
-                }
-            }
+            restore_contents(&mut w, id, t, bytes)?;
         }
         if c.passes.iter().any(|p| p.is_window()) {
             r.rt = fresh();
             w.texture_create(r.rt, usage::RENDER_TARGET | usage::SAMPLED, format::BGRA8, c.size[0].max(1), c.size[1].max(1), [1, 1], Attr::default());
         }
-        let mut next_buf = 1u32;
-        for b in &c.buffers {
-            let id = Id::new(next_buf, 1);
-            next_buf += 1;
-            r.buf.insert(b.id, id);
+        for (index, b) in c.buffers.iter().enumerate() {
+            let id = Id::new(index as u32 + 1, 1);
+            r.buf.entry(b.id).or_default().push((b.first_pass, id));
             w.buffer_create(id, b.kind, b.size, Attr::default());
             if let Some(bytes) = &b.contents {
                 w.buffer_update(id, 0, &bytes[..bytes.len().min(b.size as usize)]);
@@ -219,11 +238,9 @@ impl Replayer {
         self.tex.get(&id).copied().unwrap_or(Id::NONE)
     }
 
-    fn map_buf(&self, id: Id) -> Id {
-        if id.is_none() {
-            return id;
-        }
-        self.buf.get(&id).copied().unwrap_or(Id::NONE)
+    fn map_buf(&self, id: Id, pass: u32) -> Id {
+        self.buf.get(&id).and_then(|versions| versions.iter().rev().find(|(first, _)| *first <= pass))
+            .map_or(Id::NONE, |&(_, id)| id)
     }
 
     /// The replay id of the colour target draw pass `pass` renders (attachment 0).
@@ -245,10 +262,20 @@ impl Replayer {
             let frame = self.frame;
             self.frame += 1;
             let mut w = CmdWriter::new(self.sid);
+            w.set_uniform_align(self.uniform_align);
             w.frame_begin(frame, FrameMeta::default());
             let mut expected = 0u64;
             for (pi, p) in c.passes.iter().enumerate().take(cut.pass + 1) {
+                let views = p.view_rects.len().max(1);
+                if p.uniforms.len() % views != 0 { return Err("captured pass uniforms do not split evenly across views".into()); }
+                let (uniforms, uniform_stride) = if views == 1 || p.uniforms.is_empty() {
+                    (w.put_uniform_bytes(&p.uniforms), 0)
+                } else {
+                    let blocks: Vec<_> = p.uniforms.chunks_exact(p.uniforms.len() / views).collect();
+                    w.put_pass_views_uniforms(&blocks)
+                };
                 let pass = Pass {
+                    kind: pass_kind::DRAW, dispatches: Range::default(),
                     color: if p.is_window() { [self.rt, Id::NONE, Id::NONE, Id::NONE] } else { p.color.map(|i| self.map_tex(i)) },
                     depth: self.map_tex(p.depth),
                     load: p.load,
@@ -261,10 +288,14 @@ impl Replayer {
                     views: 1,
                     // (and single sampled: the replay's target has no multisampled images)
                     samples: 1,
-                    uniforms: Slice::from_bytes(&p.uniforms),
+                    uniforms, uniform_stride,
                     draws: Range::default(),
                     name: 0,
                     owner: 0,
+                    damage: Range::default(),
+                    damage_since: 0,
+                    // the views side by side, as captured
+                    view_rects: w.put_rects(&p.view_rects),
                 };
                 w.pass(pass);
                 let n = if pi == cut.pass { cut.draws.min(p.draws.len as usize) } else { p.draws.len as usize };
@@ -281,21 +312,26 @@ impl Replayer {
                     let inst_ranges = w.put_pairs(&d.inst_ranges);
                     let tex_ids: Vec<Id> = d.tex.iter().map(|t| self.map_tex(*t)).collect();
                     let tex = w.put_ids(&tex_ids);
+                    let map_buf = |id| self.map_buf(id, d.pass);
+                    let inst = if d.inst_id.is_none() {
+                        Inst::none(d.inst_count)
+                    } else {
+                        let id = map_buf(d.inst_id);
+                        if id.is_none() {
+                            return Err(format!("D{di} reads instance buffer {}:{} missing from the capture", d.inst_id.index, d.inst_id.gen));
+                        }
+                        Inst::buffer(id, d.inst_off, d.inst_count)
+                    };
                     let draw = Draw {
+                        storage_buffers: Range::default(),
                         pipeline,
-                        vb: self.map_buf(d.vb),
-                        ib: self.map_buf(d.ib),
+                        vb: map_buf(d.vb),
+                        ib: map_buf(d.ib),
                         index: d.index,
-                        inst: Inst {
-                            kind: d.inst_kind,
-                            id: if d.inst_kind == Inst::BUFFER { self.map_buf(d.inst_id) } else { Id::NONE },
-                            off: d.inst_off,
-                            count: d.inst_count,
-                            data: if d.inst_kind == Inst::INLINE { Slice::from_bytes(&d.inst_data) } else { Slice::EMPTY },
-                        },
+                        inst,
                         inst_ranges,
-                        uniforms: [Slice::from_bytes(&d.uniforms[0]), Slice::from_bytes(&d.uniforms[1]), Slice::from_bytes(&d.uniforms[2]), Slice::from_bytes(&d.uniforms[3])],
-                        ubufs: d.ubufs.map(|b| self.map_buf(b)),
+                        uniforms: d.uniforms.each_ref().map(|block| w.put_uniform_bytes(block)),
+                        ubufs: d.ubufs.map(map_buf),
                         tex,
                         pick_tex: Range::default(),
                         scissor: d.scissor,
@@ -307,13 +343,14 @@ impl Replayer {
                         item: d.item,
                         list_name: 0,
                         bounds: d.bounds,
+                        damage: 0,
                     };
                     for _ in 0..times {
                         w.draw(draw);
                         expected += 1;
                     }
                     if opts.wire == Some(di) {
-                        w.draw(Draw { flags: (draw.flags | Draw::WIREFRAME) & !Draw::CULL, ..draw });
+                        w.draw(Draw { flags: (draw.flags | Draw::WIREFRAME) & !Draw::CULL_MASK, ..draw });
                         expected += 1;
                     }
                 }
@@ -366,11 +403,13 @@ impl Replayer {
         self.hal.submit(&w2.buf());
         let mut out = Err("no answer".to_string());
         self.until(Duration::from_secs(30), |e| match e {
-            HalEvent::Readback { req: got, status, rect: r, pixels } if got == req => {
-                out = match status {
-                    readback::OK => Ok(Image { w: r[2], h: r[3], rgba: pixels.to_vec(), format: fmt }),
-                    readback::NATIVE => Ok(Image { w: r[2], h: r[3], rgba: to_rgba8(fmt, pixels), format: fmt }),
-                    s => Err(format!("readback status {s}")),
+            HalEvent::Readback { req: got, status, rect: r, lease } if got == req => {
+                // SAFETY: this process pumped the event and takes its lease once.
+                let pixels = unsafe { crate::lease::Held::from_payload(lease) };
+                out = match (status, pixels.as_deref()) {
+                    (readback::OK, Some(pixels)) => Ok(Image { w: r[2], h: r[3], rgba: pixels.to_vec(), format: fmt }),
+                    (readback::NATIVE, Some(pixels)) => Ok(Image { w: r[2], h: r[3], rgba: to_rgba8(fmt, pixels), format: fmt }),
+                    (s, _) => Err(format!("readback status {s}")),
                 };
                 true
             }
@@ -419,4 +458,36 @@ pub fn to_rgba8(fmt: u32, px: &[u8]) -> Vec<u8> {
         _ => out.extend(px.iter().copied()),
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn volume_region_replay() {
+    use crate::HalCmd;
+
+    let mut w = CmdWriter::new(1);
+    let id = Id::new(2, 1);
+    let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    for shape in [usage::VOLUME, usage::ARRAY] {
+        w.clear();
+        let t = CapTexture { id, w: 2, h: 2, depth: 3, mips: 1, usage: usage::SAMPLED | shape,
+            format: format::R8, ..Default::default() };
+        restore_contents(&mut w, id, &t, &pixels).unwrap();
+        let mut planes = 0;
+        for cmd in w.cmds() {
+            let (first, count, rect, bytes) = match cmd.decode(w.arena()) {
+                Some(HalCmd::TextureUpdate3d { xywh, z_depth: [z, d], bytes, .. }) if shape == usage::VOLUME =>
+                    (usize::from(z), usize::from(d), xywh, bytes),
+                Some(HalCmd::TextureUpdate { mip: 0, rect, layer, bytes, .. }) if shape == usage::ARRAY =>
+                    (layer as usize, 1, rect, bytes),
+                _ => panic!("wrong update for captured shape {shape}"),
+            };
+            assert_eq!(rect, [0, 0, 2, 2]);
+            assert_eq!(first, planes);
+            planes += count;
+            // SAFETY: the writer still owns this batch.
+            assert_eq!(unsafe { bytes.as_bytes() }, &pixels[first * 4..planes * 4]);
+        }
+        assert_eq!(planes, 3, "replay restored all three planes");
+    }
 }

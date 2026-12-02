@@ -427,7 +427,7 @@ fn send(this: &Object, action: Actions, arg: ActionArg) -> BOOL {
         return NO;
     }
     let (key, node) = key_of(this);
-    let req = hal::inject_action(
+    let req = hal::inject_os_action(
         key,
         ActionRequest {
             req: 0,

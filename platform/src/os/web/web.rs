@@ -1,10 +1,10 @@
-use makepad_relax::relax;
+use relax_attr::relax;
 use {
     self::super::{from_wasm::*, to_wasm::*, web_media::CxWebMedia},
     crate::{
         cx::{Cx, OsType},
         cx_api::{CxOsApi, CxOsOp, OpenUrlInPlace},
-        draw_pass::CxDrawPassParent,
+        draw_pass::{CxDrawPassParent, TickClock},
         event::{
             DragEvent, DragItem, DragResponse, DropEvent, Event, KeyModifiers, MouseDownEvent,
             MouseMoveEvent, MouseUpEvent, NetworkResponse, ScrollEvent, TextClipboardEvent,
@@ -16,19 +16,19 @@ use {
             assemble_virtual_files, FileDialog, FileDialogAction, VirtualFileData,
         },
         makepad_live_id::*,
-        makepad_wasm_bridge::{FromWasm, FromWasmMsg, ToWasm, ToWasmMsg, WasmDataU8},
+        makepad_wasm_bridge::{FromWasm, FromWasmMsg, ToWasm, ToWasmMsg, WasmDataU8, WasmPtrU8},
         permission::{Permission, PermissionResult, PermissionStatus},
         storage::{
             StorageError, StorageEstimate, StorageList, StorageOp, StorageRequestId,
             StorageRequestKind, StorageResult, StorageStat,
         },
         thread::SignalToUI,
+        ui_progress::GLOBAL_UI_PROGRESS,
+        uniform_stream::UniformStream,
         HttpError, HttpProgress, HttpResponse, Vec2d,
     },
     std::{
-        cell::RefCell,
         panic,
-        rc::Rc,
         sync::{Arc, Mutex},
     },
 };
@@ -36,6 +36,8 @@ use {
 impl Cx {
     pub(crate) fn poll_texture_readbacks(&mut self) {
         if !self.textures.1.readbacks.slots.is_empty() {
+            self.validate_pending_readbacks();
+            self.admit_waiting_readbacks();
             // Let JS report device loss even for tickets awaiting a producer
             // whose render commands have not reached the bridge yet.
             let registrations: Vec<_> = self.textures.1.readbacks.slots.iter()
@@ -69,7 +71,7 @@ impl Cx {
                 width: work.width, height: work.height,
             };
             self.os.texture_readbacks.push(WebTextureReadback {
-                bytes: Arc::<[u8]>::new_uninit_slice(work.width * work.height * 4),
+                bytes: Vec::with_capacity(work.width * work.height * 4),
                 received: 0, work,
             });
             self.os.from_wasm(request);
@@ -94,7 +96,7 @@ impl Cx {
         let error = if !tw.error.is_empty() {
             Some(if tw.error == "allocation changed" { ReadbackError::AllocationChanged } else { ReadbackError::Failed })
         } else if tw.width != capture.work.width || tw.height != capture.work.height || tw.offset != capture.received
-            || data.len() > 256 * 1024 || data.len() > capture.bytes.len().saturating_sub(capture.received) {
+            || data.len() > 256 * 1024 || data.len() > (capture.work.width * capture.work.height * 4).saturating_sub(capture.received) {
             Some(ReadbackError::Failed)
         } else { None };
         if let Some(error) = error {
@@ -104,12 +106,11 @@ impl Cx {
         }
         // JS bounds the total bridge traffic per animation frame, including
         // this copy into the final allocation. Never build a second full Vec.
-        let target = Arc::get_mut(&mut capture.bytes).unwrap();
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), target.as_mut_ptr().add(capture.received).cast::<u8>(), data.len()); }
+        capture.bytes.extend_from_slice(&data);
         capture.received += data.len();
         if tw.complete {
             let capture = self.os.texture_readbacks.remove(index);
-            let result = if capture.received == capture.bytes.len() { Ok(unsafe { capture.bytes.assume_init() }) } else { Err(ReadbackError::Failed) };
+            let result = if capture.received == capture.work.width * capture.work.height * 4 { Ok(crate::HostBuf::from_vec(capture.bytes)) } else { Err(ReadbackError::Failed) };
             capture.work.completion.finish(result);
             self.call_event_handler(&Event::Signal);
         }
@@ -170,9 +171,21 @@ impl Cx {
     /// Queue a WebGL2 PBO/fence readback. The bridge polls the fence on later
     /// animation frames and returns raw RGBA8 bytes without blocking this call.
     pub fn request_render_texture_capture(&mut self, texture: &crate::texture::Texture) -> bool {
-        let Ok(ticket) = texture.read_back(self, Default::default()) else { return false; };
-        self.textures.1.readbacks.slots.iter_mut().find(|slot| slot.result.ticket == ticket).unwrap().legacy = true;
-        true
+        match texture.read_back(self, Default::default()) {
+            Ok(ticket) => {
+                self.textures.1.readbacks.legacy_waiting.retain(|pending| pending != texture);
+                self.textures.1.readbacks.slots.iter_mut().find(|slot| slot.result.ticket == ticket).unwrap().legacy = true;
+                true
+            }
+            Err(crate::texture::ReadbackError::Backpressure) => {
+                self.defer_render_texture_capture(texture);
+                true
+            }
+            Err(_) => {
+                self.textures.1.readbacks.legacy_waiting.retain(|pending| pending != texture);
+                false
+            }
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -244,6 +257,7 @@ impl Cx {
     // incoming to_wasm. There is absolutely no other entrypoint
     // to general rust codeflow than this function. Only the allocators and init
     pub fn process_to_wasm(&mut self, msg_ptr: u32) -> u32 {
+        let _turn = GLOBAL_UI_PROGRESS.enter_turn();
         // A panic=abort trap cannot run dispatch guards. Every JS ingress is
         // a fresh top-level dispatch, so clear the bookkeeping it may leave.
         self.reset_event_dispatch_state();
@@ -279,7 +293,14 @@ impl Cx {
                             .clamp(64 * 1024 * 1024, 1024 * 1024 * 1024)
                     };
                     crate::thread::set_web_available_parallelism(self.cpu_cores);
+                    let max_block = if tw.gpu_info.max_uniform_block_size == 0 {
+                        65_536
+                    } else {
+                        tw.gpu_info.max_uniform_block_size.max(16_384)
+                    };
+                    self.os.uniforms.configure(tw.gpu_info.uniform_buffer_offset_alignment, max_block);
                     self.gpu_info.float_color_targets = tw.gpu_info.float_color_targets;
+                    self.gpu_info.max_texture_size = tw.gpu_info.max_texture_size as usize;
                     self.gpu_info.init_from_info(
                         tw.gpu_info.min_uniform_vectors,
                         tw.gpu_info.vendor,
@@ -329,6 +350,7 @@ impl Cx {
                                 self.platform_ops.push_back(CxOsOp::A11yActionDone {
                                     req: request.req,
                                     result: makepad_a11y::ActionResult::NoSuchNode as u8,
+                                    refused: None,
                                 });
                             }
                         }
@@ -352,6 +374,10 @@ impl Cx {
                     is_animation_frame = Some(tw.time);
                     // A page without threads: this frame may run one deferred job.
                     crate::thread::frame_jobs_new_frame();
+                    if !tw.in_a_row {
+                        self.os.animation_frame_ticks.pause();
+                    }
+                    self.os.animation_frame_ticks.tick(tw.time);
                     if self.new_next_frames.len() != 0 {
                         self.call_next_frame_event(tw.time);
                     }
@@ -377,7 +403,7 @@ impl Cx {
                     } else {
                         panic!()
                     };
-                    self.fingers.process_touch_update_end(&e.touches);
+                    self.end_touch_update(&e.touches);
                 }
 
                 live_id!(ToWasmMouseDown) => {
@@ -430,19 +456,32 @@ impl Cx {
 
                 live_id!(ToWasmGpuInventory) => {
                     let tw = ToWasmGpuInventory::read_to_wasm(&mut to_wasm);
-                    let json = gpu_inventory_json(&self.gpu_inventory());
+                    let json = gpu_inventory_json(&self.gpu_inventory(), self.os.regions.store.stats());
                     self.os.from_wasm(FromWasmGpuInventory { request_id: tw.request_id, json });
                 }
 
                 live_id!(ToWasmTextCopy) => {
-                    let response = Rc::new(RefCell::new(None));
-                    self.call_event_handler(&Event::TextCopy(TextClipboardEvent {
-                        response: response.clone(),
-                    }));
-                    let response = response.borrow_mut().take();
-                    if let Some(response) = response {
-                        self.os.from_wasm(FromWasmTextCopyResponse { response });
+                    let e = TextClipboardEvent::default();
+                    self.call_event_handler(&Event::TextCopy(e.clone()));
+                    if let Some(write) = e.written() {
+                        self.os.from_wasm(FromWasmTextCopyResponse {
+                            response: write.text,
+                            html: write.html.unwrap_or_default(),
+                            markdown: write.markdown.unwrap_or_default(),
+                        });
                     }
+                }
+
+                live_id!(ToWasmPasteFlavours) => {
+                    let tw = ToWasmPasteFlavours::read_to_wasm(&mut to_wasm);
+                    let some = |s: String| Some(s).filter(|s| !s.is_empty());
+                    self.clipboard.web_paste = Some(crate::clipboard_read::ClipboardContent {
+                        supported: true,
+                        text: some(tw.text),
+                        html: some(tw.html),
+                        markdown: some(tw.markdown),
+                        ..Default::default()
+                    });
                 }
 
                 live_id!(ToWasmGpuFrameTimes) => {
@@ -557,7 +596,10 @@ impl Cx {
                         self.handle_script_signals();
                     }
                     if tw.flags & 1 != 0 {
+                        // the signal hooks run first in it
                         self.call_event_handler(&Event::Signal);
+                    } else if tw.flags & 8 != 0 {
+                        self.run_signal_hooks();
                     }
                     if tw.flags & (1 | 4) != 0 {
                         self.dispatch_network_runtime_events();
@@ -625,36 +667,9 @@ impl Cx {
                     self.redraw_all();
                 }
 
-                live_id!(ToWasmRetainedUploadFailed) => {
-                    let failed = ToWasmRetainedUploadFailed::read_to_wasm(&mut to_wasm);
-                    let lists: Vec<_> = self.draw_lists.id_iter().collect();
-                    for list in lists {
-                        for index in 0..self.draw_lists[list].draw_items.len() {
-                            let item = &mut self.draw_lists[list].draw_items[index];
-                            if item.os.inst_vb_id == Some(failed.buffer_id) {
-                                // A failed upload is final for this publication:
-                                // the browser could not allocate or fill the
-                                // buffer, and asking again every frame only
-                                // spins. The item stays off screen until its
-                                // content changes (a new publication).
-                                let publication = item
-                                    .retained_instances
-                                    .as_ref()
-                                    .map_or(item.retained_instance_id, |p| p.id());
-                                item.os.retained_failed = publication;
-                                item.os.retained_publication = None;
-                                item.os.inst_capacity = 0;
-                                item.instance_upload_pending = false;
-                                if let Some(call) = item.kind.draw_call_mut() {
-                                    call.instance_dirty = false;
-                                }
-                                crate::error!(
-                                    "WebGL retained upload failed for draw list {:?} item {}; that content stays off screen until it changes",
-                                    list, index
-                                );
-                            }
-                        }
-                    }
+                live_id!(ToWasmInstanceUploadFailed) => {
+                    let failed = ToWasmInstanceUploadFailed::read_to_wasm(&mut to_wasm);
+                    self.webgl_instance_upload_failed(failed);
                 }
 
                 live_id!(ToWasmWebGLShadersDone) => {
@@ -713,6 +728,7 @@ impl Cx {
                         })
                         .collect();
                     self.call_event_handler(&Event::Drag(DragEvent {
+                        window_id: self.windows.current_id_zero().unwrap_or(crate::window::WindowId(0, 0)),
                         modifiers: Self::web_key_modifiers(tw.modifiers),
                         handled: Arc::new(Mutex::new(false)),
                         abs,
@@ -735,6 +751,7 @@ impl Cx {
                                 self.dpi_override_scale(&mut abs, window_id);
                             }
                             self.call_event_handler(&Event::Drop(DropEvent {
+                                window_id: self.windows.current_id_zero().unwrap_or(crate::window::WindowId(0, 0)),
                                 modifiers: Self::web_key_modifiers(tw.modifiers),
                                 handled: Arc::new(Mutex::new(false)),
                                 abs,
@@ -1047,8 +1064,12 @@ impl Cx {
             self.poll_texture_lifetimes();
             // The script heap's collection, once a frame when it is due, as
             // the desktop loop runs it (the web loop never collected).
+            let rerun = std::mem::take(&mut self.gc_after_draw);
+            if rerun {
+                self.report_live_shader_switches();
+            }
             self.with_vm(|vm| {
-                if vm.heap().needs_gc() {
+                if rerun || vm.heap().needs_gc() {
                     vm.gc();
                 }
             });
@@ -1071,13 +1092,19 @@ impl Cx {
         // a cheap empty-queue check and bounded when work is pending.
         self.retire_webgl_resources();
 
-        if self.any_passes_dirty()
+        let wants_animation_frame = self.any_passes_dirty()
             || self.need_redrawing()
             || self.new_next_frames.len() != 0
             || self.demo_time_repaint
             || self.has_pending_webgl_resource_retirements()
-        {
+            || self.staged_uploads_pending();
+        let ticks = self.os.animation_frame_ticks;
+        if wants_animation_frame {
             self.os.from_wasm(FromWasmRequestAnimationFrame {});
+        } else if let Some(at) = self.time_repaint_tick_wake(ticks.last, ticks.interval) {
+            // The browser often serves this from the display frame it's asked in, where the frame isn't due
+            // yet, so it asks again and lands on its own display frame.
+            self.os.from_wasm(FromWasmRequestAnimationFrameAt { at });
         }
 
         //return wasm pointer to caller
@@ -1085,10 +1112,17 @@ impl Cx {
     }
 
     pub fn handle_repaint(&mut self, time: f64) {
+        self.webgl_staged_uploads();
+        // Record pass commands until the last draw has finished growing the stream.
+        self.os.uniforms.begin_frame();
+        self.os.frame_cmds.clear();
+        std::mem::swap(self.os.from_wasm.as_mut().unwrap(), &mut self.os.frame_cmds);
+        let submitted_before = self.frame_submission_serial();
         let mut passes_todo = Vec::new();
 
-        self.compute_pass_repaint_order(&mut passes_todo);
+        self.compute_pass_repaint_order(&mut passes_todo, time, self.os.animation_frame_ticks.interval);
         self.repaint_id += 1;
+        GLOBAL_UI_PROGRESS.note_repaint(self.repaint_id);
         let pass_time = self.pass_time(time);
         for draw_pass_id in &passes_todo {
             let uniforms_gen = self.next_uniform_gen();
@@ -1115,6 +1149,18 @@ impl Cx {
                 }
             }
         }
+        std::mem::swap(self.os.from_wasm.as_mut().unwrap(), &mut self.os.frame_cmds);
+        if !self.os.uniforms.is_empty() {
+            let data = WasmPtrU8::new(self.os.uniforms.as_bytes());
+            self.os.from_wasm(FromWasmUploadUniformStream { data });
+        }
+        self.os.from_wasm.as_mut().unwrap().append_from(&self.os.frame_cmds);
+        self.os.frame_cmds.clear();
+        // The instance store's frame closes once per repaint that submitted: a closed slab
+        // starts evacuating at one end_frame and drops what stayed behind at the next.
+        if self.frame_submission_serial() > submitted_before {
+            self.webgl_instance_frame_end();
+        }
     }
 
     // empty stub
@@ -1128,6 +1174,20 @@ impl Cx {
         self.native_layer_retire();
         while let Some(op) = self.platform_ops.pop_front() {
             match op {
+                CxOsOp::OpenUrl { url, in_place } => {
+                    self.os.from_wasm(FromWasmOpenUrl {
+                        url,
+                        in_place: matches!(in_place, OpenUrlInPlace::Yes),
+                    });
+                }
+                CxOsOp::BrowserUpdateUrl { url, replace } => {
+                    let (pathname, search, hash) = Self::split_web_location(&url);
+                    self.update_web_location_state(pathname, search, hash);
+                    self.os.from_wasm(FromWasmBrowserUpdateUrl { url, replace });
+                }
+                CxOsOp::BrowserHistoryGo(delta) => {
+                    self.os.from_wasm(FromWasmBrowserHistoryGo { delta: delta as f64 });
+                }
                 CxOsOp::CreateWindow(window_id) => {
                     let title = {
                         let window = &mut self.windows[window_id];
@@ -1194,7 +1254,14 @@ impl Cx {
                     self.os.from_wasm(FromWasmSetDocumentTitle { title });
                 }
                 CxOsOp::SetNativeAppearance(_) => {}
+                CxOsOp::SetAppBadge(_) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| crate::log!("app icon badges are unsupported on web"));
+                }
+                CxOsOp::RequestAttention => {}
+                CxOsOp::PostNotification(_) | CxOsOp::RemoveNotification(_) => {}
                 CxOsOp::BoostFrameRate => {}
+                CxOsOp::CancelQuit => {}
                 CxOsOp::SetWindowVisuals(_, _) => {}
                 CxOsOp::XrStartPresenting => {
                     self.os.from_wasm(FromWasmXrStartPresenting {});
@@ -1221,9 +1288,14 @@ impl Cx {
                 CxOsOp::HideTextIME => {
                     self.os.from_wasm(FromWasmHideTextIME {});
                 }
-                CxOsOp::CopyToClipboard(_) => {
-                    crate::error!("Clipboard actions not supported in web")
+                CxOsOp::CopyToClipboard(write) => {
+                    self.os.from_wasm(FromWasmCopyToClipboard {
+                        text: write.text,
+                        html: write.html.unwrap_or_default(),
+                    });
                 }
+                // a page reads its clipboard in a paste event (`dispatch_clipboard_reads`)
+                CxOsOp::ReadClipboard(_) => {}
                 CxOsOp::SetPrimarySelection(_) => {}
                 CxOsOp::ShowSelectionHandles { .. } => {}
                 CxOsOp::UpdateSelectionHandles { .. } => {}
@@ -1236,12 +1308,21 @@ impl Cx {
                         });
                     }
                 }
-                CxOsOp::A11yActionDone { req, result } => {
+                CxOsOp::A11yActionDone { req, result, .. } => {
                     self.os.from_wasm(FromWasmA11yActionDone {
                         req_lo: req as u32,
                         req_hi: (req >> 32) as u32,
                         result: result as u32,
                     });
+                }
+                // Native lookups come only from the HAL remote.
+                CxOsOp::A11yLookupDone { .. } => {}
+                // A host asked through the studio channel: answer there.
+                CxOsOp::A11yHostLookupDone { req } => Self::send_studio_message(crate::studio::AppToStudio::A11yLookupDone { req }),
+                CxOsOp::A11yTypeDone { req, .. } => {
+                    if self.a11y_host_consumers != 0 {
+                        Self::send_studio_message(crate::studio::AppToStudio::A11yTypeDone { req });
+                    }
                 }
                 CxOsOp::StartDragging(items) => {
                     self.drag_drop.start_internal_drag(items);
@@ -1386,6 +1467,7 @@ impl Cx {
                         self.call_event_handler(&Event::Storage(vec![response]));
                     }
                 }
+                CxOsOp::OpenPermissionSettings(_) => {}
                 CxOsOp::CheckPermission {
                     permission,
                     request_id,
@@ -1395,12 +1477,18 @@ impl Cx {
                             Permission::AudioInput => "microphone",
                             Permission::Camera => "camera",
                             Permission::Location => "geolocation",
-                            Permission::HeadsetCamera | Permission::SceneAccess => unreachable!(),
+                            _ => unreachable!(),
                         };
                         self.os.from_wasm(FromWasmCheckPermission {
                             permission: permission_str.to_string(),
                             request_id: request_id as u32,
                         });
+                    }
+                    Permission::ScreenCapture => {
+                        // The browser obtains consent when the user chooses the capture source.
+                        self.call_event_handler(&Event::PermissionResult(PermissionResult {
+                            permission, request_id, status: PermissionStatus::Granted,
+                        }));
                     }
                     Permission::HeadsetCamera | Permission::SceneAccess => {
                         self.call_event_handler(&Event::PermissionResult(PermissionResult {
@@ -1419,12 +1507,18 @@ impl Cx {
                             Permission::AudioInput => "microphone",
                             Permission::Camera => "camera",
                             Permission::Location => "geolocation",
-                            Permission::HeadsetCamera | Permission::SceneAccess => unreachable!(),
+                            _ => unreachable!(),
                         };
                         self.os.from_wasm(FromWasmRequestPermission {
                             permission: permission_str.to_string(),
                             request_id: request_id as u32,
                         });
+                    }
+                    Permission::ScreenCapture => {
+                        // The browser obtains consent when the user chooses the capture source.
+                        self.call_event_handler(&Event::PermissionResult(PermissionResult {
+                            permission, request_id, status: PermissionStatus::Granted,
+                        }));
                     }
                     Permission::HeadsetCamera | Permission::SceneAccess => {
                         self.call_event_handler(&Event::PermissionResult(PermissionResult {
@@ -1551,6 +1645,12 @@ impl Cx {
                         max_total_size: limits.max_total_size as f64,
                     });
                 }
+                CxOsOp::PrintPdf(id, _) => {
+                    self.call_event_handler(&Event::PrintResult(crate::print::PrintResultEvent {
+                        id,
+                        result: crate::print::PrintResult::Unsupported,
+                    }));
+                }
                 CxOsOp::SaveFileDialog(dialog) => {
                     crate::error!("web save file dialogs are not supported; download support is pending");
                     self.action(FileDialogAction::FileCancelled { id: dialog.id });
@@ -1612,6 +1712,7 @@ impl CxOsApi for Cx {
             ToWasmKeyUp::to_js_code(),
             ToWasmTextInput::to_js_code(),
             ToWasmTextCopy::to_js_code(),
+            ToWasmPasteFlavours::to_js_code(),
             ToWasmStorageResult::to_js_code(),
             ToWasmModuleLinked::to_js_code(),
             ToWasmGpuFrameTimes::to_js_code(),
@@ -1624,7 +1725,7 @@ impl CxOsApi for Cx {
             ToWasmGpuReset::to_js_code(),
             ToWasmWebGLShadersDone::to_js_code(),
             ToWasmWebGLShadersLinked::to_js_code(),
-            ToWasmRetainedUploadFailed::to_js_code(),
+            ToWasmInstanceUploadFailed::to_js_code(),
             ToWasmLiveFileChange::to_js_code(),
             ToWasmLocationChange::to_js_code(),
             ToWasmWindowGotFocus::to_js_code(),
@@ -1664,9 +1765,11 @@ impl CxOsApi for Cx {
             FromWasmFullScreen::to_js_code(),
             FromWasmNormalScreen::to_js_code(),
             FromWasmRequestAnimationFrame::to_js_code(),
+            FromWasmRequestAnimationFrameAt::to_js_code(),
             FromWasmSetDocumentTitle::to_js_code(),
             FromWasmSetMouseCursor::to_js_code(),
             FromWasmTextCopyResponse::to_js_code(),
+            FromWasmCopyToClipboard::to_js_code(),
             FromWasmStorageGet::to_js_code(),
             FromWasmLinkModule::to_js_code(),
             FromWasmGpuFrameTimer::to_js_code(),
@@ -1696,13 +1799,14 @@ impl CxOsApi for Cx {
             FromWasmSpreadFirstDraws::to_js_code(),
             FromWasmCompileWebGLShader::to_js_code(),
             FromWasmAllocArrayBuffer::to_js_code(),
-            FromWasmRetainedArrayBuffer::to_js_code(),
-            FromWasmRetainedArrayUpdate::to_js_code(),
+            FromWasmCreateInstanceSlab::to_js_code(),
+            FromWasmWriteInstanceRegion::to_js_code(),
             FromWasmAllocIndexBuffer::to_js_code(),
             FromWasmAllocVao::to_js_code(),
             FromWasmFreeWebGLResources::to_js_code(),
             FromWasmPollGpuCompletion::to_js_code(),
             FromWasmAllocTextureImage2D_BGRAu8_32::to_js_code(),
+            FromWasmUpdateTextureRect_BGRAu8_32::to_js_code(),
             FromWasmAllocTextureImage2D_Ru8::to_js_code(),
             FromWasmAllocTextureImage2D_RGBAf32::to_js_code(),
             FromWasmAllocTextureCube_BGRAu8_32::to_js_code(),
@@ -1711,6 +1815,7 @@ impl CxOsApi for Cx {
             FromWasmRequestRenderTextureCapture::to_js_code(),
             FromWasmBeginRenderCanvas::to_js_code(),
             FromWasmSetDefaultDepthAndBlendMode::to_js_code(),
+            FromWasmUploadUniformStream::to_js_code(),
             FromWasmDrawCall::to_js_code(),
             FromWasmOpenUrl::to_js_code(),
             FromWasmBrowserUpdateUrl::to_js_code(),
@@ -1741,33 +1846,15 @@ impl CxOsApi for Cx {
     }
 
     fn open_url(&mut self, url: &str, in_place: OpenUrlInPlace) {
-        if self.script_data.std.host_io_only() { return; }
-        self.os.from_wasm(FromWasmOpenUrl {
-            url: url.to_string(),
-            in_place: if let OpenUrlInPlace::Yes = in_place {
-                true
-            } else {
-                false
-            },
-        });
+        Cx::open_url(self, url, in_place);
     }
 
     fn browser_update_url(&mut self, url: &str, replace: bool) {
-        let (pathname, search, hash) = Self::split_web_location(url);
-        self.update_web_location_state(pathname, search, hash);
-        self.os.from_wasm(FromWasmBrowserUpdateUrl {
-            url: url.to_string(),
-            replace,
-        });
+        Cx::browser_update_url(self, url, replace);
     }
 
     fn browser_history_go(&mut self, delta: i32) {
-        if delta == 0 {
-            return;
-        }
-        self.os.from_wasm(FromWasmBrowserHistoryGo {
-            delta: delta as f64,
-        });
+        Cx::browser_history_go(self, delta);
     }
 
     fn default_window_size(&self) -> Vec2d {
@@ -1821,7 +1908,7 @@ extern "C" {
 // storage buffers for graphics API related platform
 struct WebTextureReadback {
     work: crate::texture::ReadbackWork,
-    bytes: Arc<[std::mem::MaybeUninit<u8>]>,
+    bytes: Vec<u8>,
     received: usize,
 }
 
@@ -1831,6 +1918,8 @@ pub struct CxOs {
     pub(crate) start_time: f64,
 
     pub from_wasm: Option<FromWasmMsg>,
+    pub(crate) frame_cmds: FromWasmMsg,
+    pub(crate) uniforms: UniformStream,
 
     pub(crate) vertex_buffers: usize,
     pub(crate) index_buffers: usize,
@@ -1846,6 +1935,14 @@ pub struct CxOs {
     pub(crate) gpu_timer_on: bool,
     pub(crate) gpu_timer_frame: u64,
     pub(crate) completion_pending: u64,
+    /// The instance slabs every draw item's rows live in (one store for the page).
+    pub(crate) regions: crate::instance_store::InstanceRegions,
+    /// Per store slab slot: the page's backing for it (generation 0: none).
+    pub(crate) slab_backings: Vec<SlabBacking>,
+    pub(crate) last_backing_generation: u32,
+    /// The repaint a refused slab backing last asked for; a refusal right after it
+    /// waits for the app's next frame instead of repainting again.
+    pub(crate) backing_refusal_repaint: u64,
 
     pub(crate) to_wasm_js: Vec<String>,
     pub(crate) from_wasm_js: Vec<String>,
@@ -1859,6 +1956,15 @@ pub struct CxOs {
     /// The one-line notice that a second window maps to nothing has been
     /// given (`CxOsOp::CreateWindow`).
     pub(crate) second_window_reported: bool,
+    /// The animation frames `time_fps` frames land on.
+    pub(crate) animation_frame_ticks: TickClock,
+}
+
+/// The page's buffer behind one store slab: which backing it is, and the budget charge it holds.
+#[derive(Default)]
+pub(crate) struct SlabBacking {
+    pub(crate) generation: u32,
+    pub(crate) charge: Option<crate::retained_instances::RetainedAllocation>,
 }
 
 impl Default for CxOs {
@@ -1869,6 +1975,8 @@ impl Default for CxOs {
             start_time: 0.0,
 
             from_wasm: Some(FromWasmMsg::new()),
+            frame_cmds: FromWasmMsg::new(),
+            uniforms: UniformStream::new(256, 65_536),
 
             vertex_buffers: 0,
             index_buffers: 0,
@@ -1878,6 +1986,10 @@ impl Default for CxOs {
             gpu_timer_on: false,
             gpu_timer_frame: 0,
             completion_pending: 0,
+            regions: Default::default(),
+            slab_backings: Vec::new(),
+            last_backing_generation: 0,
+            backing_refusal_repaint: 0,
 
             to_wasm_js: Vec::new(),
             from_wasm_js: Vec::new(),
@@ -1888,6 +2000,7 @@ impl Default for CxOs {
             readback_device_lost: false,
             readback_registered_until: 0,
             second_window_reported: false,
+            animation_frame_ticks: TickClock::default(),
         }
     }
 }
@@ -1945,6 +2058,9 @@ pub unsafe extern "C" fn wasm_check_signal() -> u32 {
     if SignalToUI::check_and_clear_internal_signal() {
         x |= 4
     }
+    if SignalToUI::check_and_clear_hook_signal() {
+        x |= 8
+    }
     x
 }
 
@@ -1972,9 +2088,10 @@ pub static mut BASE_ADDR: usize = 10;
 
 /// The inventory as the page's `makepad_gpu_inventory()` resolves it:
 /// `{textures: [{texture_id, kind, format, w, h, bytes, owner, dropped}], retired_texture_bytes,
-/// retained_allocation_bytes, geometry_bytes}`; `texture_id` is the page's
+/// retained_allocation_bytes, geometry_bytes, instance_store: {slab_bytes, live_bytes,
+/// evacuated_bytes, regions_dropped, slabs, spare_slabs}}`; `texture_id` is the page's
 /// texture slot, so its GL ledger joins on it.
-fn gpu_inventory_json(inv: &crate::gpu_inventory::GpuInventory) -> String {
+fn gpu_inventory_json(inv: &crate::gpu_inventory::GpuInventory, store: crate::instance_store::StoreStats) -> String {
     fn esc(s: &str) -> String {
         let mut o = String::with_capacity(s.len());
         for c in s.chars() {
@@ -1999,10 +2116,16 @@ fn gpu_inventory_json(inv: &crate::gpu_inventory::GpuInventory) -> String {
         ));
     }
     out.push_str(&format!(
-        "],\"retired_texture_bytes\":{},\"retained_allocation_bytes\":{},\"geometry_bytes\":{}}}",
+        "],\"retired_texture_bytes\":{},\"retained_allocation_bytes\":{},\"geometry_bytes\":{},\"instance_store\":{{\"slab_bytes\":{},\"live_bytes\":{},\"evacuated_bytes\":{},\"regions_dropped\":{},\"slabs\":{},\"spare_slabs\":{}}}}}",
         inv.retired_texture_bytes,
         inv.retained_allocation_bytes,
-        inv.geometry_gpu_bytes.unwrap_or(inv.geometry_cpu_bytes)
+        inv.geometry_gpu_bytes.unwrap_or(inv.geometry_cpu_bytes),
+        store.slab_bytes,
+        store.live_bytes,
+        store.evacuated_bytes,
+        store.regions_dropped,
+        store.slabs,
+        store.spare_slabs,
     ));
     out
 }

@@ -3,11 +3,12 @@
 use super::*;
 use crate::clipboard::ClipboardData;
 use std::fs::File;
+use wl_data_device_manager::DndAction;
 
 pub(super) enum Purpose {
     Reply(u32, u64),
     Paste(Key),
-    Preview(Key, wayland_client::backend::ObjectId),
+    Drop(Key, wayland_client::backend::ObjectId),
 }
 struct Offer {
     proxy: wl_data_offer::WlDataOffer,
@@ -21,14 +22,17 @@ struct Group {
     purpose: Purpose,
     remaining: usize,
     content: ClipboardData,
-    items: Vec<(u32, String)>,
+    data: common::DragData,
 }
 struct Incoming {
     key: Key,
     offer: wl_data_offer::WlDataOffer,
     serial: u32,
     pos: [f64; 2],
-    items: Vec<(u32, String)>,
+    preferred_mime: Option<String>,
+    preview_items: Vec<(u32, String)>,
+    data: common::DragData,
+    reading_drop: bool,
     ready: bool,
     dropped: bool,
     answer: u32,
@@ -37,6 +41,7 @@ struct Incoming {
 #[derive(Clone)]
 pub(super) struct Source {
     items: Arc<Vec<(u32, String)>>,
+    clipboard: Option<Arc<ClipboardData>>,
     drag: Option<Key>,
 }
 
@@ -53,10 +58,15 @@ pub(super) struct Selection {
     primary: Option<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>,
     source: Option<wl_data_source::WlDataSource>,
     primary_source: Option<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
-    pending_text: Option<String>,
+    pending_data: Option<ClipboardData>,
     pending_primary: Option<String>,
     reads: Vec<io::ReadPipe<(u64, String)>>,
     writes: Vec<io::WritePipe>,
+    /// A drag's file list asked for while one of its promised files is still being made
+    /// ([`crate::drag_promise::pending`]): the receiver's fd and the drag's items. The promise
+    /// waiter wakes the loop once they are made, and `transfers` writes the list then, at the
+    /// receiver's pace; the loop serves events meanwhile.
+    promised: Vec<(File, Arc<Vec<(u32, String)>>)>,
     groups: HashMap<u64, Group>,
     next: u64,
     incoming: Option<Incoming>,
@@ -79,11 +89,12 @@ impl Selection {
     pub fn close_session(&mut self, sid: u32) {
         self.groups.retain(|_, g| match g.purpose {
             Purpose::Reply(s, _) => s != sid,
-            Purpose::Paste(k) | Purpose::Preview(k, _) => k.0 != sid,
+            Purpose::Paste(k) | Purpose::Drop(k, _) => k.0 != sid,
         });
         self.reads.retain(|r| self.groups.contains_key(&r.target.0));
         if self.incoming.as_ref().is_some_and(|i| i.key.0 == sid) {
             if let Some(d) = self.incoming.take() {
+                self.offers.remove(&d.offer.id());
                 d.offer.destroy();
             }
         }
@@ -102,11 +113,11 @@ impl Selection {
     }
 }
 impl State {
-    pub(super) fn set_clipboard(&mut self, text: String, primary: bool) {
+    pub(super) fn set_clipboard(&mut self, data: ClipboardData, primary: bool) {
         if primary {
-            self.selection.pending_primary = Some(text);
+            self.selection.pending_primary = Some(data.text);
         } else {
-            self.selection.pending_text = Some(text);
+            self.selection.pending_data = Some(data);
         }
         self.apply_selection();
     }
@@ -118,16 +129,25 @@ impl State {
             self.selection.manager.as_ref(),
             self.selection.device.as_ref(),
         ) {
-            if let Some(text) = self.selection.pending_text.take() {
+            if let Some(data) = self.selection.pending_data.take() {
+                let html = !data.html.is_empty();
+                let markdown = !data.markdown.is_empty();
                 let source = manager.create_data_source(
                     &self.qh,
                     Source {
-                        items: Arc::new(vec![(raw::drag_item::STRING, text)]),
+                        items: Arc::new(Vec::new()),
+                        clipboard: Some(Arc::new(data)),
                         drag: None,
                     },
                 );
                 for mime in common::TEXT_MIMES {
                     source.offer(mime.into());
+                }
+                if html {
+                    source.offer(common::HTML_MIME.into());
+                }
+                if markdown {
+                    source.offer(common::MARKDOWN_MIME.into());
                 }
                 device.set_selection(Some(&source), self.input.serial);
                 if let Some(old) = self.selection.source.replace(source) {
@@ -144,6 +164,7 @@ impl State {
                     &self.qh,
                     Source {
                         items: Arc::new(vec![(raw::drag_item::STRING, text)]),
+                        clipboard: None,
                         drag: None,
                     },
                 );
@@ -166,7 +187,7 @@ impl State {
                 .and_then(|p| self.selection.primary_offers.get(&p.id()))
                 .map(|o| (o.proxy.clone(), o.mimes.clone()));
             if let Some((offer, mimes)) = offer {
-                self.read_offer(purpose, &mimes, |mime, fd| offer.receive(mime, fd));
+                self.read_clipboard_offer(purpose, &mimes, |mime, fd| offer.receive(mime, fd));
             } else {
                 self.empty_read(purpose);
             }
@@ -178,47 +199,41 @@ impl State {
                 .and_then(|p| self.selection.offers.get(&p.id()))
                 .map(|o| (o.proxy.clone(), o.mimes.clone()));
             if let Some((offer, mimes)) = offer {
-                self.read_offer(purpose, &mimes, |mime, fd| offer.receive(mime, fd));
+                self.read_clipboard_offer(purpose, &mimes, |mime, fd| offer.receive(mime, fd));
             } else {
                 self.empty_read(purpose);
             }
         }
     }
-    fn read_offer(
+    fn read_clipboard_offer(
         &mut self,
         purpose: Purpose,
         mimes: &[String],
         receive: impl Fn(String, std::os::fd::BorrowedFd<'_>),
     ) {
-        let mut wanted = Vec::new();
-        if let Some(mime) = common::TEXT_MIMES
-            .iter()
-            .find(|m| mimes.iter().any(|offered| offered == **m))
-        {
-            wanted.push((*mime).to_string());
-        }
-        if matches!(purpose, Purpose::Reply(..)) && mimes.iter().any(|m| m == common::PNG_MIME) {
-            wanted.push(common::PNG_MIME.to_string());
-        }
-        if mimes.iter().any(|m| m == common::URI_MIME) {
-            wanted.push(common::URI_MIME.to_string());
-        }
-        if wanted.is_empty() {
-            self.empty_read(purpose);
-            return;
-        }
+        let wanted = common::clipboard_mimes(matches!(purpose, Purpose::Reply(..)), |mime| {
+            mimes.iter().any(|m| m == mime)
+        });
+        self.read_offer(purpose, &wanted, receive);
+    }
+    fn read_offer(
+        &mut self,
+        purpose: Purpose,
+        wanted: &[&str],
+        receive: impl Fn(String, std::os::fd::BorrowedFd<'_>),
+    ) {
         self.selection.next += 1;
         let group = self.selection.next;
         let mut count = 0;
-        for mime in wanted {
+        for &mime in wanted {
             match io::pipe() {
                 Ok((read, write)) => {
-                    receive(mime.clone(), write.as_fd());
+                    receive(mime.to_owned(), write.as_fd());
                     drop(write);
                     self.selection.reads.push(io::ReadPipe {
                         file: File::from(read),
                         bytes: Vec::new(),
-                        target: (group, mime),
+                        target: (group, mime.to_owned()),
                     });
                     count += 1;
                 }
@@ -234,15 +249,19 @@ impl State {
                     purpose,
                     remaining: count,
                     content: ClipboardData::default(),
-                    items: Vec::new(),
+                    data: common::DragData::default(),
                 },
             );
         }
     }
     fn empty_read(&mut self, purpose: Purpose) {
-        self.read_done(purpose, ClipboardData::default(), Vec::new());
+        self.read_done(
+            purpose,
+            ClipboardData::default(),
+            common::DragData::default(),
+        );
     }
-    fn read_done(&mut self, purpose: Purpose, content: ClipboardData, items: Vec<(u32, String)>) {
+    fn read_done(&mut self, purpose: Purpose, content: ClipboardData, data: common::DragData) {
         match purpose {
             Purpose::Reply(sid, req) => {
                 let content = content.pack();
@@ -252,28 +271,24 @@ impl State {
                 });
             }
             Purpose::Paste(key) => {
-                for (_, text) in items
+                for (_, text) in data
+                    .items
                     .iter()
                     .filter(|(kind, _)| *kind == raw::drag_item::STRING)
                 {
                     self.shared
-                        .push(key, |q, id| q.text(id, raw::text::PASTE, text.as_bytes()));
+                        .push(key, |q, id| q.text(id, raw::text::PASTE, text.as_bytes(), 0));
                 }
             }
-            Purpose::Preview(key, offer) => {
+            Purpose::Drop(key, offer) => {
                 if let Some(d) = self
                     .selection
                     .incoming
                     .as_mut()
                     .filter(|d| d.key == key && d.offer.id() == offer)
                 {
-                    d.items = items;
+                    d.data = data;
                     d.ready = true;
-                    let bytes = common::packed(&d.items);
-                    d.replies += 1;
-                    self.shared.push(d.key, |q, id| {
-                        q.drag_over(id, d.pos[0], d.pos[1], 0, d.items.len() as u32, &bytes)
-                    });
                 }
                 self.finish_drop();
             }
@@ -288,6 +303,7 @@ impl State {
                 Ok(true) => completed.push(pipe),
                 Err(e) => {
                     eprintln!("[hal-wayland] selection read: {e}");
+                    pipe.bytes.clear();
                     completed.push(pipe);
                 }
             }
@@ -299,13 +315,22 @@ impl State {
                 if matches!(group.purpose, Purpose::Reply(..)) {
                     common::decode_clipboard(&mut group.content, &mime, pipe.bytes);
                 } else {
-                    group.items.extend(common::decode_items(&mime, &pipe.bytes));
+                    group.data.read(&mime, pipe.bytes);
                 }
                 group.remaining -= 1;
                 if group.remaining == 0 {
                     let group = self.selection.groups.remove(&id).unwrap();
-                    self.read_done(group.purpose, group.content, group.items);
+                    self.read_done(group.purpose, group.content, group.data);
                 }
+            }
+        }
+        let promised = std::mem::take(&mut self.selection.promised);
+        for (file, items) in promised {
+            if crate::drag_promise::pending(&items) {
+                self.selection.promised.push((file, items));
+            } else {
+                // made, failed (the wait logged it) or its producer gone: the list as it stands
+                self.selection.writes.push(io::WritePipe { file, bytes: Arc::new(common::encode_uris(&items)), offset: 0 });
             }
         }
         self.selection.writes.retain_mut(|pipe| match pipe.write() {
@@ -321,7 +346,22 @@ impl State {
             eprintln!("[hal-wayland] nonblocking selection: {e}");
             return;
         }
-        let bytes = if mime == common::URI_MIME {
+        let bytes = if let Some(data) = &source.clipboard {
+            let text = match mime {
+                common::HTML_MIME => &data.html,
+                common::MARKDOWN_MIME => &data.markdown,
+                mime if common::TEXT_MIMES.contains(&mime) => &data.text,
+                _ => return,
+            };
+            text.as_bytes().to_vec()
+        } else if mime == common::URI_MIME {
+            // Promised files are handed over once they are written: the promise waiter waits
+            // for them, not this thread (`transfers` writes the list when woken).
+            if source.drag.is_some() && crate::drag_promise::pending(&source.items) {
+                self.selection.promised.push((File::from(fd), source.items.clone()));
+                crate::drag_promise::when_made(source.items.to_vec(), |_| Shared::global().signal());
+                return;
+            }
             common::encode_uris(&source.items)
         } else {
             source
@@ -353,6 +393,7 @@ impl State {
                     &self.qh,
                     Source {
                         items: Arc::new(items),
+                        clipboard: None,
                         drag: Some(recipient),
                     },
                 );
@@ -401,25 +442,23 @@ impl State {
         {
             d.answer = answer;
             d.replies = d.replies.saturating_sub(1);
-            let mime = self.selection.offers.get(&d.offer.id()).and_then(|o| {
-                if o.mimes.iter().any(|m| m == common::URI_MIME) {
-                    Some(common::URI_MIME.to_string())
-                } else {
-                    common::TEXT_MIMES
-                        .iter()
-                        .find(|m| o.mimes.iter().any(|s| s == **m))
-                        .map(|s| s.to_string())
+            if !d.dropped {
+                d.offer.accept(
+                    d.serial,
+                    if answer == 0 {
+                        None
+                    } else {
+                        d.preferred_mime.clone()
+                    },
+                );
+                if d.offer.version() >= 3 {
+                    let action = match answer {
+                        raw::drag_response::MOVE => DndAction::Move,
+                        0 => DndAction::empty(),
+                        _ => DndAction::Copy,
+                    };
+                    d.offer.set_actions(action, action);
                 }
-            });
-            d.offer
-                .accept(d.serial, if answer == 0 { None } else { mime });
-            if d.offer.version() >= 3 {
-                let action = match answer {
-                    raw::drag_response::MOVE => wl_data_device_manager::DndAction::Move,
-                    0 => wl_data_device_manager::DndAction::empty(),
-                    _ => wl_data_device_manager::DndAction::Copy,
-                };
-                d.offer.set_actions(action, action);
             }
         }
         self.finish_drop();
@@ -432,17 +471,11 @@ impl State {
             .is_some_and(|d| d.dropped && d.ready && d.replies == 0)
         {
             let d = self.selection.incoming.take().unwrap();
-            let bytes = common::packed(&d.items);
-            let accepted = d.answer != 0;
+            let items = d.data.finish(d.answer != 0);
+            let bytes = common::packed(&items);
+            let accepted = d.answer != 0 && !items.is_empty();
             self.shared.push(d.key, |q, id| {
-                q.drag_drop(
-                    id,
-                    d.pos[0],
-                    d.pos[1],
-                    accepted,
-                    d.items.len() as u32,
-                    &bytes,
-                )
+                q.drag_drop(id, d.pos[0], d.pos[1], accepted, items.len() as u32, &bytes)
             });
             if accepted && d.offer.version() >= 3 {
                 d.offer.finish();
@@ -487,37 +520,55 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
             } => {
                 if let (Some(key), Some(offer)) = (s.surface_key(&surface), id) {
                     let recipient = s.windows[&key].recipient;
-                    let mimes = s
+                    let preferred_mime = s
                         .selection
                         .offers
                         .get(&offer.id())
-                        .map_or(Vec::new(), |o| o.mimes.clone());
+                        .and_then(|o| common::preferred_drag_mime(&o.mimes))
+                        .map(str::to_owned);
+                    let preview_items = preferred_mime
+                        .as_deref()
+                        .map(common::preview_drag_items)
+                        .unwrap_or_default();
+                    offer.accept(serial, preferred_mime.clone());
+                    let supported = preferred_mime.is_some();
+                    if offer.version() >= 3 {
+                        if supported {
+                            offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+                        } else {
+                            offer.set_actions(DndAction::empty(), DndAction::empty());
+                        }
+                    }
+                    if supported {
+                        let bytes = common::packed(&preview_items);
+                        s.shared.push(recipient, |q, id| {
+                            q.drag_over(id, x, y, 0, preview_items.len() as u32, &bytes)
+                        });
+                    }
                     s.selection.incoming = Some(Incoming {
                         key: recipient,
-                        offer: offer.clone(),
+                        offer,
                         serial,
                         pos: [x, y],
-                        items: Vec::new(),
+                        preferred_mime,
+                        preview_items,
+                        data: common::DragData::default(),
+                        reading_drop: false,
                         ready: false,
                         dropped: false,
                         answer: 0,
-                        replies: 0,
+                        replies: usize::from(supported),
                     });
-                    s.read_offer(
-                        Purpose::Preview(recipient, offer.id()),
-                        &mimes,
-                        |mime, fd| offer.receive(mime, fd),
-                    );
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
                 if let Some(d) = s.selection.incoming.as_mut() {
                     d.pos = [x, y];
-                    if d.ready {
+                    if !d.dropped && !d.preview_items.is_empty() {
                         d.replies += 1;
-                        let bytes = common::packed(&d.items);
+                        let bytes = common::packed(&d.preview_items);
                         s.shared.push(d.key, |q, id| {
-                            q.drag_over(id, x, y, 1, d.items.len() as u32, &bytes)
+                            q.drag_over(id, x, y, 1, d.preview_items.len() as u32, &bytes)
                         });
                     }
                 }
@@ -525,6 +576,17 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
             wl_data_device::Event::Drop => {
                 if let Some(d) = s.selection.incoming.as_mut() {
                     d.dropped = true;
+                    if d.reading_drop {
+                        return;
+                    }
+                    if let Some(mime) = d.preferred_mime.clone() {
+                        d.reading_drop = true;
+                        let offer = d.offer.clone();
+                        let purpose = Purpose::Drop(d.key, offer.id());
+                        s.read_offer(purpose, &[&mime], |m, fd| offer.receive(m, fd));
+                    } else {
+                        d.ready = true;
+                    }
                 }
                 s.finish_drop();
             }
@@ -585,13 +647,7 @@ impl Dispatch<wl_data_source::WlDataSource, Source> for State {
         _: &QueueHandle<Self>,
     ) {
         match e {
-            wl_data_source::Event::Send { mime_type, fd } => {
-                if data.drag.is_some() {
-                    // promised files are handed over once they are written
-                    crate::drag_promise::wait_promised(&data.items);
-                }
-                s.send_selection(fd, &mime_type, data)
-            }
+            wl_data_source::Event::Send { mime_type, fd } => s.send_selection(fd, &mime_type, data),
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
                 let success = matches!(e, wl_data_source::Event::DndFinished);
                 if let Some(key) = data.drag {

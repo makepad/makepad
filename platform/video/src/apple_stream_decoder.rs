@@ -9,7 +9,7 @@
 //! encoder: `push_packet` waits for the decode callback before returning.
 
 use crate::annex_b;
-use crate::stream_decoder::{DecodedFrame, DecodedPicture};
+use crate::stream_decoder::{DecodedFrame, DecodedPicture, PictureBuffers, PictureStore};
 use crate::stream_encoder::StreamVideoCodec;
 use crate::{VideoColor, VideoFileError};
 use makepad_apple_sys::*;
@@ -39,9 +39,10 @@ struct DecoderShared {
     /// Frames stay the decoder's IOSurface-backed pixel buffers (no CPU copy).
     gpu: bool,
     frames: Vec<DecodedFrame>,
-    /// A picture the decoder reported as failed (its status): the caller hears it (and asks for a
+    buffers: PictureBuffers,
+    /// A picture the decoder could not deliver: the caller hears it (and asks for a
     /// key frame) instead of decoding on from a damaged reference.
-    failed: Option<OSStatus>,
+    failed: Option<VideoFileError>,
     /// The colour the stream's parameter sets declare (its SPS VUI): pictures without colour
     /// attachments of their own are this.
     stream_color: VideoColor,
@@ -62,15 +63,66 @@ extern "C" {
 }
 
 /// A decoded pixel buffer held for a `DecodedPicture`: back to the decoder's pool when released.
-struct HeldPixelBuffer(CVPixelBufferRef);
+struct HeldPixelBuffer {
+    buffer: CVPixelBufferRef,
+    size: (u32, u32),
+    color: VideoColor,
+}
 
-// SAFETY: a CVPixelBuffer is a thread-safe refcounted CoreVideo object; this only releases it.
+// SAFETY: CoreVideo retains the buffer through every read and readback locks it read-only.
 unsafe impl Send for HeldPixelBuffer {}
 unsafe impl Sync for HeldPixelBuffer {}
 
 impl Drop for HeldPixelBuffer {
     fn drop(&mut self) {
-        unsafe { CVPixelBufferRelease(self.0) };
+        unsafe { CVPixelBufferRelease(self.buffer) };
+    }
+}
+
+impl PictureStore for HeldPixelBuffer {
+    fn read_rgb8(&self) -> Result<Vec<u8>, VideoFileError> {
+        const READ_ONLY: CVPixelBufferLockFlags = 1;
+        struct ReadLock(CVPixelBufferRef);
+        impl Drop for ReadLock {
+            fn drop(&mut self) { unsafe { CVPixelBufferUnlockBaseAddress(self.0, READ_ONLY); } }
+        }
+        unsafe {
+            let buffer = self.buffer;
+            let status = CVPixelBufferLockBaseAddress(buffer, READ_ONLY);
+            if status != 0 { return Err(VideoFileError::with_code("CVPixelBufferLockBaseAddress", status)) }
+            let _lock = ReadLock(buffer);
+            let format = CVPixelBufferGetPixelFormatType(buffer);
+            let full = format == PIXEL_444V;
+            if !full && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+                return Err(VideoFileError::new("RGB readback needs an 8-bit biplanar pixel buffer"));
+            }
+            if CVPixelBufferGetPlaneCount(buffer) != 2 { return Err(VideoFileError::new("expected two pixel buffer planes")) }
+            let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+            let (cw, ch) = if full { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+            let plane = |index, width, height, bytes_per_sample| -> Result<_, VideoFileError> {
+                let invalid = || VideoFileError::new("invalid pixel buffer plane dimensions or stride");
+                let base = CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>();
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
+                let row = usize::checked_mul(width, bytes_per_sample).ok_or_else(invalid)?;
+                if base.is_null() || CVPixelBufferGetWidthOfPlane(buffer, index) < width ||
+                    CVPixelBufferGetHeightOfPlane(buffer, index) < height || stride < row ||
+                    stride.checked_mul(height).is_none_or(|n| n > isize::MAX as usize) { return Err(invalid()) }
+                Ok((base, stride, row))
+            };
+            let (y, ys, yw) = plane(0, w, h, 1)?;
+            let (uv, uvs, uvw) = plane(1, cw, ch, 2)?;
+            let len = w.checked_mul(h).and_then(|n| n.checked_mul(3)).ok_or_else(|| VideoFileError::new("RGB picture too large"))?;
+            let mut rgb = Vec::new();
+            rgb.try_reserve_exact(len).map_err(|e| VideoFileError::new(e.to_string()))?;
+            rgb.resize(len, 0);
+            let f = self.color.yuv_to_rgb_fixed();
+            for (row, out) in rgb.chunks_exact_mut(w * 3).enumerate() {
+                let luma = std::slice::from_raw_parts(y.add(row * ys), yw);
+                let chroma = std::slice::from_raw_parts(uv.add((if full { row } else { row / 2 }) * uvs), uvw);
+                crate::nv12::biplanar_row_to_rgb8(luma, chroma, full, &f, out);
+            }
+            Ok(rgb)
+        }
     }
 }
 
@@ -86,7 +138,7 @@ unsafe extern "C" fn decode_output_callback(
     if status != 0 {
         let shared = &*(decompression_output_ref_con as *const Mutex<DecoderShared>);
         if let Ok(mut guard) = shared.lock() {
-            guard.failed = Some(status);
+            guard.failed = Some(VideoFileError::with_code("VTDecompressionSession decode (picture)", status));
         }
         return;
     }
@@ -95,48 +147,33 @@ unsafe extern "C" fn decode_output_callback(
     }
     let width = CVPixelBufferGetWidth(image_buffer) as u32;
     let height = CVPixelBufferGetHeight(image_buffer) as u32;
-    if width == 0 || height == 0 {
-        return;
-    }
     let pts_100ns = cmtime_to_hns(presentation_time_stamp);
     let shared = &*(decompression_output_ref_con as *const Mutex<DecoderShared>);
     let Ok(mut guard) = shared.lock() else { return };
+    let Some((width, height)) = crate::nv12::even_size(width, height) else {
+        guard.failed = Some(VideoFileError::new("decoded picture has no complete NV12 block"));
+        return;
+    };
     let color = crate::apple_decoder::buffer_color(image_buffer, guard.stream_color, width, height);
     if guard.gpu {
         let surface = CVPixelBufferGetIOSurface(image_buffer);
         if !surface.is_null() {
             let handle = IOSurfaceGetID(surface) as u64;
-            let held = HeldPixelBuffer(CVPixelBufferRetain(image_buffer));
+            let held = HeldPixelBuffer { buffer: CVPixelBufferRetain(image_buffer), size: (width, height), color };
             let full_chroma = CVPixelBufferGetPixelFormatType(image_buffer) == PIXEL_444V;
-            let gpu = Some(DecodedPicture { handle, full_chroma, _keep: std::sync::Arc::new(held) });
+            let gpu = Some(DecodedPicture::new(handle, full_chroma, std::sync::Arc::new(held)));
             guard.frames.push(DecodedFrame { width, height, nv12: Vec::new(), pts_100ns, gpu, color });
             return;
         }
     }
+    let mut nv12 = guard.buffers.take();
     drop(guard);
-    CVPixelBufferLockBaseAddress(image_buffer, 1); // kCVPixelBufferLock_ReadOnly
-    let mut nv12 = vec![0u8; crate::nv12::nv12_frame_size(width, height)];
-    let y_size = width as usize * height as usize;
-    {
-        let (y_dst, uv_dst) = nv12.split_at_mut(y_size);
-        let y_src = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0) as *const u8;
-        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
-        for row in 0..height as usize {
-            let dst = &mut y_dst[row * width as usize..(row + 1) * width as usize];
-            std::ptr::copy_nonoverlapping(y_src.add(row * y_stride), dst.as_mut_ptr(), dst.len());
-        }
-        let uv_src = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1) as *const u8;
-        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1);
-        let uv_height = height as usize / 2;
-        let uv_row_bytes = width as usize;
-        for row in 0..uv_height {
-            let dst = &mut uv_dst[row * uv_row_bytes..(row + 1) * uv_row_bytes];
-            std::ptr::copy_nonoverlapping(uv_src.add(row * uv_stride), dst.as_mut_ptr(), dst.len());
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(image_buffer, 1);
+    let packed = crate::apple_decoder::pack_pixel_buffer(image_buffer, width, height, &mut nv12);
     if let Ok(mut guard) = shared.lock() {
-        guard.frames.push(DecodedFrame { width, height, nv12, pts_100ns, gpu: None, color });
+        match packed {
+            Ok((width, height)) => guard.frames.push(DecodedFrame { width, height, nv12, pts_100ns, gpu: None, color }),
+            Err(error) => guard.failed = Some(error),
+        }
     }
 }
 
@@ -153,13 +190,20 @@ pub struct AppleStreamDecoder {
 }
 
 impl AppleStreamDecoder {
+    pub fn decodes(codec: StreamVideoCodec) -> bool {
+        match codec {
+            StreamVideoCodec::H264 => true,
+            StreamVideoCodec::Hevc => unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) == YES },
+        }
+    }
+
     /// `gpu`: frames stay IOSurface-backed pixel buffers (`DecodedFrame::gpu`), no CPU copy.
     pub fn new(codec: StreamVideoCodec, gpu: bool) -> Result<Self, VideoFileError> {
         Ok(Self {
             session: std::ptr::null_mut(),
             format_desc: std::ptr::null_mut(),
             gpu,
-            shared: Box::new(Mutex::new(DecoderShared { gpu, frames: Vec::new(), failed: None, stream_color: VideoColor::BT709 })),
+            shared: Box::new(Mutex::new(DecoderShared { gpu, frames: Vec::new(), buffers: PictureBuffers::default(), failed: None, stream_color: VideoColor::BT709 })),
             codec,
             sps: None,
             pps: None,
@@ -267,7 +311,7 @@ impl AppleStreamDecoder {
         Ok(())
     }
 
-    pub fn push_packet(&mut self, annex_b_data: &[u8], pts_100ns: i64) -> Result<Vec<DecodedFrame>, VideoFileError> {
+    pub fn push_packet_into(&mut self, annex_b_data: &[u8], pts_100ns: i64, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
         let nals = annex_b::split_annex_b(annex_b_data);
         let mut vcl_nals: Vec<&[u8]> = Vec::new();
         let mut params_updated = false;
@@ -305,7 +349,7 @@ impl AppleStreamDecoder {
             unsafe { self.recreate_session()? };
         }
         if vcl_nals.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if self.session.is_null() {
             return Err(VideoFileError::new(
@@ -373,22 +417,28 @@ impl AppleStreamDecoder {
             }
             VTDecompressionSessionWaitForAsynchronousFrames(self.session);
         }
-        self.drain()
+        self.drain_into(out)
     }
 
-    fn drain(&mut self) -> Result<Vec<DecodedFrame>, VideoFileError> {
+    fn drain_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
         let mut guard = self
             .shared
             .lock()
             .map_err(|_| VideoFileError::new("stream decoder output queue poisoned"))?;
-        if let Some(status) = guard.failed.take() {
+        if let Some(error) = guard.failed.take() {
             guard.frames.clear();
-            return Err(VideoFileError::with_code("VTDecompressionSession decode (picture)", status));
+            return Err(error);
         }
-        Ok(guard
-            .frames
-            .drain(..)
-            .collect())
+        out.append(&mut guard.frames);
+        Ok(())
+    }
+
+    pub fn recycle(&mut self, nv12: Vec<u8>) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).buffers.recycle(nv12);
+    }
+
+    pub fn allocated_buffers(&self) -> u64 {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).buffers.allocated
     }
 
     /// Whether the session decodes on the hardware decoder (None before a session exists).
@@ -407,13 +457,17 @@ impl AppleStreamDecoder {
         }
     }
 
-    pub fn flush(&mut self) -> Result<Vec<DecodedFrame>, VideoFileError> {
+    pub fn ready_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
+        self.drain_into(out)
+    }
+
+    pub fn flush_into(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), VideoFileError> {
         unsafe {
             if !self.session.is_null() {
                 VTDecompressionSessionWaitForAsynchronousFrames(self.session);
             }
         }
-        self.drain()
+        self.drain_into(out)
     }
 }
 

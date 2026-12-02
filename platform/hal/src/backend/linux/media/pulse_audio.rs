@@ -13,21 +13,78 @@ use {
     std::time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+relax_api::option_layouts! {
+    PulseInputStream,
+    PulseOutputStream,
+}
+
 /// How long we are willing to block on a PulseAudio server that does not
 /// answer. A server that accepts our connection but never completes a request -
 /// a container with a stub sink, a server that is shutting down - must not hang
 /// the UI thread.
 const PULSE_TIMEOUT_MS: u64 = 3000;
 
-/// Values of `PulseContextState::state`.
+/// Values of `PulseConnection`.
 const CONTEXT_CONNECTING: u32 = 0;
 const CONTEXT_READY: u32 = 1;
 const CONTEXT_FAILED: u32 = 2;
+/// Still connecting after the startup wait: its outcome is logged.
+const CONTEXT_CONNECTING_LATE: u32 = 3;
 
 /// Values of the `ready_state` of an input/output stream.
 const STREAM_CONNECTING: u32 = 0;
 const STREAM_READY: u32 = 1;
 const STREAM_FAILED: u32 = 2;
+
+struct PulseConnection(AtomicU32);
+
+impl PulseConnection {
+    fn is_ready(&self) -> bool {
+        self.0.load(Ordering::Acquire) == CONTEXT_READY
+    }
+
+    /// Called with the mainloop locked, after the bounded startup wait.
+    fn keep_after_wait(&self) -> bool {
+        match self.0.load(Ordering::Acquire) {
+            CONTEXT_CONNECTING => {
+                // A callback can only change the state while the mainloop is unlocked.
+                self.0.store(CONTEXT_CONNECTING_LATE, Ordering::Release);
+                eprintln!("PulseAudio: still connecting to the sound server, using ALSA until then");
+                true
+            }
+            CONTEXT_READY => true,
+            _ => false,
+        }
+    }
+
+    fn state_changed(
+        &self,
+        state: pa_context_state_t,
+        subscribe: impl FnOnce(),
+        signal: impl FnOnce(),
+    ) {
+        let next = match state {
+            PA_CONTEXT_READY => CONTEXT_READY,
+            PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED => CONTEXT_FAILED,
+            _ => return,
+        };
+        let previous = self.0.swap(next, Ordering::AcqRel);
+        if previous != next {
+            if next == CONTEXT_READY {
+                subscribe();
+            }
+            // A normal start is quiet; only a connection that outlived the wait reports its end.
+            if previous == CONTEXT_CONNECTING_LATE {
+                if next == CONTEXT_READY {
+                    eprintln!("PulseAudio: connected to the sound server");
+                } else {
+                    eprintln!("PulseAudio: the sound server did not connect, using ALSA only");
+                }
+            }
+            signal();
+        }
+    }
+}
 
 struct PulseAudioDesc {
     name: String,
@@ -40,7 +97,7 @@ struct PulseAudioDesc {
 /// holding the `PulseAudioAccess` mutex, so a callback that took that mutex
 /// would deadlock both threads.
 struct PulseContextState {
-    state: AtomicU32,
+    connection: PulseConnection,
     main_loop: *mut pa_threaded_mainloop,
     change_signal: Signal,
 }
@@ -223,6 +280,7 @@ unsafe fn wait_for_stream(
 
 struct PulseInputStream {
     device_id: u64,
+    media_role_phone: bool,
     index: usize,
     stream: *mut pa_stream,
     input_ptr: *mut PulseInputStruct,
@@ -241,6 +299,7 @@ impl PulseInputStream {
         device_id: u64,
         name: &str,
         index: usize,
+        media_role_phone: bool,
         pulse: &PulseAudioAccess,
     ) -> Option<PulseInputStream> {
         if !pulse.is_context_ready() {
@@ -260,12 +319,16 @@ impl PulseInputStream {
             channels: 2,
         };
 
-        let stream = pa_stream_new(
-            pulse.context,
-            "makepad input stream\0".as_ptr(),
-            &sample_spec,
-            std::ptr::null(),
-        );
+        let stream_name = "makepad input stream\0".as_ptr();
+        let props = if media_role_phone { pa_proplist_new() } else { std::ptr::null_mut() };
+        let stream = if props.is_null() {
+            pa_stream_new(pulse.context, stream_name, &sample_spec, std::ptr::null())
+        } else {
+            pa_proplist_sets(props, b"media.role\0".as_ptr().cast::<c_char>(), b"phone\0".as_ptr().cast::<c_char>());
+            let stream = pa_stream_new_with_proplist(pulse.context, stream_name, &sample_spec, std::ptr::null(), props);
+            pa_proplist_free(props);
+            stream
+        };
         if stream.is_null() {
             eprintln!(
                 "PulseAudio: pa_stream_new failed for input device {} ({})",
@@ -293,12 +356,15 @@ impl PulseInputStream {
             input_ptr as *mut _,
         );
 
+        // Record streams take their latency from fragsize (tlength is playback only). Ask for the
+        // playback cadence: left at the server default, classic PulseAudio can deliver capture in
+        // fragments of a second or more, so audio arrives in bursts long after the playback beside it.
         let buffer_attr = pa_buffer_attr {
-            maxlength: std::u32::MAX,
-            tlength: (8 * pulse.buffer_frames) as u32,
+            maxlength: u32::MAX,
+            tlength: u32::MAX,
             prebuf: 0,
-            minreq: std::u32::MAX,
-            fragsize: std::u32::MAX,
+            minreq: u32::MAX,
+            fragsize: (8 * pulse.buffer_frames) as u32,
         };
         let flags = PA_STREAM_ADJUST_LATENCY;
 
@@ -334,6 +400,7 @@ impl PulseInputStream {
         pa_threaded_mainloop_unlock(pulse.main_loop);
         Some(Self {
             device_id,
+            media_role_phone,
             index,
             stream,
             input_ptr,
@@ -375,9 +442,7 @@ impl PulseInputStream {
             let interleaved = std::slice::from_raw_parts(read_ptr as *const f32, byte_count / 4);
             for chunk in interleaved.chunks(input.audio_buffer.capacity() * 2) {
                 input.audio_buffer.read(chunk);
-                input
-                    .input_fn
-                    .call(input.device_id, 48000.0, &mut input.audio_buffer);
+                input.audio_buffer.call(&input.input_fn, input.device_id, 48000.0);
             }
             pa_stream_drop(stream);
         }));
@@ -481,11 +546,11 @@ impl PulseOutputStream {
         );
 
         let buffer_attr = pa_buffer_attr {
-            maxlength: std::u32::MAX,
+            maxlength: u32::MAX,
             tlength: (8 * pulse.buffer_frames) as u32,
             prebuf: 0,
-            minreq: std::u32::MAX,
-            fragsize: std::u32::MAX,
+            minreq: u32::MAX,
+            fragsize: u32::MAX,
         };
         let flags = PA_STREAM_ADJUST_LATENCY | PA_STREAM_START_CORKED | PA_STREAM_START_UNMUTED;
 
@@ -586,9 +651,7 @@ impl PulseOutputStream {
             for chunk in interleaved.chunks_mut(output.audio_buffer.capacity() * 2) {
                 output.audio_buffer.frames = chunk.len() / 2;
                 output.audio_buffer.clear();
-                output
-                    .output_fn
-                    .call(output.device_id, 48000.0, &mut output.audio_buffer);
+                output.audio_buffer.call(&output.output_fn, output.device_id, 48000.0);
                 output.audio_buffer.write(chunk);
             }
             let flags = if output.clear_on_read {
@@ -686,10 +749,8 @@ impl PulseDeviceQuery {
 impl PulseAudioAccess {
     /// Connects to the PulseAudio server.
     ///
-    /// Returns `None` when there is no usable server (headless machines,
-    /// containers without a sound server, and so on); the caller is expected to
-    /// carry on with ALSA only. Nothing in here may panic or abort: a machine
-    /// without audio is a perfectly normal machine to run on.
+    /// A pending connection continues on the mainloop after the startup wait.
+    /// ALSA serves while it connects, or on its own if setup fails.
     pub fn new(change_signal: Signal, entries: &Entries) -> Option<Self> {
         unsafe {
             let main_loop = pa_threaded_mainloop_new();
@@ -716,7 +777,7 @@ impl PulseAudioAccess {
             }
 
             let context_state = Box::into_raw(Box::new(PulseContextState {
-                state: AtomicU32::new(CONTEXT_CONNECTING),
+                connection: PulseConnection(AtomicU32::new(CONTEXT_CONNECTING)),
                 main_loop,
                 change_signal: change_signal.clone(),
             }));
@@ -755,48 +816,24 @@ impl PulseAudioAccess {
 
             pa_threaded_mainloop_lock(main_loop);
             let timeout = PulseTimeout::new(main_loop_api, main_loop, PULSE_TIMEOUT_MS);
-            while (*context_state).state.load(Ordering::Acquire) == CONTEXT_CONNECTING
+            let connection = &(*context_state).connection;
+            while connection.0.load(Ordering::Acquire) == CONTEXT_CONNECTING
                 && !timeout.expired()
             {
                 pa_threaded_mainloop_wait(main_loop);
             }
             timeout.free();
+            let keep = connection.keep_after_wait();
+            if !keep {
+                eprintln!(
+                    "PulseAudio: could not connect to a sound server ({}), using ALSA only",
+                    context_error(context)
+                );
+            }
             pa_threaded_mainloop_unlock(main_loop);
-
-            match (*context_state).state.load(Ordering::Acquire) {
-                CONTEXT_READY => {
-                    pa_threaded_mainloop_lock(main_loop);
-                    pa_context_set_subscribe_callback(
-                        context,
-                        Some(Self::subscribe_callback),
-                        context_state.cast(),
-                    );
-                    let op = pa_context_subscribe(
-                        context,
-                        0x0001 | 0x0002 | 0x0080,
-                        None,
-                        std::ptr::null_mut(),
-                    );
-                    if !op.is_null() {
-                        pa_operation_unref(op);
-                    }
-                    pa_threaded_mainloop_unlock(main_loop);
-                }
-                CONTEXT_CONNECTING => {
-                    eprintln!(
-                        "PulseAudio: timed out connecting to a sound server, using ALSA only"
-                    );
-                    Self::destroy_context(main_loop, context, context_state);
-                    return None;
-                }
-                _ => {
-                    eprintln!(
-                        "PulseAudio: could not connect to a sound server ({}), using ALSA only",
-                        context_error(context)
-                    );
-                    Self::destroy_context(main_loop, context, context_state);
-                    return None;
-                }
+            if !keep {
+                Self::destroy_context(main_loop, context, context_state);
+                return None;
             }
 
             Some(PulseAudioAccess {
@@ -829,15 +866,12 @@ impl PulseAudioAccess {
     ) {
         // stop the mainloop first, so no callback can reference the state below
         pa_threaded_mainloop_stop(main_loop);
+        pa_context_set_subscribe_callback(context, None, std::ptr::null_mut());
         pa_context_set_state_callback(context, None, std::ptr::null_mut());
         pa_context_disconnect(context);
         pa_context_unref(context);
         pa_threaded_mainloop_free(main_loop);
         drop(Box::from_raw(context_state));
-    }
-
-    fn context_state(&self) -> u32 {
-        unsafe { (*self.context_state).state.load(Ordering::Acquire) }
     }
 
     /// Whether the server connection is alive.
@@ -846,7 +880,7 @@ impl PulseAudioAccess {
     /// and passing one of those to `pa_operation_get_state`/`pa_operation_unref`
     /// aborts the process inside libpulse.
     fn is_context_ready(&self) -> bool {
-        self.context_state() == CONTEXT_READY
+        unsafe { (*self.context_state).connection.is_ready() }
     }
 
     unsafe extern "C" fn subscribe_callback(
@@ -866,13 +900,19 @@ impl PulseAudioAccess {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context_state = &*(state_ptr as *const PulseContextState);
 
-            match pa_context_get_state(c) {
-                PA_CONTEXT_READY => context_state.state.store(CONTEXT_READY, Ordering::Release),
-                PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED => {
-                    context_state.state.store(CONTEXT_FAILED, Ordering::Release)
-                }
-                _ => (),
-            }
+            context_state.connection.state_changed(
+                pa_context_get_state(c),
+                || {
+                    // libpulse holds the mainloop lock here for both early and late readiness.
+                    pa_context_set_subscribe_callback(c, Some(Self::subscribe_callback), state_ptr);
+                    let op =
+                        pa_context_subscribe(c, 0x0001 | 0x0002 | 0x0080, None, std::ptr::null_mut());
+                    if !op.is_null() {
+                        pa_operation_unref(op);
+                    }
+                },
+                || context_state.change_signal.set(),
+            );
             // always signal: whoever is waiting has to re-check both the context
             // state and whatever else it was waiting for
             pa_threaded_mainloop_signal(context_state.main_loop, 0);
@@ -1068,15 +1108,17 @@ impl PulseAudioAccess {
         }
     }
 
-    pub fn use_audio_inputs(&mut self, devices: &[u64]) {
+    pub fn use_audio_inputs(&mut self, devices: &[u64], options: u32) {
+        let want_phone = options & crate::media::audio_option::ECHO_CANCELLATION != 0;
         self.reap_zombie_streams();
         self.reap_failed_inputs();
         self.rearm_on_explicit_request(devices, true);
         let new = {
             let mut i = 0;
             while i < self.audio_inputs.len() {
-                if devices.get(self.audio_inputs[i].index) != Some(&self.audio_inputs[i].device_id)
-                {
+                let s = &self.audio_inputs[i];
+                let phone = want_phone && self.device_descs.iter().any(|v| v.desc.id == s.device_id && v.desc.kind == device_kind::INPUT);
+                if devices.get(s.index) != Some(&s.device_id) || s.media_role_phone != phone {
                     let item = self.audio_inputs.remove(i);
                     unsafe { item.terminate(self) };
                 } else {
@@ -1106,14 +1148,15 @@ impl PulseAudioAccess {
                         .iter()
                         .find(|v| v.desc.id == *device_id && v.desc.kind != device_kind::OUTPUT)
                     {
-                        new.push((index, *device_id, &v.name))
+                        let phone = want_phone && v.desc.kind == device_kind::INPUT;
+                        new.push((index, *device_id, &v.name, phone))
                     }
                 }
             }
             new
         };
-        for (index, device_id, name) in new {
-            if let Some(new_input) = unsafe { PulseInputStream::new(device_id, name, index, self) }
+        for (index, device_id, name, phone) in new {
+            if let Some(new_input) = unsafe { PulseInputStream::new(device_id, name, index, phone, self) }
             {
                 self.audio_inputs.push(new_input);
             } else {
@@ -1287,6 +1330,29 @@ impl Drop for PulseAudioAccess {
             pa_context_unref(self.context);
             pa_threaded_mainloop_free(self.main_loop);
             drop(Box::from_raw(self.context_state));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_connection_survives_startup_and_refreshes_devices_on_completion() {
+        for outcome in [PA_CONTEXT_READY, PA_CONTEXT_FAILED, PA_CONTEXT_TERMINATED] {
+            let connection = PulseConnection(AtomicU32::new(CONTEXT_CONNECTING));
+            assert!(connection.keep_after_wait(), "keep the context on timeout");
+            assert!(!connection.is_ready(), "pending access exposes no devices");
+
+            let (mut subscriptions, mut signals) = (0, 0);
+            for state in [PA_CONTEXT_AUTHORIZING, outcome, outcome] {
+                connection.state_changed(state, || subscriptions += 1, || signals += 1);
+            }
+            let ready = outcome == PA_CONTEXT_READY;
+            assert_eq!(subscriptions, u32::from(ready), "subscribe once on ready");
+            assert_eq!(signals, 1, "refresh once on completion");
+            assert_eq!(connection.is_ready(), ready, "failed access exposes no devices");
         }
     }
 }

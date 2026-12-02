@@ -6,6 +6,7 @@
 
 use super::super::super::exec::OsCmd;
 use super::{a11y, appearance, clipboard, dialog, drag, identity, ime, keys, lock, log_enabled, menu, rawinput, tray, Key, Native, Op, Shared, WM_HAL_OPS};
+use crate::backend::screen::{fit_window_rect_to_screens, Rect, Screen};
 use crate::types::*;
 use crate::Id;
 use makepad_windows_sys::core::PCWSTR;
@@ -15,6 +16,7 @@ use makepad_windows_sys::Win32::Graphics::Gdi::*;
 use makepad_windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use makepad_windows_sys::Win32::System::Ole::{IDropTarget, OleInitialize};
 use makepad_windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use makepad_windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use makepad_windows_sys::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use makepad_windows_sys::Win32::UI::HiDpi::*;
 use makepad_windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -26,6 +28,10 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+relax_api::option_layouts! {
+    Press,
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -34,6 +40,7 @@ const CLASS: &str = "MakepadHalWindow";
 const DISPATCH_CLASS: &str = "MakepadHalDispatch";
 /// the resize band of a client-sized window, in points
 const RESIZE_EDGE: f64 = 8.0;
+const WM_ENDSESSION: u32 = 0x0016;
 
 #[derive(Clone, Copy)]
 pub(super) struct Press {
@@ -42,6 +49,8 @@ pub(super) struct Press {
     y: f64,
     mods: u32,
     screen: POINT,
+    /// its message's time (`GetMessageTime`): how long the app takes to answer does not count
+    time: u32,
 }
 
 pub(super) struct Win {
@@ -57,6 +66,10 @@ pub(super) struct Win {
     pub(super) dpi: Cell<f64>,
     tracking: Cell<bool>,
     pub(super) pending: Cell<Option<Press>>,
+    /// a left press the next one can close a double click with: no answer put it off the caption
+    click: Cell<Option<Press>>,
+    /// a press closed a double click: the next answer says whether it was on the caption
+    double: Cell<bool>,
     high_surrogate: Cell<u16>,
     cursor: Cell<u32>,
     /// closed because its session went: no `Closed` event
@@ -306,6 +319,16 @@ fn refresh_screens(s: &Shared) {
     *lock(&s.screens) = out;
 }
 
+fn should_fit_to_screens(kind: u32) -> bool {
+    kind & 0xff != window_kind::POPUP && kind & window_style::EXACT_SIZE == 0
+}
+
+fn fit_window_pixels(s: &Shared, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let screens: Vec<Screen> = lock(&s.screens).iter().map(Screen::from).collect();
+    let fitted = fit_window_rect_to_screens(&screens, Rect::new(x as f64, y as f64, w as f64, h as f64));
+    (fitted.x.round() as i32, fitted.y.round() as i32, fitted.w.round() as i32, fitted.h.round() as i32)
+}
+
 unsafe extern "system" fn dispatch_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_TIMER && wparam.0 == clipboard::RETRY_TIMER {
         clipboard::retry(hwnd);
@@ -407,12 +430,14 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
     let title = wide("Makepad");
     let class = wide(CLASS);
     let placed = !geom[0].is_nan() && !geom[1].is_nan();
-    let (w, h) = ((geom[2].max(1.0) as f64 * dpi).round() as i32, (geom[3].max(1.0) as f64 * dpi).round() as i32);
+    let (mut w, mut h) = ((geom[2].max(1.0) as f64 * dpi).round() as i32, (geom[3].max(1.0) as f64 * dpi).round() as i32);
     let (mut x, mut y) = (CW_USEDEFAULT, CW_USEDEFAULT);
     if placed {
         x = (geom[0] as f64 * dpi).round() as i32;
         y = (geom[1] as f64 * dpi).round() as i32;
-        if let (Some(p), true) = (parent_hwnd, kind & 0xff == window_kind::POPUP) {
+        if should_fit_to_screens(kind) {
+            (x, y, w, h) = fit_window_pixels(s, x, y, w, h);
+        } else if let (Some(p), true) = (parent_hwnd, kind & 0xff == window_kind::POPUP) {
             // popup positions are relative to the parent's client area
             let mut pt = POINT { x, y };
             unsafe {
@@ -432,6 +457,8 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
         dpi: Cell::new(dpi),
         tracking: Cell::new(false),
         pending: Cell::new(None),
+        click: Cell::new(None),
+        double: Cell::new(false),
         high_surrogate: Cell::new(0),
         cursor: Cell::new(cursor::DEFAULT),
         silent: Cell::new(false),
@@ -450,6 +477,7 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
     });
     // WM_NCCREATE takes this reference into GWLP_USERDATA (and the map takes its own)
     let raw = Rc::into_raw(win.clone());
+    crate::backend::shell::window_made();
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
         CreateWindowExW(ex, Some(PCWSTR(class.as_ptr())), Some(PCWSTR(title.as_ptr())), style, x, y, w, h, parent_hwnd, None, instance, Some(raw as *const _))
@@ -542,6 +570,32 @@ fn publish_geom(w: &Win) {
     w.push(|q, id| q.geom(id, x, y, wp, hp, dpi as f32, state));
 }
 
+fn apply_state(w: &Rc<Win>, state: u32) {
+    if w.hidden { return; }
+    // fullscreen is a maximize over the whole monitor: switching between the two
+    // goes through the normal rect, so a later restore finds it
+    let full = state == window_state::FULLSCREEN;
+    if matches!(state, window_state::MAXIMIZE | window_state::FULLSCREEN) && w.fullscreen.get() != full {
+        if w.maximized() {
+            unsafe {
+                let _ = ShowWindow(w.hwnd.get(), SW_RESTORE);
+            }
+        }
+        w.fullscreen.set(full);
+    }
+    let cmd = match state {
+        window_state::MINIMIZE => SW_MINIMIZE,
+        window_state::MAXIMIZE | window_state::FULLSCREEN => SW_MAXIMIZE,
+        window_state::HIDE => SW_HIDE,
+        window_state::SHOW => if w.no_focus { SW_SHOWNOACTIVATE } else { SW_SHOW },
+        _ => SW_RESTORE,
+    };
+    unsafe {
+        let _ = ShowWindow(w.hwnd.get(), cmd);
+    }
+    publish_geom(w);
+}
+
 fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
     let target = |id: Id| find((sid, id));
     match cmd {
@@ -555,16 +609,18 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
         }
         OsCmd::WindowGeom { id, geom } => {
             if let Some(w) = target(id) {
+                let hwnd = w.hwnd.get();
                 let dpi = w.dpi.get();
-                let (cw, ch) = ((geom[2] as f64 * dpi).round() as i32, (geom[3] as f64 * dpi).round() as i32);
-                let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                let (mut cw, mut ch) = ((geom[2] as f64 * dpi).round() as i32, (geom[3] as f64 * dpi).round() as i32);
+                let fit = should_fit_to_screens(w.kind) && !w.fullscreen.get() && !w.maximized() && unsafe { !IsIconic(hwnd).as_bool() };
+                let mut move_window = !geom[0].is_nan() && !geom[1].is_nan();
                 let (mut x, mut y) = (0, 0);
-                if geom[0].is_nan() || geom[1].is_nan() {
-                    flags = flags | SWP_NOMOVE;
-                } else {
+                if move_window {
                     x = (geom[0] as f64 * dpi).round() as i32;
                     y = (geom[1] as f64 * dpi).round() as i32;
-                    if let (true, Some(p)) = (w.popup(), w.parent.and_then(find)) {
+                    if fit {
+                        (x, y, cw, ch) = fit_window_pixels(s, x, y, cw, ch);
+                    } else if let (true, Some(p)) = (w.popup(), w.parent.and_then(find)) {
                         let mut pt = POINT { x, y };
                         unsafe {
                             let _ = ClientToScreen(p.hwnd.get(), &mut pt);
@@ -572,9 +628,19 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
                         x = pt.x;
                         y = pt.y;
                     }
+                } else if fit {
+                    let mut current = RECT::default();
+                    if unsafe { GetWindowRect(hwnd, &mut current) }.is_ok() {
+                        (x, y, cw, ch) = fit_window_pixels(s, current.left, current.top, cw, ch);
+                        move_window = (x, y) != (current.left, current.top);
+                    }
+                }
+                let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                if !move_window {
+                    flags = flags | SWP_NOMOVE;
                 }
                 unsafe {
-                    let _ = SetWindowPos(w.hwnd.get(), None, x, y, cw, ch, flags);
+                    let _ = SetWindowPos(hwnd, None, x, y, cw, ch, flags);
                 }
                 publish_geom(&w);
             }
@@ -589,29 +655,7 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
         }
         OsCmd::WindowState { id, state } => {
             if let Some(w) = target(id) {
-                if w.hidden { return; }
-                // fullscreen is a maximize over the whole monitor: switching between the two
-                // goes through the normal rect, so a later restore finds it
-                let full = state == window_state::FULLSCREEN;
-                if matches!(state, window_state::MAXIMIZE | window_state::FULLSCREEN) && w.fullscreen.get() != full {
-                    if w.maximized() {
-                        unsafe {
-                            let _ = ShowWindow(w.hwnd.get(), SW_RESTORE);
-                        }
-                    }
-                    w.fullscreen.set(full);
-                }
-                let cmd = match state {
-                    window_state::MINIMIZE => SW_MINIMIZE,
-                    window_state::MAXIMIZE | window_state::FULLSCREEN => SW_MAXIMIZE,
-                    window_state::HIDE => SW_HIDE,
-                    window_state::SHOW => if w.no_focus { SW_SHOWNOACTIVATE } else { SW_SHOW },
-                    _ => SW_RESTORE,
-                };
-                unsafe {
-                    let _ = ShowWindow(w.hwnd.get(), cmd);
-                }
-                publish_geom(&w);
+                apply_state(&w, state);
             }
         }
         OsCmd::WindowTitle { id, title } => {
@@ -643,15 +687,15 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
                 }
             }
         }
-        OsCmd::DragReply { id, to, answer } => {
+        OsCmd::DragReply { id, to, answer, fullscreen } => {
             if let Some(w) = target(id) {
                 match to {
-                    input::reply::QUERY => query_answer(&w, answer),
+                    input::reply::QUERY => query_answer(&w, answer, fullscreen),
                     _ => w.drag_answer.set(answer),
                 }
             }
         }
-        OsCmd::ClipSet { text } => clipboard::set_text(&text),
+        OsCmd::ClipSet { data } => clipboard::set(HWND(s.dispatch.load(Ordering::Acquire) as _), data),
         OsCmd::ClipRead { req, .. } => clipboard::read(HWND(s.dispatch.load(Ordering::Acquire) as _), sid, req),
         OsCmd::ImeShow { id, area, .. } => {
             if let Some(w) = target(id) {
@@ -678,6 +722,8 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
             }
         }
         OsCmd::TrayRemove { tray } => tray::remove(sid, tray),
+        OsCmd::NotifyPost { .. } | OsCmd::NotifyRemove { .. } => {}
+        OsCmd::PrintPdf { req, .. } => s.push((sid, Id::NONE), |q, _| q.print_result(req, print_status::UNSUPPORTED, &[])),
         OsCmd::FileDialog { req, kind, title, location, filename, filters } => {
             let owner = APP.with_borrow(|a| session_window(a, sid).map(|w| w.hwnd.get().0 as usize)).unwrap_or(0);
             dialog::open(dialog::Request { sid, req, kind, title, location, filename, filters, owner });
@@ -735,6 +781,11 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
 /// Whether the shell executes `cmd` (and answers it itself); the executor answers the rest.
 /// Window buttons are drawn by the app; sharing and clipboard action bars are mobile services.
 pub(super) fn handles(cmd: &OsCmd) -> bool {
+    if matches!(cmd, OsCmd::WindowAtCorner { .. })
+        || matches!(cmd, OsCmd::WindowCreate { kind, .. } if kind & 0xff == window_kind::NOTICE)
+    {
+        return false;
+    }
     matches!(
         cmd,
         OsCmd::WindowCreate { .. }
@@ -763,12 +814,15 @@ pub(super) fn handles(cmd: &OsCmd) -> bool {
             | OsCmd::MenuSet { .. }
             | OsCmd::TraySet { .. }
             | OsCmd::TrayRemove { .. }
+            | OsCmd::NotifyPost { .. }
+            | OsCmd::NotifyRemove { .. }
             | OsCmd::WindowAtTray { .. }
             | OsCmd::XrFrameEyes { .. }
             | OsCmd::XrPoseLead { .. }
             | OsCmd::XrRefreshRate { .. }
             | OsCmd::XrHaptic { .. }
             | OsCmd::FileDialog { .. }
+            | OsCmd::PrintPdf { .. }
             | OsCmd::AppIcon { .. }
     )
 }
@@ -860,6 +914,8 @@ fn set_cursor(cursor: u32) {
         }
         cursor::CROSSHAIR => IDC_CROSS,
         cursor::HAND => IDC_HAND,
+        // Default to Hand for non-supported cursors, until we include our own custom cursor files.
+        cursor::GRAB | cursor::GRABBING => IDC_HAND,
         cursor::MOVE => IDC_SIZEALL,
         cursor::TEXT => IDC_IBEAM,
         cursor::WAIT => IDC_WAIT,
@@ -880,11 +936,34 @@ fn set_cursor(cursor: u32) {
 }
 
 /// The app's answer to a press's drag query: a caption drag hands the press to the system move
-/// loop, anything else delivers it as a click.
-fn query_answer(w: &Rc<Win>, answer: u32) {
+/// loop, anything else delivers it as a click. A caption double click runs the window's
+/// declared action even if a tap's release has already delivered its press as a click.
+fn query_answer(w: &Rc<Win>, answer: u32, fullscreen: bool) {
+    let double = w.double.take();
+    if answer != input::drag_query::CAPTION {
+        w.click.set(None);
+    } else if double {
+        w.pending.set(None);
+        unsafe {
+            // a press still held keeps the capture, and with it Windows does nothing here
+            let _ = ReleaseCapture();
+        }
+        if fullscreen {
+            let state = if w.fullscreen.get() { window_state::RESTORE } else { window_state::FULLSCREEN };
+            apply_state(w, state);
+        } else {
+            unsafe {
+                // maximizes or restores as for a real caption; a window without the box stays
+                SendMessageW(w.hwnd.get(), WM_NCLBUTTONDBLCLK, Some(WPARAM(HTCAPTION as usize)), None);
+            }
+        }
+        return;
+    }
     let Some(press) = w.pending.take() else { return };
     let hwnd = w.hwnd.get();
     if answer == input::drag_query::CAPTION && press.button == 1 {
+        // the move loop takes this press's release, and the app never heard the press
+        w.buttons.set(w.buttons.get() & !press.button);
         unsafe {
             let _ = ReleaseCapture();
             let lp = LPARAM(((press.screen.y as u16 as isize) << 16) | press.screen.x as u16 as isize);
@@ -892,6 +971,8 @@ fn query_answer(w: &Rc<Win>, answer: u32) {
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(lp));
         }
     } else if answer == input::drag_query::SYS_MENU || (answer == input::drag_query::CAPTION && press.button == 2) {
+        // the menu's loop takes the release too
+        w.buttons.set(w.buttons.get() & !press.button);
         unsafe {
             let menu = GetSystemMenu(hwnd, false);
             let cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 as u32, press.screen.x, press.screen.y, hwnd, None);
@@ -901,6 +982,19 @@ fn query_answer(w: &Rc<Win>, answer: u32) {
         }
     } else {
         w.push(|q, id| q.mouse_down(id, press.x, press.y, press.button, press.mods));
+    }
+}
+
+/// Whether a press follows another within the system's double click time and rectangle (the
+/// caption is client area here, and the window class takes no double clicks).
+fn closes_double_click(first: Press, press: Press) -> bool {
+    let (dx, dy) = (press.screen.x - first.screen.x, press.screen.y - first.screen.y);
+    unsafe {
+        let (half_x, half_y) = (GetSystemMetrics(SM_CXDOUBLECLK) / 2, GetSystemMetrics(SM_CYDOUBLECLK) / 2);
+        // centred on the first press and, like any RECT, without its right and bottom edges
+        press.time.wrapping_sub(first.time) <= GetDoubleClickTime()
+            && (-half_x..half_x).contains(&dx)
+            && (-half_y..half_y).contains(&dy)
     }
 }
 
@@ -932,7 +1026,11 @@ fn mouse_button(w: &Rc<Win>, button: u32, down: bool, lparam: LPARAM) {
             unsafe {
                 let _ = ClientToScreen(hwnd, &mut screen);
             }
-            w.pending.set(Some(Press { button, x, y, mods, screen }));
+            let press = Press { button, x, y, mods, screen, time: unsafe { GetMessageTime() } as u32 };
+            let double = w.click.take().is_some_and(|first| button == 1 && closes_double_click(first, press));
+            w.double.set(double);
+            w.click.set((button == 1 && !double).then_some(press));
+            w.pending.set(Some(press));
             w.push(|q, id| q.drag_query(id, x, y));
         } else {
             w.push(|q, id| q.mouse_down(id, x, y, button, mods));
@@ -952,6 +1050,37 @@ fn mouse_button(w: &Rc<Win>, button: u32, down: bool, lparam: LPARAM) {
         if button == 1 {
             rawinput::button_up(hwnd);
         }
+    }
+}
+
+/// Ends the presses of the `lost` buttons, whose releases went to some other window. Their ups
+/// land off the window, so a lost release never counts as a click or a drop.
+fn release_lost_buttons(w: &Win, lost: u32) {
+    let lost = lost & w.buttons.get();
+    if lost == 0 {
+        return;
+    }
+    let hwnd = w.hwnd.get();
+    w.buttons.set(w.buttons.get() & !lost);
+    if w.buttons.get() == 0 && unsafe { GetCapture() } == hwnd {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+    let mut ups = lost;
+    // a press still waiting on its drag query never reached the app, so it gets no up
+    if let Some(p) = w.pending.get().filter(|p| lost & p.button != 0) {
+        w.pending.set(None);
+        ups &= !p.button;
+    }
+    let mods = modifiers();
+    for button in [1, 2, 4, 8, 16] {
+        if ups & button != 0 {
+            w.push(|q, id| q.mouse_up(id, -100000.0, -100000.0, button, mods));
+        }
+    }
+    if lost & 1 != 0 {
+        rawinput::button_up(hwnd);
     }
 }
 
@@ -1102,6 +1231,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     let Some(w) = win_of(hwnd) else { return DefWindowProcW(hwnd, msg, wparam, lparam) };
     if (msg == WM_CAPTURECHANGED && lparam.0 != hwnd.0 as isize) || msg == WM_CANCELMODE {
         super::super::media::web_view_runtime::capture_lost(hwnd.0 as usize);
+        // A capture taken on this thread (OLE's drag loop, a menu) ends its own press, but one lost
+        // to nobody or to another thread (Alt+Tab, a UAC prompt) sends our button-ups elsewhere.
+        if msg == WM_CANCELMODE || GetWindowThreadProcessId(HWND(lparam.0 as _), None) != GetCurrentThreadId() {
+            release_lost_buttons(&w, u32::MAX);
+        }
     }
     match route_to_layer(&w, msg, wparam, lparam) {
         Some(result) => return result,
@@ -1281,6 +1415,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             w.push(|q, id| q.close_requested(id));
             return LRESULT(0);
         }
+        // the session ends: Windows ends this process once we return, skipping the exit handlers
+        // that remove the makepad-remote endpoint's files
+        WM_ENDSESSION if wparam.0 != 0 => makepad_remote::carrier::unix::withdraw(),
         WM_DESTROY => {
             let key = w.recipient.get();
             a11y::unregister(crate::a11y::window_key(key.0, key.1.index));
@@ -1312,6 +1449,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             if rawinput::held(hwnd) {
                 return LRESULT(0);
             }
+            // A button we count as down but the move says is up lost its release elsewhere (a desktop
+            // switch). MK_MBUTTON and the XBUTTONs sit two bits above our 4, 8 and 16.
+            let keys = wparam.0 as u32;
+            release_lost_buttons(&w, !((keys & 0x3) | ((keys >> 2) & 0x1c)));
             let (px, py) = lparam_point(lparam);
             let dpi = w.dpi.get();
             let (x, y) = (px as f64 / dpi, py as f64 / dpi);
@@ -1374,7 +1515,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 || (mods & input::MOD_SHIFT != 0 && key == makepad_key_code::KeyCode::Insert);
             if paste {
                 if let Some(text) = clipboard::read_text() {
-                    w.push(|q, id| q.text(id, input::text::PASTE, text.as_bytes()));
+                    w.push(|q, id| q.text(id, input::text::PASTE, text.as_bytes(), 0));
                 }
             }
             // Alt+F4 stays the system's (it sends WM_CLOSE); other Alt chords open no menu
@@ -1414,7 +1555,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 // chords with Control/Alt type nothing (the app reads them as keys)
                 let mods = modifiers();
                 if mods & input::MOD_CONTROL == 0 || mods & input::MOD_ALT != 0 {
-                    w.push(|q, id| q.text(id, input::text::TYPED, text.as_bytes()));
+                    w.push(|q, id| q.text(id, input::text::TYPED, text.as_bytes(), 0));
                 }
             }
             return LRESULT(0);

@@ -261,6 +261,7 @@ fn check(key: u64, act: bool) -> Result<(usize, String), String> {
     if act {
         let (object, index, node) = press.ok_or("no enabled pressable node")?;
         let previous = lock(identity()).last_request;
+        a11y::announce_self_check(key, node, Actions::PRESS);
         equal!(
             call!(call_action_do_action, object, index),
             true,

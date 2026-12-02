@@ -13,6 +13,17 @@ use std::sync::{Arc, Mutex};
 /// Longest wait for a swapchain image (see `Swapchain::show`).
 const ACQUIRE_WAIT_NS: u64 = 1_000_000;
 
+/// The acquire's wait: forever below Android 11, whose loader waits forever whatever we pass
+/// and logs a warning on every acquire with any other timeout.
+fn acquire_wait_ns() -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        static FOREVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FOREVER.get_or_init(|| crate::backend::android::native_layer::api_level() < 30) { return u64::MAX; }
+    }
+    ACQUIRE_WAIT_NS
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceState {
     Offscreen,
@@ -79,7 +90,8 @@ pub trait VkCreator: Send + Sync {
 /// fence signals. It owns presentation pacing and reports actual presentation separately
 /// from GPU completion. The image lease must survive all display reads, including peers.
 pub trait FramePresenter: Send + Sync {
-    fn submit(&self, session: u32, window: Id, image: Arc<super::Image>, presented: Box<dyn FnOnce(u64) + Send>);
+    /// `session` owns `window`; `from` is the session whose frame this is (the borrower's when lent).
+    fn submit(&self, session: u32, window: Id, from: u32, image: Arc<super::Image>, presented: Box<dyn FnOnce(u64) + Send>);
     /// A frame of this window was encoded for this presenter: its [`Self::submit`] (GPU done)
     /// or [`Self::dropped`] (its batch failed) follows exactly once. A shell that grants its
     /// windows frames itself bounds the frames in flight with this.
@@ -95,7 +107,8 @@ pub trait FramePresenter: Send + Sync {
 
 pub struct NativeSurface {
     pub handle: vk::SurfaceKHR,
-    pub keep: Arc<dyn std::any::Any + Send + Sync>,
+    /// Keeps the native window alive through Vulkan surface destruction.
+    pub _keep: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// GPU-real windows backed by render targets, with no display-server or Activity dependency.
@@ -157,10 +170,18 @@ pub(super) struct Swapchain {
     transparent: bool,
     pub dirty: AtomicBool,
     lost: AtomicBool,
+    /// Created un-rotated on a rotated surface: Android says SUBOPTIMAL on every present then,
+    /// and a rebuild would make the same chain.
+    compositor_rotates: bool,
     /// Replaced by a new swapchain; a frame still waiting for an image here is dropped.
     retired: AtomicBool,
     /// The newest frame queued for presentation here (set when the frame is encoded).
     pub latest: AtomicU64,
+    /// Android: the newest frame handed to the present worker (`Batch::hand_to_presenter`). A
+    /// frame there that is not this one was superseded and is not shown; `latest` cannot say
+    /// so, since the next frame is encoded before the present worker reaches this one.
+    #[cfg(target_os = "android")]
+    pub queued: AtomicU64,
     /// A frame that found no free image, waiting on the queue worker for its next try
     /// (`Batch::show`). Only the queue worker takes or fills it.
     pub pending: Mutex<Option<super::device::LaterJob>>,
@@ -189,6 +210,9 @@ pub(super) struct Present {
     /// The frame's window target, left in TRANSFER_SRC_OPTIMAL by the frame's command buffer.
     pub image: Arc<super::Image>,
     pub frame: u64,
+    /// Android: the worker that shows it (`Batch::hand_to_presenter`).
+    #[cfg(target_os = "android")]
+    pub presenter: Arc<Worker>,
 }
 
 pub(super) enum Shown {
@@ -207,18 +231,23 @@ impl Swapchain {
     /// The acquire waits at most ACQUIRE_WAIT_NS (1 ms), not 0: the NVIDIA Wayland WSI learns
     /// that the compositor released a buffer only while it may wait in vkAcquireNextImageKHR
     /// (it reads its event queue there). With 0, after the third present every acquire was
-    /// NOT_READY/TIMEOUT and every later frame was dropped (149, weston, video at ~0 fps shown).
+    /// NOT_READY/TIMEOUT and every later frame was dropped (a node, weston, video at ~0 fps shown).
+    ///
+    /// On Android this runs on the present worker instead, and the present waits on the CPU for
+    /// the copy into the image to finish: some Android drivers showed the image before the copy
+    /// that its present waits on (by semaphore) had run, a black frame. The host lock is let go
+    /// during that wait, so a rebuild of this window's chain is not held up by the GPU.
     pub fn show(&self, image: &super::Image) -> Result<Shown, String> {
         if self.retired.load(Ordering::Acquire) || self.dirty.load(Ordering::Acquire) { return Ok(Shown::Dropped); }
-        let _host = lock(&self.host);
+        let host = lock(&self.host);
         let available = Semaphore::new(self.dev.clone()).map_err(|e| format!("acquire semaphore key={:?}: {e}", self.key))?;
-        let result = unsafe { self.dev.raw.acquire_next_image(self.raw, ACQUIRE_WAIT_NS, available.raw, vk::Fence::null()) };
+        let result = unsafe { self.dev.raw.acquire_next_image(self.raw, acquire_wait_ns(), available.raw, vk::Fence::null()) };
         if log_enabled() && !self.logged_acquire.load(Ordering::Relaxed) && !self.logged_acquire.swap(true, Ordering::Relaxed) {
             eprintln!("[hal-vulkan] first vkAcquireNextImageKHR key={:?} swapchain={:?}: {result:?}", self.key, self.raw);
         }
         let index = match result {
             Ok((index, suboptimal)) => {
-                if suboptimal {
+                if suboptimal && !self.compositor_rotates {
                     if log_enabled() { eprintln!("[hal-vulkan] vkAcquireNextImageKHR key={:?}: SUBOPTIMAL_KHR; rebuilding swapchain", self.key); }
                     self.dirty.store(true, Ordering::Release);
                 }
@@ -273,7 +302,18 @@ impl Swapchain {
             dev.queue_submit(self.dev.queue, &[info], b.fence).map_err(|e| format!("blit submit: {e:?}"))?;
         }
         b.available = Some(available); // waited on by that copy: kept until its fence is waited
+        #[cfg(target_os = "android")]
+        let copied = b.fence;
         drop(blits);
+        // Only the present worker shows on Android, so nothing else resets this fence meanwhile.
+        #[cfg(target_os = "android")]
+        let _host = {
+            drop(host);
+            self.wait_copied(copied)?;
+            lock(&self.host)
+        };
+        #[cfg(not(target_os = "android"))]
+        let _host = host;
         let waits = [self.ready[index as usize].raw];
         let chains = [self.raw];
         let indices = [index];
@@ -282,6 +322,16 @@ impl Swapchain {
             unsafe { self.dev.raw.queue_present(self.dev.queue, &vk::PresentInfoKHR::default()
                 .wait_semaphores(&waits).swapchains(&chains).image_indices(&indices)) }
         };
+        // A chain is retired on the queue worker, whose queue drain (`Windows::retire`) covers
+        // the presents made before it. This present was made on the present worker and may come
+        // after that drain, so it drains the queue itself before the chain can be destroyed.
+        #[cfg(target_os = "android")]
+        if self.retired.load(Ordering::Acquire) {
+            let _queue = lock(&self.dev.queue_lock);
+            if let Err(e) = unsafe { self.dev.raw.queue_wait_idle(self.dev.queue) } {
+                eprintln!("[hal-vulkan] present on retired swapchain key={:?}: vkQueueWaitIdle failed: {e:?}", self.key);
+            }
+        }
         if result.is_ok() && log_enabled() && !self.logged_present.load(Ordering::Relaxed)
             && !self.logged_present.swap(true, Ordering::Relaxed) {
             eprintln!("[hal-vulkan] first frame presented key={:?} generation={} swapchain={:?} image={index} size={:?} (vkQueuePresentKHR succeeded)",
@@ -289,6 +339,7 @@ impl Swapchain {
         }
         match result {
             Ok(false) => Ok(Shown::Presented),
+            Ok(true) if self.compositor_rotates => Ok(Shown::Presented),
             Ok(true) => {
                 if log_enabled() { eprintln!("[hal-vulkan] vkQueuePresentKHR key={:?}: SUBOPTIMAL_KHR; rebuilding swapchain", self.key); }
                 self.dirty.store(true, Ordering::Release); Ok(Shown::Presented)
@@ -303,6 +354,21 @@ impl Swapchain {
                 self.dirty.store(true, Ordering::Release); Ok(Shown::Dropped)
             }
             Err(e) => Err(format!("vkQueuePresentKHR key={:?}: {e:?}", self.key)),
+        }
+    }
+
+    /// Android (`show`): waits for the copy into the acquired image, in slices so that a lost
+    /// device ends the wait (as ERROR_DEVICE_LOST) instead of holding the present worker.
+    #[cfg(target_os = "android")]
+    fn wait_copied(&self, fence: vk::Fence) -> Result<(), String> {
+        const SLICE_NS: u64 = 250_000_000;
+        loop {
+            match unsafe { self.dev.raw.wait_for_fences(&[fence], true, SLICE_NS) } {
+                Ok(()) => return Ok(()),
+                Err(vk::Result::TIMEOUT) if !self.dev.lost.load(Ordering::Acquire) => {}
+                Err(vk::Result::TIMEOUT) => return Err(format!("blit wait key={:?}: ERROR_DEVICE_LOST", self.key)),
+                Err(e) => return Err(format!("blit wait key={:?}: {e:?}", self.key)),
+            }
         }
     }
 }
@@ -420,7 +486,11 @@ impl Windows {
             if log_enabled() { eprintln!("[hal-vulkan] surface format candidate key={key:?} format={:?} features={features:?}", f.format); }
             features.contains(vk::FormatFeatureFlags::BLIT_DST)
         }).ok_or_else(|| format!("no advertised surface format supports BLIT_DST: {formats:?}"))?;
-        let extent = if caps.current_extent.width != u32::MAX { caps.current_extent } else { vk::Extent2D {
+        // Android reports current_extent as of the last queued frame, so it's stale right after a rotation
+        // or resize: when the surface allows it, the chain takes the window's own size (X11 pins it).
+        let fits = (caps.min_image_extent.width..=caps.max_image_extent.width).contains(&requested[0])
+            && (caps.min_image_extent.height..=caps.max_image_extent.height).contains(&requested[1]);
+        let extent = if caps.current_extent.width != u32::MAX && !fits { caps.current_extent } else { vk::Extent2D {
             width: requested[0].clamp(caps.min_image_extent.width, caps.max_image_extent.width),
             height: requested[1].clamp(caps.min_image_extent.height, caps.max_image_extent.height),
         } };
@@ -429,13 +499,8 @@ impl Windows {
         }
         // The window image is rendered upright and blitted, so the chain is created un-rotated and
         // the compositor applies the display rotation (a chain pre-rotated by `current_transform`
-        // would need the blit to rotate too). A pre-rotated surface reports its extent swapped.
-        let (pre_transform, extent) = if caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
-            // ROTATE_90, ROTATE_270 and their mirrored forms
-            let swapped = caps.current_transform.as_raw() & 0xAA != 0;
-            let extent = if swapped && caps.current_extent.width != u32::MAX { vk::Extent2D { width: extent.height, height: extent.width } } else { extent };
-            (vk::SurfaceTransformFlagsKHR::IDENTITY, extent)
-        } else { (caps.current_transform, extent) };
+        // would need the blit to rotate too).
+        let pre_transform = if caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) { vk::SurfaceTransformFlagsKHR::IDENTITY } else { caps.current_transform };
         let count = if caps.max_image_count == 0 { caps.min_image_count + 1 } else { (caps.min_image_count + 1).min(caps.max_image_count) };
         let alpha = [if transparent { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED } else { vk::CompositeAlphaFlagsKHR::OPAQUE }, vk::CompositeAlphaFlagsKHR::OPAQUE, vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
             vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED, vk::CompositeAlphaFlagsKHR::INHERIT].into_iter()
@@ -451,7 +516,9 @@ impl Windows {
             .map_err(|e| format!("vkCreateSwapchainKHR size={extent:?} format={:?} color_space={:?} alpha={alpha:?} present_mode=FIFO: {e:?}", fmt.format, fmt.color_space))?;
         let mut out = Swapchain { dev, surface, raw, images: Vec::new(), ready: Vec::new(), size: [extent.width, extent.height],
             host: Mutex::new(()), key, logged_acquire: AtomicBool::new(false), logged_present: AtomicBool::new(false), generation, requested, transparent, dirty: AtomicBool::new(false), lost: AtomicBool::new(false),
-            retired: AtomicBool::new(false), latest: AtomicU64::new(0), pending: Mutex::new(None), blits: Mutex::new(Vec::new()) };
+            compositor_rotates: pre_transform != caps.current_transform,
+            retired: AtomicBool::new(false), latest: AtomicU64::new(0), #[cfg(target_os = "android")] queued: AtomicU64::new(0),
+            pending: Mutex::new(None), blits: Mutex::new(Vec::new()) };
         out.images = unsafe { out.dev.raw.get_swapchain_images(raw) }.map_err(|e| format!("vkGetSwapchainImagesKHR: {e:?}"))?;
         if out.images.is_empty() { return Err("vkGetSwapchainImagesKHR returned no images".into()); }
         for _ in &out.images {

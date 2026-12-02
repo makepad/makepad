@@ -22,11 +22,38 @@ fn av_status(media_type: ObjcId) -> u32 {
     }
 }
 
+#[cfg(target_os = "macos")]
+static SCREEN_CAPTURE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub fn request_screen_capture(req: u32, answers: Answers, signal: Signal) {
+    // CoreGraphics can wait for user input. Keep the HAL session and UI thread available.
+    unsafe extern "C" fn request(context: *mut std::ffi::c_void) {
+        let (req, answers, signal) = *Box::from_raw(context.cast::<(u32, Answers, Signal)>());
+        let result = if CGRequestScreenCaptureAccess() { status::GRANTED } else { status::DENIED_PERMANENT };
+        answers.lock().unwrap_or_else(|e| e.into_inner()).push((req, kind::SCREEN_CAPTURE, result));
+        signal.set();
+    }
+    SCREEN_CAPTURE_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let context = Box::into_raw(Box::new((req, answers, signal))).cast();
+    unsafe { dispatch_async_f(dispatch_get_global_queue(0, 0), context, request); }
+}
+
 /// The current status of a permission.
 pub fn check(permission: u32) -> u32 {
     match permission {
         kind::AUDIO_INPUT => av_status(unsafe { AVMediaTypeAudio }),
         kind::CAMERA => av_status(unsafe { AVMediaTypeVideo }),
+        #[cfg(target_os = "macos")]
+        kind::SCREEN_CAPTURE => {
+            if unsafe { CGPreflightScreenCaptureAccess() } {
+                status::GRANTED
+            } else if SCREEN_CAPTURE_ASKED.load(std::sync::atomic::Ordering::Relaxed) {
+                status::DENIED_PERMANENT
+            } else {
+                status::NOT_DETERMINED
+            }
+        }
         #[cfg(not(target_os = "tvos"))]
         kind::LOCATION => super::geo::location_permission_status(),
         // headset cameras and scene data are Quest features

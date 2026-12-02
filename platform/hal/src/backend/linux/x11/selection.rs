@@ -96,17 +96,18 @@ pub(super) enum Purpose {
     Paste(Key),
     Preview(Key, x::Window, u64),
 }
+type Format = (x::Atom, &'static str);
 struct Read {
     purpose: Purpose,
     selection: x::Atom,
     current: x::Atom,
-    remaining: VecDeque<(x::Atom, String)>,
-    mime: String,
+    remaining: VecDeque<Format>,
+    mime: &'static str,
     incremental: bool,
     targets: Vec<x::Atom>,
     bytes: Vec<u8>,
     content: ClipboardData,
-    items: Vec<(u32, String)>,
+    data: input::DragData,
 }
 struct Write {
     target: x::Atom,
@@ -117,12 +118,45 @@ struct DragIn {
     transfer: u64,
     source: x::Window,
     key: Key,
-    pos: [f64; 2],
-    items: Vec<(u32, String)>,
+    pos: Option<[f64; 2]>,
+    format: Option<Format>,
+    preview_items: Vec<(u32, String)>,
+    data: input::DragData,
     ready: bool,
     dropped: bool,
+    retried_on_drop: bool,
     answer: u32,
     replies: usize,
+}
+impl DragIn {
+    fn hover_items(&self) -> &[(u32, String)] {
+        if self.data.items.is_empty() {
+            &self.preview_items
+        } else {
+            &self.data.items
+        }
+    }
+
+    fn hover(&mut self, phase: u32, shared: &Shared) {
+        let Some([x, y]) = self.pos else { return };
+        self.replies += 1;
+        let items = self.hover_items();
+        let payload = input::packed(items);
+        shared.push(self.key, |q, id| {
+            q.drag_over(id, x, y, phase, items.len() as u32, &payload)
+        });
+    }
+
+    fn retry_format(&mut self) -> Option<Format> {
+        let format = self.format?;
+        if self.dropped && self.ready && self.data.is_empty() && !self.retried_on_drop {
+            self.retried_on_drop = true;
+            self.ready = false;
+            Some(format)
+        } else {
+            None
+        }
+    }
 }
 struct DragOut {
     icon: x::Window,
@@ -140,12 +174,16 @@ pub(super) struct Selections {
     root: x::Window,
     owner: x::Window,
     atoms: HashMap<String, x::Atom>,
-    clipboard: Arc<Vec<u8>>,
+    clipboard: ClipboardData,
     primary: Arc<Vec<u8>>,
     reads: HashMap<x::Window, Read>,
     writes: HashMap<(x::Window, x::Atom), Write>,
     incoming: HashMap<x::Window, DragIn>,
     outgoing: Option<DragOut>,
+    /// Requests for a drag's file list while one of its promised files is still being made
+    /// ([`crate::drag_promise::pending`]): answered (a SelectionNotify may come late) by the
+    /// event loop once the promise waiter wakes it, so the loop serves events meanwhile.
+    promised: Vec<x::XSelectionRequestEvent>,
     next_drag: u64,
 }
 impl Selections {
@@ -156,12 +194,13 @@ impl Selections {
             root,
             owner,
             atoms: HashMap::new(),
-            clipboard: Arc::new(Vec::new()),
+            clipboard: ClipboardData::default(),
             primary: Arc::new(Vec::new()),
             reads: HashMap::new(),
             writes: HashMap::new(),
             incoming: HashMap::new(),
             outgoing: None,
+            promised: Vec::new(),
             next_drag: 0,
         }
     }
@@ -173,12 +212,12 @@ impl Selections {
                 x::XInternAtom(self.display, input::cstring(name).as_ptr(), 0)
             })
     }
-    pub fn set(&mut self, text: String, primary: bool) {
+    pub fn set(&mut self, data: ClipboardData, primary: bool) {
         let atom = self.atom(if primary { "PRIMARY" } else { "CLIPBOARD" });
         if primary {
-            self.primary = Arc::new(text.into_bytes());
+            self.primary = Arc::new(data.text.into_bytes());
         } else {
-            self.clipboard = Arc::new(text.into_bytes());
+            self.clipboard = data;
         }
         unsafe {
             x::XSetSelectionOwner(self.display, atom, self.owner, 0);
@@ -188,58 +227,36 @@ impl Selections {
         let selection = self.atom(if primary { "PRIMARY" } else { "CLIPBOARD" });
         self.begin(purpose, selection, None);
     }
-    fn begin(&mut self, purpose: Purpose, selection: x::Atom, types: Option<Vec<x::Atom>>) {
+    fn begin(&mut self, purpose: Purpose, selection: x::Atom, format: Option<Format>) {
         let native =
             unsafe { x::XCreateSimpleWindow(self.display, self.root, 0, 0, 1, 1, 0, 0, 0) };
         unsafe {
             x::XSelectInput(self.display, native, PROPERTY_CHANGE);
         }
-        let targets = self.atom("TARGETS");
-        let remaining = types.map(|t| self.formats(&t, matches!(purpose, Purpose::Reply(..))));
-        let mut read = Read {
+        let (current, mime) = format.unwrap_or_else(|| (self.atom("TARGETS"), ""));
+        let read = Read {
             purpose,
             selection,
-            current: targets,
-            remaining: remaining.clone().unwrap_or_default(),
-            mime: String::new(),
+            current,
+            remaining: VecDeque::new(),
+            mime,
             incremental: false,
             targets: Vec::new(),
             bytes: Vec::new(),
             content: ClipboardData::default(),
-            items: Vec::new(),
+            data: input::DragData::default(),
         };
-        if remaining.is_some() {
-            if let Some((target, mime)) = read.remaining.pop_front() {
-                read.current = target;
-                read.mime = mime;
-            }
-        }
         let prop = self.atom("_MAKEPAD_HAL_SELECTION");
         unsafe {
             x::XConvertSelection(self.display, selection, read.current, prop, native, 0);
         }
         self.reads.insert(native, read);
     }
-    fn formats(&mut self, offered: &[x::Atom], clipboard: bool) -> VecDeque<(x::Atom, String)> {
-        let mut formats = VecDeque::new();
-        if let Some((atom, name)) = input::TEXT_MIMES
-            .iter()
-            .map(|m| (self.atom(m), *m))
-            .find(|(atom, _)| offered.contains(atom))
-        {
-            formats.push_back((atom, name.into()));
-        }
-        if clipboard {
-            let png = self.atom(input::PNG_MIME);
-            if offered.contains(&png) {
-                formats.push_back((png, input::PNG_MIME.into()));
-            }
-        }
-        let uri = self.atom(input::URI_MIME);
-        if offered.contains(&uri) {
-            formats.push_back((uri, input::URI_MIME.into()));
-        }
-        formats
+    fn clipboard_formats(&mut self, offered: &[x::Atom], rich: bool) -> VecDeque<Format> {
+        input::clipboard_mimes(rich, |m| offered.contains(&self.atom(m)))
+            .into_iter()
+            .map(|m| (self.atom(m), m))
+            .collect()
     }
     fn complete(&mut self, window: x::Window, shared: &Shared) {
         if let Some(read) = self.reads.remove(&window) {
@@ -257,52 +274,52 @@ impl Selections {
                 Purpose::Paste(key) => {
                     // The paste chord inserts text; files remain available through ClipRead.
                     for (_, text) in read
+                        .data
                         .items
                         .iter()
                         .filter(|(kind, _)| *kind == raw::drag_item::STRING)
                     {
-                        shared.push(key, |q, id| q.text(id, raw::text::PASTE, text.as_bytes()));
+                        shared.push(key, |q, id| q.text(id, raw::text::PASTE, text.as_bytes(), 0));
                     }
                 }
                 Purpose::Preview(key, target, transfer) => {
-                    let payload = input::packed(&read.items);
                     if let Some(d) = self
                         .incoming
                         .get_mut(&target)
                         .filter(|d| d.key == key && d.transfer == transfer)
                     {
-                        d.items = read.items;
+                        d.data = read.data;
                         d.ready = true;
-                        d.replies += 1;
-                        shared.push(d.key, |q, id| {
-                            q.drag_over(id, d.pos[0], d.pos[1], 0, d.items.len() as u32, &payload)
-                        });
+                        if !d.dropped && !d.data.items.is_empty() {
+                            d.hover(1, shared);
+                        }
+                        self.finish_drop(target, shared);
                     }
-                    self.finish_drop(target, shared);
                 }
             }
         }
     }
     fn finish_drop(&mut self, target: x::Window, shared: &Shared) {
-        if !self
-            .incoming
-            .get(&target)
-            .is_some_and(|d| d.ready && d.dropped && d.replies == 0)
-        {
+        let Some(d) = self.incoming.get_mut(&target) else {
+            return;
+        };
+        // A refusal of the Enter conversion may arrive on either side of XdndDrop.
+        if let Some(format) = d.retry_format() {
+            let purpose = Purpose::Preview(d.key, target, d.transfer);
+            let selection = self.atom("XdndSelection");
+            self.begin(purpose, selection, Some(format));
+            return;
+        }
+        if !d.ready || !d.dropped || d.replies != 0 {
             return;
         }
         let d = self.incoming.remove(&target).unwrap();
-        let accepted = d.answer != 0;
-        let bytes = input::packed(&d.items);
+        let items = d.data.finish(d.answer != 0);
+        let accepted = d.answer != 0 && !items.is_empty();
+        let bytes = input::packed(&items);
+        let [x, y] = d.pos.unwrap_or_default();
         shared.push(d.key, |q, id| {
-            q.drag_drop(
-                id,
-                d.pos[0],
-                d.pos[1],
-                accepted,
-                d.items.len() as u32,
-                &bytes,
-            )
+            q.drag_drop(id, x, y, accepted, items.len() as u32, &bytes)
         });
         let atom = self.atom("XdndFinished");
         let action = self.atom(match d.answer {
@@ -334,12 +351,11 @@ impl Selections {
             if matches!(read.purpose, Purpose::Reply(..)) {
                 input::decode_clipboard(
                     &mut read.content,
-                    &read.mime,
+                    read.mime,
                     std::mem::take(&mut read.bytes),
                 );
             } else {
-                read.items
-                    .extend(input::decode_items(&read.mime, &read.bytes));
+                read.data.read(read.mime, std::mem::take(&mut read.bytes));
             }
         }
         read.bytes.clear();
@@ -386,7 +402,7 @@ impl Selections {
             }
             let targets = std::mem::take(&mut r.targets);
             let clipboard = matches!(r.purpose, Purpose::Reply(..));
-            let formats = self.formats(&targets, clipboard);
+            let formats = self.clipboard_formats(&targets, clipboard);
             if let Some(r) = self.reads.get_mut(&window) {
                 r.remaining = formats;
             }
@@ -404,6 +420,9 @@ impl Selections {
         let utf8 = self.atom("UTF8_STRING");
         let uri = self.atom(input::URI_MIME);
         let primary = self.atom("PRIMARY");
+        let clipboard = self.atom("CLIPBOARD");
+        let html = self.atom(input::HTML_MIME);
+        let markdown = self.atom(input::MARKDOWN_MIME);
         let xdnd = self.atom("XdndSelection");
         let prop = if e.property == 0 {
             e.target
@@ -414,6 +433,14 @@ impl Selections {
         if e.target == targets {
             let mut offered: Vec<_> = input::TEXT_MIMES.iter().map(|m| self.atom(m)).collect();
             offered.push(targets);
+            if e.selection == clipboard {
+                if !self.clipboard.html.is_empty() {
+                    offered.push(html);
+                }
+                if !self.clipboard.markdown.is_empty() {
+                    offered.push(markdown);
+                }
+            }
             if e.selection == xdnd
                 && self
                     .outgoing
@@ -437,11 +464,18 @@ impl Selections {
             }
         } else {
             let text = input::TEXT_MIMES.iter().any(|m| self.atom(m) == e.target);
+            // Promised files are handed over once they are written: the request waits for its
+            // answer, not this thread (`Self::answer_promised`).
+            if e.selection == xdnd && e.target == uri {
+                if let Some(d) = self.outgoing.as_ref().filter(|d| crate::drag_promise::pending(&d.items)) {
+                    self.promised.push(e);
+                    crate::drag_promise::when_made(d.items.clone(), |_| Shared::global().signal());
+                    return;
+                }
+            }
             let bytes = if e.selection == xdnd {
                 self.outgoing.as_ref().and_then(|d| {
                     if e.target == uri {
-                        // promised files are handed over once they are written
-                        crate::drag_promise::wait_promised(&d.items);
                         Some(Arc::new(input::encode_uris(&d.items)))
                     } else if text {
                         Some(Arc::new(
@@ -460,8 +494,16 @@ impl Selections {
                 Some(if e.selection == primary {
                     self.primary.clone()
                 } else {
-                    self.clipboard.clone()
+                    Arc::new(self.clipboard.text.as_bytes().to_vec())
                 })
+            } else if e.selection == clipboard && e.target == html && !self.clipboard.html.is_empty()
+            {
+                Some(Arc::new(self.clipboard.html.as_bytes().to_vec()))
+            } else if e.selection == clipboard
+                && e.target == markdown
+                && !self.clipboard.markdown.is_empty()
+            {
+                Some(Arc::new(self.clipboard.markdown.as_bytes().to_vec()))
             } else {
                 None
             };
@@ -486,7 +528,7 @@ impl Selections {
                     self.writes.insert(
                         (e.requestor, prop),
                         Write {
-                            target: if text { utf8 } else { uri },
+                            target: if text { utf8 } else { e.target },
                             data: bytes,
                             offset: 0,
                         },
@@ -633,26 +675,32 @@ impl Selections {
                 };
                 self.next_drag = self.next_drag.wrapping_add(1);
                 let transfer = self.next_drag;
+                let format = input::drag_mimes()
+                    .map(|m| (self.atom(m), m))
+                    .find(|(atom, _)| types.contains(atom));
                 self.incoming.insert(
                     e.window,
                     DragIn {
                         transfer,
                         source,
                         key,
-                        pos: [0.0; 2],
-                        items: Vec::new(),
-                        ready: false,
+                        pos: None,
+                        format,
+                        preview_items: format
+                            .map(|(_, m)| input::preview_drag_items(m))
+                            .unwrap_or_default(),
+                        data: input::DragData::default(),
+                        ready: format.is_none(),
                         dropped: false,
+                        retried_on_drop: false,
                         answer: 0,
                         replies: 0,
                     },
                 );
-                let selection = self.atom("XdndSelection");
-                self.begin(
-                    Purpose::Preview(key, e.window, transfer),
-                    selection,
-                    Some(types),
-                );
+                if format.is_some() {
+                    let selection = self.atom("XdndSelection");
+                    self.begin(Purpose::Preview(key, e.window, transfer), selection, format);
+                }
             } else if e.message_type == self.atom("XdndPosition") {
                 let mut px = 0;
                 let mut py = 0;
@@ -668,19 +716,10 @@ impl Selections {
                     &mut py,
                     &mut child,
                 );
-                if let Some(d) = self.incoming.get_mut(&e.window) {
-                    d.pos = [px as f64 / dpi as f64, py as f64 / dpi as f64];
-                    d.replies += 1;
-                    shared.push(d.key, |q, id| {
-                        q.drag_over(
-                            id,
-                            d.pos[0],
-                            d.pos[1],
-                            1,
-                            d.items.len() as u32,
-                            &input::packed(&d.items),
-                        )
-                    });
+                if let Some(d) = self.incoming.get_mut(&e.window).filter(|d| !d.dropped) {
+                    let phase = if d.pos.is_none() { 0 } else { 1 };
+                    d.pos = Some([px as f64 / dpi as f64, py as f64 / dpi as f64]);
+                    d.hover(phase, shared);
                 }
             } else if e.message_type == self.atom("XdndDrop") {
                 if let Some(d) = self.incoming.get_mut(&e.window) {
@@ -692,9 +731,8 @@ impl Selections {
                     return;
                 }
                 if let Some(d) = self.incoming.remove(&e.window) {
-                    shared.push(d.key, |q, id| {
-                        q.drag_drop(id, d.pos[0], d.pos[1], false, 0, &[])
-                    });
+                    let [x, y] = d.pos.unwrap_or_default();
+                    shared.push(d.key, |q, id| q.drag_drop(id, x, y, false, 0, &[]));
                 }
             }
         }
@@ -807,7 +845,21 @@ impl Selections {
             icon
         }
     }
+    /// Answers the file-list requests whose promised files are made, failed, or no longer
+    /// produced (or whose drag is gone: no list then).
+    fn answer_promised(&mut self) {
+        if self.promised.is_empty() {
+            return;
+        }
+        let ready = |d: &Option<DragOut>| d.as_ref().is_none_or(|d| !crate::drag_promise::pending(&d.items));
+        if ready(&self.outgoing) {
+            for e in std::mem::take(&mut self.promised) {
+                self.request(e);
+            }
+        }
+    }
     pub fn tick(&mut self, shared: &Shared) {
+        self.answer_promised();
         let Some(mut d) = self.outgoing.take() else {
             return;
         };
@@ -980,6 +1032,54 @@ impl Drop for DragOut {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_refusal_keeps_file_hover_and_retries_once_on_drop() {
+        let format = Some((1, input::URI_MIME));
+        for dropped_before_reply in [false, true] {
+            let mut drag = DragIn {
+                transfer: 1,
+                source: 0,
+                key: (0, crate::Id::NONE),
+                pos: None,
+                format,
+                preview_items: input::preview_drag_items(input::URI_MIME),
+                data: input::DragData::default(),
+                ready: false,
+                dropped: dropped_before_reply,
+                retried_on_drop: false,
+                answer: 0,
+                replies: 0,
+            };
+            assert_eq!(
+                drag.hover_items(),
+                &[(raw::drag_item::FILE, "drop.file".into())]
+            );
+            assert_eq!(drag.retry_format(), None);
+            drag.ready = true;
+            if !dropped_before_reply {
+                assert_eq!(drag.retry_format(), None);
+                assert_eq!(drag.hover_items(), drag.preview_items);
+                drag.dropped = true;
+            }
+            assert_eq!(drag.retry_format(), format);
+            assert!(!drag.ready);
+            drag.ready = true;
+            assert_eq!(drag.retry_format(), None);
+            drag.data
+                .read(input::URI_MIME, b"file:///tmp/real.png".to_vec());
+            assert_eq!(
+                drag.hover_items(),
+                &[(raw::drag_item::FILE, "/tmp/real.png".into())]
+            );
+        }
+    }
+}
+
 #[link(name = "X11")]
 extern "C" {
     fn XCreateGC(

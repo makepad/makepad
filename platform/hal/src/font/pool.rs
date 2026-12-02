@@ -13,12 +13,12 @@ use makepad_font_core::{
     msdfer::Msdfer,
     raster::{plan_color, plan_outline_msdf, plan_outline_sdf, render_msdf, OutlineRasterizationMode, Settings},
     sdfer::Sdfer,
-    slug::slug_curves,
-    MappedBytes, SharedBytes,
+    slug::{slug_curves, SlugCurves},
+    MappedBytes, HostBuf,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
@@ -92,11 +92,7 @@ pub enum Payload {
         origin: Point<f32>,
         dpxs: f32,
     },
-    Slug {
-        origin_in_ems: Point<f32>,
-        size_in_ems: Size<f32>,
-        curves: Work<Vec<f32>>,
-    },
+    Slug(Work<SlugCurves>),
     Msdf {
         key: GlyphImageKey,
         pixels: Vec<u32>,
@@ -155,13 +151,19 @@ enum ClaimResult {
     Mine,
 }
 
+/// What a worker waits on, under one lock: the pool's end is set under it, so a worker that has
+/// just found no job and no end cannot miss the end's wakeup before it waits.
+struct Queue {
+    jobs: VecDeque<Job>,
+    shutdown: bool,
+}
+
 struct Shared {
-    queue: Mutex<VecDeque<Job>>,
+    queue: Mutex<Queue>,
     cv: Condvar,
     done: Mutex<Vec<Done>>,
     done_count: AtomicUsize,
     in_flight: AtomicUsize,
-    shutdown: AtomicBool,
     known: Arc<RwLock<Known>>,
     settings: Settings,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -180,12 +182,11 @@ pub struct Pool {
 impl Pool {
     pub fn new(settings: Settings, known: Arc<RwLock<Known>>, notify: Option<Arc<dyn Fn() + Send + Sync>>) -> Pool {
         let shared = Arc::new(Shared {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(Queue { jobs: VecDeque::new(), shutdown: false }),
             cv: Condvar::new(),
             done: Mutex::new(Vec::new()),
             done_count: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
-            shutdown: AtomicBool::new(false),
             known,
             settings,
             notify: Mutex::new(notify),
@@ -203,7 +204,11 @@ impl Pool {
 
     pub fn submit(&self, job: Job) {
         self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-        lock(&self.shared.queue).push_back(job);
+        // slug curves take microseconds and a frame can be waiting on them, so they skip the queued images
+        match job.kind {
+            JobKind::Glyph { req } if req.kind == super::wire::kind::SLUG => lock(&self.shared.queue).jobs.push_front(job),
+            _ => lock(&self.shared.queue).jobs.push_back(job),
+        }
         self.shared.cv.notify_one();
     }
 
@@ -233,7 +238,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        lock(&self.shared.queue).shutdown = true;
         self.shared.cv.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -254,8 +259,8 @@ fn font_for<'a>(fonts: &'a mut HashMap<u32, Option<Font>>, host: &HostFont) -> O
         .entry(host.id)
         .or_insert_with(|| {
             let data = match &host.source {
-                HostSource::Mapped(m) => SharedBytes::from_mapped(m.clone()),
-                HostSource::Inline(v) => SharedBytes::from_vec(v.as_slice().to_vec()),
+                HostSource::Mapped(m) => HostBuf::from_mapped(m.clone()),
+                HostSource::Inline(v) => HostBuf::from_vec(v.as_slice().to_vec()),
             };
             let mut face = FontFace::from_data_and_index(data, host.index)?;
             if !host.vars.is_empty() {
@@ -273,10 +278,10 @@ fn worker(shared: Arc<Shared>) {
         let job = {
             let mut q = lock(&shared.queue);
             loop {
-                if shared.shutdown.load(Ordering::Acquire) {
+                if q.shutdown {
                     return;
                 }
-                if let Some(job) = q.pop_front() {
+                if let Some(job) = q.jobs.pop_front() {
                     break job;
                 }
                 q = shared.cv.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -328,16 +333,15 @@ fn run(state: &mut WorkerState, known: &RwLock<Known>, host: &HostFont, glyph: G
         result
     };
     if kind == super::wire::kind::SLUG {
-        let none = |curves| Payload::Slug { origin_in_ems: Point::new(0.0, 0.0), size_in_ems: Size::new(0.0, 0.0), curves };
         match take(Claim::Slug(host.id, glyph)) {
             // the service has the box of a glyph it holds
-            ClaimResult::InAtlas => return (none(Work::InAtlas), true),
-            ClaimResult::Elsewhere => return (none(Work::Elsewhere), true),
+            ClaimResult::InAtlas => return (Payload::Slug(Work::InAtlas), true),
+            ClaimResult::Elsewhere => return (Payload::Slug(Work::Elsewhere), true),
             ClaimResult::Mine => {}
         }
         let Some(font) = font_for(&mut state.fonts, host) else { return (Payload::Empty, false) };
         return match slug_curves(font, glyph) {
-            Some(c) => (Payload::Slug { origin_in_ems: c.origin_in_ems, size_in_ems: c.size_in_ems, curves: Work::Rendered(c.curves) }, false),
+            Some(c) => (Payload::Slug(Work::Rendered(c)), false),
             None => (Payload::Empty, false),
         };
     }

@@ -1,6 +1,7 @@
 //! Keeping a window inside the attached displays: the policy of `platform/src/screen.rs`
 //! (`fit_window_rect_to_screens`) on plain rectangles, for the windows the shell places. The
-//! rectangles are Cocoa's global points, bottom-left origin.
+//! rectangles use the window system's global coordinates. Cocoa uses points with a bottom-left
+//! origin and Win32 uses virtual-desktop pixels with a top-left origin. The policy works in either.
 
 /// x, y, w, h
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,6 +32,15 @@ pub struct Screen {
     /// the extent left once the menu bar and Dock took theirs; windows are placed inside it
     pub work_area: Rect,
     pub is_primary: bool,
+}
+
+impl From<&crate::ScreenInfo> for Screen {
+    fn from(info: &crate::ScreenInfo) -> Self {
+        let [x, y, w, h] = info.bounds;
+        let bounds = Rect::new(x, y, w, h);
+        let [x, y, w, h] = info.work_area;
+        Self { bounds, work_area: Rect::new(x, y, w, h), is_primary: info.is_primary }
+    }
 }
 
 fn overlap_area(a: Rect, b: Rect) -> f64 {
@@ -132,6 +142,7 @@ pub fn fit_window_rect_to_screens(screens: &[Screen], window: Rect) -> Rect {
 }
 
 /// Clamps a point into the work area of the display nearest to it.
+#[cfg(target_os = "macos")]
 pub fn clamp_point_to_screens(screens: &[Screen], x: f64, y: f64) -> (f64, f64) {
     let r = fit_window_rect_to_screens(screens, Rect::new(x, y, 0.0, 0.0));
     (r.x, r.y)
@@ -171,6 +182,17 @@ mod tests {
         let screens = [Screen { bounds: Rect::new(0.0, 0.0, 1920.0, 1080.0), work_area: Rect::new(0.0, 0.0, 1920.0, 1040.0), is_primary: true }];
         let fitted = fit_window_rect_to_screens(&screens, Rect::new(-500.0, -500.0, 4000.0, 4000.0));
         assert_eq!(fitted, Rect::new(0.0, 0.0, 1920.0, 1040.0));
+    }
+
+    #[test]
+    fn a_screen_info_is_fitted_by_its_work_area() {
+        let info = crate::ScreenInfo {
+            bounds: [0.0, 0.0, 3840.0, 2160.0],
+            work_area: [0.0, 0.0, 3840.0, 2100.0],
+            is_primary: true,
+        };
+        let fitted = fit_window_rect_to_screens(&[Screen::from(&info)], Rect::new(8750.0, 8750.0, 1680.0, 945.0));
+        assert_eq!(fitted, Rect::new(2160.0, 1155.0, 1680.0, 945.0));
     }
 
     #[test]

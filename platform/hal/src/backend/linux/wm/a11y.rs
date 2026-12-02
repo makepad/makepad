@@ -81,12 +81,19 @@ pub(super) fn start(hub: Arc<Hub>) {
                                 snapshot(&hub, &windows, &mut versions);
                             }
                         }
-                        Work::Request(StudioToApp::A11yAction { bytes }) => {
+                        Work::Request(StudioToApp::A11yAction { bytes, flags }) => {
                             if let Ok(action) = makepad_a11y::wire::decode_action(&bytes) {
                                 let req = action.req;
                                 let key = windows.values().copied().find(|k| a11y::with_tree(*k, |t| t.node(action.node).is_some()) == Some(true));
-                                let result = key.and_then(|key| a11y::Native.action(key, action, Duration::from_secs(5)).ok()).unwrap_or(makepad_a11y::ActionResult::NoSuchNode);
-                                if let Some(hub) = &hub { hub.send(vec![AppToStudio::A11yActionDone { req, result: result as u8 }]); }
+                                let (result, refused) = if let Some(key) = key {
+                                    let before = a11y::Native.refusals(key).0;
+                                    let result = a11y::Native.action(key, action, flags, Duration::from_secs(5)).unwrap_or(makepad_a11y::ActionResult::NoSuchNode);
+                                    let (after, reason) = a11y::Native.refusals(key);
+                                    (result, (after != 0 && after != before).then_some(reason))
+                                } else {
+                                    (makepad_a11y::ActionResult::NoSuchNode, None)
+                                };
+                                if let Some(hub) = &hub { hub.send(action_replies(req, result as u8, refused, hub.version)); }
                             }
                         }
                         Work::Request(StudioToApp::A11yRead { req, window, present }) => {
@@ -100,8 +107,24 @@ pub(super) fn start(hub: Arc<Hub>) {
                                 }
                             }
                         }
-                        Work::Request(StudioToApp::A11yType { text }) => {
-                            if let Some((_, &key)) = windows.iter().min_by_key(|(window,_)| *window) { let _ = a11y::Native.type_text(key, &text); }
+                        Work::Request(StudioToApp::A11yLookup { req, query }) => {
+                            // The worker is busy for up to one frame; queued updates are covered
+                            // by this snapshot, and `versions` skips them afterwards.
+                            let seq = a11y::Native.lookup(&query);
+                            if seq != 0 { a11y::Native.wait_lookup(seq, Duration::from_secs(5)); }
+                            snapshot(&hub, &windows, &mut versions);
+                            if let Some(hub) = &hub { hub.send(vec![AppToStudio::A11yLookupDone { req }]); }
+                        }
+                        Work::Request(StudioToApp::A11yType { req, text }) => {
+                            let Some(hub) = &hub else { continue; };
+                            if hub.version < makepad_studio_protocol::A11Y_TYPE_DONE_VERSION { continue; }
+                            let Some((_, &key)) = windows.iter().min_by_key(|(window,_)| *window) else { continue; };
+                            let before = a11y::Native.refusals(key).0;
+                            if a11y::Native.type_text(key, &text).is_ok() && a11y::Native.present(key, Duration::from_secs(5)).is_ok() {
+                                let (after, reason) = a11y::Native.refusals(key);
+                                let refused = (after != 0 && after != before).then_some(reason);
+                                hub.send(type_replies(req, refused, hub.version));
+                            }
                         }
                         Work::Request(_) => (),
                     }
@@ -114,7 +137,7 @@ pub(super) fn start(hub: Arc<Hub>) {
     post(Work::Hub(hub));
 }
 pub(super) fn request(message: &StudioToApp) -> bool {
-    if !matches!(message, StudioToApp::A11yState { .. } | StudioToApp::A11yAction { .. } | StudioToApp::A11yRead { .. } | StudioToApp::A11yType { .. }) { return false; }
+    if !matches!(message, StudioToApp::A11yState { .. } | StudioToApp::A11yAction { .. } | StudioToApp::A11yRead { .. } | StudioToApp::A11yType { .. } | StudioToApp::A11yLookup { .. }) { return false; }
     post(Work::Request(message.clone())); true
 }
 pub(super) fn window(window: usize, key: Option<Key>) { post(Work::Window(window, key)); }
@@ -133,6 +156,21 @@ pub(crate) fn update(key: u64, bytes: &[u8]) {
     }
 }
 
+fn action_replies(req: u64, result: u8, refused: Option<String>, version: u32) -> Vec<AppToStudio> {
+    input_replies(req, AppToStudio::A11yActionDone { req, result }, refused, version)
+}
+
+fn type_replies(req: u64, refused: Option<String>, version: u32) -> Vec<AppToStudio> {
+    input_replies(req, AppToStudio::A11yTypeDone { req }, refused, version)
+}
+
+fn input_replies(req: u64, done: AppToStudio, refused: Option<String>, version: u32) -> Vec<AppToStudio> {
+    match refused {
+        Some(reason) if version >= makepad_studio_protocol::INPUT_REFUSED_VERSION => vec![AppToStudio::InputRefused { req, reason }, done],
+        _ => vec![done],
+    }
+}
+
 fn snapshot(hub: &Option<Arc<Hub>>, windows: &HashMap<usize, u64>, versions: &mut HashMap<u64, u64>) {
     for (key, tree) in a11y::Native.trees() {
         let Some((&window, _)) = windows.iter().find(|(_, k)| **k == key) else { continue; };
@@ -140,5 +178,32 @@ fn snapshot(hub: &Option<Arc<Hub>>, windows: &HashMap<usize, u64>, versions: &mu
         let mut bytes = Vec::new(); makepad_a11y::wire::encode_update(&update, &mut bytes);
         versions.insert(key, tree.updates);
         if let Some(hub) = hub { hub.send(vec![AppToStudio::A11yUpdate { window, bytes }]); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wm_action_refusal_precedes_done_only_when_the_host_speaks_it() {
+        let result = makepad_a11y::ActionResult::Fallback as u8;
+        let refusal = || Some(String::from("declined"));
+        assert!(matches!(action_replies(12, result, refusal(), 5).as_slice(), [
+            AppToStudio::InputRefused { req: 12, reason }, AppToStudio::A11yActionDone { req: 12, result: done }
+        ] if reason == "declined" && *done == result));
+        for (version, refused) in [(4, refusal()), (5, None)] {
+            assert!(matches!(action_replies(12, result, refused, version).as_slice(), [
+                AppToStudio::A11yActionDone { req: 12, result: done }
+            ] if *done == result));
+        }
+    }
+
+    #[test]
+    fn wm_type_refusal_precedes_its_completion() {
+        assert!(matches!(type_replies(12, Some("declined".into()), 6).as_slice(), [
+            AppToStudio::InputRefused { req: 12, reason }, AppToStudio::A11yTypeDone { req: 12 }
+        ] if reason == "declined"));
+        assert!(matches!(type_replies(13, None, 6).as_slice(), [AppToStudio::A11yTypeDone { req: 13 }]));
     }
 }

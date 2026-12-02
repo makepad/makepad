@@ -49,6 +49,8 @@ pub struct WindowsVideoFileDecoder {
     /// coded surface can be larger than the display picture in `info`.
     coded_width: u32,
     coded_height: u32,
+    /// Unrounded display aperture, also the source geometry of a tightly packed MF sample.
+    display_size: (u32, u32),
     video_stride: usize,
     video_eos: bool,
     audio_eos: bool,
@@ -178,6 +180,37 @@ unsafe fn display_aperture_size(
     } else {
         None
     }
+}
+
+/// Media Foundation may return a tight contiguous sample even when its media type
+/// advertises padding. Keep the source UV offset independent of the rounded crop.
+pub(super) unsafe fn pack_sample_nv12(
+    sample: &IMFSample, coded: (u32, u32), stride: usize, display: (u32, u32), out: &mut Vec<u8>,
+) -> Result<(u32, u32), VideoFileError> {
+    let buffer = sample.ConvertToContiguousBuffer().map_err(|e| hr_err("ConvertToContiguousBuffer(video)", e))?;
+    let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+    buffer.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| hr_err("IMFMediaBuffer::Lock(video)", e))?;
+    let packed = (|| {
+        let len = len as usize;
+        if ptr.is_null() || len > isize::MAX as usize { return None }
+        let bytes = std::slice::from_raw_parts(ptr, len);
+        let coded_rows = coded.1 as usize;
+        let layouts = [
+            (stride, coded_rows),
+            (coded.0 as usize, coded_rows),
+            (display.0 as usize, coded_rows),
+            (display.0 as usize, display.1 as usize),
+        ];
+        // A tight alternative must account for the complete sample. Otherwise trust
+        // the negotiated stride and let the packer check the last visible row.
+        let (stride, rows) = layouts.into_iter().find(|&(stride, rows)| {
+            rows.checked_add(rows.div_ceil(2)).and_then(|n| stride.checked_mul(n)) == Some(len)
+        }).unwrap_or((stride, coded_rows));
+        let (y, uv) = bytes.split_at_checked(stride.checked_mul(rows)?)?;
+        crate::nv12::tight_nv12_into(y, stride, uv, stride, display.0, display.1, out)
+    })();
+    buffer.Unlock().map_err(|e| hr_err("IMFMediaBuffer::Unlock(video)", e))?;
+    packed.ok_or_else(|| VideoFileError::new(format!("cannot pack {}x{} NV12 from {len} bytes", display.0, display.1)))
 }
 
 impl WindowsVideoFileDecoder {
@@ -347,6 +380,9 @@ impl WindowsVideoFileDecoder {
             } else {
                 coded_height
             };
+            let display_size = (width, height);
+            let (width, height) = crate::nv12::even_size(width, height)
+                .ok_or_else(|| VideoFileError::new("decoded picture has no complete NV12 block"))?;
             let video_stride = current
                 .as_IMFAttributes()
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
@@ -431,6 +467,7 @@ impl WindowsVideoFileDecoder {
                 reader,
                 coded_width,
                 coded_height,
+                display_size,
                 info: VideoFileInfo {
                     width,
                     height,
@@ -536,6 +573,7 @@ impl WindowsVideoFileDecoder {
                 reader,
                 coded_width: 0,
                 coded_height: 0,
+                display_size: (0, 0),
                 info: VideoFileInfo {
                     width: 0,
                     height: 0,
@@ -566,22 +604,25 @@ impl WindowsVideoFileDecoder {
     }
 
     /// Refresh coded size/stride after MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.
-    unsafe fn refresh_video_type(&mut self) {
-        // A stream that is merely deselected still answers this question,
-        // and the answer would turn an honest zero picture into a one-pixel
-        // one. Unpinned on purpose: a media-type change is only raised for
-        // a stream being read, which an audio-only reader never has, so no
-        // test can be relied on to catch this line going away.
+    unsafe fn refresh_video_type(&mut self) -> Result<(), VideoFileError> {
+        // A deselected video stream can still answer the query. An audio-only
+        // reader has no picture geometry to refresh. Unpinned on purpose: a
+        // media-type change is only raised for a stream being read, which an
+        // audio-only reader never has, so no test can be relied on to catch
+        // this line going away.
         if self.audio_only {
-            return;
+            return Ok(());
         }
         let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         if let Ok(current) = self.reader.GetCurrentMediaType(video_stream) {
             if let Ok(frame_size) = current.as_IMFAttributes().GetUINT64(&MF_MT_FRAME_SIZE) {
-                self.coded_width = (frame_size >> 32) as u32;
-                self.coded_height = (frame_size & 0xffff_ffff) as u32;
-                self.info.width = self.info.width.min(self.coded_width).max(1);
-                self.info.height = self.info.height.min(self.coded_height).max(1);
+                let coded = ((frame_size >> 32) as u32, frame_size as u32);
+                let display = (self.display_size.0.min(coded.0), self.display_size.1.min(coded.1));
+                let size = crate::nv12::even_size(display.0, display.1)
+                    .ok_or_else(|| VideoFileError::new("decoded picture has no complete NV12 block"))?;
+                (self.coded_width, self.coded_height) = coded;
+                self.display_size = display;
+                (self.info.width, self.info.height) = size;
             }
             self.video_stride = current
                 .as_IMFAttributes()
@@ -591,6 +632,7 @@ impl WindowsVideoFileDecoder {
                 .max(self.coded_width as usize);
             self.frame_color = MfColorCodes::read(&current).or(self.stream_codes).color(self.info.width, self.info.height);
         }
+        Ok(())
     }
 
     /// Read the next sample from a stream, handling stream ticks and media
@@ -615,7 +657,7 @@ impl WindowsVideoFileDecoder {
                 )
                 .map_err(|e| hr_err(context, e))?;
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-                self.refresh_video_type();
+                self.refresh_video_type()?;
             }
             if let Some(sample) = sample {
                 return Ok(Some((timestamp, sample)));
@@ -639,51 +681,14 @@ impl WindowsVideoFileDecoder {
                 self.video_eos = true;
                 return Ok(None);
             };
-            let buffer = sample
-                .ConvertToContiguousBuffer()
-                .map_err(|e| hr_err("ConvertToContiguousBuffer(video)", e))?;
-            let mut ptr = std::ptr::null_mut();
-            let mut len = 0u32;
-            buffer
-                .Lock(&mut ptr, None, Some(&mut len))
-                .map_err(|e| hr_err("IMFMediaBuffer::Lock(video)", e))?;
-            let bytes = std::slice::from_raw_parts(ptr as *const u8, len as usize);
-
-            // Crop the coded surface (stride x coded_height, then interleaved
-            // UV) down to a tight display-sized NV12 buffer. The display
-            // aperture starts at (0,0) for MP4 content.
-            let width = self.info.width as usize;
-            let height = self.info.height as usize;
-            let coded_height = (self.coded_height as usize).max(height);
-            let uv_height = height.div_ceil(2);
-            let coded_uv_height = coded_height.div_ceil(2);
-            let stride = if self.video_stride * (coded_height + coded_uv_height) <= bytes.len() {
-                self.video_stride
-            } else {
-                width
-            };
-            let mut nv12 = vec![0u8; width * (height + uv_height)];
-            if stride * (coded_height + coded_uv_height) <= bytes.len() {
-                for row in 0..height {
-                    let src = &bytes[row * stride..row * stride + width];
-                    nv12[row * width..row * width + width].copy_from_slice(src);
-                }
-                for row in 0..uv_height {
-                    let src_off = (coded_height + row) * stride;
-                    let dst_off = (height + row) * width;
-                    nv12[dst_off..dst_off + width]
-                        .copy_from_slice(&bytes[src_off..src_off + width]);
-                }
-            } else {
-                let n = nv12.len().min(bytes.len());
-                nv12[..n].copy_from_slice(&bytes[..n]);
-            }
-            let _ = buffer.Unlock();
-
+            let mut nv12 = Vec::new();
+            let (width, height) = pack_sample_nv12(
+                &sample, (self.coded_width, self.coded_height), self.video_stride, self.display_size, &mut nv12,
+            )?;
             Ok(Some(DecodedVideoFrame {
                 pts_100ns,
-                width: self.info.width,
-                height: self.info.height,
+                width,
+                height,
                 nv12,
                 color: self.frame_color,
             }))

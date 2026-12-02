@@ -30,49 +30,18 @@ fn main() {
     // crate and embeds in its executable (see src/app_meta.rs): read here, a bundle build or another
     // app's name rebuilt this crate and everything above it. The default depends only on where the
     // target directory is.
-    let (bundle_name, bundle_id) = build_gen::bundle(Path::new(&out_dir));
     std::fs::write(Path::new(&out_dir).join("app_meta_gen.rs"), build_gen::app_meta_gen(Path::new(&out_dir))).unwrap();
 
     if target_os == "macos" {
-        // macOS uses CFBundleName from an Info.plist beside an unbundled
-        // executable as the first menu bar item title for `cargo run`
-        // launches, and it overrides whatever NSMenu title we pass to
-        // setMainMenu:. `app_main!` embeds its own Info.plist in the
-        // executable, which takes precedence; this one, with the defaults,
-        // serves binaries that start without `app_main!`.
-        let command_line_plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleIdentifier</key>
-    <string>{bundle_id}</string>
-    <key>CFBundleName</key>
-    <string>{bundle_name}</string>
-    <key>CFBundleDisplayName</key>
-    <string>{bundle_name}</string>
-    <key>GCSupportsControllerUserInteraction</key>
-    <true/>
-    <key>GCSupportedGameControllers</key>
-    <array>
-        <dict>
-            <key>ProfileName</key>
-            <string>ExtendedGamepad</string>
-        </dict>
-    </array>
-    <key>NSCameraUsageDescription</key>
-    <string>Used to capture camera video when you request it.</string>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>Used to capture microphone audio when you request it.</string>
-    <key>NSLocationUsageDescription</key>
-    <string>Used to show your position on the map.</string>
-    <key>NSLocationWhenInUseUsageDescription</key>
-    <string>Used to show your position on the map.</string>
-</dict>
-</plist>
-"#
-        );
-        std::fs::write(path.join("Info.plist"), command_line_plist).unwrap();
+        // The loose Info.plist from older builds makes the whole build folder an
+        // unsigned app bundle for macOS code signing and TCC. WindowServer once
+        // hashed 130 GB on its main thread.
+        let plist = path.join("Info.plist");
+        if std::fs::read_to_string(&plist)
+            .is_ok_and(|contents| contents.contains("GCSupportsControllerUserInteraction"))
+        {
+            let _ = std::fs::remove_file(plist);
+        }
     }
 
     // Window icons auto-discovered in `<workspace_root>/resources/` (build_gen.rs).

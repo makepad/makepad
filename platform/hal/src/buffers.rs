@@ -30,6 +30,17 @@ fn r64(b: &[u8], at: usize) -> u64 {
     r32(b, at) as u64 | (r32(b, at + 4) as u64) << 32
 }
 
+impl Wire for BufferReadRange {
+    const SIZE: usize = 24;
+    fn write(&self, out: &mut Vec<u8>) { w32(out, self.id.index); w32(out, self.id.gen); w64(out, self.offset); w64(out, self.len); }
+    fn read(b: &[u8]) -> Self { Self { id: Id::new(r32(b, 0), r32(b, 4)), offset: r64(b, 8), len: r64(b, 16) } }
+}
+impl Wire for crate::lease::Record {
+    const SIZE: usize = 32;
+    fn write(&self, out: &mut Vec<u8>) { w64(out, self.ptr); w64(out, self.len); w64(out, self.token); w32(out, self.order); w32(out, self.reserved); }
+    fn read(b: &[u8]) -> Self { Self { ptr: r64(b, 0), len: r64(b, 8), token: r64(b, 16), order: r32(b, 24), reserved: r32(b, 28) } }
+}
+
 impl Wire for DragItem {
     const SIZE: usize = 8;
     fn write(&self, out: &mut Vec<u8>) {
@@ -70,14 +81,61 @@ impl Wire for TouchPoint {
 }
 
 /// `XrEye`: orientation, position, fov, 4 bytes each (floats as their bits).
+impl XrEye {
+    fn write_wire(&self, bytes: &mut [u8]) {
+        let values = self.pose.orientation.iter().chain(&self.pose.position).chain(&self.fov);
+        for (slot, value) in bytes.chunks_exact_mut(4).zip(values) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
 impl Wire for XrEye {
     const SIZE: usize = 11 * 4;
     fn write(&self, out: &mut Vec<u8>) {
-        for x in self.pose.orientation.iter().chain(self.pose.position.iter()).chain(self.fov.iter()) { w32(out, x.to_bits()); }
+        let mut bytes = [0; Self::SIZE];
+        self.write_wire(&mut bytes);
+        out.extend_from_slice(&bytes);
     }
     fn read(b: &[u8]) -> Self {
         let f = |i: usize| f32::from_bits(r32(b, i * 4));
         XrEye { pose: XrPose { orientation: [f(0), f(1), f(2), f(3)], position: [f(4), f(5), f(6)] }, fov: [f(7), f(8), f(9), f(10)] }
+    }
+}
+
+impl ArFrameInfo {
+    const CONFIDENCE_OFFSET: usize = 96 + XrDepth::SIZE;
+
+    /// The same fixed-size record for an event and a waiting reader.
+    pub(crate) fn wire_bytes(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[0..8].copy_from_slice(&self.seq.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.time_ns.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.tracking.to_le_bytes());
+        self.camera.write_wire(&mut bytes[20..64]);
+        for (slot, value) in bytes[64..80].chunks_exact_mut(4).zip(self.intrinsics) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[80..84].copy_from_slice(&self.image[0].to_le_bytes());
+        bytes[84..88].copy_from_slice(&self.image[1].to_le_bytes());
+        bytes[88..96].copy_from_slice(&self.picture.to_le_bytes());
+        self.depth.write_wire(&mut bytes[96..Self::CONFIDENCE_OFFSET]);
+        bytes[Self::CONFIDENCE_OFFSET..].copy_from_slice(&self.depth_confidence.to_le_bytes());
+        bytes
+    }
+}
+
+impl Wire for ArFrameInfo {
+    const SIZE: usize = Self::CONFIDENCE_OFFSET + 8;
+    fn write(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.wire_bytes()); }
+    fn read(b: &[u8]) -> Self {
+        Self {
+            seq: r64(b, 0), time_ns: r64(b, 8), tracking: r32(b, 16),
+            camera: XrEye::read(&b[20..64]), intrinsics: <[f32; 4]>::read(&b[64..80]),
+            image: <[u32; 2]>::read(&b[80..88]), picture: r64(b, 88),
+            depth: XrDepth::read(&b[96..Self::CONFIDENCE_OFFSET]),
+            depth_confidence: r64(b, Self::CONFIDENCE_OFFSET),
+        }
     }
 }
 
@@ -127,17 +185,24 @@ impl Wire for XrFrame {
     }
 }
 
+impl XrDepth {
+    fn write_wire(&self, bytes: &mut [u8]) {
+        let fields = [self.width, self.height, self.layers, self.near.to_bits(), self.far.to_bits()];
+        for (slot, field) in bytes[..20].chunks_exact_mut(4).zip(fields) {
+            slot.copy_from_slice(&field.to_le_bytes());
+        }
+        self.views[0].write_wire(&mut bytes[20..64]);
+        self.views[1].write_wire(&mut bytes[64..108]);
+        bytes[108..116].copy_from_slice(&self.image.to_le_bytes());
+    }
+}
+
 impl Wire for XrDepth {
     const SIZE: usize = (5 + 2 * 11 + 2) * 4;
     fn write(&self, out: &mut Vec<u8>) {
-        let f = |out: &mut Vec<u8>, v: &[f32]| for x in v { w32(out, x.to_bits()); };
-        w32(out, self.width);
-        w32(out, self.height);
-        w32(out, self.layers);
-        f(out, &[self.near, self.far]);
-        for e in &self.views { f(out, &e.pose.orientation); f(out, &e.pose.position); f(out, &e.fov); }
-        w32(out, self.image as u32);
-        w32(out, (self.image >> 32) as u32);
+        let mut bytes = [0; Self::SIZE];
+        self.write_wire(&mut bytes);
+        out.extend_from_slice(&bytes);
     }
     fn read(b: &[u8]) -> Self {
         let mut at = 0;
@@ -210,7 +275,7 @@ impl Wire for Layer {
 }
 
 impl Wire for PipelineDesc {
-    const SIZE: usize = 72;
+    const SIZE: usize = 92;
     fn write(&self, out: &mut Vec<u8>) {
         for r in [self.code, self.bindings, self.vertex_layout] {
             w32(out, r.off);
@@ -222,6 +287,8 @@ impl Wire for PipelineDesc {
         for v in [self.blend, self.flags, self.shader, self.name, self.source, self.instance_stride, self.varyings, self.outputs] {
             w32(out, v);
         }
+        for r in [self.storage_buffers, self.compute] { w32(out, r.off); w32(out, r.len); }
+        w32(out, self.storage_push_size);
     }
     fn read(b: &[u8]) -> Self {
         let rg = |at| Range { off: r32(b, at), len: r32(b, at + 4) };
@@ -238,6 +305,9 @@ impl Wire for PipelineDesc {
             instance_stride: r32(b, 60),
             varyings: r32(b, 64),
             outputs: r32(b, 68),
+            storage_buffers: rg(72),
+            compute: rg(80),
+            storage_push_size: r32(b, 88),
         }
     }
 }
@@ -415,6 +485,7 @@ pub fn read_domains(b: &[u8], count: u32) -> Vec<DomainInfo> {
 
 /// A parsed `PipelineCreate` blob.
 pub struct PipelineBlob<'a> {
+    pub raw: &'a [u8],
     pub desc: PipelineDesc,
     pub code: &'a [u8],
     pub bindings: Vec<u32>,
@@ -433,7 +504,7 @@ impl<'a> PipelineBlob<'a> {
             blob.get(a..a.checked_add(r.len as usize)?)
         };
         let words = |r: Range| part(r).map(|b| b.chunks_exact(4).map(|c| r32(c, 0)).collect::<Vec<u32>>());
-        Some(PipelineBlob { desc, code: part(desc.code)?, bindings: words(desc.bindings)?, vertex_layout: words(desc.vertex_layout)? })
+        Some(PipelineBlob { raw: blob, desc, code: part(desc.code)?, bindings: words(desc.bindings)?, vertex_layout: words(desc.vertex_layout)? })
     }
 }
 
@@ -470,8 +541,67 @@ fn merge_closest(rects: &mut [[f32; 4]; 9]) {
     rects[best.3] = rects[8];
 }
 
+/// Runs copied into writer-owned storage. Chunks never grow after allocation, so earlier
+/// commands keep valid addresses through submission. Runs start 16-byte aligned.
+#[derive(Default)]
+struct UploadChunks {
+    chunks: Vec<Vec<u8>>,
+    at: usize,
+}
+
+/// The first chunk retains storage for small uploads such as glyph rectangles.
+const UPLOAD_CHUNK: usize = 256 << 10;
+
+impl UploadChunks {
+    fn keep(&mut self, bytes: &[u8]) -> Slice {
+        self.keep_rows(bytes.len(), std::iter::once(bytes))
+    }
+
+    fn keep_rows<'a>(&mut self, len: usize, rows: impl Iterator<Item = &'a [u8]>) -> Slice {
+        if len == 0 {
+            return Slice::EMPTY;
+        }
+        loop {
+            if self.at == self.chunks.len() {
+                // Geometric growth, with no relocation of runs already encoded in this turn.
+                let used: usize = self.chunks.iter().map(Vec::len).sum();
+                let capacity = len.saturating_add(15).max(UPLOAD_CHUNK).max(used);
+                self.chunks.push(Vec::with_capacity(capacity));
+            }
+            let dst = &mut self.chunks[self.at];
+            let base = dst.as_ptr() as usize;
+            let start = (base + dst.len()).next_multiple_of(16) - base;
+            if len <= dst.capacity().saturating_sub(start) {
+                dst.resize(start, 0);
+                for row in rows {
+                    // Even a malformed iterator must never grow a chunk with earlier live runs.
+                    assert!(row.len() <= start + len - dst.len());
+                    dst.extend_from_slice(row);
+                }
+                assert_eq!(dst.len() - start, len);
+                return Slice { ptr: dst[start..].as_ptr(), len };
+            }
+            self.at += 1;
+        }
+    }
+
+    fn clear(&mut self, keep_all: bool) {
+        let mut first = true;
+        self.chunks.retain_mut(|chunk| {
+            let keep = keep_all || !chunk.is_empty() || (first && chunk.capacity() <= UPLOAD_CHUNK);
+            first = false;
+            chunk.clear();
+            keep
+        });
+        self.at = 0;
+    }
+}
+
 /// Cx's builder of one loop turn's CmdBuf. Every vector keeps its capacity across [`clear`], so a
 /// steady-state frame allocates nothing.
+///
+/// Nothing the writer encodes points at the caller's memory unless the caller built that
+/// [`Slice`] itself (unsafe [`Slice::of`]): upload bytes are copied in at the call.
 ///
 /// [`clear`]: CmdWriter::clear
 #[derive(Default)]
@@ -479,6 +609,12 @@ pub struct CmdWriter {
     session: u32,
     cmds: Vec<Cmd>,
     arena: Vec<u8>,
+    uniforms: Vec<u8>,
+    uniform_align: u32,
+    uploads: UploadChunks,
+    /// A quiet frame retains the high-water storage for volume edits.
+    volume_uploads: UploadChunks,
+    owned_uploads: Vec<Vec<u8>>,
     frames: Vec<FramePacket>,
     passes: Vec<Pass>,
     draws: Vec<Draw>,
@@ -491,6 +627,7 @@ pub struct CmdWriter {
 }
 
 struct OpenFrame {
+    uniform_base: usize,
     frame: u64,
     meta: FrameMeta,
     pass0: u32,
@@ -528,6 +665,98 @@ impl CmdWriter {
 
     pub fn arena(&self) -> &[u8] {
         &self.arena
+    }
+
+    /// Copies `v` into upload memory and returns a slice valid until [`CmdWriter::clear`].
+    /// For a pass or draw uniform block, use [`CmdWriter::put_uniform`].
+    pub fn keep<T: Scalar>(&mut self, v: &[T]) -> Slice {
+        // SAFETY: a `Scalar` has no padding: every byte of `v` is initialized
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        self.uploads.keep(bytes)
+    }
+
+    fn own_upload(&mut self, bytes: Vec<u8>) -> Slice {
+        // Moving the Vec leaves its payload at the address the command will read.
+        let run = Slice { ptr: bytes.as_ptr(), len: bytes.len() };
+        self.owned_uploads.push(bytes);
+        run
+    }
+
+    /// [`CmdWriter::buffer_update`] with bytes the writer takes: they move in without a copy.
+    pub fn buffer_update_owned(&mut self, id: Id, off: u64, bytes: Vec<u8>) {
+        let bytes = self.own_upload(bytes);
+        self.push(Cmd::buffer_update(id, off, bytes));
+    }
+
+    /// [`CmdWriter::texture_update`] with bytes the writer takes: they move in without a copy.
+    pub fn texture_update_owned(&mut self, id: Id, mip: u16, rect: [u32; 4], layer: u32, mut bytes: Vec<u8>) {
+        // the run's length is one word (`k::slice32`)
+        bytes.truncate(u32::MAX as usize);
+        let bytes = self.own_upload(bytes);
+        self.push(Cmd::texture_update(id, mip, rect, layer, bytes));
+    }
+
+    /// [`CmdWriter::buffer_update`] without the copy: the command points at `bytes`.
+    ///
+    /// # Safety
+    /// `bytes` must stay alive and unchanged until this batch has been submitted.
+    pub unsafe fn buffer_update_borrowed(&mut self, id: Id, off: u64, bytes: &[u8]) {
+        self.push(Cmd::buffer_update(id, off, Slice::from_bytes(bytes)));
+    }
+
+    /// [`CmdWriter::buffer_update_parts`] without the copies: each part's record points at its
+    /// bytes. Nothing is sent for no parts.
+    ///
+    /// # Safety
+    /// Every part's bytes must stay alive and unchanged until this batch has been submitted.
+    pub unsafe fn buffer_update_parts_borrowed<'b>(&mut self, id: Id, parts: impl IntoIterator<Item = (u64, &'b [u8])>) {
+        let off = self.arena.len();
+        for (dst, bytes) in parts {
+            BufferParts::put_record(&mut self.arena, dst, bytes.as_ptr(), bytes.len());
+        }
+        if self.arena.len() > off {
+            let table = PartsTable(self.range_from(off));
+            self.push(Cmd::buffer_update_parts(id, table));
+        }
+    }
+
+    /// [`CmdWriter::texture_update`] without the copy: the command points at `bytes`.
+    ///
+    /// # Safety
+    /// As [`CmdWriter::buffer_update_borrowed`].
+    pub unsafe fn texture_update_borrowed(&mut self, id: Id, mip: u16, rect: [u32; 4], layer: u32, bytes: &[u8]) {
+        self.push(Cmd::texture_update(id, mip, rect, layer, Slice::from_bytes(&bytes[..bytes.len().min(u32::MAX as usize)])));
+    }
+
+    /// A packed 3D box whose storage the writer takes through submission.
+    pub fn texture_update_3d_owned(&mut self, id: Id, rect: [u32; 4], z_depth: [u16; 2], bytes: Vec<u8>) {
+        assert!(u32::try_from(bytes.len()).is_ok(), "split volume uploads before encoding");
+        let bytes = self.own_upload(bytes);
+        self.push(Cmd::texture_update_3d(id, rect, z_depth, bytes));
+    }
+
+    /// Pack the rows of one volume box directly into writer storage held through submission.
+    pub fn texture_update_3d_rows<'a>(&mut self, id: Id, rect: [u32; 4], z_depth: [u16; 2],
+        length: usize, rows: impl Iterator<Item = &'a [u8]>) {
+        assert!(u32::try_from(length).is_ok(), "split volume uploads before encoding");
+        let bytes = self.volume_uploads.keep_rows(length, rows);
+        self.push(Cmd::texture_update_3d(id, rect, z_depth, bytes));
+    }
+
+    /// A contiguous box of a retained volume.
+    ///
+    /// # Safety
+    /// The bytes must stay alive and unchanged until this batch has been submitted.
+    pub unsafe fn texture_update_3d_borrowed(&mut self, id: Id, rect: [u32; 4], z_depth: [u16; 2], bytes: &[u8]) {
+        assert!(u32::try_from(bytes.len()).is_ok(), "split volume uploads before encoding");
+        self.push(Cmd::texture_update_3d(id, rect, z_depth, unsafe { Slice::from_bytes(bytes) }));
+    }
+
+    /// One ordered buffer-read request; only its range metadata is copied into the command.
+    pub fn read_buffers(&mut self, req: u32, ranges: &[BufferReadRange]) {
+        let mut bytes = Vec::with_capacity(ranges.len() * BufferReadRange::SIZE);
+        for range in ranges { range.write(&mut bytes); }
+        self.buffer_readbacks(req, &bytes);
     }
 
     /// Copies a typed record array into the arena.
@@ -609,10 +838,77 @@ impl CmdWriter {
 
     // ---- frames
 
+    pub fn set_uniform_align(&mut self, align: u32) {
+        assert!(self.open_frame.is_none(), "uniform alignment changed inside a frame");
+        assert!(align.is_power_of_two() && (16..=256).contains(&align));
+        self.uniform_align = align;
+    }
+
+    pub fn uniform_align(&self) -> u32 {
+        if self.uniform_align == 0 { 256 } else { self.uniform_align }
+    }
+
+    /// Appends an already aligned stream and returns its packet-relative base.
+    pub fn put_uniform_stream(&mut self, aligned_bytes: &[u8]) -> u32 {
+        assert_eq!(aligned_bytes.len() % self.uniform_align() as usize, 0);
+        let base = self.open_frame.as_ref().expect("uniform stream outside a frame").uniform_base;
+        let off = (self.uniforms.len() - base).try_into().unwrap();
+        self.uniforms.extend_from_slice(aligned_bytes);
+        off
+    }
+
+    /// Takes an aligned stream and returns its packet-relative base. If the writer's uniform
+    /// buffer is empty, the two buffers swap. Otherwise the bytes are appended and the source
+    /// is cleared, retaining its capacity.
+    pub fn take_uniform_stream(&mut self, aligned_bytes: &mut Vec<u8>) -> u32 {
+        let align = self.uniform_align() as usize;
+        assert_eq!(aligned_bytes.len() & (align - 1), 0);
+        let base = self.open_frame.as_ref().expect("uniform stream outside a frame").uniform_base;
+        let off = (self.uniforms.len() - base).try_into().unwrap();
+        if self.uniforms.is_empty() {
+            std::mem::swap(&mut self.uniforms, aligned_bytes);
+        } else {
+            self.uniforms.extend_from_slice(aligned_bytes);
+            aligned_bytes.clear();
+        }
+        off
+    }
+
+    pub fn put_uniform_bytes(&mut self, bytes: &[u8]) -> Range {
+        if bytes.is_empty() { return Range::default(); }
+        let base = self.open_frame.as_ref().expect("uniform block outside a frame").uniform_base;
+        let start = self.uniforms.len();
+        let range = Range { off: (start - base).try_into().unwrap(), len: bytes.len().try_into().unwrap() };
+        let mask = self.uniform_align() as usize - 1;
+        let stride = (bytes.len().max(16) + mask) & !mask;
+        self.uniforms.reserve(stride);
+        self.uniforms.extend_from_slice(bytes);
+        self.uniforms.resize(start + stride, 0);
+        range
+    }
+
+    pub fn put_uniform<T: Scalar>(&mut self, slice: &[T]) -> Range {
+        // SAFETY: Scalar has no padding. The bytes borrow the slice until the copy returns.
+        self.put_uniform_bytes(unsafe { std::slice::from_raw_parts(slice.as_ptr().cast(), std::mem::size_of_val(slice)) })
+    }
+
+    pub fn put_pass_views_uniforms(&mut self, views: &[&[u8]]) -> (Range, u32) {
+        let Some((first, rest)) = views.split_first() else { return (Range::default(), 0) };
+        let range = self.put_uniform_bytes(first);
+        if rest.is_empty() { return (range, 0); }
+        for view in rest {
+            assert_eq!(view.len(), first.len(), "pass views must have equal-sized uniforms");
+            self.put_uniform_bytes(view);
+        }
+        if range.is_empty() { return (Range::default(), 0); }
+        (range, range.len.max(16).next_multiple_of(self.uniform_align()))
+    }
+
     /// Starts a FramePacket; passes and draws follow, then [`CmdWriter::frame_end`].
     pub fn frame_begin(&mut self, frame: u64, meta: FrameMeta) {
         assert!(self.open_frame.is_none(), "CmdWriter: frame_begin inside a frame");
         self.open_frame = Some(OpenFrame {
+            uniform_base: self.uniforms.len(),
             frame, meta, pass0: self.passes.len() as u32, draw0: self.draws.len() as u32,
             layer0: self.layers.len() as u32, pass_draw0: None, split_pass: None, segment_draw0: 0,
         });
@@ -738,6 +1034,7 @@ impl CmdWriter {
         let packet = self.frames.len() as u32;
         self.frames.push(FramePacket {
             frame: f.frame,
+            uniforms: Range { off: f.uniform_base.try_into().unwrap(), len: (self.uniforms.len() - f.uniform_base).try_into().unwrap() },
             passes: Range { off: f.pass0, len: self.passes.len() as u32 - f.pass0 },
             draws: Range { off: f.draw0, len: self.draws.len() as u32 - f.draw0 },
             layers: Range { off: f.layer0, len: self.layers.len() as u32 - f.layer0 },
@@ -750,21 +1047,29 @@ impl CmdWriter {
     /// `hal_submit` and [`clear`](CmdWriter::clear).
     pub fn buf(&self) -> CmdBuf {
         assert!(self.open_frame.is_none(), "CmdWriter: buf inside a frame");
-        CmdBuf {
-            session: self.session,
-            cmds: Slice::of(&self.cmds),
-            arena: Slice::from_bytes(&self.arena),
-            frames: Slice::of(&self.frames),
-            passes: Slice::of(&self.passes),
-            draws: Slice::of(&self.draws),
-            layers: Slice::of(&self.layers),
+        // SAFETY: the writer's own memory, valid until it is next changed (the contract above)
+        unsafe {
+            CmdBuf {
+                session: self.session,
+                cmds: Slice::of(&self.cmds),
+                arena: Slice::from_bytes(&self.arena),
+                uniforms: Slice::from_bytes(&self.uniforms),
+                frames: Slice::of(&self.frames),
+                passes: Slice::of(&self.passes),
+                draws: Slice::of(&self.draws),
+                layers: Slice::of(&self.layers),
+            }
         }
     }
 
     /// Empties the writer for the next turn, keeping every allocation.
     pub fn clear(&mut self) {
         self.cmds.clear();
+        self.uniforms.clear();
         self.arena.clear();
+        self.uploads.clear(false);
+        self.volume_uploads.clear(true);
+        self.owned_uploads.clear();
         self.frames.clear();
         self.passes.clear();
         self.draws.clear();
@@ -774,10 +1079,11 @@ impl CmdWriter {
         self.open_frame = None;
     }
 
-    /// Capacities (cmds, arena bytes, frames, passes, draws, layers): tests show a steady
-    /// state does not grow.
-    pub fn capacities(&self) -> [usize; 6] {
-        [self.cmds.capacity(), self.arena.capacity(), self.frames.capacity(), self.passes.capacity(), self.draws.capacity(), self.layers.capacity()]
+    /// Capacities (cmds, arena bytes, uniforms, frames, passes, draws, layers, upload bytes): tests show a
+    /// steady state does not grow.
+    pub fn capacities(&self) -> [usize; 8] {
+        let uploads = self.uploads.chunks.iter().chain(&self.volume_uploads.chunks).map(Vec::capacity).sum();
+        [self.cmds.capacity(), self.arena.capacity(), self.uniforms.capacity(), self.frames.capacity(), self.passes.capacity(), self.draws.capacity(), self.layers.capacity(), uploads]
     }
 }
 
@@ -787,6 +1093,9 @@ impl ArenaSink for CmdWriter {
         self.arena.extend_from_slice(bytes);
         self.range_from(off)
     }
+    fn keep_bytes(&mut self, bytes: &[u8]) -> Slice {
+        self.uploads.keep(bytes)
+    }
 }
 
 /// The slices of a CmdBuf read as typed arrays, valid for the `hal_submit` call it came from.
@@ -794,6 +1103,7 @@ pub struct CmdView<'a> {
     pub session: u32,
     pub cmds: &'a [Cmd],
     pub arena: &'a [u8],
+    pub uniforms: &'a [u8],
     pub frames: &'a [FramePacket],
     pub passes: &'a [Pass],
     pub draws: &'a [Draw],
@@ -811,6 +1121,7 @@ impl CmdBuf {
             session: self.session,
             cmds: self.cmds.as_slice()?,
             arena: self.arena.as_bytes(),
+            uniforms: self.uniforms.as_bytes(),
             frames: self.frames.as_slice()?,
             passes: self.passes.as_slice()?,
             draws: self.draws.as_slice()?,
@@ -827,11 +1138,44 @@ pub struct EventQueue {
     events: VecDeque<RawEvent>,
     arena: Vec<u8>,
     now_ns: u64,
-    /// events delivered with a payload cut because the caller's arena was too small
+    /// events delivered without their whole payload because the caller's arena stayed too small
+    /// after `PayloadSize` (lease records must fit whole)
     pub truncated: u64,
+    leases: std::collections::HashSet<u64>,
+    /// the front event (tag, payload range) `drain_into` announced with `PayloadSize`
+    announced: Option<(u16, u32, u32)>,
 }
 
+#[relax_api::relax_api(marked)]
 impl EventQueue {
+    #[relax_api::relax_api(loader = "the HAL's backends queue leases: JIT code receives them as events")]
+    pub fn buffer_leases(&mut self, req: u32, status: u32, leases: Vec<crate::lease::Lease>) {
+        let mut records = Vec::with_capacity(leases.len() * crate::lease::Record::SIZE);
+        for lease in leases {
+            let record = lease.into_record();
+            self.leases.insert(record.token);
+            record.write(&mut records);
+        }
+        self.buffer_lease_records(req, status, &records);
+    }
+
+    #[relax_api::relax_api(loader = "the HAL's backends queue readbacks: JIT code receives them as events")]
+    pub fn readback(&mut self, req: u32, status: u32, rect: [u32; 4], lease: Option<crate::lease::Lease>) {
+        let mut records = Vec::new();
+        if let Some(lease) = lease {
+            let record = lease.into_record();
+            self.leases.insert(record.token);
+            record.write(&mut records);
+        }
+        self.readback_record(req, status, rect, &records);
+    }
+
+    fn delivered_leases(leases: &mut std::collections::HashSet<u64>, tag: u16, payload: &[u8]) {
+        if matches!(tag, crate::events::event_tag::BufferLeases | crate::events::event_tag::Readback) {
+            for record in payload.chunks_exact(crate::lease::Record::SIZE).map(crate::lease::Record::read) { leases.remove(&record.token); }
+        }
+    }
+
     pub fn new() -> EventQueue {
         EventQueue::default()
     }
@@ -869,6 +1213,28 @@ impl EventQueue {
         self.push(e);
     }
 
+    pub(crate) fn discard_pending(&mut self, tag: u16) -> Option<Range> {
+        let at = self.events.iter().rposition(|event| event.tag == tag)?;
+        self.events.remove(at).map(|event| event.data)
+    }
+
+    /// A reader can drain just part of a pump. Reuse the undelivered sample's arena space
+    /// and put its replacement after any intervening status events.
+    pub(crate) fn push_latest_with_payload(&mut self, mut event: RawEvent, payload: &[u8]) {
+        if let Some(range) = self.discard_pending(event.tag) {
+            let offset = range.off as usize;
+            if range.len as usize == payload.len() {
+                if let Some(slot) = self.arena.get_mut(offset..offset.saturating_add(payload.len())) {
+                    slot.copy_from_slice(payload);
+                    event.data = range;
+                    self.push(event);
+                    return;
+                }
+            }
+        }
+        self.push_with_payload(event, payload);
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -884,9 +1250,11 @@ impl EventQueue {
             let start = event.data.off as usize;
             let payload = start.checked_add(event.data.len as usize)
                 .and_then(|end| self.arena.get(start..end)).unwrap_or(&[]);
+            Self::delivered_leases(&mut self.leases, event.tag, payload);
             deliver(event, payload);
         }
         self.arena.clear();
+        self.announced = None;
     }
 
     /// Moves every event of `other` to the end of this queue (payloads follow into this arena).
@@ -900,28 +1268,54 @@ impl EventQueue {
             }
             self.events.push_back(e);
         }
+        self.leases.extend(other.leases.drain());
         other.arena.clear();
     }
 
+    /// A quit request is queued here, not yet delivered.
+    pub fn quit_queued(&self) -> bool {
+        self.events.iter().any(|e| e.tag == crate::events::event_tag::Lifecycle
+            && matches!(e.decode(&[]), Some(HalEvent::Lifecycle { kind: lifecycle::QUIT_REQUESTED })))
+    }
+
     /// Moves queued events into the caller's buffer while they fit (events and arena); returns
-    /// how many were delivered. An event whose payload alone exceeds an empty arena is delivered
-    /// with the payload cut (counted in `truncated`), never stuck.
+    /// how many were delivered. An event whose payload alone exceeds the caller's arena is
+    /// announced first, alone in its pump (`PayloadSize`), and held for the next pump, which
+    /// takes it whole from an arena the caller grew. A caller that pumps again with the same
+    /// arena gets its payload cut, loudly (logged with both sizes, counted in
+    /// `truncated`). Buffer and texture lease records must fit whole and are never cut;
+    /// every other event advances even when its payload is cut.
     pub fn drain_into(&mut self, out: &mut EventBuf) -> u32 {
         let mut n = 0u32;
         let mut used = 0usize;
         while n < out.cap {
-            let Some(e) = self.events.front() else { break };
+            let Some(&front) = self.events.front() else { break };
+            let mut e = front;
             let a = e.data.off as usize;
-            let payload = a.checked_add(e.data.len as usize).and_then(|end| self.arena.get(a..end)).unwrap_or(&[]);
-            let mut len = payload.len();
-            if used + len > out.arena_cap as usize {
+            let mut payload = a.checked_add(e.data.len as usize).and_then(|end| self.arena.get(a..end)).unwrap_or(&[]);
+            if used + payload.len() > out.arena_cap as usize {
                 if n > 0 {
                     break;
                 }
-                len = out.arena_cap as usize;
+                let key = (e.tag, e.data.off, e.data.len);
+                if self.announced != Some(key) {
+                    self.announced = Some(key);
+                    let mut size = RawEvent::payload_size(payload.len() as u32);
+                    size.time_ns = e.time_ns;
+                    // SAFETY: the caller's EventBuf names `cap` events it owns for this call
+                    // (hal_pump contract); 0 < cap
+                    unsafe { out.events.write(size); }
+                    out.arena_len = 0;
+                    return 1;
+                }
+                assert!(!matches!(e.tag, crate::events::event_tag::BufferLeases | crate::events::event_tag::Readback), "lease records must never be truncated");
                 self.truncated += 1;
+                let name = crate::events::EVENT_TABLE.iter().find(|t| t.0 == e.tag).map_or("?", |t| t.1);
+                eprintln!("[hal] event {name}: its {} byte payload does not fit the caller's event arena of {} bytes, which did not grow after PayloadSize: it is cut", payload.len(), out.arena_cap);
+                payload = &payload[..out.arena_cap as usize];
             }
-            let mut e = *e;
+            let len = payload.len();
+            Self::delivered_leases(&mut self.leases, e.tag, payload);
             // SAFETY: the caller's EventBuf names `cap` events and `arena_cap` bytes it owns
             // for this call (hal_pump contract); n < cap and used + len <= arena_cap
             unsafe {
@@ -934,6 +1328,7 @@ impl EventQueue {
             used += len;
             n += 1;
             self.events.pop_front();
+            self.announced = None;
         }
         out.arena_len = used as u32;
         if self.events.is_empty() {
@@ -943,11 +1338,18 @@ impl EventQueue {
     }
 }
 
+impl Drop for EventQueue {
+    fn drop(&mut self) { for token in self.leases.drain() { crate::hal_lease_release(token); } }
+}
+
 impl ArenaSink for EventQueue {
     fn put_bytes(&mut self, bytes: &[u8]) -> Range {
         let off = self.arena.len();
         self.arena.extend_from_slice(bytes);
         Range { off: off as u32, len: bytes.len() as u32 }
+    }
+    fn keep_bytes(&mut self, _bytes: &[u8]) -> Slice {
+        unreachable!("the event table has no upload field (asserted by hal_events!)")
     }
 }
 

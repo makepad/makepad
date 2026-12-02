@@ -1,7 +1,13 @@
 use super::*;
 use crate::buffers::Wire;
 use std::os::unix::fs::FileExt;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+relax_api::option_layouts! {
+    (Key, [f64; 2]),
+    (Key, u32),
+    Press,
+}
 
 #[derive(Default)]
 struct Axis {
@@ -30,6 +36,11 @@ struct Ime {
     commit: Option<String>,
     delete: Option<(u32, u32)>,
     last: String,
+}
+impl Ime {
+    fn suppresses_wl_keyboard_text(&self, key: Key) -> bool {
+        self.key == Some(key) && self.entered == Some(key) && !self.last.is_empty()
+    }
 }
 pub(super) struct Input {
     pub keyboard: common::Keyboard,
@@ -160,16 +171,13 @@ impl State {
             }
             return;
         }
-        if self.text.is_some()
-            && self.input.ime.key == Some(key)
-            && self.input.ime.entered == Some(key)
-        {
+        if self.text.is_some() && self.input.ime.suppresses_wl_keyboard_text(key) {
             return;
         }
         let text = self.input.keyboard.text(symbol);
         if common::printable(&text) {
             self.shared.push(recipient, |q, id| {
-                q.text(id, raw::text::TYPED, text.as_bytes())
+                q.text(id, raw::text::TYPED, text.as_bytes(), 0)
             });
         }
     }
@@ -283,7 +291,7 @@ impl State {
         }
         self.apply_selection();
     }
-    pub(super) fn caption_answer(&mut self, key: Key, answer: u32) {
+    pub(super) fn caption_answer(&mut self, key: Key, answer: u32, fullscreen: bool) {
         let Some(press) = self.input.pending.take() else {
             return;
         };
@@ -306,12 +314,20 @@ impl State {
                 } else if answer == raw::drag_query::CAPTION {
                     let double = self.input.last_caption.is_some_and(|(k, p, t)| {
                         k == key
-                            && t.elapsed() < Duration::from_millis(350)
-                            && (p[0] - press.pos[0]).abs() < 5.0
-                            && (p[1] - press.pos[1]).abs() < 5.0
+                            && common::closes_caption_double(
+                                t.elapsed().as_millis() as u64,
+                                p[0] - press.pos[0],
+                                p[1] - press.pos[1],
+                            )
                     });
                     if double {
-                        if w.state == window_state::MAXIMIZE {
+                        if fullscreen {
+                            if w.state == window_state::FULLSCREEN {
+                                top.unset_fullscreen();
+                            } else {
+                                top.set_fullscreen(None);
+                            }
+                        } else if w.state == window_state::MAXIMIZE {
                             top.unset_maximized();
                         } else {
                             top.set_maximized();
@@ -976,7 +992,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()> for St
         };
         if let Some(w) = s.input.pointer.and_then(|k| s.windows.get(&k)) {
             s.shared.push(w.recipient, |q, id| {
-                q.pinch(id, s.input.pos[0], s.input.pos[1], scale, phase)
+                q.pinch(id, s.input.pos[0], s.input.pos[1], scale, phase, 0)
             });
         }
     }
@@ -1186,5 +1202,42 @@ impl Dispatch<LockedPointer, Key> for State {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ime;
+    use crate::Id;
+
+    #[test]
+    fn wayland_text_input_enabled_without_preedit_still_emits_keyboard_text() {
+        let key = (1, Id::new(1, 1));
+        let mut ime = Ime {
+            key: Some(key),
+            entered: Some(key),
+            enabled: true,
+            ..Ime::default()
+        };
+        assert!(
+            !ime.suppresses_wl_keyboard_text(key),
+            "enabling IME blocked typing"
+        );
+
+        ime.last.push('a');
+        assert!(
+            ime.suppresses_wl_keyboard_text(key),
+            "active preedit allowed typing"
+        );
+        assert!(
+            !ime.suppresses_wl_keyboard_text((1, Id::new(2, 1))),
+            "preedit blocked typing in another window"
+        );
+
+        ime.last.clear();
+        assert!(
+            !ime.suppresses_wl_keyboard_text(key),
+            "clearing preedit left typing blocked"
+        );
     }
 }

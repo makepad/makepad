@@ -4,7 +4,7 @@ use crate::recording_buffer::{CpuReservation, RecordingBudget, RecordingBuffer};
 use crate::{
     cx::Cx,
     draw_pass::DrawPassId,
-    draw_shader::{CxDrawShader, CxDrawShaderMapping, CxDrawShaderOptions, DrawShaderId},
+    draw_shader::{CxDrawShader, CxDrawShaderMapping, CxDrawShaderOptions, DrawShaderBlendOp, DrawShaderId},
     draw_vars::{
         DrawVars, DRAW_CALL_TEXTURE_SLOTS, DRAW_CALL_UNIFORM_BUFFER_SLOTS,
     },
@@ -351,6 +351,21 @@ pub struct GpuPassMetrics {
 }
 
 impl Cx {
+    /// The reset writes transparent black. That preserves colour only where *every*
+    /// backend honours premultiplied-over: data targets such as R8 can write it raw.
+    pub(crate) fn depth_reset_for_pass(&self, pass_id: DrawPassId, window_color: bool, has_depth: bool) -> Option<DrawListId> {
+        use crate::texture::TexturePixel;
+        let reset = self.depth_reset_list.as_ref()?;
+        if !has_depth { return None }
+        if !window_color && !self.passes[pass_id].color_textures.iter().all(|attachment| {
+            let tex = &self.textures[attachment.texture.texture_id()];
+            let recipe = tex.format.as_render_alloc(1, 1);
+            recipe.as_ref().or(tex.alloc.as_ref()).is_some_and(|a|
+                matches!(a.pixel, TexturePixel::BGRAu8 | TexturePixel::RGBAu8 | TexturePixel::RGBAf16))
+        }) { return None }
+        Some(reset.id())
+    }
+
     /// A backend that copies instance data inline while drawing (the GL
     /// family, D3D11) sums bytes and microseconds into the retained upload
     /// stats; at the pass's end the sum becomes the frame's
@@ -639,6 +654,19 @@ impl Cx {
         }
     }
 
+    /// The instances a draw call draws this frame: 0 for one that is not drawn (no instance
+    /// slots, no instances or no geometry).
+    pub(crate) fn drawn_instances(&self, draw_item: &CxDrawItem, draw_call: &CxDrawCall) -> usize {
+        let instance_slots = self.draw_shaders[draw_call.draw_shader_id.index].mapping.instances.total_slots;
+        if instance_slots == 0 || draw_call.geometry_id.is_none() {
+            return 0;
+        }
+        draw_item.retained_instances.as_ref().map_or_else(
+            || draw_item.instances.as_ref().map_or(0, |instances| instances.len() / instance_slots),
+            |_| draw_item.retained_instance_count,
+        )
+    }
+
     fn collect_gpu_metrics_for_draw_list(
         &self,
         draw_list_id: DrawListId,
@@ -669,28 +697,14 @@ impl Cx {
             let Some(draw_call) = draw_item.kind.draw_call() else {
                 continue;
             };
-
-            let sh = &self.draw_shaders[draw_call.draw_shader_id.index];
-            let instance_slots = sh.mapping.instances.total_slots;
-            if instance_slots == 0 {
-                continue;
-            }
-            let instance_count = draw_item.retained_instances.as_ref().map_or_else(
-                || {
-                    draw_item
-                        .instances
-                        .as_ref()
-                        .map_or(0, |instances| instances.len() / instance_slots)
-                },
-                |_| draw_item.retained_instance_count,
-            );
+            let instance_count = self.drawn_instances(draw_item, draw_call);
             if instance_count == 0 {
                 continue;
             }
-
             let Some(geometry_id) = draw_call.geometry_id else {
                 continue;
             };
+            let sh = &self.draw_shaders[draw_call.draw_shader_id.index];
             let geometry = &self.geometries[geometry_id];
             let index_count = geometry.index_count as u64;
 
@@ -821,6 +835,10 @@ struct RetirementBatches<P: Send + 'static> {
     initialized: bool,
     returned_tx: crate::makepad_network::mpsc::SyncSender<Box<RetirementBatch<P>>>,
     returned_rx: crate::makepad_network::mpsc::Receiver<Box<RetirementBatch<P>>>,
+    /// The disposal jobs on workers, each carrying one of the sixteen envelopes: kept, not
+    /// detached, so whoever must see the disposal done can join them. Finished ones go at the
+    /// next poll.
+    in_flight: Vec<crate::thread::TaskHandle<()>>,
 }
 impl<P: Send + 'static> RetirementBatches<P> {
     fn new() -> Self {
@@ -831,9 +849,28 @@ impl<P: Send + 'static> RetirementBatches<P> {
             initialized: false,
             returned_tx,
             returned_rx,
+            in_flight: Vec::new(),
+        }
+    }
+    /// Waits for the workers this owner gave work to: the envelopes being prepared and every
+    /// disposal job. A join blocks only off the UI thread, so a helper thread joins.
+    #[cfg(test)]
+    fn join_workers(&mut self) {
+        fn joined<T: Send + 'static>(job: crate::thread::TaskHandle<T>) -> Result<T, crate::thread::TaskError> {
+            std::thread::spawn(move || job.join()).join().unwrap()
+        }
+        if let Some(job) = self.preparing.take() {
+            if let Ok(available) = joined(job) {
+                self.available = available;
+                self.initialized = true;
+            }
+        }
+        for job in std::mem::take(&mut self.in_flight) {
+            joined(job).unwrap();
         }
     }
     fn poll(&mut self, pool: &crate::thread::TaskPool) -> bool {
+        self.in_flight.retain(|job| !job.is_finished());
         if let Some(result) = self
             .preparing
             .as_mut()
@@ -847,8 +884,7 @@ impl<P: Send + 'static> RetirementBatches<P> {
         }
         if !self.initialized {
             if self.preparing.is_none() {
-                if let Ok(slot) = pool.reserve(crate::thread::Lane::Heavy) {
-                    self.preparing = Some(slot.submit_internal_named("retirement batch storage", || {
+                    self.preparing = pool.submit_internal(crate::thread::Class::Background, || {
                         (0..16)
                             .map(|_| {
                                 PreparedDrawBox::new().initialize(RetirementBatch {
@@ -856,8 +892,7 @@ impl<P: Send + 'static> RetirementBatches<P> {
                                 })
                             })
                             .collect()
-                    }));
-                }
+                    }).ok();
             }
             return false;
         }
@@ -879,6 +914,7 @@ struct RetiredDrawInstances {
     // a batch. The payloads contain no UI handles and travel as Arc leases.
     values: std::cell::RefCell<Vec<crate::retained_instances::RetainedInstances>>,
     recording_releases: std::cell::RefCell<std::collections::VecDeque<(DrawListId, usize)>>,
+    regions: std::cell::RefCell<Vec<crate::instance_store::RegionRef>>,
     pending: Arc<std::sync::atomic::AtomicBool>,
 }
 pub struct CxDrawListPool(
@@ -900,6 +936,7 @@ impl Default for CxDrawListPool {
         let retired = std::rc::Rc::new(RetiredDrawInstances {
             values: std::cell::RefCell::new(Vec::with_capacity(4096)),
             recording_releases: std::cell::RefCell::new(std::collections::VecDeque::with_capacity(4096)),
+            regions: Default::default(),
             pending: budget.retirement_queued.clone(),
         });
         Self(
@@ -913,6 +950,12 @@ impl Default for CxDrawListPool {
     }
 }
 impl CxDrawListPool {
+    pub(crate) fn release_retired_regions(&self, store: &mut crate::instance_store::InstanceStore) {
+        for region in self.3.regions.borrow_mut().drain(..) {
+            store.release(region);
+        }
+    }
+
     pub fn prepared_metadata_leases(&self) -> usize {
         self.0
             .pool
@@ -930,6 +973,13 @@ impl CxDrawListPool {
         mut take_backend: impl FnMut(&mut CxDrawItem) -> P,
     ) -> bool {
         self.retire_free_items_with_ids(pool, frame, |_, _, os| take_backend(os))
+    }
+    /// Waits for the workers that retirement with backend payload `P` gave work to.
+    #[cfg(test)]
+    fn join_retirement_workers<P: Send + 'static>(&mut self) {
+        if let Some(batches) = self.4.get_mut(&std::any::TypeId::of::<P>()).and_then(|b| b.downcast_mut::<RetirementBatches<P>>()) {
+            batches.join_workers();
+        }
     }
     /// The HAL keeps backend allocations outside each draw item.
     /// Give it the exact physical item being retired, under the same reserved
@@ -965,9 +1015,7 @@ impl CxDrawListPool {
         // bounded worker jobs. Larger prepared envelopes drain retired scene
         // inventories without increasing UI time or flooding completion queues.
         for _ in 0..4 {
-            let Ok(slot) = pool.reserve(crate::thread::Lane::Heavy) else {
-                break;
-            };
+            if !pool.is_open() { break; }
             let Some(mut batch) = batches.available.pop() else {
                 break;
             };
@@ -1051,7 +1099,7 @@ impl CxDrawListPool {
             let returned = batches.returned_tx.clone();
             let counter = self.1.retirements.clone();
             counter.fetch_add(1, Ordering::AcqRel);
-            slot.submit_internal_named("retained draw storage retirement", move || {
+            if let Ok(handle) = pool.submit_internal(crate::thread::Class::Background, move || {
                 for item in &mut batch.items {
                     drop(item.take());
                 }
@@ -1060,8 +1108,7 @@ impl CxDrawListPool {
                 let _ = returned.try_send(batch);
                 counter.fetch_sub(1, Ordering::AcqRel);
                 crate::thread::SignalToUI::set_internal_signal();
-            })
-            .detach();
+            }) { batches.in_flight.push(handle); }
         }
         // Settlement includes rotating scans and completion/metadata debt,
         // not just the queue of freed CPU publications. Otherwise a view can
@@ -1221,17 +1268,25 @@ impl CxDrawListPool {
     }
 
     fn reset_allocated(&mut self, id: DrawListId) {
-        // A recycled slot keeps the GPU resources of its draw items, never
-        // the previous owner's list uniforms: a stale view_clip from a
-        // dropped list would clip the new owner's instances.
+        // A stale view_clip from a dropped list would clip the new owner's instances.
         let recording_budget = self.1.recordings.clone();
+        {
+            // The pool can return a freed list before its retirement cursor reaches it.
+            let items = &mut self[id].draw_items;
+            let top = std::mem::take(&mut items.region_top);
+            for item in &mut items.buffer[..top] {
+                retire_region(&items.retired_instances, item);
+            }
+        }
         self[id].draw_items.recording_budget = recording_budget;
         self[id].draw_items.list_id = Some(id);
         self[id].draw_items.retired_instances = Some(self.3.clone());
         self[id].draw_items.clean_leaf.set(false);
         self[id].draw_items.instance_counters.set(None);
         self[id].draw_list_uniforms = Default::default();
+        self[id].hard_clip = None;
         self[id].recorded = false;
+        self[id].record_when_reached = false;
         self[id].retain_empty = false;
         self[id].zbias_hold = None;
         self[id].reset_zbias = false;
@@ -1240,8 +1295,6 @@ impl CxDrawListPool {
         self[id].owner = crate::gpu_ledger::innermost_owner();
         self[id].gpu_eviction_distance = f64::INFINITY;
         self[id].glyph_uses.clear();
-        #[cfg(target_arch = "wasm32")]
-        self[id].reset_draw_item_uniform_caches();
     }
 
     /// Every live draw list.
@@ -1263,11 +1316,13 @@ impl CxDrawListPool {
     }
 
     pub fn checked_index(&self, index: DrawListId) -> Option<&CxDrawList> {
-        let d = &self.0.pool[index.0];
-        if d.generation != index.1 {
-            return None;
-        }
-        return Some(&d.item);
+        let slot = self.0.pool.get(index.0)?;
+        (slot.generation == index.1).then_some(&slot.item)
+    }
+
+    pub fn checked_index_mut(&mut self, index: DrawListId) -> Option<&mut CxDrawList> {
+        let slot = self.0.pool.get_mut(index.0)?;
+        (slot.generation == index.1).then_some(&mut slot.item)
     }
 
     /// True if this draw list's slot has been handed back to the free pool (its owning widget
@@ -1331,6 +1386,13 @@ impl CxDrawListPool {
     /// only when it is not in this set (`CxGeometryPool::release_unreferenced`).
     pub fn referenced_geometries(&self) -> HashSet<GeometryId> {
         let mut referenced = HashSet::new();
+        self.referenced_geometries_into(&mut referenced);
+        referenced
+    }
+
+    /// Refill an existing set with all geometries named by active draw calls.
+    pub fn referenced_geometries_into(&self, referenced: &mut HashSet<GeometryId>) {
+        referenced.clear();
         for list in 0..self.0.pool.len() {
             let generation = self.0.pool[list].generation;
             if !self.0.is_live_generation(list, generation) {
@@ -1343,7 +1405,6 @@ impl CxDrawListPool {
                 }
             }
         }
-        referenced
     }
 }
 impl std::ops::Index<DrawListId> for CxDrawListPool {
@@ -1395,8 +1456,12 @@ impl std::ops::IndexMut<DrawListId> for CxDrawListPool {
 pub struct DrawCallUniforms {
     #[live]
     pub zbias: f32,
+    /// 1: the call writes premultiplied colour (it blends over, `alpha_blend`); 0: its colour as
+    /// it is (no blending, a raw or max-blend shader; in an MSAA pass its alpha is coverage).
+    /// What a linear-light pass's output epilogue undoes before it decodes
+    /// (`DrawPassUniforms::linear_light`).
     #[live]
-    pub pad1: f32,
+    pub premultiplied: f32,
     #[live]
     pub pad2: f32,
     #[live]
@@ -1405,12 +1470,19 @@ pub struct DrawCallUniforms {
 
 crate::makepad_math::impl_gpu_pod!(DrawCallUniforms,
     zbias: f32,
-    pad1: f32,
+    premultiplied: f32,
     pad2: f32,
     pad3: f32,
 );
 
 impl DrawCallUniforms {
+    /// A call's block: its zbias comes with its paint order; `premultiplied` from how it blends.
+    pub fn for_call(mapping: &CxDrawShaderMapping, options: &CxDrawShaderOptions) -> Self {
+        // The declared rule every backend applies: only a BGRA8-declared shader blends.
+        let over = options.alpha_blend && mapping.color_format.blends() && mapping.blend_op == DrawShaderBlendOp::Over;
+        Self { premultiplied: if over { 1.0 } else { 0.0 }, ..Self::default() }
+    }
+
     // The array length is in f32 elements, not bytes, hence the >> 2.
     pub fn as_slice(&self) -> &[f32; std::mem::size_of::<DrawCallUniforms>() >> 2] {
         crate::makepad_math::bytemuck::cast_ref(self)
@@ -1468,6 +1540,15 @@ pub enum CxDrawKind {
     Empty,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ItemRegion {
+    pub(crate) region: crate::instance_store::RegionRef,
+    pub(crate) slab: u32,
+    pub(crate) first_row: u32,
+    pub(crate) rows: u32,
+    pub(crate) stride: u32,
+}
+
 // Collection reads only this header for clean calls/child links. Keep it
 // together instead of faulting pages containing the large uniform payload.
 #[repr(C)]
@@ -1487,6 +1568,7 @@ pub struct CxDrawItem {
     // these values stick around to reduce buffer churn
     pub draw_item_id: usize,
     pub instances: Option<RecordingBuffer>,
+    pub(crate) instance_region: Option<ItemRegion>,
     recording_release_owner: Option<DrawListId>,
     recording_metadata: Option<Arc<CpuReservation>>,
     /// Immutable worker payload; old callers continue using `instances`.
@@ -1505,6 +1587,9 @@ pub struct CxDrawItem {
     /// immutable publication/schema/recording cycle. Backend `consumed_serial`
     /// stays the latest encode; this memo is observational only.
     content_receipt: Cell<RetainedContentReceipt>,
+    /// Bounds of immutable rows in a publication or a plain recording's region.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) retained_bounds: Cell<Option<(crate::frame_build::RetainedBoundsKey, [f32; 4])>>,
     /// Recording may vary draw count without changing the immutable publication.
     pub retained_instance_count: usize,
     pub retained_upload_range: std::ops::Range<usize>,
@@ -1557,6 +1642,39 @@ pub enum AttachError {
 }
 
 impl CxDrawItem {
+    /// Fill `out` with (first, count) pairs for the resident rows this item draws.
+    /// Shared slices use absolute block indices. An ordinary publication draws at
+    /// most its requested count, and an empty range list selects all drawable rows.
+    pub(crate) fn draw_ranges<T: From<[u32; 2]>>(&self, resident_rows: u32, out: &mut Vec<T>) {
+        out.clear();
+        // Suspending a retained item leaves any shared slice attached.
+        if self.retained_zero_ink() {
+            return;
+        }
+        let count = if let Some((block, _)) = &self.shared {
+            block.count()
+        } else if self.retained_instances.is_some() {
+            self.retained_instance_count
+        } else {
+            resident_rows as usize
+        };
+        let rows = count.min(resident_rows as usize) as u32;
+        if rows == 0 {
+            return;
+        }
+        out.reserve_exact(self.instance_ranges.len().max(1));
+        if self.instance_ranges.is_empty() {
+            out.push([0, rows].into());
+        } else {
+            for range in &self.instance_ranges {
+                let end = range.end.min(rows);
+                if range.start < end {
+                    out.push([range.start, end - range.start].into());
+                }
+            }
+        }
+    }
+
     fn uploaded_recording_scratch(&self) -> bool {
         !self.instance_upload_pending && !self.retained_gpu_evicted
             && self.kind.draw_call().is_some_and(|call| !call.instance_dirty)
@@ -1654,7 +1772,7 @@ impl CxDrawItem {
             && self.consumed_schema == self.retained_schema
             && self.consumed_serial != 0
     }
-    fn reset_retained_content_receipt(&self) {
+    pub(crate) fn reset_retained_content_receipt(&self) {
         self.content_receipt.set(RetainedContentReceipt::default());
     }
     /// A progressive replacement may keep drawing its previous complete
@@ -1740,8 +1858,11 @@ pub struct CxDrawCall {
     pub dyn_uniforms: Vec<f32>,
     pub texture_slots: [Option<Texture>; DRAW_CALL_TEXTURE_SLOTS],
     pub uniform_buffer_slots: [Option<UniformBuffer>; DRAW_CALL_UNIFORM_BUFFER_SLOTS],
-    /// Replaced with a process-wide generation whenever either uniform block
-    /// owned by this draw call changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub storage_buffers: Vec<(LiveId, crate::GpuBuffer)>,
+    /// Replaced with a process-wide unique generation (`Cx::next_uniform_gen()`) whenever either
+    /// uniform block owned by this draw call changes; `UniformStream::put_dyn` relies on distinct
+    /// `dyn_uniforms` blocks never sharing a generation.
     pub uniforms_gen: u64,
     /// Component nesting depth (`Cx::nesting_depth`) at the moment this call
     /// was created. The exploded z-layer view hands this to the shader in
@@ -1791,9 +1912,11 @@ impl CxDrawCall {
         self.append_group_id = draw_vars.append_group_id;
         self.draw_shader_id = draw_vars.draw_shader_id.unwrap();
         self.total_instance_slots = mapping.instances.total_slots;
-        self.draw_call_uniforms = DrawCallUniforms::default();
+        self.draw_call_uniforms = DrawCallUniforms::for_call(mapping, &draw_vars.options);
         sized_dyn_uniforms(&mut self.dyn_uniforms, &draw_vars.dyn_uniforms, mapping.dyn_uniforms.total_slots);
         self.texture_slots.clone_from(&draw_vars.texture_slots);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.storage_buffers.clone_from(&draw_vars.storage_buffers);
         self.uniform_buffer_slots
             .clone_from(&draw_vars.uniform_buffer_slots);
         self.instance_dirty = true;
@@ -1815,12 +1938,14 @@ impl CxDrawCall {
             append_group_id: draw_vars.append_group_id,
             draw_shader_id: draw_vars.draw_shader_id.unwrap(),
             total_instance_slots: mapping.instances.total_slots,
-            draw_call_uniforms: DrawCallUniforms::default(),
+            draw_call_uniforms: DrawCallUniforms::for_call(mapping, &draw_vars.options),
             dyn_uniforms: {
                 let mut u = Vec::new();
                 sized_dyn_uniforms(&mut u, &draw_vars.dyn_uniforms, mapping.dyn_uniforms.total_slots);
                 u
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            storage_buffers: draw_vars.storage_buffers.clone(),
             texture_slots: draw_vars.texture_slots.clone(),
             uniform_buffer_slots: draw_vars.uniform_buffer_slots.clone(),
             instance_dirty: true,
@@ -1895,7 +2020,9 @@ impl Default for DrawListUniforms {
     fn default() -> Self {
         Self {
             view_transform: Mat4f::identity(),
-            view_clip: vec4(-100000.0, -100000.0, 100000.0, 100000.0),
+            // No clip until a caller sets one: a list under a view transform (a zoomed canvas)
+            // can draw at any local coordinate. Finite, so the shaders' clamps never meet an inf.
+            view_clip: vec4(-f32::MAX, -f32::MAX, f32::MAX, f32::MAX),
             view_shift: vec2(0.0, 0.0),
             xr_clip_on: 0.0,
             pad2: 0.0,
@@ -1923,6 +2050,32 @@ pub struct DrawItemInstanceCounters {
     pub recording_refused: bool,
 }
 
+/// A publication leaves a draw slot. Another reader (its producer, or the
+/// same publication recorded again) keeps it alive, so this lease is only a
+/// count and drops here. The last lease of a superseded publication goes to
+/// worker retirement, so freeing its storage never runs on the UI thread.
+/// Queueing shared leases too pinned every re-recorded publication in the
+/// queue (millions at rest in a retained-heavy app, faster than retirement
+/// drains it), and with them the superseded ones that only the queue held.
+fn retire_publication(
+    queue: &Option<std::rc::Rc<RetiredDrawInstances>>,
+    publication: crate::retained_instances::RetainedInstances,
+) {
+    if publication.readers() > 1 {
+        return;
+    }
+    if let Some(queue) = queue {
+        queue.values.borrow_mut().push(publication);
+        queue.pending.store(true, Ordering::Release);
+    }
+}
+
+fn retire_region(queue: &Option<std::rc::Rc<RetiredDrawInstances>>, item: &mut CxDrawItem) {
+    if let Some(old) = item.instance_region.take() {
+        queue.as_ref().expect("a painted list has a retirement queue").regions.borrow_mut().push(old.region);
+    }
+}
+
 #[derive(Default)]
 pub struct CxDrawItems {
     list_id: Option<DrawListId>,
@@ -1937,6 +2090,8 @@ pub struct CxDrawItems {
     pub(crate) buffer: Vec<Box<CxDrawItem>>,
     used: usize,
     bindings_used: usize,
+    /// One past the last slot that may still hold a plain instance region.
+    region_top: usize,
     instance_capacity_hint: usize,
     first_instance_spare: RecordingBuffer,
     recording_budget: RecordingBudget,
@@ -1984,6 +2139,7 @@ impl CxDrawItems {
     /// The producer still owns the complete CPU publication; backend storage
     /// follows its ordinary asynchronous replacement/retirement path.
     pub fn set_retained_publication(&mut self, index: usize, publication: &crate::retained_instances::RetainedInstances) -> bool {
+        retire_region(&self.retired_instances, &mut self.buffer[index]);
         let item = &mut self[index];
         if item.retained_instances.as_ref().is_some_and(|p|p.id()==publication.id()) {return false;}
         item.reset_retained_content_receipt();
@@ -2027,6 +2183,11 @@ impl CxDrawItems {
             .draw_call_mut()
             .expect("retained presentation requires a draw call");
         assert_eq!(Some(call.draw_shader_id), vars.draw_shader_id);
+        #[cfg(not(target_arch = "wasm32"))]
+        if call.storage_buffers != vars.storage_buffers {
+            call.storage_buffers.clone_from(&vars.storage_buffers);
+            call.mark_uniforms_dirty(generation);
+        }
         if dyn_uniforms_differ(&call.dyn_uniforms, &vars.dyn_uniforms)
             || call.texture_slots != vars.texture_slots
             || call.uniform_buffer_slots != vars.uniform_buffer_slots
@@ -2122,6 +2283,7 @@ impl CxDrawItems {
                 kind: CxDrawKind::Empty,
                 draw_item_id: self.buffer.len(),
                 instances: Some(instances),
+                instance_region: None,
                 recording_metadata: storage.metadata.clone(),
                 retained_instances: None,
                 retained_instance_id: 0,
@@ -2136,6 +2298,8 @@ impl CxDrawItems {
                 consumed_serial: 0,
                 consumed_uniforms_gen: 0,
                 content_receipt: Cell::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                retained_bounds: Cell::default(),
                 retained_instance_count: 0,
                 retained_upload_range: 0..0,
                 instance_ranges: Vec::new(),
@@ -2262,10 +2426,13 @@ impl CxDrawItems {
     }
     /// Discard bindings from calls omitted by this recording. Keep their
     /// reusable instance/backend storage, but never keep a shared framebuffer
-    /// leased through a spare slot that the renderer no longer visits.
+    /// or a CPU publication leased through a spare slot that the renderer no
+    /// longer visits (the backend keys its buffer by publication id, so the
+    /// same publication drawn here again uploads nothing).
     pub fn finish_recording(&mut self) {
         if self.used < self.bindings_used {
             for item in &mut self.buffer[self.used..self.bindings_used] {
+                retire_region(&self.retired_instances, item);
                 if let Some(call) = item.kind.draw_call_mut() {
                     call.texture_slots = Default::default();
                     call.uniform_buffer_slots = Default::default();
@@ -2273,17 +2440,29 @@ impl CxDrawItems {
                     call.geometry_id = None;
                 }
                 item.shared = None;
+                if let Some(old) = item.retained_instances.take() {
+                    retire_publication(&self.retired_instances, old);
+                }
             }
         }
         // Only newly discarded slots need cleanup on the next recording.
         self.bindings_used = self.used;
+        self.region_top = self.region_top.min(self.used);
     }
     /// Binding changes backend residency/uniform stamps, never instance
     /// dirtiness or child topology. Upload/recording mutations use IndexMut.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn binding_mut(&mut self, index: usize) -> &mut CxDrawItem {
         self.queue_recording_release(index);
         &mut self.buffer[index]
+    }
+    pub(crate) fn set_instance_region(&mut self, index: usize, region: ItemRegion) {
+        self.buffer[index].instance_region = Some(region);
+        self.region_top = self.region_top.max(index + 1);
+    }
+    pub(crate) fn spare_region_slots(&mut self) -> &mut [Box<CxDrawItem>] {
+        let top = self.region_top;
+        self.region_top = top.min(self.used);
+        &mut self.buffer[self.region_top..top]
     }
     pub fn push_item(&mut self, redraw_id: u64, kind: CxDrawKind) -> &mut CxDrawItem {
         let slots = kind.draw_call().map_or(0, |call| call.total_instance_slots);
@@ -2314,6 +2493,7 @@ impl CxDrawItems {
                 draw_item_id,
                 redraw_id,
                 instances: Some(instances),
+                instance_region: None,
                 recording_metadata: None,
                 retained_instances: None,
                 retained_instance_id: 0,
@@ -2328,6 +2508,8 @@ impl CxDrawItems {
                 consumed_serial: 0,
                 consumed_uniforms_gen: 0,
                 content_receipt: Cell::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                retained_bounds: Cell::default(),
                 retained_instance_count: 0,
                 retained_upload_range: 0..0,
                 instance_ranges: Vec::new(),
@@ -2338,8 +2520,8 @@ impl CxDrawItems {
                 kind: CxDrawKind::Empty,
             }));
         } else {
-            // reuse an older one, keeping all GPU resources attached
             let draw_item = &mut self.buffer[draw_item_id];
+            retire_region(&self.retired_instances, draw_item);
             draw_item.retained_gpu_evicted = false;
             draw_item.retained_prefetched = false;
             draw_item.retained_progressive = false;
@@ -2352,11 +2534,8 @@ impl CxDrawItems {
             if draw_item.retained_instances.is_none() {
                 draw_item.retained_instance_id = 0;
             }
-            if let Some(retired) = draw_item.retained_instances.take() {
-                if let Some(queue) = &self.retired_instances {
-                    queue.values.borrow_mut().push(retired);
-                    queue.pending.store(true, Ordering::Release);
-                }
+            if let Some(old) = draw_item.retained_instances.take() {
+                retire_publication(&self.retired_instances, old);
             }
             draw_item.retained_schema = 0;
             draw_item.consumed_serial = 0;
@@ -2422,6 +2601,8 @@ pub struct CxDrawList {
     pub redraw_id: u64,
     /// The list was recorded since it was allocated.
     pub recorded: bool,
+    /// Set by `Cx::record_list_when_reached` until the next recording begins.
+    pub(crate) record_when_reached: bool,
     /// Opt-in: a list recorded empty (its owner drew nothing) keeps that
     /// recording like one that drew, and is not recorded again until
     /// something asks. Off by default: a widget that drew nothing has no area
@@ -2448,6 +2629,9 @@ pub struct CxDrawList {
     pub overlay_tier: u8,
 
     pub draw_list_uniforms: DrawListUniforms,
+    /// Host-enforced scissor for this list and its descendants, in this list's logical
+    /// coordinates before view_shift and view_transform. Retained across recordings.
+    pub hard_clip: Option<Rect>,
     /// Replaced when this list is recorded or its uniform block is changed.
     pub uniforms_gen: u64,
     pub draw_list_has_clip: bool,
@@ -2487,23 +2671,65 @@ pub struct CxRectArea {
     pub draw_clip: (Vec2d, Vec2d),
 }
 
+fn intersect_scissor(rect: [f32; 4], inherited: Option<[f32; 4]>) -> [f32; 4] {
+    let Some(clip) = inherited else { return rect };
+    let x = rect[0].max(clip[0]);
+    let y = rect[1].max(clip[1]);
+    let w = ((rect[0] + rect[2]).min(clip[0] + clip[2]) - x).max(0.0);
+    let h = ((rect[1] + rect[3]).min(clip[1] + clip[3]) - y).max(0.0);
+    [x, y, w, h]
+}
+
+pub(crate) fn draw_scissor(own: Option<[u32; 4]>, inherited: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    match own {
+        Some(rect) => Some(intersect_scissor(rect.map(|v| v as f32), inherited)),
+        None => inherited,
+    }
+}
+
 impl CxDrawList {
+    /// Whether the next draw that reaches this list must record it again.
+    pub fn record_when_reached(&self) -> bool {
+        self.record_when_reached
+    }
+
+    /// Map the host clip once at list entry. The inherited rectangle is already in pixels
+    /// relative to the pass viewport (relative to each view's origin in a side-by-side pass).
+    pub(crate) fn list_scissor(&self, inherited: Option<[f32; 4]>, (ox, oy, dpi): (f32, f32, f32), viewport: [f32; 2]) -> Option<[f32; 4]> {
+        let Some(rect) = self.hard_clip else { return inherited };
+        if !(rect.size.x > 0.0 && rect.size.y > 0.0) {
+            return Some([0.0; 4]);
+        }
+        let uniforms = &self.draw_list_uniforms;
+        let end = rect.pos + rect.size;
+        let (mut left, mut top, mut right, mut bottom) = (viewport[0], viewport[1], 0f32, 0f32);
+        for (x, y) in [(rect.pos.x, rect.pos.y), (end.x, rect.pos.y), (end.x, end.y), (rect.pos.x, end.y)] {
+            let p = uniforms.view_transform.transform_vec4(vec4(
+                x as f32 + uniforms.view_shift.x, y as f32 + uniforms.view_shift.y, 0.0, 1.0,
+            ));
+            let x = (p.x / p.w - ox) * dpi;
+            let y = (p.y / p.w - oy) * dpi;
+            if !(p.w > 0.0 && p.w.is_finite() && x.is_finite() && y.is_finite()) {
+                return Some([0.0; 4]);
+            }
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+        // A hardware scissor has integer edges. Round toward the inside of the host clip.
+        let x = left.max(0.0).ceil();
+        let y = top.max(0.0).ceil();
+        let w = (right.min(viewport[0]).floor() - x).max(0.0);
+        let h = (bottom.min(viewport[1]).floor() - y).max(0.0);
+        Some(intersect_scissor([x, y, w, h], inherited))
+    }
 
     #[inline]
     pub fn set_uniform_view_transform(&mut self, transform: &Mat4f, uniforms_gen: u64) {
         debug_assert_ne!(uniforms_gen, 0);
         self.draw_list_uniforms.view_transform = *transform;
         self.uniforms_gen = uniforms_gen;
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    #[inline]
-    fn reset_draw_item_uniform_caches(&mut self) {
-        for item in &mut self.draw_items.buffer {
-            item.os.uniforms_recording_gen = None;
-            item.os.draw_call_uniforms_gen = None;
-            item.os.user_uniforms_gen = None;
-        }
     }
 
     /// Raise a backend walk's running paint-order depth counter to this
@@ -2660,6 +2886,10 @@ impl CxDrawList {
                         )
                     });
                 } else if draw_call.append_group_id == target_group {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if draw_call.storage_buffers != draw_vars.storage_buffers {
+                        if can_cross { continue; } else { break; }
+                    }
                     // lets compare uniforms and textures..
                     if !sh.mapping.flags.draw_call_nocompare {
                         if draw_call.geometry_id != draw_vars.geometry_id {
@@ -2851,14 +3081,13 @@ impl CxDrawList {
     }
 
     pub fn clear_draw_items(&mut self, redraw_id: u64, recording_gen: u64, uniforms_gen: u64) {
+        self.record_when_reached = false;
         debug_assert_ne!(recording_gen, 0);
         debug_assert_ne!(uniforms_gen, 0);
         self.redraw_id = redraw_id;
         self.recorded = true;
         self.recording_gen = recording_gen;
         self.uniforms_gen = uniforms_gen;
-        #[cfg(target_arch = "wasm32")]
-        self.reset_draw_item_uniform_caches();
         self.draw_items.clear();
         if let Some(mut order) = self.draw_item_reorder.take() {
             order.clear();
@@ -3076,6 +3305,36 @@ mod retained_sub_list_tests {
         assert!(items[0].retained_upload_needed());
     }
 
+    /// Re-recording a slot with the publication its producer still holds
+    /// queues nothing for retirement. Only the last lease of a superseded
+    /// publication, or of one left in a spare slot, is queued (every
+    /// re-recorded lease was, which pinned superseded ones behind them).
+    #[test]
+    fn re_recorded_publications_queue_only_their_last_lease() {
+        use crate::retained_instances::RetainedInstances;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let list = DrawList::new(&mut cx);
+        let kept = RetainedInstances::new(4, vec![1.0; 16].into()).unwrap();
+        for _ in 0..8 {
+            let items = &mut cx.draw_lists[list.id()].draw_items;
+            items.clear();
+            items.push_item(1, CxDrawKind::Empty).retained_instances = Some(kept.clone());
+            items.push_item(1, CxDrawKind::Empty).retained_instances =
+                Some(RetainedInstances::new(4, vec![2.0; 16].into()).unwrap());
+            items.finish_recording();
+        }
+        let queued = |cx: &Cx| cx.draw_lists.3.values.borrow().iter().map(|p| p.data()[0]).collect::<Vec<_>>();
+        assert_eq!(queued(&cx), vec![2.0; 7], "seven superseded publications, never the kept one");
+        assert_eq!(kept.readers(), 2, "the producer and the slot");
+        let items = &mut cx.draw_lists[list.id()].draw_items;
+        items.clear();
+        items.push_item(1, CxDrawKind::Empty).retained_instances = Some(kept.clone());
+        items.finish_recording();
+        assert!(cx.draw_lists[list.id()].draw_items.buffer[1].retained_instances.is_none());
+        assert_eq!(queued(&cx), vec![2.0; 8], "the spare slot's publication is queued too");
+        assert_eq!(kept.readers(), 2);
+    }
+
     /// The retained-sub-list contract: a parent list may keep naming a child
     /// list that its owner dropped (a map tile evicted at event time, a hidden
     /// page). The dropped id stays dead — before AND after the pool hands its
@@ -3182,7 +3441,7 @@ mod retained_sub_list_tests {
             .push_item(1, CxDrawKind::Empty)
             .retained_instances = Some(retained);
         // Two multi-slot hosts can disappear on each atlas frame. Retirement
-        // must drain this small backlog without hundreds of idle presents.
+        // drains this backlog in bounded per-frame slices.
         for _ in 1..8192 {
             cx.draw_lists[reused.id()]
                 .draw_items
@@ -3195,13 +3454,16 @@ mod retained_sub_list_tests {
         let mut backend_slots = std::collections::HashMap::from([((retired_id, 0), backend)]);
         drop(reused);
         let pool = cx.task_pool();
-        for frame in 0..100 {
+        // How many frames this takes is not checked: a frame's slice is cut at
+        // 200 us of work and waits on the pool's workers, so the count follows
+        // the machine's speed and load. The bound only catches a backlog that
+        // never drains (every working frame retires at least one item).
+        for frame in 0..16_384 {
             let pending = cx
                 .draw_lists
                 .retire_free_items_with_ids(&pool, frame, |id, item, _| {
                     backend_slots.remove(&(id, item))
                 });
-            let _ = (&pool, frame);
             if !pending {
                 break;
             }
@@ -3214,7 +3476,7 @@ mod retained_sub_list_tests {
         );
         assert!(
             !cx.draw_lists.has_pending_instance_retirements(),
-            "bounded retirement backlog must drain within 100 frames: workers={} allocations={} freed={} pool={}",
+            "the retirement backlog must drain: workers={} allocations={} freed={} pool={}",
             cx.draw_lists.1.retirements.load(Ordering::Acquire),
             cx.draw_lists.1.allocations.has_pending_retirements(), cx.draw_lists.0.has_pending_retirements(), pool.summary()
         );
@@ -3290,6 +3552,8 @@ mod uniform_generation_tests {
             draw_call_uniforms: DrawCallUniforms::default(),
             geometry_id: None,
             dyn_uniforms: vec![0.0; 4],
+            #[cfg(not(target_arch = "wasm32"))]
+            storage_buffers: Vec::new(),
             texture_slots: Default::default(),
             uniform_buffer_slots: Default::default(),
             instance_dirty: true,
@@ -3354,7 +3618,7 @@ mod uniform_generation_tests {
         cx.draw_lists.1.copied(12, 12, std::time::Duration::ZERO);
         for frame in 0..20 {
             cx.draw_lists.retire_free_items(&pool, frame, |_| ());
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            cx.draw_lists.join_retirement_workers::<()>();
         }
         assert_eq!(cx.draw_lists.1.recordings.bytes(), bytes);
         let item = &mut cx.draw_lists[list.id()].draw_items[0];
@@ -3363,9 +3627,12 @@ mod uniform_generation_tests {
         item.retained_instance_id = publication.id();
         cx.draw_lists[list.id()].draw_items.record_consumption(0, 12);
         cx.draw_lists.1.copied(12, 12, std::time::Duration::ZERO);
-        for frame in 20..120 {
-            if !cx.draw_lists.retire_free_items(&pool, frame, |_| ()) { break; }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        // Each frame that leaves work pending gave it to workers: join them, then the next frame.
+        // (Bounded frames of sleep lost to a loaded box: the disposal job had not run yet.)
+        let mut frame = 20;
+        while cx.draw_lists.retire_free_items(&pool, frame, |_| ()) {
+            cx.draw_lists.join_retirement_workers::<()>();
+            frame += 1;
         }
         assert!(!cx.draw_lists.has_pending_instance_retirements());
         assert_eq!(cx.draw_lists.1.recordings.bytes(), 0, "storage actually freed, not just uncharged");
@@ -3519,6 +3786,11 @@ mod uniform_generation_tests {
         assert_eq!(item.instance_ranges, vec![4..12]);
         assert_eq!(item.retained_instance_count, 8);
         assert!(item.retained_instances.is_some(), "the adapter publication drives the old draw path");
+        let mut ranges = Vec::<[u32; 2]>::new();
+        item.draw_ranges(16, &mut ranges);
+        assert_eq!(ranges, [[4, 8]], "a shared slice indexes the whole block from its first row");
+        item.draw_ranges(10, &mut ranges);
+        assert_eq!(ranges, [[4, 6]], "a shared slice ends at the last resident row");
         let stride_mismatch = cx
             .publish_instances(3, vec![1.0; 9].into(), crate::shared_instances::PublishHints::default())
             .unwrap();
@@ -3530,6 +3802,35 @@ mod uniform_generation_tests {
         assert!(item.retained_instances.is_none(), "detach releases the adapter publication");
         assert!(item.retained_upload_needed(), "the zero-byte immediate is collected, so the backend retires the buffer");
         assert!(!cx.draw_lists.detach_shared(list.id(), 0), "detaching twice is a no-op");
+
+        let item = &mut cx.draw_lists[list.id()].draw_items[0];
+        item.draw_ranges(0, &mut ranges);
+        assert!(ranges.is_empty(), "zero resident rows clear the previous draw");
+        item.instances = Some(vec![1.0; 64].into());
+        let recorded_rows = item.instances.as_ref().unwrap().len() / 4;
+        item.draw_ranges(recorded_rows as u32, &mut ranges);
+        assert_eq!(ranges, [[0, 16]], "no ranges selects every recorded row");
+
+        item.retained_instances = Some(block.retained());
+        let resident_rows = block.count() as u32;
+        item.retained_instance_count = 20;
+        item.draw_ranges(resident_rows, &mut ranges);
+        assert_eq!(ranges, [[0, 16]], "a default range cannot exceed the publication's resident rows");
+        item.retained_instance_count = 5;
+        item.draw_ranges(resident_rows, &mut ranges);
+        assert_eq!(ranges, [[0, 5]], "a short count selects only the publication's prefix");
+        item.instance_ranges = vec![0..1, 7..9, 2..2, 3..12];
+        item.draw_ranges(resident_rows, &mut ranges);
+        assert_eq!(ranges, [[0, 1], [3, 2]], "explicit ranges clamp to the count and drop empty spans");
+        item.instance_ranges = vec![5..8];
+        item.draw_ranges(resident_rows, &mut ranges);
+        assert!(ranges.is_empty(), "a draw with every range past its count has no rows");
+
+        cx.draw_lists.attach_shared(list.id(), 0, &block, 4, 8).unwrap();
+        let items = &mut cx.draw_lists[list.id()].draw_items;
+        items.suspend_retained(0);
+        items[0].draw_ranges(resident_rows, &mut ranges);
+        assert!(ranges.is_empty(), "suspension hides an attached slice even while its block is resident");
     }
 
     #[test]
@@ -3633,8 +3934,13 @@ mod uniform_generation_tests {
             options: Default::default(),
             append_group_id: 0,
             draw_shader_id: Some(call.draw_shader_id),
+            own_shader_id: None,
             geometry_id: None,
+            shader_gen: 0,
+            shader_default: None,
             dyn_uniforms: call.dyn_uniforms.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            storage_buffers: call.storage_buffers.clone(),
             texture_slots: call.texture_slots.clone(),
             uniform_buffer_slots: call.uniform_buffer_slots.clone(),
             dyn_instances_pad: Default::default(),
@@ -3696,30 +4002,15 @@ mod uniform_generation_tests {
         let first_list = DrawList::new(&mut cx);
         let first_id = first_list.id();
         let first_gen = cx.next_uniform_gen();
-        let first_item = cx.draw_lists[first_id]
+        cx.draw_lists[first_id]
             .draw_items
             .push_item(1, CxDrawKind::DrawCall(test_draw_call(first_gen)));
-        #[cfg(target_arch = "wasm32")]
-        {
-        first_item.os.uniforms_recording_gen = Some(first_gen);
-        first_item.os.draw_call_uniforms_gen = Some(first_gen);
-        first_item.os.user_uniforms_gen = Some(first_gen);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = first_item;
 
         drop(first_list);
         let reused_list = DrawList::new(&mut cx);
         let reused_id = reused_list.id();
         assert_eq!(first_id.index(), reused_id.index());
         assert_ne!(first_id.generation(), reused_id.generation());
-        #[cfg(target_arch = "wasm32")]
-        {
-        let retained_item = &cx.draw_lists[reused_id].draw_items.buffer[0];
-        assert_eq!(retained_item.os.uniforms_recording_gen, None);
-        assert_eq!(retained_item.os.draw_call_uniforms_gen, None);
-        assert_eq!(retained_item.os.user_uniforms_gen, None);
-        }
 
         let recording_gen = cx.next_uniform_gen();
         let list_uniforms_gen = cx.next_uniform_gen();
@@ -3744,22 +4035,10 @@ mod uniform_generation_tests {
     }
 
     #[test]
-    #[cfg(target_arch = "wasm32")]
     fn clear_draw_items_resets_uniform_upload_generations() {
         let mut draw_list = CxDrawList::default();
-        let item = draw_list
-            .draw_items
-            .push_item(1, CxDrawKind::DrawCall(test_draw_call(1)));
-        item.os.uniforms_recording_gen = Some(2);
-        item.os.draw_call_uniforms_gen = Some(3);
-        item.os.user_uniforms_gen = Some(4);
-
+        draw_list.draw_items.push_item(1, CxDrawKind::DrawCall(test_draw_call(1)));
         draw_list.clear_draw_items(2, 5, 6);
-
-        let item = &draw_list.draw_items.buffer[0];
-        assert_eq!(item.os.uniforms_recording_gen, None);
-        assert_eq!(item.os.draw_call_uniforms_gen, None);
-        assert_eq!(item.os.user_uniforms_gen, None);
         assert_eq!(draw_list.recording_gen, 5);
         assert_eq!(draw_list.uniforms_gen, 6);
     }

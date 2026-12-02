@@ -49,6 +49,12 @@ pub(crate) static LOCAL_PROFILE_SAMPLES: Mutex<Vec<LocalProfileSample>> = Mutex:
 const LOCAL_PROFILE_SAMPLE_BUFFER_LIMIT: usize = 16_384;
 const STUDIO_SOCKET_ID: u64 = 0;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    pub(crate) static TEST_CLIPBOARD_MESSAGES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static TEST_ACTION_REPLIES: std::cell::RefCell<Option<Vec<AppToStudio>>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Cx {
     /// The host socket is read by this process's own loop (a hosted child):
@@ -124,7 +130,7 @@ pub(crate) fn consume_studio_socket_response(
                     if text.trim().is_empty() {
                         Vec::new()
                     } else if let Ok(msg) = StudioToApp::deserialize_json(text) {
-                        vec![msg]
+                        vec![msg.unbatched()]
                     } else {
                         crate::warning!(
                             "Ignoring unexpected studio websocket text: {}",
@@ -452,6 +458,18 @@ impl Cx {
     }
 
     pub fn send_studio_message(msg: AppToStudio) {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if matches!(&msg, AppToStudio::InputRefused { .. } | AppToStudio::A11yActionDone { .. } | AppToStudio::A11yTypeDone { .. }) {
+            TEST_ACTION_REPLIES.with_borrow_mut(|messages| {
+                if let Some(messages) = messages { messages.push(msg.clone()); }
+            });
+        }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        if let AppToStudio::SetClipboard(text) = &msg {
+            TEST_CLIPBOARD_MESSAGES.with_borrow_mut(|messages| {
+                if let Some(messages) = messages { messages.push(text.clone()); }
+            });
+        }
         Self::capture_local_profile_sample(&msg);
         if STUDIO_STDOUT_MODE.load(Ordering::SeqCst) {
             use std::io::Write;

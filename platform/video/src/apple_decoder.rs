@@ -12,6 +12,7 @@
 
 use {
     crate::{
+        nv12_plane_layout::PlaneLayout,
         DecodedAudioChunk, DecodedVideoFrame, VideoColor, VideoFileCodec, VideoFileError, VideoFileInfo, VideoRange,
     },
     makepad_apple_sys::*,
@@ -129,6 +130,39 @@ pub(crate) unsafe fn buffer_color(image: CVPixelBufferRef, stream: VideoColor, w
         }
     }
     color.with_range(range)
+}
+
+/// Copy both CoreVideo planes while their base addresses are locked.
+pub(super) unsafe fn pack_pixel_buffer(
+    image: CVPixelBufferRef, width: u32, height: u32, out: &mut Vec<u8>,
+) -> Result<(u32, u32), VideoFileError> {
+    let (width, height) = crate::nv12::even_size(width, height)
+        .ok_or_else(|| VideoFileError::new("decoded picture has no complete NV12 block"))?;
+    const READ_ONLY: CVPixelBufferLockFlags = 1;
+    let status = CVPixelBufferLockBaseAddress(image, READ_ONLY);
+    if status != 0 {
+        return Err(VideoFileError::with_code("CVPixelBufferLockBaseAddress", status));
+    }
+    let result = (|| {
+        let layout = PlaneLayout::read(image);
+        let (w, h) = (width as usize, height as usize);
+        layout.validate(w, h).map_err(VideoFileError::new)?;
+        if layout.uv.width < w / 2 {
+            return Err(VideoFileError::new("UV plane has too few chroma samples"));
+        }
+        let bytes = |plane: crate::nv12_plane_layout::Plane, rows: usize| {
+            let len = plane.bytes_per_row.checked_mul(rows - 1)?.checked_add(w)?;
+            if len > isize::MAX as usize { return None }
+            // The layout check established a non-null base and enough rows and row bytes.
+            Some(std::slice::from_raw_parts(plane.base, len))
+        };
+        let planes = bytes(layout.y, h).zip(bytes(layout.uv, h / 2));
+        planes.and_then(|(y, uv)| crate::nv12::tight_nv12_into(
+            y, layout.y.bytes_per_row, uv, layout.uv.bytes_per_row, width, height, out,
+        )).ok_or_else(|| VideoFileError::new("cannot pack the decoded NV12 pixel buffer"))
+    })();
+    CVPixelBufferUnlockBaseAddress(image, READ_ONLY);
+    result
 }
 
 /// AVAssetReaderStatus values.
@@ -455,12 +489,11 @@ impl MacosVideoFileDecoder {
                 width = coded_width;
                 height = coded_height;
             } else if coded_width != 0 && coded_height != 0 {
-                width = width.min(coded_width.max(width));
-                height = height.min(coded_height.max(height));
+                width = width.min(coded_width);
+                height = height.min(coded_height);
             }
-            if width == 0 || height == 0 {
-                return Err(VideoFileError::new("video track reports zero size"));
-            }
+            let (width, height) = crate::nv12::even_size(width, height)
+                .ok_or_else(|| VideoFileError::new("decoded picture has no complete NV12 block"))?;
 
             // Frame rate: minFrameDuration is an exact rational for CFR
             // content; fall back to nominalFrameRate, then 30/1.
@@ -607,52 +640,18 @@ impl MacosVideoFileDecoder {
                 return Err(VideoFileError::new("video sample has no image buffer"));
             }
 
-            // Repack the (possibly row-padded) biplanar surface into a tight
-            // display-sized NV12 buffer. CoreVideo reports display dimensions
-            // on the buffer; codec padding sits beyond bytes-per-row.
-            const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: CVPixelBufferLockFlags = 1;
-            CVPixelBufferLockBaseAddress(image, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
-
-            let buf_width = CVPixelBufferGetWidth(image);
-            let buf_height = CVPixelBufferGetHeight(image);
-            // Track the decoded surface if it disagrees with the container
-            // (mirrors the Windows media-type-changed refresh: never report
-            // more pixels than the decoder produced).
-            self.info.width = self.info.width.min(buf_width.max(1) as u32).max(1);
-            self.info.height = self.info.height.min(buf_height.max(1) as u32).max(1);
-
-            let width = self.info.width as usize;
-            let height = self.info.height as usize;
-            let uv_height = height.div_ceil(2);
-            let mut nv12 = vec![0u8; width * (height + uv_height)];
-
-            if CVPixelBufferIsPlanar(image) && CVPixelBufferGetPlaneCount(image) >= 2 {
-                let y_ptr = CVPixelBufferGetBaseAddressOfPlane(image, 0) as *const u8;
-                let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(image, 1) as *const u8;
-                let y_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
-                let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
-                let src_uv_height = CVPixelBufferGetHeightOfPlane(image, 1).min(uv_height);
-                if !y_ptr.is_null() && !uv_ptr.is_null() {
-                    for row in 0..height {
-                        let src = std::slice::from_raw_parts(y_ptr.add(row * y_stride), width);
-                        nv12[row * width..row * width + width].copy_from_slice(src);
-                    }
-                    for row in 0..src_uv_height {
-                        let src = std::slice::from_raw_parts(uv_ptr.add(row * uv_stride), width);
-                        let dst = (height + row) * width;
-                        nv12[dst..dst + width].copy_from_slice(src);
-                    }
-                }
-            }
-
-            CVPixelBufferUnlockBaseAddress(image, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
-            let color = buffer_color(image, self.info.color, self.info.width, self.info.height);
+            let width = self.info.width.min(CVPixelBufferGetWidth(image) as u32);
+            let height = self.info.height.min(CVPixelBufferGetHeight(image) as u32);
+            let mut nv12 = Vec::new();
+            let packed = pack_pixel_buffer(image, width, height, &mut nv12);
+            let color = buffer_color(image, self.info.color, width, height);
             CFRelease(sample as *const c_void);
-
+            let (width, height) = packed?;
+            (self.info.width, self.info.height) = (width, height);
             Ok(Some(DecodedVideoFrame {
                 pts_100ns,
-                width: self.info.width,
-                height: self.info.height,
+                width,
+                height,
                 nv12,
                 color,
             }))

@@ -1,23 +1,28 @@
 //! `help`, events (`panics`, `events`, `watch`), `locals`, `timeline frames|frame`, `hitch`.
 
 use super::frames::{Frames, Kind};
-use super::{arr, f, ms, s, short_fn, sig, spark, Answer, Table};
+use super::{arr, f, ms, s, short_fn, sig, spark, tally_text, Answer, Table};
 use makepad_strict_json::Value;
 
 /// Which question goes to which command (the start of `help`).
 const START: &str = "\
 Ask by question (ids printed in answers are accepted by later commands: T<n> thread, S<n> fn slot,
-H<n> heap site, P<n> panic, K<n> breakpoint, G<n> probe group, F<n> frame, V<n> Splash VM):
+H<n> heap site, P<n> panic, K<n> breakpoint, G<n> probe group, F<n> frame):
 - slow / CPU: `why-slow`, then `prof [threads=T1] [s=5]`
 - stuck / hang / deadlock: `why-hung`, `waits`, `stacks thread=T3`
 - crash: `panics`, `locals panic=P1`, `resume P1 panic|retry|restart`
 - memory: `memory`, then `heap top [by=live|alloc]` (after `heap start`), `heap path H7`, `mem timeline`
 - JIT code: `versions <fn|S<n>>`, `tier <fn> o1|o3|auto`, `count <fn>`
 - frames / hitches: `timeline start`, `timeline frames`, `frame F12`, `events on=hitch`
-- threads: `threads`, `stacks`; Splash VMs: `vms`; GPU memory: `gpu top`
-Every command: `as=json` gives the JSON lines (for programs).";
+- threads: `threads`, `stacks`";
 
 pub fn help(a: &mut Answer) {
+    if a.req.pos.first().map(String::as_str) == Some("schema") {
+        if let Some(def) = a.take1("input_schema") {
+            a.line(&def.to_json());
+        }
+        return;
+    }
     let rows = a.take("cmd");
     let one = a.req.pos.first().is_some();
     if one {
@@ -26,9 +31,15 @@ pub fn help(a: &mut Answer) {
         }
         return;
     }
-    a.head = format!("makepad inspect: {} commands; `help <cmd>` gives one's arguments and answer.", rows.len());
+    a.head = format!("relax inspect: {} commands; `help <cmd>` gives one's arguments and answer.", rows.len());
     a.line(START);
     let names: Vec<&str> = rows.iter().map(|r| s(r, "cmd")).collect();
+    // what the host adds (a Makepad app's Splash VMs and GPU ledger), when it serves them
+    let host: Vec<&str> = [("vms", "Splash VMs (V<n>): `vms`"), ("gpu top", "GPU memory: `gpu top`")].iter().filter(|(c, _)| names.contains(c)).map(|(_, l)| *l).collect();
+    if !host.is_empty() {
+        a.line(&format!("- {}", host.join("; ")));
+    }
+    a.line("Every command: `as=json` gives the JSON lines (for programs).");
     a.line(&format!("all commands: {}", names.join(", ")));
 }
 
@@ -119,7 +130,7 @@ fn hitch_table(a: &mut Answer, hs: &[&Value]) -> String {
         }
     }
     h.push('.');
-    let mut t = Table::new(&["hitch", "at s", "frame ms", "compile ms", "compiles", "top 3 by time (ms)", "critical path ms"]);
+    let mut t = Table::new(&["hitch", "at s", "thread", "frame ms", "compile ms", "compiles", "top 3 by time (ms)", "critical path ms"]);
     for x in &v {
         let by: Vec<String> = arr(x, "time_by").iter().take(3).map(|b| format!("{} {}", s(b, "on"), sig(f(b, "ms")))).collect();
         let cp: f64 = arr(x, "critical_path").iter().map(|p| f(p, "ms")).sum::<f64>() + f(x, "critical_path_other_ms");
@@ -127,6 +138,7 @@ fn hitch_table(a: &mut Answer, hs: &[&Value]) -> String {
         t.row(vec![
             format!("{}", f(x, "hitch")),
             sig(f(x, "at_ms") / 1000.0),
+            s(x, "thread").to_string(),
             sig(f(x, "frame_ms")),
             c.map_or(String::new(), |c| sig(f(c, "ms"))),
             c.map_or(String::new(), |c| sig(f(c, "n"))),
@@ -274,39 +286,64 @@ pub fn locals(a: &mut Answer) {
 
 pub fn frames(a: &mut Answer) {
     let Some(sum) = a.take1("frame_ms") else { return };
+    let beats = a.take1("event_only_beats").and_then(|l| l.get("event_only_beats").cloned());
     let rows = a.take("critical_path_ms");
     let st = sum.get("frame_ms").cloned().unwrap_or(Value::Null);
     let series: Vec<f64> = arr(&sum, "series_ms").iter().filter_map(|x| super::num(Some(x))).collect();
     let n = f(&st, "n");
     let slow = rows.first();
     let over = series.iter().filter(|x| **x > 50.0).count();
-    a.head = format!(
-        "{} frames: median {}, p95 {}, max {}{}; {} over 50 ms.",
-        n,
-        ms(f(&st, "median")),
-        ms(f(&st, "p95")),
-        ms(f(&st, "max")),
-        slow.map(|r| format!(" ({})", s(r, "frame"))).unwrap_or_default(),
-        over
-    );
+    // wakes of the UI thread that drew nothing: no frame of their own, said apart
+    let quiet = beats.as_ref().map(|b| (f(b, "n") as u64, tally_text(arr(b, "woken_by"))));
+    a.head = if n == 0.0 {
+        match &quiet {
+            Some((k, woke)) => format!("No frame drew: {} wakes of the UI thread drew nothing (woken by {}).", k, woke),
+            None => "No frame drew and the UI thread did not wake.".to_string(),
+        }
+    } else {
+        format!(
+            "{} frames drew: median {}, p95 {}, max {}{}; {} over 50 ms{}.",
+            n,
+            ms(f(&st, "median")),
+            ms(f(&st, "p95")),
+            ms(f(&st, "max")),
+            slow.map(|r| format!(" ({})", s(r, "frame"))).unwrap_or_default(),
+            over,
+            quiet.as_ref().map(|(k, _)| format!("; {} wakes drew nothing", k)).unwrap_or_default()
+        )
+    };
+    if let Some(b) = &beats {
+        a.line(&format!(
+            "wakes that drew nothing (not frames): {} ({}/s), woken by {}; they ran {}; UI busy median {}, max {}",
+            f(b, "n") as u64,
+            sig(f(b, "per_s")),
+            tally_text(arr(b, "woken_by")),
+            tally_text(arr(b, "phases")),
+            ms(f(b.get("ui_busy_ms").unwrap_or(&Value::Null), "median")),
+            ms(f(b.get("ui_busy_ms").unwrap_or(&Value::Null), "max"))
+        ));
+        a.more("trace topics=frame_sources (the source lines that set the timers and asked for frames)");
+    }
     if !series.is_empty() {
         let lo = series.iter().cloned().fold(f64::MAX, f64::min);
         let hi = series.iter().cloned().fold(f64::MIN, f64::max);
         a.line(&format!("frame ms over time ({}..{} ms, {} frames, oldest left): {}", sig(lo), sig(hi), series.len(), spark(&series, 80)));
     }
-    let mut t = Table::new(&["frame", "ms", "UI busy ms", "UI wait ms", "work ms (all threads)", "critical path busy ms", "parallelism", "GPU ms"]);
-    for r in rows.iter().take(8) {
-        t.row(vec![s(r, "frame").into(), sig(f(r, "ms")), sig(f(r, "ui_busy_ms")), sig(f(r, "ui_wait_ms")), sig(f(r, "work_ms")), sig(f(r, "critical_path_ms")), sig(f(r, "achieved_parallelism")), sig(f(r, "gpu_ms"))]);
+    if !rows.is_empty() {
+        let mut t = Table::new(&["frame", "ms", "UI busy ms", "UI wait ms", "work ms (all threads)", "critical path busy ms", "parallelism", "GPU ms"]);
+        for r in rows.iter().take(8) {
+            t.row(vec![s(r, "frame").into(), sig(f(r, "ms")), sig(f(r, "ui_busy_ms")), sig(f(r, "ui_wait_ms")), sig(f(r, "work_ms")), sig(f(r, "critical_path_ms")), sig(f(r, "achieved_parallelism")), sig(f(r, "gpu_ms"))]);
+        }
+        a.line("slowest frames:");
+        a.line(&t.md());
     }
-    a.line("slowest frames:");
-    a.line(&t.md());
     if rows.len() > 8 {
         a.line(&format!("+{} more slow frames not shown (the next is {} ms)", rows.len() - 8, sig(f(&rows[8], "ms"))));
     }
     if let Some(r) = slow {
         a.more(format!("frame {}", s(r, "frame")));
     }
-    a.more("timeline save (.mkpf: Scope, `file=<x.mkpf> pf ..`)");
+    a.more("timeline save (.mkpf: `file=<x.mkpf> pf ..`)");
 }
 
 pub fn frame(a: &mut Answer) {

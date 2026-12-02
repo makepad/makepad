@@ -17,10 +17,68 @@ use crate::{
     makepad_live_id::*,
     makepad_math::*,
     thread::SignalToUI,
-    window::{CxWindowPool, WindowId},
+    window::WindowId,
 };
 use makepad_hal::{buffers::{read_domains, read_drag_items, read_items, read_strs}, domain_state, input, window_state, HalEvent, Id};
-use std::{cell::Cell, cell::RefCell, rc::Rc, sync::{Arc, Mutex}};
+use std::{cell::Cell, rc::Rc, sync::{Arc, Mutex}};
+
+/// Why every pass paints again ([`Cx::hal_repaint_all`]).
+#[derive(Clone, Copy)]
+pub(crate) enum RepaintAll {
+    SurfaceBack,
+    ChildWindow,
+    FrameDropped,
+    PipelineReady,
+    PipelineFailed,
+    BufferEvicted,
+    DeviceReset,
+    DisplaysChanged,
+}
+
+impl RepaintAll {
+    const ALL: [(RepaintAll, &'static str); 8] = [
+        (RepaintAll::SurfaceBack, "surface back"),
+        (RepaintAll::ChildWindow, "child window"),
+        (RepaintAll::FrameDropped, "hosted frame dropped"),
+        (RepaintAll::PipelineReady, "pipeline ready"),
+        (RepaintAll::PipelineFailed, "pipeline failed"),
+        (RepaintAll::BufferEvicted, "buffer evicted"),
+        (RepaintAll::DeviceReset, "device reset"),
+        (RepaintAll::DisplaysChanged, "displays changed"),
+    ];
+}
+
+/// The causes of every pass painting again, counted over a second. Each costs a frame of the
+/// whole app's GPU work, and a pass painted again every frame never shows a paint complete
+/// (`DrawPass::painted_whole_since`): ten or more in a second is logged with its causes, at
+/// most every ten seconds.
+#[derive(Default)]
+pub(crate) struct RepaintAllLog {
+    since: f64,
+    counts: [u32; RepaintAll::ALL.len()],
+    logged: f64,
+}
+
+impl RepaintAllLog {
+    fn count(&mut self, why: RepaintAll, now: f64) -> Option<String> {
+        let elapsed = now - self.since;
+        let mut line = None;
+        if elapsed >= 1.0 {
+            let total: u32 = self.counts.iter().sum();
+            // a window the calls left long ago says nothing about now
+            if elapsed < 2.0 && total >= 10 && now - self.logged >= 10.0 {
+                self.logged = now;
+                let causes: Vec<String> = RepaintAll::ALL.iter().zip(self.counts)
+                    .filter(|(_, n)| *n > 0).map(|((_, name), n)| format!("{name} {n}")).collect();
+                line = Some(format!("hal: every pass painted again {total} times in {elapsed:.1} s: {}", causes.join(", ")));
+            }
+            self.counts = [0; RepaintAll::ALL.len()];
+            self.since = now;
+        }
+        self.counts[why as usize] += 1;
+        line
+    }
+}
 
 pub(crate) fn window_id(id: Id) -> WindowId {
     WindowId(id.index as usize, id.gen as u64)
@@ -89,19 +147,37 @@ fn touch_state(phase: u32) -> TouchState {
 }
 
 impl Cx {
+    pub(crate) fn hal_cancel_internal_drag(&mut self) {
+        let hal_drag = self.hal.internal_drag_items.take().is_some();
+        let internal_drag = self.drag_drop.cancel_internal_drag();
+        if hal_drag || internal_drag {
+            self.call_event_handler(&Event::DragEnd);
+            self.drag_drop.cycle_drag();
+        }
+    }
+
     /// Feeds one HAL event to Cx. Returns false when the app is done (the last window closed).
     pub(crate) fn hal_intake(&mut self, time_ns: u64, event: HalEvent<'_>) -> bool {
         let time = self.hal.secs(time_ns);
         #[cfg(not(target_arch = "wasm32"))]
-        let _origin = matches!(event, HalEvent::MouseDown { mods, .. } | HalEvent::MouseMove { mods, .. } | HalEvent::MouseUp { mods, .. } if mods & input::MOD_INJECTED != 0)
-            .then(|| crate::remote::remote_input_scope(self));
+        let _origin = match event {
+            HalEvent::MouseDown { window, mods, .. } | HalEvent::MouseMove { window, mods, .. }
+            | HalEvent::MouseUp { window, mods, .. } | HalEvent::MouseCancel { window, mods, .. }
+            | HalEvent::Scroll { window, mods, .. } | HalEvent::KeyDown { window, mods, .. }
+            | HalEvent::KeyUp { window, mods, .. } | HalEvent::Text { window, flags: mods, .. }
+            | HalEvent::Pinch { window, flags: mods, .. } | HalEvent::A11yAction { window, flags: mods, .. }
+                if mods & input::MOD_INJECTED != 0 => Some(crate::remote::remote_input_scope_for(self, "", Some(window))),
+            _ => None,
+        };
         if matches!(
             event,
             HalEvent::MouseDown { .. } | HalEvent::MouseMove { .. } | HalEvent::MouseUp { .. } | HalEvent::Scroll { .. } | HalEvent::Pinch { .. } | HalEvent::Touch { .. } | HalEvent::KeyDown { .. } | HalEvent::KeyUp { .. } | HalEvent::Text { .. } | HalEvent::Ime { .. }
-        ) && self.hal.input_ns == 0
-        {
+        ) {
+            self.hal.frame_trace.work_from(time_ns as f64 * 1e-9);
             // the oldest input a frame consumes is its cause (FrameMeta::input_ns)
-            self.hal.input_ns = time_ns;
+            if self.hal.input_ns == 0 {
+                self.hal.input_ns = time_ns;
+            }
         }
         if makepad_hal::profile::on() {
             use makepad_hal::profile::{input, Input};
@@ -110,6 +186,17 @@ impl Cx {
                 HalEvent::MouseDown { .. } => input(Input::ButtonDown),
                 HalEvent::MouseUp { .. } => input(Input::ButtonUp),
                 HalEvent::Scroll { .. } => input(Input::Scroll),
+                _ => {}
+            }
+        }
+        // A pending IME hide needs to know when there's no draw coming to wait for.
+        #[cfg(target_os = "android")]
+        if let HalEvent::Lifecycle { kind } = event {
+            match kind {
+                makepad_hal::lifecycle::PAUSE => self.hal.activity_paused = true,
+                makepad_hal::lifecycle::RESUME => self.hal.activity_paused = false,
+                makepad_hal::lifecycle::SURFACE_LOST => self.hal.no_surface = true,
+                makepad_hal::lifecycle::SURFACE_AVAILABLE => self.hal.no_surface = false,
                 _ => {}
             }
         }
@@ -131,7 +218,7 @@ impl Cx {
                 }
                 self.activate_window_on_pointer_down(window_id);
                 let mut abs = dvec2(x, y);
-                self.dpi_override_scale(&mut abs, window_id);
+                if mods & input::MOD_LAYOUT_POINTS == 0 { self.dpi_override_scale(&mut abs, window_id); }
                 self.fingers.process_tap_count(abs, time);
                 let button = MouseButton::from_bits_retain(button);
                 self.fingers.mouse_down(button, window_id);
@@ -151,7 +238,7 @@ impl Cx {
                     return true;
                 }
                 let mut abs = dvec2(x, y);
-                self.dpi_override_scale(&mut abs, window_id);
+                if mods & input::MOD_LAYOUT_POINTS == 0 { self.dpi_override_scale(&mut abs, window_id); }
                 let modifiers = key_modifiers(mods);
                 self.call_event_handler(&Event::MouseMove(MouseMoveEvent {
                     abs,
@@ -164,6 +251,7 @@ impl Cx {
                 // the in-window drag protocol: a drag the app started follows the pointer
                 if let Some(items) = self.hal.internal_drag_items.as_ref() {
                     self.call_event_handler(&Event::Drag(DragEvent {
+                        window_id,
                         modifiers,
                         handled: Arc::new(Mutex::new(false)),
                         abs,
@@ -177,6 +265,9 @@ impl Cx {
             }
             HalEvent::MouseCancel { window, x, y, button, mods } => {
                 let window_id = window_id(window);
+                if MouseButton::from_bits_retain(button).is_primary() {
+                    self.hal_cancel_internal_drag();
+                }
                 if self.windows.is_valid(window_id) {
                     self.dispatch_hosted_mouse_cancel(&makepad_studio_protocol::RemoteMouseUp {
                         time, x, y, button_raw_bits: button,
@@ -191,7 +282,7 @@ impl Cx {
                     return true;
                 }
                 let mut abs = dvec2(x, y);
-                self.dpi_override_scale(&mut abs, window_id);
+                if mods & input::MOD_LAYOUT_POINTS == 0 { self.dpi_override_scale(&mut abs, window_id); }
                 let button = MouseButton::from_bits_retain(button);
                 let modifiers = key_modifiers(mods);
                 self.call_event_handler(&Event::MouseUp(MouseUpEvent { abs, button, window_id, modifiers, time }));
@@ -200,7 +291,13 @@ impl Cx {
                 self.update_pointer_capture_pacing();
                 if button == MouseButton::PRIMARY {
                     if let Some(items) = self.hal.internal_drag_items.take() {
-                        self.call_event_handler(&Event::Drop(DropEvent { modifiers, handled: Arc::new(Mutex::new(false)), abs, items }));
+                        self.call_event_handler(&Event::Drop(DropEvent {
+                            window_id,
+                            modifiers,
+                            handled: Arc::new(Mutex::new(false)),
+                            abs,
+                            items,
+                        }));
                         self.drag_drop.cycle_drag();
                         self.call_event_handler(&Event::DragEnd);
                         self.drag_drop.cycle_drag();
@@ -243,7 +340,7 @@ impl Cx {
                     phase: scroll_phase(phase),
                 }));
             }
-            HalEvent::Pinch { window, x, y, scale, phase } => {
+            HalEvent::Pinch { window, x, y, scale, phase, .. } => {
                 let window_id = window_id(window);
                 if !self.window_accepts_input(window_id) {
                     return true;
@@ -373,13 +470,13 @@ impl Cx {
                 self.keyboard.process_key_up(e.clone());
                 self.call_event_handler(&Event::KeyUp(e));
             }
-            HalEvent::Text { window: _, kind, text } => {
+            HalEvent::Text { kind, text, .. } => {
                 let input = String::from_utf8_lossy(text).into_owned();
                 let was_paste = kind == input::text::PASTE;
                 self.call_event_handler(&Event::TextInput(TextInputEvent { input, replace_last: false, was_paste, ..Default::default() }));
             }
             HalEvent::PayloadSize { bytes } => {
-                self.hal.event_arena_min = self.hal.event_arena_min.max(bytes as usize);
+                self.hal.event_arena.ask(bytes as usize);
             }
             #[cfg(target_os = "linux")]
             HalEvent::DirectDisplays { window, generation, inventory } => self.hal_display_inventory(window, generation, inventory),
@@ -404,6 +501,8 @@ impl Cx {
                     Some(data) if supported => ClipboardContent {
                         supported: true,
                         text: (!data.text.is_empty()).then_some(data.text),
+                        html: (!data.html.is_empty()).then_some(data.html),
+                        markdown: (!data.markdown.is_empty()).then_some(data.markdown),
                         image: (!data.png.is_empty()).then_some(ClipboardImage::Png(Arc::new(data.png))),
                         files: data.files.into_iter().map(|(url, path)| ClipboardFile { url, path }).collect(),
                     },
@@ -427,6 +526,9 @@ impl Cx {
                 self.call_event_handler(&Event::ImeAction(ImeActionEvent { action }));
             }
             HalEvent::ImeResize { window, height, open } => {
+                // Every closed report lets the next show go out, even one the checks below ignore.
+                #[cfg(target_os = "android")]
+                if !open { self.hal.ime_shown = None; }
                 let window_id = window_id(window);
                 if !self.windows.is_valid(window_id) {
                     return true;
@@ -525,6 +627,10 @@ impl Cx {
                 if !self.windows.is_valid(window_id) {
                     return true;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.windows[window_id].key = focused;
+                }
                 if focused {
                     self.hal.focused = Some(window_id);
                     // repaint all window passes: a window can come back without its frame
@@ -535,15 +641,20 @@ impl Cx {
                     }
                     self.call_event_handler(&Event::WindowGotFocus(window_id));
                 } else {
+                    self.hal_cancel_internal_drag();
                     self.call_event_handler(&Event::WindowLostFocus(window_id));
                 }
             }
             HalEvent::Geom { window, x, y, w, h, dpi, state } => self.hal_window_geom(window_id(window), dvec2(x, y), dvec2(w, h), dpi as f64, state),
             HalEvent::Display { window, dpi, refresh: _ } => {
+                #[cfg(target_os = "android")]
+                self.hal_update_android_os_type();
                 let window_id = window_id(window);
                 if self.windows.is_valid(window_id) {
                     let geom = self.windows[window_id].window_geom.clone();
-                    let state = if geom.is_fullscreen { window_state::FULLSCREEN } else { window_state::RESTORE };
+                    // the state the backend last reported: maximized first, since a hosted window's
+                    // `is_fullscreen` can come from its host while the backend has it maximized
+                    let state = if geom.is_maximized { window_state::MAXIMIZE } else if geom.is_fullscreen { window_state::FULLSCREEN } else { window_state::RESTORE };
                     // the layout geometry back to what the OS reported (`native_window_geom_to_layout` inverse)
                     let scale = geom.dpi_factor / self.windows[window_id].native_dpi_factor();
                     self.hal_window_geom(window_id, geom.position, geom.inner_size * scale, dpi as f64, state);
@@ -595,6 +706,7 @@ impl Cx {
                 let user_closed = crate::remote::take_window_close_requested(window_id.id()) || self.windows[window_id].is_created;
                 let title = self.windows[window_id].create_title.clone();
                 self.a11y.close_window(window_id);
+                self.hal_cancel_internal_drag();
                 self.call_event_handler(&Event::WindowClosed(WindowClosedEvent { window_id }));
                 self.windows[window_id].is_created = false;
                 if user_closed {
@@ -602,7 +714,7 @@ impl Cx {
                 }
                 self.hal.windows.remove(&window_id.0);
                 if self.hal_hosted_extra_window(window_id) {
-                    Self::send_hosted_window(crate::ime::HostedWindow::new(window_id.id(), crate::ime::hosted_window_op::CLOSED));
+                    Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::new(window_id.id(), makepad_hal::window_controls::hosted_window_op::CLOSED));
                 }
                 if let Some(hosted) = self.hal.hosted.as_mut() {
                     hosted.window_closed(window_id);
@@ -616,6 +728,8 @@ impl Cx {
                     if user_closed {
                         crate::remote::note_user_closed_last_window();
                     }
+                    // why it closed is the backend's line before this one (makepad-hal: ...)
+                    crate::log!("hal: the last window closed ({title:?})");
                     self.call_event_handler(&Event::Shutdown);
                     return false;
                 }
@@ -625,8 +739,14 @@ impl Cx {
             }
             HalEvent::DragQuery { window, x, y } => {
                 if let Some(answer) = self.hal_drag_query(window, x, y) {
-                    self.hal.frames.w.drag_reply(window, input::reply::QUERY, answer);
+                    // what a double click there does: the window's own declaration (a host WM reads it)
+                    let fullscreen = self.windows[window_id(window)].double_click_fullscreen;
+                    self.hal.frames.w.drag_reply(window, input::reply::QUERY, answer, fullscreen);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            HalEvent::AppMessage { message, .. } if message == makepad_hal::wm_socket::HOST_ATTACHED.as_bytes() => {
+                self.call_event_handler(&Event::HostAttached);
             }
             HalEvent::AppMessage { window, message } => {
                 self.dispatch_studio_msg(makepad_studio_protocol::StudioToApp::Custom(String::from_utf8_lossy(message).into_owned()),
@@ -649,6 +769,7 @@ impl Cx {
                 self.dpi_override_scale(&mut abs, window_id);
                 let response = Arc::new(Mutex::new(DragResponse::None));
                 self.call_event_handler(&Event::Drag(DragEvent {
+                    window_id,
                     modifiers: Default::default(),
                     handled: Arc::new(Mutex::new(false)),
                     abs,
@@ -662,7 +783,7 @@ impl Cx {
                     DragResponse::Link => input::drag_response::LINK,
                     DragResponse::Move => input::drag_response::MOVE,
                 };
-                self.hal.frames.w.drag_reply(window, input::reply::OVER, answer);
+                self.hal.frames.w.drag_reply(window, input::reply::OVER, answer, false);
             }
             HalEvent::DragDrop { window, x, y, dropped, count, items } => {
                 let window_id = window_id(window);
@@ -673,6 +794,7 @@ impl Cx {
                     let mut abs = dvec2(x, y);
                     self.dpi_override_scale(&mut abs, window_id);
                     self.call_event_handler(&Event::Drop(DropEvent {
+                        window_id,
                         modifiers: Default::default(),
                         handled: Arc::new(Mutex::new(false)),
                         abs,
@@ -684,7 +806,7 @@ impl Cx {
                     self.call_event_handler(&Event::MouseUp(MouseUpEvent {
                         abs: dvec2(-100000.0, -100000.0),
                         button: MouseButton::PRIMARY,
-                        window_id: CxWindowPool::id_zero(),
+                        window_id,
                         modifiers: Default::default(),
                         time,
                     }));
@@ -703,16 +825,22 @@ impl Cx {
                 let screen = Rect { pos: dvec2(screen[0] as f64, screen[1] as f64), size: dvec2(screen[2] as f64, screen[3] as f64) };
                 self.call_event_handler(&Event::TrayClick(crate::tray::TrayClickEvent { tray: LiveId(tray), anchor, screen }))
             }
+            HalEvent::NotifyClick { id } => self.call_event_handler(&Event::NotificationClick(crate::notification::NotificationClickEvent { id: LiveId(id) })),
 
             // ---- app
             // (every backend paints its windows once after the app started)
             HalEvent::Startup {} => {
+                #[cfg(target_os = "android")]
+                self.hal_update_android_os_type();
                 if self.hal.hosted.is_some() {
                     Self::send_studio_message(crate::studio::AppToStudio::BeforeStartup);
                     self.set_physical_keyboard_state(true);
                 }
                 self.call_event_handler(&Event::Startup);
                 self.redraw_all();
+                if crate::app_open::shown_for_person() {
+                    self.open_for_shown_launch();
+                }
                 if self.hal.hosted.is_some() {
                     use crate::studio::AppToStudio;
                     Self::send_studio_message(AppToStudio::AfterStartup);
@@ -722,8 +850,17 @@ impl Cx {
                 }
             }
             HalEvent::Lifecycle { kind } => match kind {
-                makepad_hal::lifecycle::FOREGROUND => self.call_event_handler(&Event::Foreground),
-                makepad_hal::lifecycle::BACKGROUND => self.call_event_handler(&Event::Background),
+                makepad_hal::lifecycle::FOREGROUND => {
+                    self.hal.in_background = false;
+                    if !self.hal.font_events.is_empty() {
+                        self.redraw_all();
+                    }
+                    self.call_event_handler(&Event::Foreground);
+                }
+                makepad_hal::lifecycle::BACKGROUND => {
+                    self.hal.in_background = true;
+                    self.call_event_handler(&Event::Background);
+                }
                 makepad_hal::lifecycle::PAUSE => self.call_event_handler(&Event::Pause),
                 makepad_hal::lifecycle::RESUME => {
                     // Java may cover the surface across a pause, and only a present lifts that.
@@ -733,11 +870,20 @@ impl Cx {
                 }
                 // the window's focus has its own event; the surface is the backend's (it rebuilds
                 // the swapchain and reports the geometry), Cx only paints into the new one
-                makepad_hal::lifecycle::FOCUS_GAINED | makepad_hal::lifecycle::FOCUS_LOST | makepad_hal::lifecycle::SURFACE_LOST => {}
-                makepad_hal::lifecycle::SURFACE_AVAILABLE => self.hal_repaint_all(),
+                makepad_hal::lifecycle::FOCUS_GAINED | makepad_hal::lifecycle::FOCUS_LOST => {}
+                makepad_hal::lifecycle::SURFACE_LOST => {
+                    self.hal.surface_lost = true;
+                    self.remote_activity.clear_held();
+                    self.hal_cancel_internal_drag();
+                }
+                makepad_hal::lifecycle::SURFACE_AVAILABLE => {
+                    self.hal.surface_lost = false;
+                    self.hal_repaint_all(RepaintAll::SurfaceBack);
+                }
                 _ => {
                     self.request_quit(QuitReason::App);
                     if !self.hal_handle_platform_ops() {
+                        crate::log!("hal: the app quit: the window system asked it to (lifecycle {kind})");
                         self.call_event_handler(&Event::Shutdown);
                         return false;
                     }
@@ -775,7 +921,7 @@ impl Cx {
                     dpi: dpi as f64,
                     title: String::from_utf8_lossy(title).into_owned(),
                 }));
-                self.hal_repaint_all();
+                self.hal_repaint_all(RepaintAll::ChildWindow);
             }
             HalEvent::ChildChrome { window, child, own } => {
                 self.call_event_handler(&Event::ChildWindowAction(ChildWindowActionEvent {
@@ -813,7 +959,7 @@ impl Cx {
             }
             HalEvent::ChildWindowClosed { window, child } => {
                 self.call_event_handler(&Event::ChildWindowClosed(ChildWindowClosedEvent { child, window: crate::os::hal::lent_id(window) }));
-                self.hal_repaint_all();
+                self.hal_repaint_all(RepaintAll::ChildWindow);
             }
             HalEvent::DomainState { domain, state, phase, pct, req, text } => {
                 let strs = read_strs(text, 2);
@@ -840,7 +986,7 @@ impl Cx {
             // ---- GPU
             HalEvent::GpuBudget { epoch, device_bytes, used_bytes } => {
                 if self.gpu_admission.update(epoch, device_bytes, used_bytes) {
-                    self.hal_repaint_all();
+                    crate::thread::SignalToUI::set_ui_signal();
                 }
             }
             HalEvent::XrFrame { window: _, display_ns, frame } => {
@@ -849,12 +995,39 @@ impl Cx {
             HalEvent::XrDepth { window: _, display_ns, depth } => {
                 self.hal_xr_depth(display_ns, depth);
             }
-            HalEvent::FrameReady { window, next_ns: _ } => {
+            HalEvent::XrSpace { window: _, generation } => {
+                self.hal_xr_space(generation);
+            }
+            HalEvent::XrDisplay { window: _, views, kind } => {
+                self.hal_xr_display(views, kind);
+            }
+            HalEvent::ArFrame { seq, time_ns, tracking, camera, intrinsics, image, picture, depth, depth_confidence } => {
+                let frame = makepad_hal::ArFrameInfo { seq, time_ns, tracking, camera, intrinsics, image, picture, depth, depth_confidence };
+                self.call_event_handler(&Event::ArFrame(frame.into()));
+            }
+            HalEvent::ArState { state, code } => {
+                if let Some(event) = crate::ArStateEvent::from_hal(state, code) {
+                    self.call_event_handler(&Event::ArState(event));
+                }
+            }
+            HalEvent::FrameReady { window, next_ns } => {
                 let window_id = window_id(window);
                 if self.windows.is_valid(window_id) {
                     self.hal.beat = true;
-                    if self.hal.xr.as_ref().is_some_and(|xr| xr.window == window_id) {
+                    self.hal.ready_flip = Some(next_ns);
+                    if let Some(xr) = self.hal.xr.as_ref().filter(|xr| xr.window == window_id) {
                         self.hal.xr_beat = true;
+                        // the headset's frame comes right before this and is stamped on the same clock
+                        self.hal.frame_interval = next_ns.saturating_sub(xr.display_ns) as f64 / 1e9;
+                    } else {
+                        let flags = self.hal_info_flags();
+                        if flags & makepad_hal::info_flags::DISPLAY_CLOCK != 0 {
+                            self.hal.frame_tick = Some(time);
+                        }
+                        if next_ns > time_ns && flags & makepad_hal::info_flags::DIRECT_DISPLAY == 0 {
+                            // a direct display's `next_ns` is only its next vblank, so there we stay at 0 and wait for the due
+                            self.hal.frame_interval = (next_ns - time_ns) as f64 / 1e9;
+                        }
                     }
                     if let Some(w) = self.hal.windows.get_mut(&window_id.0) {
                         w.paced = true;
@@ -878,70 +1051,102 @@ impl Cx {
                 partial.push_back(frame);
                 // a paint the backend left draws out of was not whole after all
                 for id in self.passes.id_iter().collect::<Vec<_>>() {
-                    let pass = &mut self.passes[id];
-                    if pass.painted_frame == frame {
-                        pass.painted_serial = pass.painted_before;
-                        pass.incomplete = true;
-                    }
+                    self.passes[id].frame_left_out(frame);
                 }
             }
-            HalEvent::FrameDone { window, frame, gpu_ns, present_ns: _, gpu_start, gpu_end } => {
+            HalEvent::DispatchTime { name, gpu_ns } => {
+                if let Ok(name) = std::str::from_utf8(name) { crate::gpu_frame_timer::record_dispatch(name, gpu_ns); }
+            }
+            HalEvent::FrameDone { window, frame, gpu_ns, present_ns, gpu_start, gpu_end } => {
                 self.pass_load.done(frame, gpu_ns);
+                self.hal.frames.gpu_times.done(frame, gpu_ns);
                 if let Some((group, name, closes)) = self.hal.frames.timings.remove(&frame) {
                     if gpu_ns > 0 {
                         crate::gpu_frame_timer::record_pass(group, &name, gpu_start, gpu_end);
                     }
                     if closes { crate::gpu_frame_timer::finish_frame(group); }
                 }
-                let window_frame = self.hal.frames.frame_done(window, frame);
+                let presented = self.hal.frames.frame_done(window, frame);
+                let window_frame = presented.is_some();
+                if window_frame && gpu_ns > 0 {
+                    let recent = &mut self.hal.window_gpu_ns;
+                    recent[self.hal.window_gpu_next % recent.len()] = gpu_ns;
+                    self.hal.window_gpu_next += 1;
+                    // PerfMonitor "gpu" channel: a presented window frame's GPU time
+                    // (a no-op unless the monitor is enabled)
+                    crate::perf_monitor::perf_gpu_frame_completed(gpu_ns as f64 * 1e-9);
+                }
                 self.hal_a11y_presented();
                 // a draw item's backing is reusable once the frame that last read it is done
                 self.textures.1.serials.complete(frame);
-                let pool = self.task_pool();
-                // a freed draw item's retained buffer goes with it
-                let frames = &mut self.hal.frames;
-                self.draw_lists.retire_free_items_with_ids(&pool, frame, |list, item, _| frames.inst_destroy((list.index(), item)));
+                self.fb_retire_free_items(frame);
                 self.poll_texture_lifetimes();
                 self.hal.frames_done += 1;
                 match self.hal.hosted.as_mut().map(|h| h.completed(window, frame)) {
                     Some(crate::os::hal::HostedDone::Publish(draw)) => {
-                        if window_frame { crate::frame_trace::note_presented(); }
+                        use std::sync::atomic::{AtomicBool, Ordering};
+                        static APP_DRAWN: AtomicBool = AtomicBool::new(false);
+                        if window_frame { self.hal_window_presented(present_ns, frame); }
                         #[cfg(target_os = "linux")]
                         self.hal.frames.w.hosted_presented(window, frame);
-                        Self::send_studio_message(crate::studio::AppToStudio::DrawCompleteAndFlip(draw))
+                        Self::send_studio_message(crate::studio::AppToStudio::DrawCompleteAndFlip(draw));
+                        if !APP_DRAWN.swap(true, Ordering::Relaxed) {
+                            Self::send_studio_message(crate::studio::AppToStudio::Custom(makepad_hal::window_controls::HostedAppFrame.to_json()));
+                        }
                     }
                     // a hosted frame the GPU dropped: nothing to publish, paint it again
                     #[cfg(target_os = "linux")]
-                    Some(crate::os::hal::HostedDone::Dropped) => self.hal_repaint_all(),
+                    Some(crate::os::hal::HostedDone::Dropped) => self.hal_repaint_all(RepaintAll::FrameDropped),
                     // the HAL presented the window's frame itself (other targets' frames are passes)
-                    Some(crate::os::hal::HostedDone::Unknown) | None => if window_frame { crate::frame_trace::note_presented() },
+                    Some(crate::os::hal::HostedDone::Unknown) | None => if window_frame { self.hal_window_presented(present_ns, frame) },
                 }
                 // (the first frame the HAL finished is the first one on the glass; once per app)
                 crate::startup_trace_first_present();
                 // the JIT's fps (devhub, `jit`): under XR the frames on the glass are the stereo
                 // window's; the panel's and offscreen frames do not count
                 if self.hal.xr.as_ref().map_or(true, |xr| hal_window_id(xr.window) == window) {
+                    // the patches the frame on the glass was built with: a tool's "→ frame" of a
+                    // live edit is the first one that has it (an animating app's frame count says
+                    // nothing about the edit)
+                    if let Some(patches) = presented {
+                        crate::cx::relax_frame_patch(patches);
+                    }
                     crate::cx::relax_frame_done();
                 }
             }
             HalEvent::PipelineReady { pipeline } => {
                 // a draw built before the pipeline was ready was skipped by the HAL: paint again
                 if self.hal.frames.pipeline_ready(pipeline) {
-                    self.hal_repaint_all();
+                    self.hal_repaint_all(RepaintAll::PipelineReady);
+                }
+            }
+            HalEvent::PipelineLayoutReady { pipeline, layout } => {
+                if self.hal.frames.pipeline_layout_ready(pipeline, layout) {
+                    self.hal_repaint_all(RepaintAll::PipelineReady);
+                }
+            }
+            HalEvent::PipelineLayoutFailed { pipeline, layout, log } => {
+                let log = String::from_utf8_lossy(log);
+                if let Some(shader) = self.hal.frames.pipeline_layout_failed(pipeline, layout, &log) {
+                    let name = self.draw_shaders.shaders.get(shader).map(|s| s.debug_id).unwrap_or_default();
+                    crate::error!("hal: shader {:?} pipeline variant failed: {}", name, log);
+                    self.hal_repaint_all(RepaintAll::PipelineFailed);
                 }
             }
             HalEvent::PipelineFailed { pipeline, log } => {
-                if let Some((shader, waited)) = self.hal.frames.pipeline_failed(pipeline) {
-                    let name = self.draw_shaders[shader].debug_id;
-                    let error = format!("hal: pipeline of shader {:?} failed: {}", name, String::from_utf8_lossy(log));
+                let log = String::from_utf8_lossy(log);
+                if let Some((shader, waited)) = self.hal.frames.pipeline_failed(pipeline, &log) {
+                    let name = self.draw_shaders.shaders.get(shader).map(|s| s.debug_id).unwrap_or_default();
+                    let error = format!("hal: pipeline of shader {:?} failed: {}", name, log);
                     crate::shader_error::note(error.clone());
                     crate::error!("{}", error);
                     // a pass that kept its picture for this pipeline paints again
-                    if waited { self.hal_repaint_all(); }
+                    if waited { self.hal_repaint_all(RepaintAll::PipelineFailed); }
                 }
             }
             HalEvent::BufferEvicted { buffer } => {
-                if let Some((list, item)) = self.hal.frames.buffer_evicted(buffer) {
+                let Some(evicted) = self.hal.frames.buffer_evicted(buffer) else { return true };
+                for (list, item) in evicted {
                     if list < self.draw_lists.0.pool.len() && !self.draw_lists.is_slot_freed(list) {
                         let items = &mut self.draw_lists.0.pool[list].item.draw_items;
                         if item < items.len() {
@@ -952,8 +1157,8 @@ impl Cx {
                             }
                         }
                     }
-                    self.hal_repaint_all();
                 }
+                self.hal_repaint_all(RepaintAll::BufferEvicted);
             }
             HalEvent::TextureEvicted { texture } => {
                 // the HAL gave back the storage of a transient target nothing used for a while:
@@ -964,14 +1169,22 @@ impl Cx {
                 if let Some(id) = self.hal.frames.texture_pool_id(texture) {
                     if self.textures.0.is_live_generation(id.0, id.generation()) {
                         self.release_texture_allocation(id);
+                        // A volume that could not be staged retains the edited CPU image.
+                        // Wake a static scene as well so the next draw retries the upload.
+                        if matches!(self.textures[id].format, crate::TextureFormat::VecVolume(_)) {
+                            self.redraw_all();
+                        }
                     }
                 }
             }
-            HalEvent::DeviceLost { generation } => {
+            HalEvent::DeviceLost { generation, dispatches } => {
                 // Nothing is drawn until DeviceReset: the event loop waits on the HAL's events
                 // (no frames are built or asked of a host meanwhile), so this is said once.
                 if !std::mem::replace(&mut self.hal.device_lost, true) {
-                    crate::error!("hal: GPU device {generation} was lost; waiting for the HAL to replace it");
+                    let next = if self.gpu_device_recovers() { "waiting for the HAL to replace it" } else { "this backend cannot replace a device: it is gone for this session" };
+                    crate::error!("hal: GPU device {generation} was lost; pending compute=[{}]; {next}", String::from_utf8_lossy(dispatches));
+                    self.hal_fail_device_readbacks();
+                    self.call_event_handler(&Event::GpuLost);
                 }
                 // frames sent to the lost device are never published to a host; its shared
                 // images are imported again after the reset
@@ -980,6 +1193,10 @@ impl Cx {
                 }
             }
             HalEvent::DeviceReset { generation } => self.hal_device_reset(generation),
+            HalEvent::BackendChanged { info } => match makepad_hal::HalInfo::from_bytes(info) {
+                Some(info) => self.hal_backend_changed(info),
+                None => crate::error!("hal: BackendChanged came without the new backend's info"),
+            },
             HalEvent::GpuPressure { wanted_mb, free_mb, budget_mb, reserve_mb, failed } => {
                 self.call_event_handler(&Event::GpuPressure(GpuPressureEvent { wanted_mb, free_mb, budget_mb, reserve_mb, failed }));
             }
@@ -996,13 +1213,31 @@ impl Cx {
                     Self::send_studio_message(crate::studio::AppToStudio::DrawCompleteAndFlip(draw));
                 }
             }
-            HalEvent::Readback { req, status, rect, pixels } => {
+            HalEvent::Readback { req, status, rect, lease } => {
+                use makepad_hal::buffers::Wire;
+                let pixels = (lease.len() == makepad_hal::lease::Record::SIZE).then(|| {
+                    let record = makepad_hal::lease::Record::read(lease);
+                    // SAFETY: this event transfers one lease from the HAL in this process.
+                    unsafe { texture_readback_pixels(record) }
+                });
                 self.hal_readback(req, status, rect, pixels);
             }
-            // Cx asks for full pick images through TextureReadback; point picks belong to the host.
-            HalEvent::PickResult { .. } => {},
+            HalEvent::BufferLeases { req, status, records } => self.hal_buffer_leases(req, status, records),
 
             // ---- results
+            HalEvent::PrintResult { req, status, message } => {
+                use crate::print::{PrintResult, PrintResultEvent};
+                use makepad_hal::print_status;
+                let Some(id) = self.hal.prints.remove(&req) else { return true };
+                let result = match status {
+                    print_status::PRINTED => PrintResult::Printed,
+                    print_status::CANCELLED => PrintResult::Cancelled,
+                    print_status::UNSUPPORTED => PrintResult::Unsupported,
+                    print_status::FAILED => PrintResult::Failed(String::from_utf8_lossy(message).into_owned()),
+                    _ => PrintResult::Failed(format!("unknown print status {status}: {}", String::from_utf8_lossy(message))),
+                };
+                self.call_event_handler(&Event::PrintResult(PrintResultEvent { id, result }));
+            }
             HalEvent::DialogResult { req, count, paths } => {
                 use crate::file_dialogs::FileDialogAction as A;
                 use crate::os::DialogKind as K;
@@ -1021,12 +1256,18 @@ impl Cx {
             }
             HalEvent::A11yState { consumers, .. } => {
                 self.a11y_native_consumers = consumers;
-                if self.a11y.set_consumers(consumers | self.a11y_host_consumers) { self.redraw_all(); }
+                self.a11y_consumers_changed(consumers | self.a11y_host_consumers);
             }
-            HalEvent::A11yAction { window, bytes } => {
+            HalEvent::A11yAction { window, bytes, .. } => {
                 match makepad_a11y::wire::decode_action(bytes) {
                     Ok(action) => self.dispatch_a11y_action(window_id(window), action),
                     Err(error) => crate::error!("{error}"),
+                }
+            }
+            HalEvent::A11yLookup { seq, query } => {
+                match std::str::from_utf8(query) {
+                    Ok(query) => self.a11y_lookup(seq, query),
+                    Err(error) => crate::error!("semantic lookup: {error}"),
                 }
             }
             HalEvent::Query { req, bytes } => self.hal_answer_query(req, bytes),
@@ -1048,13 +1289,13 @@ impl Cx {
     /// `DeviceReset`: the HAL made a new GPU device and kept every id; what the old device held
     /// is uploaded again and every target painted again. Frames the old device dropped are done.
     pub(crate) fn hal_device_reset(&mut self, generation: u32) {
+        self.hal_retire_device_reads();
         crate::log!("hal: GPU device {generation} is up; uploading and painting again");
         self.hal.device_lost = false;
+        self.hal.device_generation += 1;
         let serial = self.frame_submission_serial();
         self.textures.1.serials.complete(serial);
-        let pool = self.task_pool();
-        let frames = &mut self.hal.frames;
-        self.draw_lists.retire_free_items_with_ids(&pool, serial, |list, item, _| frames.inst_destroy((list.index(), item)));
+        self.fb_retire_free_items(serial);
         self.poll_texture_lifetimes();
         let textures = &self.textures;
         let reupload = |slot: usize, gen: u64| {
@@ -1073,17 +1314,30 @@ impl Cx {
                 }
             }
         }
-        self.hal_repaint_all();
+        self.hal_repaint_all(RepaintAll::DeviceReset);
         // what only the GPU held is the app's to redo (`Event::GpuReset`)
         self.call_event_handler(&Event::GpuReset);
         self.redraw_all();
     }
 
-    pub(crate) fn hal_repaint_all(&mut self) {
+    /// The HAL draws with another backend now (Android's GLES fallback): we take its info and
+    /// compile every shader for its dialect. The `DeviceReset` right after repaints everything.
+    pub(crate) fn hal_backend_changed(&mut self, info: makepad_hal::HalInfo) {
+        let info = makepad_hal::HalInfo { session: self.hal.info.map_or(info.session, |i| i.session), ..info };
+        crate::log!("hal: the HAL moved to another backend ({}), compiling every shader for it", info.device_name());
+        self.hal_take_info(info);
+        self.hal.frames.backend_changed(info);
+        self.hal_recompile_shaders();
+    }
+
+    pub(crate) fn hal_repaint_all(&mut self, why: RepaintAll) {
         for id in self.passes.id_iter().collect::<Vec<_>>() {
             if self.passes[id].main_draw_list_id.is_some() {
                 self.passes[id].paint_dirty = true;
             }
+        }
+        if let Some(line) = self.hal.repaint_all.count(why, Self::time_now()) {
+            crate::log!("{line}");
         }
     }
 
@@ -1123,8 +1377,16 @@ impl Cx {
         new_geom.dpi_factor = dpi;
         // A hosted window is fullscreen when its host window manager says so (`HostedFullscreen`).
         new_geom.is_fullscreen = state == window_state::FULLSCREEN || self.windows[window_id].hosted_fullscreen;
+        new_geom.is_maximized = state == window_state::MAXIMIZE;
         let safe = self.hal.safe_area;
         let window = &mut self.windows[window_id];
+        if state == window_state::RESTORE && !window.hosted_fullscreen
+            && position.x.is_finite() && position.y.is_finite()
+            && inner_size.x.is_finite() && inner_size.y.is_finite()
+            && inner_size.x > 0.0 && inner_size.y > 0.0
+        {
+            window.windowed_frame = Some((position, inner_size));
+        }
         window.os_dpi_factor = Some(dpi);
         #[cfg(target_os = "linux")]
         { window.wayland_is_fullscreen = new_geom.is_fullscreen; }
@@ -1142,12 +1404,30 @@ impl Cx {
     /// Copy or cut: asks the focused widget for its text and puts the answer on the clipboard.
     /// A copy or cut of nothing (no selection) leaves the clipboard as it is.
     pub(crate) fn hal_clipboard_chord(&mut self, copy: bool) {
-        let response = Rc::new(RefCell::new(None));
-        let e = TextClipboardEvent { response: response.clone() };
-        self.call_event_handler(&if copy { Event::TextCopy(e) } else { Event::TextCut(e) });
-        let text = response.borrow().clone();
-        if let Some(text) = text.filter(|t| !t.is_empty()) {
-            self.hal.frames.w.clip_set(text.as_bytes());
+        let e = TextClipboardEvent::default();
+        let event = if copy { Event::TextCopy(e.clone()) } else { Event::TextCut(e.clone()) };
+        self.call_event_handler(&event);
+        if let Some(write) = e.written() {
+            if let Some(sender) = self.injected_by() {
+                *self.injected_clipboard(sender) = write;
+            } else {
+                self.hal_clipboard_write(write);
+            }
+        }
+    }
+
+    /// Puts a copy on the clipboard: a hosted child's goes to its host's.
+    pub(crate) fn hal_clipboard_write(&mut self, write: ClipboardWrite) {
+        if self.hal.hosted.is_some() {
+            Self::send_hosted_clipboard(write);
+        } else {
+            let data = makepad_hal::clipboard::ClipboardData {
+                text: write.text,
+                html: write.html.unwrap_or_default(),
+                markdown: write.markdown.unwrap_or_default(),
+                ..Default::default()
+            };
+            self.hal.frames.w.clip_set(&data.pack());
         }
     }
 
@@ -1166,6 +1446,7 @@ impl Cx {
             if let Some(touch) = e.touches.iter().find(|t| t.state == TouchState::Stop) {
                 if let Some(items) = self.hal.internal_drag_items.take() {
                     self.call_event_handler(&Event::Drop(DropEvent {
+                        window_id: e.window_id,
                         modifiers: e.modifiers,
                         handled: Arc::new(Mutex::new(false)),
                         abs: touch.abs,
@@ -1178,6 +1459,7 @@ impl Cx {
             } else if let Some(touch) = e.touches.iter().find(|t| t.state == TouchState::Move) {
                 if let Some(items) = self.hal.internal_drag_items.as_ref() {
                     self.call_event_handler(&Event::Drag(DragEvent {
+                        window_id: e.window_id,
                         modifiers: e.modifiers,
                         handled: Arc::new(Mutex::new(false)),
                         abs: touch.abs,
@@ -1188,14 +1470,20 @@ impl Cx {
                 }
             }
         }
-        self.fingers.process_touch_update_end(&e.touches);
+        self.end_touch_update(&e.touches);
     }
 
     /// Signals, actions, script tasks and network events the loop services on a wake and on
     /// every beat (the work macOS did on its timer-0 beat).
     pub(crate) fn hal_service_signals(&mut self) -> bool {
+        let _phase = crate::thread::ui_phase(crate::thread::UiPhase::Signals);
         let internal_signal = SignalToUI::check_and_clear_internal_signal();
-        let ui_signal = SignalToUI::check_and_clear_ui_signal();
+        // `makepad run`'s sources moved (a checkout, its upstream, an update's progress): the
+        // runner woke us, and the app hears a Signal to read them (makepad_hal::sources)
+        let sources = makepad_hal::sources::sources_generation();
+        let sources_moved = std::mem::replace(&mut self.hal.sources_seen, sources) != sources;
+        let ui_signal = SignalToUI::check_and_clear_ui_signal() | sources_moved;
+        let hook_signal = SignalToUI::check_and_clear_hook_signal();
         let mut did = false;
         if internal_signal || ui_signal {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -1204,8 +1492,12 @@ impl Cx {
             did = true;
         }
         if ui_signal {
+            // the signal hooks run first in it
             self.call_event_handler(&Event::Signal);
+        } else if hook_signal {
+            self.run_signal_hooks();
         }
+        did |= hook_signal;
         // a headset linked to the app's XR server: the remote headset slot is there from now on
         // (an XR display), the app's next drawing finds it
         if !self.hal.xr_remote_seen && makepad_hal::xr_remote::hal_xr_remote_enabled() {
@@ -1231,11 +1523,121 @@ impl Cx {
     pub(crate) fn hal_now(&self) -> f64 {
         self.seconds_since_app_start()
     }
+
+    /// Window frame `frame` reached the window system (or the host): counted, and traced at the
+    /// backend's present time (`present_ns`, 0 for a frame the backend never presented).
+    fn hal_window_presented(&mut self, present_ns: u64, frame: u64) {
+        crate::frame_trace::note_presented();
+        if present_ns != 0 {
+            self.hal.frame_trace.present(present_ns as f64 * 1e-9, frame);
+        }
+    }
+}
+
+fn release_texture_lease(token: u64) { makepad_hal::hal_lease_release(token); }
+
+/// # Safety
+/// The HAL delivered this record in this process; its one release obligation moves here.
+pub(crate) unsafe fn texture_readback_pixels(record: makepad_hal::lease::Record) -> crate::HostBuf {
+    // SAFETY: the caller transfers immutable storage and its release obligation.
+    unsafe { crate::HostBuf::from_lease(record.ptr as *const u8, record.len as usize, record.token, release_texture_lease) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_cancel_and_focus_loss_end_internal_drag() {
+        use crate::window::WindowHandle;
+        use std::{cell::RefCell, time::{Duration, Instant}};
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let event_clock = clock.clone();
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            // Observe the dispatched events even with the remote endpoint off in the harness.
+            cx.remote_activity.note_native_at(event, false, event_clock.get());
+            match event {
+                Event::MouseMove(_) => seen.borrow_mut().push("move"),
+                Event::Drag(_) => seen.borrow_mut().push("drag"),
+                Event::DragEnd => seen.borrow_mut().push("end"),
+                Event::Drop(_) => seen.borrow_mut().push("drop"),
+                _ => {}
+            }
+        }));
+        let first = WindowHandle::new(&mut cx);
+        let other = WindowHandle::new(&mut cx);
+        for id in [first.window_id(), other.window_id()] {
+            cx.windows[id].is_created = true;
+            cx.hal.windows.entry(id.id()).or_default().confirmed = true;
+        }
+        let window = hal_window_id(first.window_id());
+        let moved = |window| HalEvent::MouseMove { window, x: 1.0, y: 2.0, dx: 0.0, dy: 0.0, mods: 0 };
+        let cancel = |button: MouseButton| HalEvent::MouseCancel { window, x: 1.0, y: 2.0, button: button.bits(), mods: 0 };
+        for (hal_drag, end) in [
+            (true, cancel(MouseButton::PRIMARY)),
+            (false, HalEvent::Focus { window, focused: false }),
+            (true, HalEvent::Lifecycle { kind: makepad_hal::lifecycle::SURFACE_LOST }),
+            (false, HalEvent::Closed { window }),
+        ] {
+            if hal_drag {
+                cx.hal.internal_drag_items = Some(Arc::new(Vec::new()));
+            } else {
+                cx.drag_drop.start_internal_drag(Vec::new());
+            }
+            events.borrow_mut().clear();
+            cx.hal_intake(0, cancel(MouseButton::SECONDARY));
+            cx.hal_intake(0, moved(window));
+            assert_eq!(&*events.borrow(), &["move", "drag"], "secondary cancel preserves a primary drag");
+            assert!(cx.remote_activity.held_at(clock.get()));
+
+            let clear_only = !matches!(end, HalEvent::MouseCancel { .. });
+            clock.set(clock.get() + Duration::from_secs(3));
+            events.borrow_mut().clear();
+            assert!(cx.hal_intake(0, end));
+            assert_eq!(&*events.borrow(), &["end"], "the drag ends exactly once without a drop");
+            if clear_only {
+                assert!(!cx.remote_activity.active_at(clock.get()), "cleanup preserved the last input time");
+            }
+            cx.hal_intake(0, moved(hal_window_id(other.window_id())));
+            assert_eq!(&*events.borrow(), &["end", "move"], "the next move reaches the app without a drag");
+        }
+    }
+
+    #[test]
+    fn every_pass_painting_again_most_frames_is_logged_with_its_causes() {
+        let mut log = RepaintAllLog::default();
+        // a second of 120 Hz frames, each with an evicted buffer, then a pipeline ready
+        for frame in 0..120 {
+            assert!(log.count(RepaintAll::BufferEvicted, 100.5 + frame as f64 / 120.0).is_none(), "the second is not over");
+        }
+        let line = log.count(RepaintAll::PipelineReady, 101.6).expect("the churn is logged");
+        assert!(line.contains("120 times") && line.contains("buffer evicted 120"), "{line}");
+        // at most every ten seconds, and never for a few in a second
+        for frame in 0..130 {
+            assert!(log.count(RepaintAll::BufferEvicted, 101.6 + frame as f64 / 120.0).is_none(), "logged a second ago");
+        }
+        let mut quiet = RepaintAllLog::default();
+        for t in [100.5, 100.9, 101.6, 102.7, 103.8] {
+            assert!(quiet.count(RepaintAll::PipelineReady, t).is_none(), "one a second is not churn");
+        }
+    }
+
+    #[test]
+    fn notification_click_reaches_the_app() {
+        use std::{cell::Cell, rc::Rc};
+        let clicked = Rc::new(Cell::new(None));
+        let seen = clicked.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if let Event::NotificationClick(e) = event {
+                seen.set(Some(e.id));
+            }
+        }));
+        cx.hal_intake(0, HalEvent::NotifyClick { id: 7 });
+        assert_eq!(clicked.get(), Some(LiveId(7)), "the notification id reaches the app");
+    }
 
     #[test]
     fn modifier_bits_map_to_key_modifiers() {
@@ -1266,6 +1668,25 @@ mod tests {
         let items = drag_items(&payload, 2);
         assert_eq!(items[0], DragItem::FilePath { path: "/a/b".into(), internal_id: None });
         assert_eq!(items[1], DragItem::String { value: "x".into(), internal_id: None });
+    }
+
+    /// A maximized window says so (`is_maximized`, not `is_fullscreen`), and a display change,
+    /// which sends its geometry again at the new dpi, keeps it maximized, also while its host has
+    /// it fullscreen: the maximize button restores it then.
+    #[test]
+    fn a_maximized_window_stays_maximized_through_a_display_change() {
+        let mut cx = Cx::new(Box::new(|_: &mut Cx, _: &Event| {}));
+        let window = crate::window::WindowHandle::new(&mut cx);
+        let id = window.window_id();
+        cx.hal_window_geom(id, dvec2(0.0, 0.0), dvec2(800.0, 600.0), 1.0, window_state::MAXIMIZE);
+        assert!(window.is_maximized(&cx) && !window.is_fullscreen(&cx), "maximized, not fullscreen");
+        cx.windows[id].hosted_fullscreen = true;
+        cx.hal_intake(0, HalEvent::Display { window: hal_window_id(id), dpi: 2.0, refresh: 60.0 });
+        assert_eq!(cx.windows[id].window_geom.dpi_factor, 2.0, "the geometry at the new dpi");
+        assert!(window.is_maximized(&cx) && window.is_fullscreen(&cx), "still maximized, and fullscreen by its host");
+        cx.windows[id].hosted_fullscreen = false;
+        cx.hal_window_geom(id, dvec2(0.0, 0.0), dvec2(400.0, 300.0), 2.0, window_state::RESTORE);
+        assert!(!window.is_maximized(&cx) && !window.is_fullscreen(&cx), "restored");
     }
 
     #[test]

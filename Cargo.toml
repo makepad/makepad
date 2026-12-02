@@ -58,6 +58,9 @@ workspace.members = [
     "tools/run/fixture/diffpkg/tables",
     "tools/run/android_exe",
     "tools/run/android_host/fixture",
+    "libs/gpu_trace",
+    "libs/prof_stream",
+    "libs/system_speech",
     # Relax run-time benchmark: real-world workloads (rustc --release vs makepad run)
     # Send feedback: caption icon + panel (Amp, Scope)
     # === tests ===

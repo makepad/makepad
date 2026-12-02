@@ -16,6 +16,11 @@ use std::ptr;
 use std::time::{Duration, Instant};
 use sys as x;
 
+relax_api::option_layouts! {
+    x::XButtonEvent,
+    (x::Time, c_int, c_int),
+}
+
 const PROPERTY_CHANGE: c_long = 1 << 22;
 const WM_MASK: c_long = (x::SubstructureRedirectMask | x::SubstructureNotifyMask) as c_long;
 
@@ -46,6 +51,7 @@ struct Window {
     cursor: u32,
     ime: bool,
     pending_press: Option<x::XButtonEvent>,
+    last_caption: Option<(x::Time, c_int, c_int)>,
     deferred: Vec<x::XEvent>,
 }
 
@@ -244,6 +250,7 @@ impl App {
                 | x::LeaveWindowMask) as c_long
                 | PROPERTY_CHANGE;
             let dpi = self.dpi as f64;
+            crate::backend::shell::window_made();
             let native = x::XCreateWindow(
                 self.display,
                 self.root,
@@ -347,6 +354,7 @@ impl App {
                     cursor: 1,
                     ime: false,
                     pending_press: None,
+                    last_caption: None,
                     deferred: Vec::new(),
                 },
             );
@@ -619,7 +627,10 @@ impl App {
                 x::XFreePixmap(self.display, bitmap);
                 value
             } else {
-                x::XcursorLibraryLoadCursor(self.display, input::cursor_name(cursor).as_ptr())
+                input::cursor_names(cursor)
+                    .map(|name| x::XcursorLibraryLoadCursor(self.display, name.as_ptr()))
+                    .find(|&handle| handle != 0)
+                    .unwrap_or(0)
             }
         });
         unsafe {
@@ -953,8 +964,9 @@ impl App {
             }
             return;
         }
-        let text = if let Some(ic) = w.ic {
-            let mut bytes = vec![0u8; 64];
+        let mut bytes = Vec::<u8>::new();
+        if let Some(ic) = w.ic {
+            bytes.resize(64, 0);
             let mut symbol = 0;
             let mut status = 0;
             loop {
@@ -975,8 +987,11 @@ impl App {
                 bytes.truncate(n.max(0) as usize);
                 break;
             }
+        }
+        let text = if !bytes.is_empty() {
             String::from_utf8_lossy(&bytes).into_owned()
-        } else {
+        } else if ev.keycode != 0 {
+            // XIM can return only a keysym for an unfiltered physical key.
             let shifted = unsafe {
                 x::XkbKeycodeToKeysym(
                     self.display,
@@ -986,6 +1001,8 @@ impl App {
                 )
             } as u32;
             self.keyboard.text(shifted)
+        } else {
+            return;
         };
         if input::printable(&text) {
             self.shared.push(key, |q, id| {
@@ -1053,7 +1070,7 @@ impl App {
             self.pointer_lock(ev.window, pointer_lock::UNPIN);
         }
     }
-    fn query_answer(&mut self, native: x::Window, answer: u32) {
+    fn query_answer(&mut self, native: x::Window, answer: u32, fullscreen: bool) {
         let Some(w) = self.windows.get_mut(&native) else {
             return;
         };
@@ -1061,15 +1078,32 @@ impl App {
             return;
         };
         let deferred = std::mem::take(&mut w.deferred);
+        let last = w.last_caption.take();
         if answer == raw::drag_query::CAPTION && press.button == 1 {
-            unsafe {
-                x::XUngrabPointer(self.display, press.time);
+            let double = last.is_some_and(|(time, x, y)| {
+                input::closes_caption_double(
+                    (press.time as u32).wrapping_sub(time as u32) as u64,
+                    (press.x_root - x) as f64 / w.dpi as f64,
+                    (press.y_root - y) as f64 / w.dpi as f64,
+                )
+            });
+            if double {
+                if fullscreen || w.kind & window_style::NOT_RESIZABLE == 0 {
+                    let target = if fullscreen { window_state::FULLSCREEN } else { window_state::MAXIMIZE };
+                    let next = if w.state == target { window_state::RESTORE } else { target };
+                    self.state(native, next);
+                }
+            } else {
+                w.last_caption = Some((press.time, press.x_root, press.y_root));
+                unsafe {
+                    x::XUngrabPointer(self.display, press.time);
+                }
+                self.message(
+                    native,
+                    "_NET_WM_MOVERESIZE",
+                    [press.x_root as c_long, press.y_root as c_long, 8, 1, 1],
+                );
             }
-            self.message(
-                native,
-                "_NET_WM_MOVERESIZE",
-                [press.x_root as c_long, press.y_root as c_long, 8, 1, 1],
-            );
         } else if answer == raw::drag_query::SYS_MENU
             || (answer == raw::drag_query::CAPTION && press.button == 3)
         {
@@ -1497,8 +1531,11 @@ impl Shell for App {
                         }
                     }
                 }
-                OsCmd::ClipSet { text } => self.selection.set(text, false),
-                OsCmd::SelectionSet { text } => self.selection.set(text, true),
+                OsCmd::ClipSet { data } => self.selection.set(data, false),
+                OsCmd::SelectionSet { text } => self.selection.set(
+                    crate::clipboard::ClipboardData { text, ..Default::default() },
+                    true,
+                ),
                 OsCmd::ClipRead { req, primary } => self
                     .selection
                     .read(selection::Purpose::Reply(sid, req), primary),
@@ -1508,10 +1545,10 @@ impl Shell for App {
                         self.selection.start_drag(n, (sid, id), items, self.shared);
                     }
                 }
-                OsCmd::DragReply { id, to, answer } => {
+                OsCmd::DragReply { id, to, answer, fullscreen } => {
                     if let Some(n) = self.find((sid, id)) {
                         if to == raw::reply::QUERY {
-                            self.query_answer(n, answer);
+                            self.query_answer(n, answer, fullscreen);
                         } else {
                             self.selection.drag_reply(n, answer, self.shared);
                         }
@@ -1585,6 +1622,7 @@ impl Shell for App {
                         }
                     }
                 }
+                OsCmd::PrintPdf { req, .. } => self.shared.push((sid, crate::Id::NONE), |q, _| q.print_result(req, crate::print_status::UNSUPPORTED, &[])),
                 OsCmd::FileDialog { req, .. } => self
                     .shared
                     .push((sid, crate::Id::NONE), |q, _| q.dialog_result(req, 0, &[])),
@@ -1599,12 +1637,16 @@ impl Shell for App {
                 | OsCmd::MenuSet { .. }
                 | OsCmd::TraySet { .. }
                 | OsCmd::TrayRemove { .. }
+                | OsCmd::NotifyPost { .. }
+                | OsCmd::NotifyRemove { .. }
                 | OsCmd::WindowAtTray { .. }
+                | OsCmd::WindowAtCorner { .. }
                 | OsCmd::XrFrameEyes { .. }
                 | OsCmd::XrPoseLead { .. }
                 | OsCmd::XrRefreshRate { .. }
                 | OsCmd::XrHaptic { .. }
                 | OsCmd::ClipboardActions { .. }
+                | OsCmd::HostMessage { .. }
                 | OsCmd::ShareText { .. }
                 | OsCmd::MobileUi { .. }
                 | OsCmd::BackUnhandled

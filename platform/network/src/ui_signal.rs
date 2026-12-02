@@ -39,6 +39,12 @@ static UI_WAKER: Mutex<Option<UiWaker>> = Mutex::new(None);
 /// Installs the process event-loop wake callback. Platform initialization may
 /// replace it when ownership moves to a new event loop.
 pub fn install_ui_waker(waker: Option<UiWaker>) {
+    // any thread may wake the loop, a real-time one included (an audio callback's signal): under
+    // Relax the callback's code is compiled ahead of its first call there, in the background
+    #[cfg(relax)]
+    if let Some(w) = &waker {
+        let _ = std::relax::realtime(&*w.wake, None);
+    }
     if let Ok(mut slot) = UI_WAKER.lock() {
         *slot = waker;
     }
@@ -56,13 +62,12 @@ pub fn wake_ui_loop() {
 #[derive(Clone, Debug, Default)]
 pub struct SignalToUI(Arc<AtomicBool>);
 
-static UI_SIGNAL: AtomicBool = AtomicBool::new(false);
-
-/// `MAKEPAD_FRAME_TRACE=1`: who raised the app signal, by source line, for the
-/// platform's frame-source report (`take_signal_sources`).
+/// `MAKEPAD_FRAME_TRACE=1` or the `frame_sources` trace topic: who raised the app
+/// signal, by source line, for the platform's frame-source report (`take_signal_sources`).
 fn signal_trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("MAKEPAD_FRAME_TRACE").is_some_and(|v| v != "0" && !v.is_empty()))
+        || makepad_error_log::trace_enabled("frame_sources")
 }
 
 type SignalSources = std::collections::HashMap<&'static std::panic::Location<'static>, u32>;
@@ -81,8 +86,66 @@ fn note_signal_source() {
 pub fn take_signal_sources() -> Vec<(&'static std::panic::Location<'static>, u32)> {
     SIGNAL_SOURCES.lock().ok().and_then(|mut sources| sources.take()).map(|m| m.into_iter().collect()).unwrap_or_default()
 }
-static INTERNAL_SIGNAL: AtomicBool = AtomicBool::new(false);
-static ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+/// The UI thread's signals (`UI`, `INTERNAL`, `ACTION`, `HOOKS`) and when each was raised. The process
+/// has one (`SIGNALS`), which every sender to the UI raises.
+struct UiSignals {
+    raised: [AtomicBool; 4],
+    #[cfg(not(target_arch = "wasm32"))]
+    raised_ns: [std::sync::atomic::AtomicU64; 4],
+}
+
+const UI: usize = 0;
+const INTERNAL: usize = 1;
+const ACTION: usize = 2;
+const HOOKS: usize = 3;
+
+static SIGNALS: UiSignals = UiSignals::new();
+
+impl UiSignals {
+    const fn new() -> Self {
+        Self {
+            raised: [const { AtomicBool::new(false) }; 4],
+            #[cfg(not(target_arch = "wasm32"))]
+            raised_ns: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
+        }
+    }
+
+    /// Raises one; true when it was down (the event loop needs a wake).
+    fn raise(&self, which: usize) -> bool {
+        if self.raised[which].swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.raised_ns[which].store(signal_clock_ns(), Ordering::Relaxed);
+        true
+    }
+
+    fn check_and_clear(&self, which: usize) -> bool {
+        self.raised[which].swap(false, Ordering::AcqRel)
+    }
+
+    fn any_pending(&self) -> bool {
+        self.raised.iter().any(|raised| raised.load(Ordering::Acquire))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ages_ms(&self) -> [Option<u64>; 4] {
+        let now = signal_clock_ns();
+        std::array::from_fn(|i| {
+            self.raised[i]
+                .load(Ordering::Acquire)
+                .then(|| now.saturating_sub(self.raised_ns[i].load(Ordering::Relaxed)) / 1_000_000)
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn signal_clock_ns() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
 
 impl SignalToUI {
     /// An app-facing channel has something for the UI thread. The next beat
@@ -92,7 +155,7 @@ impl SignalToUI {
     #[track_caller]
     pub fn set_ui_signal() {
         note_signal_source();
-        if !UI_SIGNAL.swap(true, Ordering::AcqRel) {
+        if SIGNALS.raise(UI) {
             wake_ui_loop();
         }
     }
@@ -101,34 +164,47 @@ impl SignalToUI {
     /// device changes, the script pump, a termination request. The next beat
     /// services those without waking every widget with an `Event::Signal`.
     pub fn set_internal_signal() {
-        if !INTERNAL_SIGNAL.swap(true, Ordering::AcqRel) {
+        if SIGNALS.raise(INTERNAL) {
             wake_ui_loop();
         }
     }
 
     pub fn set_action_signal() {
-        if !ACTION_SIGNAL.swap(true, Ordering::AcqRel) {
+        if SIGNALS.raise(ACTION) {
             wake_ui_loop();
         }
     }
 
     /// Whether any of the UI thread's signals is raised (without clearing).
     pub fn any_pending() -> bool {
-        UI_SIGNAL.load(Ordering::Acquire)
-            || INTERNAL_SIGNAL.load(Ordering::Acquire)
-            || ACTION_SIGNAL.load(Ordering::Acquire)
+        SIGNALS.any_pending()
+    }
+
+    /// Lets an inspector see a wake the event loop has slept through.
+    pub fn pending_signal_ages_ms() -> [Option<u64>; 4] {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            SIGNALS.ages_ms()
+        }
+        #[cfg(target_arch = "wasm32")]
+        { [None; 4] }
     }
 
     pub fn check_and_clear_ui_signal() -> bool {
-        UI_SIGNAL.swap(false, Ordering::AcqRel)
+        SIGNALS.check_and_clear(UI)
     }
 
     pub fn check_and_clear_internal_signal() -> bool {
-        INTERNAL_SIGNAL.swap(false, Ordering::AcqRel)
+        SIGNALS.check_and_clear(INTERNAL)
     }
 
     pub fn check_and_clear_action_signal() -> bool {
-        ACTION_SIGNAL.swap(false, Ordering::AcqRel)
+        SIGNALS.check_and_clear(ACTION)
+    }
+
+    /// A signal hook's own signal was raised (`set_for_hooks`): the loop runs the hooks.
+    pub fn check_and_clear_hook_signal() -> bool {
+        SIGNALS.check_and_clear(HOOKS)
     }
 
     pub fn new() -> Self {
@@ -143,6 +219,19 @@ impl SignalToUI {
     pub fn set(&self) {
         self.0.store(true, Ordering::Release);
         Self::set_ui_signal();
+    }
+
+    /// Raises this signal for a signal hook that checks it (`Cx::signal_hooks`, a subsystem's
+    /// own service on the UI thread): the next beat runs the hooks, and no widget hears an
+    /// `Event::Signal`. For wakes no app polls on that event, such as a stream sink's picture
+    /// encoded or its room free again, a few times each frame.
+    #[track_caller]
+    pub fn set_for_hooks(&self) {
+        self.0.store(true, Ordering::Release);
+        note_signal_source();
+        if SIGNALS.raise(HOOKS) {
+            wake_ui_loop();
+        }
     }
 }
 
@@ -388,16 +477,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn internal_and_ui_signals_are_independent() {
-        SignalToUI::check_and_clear_ui_signal();
-        SignalToUI::check_and_clear_internal_signal();
-        SignalToUI::set_internal_signal();
-        assert!(!SignalToUI::check_and_clear_ui_signal());
-        assert!(SignalToUI::check_and_clear_internal_signal());
-        assert!(!SignalToUI::check_and_clear_internal_signal());
-        SignalToUI::set_ui_signal();
-        assert!(!SignalToUI::check_and_clear_internal_signal());
-        assert!(SignalToUI::check_and_clear_ui_signal());
+    fn the_ui_internal_and_hook_signals_are_independent() {
+        // Signals of its own: the process's are raised by every test that sends to the UI.
+        let signals = UiSignals::new();
+        assert!(signals.raise(INTERNAL));
+        assert!(!signals.check_and_clear(UI));
+        assert!(signals.check_and_clear(INTERNAL));
+        assert!(!signals.check_and_clear(INTERNAL));
+        assert!(signals.raise(UI));
+        assert!(!signals.raise(UI), "a raised signal wakes the loop once");
+        assert!(!signals.check_and_clear(INTERNAL));
+        assert!(signals.check_and_clear(UI));
+        assert!(signals.raise(HOOKS));
+        assert!(!signals.check_and_clear(UI), "a hook signal is no UI signal: the app hears no Event::Signal");
+        assert!(signals.check_and_clear(HOOKS));
+        assert!(!signals.any_pending());
     }
 
     #[test]

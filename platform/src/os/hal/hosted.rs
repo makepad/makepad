@@ -35,7 +35,7 @@ pub(crate) struct HostedClient {
     /// Geometry the host sent for windows this app had not made yet.
     early_geom: EarlyGeom,
     /// The app's first window: its main window, the one the host's tile shows. Every later
-    /// window is a window of its own on the host (`ime::HostedWindow`).
+    /// window is a window of its own on the host (`window_controls::HostedWindow`).
     pub(super) first: Option<WindowId>,
     #[cfg(target_os = "linux")]
     inbox: Option<crate::os::hosted_gpu::GpuInbox>,
@@ -167,13 +167,25 @@ impl HostedClient {
         })
     }
 
-    /// Every imported image of `window`'s swapchain is in flight or still with its host
-    /// (`can_present` false), so no frame built now could be shown. Images still being imported
-    /// do not count: until one is ready the app draws as before.
-    pub(crate) fn window_blocked(&self, window: WindowId) -> bool {
-        self.windows.get(&hal_window_id(window))
-            .is_some_and(|s| !s.images.is_empty() && s.images.iter().all(|i| i.import == ImportState::Ready))
-            && !self.can_present(window)
+    /// Every window's swapchain is blocked: each imported image is in flight or still with its
+    /// host, so no frame built now could be shown in any window. One window waiting is not
+    /// enough: its passes wait with it (`Cx::fb_pass`) while the others go on drawing.
+    pub(crate) fn all_blocked(&self) -> bool {
+        !self.windows.is_empty() && self.windows.values().all(Self::swapchain_blocked)
+    }
+
+    /// Every imported image of `swapchain` is in flight or still with its host (no
+    /// `free_image`). Images still being imported do not count: until one is ready the app draws
+    /// as before.
+    fn swapchain_blocked(swapchain: &HostedSwapchain) -> bool {
+        !swapchain.images.is_empty()
+            && swapchain.images.iter().all(|i| i.import == ImportState::Ready)
+            && Self::free_image(swapchain).is_none()
+    }
+
+    /// A frame was handed in and its present is not heard of yet.
+    pub(crate) fn frame_on_its_way(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     pub(crate) fn submitted(&mut self, window: WindowId, index: usize, frame: u64, size: [u32; 2]) {
@@ -310,14 +322,14 @@ impl Cx {
         });
         // The size the app asked for: the host opens the window at it (within its desk).
         if let Some(size) = self.windows[window].create_inner_size.filter(|s| s.x > 0.0 && s.y > 0.0) {
-            Self::send_hosted_window(crate::ime::HostedWindow { x: size.x, y: size.y, ..crate::ime::HostedWindow::new(window.id(), crate::ime::hosted_window_op::SIZE) });
+            Self::send_hosted_window(makepad_hal::window_controls::HostedWindow { x: size.x, y: size.y, ..makepad_hal::window_controls::HostedWindow::new(window.id(), makepad_hal::window_controls::hosted_window_op::SIZE) });
         }
         // A later window is a window of its own on the host: it is named by its own title.
         if self.hal_hosted_extra_window(window) {
-            Self::send_hosted_window(crate::ime::HostedWindow::title(window.id(), &self.windows[window].create_title));
+            Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::title(window.id(), &self.windows[window].create_title));
         }
         if self.windows[window].window_geom.is_topmost {
-            Self::send_hosted_window(crate::ime::HostedWindow::topmost(window.id(), true));
+            Self::send_hosted_window(makepad_hal::window_controls::HostedWindow::topmost(window.id(), true));
         }
         let early = self.hal.hosted.as_mut().and_then(|hosted| hosted.early_geom.take(window.id()));
         if let Some(geom) = early {
@@ -486,7 +498,11 @@ impl Cx {
                 if !self.hosted_frames_held() {
                     self.hal_hosted_retry_imports();
                 }
-                if !self.hal_beat() || !self.hal_handle_platform_ops() {
+                // a Tick while this app's frames fill the GPU draws nothing: its demand stands,
+                // and a Tick after one of them completed draws (`hal_frames_room`)
+                let room = self.hal_frames_room();
+                if !room { makepad_hal::profile::count("tick held: frames on the GPU"); }
+                if (room && !self.hal_beat()) || !self.hal_handle_platform_ops() {
                     self.call_event_handler(&Event::Shutdown);
                     return true;
                 }
@@ -521,6 +537,7 @@ impl Cx {
                     if matches!(&other, StudioToApp::MouseDown(_)) { self.hal.focused = Some(window); }
                 }
                 if let StudioToApp::TweakRay(e) = other {
+                    let _origin = self.hosted_input_scope();
                     self.call_event_handler(&Event::TweakRay(TweakRayEvent {
                         abs: self.stdin_pointer_abs(dvec2(e.x, e.y), pos, window), window_id: window,
                         modifiers: e.modifiers.into_key_modifiers(), time: e.time,
@@ -611,6 +628,59 @@ impl Cx {
 #[cfg(test)]
 mod tests {
     use super::{EarlyGeom, HostGeom};
+
+    #[test]
+    fn hosted_input_reaches_its_window_and_ends_with_its_wire_batch() {
+        use super::*;
+        use crate::makepad_micro_serde::SerBin;
+        use crate::studio::{KeyEvent, RemoteMouseDown, StudioToAppVec};
+        use crate::window::WindowHandle;
+        use std::{cell::RefCell, rc::Rc};
+
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let presses = Rc::new(RefCell::new(Vec::new()));
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let mut cx = Cx::new(Box::new({
+            let (keys, presses, frames) = (keys.clone(), presses.clone(), frames.clone());
+            move |cx, event| match event {
+                Event::KeyDown(_) => keys.borrow_mut().push(cx.injected_by()),
+                Event::MouseDown(e) => presses.borrow_mut().push((e.window_id, e.abs, cx.injected_by())),
+                Event::NextFrame(_) => frames.borrow_mut().push(cx.injected_by()),
+                _ => {}
+            }
+        }));
+        let first = WindowHandle::new(&mut cx);
+        let second = WindowHandle::new(&mut cx);
+        for (window, left) in [(&first, 0.0), (&second, 100.0)] {
+            let w = &mut cx.windows[window.window_id()];
+            w.is_created = true;
+            w.window_geom.position = dvec2(left, 0.0);
+            w.window_geom.inner_size = dvec2(80.0, 60.0);
+        }
+        cx.hal.focused = Some(first.window_id());
+        cx.hal.hosted = Some(Default::default());
+        cx.platform_ops.clear();
+        let open = || StudioToApp::InputOrigin { by: Some("watcher".into()) };
+        let key = || StudioToApp::KeyDown(KeyEvent::default());
+        let batches = [
+            vec![open(), key()],
+            vec![key(), open(), StudioToApp::MouseDown(RemoteMouseDown {
+                x: 125.0, y: 4.0, button_raw_bits: 1, ..Default::default()
+            }), StudioToApp::InputOrigin { by: None }, StudioToApp::Tick],
+        ];
+        cx.new_next_frame();
+        for msgs in batches {
+            let (batch, errors) = StudioToAppVec::decode_bin(&StudioToAppVec(msgs).serialize_bin()).unwrap();
+            assert!(errors.is_empty());
+            for msg in batch.0 {
+                assert!(!cx.hal_hosted_message(msg));
+            }
+        }
+        assert_eq!(*keys.borrow(), [Some("watcher".to_string()), None],
+            "a missing close must expire at the wire batch boundary");
+        assert_eq!(*presses.borrow(), [(second.window_id(), dvec2(25.0, 4.0), Some("watcher".into()))]);
+        assert_eq!(*frames.borrow(), [None], "the following Tick belongs to the event loop");
+    }
 
     #[test]
     fn a_size_sent_before_the_window_exists_is_applied_once_it_does() {

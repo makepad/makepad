@@ -51,8 +51,7 @@ pub struct VideoStreamEncoderOptions {
     /// control the platform offers — the live-session use case cares about
     /// per-frame turnaround, not offline quality.
     pub low_latency: bool,
-    /// 4:4:4 chroma (H.264 High 4:4:4 Predictive) instead of 4:2:0: sharp colour edges (text).
-    /// Linux's encoder, from texture pictures.
+    /// Preserve full-resolution chroma for sharp colour edges. Codec support varies by backend.
     pub full_chroma: bool,
 }
 
@@ -139,6 +138,16 @@ pub struct EncoderCaps {
     pub hevc: bool,
 }
 
+// What the encoder is known to do before its probe: two tiles at once (Apple's media engine
+// overlaps their work; Windows uses two sessions). Apple always has HEVC and measures full chroma
+// by one small encode; Windows enumerates its hardware HEVC encoders (about 30 ms cold).
+#[cfg(any(target_vendor = "apple", windows))]
+pub(crate) const UNPROBED_CAPS: EncoderCaps = EncoderCaps {
+    engines: 2, tiles: true, full_chroma: false, hevc: cfg!(target_vendor = "apple"),
+};
+#[cfg(any(target_vendor = "apple", windows))]
+static PROBED_CAPS: std::sync::OnceLock<EncoderCaps> = std::sync::OnceLock::new();
+
 /// The last surface picture's stages in µs, where the platform splits them: copy out of the
 /// shared surface, conversion to the encoder's layout, encode (Linux: the GPU's encode time).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -158,7 +167,14 @@ pub(crate) trait StreamEncoderOs: Sized + Send {
     fn open(options: &VideoStreamEncoderOptions, tile: StreamTile, tuning: StreamTuning) -> Result<Self, VideoFileError>;
     /// The `tile` of the picture in `surface`, once `ready` lets it be read.
     fn encode_surface(&mut self, surface: &SurfaceHandle, tile: StreamTile, ready: &GpuCompletion, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError>;
+    fn encode_picture(&mut self, picture: &crate::GpuPicture, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError>;
     fn encode_nv12(&mut self, nv12: &[u8], pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError>;
+    fn flush(&mut self) -> Result<Vec<EncodedPacket>, VideoFileError> {
+        Ok(Vec::new())
+    }
+    fn in_flight(&self) -> usize {
+        0
+    }
     fn set_bitrate_kbps(&mut self, kbps: u32);
     fn request_keyframe(&mut self);
     fn request_refinement(&mut self) {}
@@ -194,12 +210,15 @@ impl StreamEncoderOs for NoStreamEncoder {
         EncoderCaps { engines: 1, tiles: false, full_chroma: false, hevc: false }
     }
     fn open(_: &VideoStreamEncoderOptions, _: StreamTile, _: StreamTuning) -> Result<Self, VideoFileError> {
-        Err(VideoFileError::new("hardware video stream encode is not implemented on this platform yet"))
+        Err(VideoFileError::new(format!("hardware video stream encode is not implemented on {}", std::env::consts::OS)))
     }
     fn encode_surface(&mut self, _: &SurfaceHandle, _: StreamTile, _: &GpuCompletion, _: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         match *self {}
     }
     fn encode_nv12(&mut self, _: &[u8], _: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
+        match *self {}
+    }
+    fn encode_picture(&mut self, _: &crate::GpuPicture, _: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         match *self {}
     }
     fn set_bitrate_kbps(&mut self, _: u32) {
@@ -226,9 +245,23 @@ impl VideoStreamEncoder {
         Self::new_tile(options, StreamTile { engine: 0, x0: 0, y0: 0, source_height: options.height })
     }
 
-    /// What this machine's stream encoder can do.
+    /// Known encoder capabilities, cheap enough for a UI thread: this never probes or waits for a
+    /// probe. Until `probe_caps` has run, Apple reports no full chroma and Windows no HEVC.
     pub fn caps() -> EncoderCaps {
-        OsStreamEncoder::caps()
+        #[cfg(any(target_vendor = "apple", windows))]
+        return PROBED_CAPS.get().copied().unwrap_or(UNPROBED_CAPS);
+        #[cfg(not(any(target_vendor = "apple", windows)))]
+        return OsStreamEncoder::caps();
+    }
+
+    /// Measured encoder capabilities; call it on a worker. The first call measures (Apple encodes
+    /// a small HEVC picture, 60–120 ms; Windows enumerates hardware HEVC, about 30 ms), later
+    /// calls reuse the answer, which `caps` then reports too.
+    pub fn probe_caps() -> EncoderCaps {
+        #[cfg(any(target_vendor = "apple", windows))]
+        return *PROBED_CAPS.get_or_init(OsStreamEncoder::caps);
+        #[cfg(not(any(target_vendor = "apple", windows)))]
+        return OsStreamEncoder::caps();
     }
 
     /// The largest picture one stream encodes (4:4:4 when `full_chroma`), `None` when not known
@@ -249,7 +282,7 @@ impl VideoStreamEncoder {
         if tile.x0 % 4 != 0 || tile.y0 % 2 != 0 || tile.y0 + options.height > tile.source_height {
             return Err(VideoFileError::new(format!("tile rows {}..+{} outside a {} tall picture", tile.y0, options.height, tile.source_height)));
         }
-        let caps = Self::caps();
+        let caps = if options.full_chroma { Self::probe_caps() } else { Self::caps() };
         if !caps.tiles && (tile.x0 != 0 || tile.y0 != 0 || tile.source_height != options.height || tile.engine != 0) {
             return Err(VideoFileError::new("this encoder takes whole pictures, not tiles"));
         }
@@ -279,9 +312,7 @@ impl VideoStreamEncoder {
     }
 
     /// Encodes one tightly packed RGB8 (`width*height*3` bytes) frame.
-    /// Returns whatever packets the encoder produced for it — usually
-    /// exactly one (the encoder is driven synchronously: this call does not
-    /// return until the platform has finished encoding the frame).
+    /// Returns any pending GPU picture packets before the packets for this frame.
     pub fn push_frame_rgb8(&mut self, rgb: &[u8], pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         let expected = self.options.width as usize * self.options.height as usize * 3;
         if rgb.len() != expected {
@@ -291,12 +322,16 @@ impl VideoStreamEncoder {
             )));
         }
         let mut nv12 = Vec::new();
-        crate::nv12::rgb8_to_nv12(rgb, self.options.width, self.options.height, crate::VideoColor::BT709, &mut nv12);
+        if self.options.full_chroma {
+            crate::nv12::rgbx_to_nv24(rgb, self.options.width, self.options.height, 3, crate::VideoColor::BT709, &mut nv12);
+        } else {
+            crate::nv12::rgb8_to_nv12(rgb, self.options.width, self.options.height, crate::VideoColor::BT709, &mut nv12);
+        }
         self.push_frame_nv12(&nv12, pts_100ns)
     }
 
     /// Encodes one tightly packed NV12 frame (NV24, full-size interleaved chroma, for a 4:4:4
-    /// stream).
+    /// stream). Returns any pending GPU picture packets before the packets for this frame.
     pub fn push_frame_nv12(&mut self, nv12: &[u8], pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         let expected = if self.options.full_chroma { self.options.width as usize * self.options.height as usize * 3 } else { crate::nv12::nv12_frame_size(self.options.width, self.options.height) };
         if nv12.len() != expected {
@@ -309,9 +344,33 @@ impl VideoStreamEncoder {
     }
 
     /// Encodes this encoder's tile of the picture in GPU surface `surface` once `ready` lets
-    /// it be read. No pixel crosses the CPU.
+    /// it be read. No pixel crosses the CPU. Returns any pending GPU picture packets first.
     pub fn push_surface(&mut self, surface: &SurfaceHandle, ready: &GpuCompletion, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         self.os.encode_surface(surface, self.tile, ready, pts_100ns)
+    }
+
+    /// Submits a whole picture made by a [`crate::GpuPictureMaker`], of this encoder's size.
+    /// Returns finished packets in push order, each with its picture's PTS. This batch may
+    /// be empty or may already include this picture. On Apple the push does not wait for
+    /// encoding to finish. The encoder holds the picture's memory while encoding it.
+    /// Callers can bound [`Self::in_flight`] by calling [`Self::flush`].
+    pub fn push_gpu_picture(&mut self, picture: &crate::GpuPicture, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
+        if (picture.width, picture.height) != (self.options.width, self.options.height) {
+            return Err(VideoFileError::new(format!("GPU picture is {}x{}, encoder expects {}x{}",
+                picture.width, picture.height, self.options.width, self.options.height)));
+        }
+        self.os.encode_picture(picture, pts_100ns)
+    }
+
+    /// Waits for every picture pushed and returns the remaining packets in push order.
+    /// More pictures can be pushed afterwards.
+    pub fn flush(&mut self) -> Result<Vec<EncodedPacket>, VideoFileError> {
+        self.os.flush()
+    }
+
+    /// Number of submitted pictures whose encoding has not yet completed.
+    pub fn in_flight(&self) -> usize {
+        self.os.in_flight()
     }
 
     /// The rate for the pictures from the next one on.

@@ -279,7 +279,7 @@ unsafe extern "system" fn action(env: *mut JNIEnv, _: jclass, id: jint, action: 
     }).flatten();
     match result {
         Some(Some(req)) => {
-            let req = a11y::inject_action(key, req);
+            let req = a11y::inject_os_action(key, req);
             if wait == 0 {
                 let out = outbox();
                 lock(&out.requests).push((key, req));
@@ -486,7 +486,9 @@ fn self_check(key: u64, act: bool) -> String {
             stack.push((a[HEADER + i], c.id));
         }
         drop(map);
-        if action_target.is_none() && a[HEADER + children.len()..].contains(&16) { action_target = Some(virtual_id); }
+        if action_target.is_none() && a[HEADER + children.len()..].contains(&16) {
+            action_target = action_request(n, 16, "", 0, 0, 0.).map(|request| (virtual_id, request));
+        }
     }
     if a11y::with_tree(key, |t| t.updates) != Some(tree.updates) { errors.push("mirror changed during walk; retry".into()); }
     let java = jhelp::activity(|env, activity| unsafe {
@@ -502,10 +504,11 @@ fn self_check(key: u64, act: bool) -> String {
     if act {
         if !errors.is_empty() || !java_ok { out.push_str("\naction: skipped because the provider walk failed"); return out; }
         match action_target {
-            Some(id) => {
+            Some((id, request)) => {
                 // Java marshals this provider call to the UI thread; only this remote check waits.
                 let req = jhelp::activity(|env, activity| unsafe {
                     let method = jhelp::method(env, activity, c"a11ySelfCheckAction", c"(II)J")?;
+                    a11y::announce_self_check(key, request.node, request.action);
                     let req = ((**env).CallLongMethodA.unwrap())(env, activity, method, [jvalue { i: id }, jvalue { i: 16 }].as_ptr());
                     jhelp::check(env)?; Ok(req)
                 });

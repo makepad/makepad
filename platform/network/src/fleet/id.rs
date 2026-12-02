@@ -1,5 +1,5 @@
 //! Fleet identity: the one identity system of every networked service we run
-//! (the AI hub, Desk Link, relaxhub, the asset store's sync, Sandbox rooms).
+//! (the AI hub, the remote desktop link, relaxhub, the asset store's sync, game rooms).
 //! Operator guide: tools/fleet-identity.md.
 //!
 //! **Keys.** Every machine has its own P-256 key, `<fleet dir>/id.key`
@@ -32,9 +32,10 @@
 //!   MKID <credential>.<unix time>.<ECDSA-P256(id.key, "mkid1 proof|<server cert sha256 hex>|<time>") hex>
 //! ```
 //!
-//! (the HTTP `Authorization` value; Desk Link's hello carries the same text).
+//! (the HTTP `Authorization` value; the remote desktop link's hello carries the same text).
 //! No secret crosses the wire: a proof is useless against any other server
-//! (another certificate) and goes stale after [`PROOF_WINDOW`].
+//! (another certificate), is taken once by a server's [`Verifier`] and goes
+//! stale after [`PROOF_WINDOW`].
 //!
 //! **Rights** come from the peer: [`Peer::admin`] needs role `device` AND a
 //! connection from the address bound into that credential (the user's Mac
@@ -44,7 +45,7 @@
 //! key with its credential attached ([`Me::announce`], [`Fleet::check_announcement`]).
 
 use crate::tls::{self, from_hex, to_hex, X963_KEY_LEN};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
@@ -60,6 +61,9 @@ pub const REVOKED: &str = "revoked";
 const TAG: &str = "mkid1";
 /// How far a proof's or announcement's time may be from ours.
 pub const PROOF_WINDOW: u64 = 300;
+/// Accepted proofs a [`Verifier`] expects to remember at most; more are all
+/// kept (and said in the log), so no live client is refused or replayable.
+const REPLAY_CACHE_EXPECTED: usize = 8192;
 
 /// What a credential is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,6 +105,10 @@ pub fn dir() -> PathBuf {
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| super::makepad_home().join("fleet"))
+}
+
+pub fn root_pub_path(dir: &Path) -> PathBuf {
+    dir.join(ROOT_PUB)
 }
 
 /// A device that enrols by file drop (a phone, a headset): makes this machine's key in [`dir`] on
@@ -167,12 +175,14 @@ pub fn normalize(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn sign(key: &[u8; X963_KEY_LEN], msg: &[u8]) -> io::Result<[u8; 64]> {
+/// Signs a message with P-256/SHA-256 and returns the raw 64-byte signature.
+pub fn sign(key: &[u8; X963_KEY_LEN], msg: &[u8]) -> io::Result<[u8; 64]> {
     let der = tls::sign_p256_sha256(key, msg)?;
     tls::ecdsa_raw_from_der(&der).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ECDSA signature is not DER"))
 }
 
-fn verify(point: &[u8; 65], msg: &[u8], sig: &[u8; 64]) -> bool {
+/// Verifies a raw P-256/SHA-256 signature with an uncompressed public point.
+pub fn verify(point: &[u8; 65], msg: &[u8], sig: &[u8; 64]) -> bool {
     tls::verify_p256_sha256(point, msg, &tls::x509::ecdsa_sig_from_raw(sig))
 }
 
@@ -208,6 +218,14 @@ pub fn point_of(key: &[u8; X963_KEY_LEN]) -> [u8; 65] {
     let mut p = [0u8; 65];
     p.copy_from_slice(&key[..65]);
     p
+}
+
+/// P-256 ECDH, then HMAC over the context and the two public points in canonical order.
+pub fn shared_key(key: &[u8; X963_KEY_LEN], peer: &[u8; 65], context: &str) -> io::Result<[u8; 32]> {
+    let raw = tls::ecdh_p256(key, peer)?;
+    let mine = point_of(key);
+    let (a, b) = if mine <= *peer { (mine, *peer) } else { (*peer, mine) };
+    Ok(crate::tunnel::hmac_sha256(&raw, format!("{TAG} shared|{context}|{}|{}", to_hex(&a), to_hex(&b)).as_bytes()))
 }
 
 // --- credentials --------------------------------------------------------------------
@@ -297,6 +315,8 @@ pub enum Rejection {
     Revoked,
     /// A server certificate whose key is not the credential's.
     WrongKey,
+    /// A proof this server already accepted.
+    Replayed,
 }
 
 impl std::fmt::Display for Rejection {
@@ -309,6 +329,7 @@ impl std::fmt::Display for Rejection {
             Rejection::Expired => "expired",
             Rejection::Revoked => "revoked",
             Rejection::WrongKey => "certificate key is not the credential's",
+            Rejection::Replayed => "proof already used",
         })
     }
 }
@@ -359,7 +380,7 @@ impl Root {
 /// Writes `root.pub` into a machine's fleet dir.
 pub fn write_root_pub(dir: &Path, point: &[u8; 65]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::write(dir.join(ROOT_PUB), format!("{}\n", to_hex(point)))
+    fs::write(root_pub_path(dir), format!("{}\n", to_hex(point)))
 }
 
 // --- the fleet: what every machine checks against --------------------------------
@@ -426,10 +447,6 @@ pub enum Need {
     /// This machine's own credential: another process of the machine the
     /// service runs on (its own WM), never another machine, admin or not.
     ThisMachine,
-    /// A headset viewing an XR session (remote rendering): the admin Mac, or a paired device
-    /// the fleet root signed (a Quest). The service admits it to that XR session only: no
-    /// desktop, and its input reaches only the XR app, as headset data.
-    XrViewer,
 }
 
 /// The one policy check: `require(&peer, Need::Admin)?`.
@@ -439,7 +456,6 @@ pub fn require(peer: &Peer, need: Need) -> Result<(), String> {
         Need::Machine => peer.machine(),
         Need::Node => peer.node(),
         Need::ThisMachine => peer.this_machine(),
-        Need::XrViewer => peer.admin() || peer.role == Role::Paired,
     };
     if ok {
         return Ok(());
@@ -450,7 +466,6 @@ pub fn require(peer: &Peer, need: Need) -> Result<(), String> {
         Need::Machine => format!("{} ({}) is not a fleet machine", peer.name, peer.role.as_str()),
         Need::Node => format!("{} ({}) is not a node credential", peer.name, peer.role.as_str()),
         Need::ThisMachine => format!("{} ({}) is not this machine", peer.name, peer.role.as_str()),
-        Need::XrViewer => format!("{} ({}) is neither the admin nor a paired headset", peer.name, peer.role.as_str()),
     })
 }
 
@@ -461,7 +476,7 @@ impl Fleet {
 
     /// `root.pub` (required) and `revoked` (optional) from `dir`.
     pub fn load(dir: &Path) -> Result<Fleet, String> {
-        let path = dir.join(ROOT_PUB);
+        let path = root_pub_path(dir);
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e} (no fleet root installed)", path.display()))?;
         let root = from_hex::<65>(text.trim()).filter(|p| p[0] == 0x04).ok_or_else(|| format!("{}: not a P-256 point", path.display()))?;
         let revoked = fs::read_to_string(dir.join(REVOKED))
@@ -482,6 +497,11 @@ impl Fleet {
         self.root
     }
 
+    /// The root key as its `root.pub` begins: the key a refusal says it expected.
+    pub fn root_hint(&self) -> String {
+        format!("{}…", to_hex(&self.root[..8]))
+    }
+
     pub fn check_credential(&self, text: &str, now: u64) -> Result<Credential, Rejection> {
         let cred = Credential::parse(text).ok_or(Rejection::Malformed)?;
         cred.check(self, now)?;
@@ -490,7 +510,12 @@ impl Fleet {
 
     /// Checks a client's proof (`MKID ...`) made by [`Me::authorization`] for
     /// the server certificate `bound` (its sha256), arriving from `addr`.
+    /// Stateless: a server uses [`Verifier::check`], which takes a proof once.
     pub fn check_proof(&self, authorization: &str, bound: &[u8; 32], addr: IpAddr, now: u64) -> Result<Peer, Rejection> {
+        self.verify_proof(authorization, bound, addr, now).map(|(peer, _)| peer)
+    }
+
+    fn verify_proof(&self, authorization: &str, bound: &[u8; 32], addr: IpAddr, now: u64) -> Result<(Peer, ProofId), Rejection> {
         let value = authorization.trim().strip_prefix("MKID ").ok_or(Rejection::Malformed)?.trim();
         let (rest, sig) = value.rsplit_once('.').ok_or(Rejection::Malformed)?;
         let (cred, time) = rest.rsplit_once('.').ok_or(Rejection::Malformed)?;
@@ -504,7 +529,10 @@ impl Fleet {
         if time.abs_diff(now) > PROOF_WINDOW {
             return Err(Rejection::Stale);
         }
-        Ok(Peer { name: cred.name, role: cred.role, addr: normalize(addr), from: cred.from, point: cred.point, this_machine: false })
+        let mut r = [0; 32];
+        r.copy_from_slice(&sig[..32]);
+        let id = (time, cred.point, r);
+        Ok((Peer { name: cred.name, role: cred.role, addr: normalize(addr), from: cred.from, point: cred.point, this_machine: false }, id))
     }
 
     /// A server's leaf certificate (DER), seen by a client connecting to
@@ -541,6 +569,12 @@ fn proof_message(bound: &[u8; 32], time: u64) -> String {
 
 const ANNOUNCE_MAGIC: &[u8; 5] = b"MKAN1";
 const ANNOUNCE_DOMAIN: &[u8] = b"mkid1 announce|";
+
+/// The credential a signed announcement carries, unchecked: who it says signed it (for messages;
+/// [`Fleet::check_announcement`] checks it).
+pub fn announcement_credential(bytes: &[u8]) -> Option<Credential> {
+    Credential::parse(split_announcement(bytes)?.0)
+}
 
 /// Whether `bytes` looks like a signed announcement (cheap; check it with
 /// [`Fleet::check_announcement`]).
@@ -646,10 +680,7 @@ impl Me {
     /// A key only this machine and the holder of `peer`'s key can compute
     /// (P-256 ECDH, then HMAC over `context` and both public points).
     pub fn shared_key(&self, peer: &[u8; 65], context: &str) -> io::Result<[u8; 32]> {
-        let raw = tls::ecdh_p256(&self.key, peer)?;
-        let mine = point_of(&self.key);
-        let (a, b) = if mine <= *peer { (mine, *peer) } else { (*peer, mine) };
-        Ok(crate::tunnel::hmac_sha256(&raw, format!("{TAG} shared|{context}|{}|{}", to_hex(&a), to_hex(&b)).as_bytes()))
+        shared_key(&self.key, peer, context)
     }
 }
 
@@ -740,6 +771,35 @@ pub fn is_fleet_endpoint(host_port: &str) -> bool {
     tls::is_fleet_endpoint(host_port)
 }
 
+/// What makes a proof one proof: its time, the signer's key and the
+/// signature's `r`, all decoded. The text has many accepted spellings, and
+/// `(r, n-s)` verifies wherever `(r, s)` does. Time first: oldest in front.
+type ProofId = (u64, [u8; 65], [u8; 32]);
+
+#[derive(Default)]
+struct Accepted {
+    proofs: BTreeSet<ProofId>,
+    /// The cache is over [`REPLAY_CACHE_EXPECTED`] and that was logged.
+    over: bool,
+}
+
+impl Accepted {
+    /// Records a proof that passed its checks at `now`; false when it was
+    /// already accepted. Entries too old to pass again are dropped.
+    fn take(&mut self, id: ProofId, now: u64) -> bool {
+        while self.proofs.first().is_some_and(|(time, ..)| time.saturating_add(PROOF_WINDOW) < now) {
+            self.proofs.pop_first();
+        }
+        let new = self.proofs.insert(id);
+        let over = self.proofs.len() > REPLAY_CACHE_EXPECTED;
+        if over && !self.over {
+            eprintln!("fleet: more than {REPLAY_CACHE_EXPECTED} proofs within {PROOF_WINDOW} s; keeping them all");
+        }
+        self.over = over;
+        new
+    }
+}
+
 /// A server's check of client proofs: its fleet and its own certificate.
 pub struct Verifier {
     fleet: Fleet,
@@ -747,17 +807,24 @@ pub struct Verifier {
     /// The server's own credential name and key: a client proving the same
     /// is this machine.
     own: (String, [u8; 65]),
+    /// The proofs accepted within the window.
+    accepted: Mutex<Accepted>,
 }
 
 impl Verifier {
     /// Checks clients of a server whose certificate has `fingerprint` and
     /// whose own credential is `own`.
     pub fn new(fleet: Fleet, fingerprint: [u8; 32], own: &Credential) -> Verifier {
-        Verifier { fleet, fingerprint, own: (own.name.clone(), own.point) }
+        Verifier { fleet, fingerprint, own: (own.name.clone(), own.point), accepted: Default::default() }
     }
 
+    /// Checks a client's proof and takes it: the same proof is refused from
+    /// then on, however it is spelled.
     pub fn check(&self, authorization: &str, addr: IpAddr, now: u64) -> Result<Peer, Rejection> {
-        let mut peer = self.fleet.check_proof(authorization, &self.fingerprint, addr, now)?;
+        let (mut peer, id) = self.fleet.verify_proof(authorization, &self.fingerprint, addr, now)?;
+        if !self.accepted.lock().unwrap_or_else(|p| p.into_inner()).take(id, now) {
+            return Err(Rejection::Replayed);
+        }
         peer.this_machine = peer.name == self.own.0 && peer.point == self.own.1;
         Ok(peer)
     }
@@ -790,7 +857,7 @@ mod tests {
         let mac = machine(&root, "my-mac", Role::Device, Some("10.77.0.91".parse().unwrap()));
         let text = mac.cred.text();
         assert_eq!(Credential::parse(&text), Some(mac.cred.clone()));
-        assert!(text.starts_with("mkid1.my-mac.device.4000000000.0a4d00de."));
+        assert!(text.starts_with("mkid1.my-mac.device.4000000000.0a4d005b."));
         let six = machine(&root, "n6", Role::Node, Some("fd00::1".parse().unwrap()));
         assert_eq!(Credential::parse(&six.cred.text()), Some(six.cred.clone()));
         assert!(Credential::parse("mkc2.a.lan.1.00").is_none());
@@ -866,6 +933,56 @@ mod tests {
         assert!(admin.admin() && !admin.this_machine());
         // Fleet-level checks never claim it.
         assert!(!fleet.check_proof(&n3.authorization(&fp), &fp, ip, now).unwrap().this_machine());
+    }
+
+    #[test]
+    fn a_server_takes_each_proof_once() {
+        let root = Root::generate().unwrap();
+        let fleet = Fleet::new(root.point(), Default::default());
+        let fp = [5u8; 32];
+        let now = now_secs();
+        let node = machine(&root, "n1", Role::Node, None);
+        let verifier = Verifier::new(fleet.clone(), fp, &node.cred);
+        let ip: IpAddr = "10.77.0.38".parse().unwrap();
+        let proof = node.authorization(&fp);
+        let (rest, sig) = proof.rsplit_once('.').unwrap();
+        let (cred, time) = rest.rsplit_once('.').unwrap();
+        // A refused proof is not taken: here it arrives far too early.
+        assert_eq!(verifier.check(&proof, ip, now - PROOF_WINDOW - 5), Err(Rejection::Stale));
+        assert!(verifier.check(&proof, ip, now).is_ok(), "first use");
+        // The group order n minus s signs the same message with the same r.
+        let order = tls::from_hex::<32>("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551").unwrap();
+        let mut flipped = tls::from_hex::<64>(sig).unwrap();
+        let mut borrow = 0;
+        for i in (0..32).rev() {
+            let d = i16::from(order[i]) - i16::from(flipped[32 + i]) - borrow;
+            borrow = i16::from(d < 0);
+            flipped[32 + i] = d.rem_euclid(256) as u8;
+        }
+        for (case, again) in [
+            ("the same text", proof.clone()),
+            ("upper case signature", format!("{rest}.{}", sig.to_ascii_uppercase())),
+            ("a colon in the signature", format!("{rest}.{}:{}", &sig[..2], &sig[2..])),
+            ("a signed time", format!("{cred}.+{time}.{sig}")),
+            ("a padded time", format!("  {cred}.0{time}.{sig} ")),
+            ("n - s", format!("{rest}.{}", to_hex(&flipped))),
+        ] {
+            assert!(fleet.check_proof(&again, &fp, ip, now).is_ok(), "{case} verifies");
+            assert_eq!(verifier.check(&again, ip, now), Err(Rejection::Replayed), "{case}");
+        }
+        assert!(verifier.check(&node.authorization(&fp), ip, now).is_ok(), "a new proof of the same second");
+        // Past the window the old entries go.
+        let later = now + 2 * PROOF_WINDOW + 5;
+        assert_eq!(verifier.check(&proof, ip, later), Err(Rejection::Stale));
+        let mut accepted = Accepted::default();
+        for n in 0..=REPLAY_CACHE_EXPECTED as u64 {
+            let mut r = [0; 32];
+            r[..8].copy_from_slice(&n.to_be_bytes());
+            assert!(accepted.take((now, [4; 65], r), now), "no live proof is refused");
+        }
+        assert_eq!(accepted.proofs.len(), REPLAY_CACHE_EXPECTED + 1, "no live proof is dropped");
+        assert!(accepted.take((later, [4; 65], [0; 32]), later));
+        assert_eq!(accepted.proofs.len(), 1, "expired proofs are pruned");
     }
 
     #[test]

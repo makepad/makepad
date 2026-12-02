@@ -188,7 +188,7 @@ impl Objects {
         if v.node.states.intersects(States::DISABLED | States::HIDDEN) || !offered {
             return Ok(false);
         }
-        let req = a11y::inject_action(
+        let req = a11y::inject_os_action(
             v.key,
             ActionRequest {
                 req: 0,

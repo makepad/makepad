@@ -19,6 +19,7 @@ pub trait Api {
     fn copy_frame(&mut self, session: &mut Session, source: Id, destination: Id, sequence: u64) -> Result<(), String>;
 }
 
+#[relax_api::relax_api(loader = "the loader's HAL: JIT code reaches it through the `hal_*` ops")]
 impl Hal {
     fn with_dmabuf<R>(&self, session: u32, f: impl FnOnce(&mut dyn Api, &mut Session) -> Result<R, String>) -> Result<R, String> {
         let mut state = crate::lock(&self.state);
@@ -62,7 +63,7 @@ pub use share::copy;
 /// Exports `session`'s shared texture by its `TextureShared` ticket: returns a new descriptor
 /// the caller owns and writes its layout (`copy::Layout::to_words`, 6 words) to `layout`; -1 when
 /// the ticket is unknown or `layout` is short.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_export(session: u32, ticket: u64, layout: &mut [u64]) -> i32 {
     use std::os::fd::IntoRawFd;
     if layout.len() < 6 {
@@ -78,7 +79,7 @@ pub fn hal_dmabuf_export(session: u32, ticket: u64, layout: &mut [u64]) -> i32 {
 
 /// Names the image of descriptor `fd` (taken over, closed on failure) laid out as `layout`
 /// (6 words) for [`hal_dmabuf_read`]; 0 when refused.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_register(fd: i32, layout: &[u64]) -> u64 {
     use std::os::fd::FromRawFd;
     if fd < 0 {
@@ -91,14 +92,60 @@ pub fn hal_dmabuf_register(fd: i32, layout: &[u64]) -> u64 {
     }
 }
 
-#[makepad_relax_api::relax_api]
+/// Copies the single-plane DMA-BUF `fd` (borrowed: the caller keeps it), laid out as `layout`
+/// (6 words), into the registered image `handle` (its top-left), and reads the copy at `probes`
+/// (x, y pairs) into `out`, 4 bytes (BGRA) each: the number of probes read, or -1 with the reason
+/// in [`hal_dmabuf_error`] (an unknown handle, a layout the GPU cannot import, `out` too short, a
+/// GPU error). A browser's accelerated paint reaches its frame ring's slot this way.
+#[relax_api::relax_api]
+pub fn hal_dmabuf_copy(fd: i32, layout: &[u64], handle: u64, probes: &[u32], out: &mut [u8]) -> i64 {
+    let Some(layout) = copy::Layout::from_words(layout) else {
+        failed("a DMA-BUF layout is 6 words".into());
+        return -1;
+    };
+    let points: Vec<[u32; 2]> = probes.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+    if fd < 0 || out.len() < points.len() * 4 {
+        failed(format!("descriptor {fd}, {} probe bytes for {} probes", out.len(), points.len()));
+        return -1;
+    }
+    // SAFETY: the caller keeps `fd` open for the call
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    match copy::copy(fd, layout, handle, &points) {
+        Ok(read) => {
+            for (o, p) in out.chunks_exact_mut(4).zip(&read) {
+                o.copy_from_slice(p);
+            }
+            read.len() as i64
+        }
+        Err(error) => {
+            failed(error);
+            -1
+        }
+    }
+}
+
+/// Writes BGRA rows (`stride` bytes apart) of a `width` x `height` picture into the registered
+/// image `handle` (its top-left): 0, or -1 with the reason in [`hal_dmabuf_error`]. A browser's
+/// software paint reaches its frame ring's slot this way.
+#[relax_api::relax_api]
+pub fn hal_dmabuf_upload(handle: u64, pixels: &[u8], width: u32, height: u32, stride: u64) -> i32 {
+    match copy::upload(handle, pixels, width, height, stride as usize) {
+        Ok(()) => 0,
+        Err(error) => {
+            failed(error);
+            -1
+        }
+    }
+}
+
+#[relax_api::relax_api]
 pub fn hal_dmabuf_release(handle: u64) {
     copy::release(handle)
 }
 
 /// Reads `region` (x, y, width, height) of a registered image into `out` as BGRA: the bytes
 /// written, or -1 (an unknown handle, a region outside it, `out` too short, a GPU error).
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_read(handle: u64, region: &[u32], out: &mut [u8]) -> i64 {
     let Ok(region) = <[u32; 4]>::try_from(region) else { return -1 };
     match copy::read(handle, region) {
@@ -128,7 +175,7 @@ fn failed(error: String) {
 
 /// The text of this thread's last failed DMA-BUF op: its first `out.len()` bytes are written,
 /// its length is returned.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_error(out: &mut [u8]) -> u64 {
     LAST_ERROR.with(|e| {
         let e = e.borrow();
@@ -139,7 +186,7 @@ pub fn hal_dmabuf_error(out: &mut [u8]) -> u64 {
 }
 
 /// A DMA-BUF descriptor without its FDs (`DmaBuf::into_parts` / `from_parts`).
-#[makepad_relax_api::relax_api(plain)]
+#[relax_api::relax_api(plain)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DmabufDesc {
@@ -184,7 +231,7 @@ fn owned(fd: i32) -> Option<OwnedFd> {
 /// Registers the image of descriptor `fd` (and timeline `timeline_fd`, -1 for none; both taken
 /// over) with `session` (`Hal::dmabuf_register`): its ticket, 0 when refused. The producer must
 /// have released the allocation to external ownership.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_import(session: u32, fd: i32, timeline_fd: i32, desc: &DmabufDesc) -> u64 {
     let (Some(fd), timeline) = (owned(fd), owned(timeline_fd)) else {
         failed("no DMA-BUF descriptor".into());
@@ -197,14 +244,14 @@ pub fn hal_dmabuf_import(session: u32, fd: i32, timeline_fd: i32, desc: &DmabufD
 }
 
 /// `Hal::dmabuf_release`: lets go of `session`'s registration `ticket`.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_unregister(session: u32, ticket: u64) {
     Hal::global().dmabuf_release(session, ticket)
 }
 
 /// New copies of the descriptor and timeline FDs of `session`'s shared image `ticket` (the caller
 /// owns them; `fds[1]` -1 when it has no timeline) and its layout; false when unknown.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_presentable(session: u32, ticket: u64, desc: &mut DmabufDesc, fds: &mut [i32]) -> bool {
     use std::os::fd::IntoRawFd;
     let Some(native) = Hal::global().dmabuf_handle(session, ticket) else { failed("shared image ticket expired".into()); return false };
@@ -224,13 +271,13 @@ pub fn hal_dmabuf_presentable(session: u32, ticket: u64, desc: &mut DmabufDesc, 
 }
 
 /// `Hal::dmabuf_acquire`; false: failed.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_acquire(session: u32, texture: Id) -> bool {
     Hal::global().dmabuf_acquire(session, texture).map_err(failed).is_ok()
 }
 
 /// `Hal::dmabuf_write_available`: 1 the writer may write, 0 not yet, -1 failed.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_write_available(session: u32, texture: Id) -> i32 {
     match Hal::global().dmabuf_write_available(session, texture) {
         Ok(available) => available as i32,
@@ -239,7 +286,7 @@ pub fn hal_dmabuf_write_available(session: u32, texture: Id) -> i32 {
 }
 
 /// `Hal::dmabuf_sequence` into `sequence`; false: failed.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_sequence(session: u32, texture: Id, sequence: &mut u64) -> bool {
     match Hal::global().dmabuf_sequence(session, texture) {
         Ok(value) => { *sequence = value; true }
@@ -248,13 +295,13 @@ pub fn hal_dmabuf_sequence(session: u32, texture: Id, sequence: &mut u64) -> boo
 }
 
 /// `Hal::dmabuf_copy_frame`; false: failed.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_copy_frame(session: u32, source: Id, destination: Id, sequence: u64) -> bool {
     Hal::global().dmabuf_copy_frame(session, source, destination, sequence).map_err(failed).is_ok()
 }
 
 /// What `hal_dmabuf_support` found besides the lists.
-#[makepad_relax_api::relax_api(plain)]
+#[relax_api::relax_api(plain)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DmabufSupportInfo {
@@ -270,7 +317,7 @@ pub struct DmabufSupportInfo {
 
 /// `Hal::dmabuf_support`: the render node's path into `node`, the importable formats into
 /// `formats` as (fourcc, modifier) word pairs.
-#[makepad_relax_api::relax_api]
+#[relax_api::relax_api]
 pub fn hal_dmabuf_support(session: u32, formats: &mut [u64], node: &mut [u8]) -> DmabufSupportInfo {
     use std::os::unix::ffi::OsStrExt;
     let Some(support) = Hal::global().dmabuf_support(session) else { return DmabufSupportInfo::default() };

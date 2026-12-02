@@ -54,7 +54,7 @@ impl AppOpenItem {
     pub fn parse(value: &str, cwd: Option<&Path>) -> AppOpenItem {
         if let Some(scheme_len) = url_scheme_len(value) {
             if value[..scheme_len].eq_ignore_ascii_case("file") {
-                if let Some(path) = file_url_path(&value[scheme_len + 1..]) {
+                if let Some(path) = file_url_to_path(&value[scheme_len + 1..]) {
                     return AppOpenItem::Path(path);
                 }
             }
@@ -92,7 +92,7 @@ impl AppOpenItem {
 
 /// The length of `value`'s URL scheme (RFC 3986: a letter, then letters,
 /// digits, `+`, `-`, `.`), when it has one of at least two characters.
-fn url_scheme_len(value: &str) -> Option<usize> {
+pub fn url_scheme_len(value: &str) -> Option<usize> {
     let colon = value.find(':')?;
     let scheme = &value.as_bytes()[..colon];
     let valid = scheme.len() >= 2
@@ -105,7 +105,7 @@ fn url_scheme_len(value: &str) -> Option<usize> {
 
 /// The path of a `file:` URL's remainder (`//host/path` or `/path`),
 /// percent-decoded. Only local hosts are paths.
-fn file_url_path(rest: &str) -> Option<PathBuf> {
+pub fn file_url_to_path(rest: &str) -> Option<PathBuf> {
     let path = match rest.strip_prefix("//") {
         Some(authority_and_path) => {
             let slash = authority_and_path.find('/')?;

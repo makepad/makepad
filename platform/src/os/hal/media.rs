@@ -105,11 +105,13 @@ fn audio_entry_buffer() -> AudioBuffer {
     // Linux and Android transports split every negotiated period into this scratch quantum. Allocate
     // before registering the entry so resize in a realtime callback only changes the length.
     #[cfg(target_os = "linux")]
-    { AudioBuffer::new_with_size(makepad_hal::backend::linux::media::AUDIO_BLOCK_FRAMES, 2) }
+    { AudioBuffer::new_with_size(makepad_hal::linux::AUDIO_BLOCK_FRAMES, 2) }
     #[cfg(target_os = "android")]
-    { AudioBuffer::new_with_size(makepad_hal::backend::android::media::AUDIO_BLOCK_FRAMES, 2) }
+    { AudioBuffer::new_with_size(makepad_hal::android::AUDIO_BLOCK_FRAMES, 2) }
+    // Elsewhere the device picks the period: room for 8192 frames of 8 channels up front, so
+    // the callback's resize only changes the length (a larger period grows it once).
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    { AudioBuffer::default() }
+    { AudioBuffer::new_with_size(8192, 8) }
 }
 
 /// When an audio entry's real-time code is compiled (Relax; nothing to wait for in a rustc build).
@@ -189,13 +191,16 @@ extern "C" fn audio_input_entry(ctx: *mut c_void, block: *mut media::AudioBlock)
     }));
 }
 
-fn permission_code(p: Permission) -> u32 {
-    match p {
-        Permission::AudioInput => media::permission_kind::AUDIO_INPUT,
-        Permission::Camera => media::permission_kind::CAMERA,
-        Permission::HeadsetCamera => media::permission_kind::HEADSET_CAMERA,
-        Permission::SceneAccess => media::permission_kind::SCENE_ACCESS,
-        Permission::Location => media::permission_kind::LOCATION,
+impl Permission {
+    pub(crate) fn hal_code(self) -> u32 {
+        match self {
+            Permission::AudioInput => media::permission_kind::AUDIO_INPUT,
+            Permission::Camera => media::permission_kind::CAMERA,
+            Permission::HeadsetCamera => media::permission_kind::HEADSET_CAMERA,
+            Permission::SceneAccess => media::permission_kind::SCENE_ACCESS,
+            Permission::Location => media::permission_kind::LOCATION,
+            Permission::ScreenCapture => media::permission_kind::SCREEN_CAPTURE,
+        }
     }
 }
 
@@ -205,14 +210,24 @@ fn permission_of(code: u32) -> Permission {
         media::permission_kind::CAMERA => Permission::Camera,
         media::permission_kind::HEADSET_CAMERA => Permission::HeadsetCamera,
         media::permission_kind::SCENE_ACCESS => Permission::SceneAccess,
+        media::permission_kind::SCREEN_CAPTURE => Permission::ScreenCapture,
         _ => Permission::Location,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn permission_screen_capture_wire_round_trip() {
+    let code = Permission::ScreenCapture.hal_code();
+    assert_eq!(code, 5);
+    assert_eq!(permission_of(code), Permission::ScreenCapture);
+    assert_eq!(crate::hosted_relay::permission_from_name("screen_capture"), Some(permission_of(code)));
 }
 
 impl Cx {
     /// A permission check or request: the status arrives as `Event::PermissionResult`.
     pub(crate) fn hal_permission(&mut self, op: u32, permission: Permission, request_id: i32) {
-        self.hal.frames.w.permission(op, permission_code(permission), request_id as u32);
+        self.hal.frames.w.permission(op, permission.hal_code(), request_id as u32);
     }
 
     /// A system haptic (`media::haptic_kind::*`).
@@ -326,14 +341,25 @@ impl Cx {
     /// IOSurface id; luma samples as R8, chroma as RG8 at half size). The app keeps the picture
     /// alive while frames that draw the texture may still run on the GPU.
     pub fn import_picture_plane(&mut self, handle: u64, plane: crate::video_file::PicturePlane) -> Texture {
-        let texture = Texture::new_with_format(self, TextureFormat::VideoYuvPlane);
-        let id = self.hal_external_texture(texture.texture_id());
         let kind = match plane {
             crate::video_file::PicturePlane::Luma => makepad_hal::texture_handle::LUMA,
             crate::video_file::PicturePlane::Chroma => makepad_hal::texture_handle::CHROMA,
         };
-        self.hal.frames.w.texture_import(id, handle, kind);
-        texture
+        self.import_image_handle(handle, kind)
+    }
+
+    /// Import a frame's scene depth as R32F. Sample .r for linear metres along the
+    /// camera's -z axis. Keep the frame's sequence among the four newest pictures while
+    /// a draw may still read the texture.
+    pub fn import_depth_image(&mut self, handle: u64) -> Texture {
+        self.import_image_handle(handle, makepad_hal::texture_handle::DEPTH_METRES)
+    }
+
+    /// Import a frame's confidence map as R8Unorm. Sampling .r gives the UInt8 code
+    /// divided by 255. Keep the frame's sequence among the four newest pictures while
+    /// a draw may still read the texture.
+    pub fn import_confidence_image(&mut self, handle: u64) -> Texture {
+        self.import_image_handle(handle, makepad_hal::texture_handle::CONFIDENCE)
     }
 
     /// A decoder's whole picture the app holds (`DecodedPicture::handle` of a GPU stream
@@ -342,9 +368,13 @@ impl Cx {
     /// (.g = Y', .b = Cb, .r = Cr). Nothing is copied. The app keeps the picture alive while
     /// frames that draw the texture may still run on the GPU.
     pub fn import_picture(&mut self, handle: u64) -> Texture {
+        self.import_image_handle(handle, makepad_hal::texture_handle::VIDEO)
+    }
+
+    fn import_image_handle(&mut self, handle: u64, kind: u32) -> Texture {
         let texture = Texture::new_with_format(self, TextureFormat::VideoYuvPlane);
         let id = self.hal_external_texture(texture.texture_id());
-        self.hal.frames.w.texture_import(id, handle, makepad_hal::texture_handle::VIDEO);
+        self.hal.frames.w.texture_import(id, handle, kind);
         texture
     }
 
@@ -390,12 +420,13 @@ impl Cx {
                 camera_source = media::pack_u64s(&[input.0 .0, format.0 .0]);
                 (media::src_kind::MEMORY, &camera_source)
             }
+            // Unreachable: session sources returned through hal_start_software_video above.
             VideoSource::PlaybackSession(..) | VideoSource::Session(..) => return,
         };
         if let Some(mut old) = self.hal.software_videos.remove(&video_id) {
             old.cleanup();
         }
-        self.hal.native_videos.insert(video_id, super::software_video::NativeVideo { texture, source: source.clone(), autoplay, looping, waiting_since: None, swallow_release: false });
+        self.hal.native_videos.insert(video_id, super::software_video::NativeVideo::new(texture, source.clone(), autoplay, looping));
         mode |= kind << media::video_mode::SRC_SHIFT;
         let Some(texture) = texture else {
             self.hal.frames.w.video_prepare(Id::NONE, mode | media::video_mode::AUDIO_ONLY, video_id.0, Id::NONE, Id::NONE, Id::NONE, bytes);
@@ -414,8 +445,15 @@ impl Cx {
         if self.hal_software_video_control(video_id, op, arg) {
             return;
         }
-        if op == media::video_op::CLEANUP {
-            self.hal_release_camera_preview(video_id);
+        match op {
+            media::video_op::PLAY | media::video_op::RESUME | media::video_op::PAUSE => {
+                if let Some(native) = self.hal.native_videos.get_mut(&video_id) {
+                    native.playing = op != media::video_op::PAUSE;
+                    native.settle(std::time::Instant::now());
+                }
+            }
+            media::video_op::CLEANUP => self.hal_release_camera_preview(video_id),
+            _ => {}
         }
         self.hal.frames.w.video_control(video_id.0, op, arg);
     }
@@ -432,14 +470,10 @@ impl Cx {
         match event {
             HalEvent::VideoPrepared { video, size, duration_ms, seekable, tracks } => {
                 crate::trace!("media", "VideoPrepared video {video:x} {}x{} {duration_ms} ms seekable {seekable}", size[0], size[1]);
-                // a native player with a picture to show owes a frame soon
                 if let Some(native) = self.hal.native_videos.get_mut(&LiveId(video)) {
-                    // GStreamer owns its negotiation/fallback timing on Linux, including
-                    // paused and live sources. The AVFoundation watchdog stays on macOS.
-                    #[cfg(not(target_os = "linux"))]
-                    { native.waiting_since = (size[0] > 0 && size[1] > 0).then(std::time::Instant::now); }
-                    #[cfg(target_os = "linux")]
-                    { native.waiting_since = None; }
+                    // GStreamer owns its negotiation and fallback timing on Linux.
+                    native.owes_picture = !cfg!(target_os = "linux") && size[0] > 0 && size[1] > 0;
+                    native.settle(std::time::Instant::now());
                 }
                 let (video_tracks, audio_tracks) = media::read_tracks(tracks);
                 self.call_event_handler(&Event::VideoPlaybackPrepared(VideoPlaybackPreparedEvent {
@@ -461,7 +495,8 @@ impl Cx {
                     }
                 }
                 if let Some(native) = self.hal.native_videos.get_mut(&LiveId(video)) {
-                    native.waiting_since = None;
+                    native.owes_picture = false;
+                    native.settle(std::time::Instant::now());
                 }
                 self.call_event_handler(&Event::VideoTextureUpdated(VideoTextureUpdatedEvent {
                     video_id: LiveId(video),
@@ -639,7 +674,7 @@ impl Cx {
             HalEvent::MidiData { .. } => {}
             #[cfg(target_os = "linux")]
             HalEvent::ScreenSurface { window, size: _, handle } => {
-                let lease = makepad_hal::backend::linux::media::capture_surface::take_lease(self.hal.frames.w.session(), handle);
+                let lease = makepad_hal::linux::capture_surface::take_lease(self.hal.frames.w.session(), handle);
                 if lease.found() {
                     let (width, height) = (lease.width(), lease.height());
                     crate::screen_capture::deliver_capture_surface(Some(window.index as usize), crate::screen_capture::ScreenCaptureSurface {
@@ -653,7 +688,7 @@ impl Cx {
 }
 
 #[cfg(target_os = "linux")]
-impl crate::screen_capture::MappedCapture for makepad_hal::backend::linux::media::capture_surface::CaptureLease {
+impl crate::screen_capture::MappedCapture for makepad_hal::linux::capture_surface::CaptureLease {
     fn bytes(&self) -> &[u8] { self.bytes() }
     fn stride(&self) -> usize { self.width() as usize * 4 }
     fn bgra(&self) -> bool { self.bgra() }

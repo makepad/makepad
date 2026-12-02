@@ -3,7 +3,9 @@ pub mod gl_render_bridge;
 pub mod home;
 /// Allocator swaps (before/after loading something that replaces the process allocator).
 pub use makepad_alloc_epoch as alloc_epoch;
+pub use makepad_alloc_guard as alloc_guard;
 pub mod archive_cache;
+pub mod confine;
 pub mod folder_access;
 pub mod os;
 #[cfg(all(not(target_arch = "wasm32"), feature = "web-protocol"))]
@@ -18,8 +20,8 @@ mod web_alloc;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 #[global_allocator]
-static WEB_GLOBAL_ALLOCATOR: web_alloc::ThreadCachingAllocator =
-    web_alloc::ThreadCachingAllocator::new();
+static WEB_GLOBAL_ALLOCATOR: alloc_guard::Guarded<web_alloc::ThreadCachingAllocator> =
+    alloc_guard::Guarded(web_alloc::ThreadCachingAllocator::new());
 
 #[macro_use]
 pub mod log;
@@ -28,10 +30,13 @@ pub mod log;
 mod cx;
 mod arc_string_mut;
 mod cx_api;
+pub mod ar;
 mod shared_bytes;
 
 pub mod action;
 pub mod a11y;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_alloc;
 pub use makepad_a11y as a11y_tree;
 pub mod game_input;
 pub mod frame_trace;
@@ -43,6 +48,7 @@ pub mod midi;
 pub mod midi_inject;
 pub mod script;
 pub mod thread;
+pub mod ui_progress;
 pub mod storage;
 pub mod video;
 pub mod native_layer;
@@ -72,6 +78,9 @@ pub mod draw_shader_layout;
 mod draw_vars;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame_build;
+pub(crate) mod instance_store;
+#[cfg(not(target_arch = "wasm32"))]
+mod draw_damage;
 pub mod shader_pack;
 pub mod collect;
 pub mod splash_blank;
@@ -103,14 +112,18 @@ mod gpu_info;
 mod id_pool;
 pub mod ime;
 pub mod live_reload;
+pub mod script_mod_doc;
 mod macos_menu;
 pub mod tray;
+pub mod notification;
 mod performance_stats;
 pub mod memory_watchdog;
 pub mod perf_monitor;
 pub mod thread_counters;
 pub mod gpu_frame_timer;
 pub mod pass_load;
+#[cfg(not(target_arch = "wasm32"))]
+mod first_draw;
 pub mod gpu_admission;
 pub mod sploded;
 pub mod pick;
@@ -118,6 +131,7 @@ pub mod permission;
 mod screen;
 mod texture;
 mod uniform_buffer;
+pub mod uniform_stream;
 mod window;
 /// The XR room field (surfaces as a signed distance field): `makepad_tsdf`, its process-wide store.
 pub mod xr_tsdf;
@@ -127,6 +141,7 @@ pub mod web_socket;
 pub mod audio_stream;
 
 pub mod file_dialogs;
+pub mod print;
 pub mod hosted_relay;
 
 mod media_api;
@@ -143,6 +158,9 @@ pub mod font_policy;
 #[macro_use]
 mod app_main;
 pub mod remote;
+// The remote's commands as the AI services' manifest describes them: native, as the remote
+// (makepad-remote) is; the web has neither.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod remote_schema;
 // the profiler stream of a native build (a `makepad run` app serves it from relax inspect)
 #[cfg(all(not(relax), any(target_os = "macos", target_os = "linux")))]
@@ -153,9 +171,11 @@ pub mod prof_sampler;
 pub mod devtools;
 pub mod pixel_probe;
 pub mod screen_capture;
+pub mod desktop_capture;
 pub mod system_info;
 pub mod clipboard_read;
 pub mod window_snapshot;
+pub mod audio_mute;
 pub mod audio_output_tap;
 pub mod log_ring;
 
@@ -195,12 +215,12 @@ pub fn host_dark() -> Option<bool> {
 #[cfg(all(target_os = "android", not(relax)))]
 pub use crate::app_main::android_on_load;
 pub use crate::app_main::{
-    admitted_by_window_manager, attach_parent_console, discover_window_manager, hosted_by_window_manager, is_window_manager, launched_by_host, set_menu_bar_app, set_outlives_window_manager,
-    new_cx_with_font_set, resolve_studio_http, run_app, set_window_manager, should_run_stdin_loop_from_env, WmAdmission,
+    attach_parent_console, hosted_by_window_manager, is_window_manager, launched_by_host, launched_by_window_manager, set_menu_bar_app, set_outlives_window_manager,
+    new_cx_with_font_set, resolve_studio_http, run_app, set_window_manager, should_run_stdin_loop_from_env, name_for_window_manager,
 };
 // Working-tree startup instrumentation (`MAKEPAD_TRACE=startup`).
 pub use crate::cx::{
-    first_present_seen, launched_hidden_until_first_present,startup_trace_first_present,
+    first_present_seen, launched_hidden_until_first_present, relax_app_main, startup_trace_first_present,
     startup_acc, startup_since_exec_ms, startup_trace, startup_trace_enabled, startup_trace_flush,
 };
 pub use crate::cx_api::can_play_type;
@@ -230,6 +250,14 @@ pub use makepad_hal::window_controls;
 #[path = "../hal/src/window_controls.rs"]
 pub mod window_controls;
 
+/// A window's points and dpi to its pixels: the HAL's one conversion, compiled in directly on the
+/// web as well, so an app host sizes a window's frames the same way on every target.
+#[cfg(not(target_arch = "wasm32"))]
+pub use makepad_hal::window_size;
+#[cfg(target_arch = "wasm32")]
+#[path = "../hal/src/window_size.rs"]
+pub mod window_size;
+
 pub use makepad_futures;
 pub use makepad_script_std::makepad_network;
 pub use makepad_script_std::makepad_script;
@@ -249,7 +277,8 @@ pub use {
         component::{ComponentInfo, ComponentRegistries, ComponentRegistry},
         cursor::MouseCursor,
         cx::{Cx, CxMemoryReport, CxRef, GpuBackend, LinuxWindowParams, OsType},
-        cx_api::{ CxOsApi, CxOsOp, CxThreadPriority, HapticFeedback, OpenUrlInPlace, ScreenEdges},
+        ar::{ArCaps, ArConfig, ArFrameEvent, ArHit, ArSessionState, ArStateEvent, ArTracking, ArTrackingReason, ThermalState},
+        cx_api::{ CxOsApi, CxOsOp, CxThreadPriority, HapticFeedback, OpenUrlInPlace, ScreenEdges, XrDisplayKind},
         display_context::{DisplayContext, NativeAppearance, ScreenOrientation, SystemBarAppearance},
         font_policy::{
             extend_font_asset_manifest, font_asset_manifest_len, FontAsset, FontChain, FontPolicy,
@@ -267,11 +296,12 @@ pub use {
         draw_matrix::DrawMatrix,
         draw_pass::{
             CxDrawPassParent, CxDrawPassRect, DrawPass, DrawPassClearColor, DrawPassClearDepth,
-            DrawPassId, ScriptDrawPass, union_rects,
+            DrawPassId, PassLayout, ScriptDrawPass, union_rects,
         },
         draw_vars::{DrawVars, DRAW_CALL_MAX_UNIFORM_FLOATS, DRAW_CALL_TEXTURE_SLOTS},
         sploded::{SplodedParams, SplodedView},
         event::{
+            file_url_to_path, url_scheme_len,
             AppOpenEvent,
             AppOpenItem,
             AppOpenSource,
@@ -321,6 +351,7 @@ pub use {
             ImeAction,
             ImeActionEvent,
             Inset,
+            EditModifier,
             KeyCode,
             KeyEvent,
             KeyFocusEvent,
@@ -369,6 +400,7 @@ pub use {
             FileDialog, FileDialogAction, VirtualFile, VirtualFileLimits,
             DEFAULT_VIRTUAL_FILE_SIZE_LIMIT,
         },
+        print::{PrintId, PrintJob, PrintResult, PrintResultEvent},
         game_input::*,
         geometry::{CxGeometry, Geometry, GeometryId, IndexData, VertexData},
         draw_shader::{
@@ -383,6 +415,7 @@ pub use {
         },
         macos_menu::MacosMenu,
         tray::{TrayClickEvent, TrayIcon, TrayImage, TrayMenuEvent, TrayMenuItem},
+        notification::{Notification, NotificationClickEvent},
         media_api::CxMediaApi,
         media_host::{MediaControlBridge, MediaEventBridge, MediaTextureBridge, MediaTextureInfo},
         media_plugin::{
@@ -402,16 +435,18 @@ pub use {
             unregister_media_playback_session, MediaPlaybackSessionId,
         },
         script::vm::*,
+        script::reload::ScriptVmReload,
         screen::{fit_window_rect_to_screens, linux_screen_names, screens, ScreenGeom, MIN_WINDOW_SIZE},
-        shared_bytes::{MappedBytes, SharedBytes, SharedBytesStats},
+        shared_bytes::{MappedBytes, HostBuf, HostBufStats, Scalar},
         storage::{
             StorageError, StorageHandle, StorageList, StorageOp, StorageRequestId,
             StorageEstimate, StorageResponse, StorageResult, StorageStat, DEFAULT_STORAGE_VALUE_CAP,
             MAX_STORAGE_KEY_BYTES, MAX_STORAGE_LIST_LIMIT, MAX_STORAGE_NAMESPACE_BYTES,
         },
-        texture::{ReadbackTicket, ReadbackRequest, ReadbackError, TextureReadback, TEXTURE_READBACK_MAX_BYTES,
+        texture::{ReadbackTicket, ReadbackRequest, ReadbackError, TextureReadback, TEXTURE_READBACK_MAX_BYTES, STAGED_UPLOAD_BYTES,
             image_cache_use_mipmaps, Texture, TextureAnimation, TextureFormat, TextureId,
             TextureSize, TextureUpdated, TextureWrap, CompressedTextureFormat,
+            VolumeCaps, VolumeDesc, VolumeFormat, VolumeRegion, VolumeTextureError,
         },
         thread::*,
         ui_runner::*,
@@ -425,7 +460,7 @@ pub use {
         web_socket::{WebSocket, WebSocketMessage},
         window::{
             CxWindowPool, MacosWindowChrome, MacosWindowConfig, MacosWindowKind, MacosWindowLevel,
-            ScriptWindowHandle, WaylandDecorationPreference, WindowBackdrop, WindowHandle,
+            NoticePlace, ScreenCorner, ScriptWindowHandle, WaylandDecorationPreference, WindowBackdrop, WindowHandle,
             WindowIcon, WindowIconBuffer, WindowId, WindowVisuals, badge_window_title, test_lane,
         },
         window_snapshot::WindowSnapshotState,
@@ -437,7 +472,7 @@ pub use {
     app_main::*,
     arc_string_mut::ArcStringMut,
     component_list::ComponentList,
-    component_map::ComponentMap,
+    component_map::{ComponentMap, FastHashMap, FastHashSet},
     //makepad_image_formats::image,
     log::*,
     makepad_math::makepad_micro_serde,
@@ -457,6 +492,7 @@ pub use {
     smallvec::SmallVec,
 };
 
+pub use crate::draw_shader::CullMode;
 /// The compiled-shader handle the const-table API is keyed by
 /// (`Cx::shader_const_table`, `shader_const_patch`, `shader_const_reset`).
 pub use crate::draw_shader::DrawShaderId;
@@ -469,3 +505,8 @@ pub use crate::collect::{ScanEvent, Scanner};
 
 pub mod restart;
 pub mod engine_request;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu_compute;
+#[cfg(not(target_arch = "wasm32"))]
+pub use gpu_compute::{GpuBuffer, GpuBufferFlags, ComputeKernel, ComputeParams, ComputePass};

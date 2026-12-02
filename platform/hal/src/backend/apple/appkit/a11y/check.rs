@@ -83,7 +83,7 @@ fn check_main(key: u64, act: bool, cancelled: &std::sync::atomic::AtomicBool) ->
         }
     });
     let mut seen = HashSet::new();
-    let mut pressable = nil;
+    let mut pressable = None;
     unsafe {
         let is_element: BOOL = msg_send![v, isAccessibilityElement];
         let role: ObjcId = msg_send![v, accessibilityRole];
@@ -221,11 +221,11 @@ fn check_main(key: u64, act: bool, cancelled: &std::sync::atomic::AtomicBool) ->
                     check.actions += 1;
                 }
             }
-            if pressable == nil
+            if pressable.is_none()
                 && n.actions.contains(press_action(n))
                 && !n.states.contains(States::DISABLED)
             {
-                pressable = obj;
+                pressable = Some((obj, id, press_action(n)));
             }
             let custom: ObjcId = msg_send![obj, accessibilityCustomActions];
             let count: usize = msg_send![custom, count];
@@ -343,11 +343,10 @@ fn check_main(key: u64, act: bool, cancelled: &std::sync::atomic::AtomicBool) ->
             "tree changed during check; retry on settled UI",
         );
         if act && !cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            if pressable == nil {
-                check.test(false, tree.root, "no pressable element");
-            } else {
+            if let Some((pressable, node, action)) = pressable {
                 CHECK_REQUEST.with(|c| c.set(None));
                 CHECK_ACTION.with(|c| c.set(true));
+                hal::announce_self_check(key, node, action);
                 let accepted: BOOL = msg_send![pressable, accessibilityPerformPress];
                 CHECK_ACTION.with(|c| c.set(false));
                 check.request = CHECK_REQUEST.with(|c| c.take());
@@ -356,6 +355,8 @@ fn check_main(key: u64, act: bool, cancelled: &std::sync::atomic::AtomicBool) ->
                     tree.root,
                     "press rejected",
                 );
+            } else {
+                check.test(false, tree.root, "no pressable element");
             }
         }
     }

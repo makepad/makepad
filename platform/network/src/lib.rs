@@ -1,3 +1,9 @@
+// thread-locals take no pthread key each on Android (libs/thread_local)
+#[macro_use(thread_local)]
+extern crate makepad_thread_local;
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub mod at_rest;
 pub mod backend;
 // The blocking client is a native socket API; wasm uses the async web backend.
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
@@ -12,6 +18,8 @@ pub mod http_server;
 // May this process touch the local network (macOS Local Network privacy): the one rule.
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod lan;
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub mod netconfig;
 // MAKEPAD_NET_AUDIT=1: every socket this process holds, logged (lan.rs).
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod socket_audit;
@@ -40,6 +48,10 @@ pub mod mpsc;
 // The blocking TCP websocket is native-only; wasm uses backend::web.
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 pub mod plain_web_socket;
+// Peer-to-peer reach: self-address discovery, router port mapping, hole punching, address words.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+pub mod p2p;
 pub mod runtime;
 pub mod runtime_handle;
 pub mod socket_stream;
@@ -60,10 +72,11 @@ pub mod web_socket_parser;
 
 pub const HTTP_BODY_LIMIT_ERROR: &str = "response body exceeds configured limit";
 
+pub use crate::at_rest::{at_rest_protection, exclude_from_backups, protect_at_rest, unprotect_at_rest, Protection};
 pub use crate::backend::{EventSink, NetworkBackend, UnsupportedBackend};
 pub use crate::http_server::{
-    start_http_server, HttpServer, HttpServerRequest, HttpServerResponse, HttpServerThread,
-    HttpServerResponseSender,
+    start_http_server, start_http_server_with, HttpListenerOptions, HttpServer, HttpServerRequest,
+    HttpServerResponse, HttpServerResponseSender, HttpServerThread, HttpStream,
 };
 pub use crate::runtime::{NetworkConfig, NetworkRuntime};
 pub use crate::runtime_handle::NetworkRuntimeHandle;
@@ -77,7 +90,7 @@ pub use crate::ui_signal::{
     ReceiverAlreadyTaken, SignalFromUI, SignalToUI, ToUIOneshotReceiver, ToUIOneshotSender,
     ToUIReceiver, ToUISender, UiWaker,
 };
-pub use crate::utils::HttpServerHeaders;
+pub use crate::utils::{clone_tcp, HttpServerHeaders};
 pub use crate::web_socket_parser::{
     ServerWebSocketError, ServerWebSocketMessage, ServerWebSocketMessageFormat,
     ServerWebSocketMessageHeader, WebSocketError, WebSocketMessage as ParsedWebSocketMessage,

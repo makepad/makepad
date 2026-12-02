@@ -16,15 +16,17 @@
 //! origin in the child's window space, and the first one paces the child's
 //! `Tick`s for all of them.
 
+use crate::hub::WebSocketOut;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use makepad_app_registry::{AppEntry, AppLaunch, BuildPolicy, LaunchEvent, LaunchKind, ProcessOutput, Runner};
+use makepad_app_registry::{AppEntry, AppLaunch, BuildPolicy, ChildMode, LaunchEvent, LaunchKind, ProcessOutput, Runner};
 use makepad_error_log::log;
 use makepad_platform::thread::{SignalToUI, TaskHandle, TaskPool, ThreadOptions, ThreadSpawner};
 use makepad_platform::*;
+use makepad_platform::clipboard_read::ClipboardWrite;
 use makepad_studio_protocol::{AppToStudio, ChildRelay, HostRelay, StudioToApp};
 
 use crate::hub::{AppHub, ClientId, HubEvent};
@@ -56,7 +58,7 @@ pub enum Life {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Home {
     /// A fresh folder of its own (`SANDBOX_HOME`/`MAKEPAD_HOME`), deleted
-    /// after it exits: a demo starts from a clean state.
+    /// after it exits: the child starts from a clean state.
     Scratch,
     /// The person's own home: what the child keeps (a browser profile)
     /// survives it.
@@ -70,7 +72,7 @@ pub struct ChildSpec {
     pub app: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
-    /// Audible; otherwise it runs with `SANDBOX_MUTE=1`.
+    /// Audible; otherwise it runs with `MAKEPAD_MUTE=1`.
     pub audio: bool,
     pub home: Home,
     pub policy: BuildPolicy,
@@ -145,13 +147,17 @@ pub struct Slot<K, X> {
     pub launch: Option<AppLaunch>,
     pub client: ClientId,
     child: Option<Child>,
-    sender: Option<Sender<Vec<u8>>>,
+    /// Kept for pipe output that reaches a pump after a failed exit.
+    failed_exit: Option<ExitStatus>,
+    sender: Option<Sender<WebSocketOut>>,
     /// When it was launched.
     pub born: f64,
     /// Its scratch folder: the logs, and the home of a `Home::Scratch` child.
     pub folder: PathBuf,
     /// What the owner keeps per slot.
     pub extra: X,
+    /// The richer flavours the child sent ahead of its next copy's text.
+    clip_flavours: Option<makepad_platform::window_controls::HostedClipboard>,
 }
 
 impl<K, X> Slot<K, X> {
@@ -178,6 +184,7 @@ impl<K, X> Slot<K, X> {
         }
         let Some(target) = self.hosted.target() else { return };
         let mut hosted = HostedApp::new(Clock { now: Cx::monotonic_now, wall_now: Cx::time_now });
+        hosted.input_peer = self.hosted.input_peer.clone();
         hosted.set_frames_external(self.spec.frames_external);
         hosted.set_paces_ticks(cx, false);
         hosted.start(cx);
@@ -226,7 +233,6 @@ struct Closing {
     label: String,
     child: Option<Child>,
     reaper: Option<TaskHandle<()>>,
-    busy_logged: bool,
     folder: PathBuf,
 }
 
@@ -325,10 +331,12 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
             launch: None,
             client,
             child: None,
+            failed_exit: None,
             sender: None,
             born: Cx::monotonic_now(),
             folder,
             extra,
+            clip_flavours: None,
         });
         self.slots.last_mut().unwrap()
     }
@@ -373,7 +381,7 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
         let pool = self.pool.clone();
         let output = self.output_tx.clone();
         let (spec, folder, client) = (&slot.spec, &slot.folder, slot.client);
-        let (pending, child) = AppLaunch::start(entry, Runner::Native, makepad_app_registry::repo_root(), spec.args.clone(), policy, slot.hold_build, |cmd, kind| {
+        let (pending, child) = AppLaunch::start(entry, Runner::Native, ChildMode::Wire, makepad_app_registry::repo_root(), spec.args.clone(), policy, slot.hold_build, |cmd, kind| {
             spawn_process(&spawner, &pool, spec, folder, client, port, entry.bin, cmd, kind, output.clone())
         })?;
         slot.life = if pending.is_building() { Life::Building } else { Life::Starting };
@@ -404,9 +412,9 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
             } else {
                 launch::kill_child_group(&mut child, launch::GROUP_KILL_GRACE, &self.pool);
             }
-            self.closing.push(Closing { label: slot.label.clone(), child: Some(child), reaper: None, busy_logged: false, folder: slot.folder.clone() });
+            self.closing.push(Closing { label: slot.label.clone(), child: Some(child), reaper: None, folder: slot.folder.clone() });
         }
-        self.retry_closing(cx);
+        self.poll_closing();
     }
 
     /// Quit every child.
@@ -424,16 +432,8 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
         self.hub_failed = false;
     }
 
-    fn retry_closing(&mut self, cx: &mut Cx) {
-        if self.poll_closing() {
-            self.wake_at(cx, Cx::monotonic_now() + 0.05);
-        }
-    }
-
-    /// True when a reaper could not start (the pool is busy): the owner
-    /// of the pump retries a moment later.
-    fn poll_closing(&mut self) -> bool {
-        let mut busy = false;
+    /// Submit each pending reaper once; a closed pool stops its child group.
+    fn poll_closing(&mut self) {
         self.closing.retain(|closing| !closing.reaper.as_ref().is_some_and(TaskHandle::is_finished));
         for closing in &mut self.closing {
             let Some(child) = closing.child.take() else { continue };
@@ -441,16 +441,12 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
             match launch::reap_closed_child(child, &self.pool, move || clear_folder(&folder)) {
                 Ok(task) => closing.reaper = Some(task),
                 Err(child) => {
-                    if !closing.busy_logged {
-                        log!("{} {}: shutdown worker busy; retrying", self.name, closing.label);
-                    }
-                    closing.busy_logged = true;
-                    closing.child = Some(child);
-                    busy = true;
+                    log!("{} {}: shutdown worker unavailable; stopping process group", self.name, closing.label);
+                    launch::reap_child_group(child, launch::GROUP_KILL_GRACE, &self.pool);
                 }
             }
         }
-        busy
+        self.closing.retain(|closing| closing.child.is_some() || closing.reaper.is_some());
     }
 
     /// Pump the hub once at monotonic time `at` (an owner's deadline: a
@@ -489,8 +485,16 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
                     _ => Vec::new(),
                 };
                 let text = e.content.text.clone().unwrap_or_default();
+                let write = ClipboardWrite { text: text.clone(), html: e.content.html.clone(), markdown: e.content.markdown.clone() };
+                let flavours = write.hosted(request_id);
                 if let Some(slot) = self.slots.iter_mut().find(|slot| slot.client == client) {
-                    slot.hosted.send(vec![StudioToApp::Relay(HostRelay::Clipboard { request_id, text, png })]);
+                    // the flavours go just ahead of the answer
+                    let mut msgs = Vec::new();
+                    if flavours.any() {
+                        msgs.push(StudioToApp::Custom(flavours.to_json()));
+                    }
+                    msgs.push(StudioToApp::Relay(HostRelay::Clipboard { request_id, text, png }));
+                    slot.hosted.send(msgs);
                 }
             }
         }
@@ -513,12 +517,15 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
     }
 
     fn pump(&mut self, cx: &mut Cx) {
-        self.retry_closing(cx);
+        self.poll_closing();
         while let Some(event) = self.hub.as_ref().and_then(|hub| hub.rx.try_recv().ok()) {
             match event {
-                HubEvent::Connected { client, socket, sender } => {
+                HubEvent::Connected { client, socket, sender, input_peer, .. } => {
                     self.sockets.insert(socket, client);
                     if let Some(slot) = self.slots.iter_mut().find(|slot| slot.client == client) {
+                        for window in slot.windows_mut() {
+                            window.set_input_peer(input_peer.clone());
+                        }
                         slot.sender = Some(sender);
                     }
                 }
@@ -533,7 +540,7 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
                 HubEvent::FromApp { client, msgs } => {
                     let Some(slot) = self.slots.iter_mut().find(|slot| slot.client == client) else { continue };
                     for msg in msgs {
-                        route(cx, slot, client, msg, &mut self.events, &mut self.clipboard_reads);
+                        route(cx, self.name, slot, client, msg, &mut self.events, &mut self.clipboard_reads);
                     }
                 }
             }
@@ -551,6 +558,15 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
         let port = self.hub.as_ref().map_or(0, |hub| hub.port);
         let spawner = cx.thread_spawner();
         for slot in &mut self.slots {
+            if let Some(status) = slot.failed_exit {
+                if let Some(words) = slot.launch.as_mut().and_then(AppLaunch::new_last_words) {
+                    let log_path = slot.folder.join("app.log");
+                    log!("{} {}: its last words: {words} — see {}", self.name, slot.label, log_path.display());
+                    slot.life = Life::Exited(format!("{status}: {words} — see {}", log_path.display()));
+                    self.events.push(ChildEvent::Changed(slot.key.clone()));
+                }
+                continue;
+            }
             if !matches!(slot.life, Life::Building | Life::Live | Life::Starting) {
                 continue;
             }
@@ -573,8 +589,17 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
                 }
                 Ok(Some(LaunchEvent::Exited(status))) => {
                     self.events.push(ChildEvent::Changed(slot.key.clone()));
-                    log!("{} {}: exited ({status})", self.name, slot.label);
-                    slot.life = Life::Exited(status.to_string());
+                    let mut detail = String::new();
+                    if !status.success() {
+                        slot.failed_exit = Some(status);
+                        let log_path = slot.folder.join("app.log");
+                        if let Some(words) = pending.last_words_at_exit(|| app_log_tail(&log_path).unwrap_or_default()) {
+                            detail = format!(": {words}");
+                        }
+                        detail.push_str(&format!(" — see {}", log_path.display()));
+                    }
+                    log!("{} {}: exited ({status}){detail}", self.name, slot.label);
+                    slot.life = Life::Exited(format!("{status}{detail}"));
                     slot.sender = None;
                     for hosted in slot.windows_mut() {
                         hosted.clear_run_target(cx);
@@ -607,7 +632,7 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
         if let Some(mut child) = slot.child.take() {
             // It may not read this host's Kill: its process group goes.
             launch::kill_child_group(&mut child, launch::GROUP_KILL_GRACE, &self.pool);
-            self.closing.push(Closing { label: slot.label.clone(), child: Some(child), reaper: None, busy_logged: false, folder: slot.folder.clone() });
+            self.closing.push(Closing { label: slot.label.clone(), child: Some(child), reaper: None, folder: slot.folder.clone() });
         }
         slot.sender = None;
         slot.launch = None;
@@ -618,7 +643,7 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
         slot.life = Life::Missing(stale_message(&label, makepad_app_registry::repo_root().is_some()));
         self.events.push(ChildEvent::Changed(slot.key.clone()));
         self.slots.insert(at, slot);
-        self.retry_closing(cx);
+        self.poll_closing();
     }
 
     /// Send what the hosted windows queued.
@@ -629,7 +654,7 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
                 let outgoing = hosted.take_outgoing();
                 let Some(sender) = &sender else { continue };
                 for (_, bin) in outgoing {
-                    let _ = sender.send(bin);
+                    let _ = sender.send(WebSocketOut::Binary(bin));
                 }
             }
         }
@@ -644,13 +669,29 @@ impl<K: Clone + PartialEq, X> Children<K, X> {
     }
 }
 
+/// Direct app launches send stderr to the file. Read its final lines once
+/// at exit, even if a helper still has the file open.
+fn app_log_tail(path: &Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Route one message of a child to the window it is for.
-fn route<K: Clone, X>(cx: &mut Cx, slot: &mut Slot<K, X>, client: ClientId, msg: AppToStudio, events: &mut Vec<ChildEvent<K>>,
+fn route<K: Clone, X>(cx: &mut Cx, name: &str, slot: &mut Slot<K, X>, client: ClientId, msg: AppToStudio, events: &mut Vec<ChildEvent<K>>,
     clipboard_reads: &mut HashMap<u64, (ClientId, u64)>) {
     match msg {
         // The children share the host's clipboard: a child's copy is the host's (which, hosted
         // itself, hands it on to its own host), a child's read is answered from it.
-        AppToStudio::SetClipboard(text) => cx.copy_to_clipboard(&text),
+        AppToStudio::SetClipboard(text) => {
+            // the flavours the child sent just ahead of its text
+            cx.copy_to_clipboard_flavours(ClipboardWrite::with_hosted(text, slot.clip_flavours.take()));
+        }
         AppToStudio::Relay(ChildRelay::SetPrimarySelection { text }) => cx.set_primary_selection(&text),
         AppToStudio::Relay(ChildRelay::ReadClipboard { request_id }) => {
             clipboard_reads.insert(cx.read_clipboard(), (client, request_id));
@@ -680,6 +721,10 @@ fn route<K: Clone, X>(cx: &mut Cx, slot: &mut Slot<K, X>, client: ClientId, msg:
             }
         }
         AppToStudio::Custom(json) => {
+            if let Some(flavours) = makepad_platform::window_controls::HostedClipboard::parse(&json) {
+                slot.clip_flavours = Some(flavours);
+                return;
+            }
             if let Some(caps) = makepad_platform::ime::HostedPointerCaps::parse(&json) {
                 for hosted in slot.windows_mut() {
                     hosted.set_pointer_caps(caps.clone());
@@ -695,6 +740,9 @@ fn route<K: Clone, X>(cx: &mut Cx, slot: &mut Slot<K, X>, client: ClientId, msg:
             } else if let AppToStudio::Custom(json) = msg {
                 events.push(ChildEvent::Custom { key: slot.key.clone(), json });
             }
+        }
+        AppToStudio::LogItem(item) => {
+            log!("{} {}: {}", name, slot.label, item.message);
         }
         other => {
             if !slot.hosted.on_app_message(cx, &other) {
@@ -727,7 +775,7 @@ impl<K, X> Drop for Children<K, X> {
                 } else {
                     launch::kill_child_group(&mut child, launch::GROUP_KILL_GRACE, &self.pool);
                 }
-                self.closing.push(Closing { label: slot.label.clone(), child: Some(child), reaper: None, busy_logged: false, folder: slot.folder.clone() });
+                self.closing.push(Closing { label: slot.label.clone(), child: Some(child), reaper: None, folder: slot.folder.clone() });
             }
         }
         for closing in &mut self.closing {
@@ -765,7 +813,7 @@ fn clear_folder(folder: &Path) {
 /// is the environment variable (empty when unset), `${NAME:-text}` is the
 /// variable or, when unset or empty, `text`; a leading `~` (alone or before
 /// a `/`), after that, is the home folder. So a host names a folder on any
-/// machine: `["--cwd", "${MAKEPAD_DEMO_REPO:-~/makepad}"]`. A `${` without
+/// machine: `["--cwd", "${WORKSPACE_ROOT:-~/workspace}"]`. A `${` without
 /// its `}` stays as written.
 pub fn expand_home(value: &str) -> String {
     expand_with(value, &|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
@@ -840,7 +888,7 @@ fn spawn_process(
             command.env("SANDBOX_HOME", &home).env("MAKEPAD_HOME", &home);
         }
         if !spec.audio {
-            command.env("SANDBOX_MUTE", "1");
+            command.env("MAKEPAD_MUTE", "1");
         }
         launch::configure(&mut command, port, client, bin);
         // A hosted child never outlives this host (quit, crash or kill).
@@ -886,7 +934,56 @@ fn spawn_process(
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_with, stale_message, window_origin};
+    use super::{expand_with, route, stale_message, window_origin, ChildSpec, Clock, HostedApp, Life, Slot};
+    use makepad_platform::{log_ring, Cx};
+    use makepad_studio_protocol::{AppToStudio, StudioLogItem};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_childs_log_line_is_logged_by_its_host() {
+        Cx::init_log();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut slot = Slot {
+            key: (),
+            spec: ChildSpec::new("child"),
+            label: "child label".into(),
+            life: Life::Live,
+            hosted: HostedApp::new(Clock { now: || 0.0, wall_now: || 0.0 }),
+            windows: Vec::new(),
+            hold_build: false,
+            launch: None,
+            client: 1,
+            child: None,
+            failed_exit: None,
+            sender: None,
+            born: 0.0,
+            folder: Default::default(),
+            extra: (),
+            clip_flavours: None,
+        };
+        let message = "child log routing regression";
+        let msg = AppToStudio::LogItem(StudioLogItem {
+            file_name: String::new(),
+            line_start: 0,
+            line_end: 0,
+            column_start: 0,
+            column_end: 0,
+            message: message.into(),
+            explanation: None,
+            level: makepad_error_log::LogLevel::Log,
+        });
+        let mut events = Vec::new();
+        let cursor = log_ring::read_since(0, 0).newest;
+        route(&mut cx, "test host", &mut slot, 1, msg, &mut events, &mut Default::default());
+        assert!(events.is_empty(), "the child's log line must not reach the owner");
+
+        let expected = format!("test host child label: {message}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !log_ring::read_since(cursor, log_ring::CAP).lines.iter().any(|line| line.text.ends_with(&expected)) {
+            assert!(Instant::now() < deadline, "the host must log the child's line: {expected}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     /// A child that states another wire is refused with a clear reason (never "starting…"
     /// forever, never a rebuild loop).
@@ -912,7 +1009,7 @@ mod tests {
         assert_eq!(expand_with("${REPO}/local", &env), "/srv/repo/local");
         assert_eq!(expand_with("${REPO:-~/makepad}/local", &env), "/srv/repo/local");
         assert_eq!(expand_with("${MISSING:-~/makepad}", &env), "/home/me/makepad");
-        assert_eq!(expand_with("${MISSING:-~/makepad}/local/scope-demo/home", &env), "/home/me/makepad/local/scope-demo/home");
+        assert_eq!(expand_with("${MISSING:-~/workspace}/src", &env), format!("{}/workspace/src", env("HOME").unwrap()));
         assert_eq!(expand_with("a${MISSING}b", &env), "ab");
         assert_eq!(expand_with("${A:-x}-${B:-y}", &env), "x-y");
         assert_eq!(expand_with("${unterminated", &env), "${unterminated");

@@ -327,6 +327,11 @@ impl HardwareMft {
         }
         if options.keyint > 0 {
             codec(&CODECAPI_AVEncMPVGOPSize, options.keyint, "GOP size");
+        } else if windows_mft::set_codec_api_u32(&transform, &CODECAPI_AVEncMPVGOPSize, u32::MAX).is_err() {
+            // keyint 0 is no scheduled key frames: left unset, an MFT keeps an interval of its
+            // own (the NVIDIA one: a key frame about every second). One that refuses an
+            // unbounded GOP gets an hour of pictures.
+            codec(&CODECAPI_AVEncMPVGOPSize, options.fps.max(1).saturating_mul(3600), "GOP size (no scheduled key frames)");
         }
         set_types(&transform, options)?;
         let stream_info = transform.GetOutputStreamInfo(0).map_err(|e| hr_err("IMFTransform::GetOutputStreamInfo", e))?;
@@ -590,6 +595,15 @@ impl WindowsStreamEncoder {
         Ok(())
     }
 
+    fn encode_nv12_texture(&mut self, texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
+        let Some(hw) = self.hardware.as_mut() else {
+            return Err(VideoFileError::new(format!("no hardware encoder for GPU pictures ({})", self.hardware_note)));
+        };
+        let key = std::mem::take(&mut self.force_keyframe) || (self.options.keyint > 0 && self.frames_since_keyframe >= self.options.keyint);
+        self.frames_since_keyframe = if key { 1 } else { self.frames_since_keyframe + 1 };
+        unsafe { hw.encode(texture, key, pts_100ns) }
+    }
+
     fn push_frame_nv12(&mut self, nv12: &[u8], pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         // COM apartment state is thread-local: `new()` initialized the MTA
         // only on the thread that constructed this encoder. Since this type
@@ -600,16 +614,13 @@ impl WindowsStreamEncoder {
         // thread is calling now — idempotent and cheap (a thread already in
         // the MTA is a no-op; `MFStartup` itself only runs once, process-wide).
         ensure_media_foundation()?;
-        if let Some(hw) = self.hardware.as_mut() {
-            let key = std::mem::take(&mut self.force_keyframe) || (self.options.keyint > 0 && self.frames_since_keyframe >= self.options.keyint);
-            self.frames_since_keyframe = if key { 1 } else { self.frames_since_keyframe + 1 };
-            return unsafe {
-                let texture = hw.upload(nv12)?;
-                hw.encode(&texture, key, pts_100ns)
-            };
+        if let Some(hw) = &self.hardware {
+            let texture = unsafe { hw.upload(nv12)? };
+            return self.encode_nv12_texture(&texture, pts_100ns);
         }
-        let keyint = self.options.keyint.max(1);
-        if self.force_keyframe || self.frames_since_keyframe >= keyint {
+        // a fresh encoder starts with a key frame: made when asked, or every keyint pictures
+        // (keyint 0: never on a schedule)
+        if self.force_keyframe || (self.options.keyint > 0 && self.frames_since_keyframe >= self.options.keyint) {
             self.recreate()?;
         }
         self.force_keyframe = false;
@@ -752,6 +763,13 @@ impl StreamEncoderOs for WindowsStreamEncoder {
 
     fn encode_nv12(&mut self, nv12: &[u8], pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
         self.push_frame_nv12(nv12, pts_100ns)
+    }
+
+    fn encode_picture(&mut self, picture: &crate::GpuPicture, pts_100ns: i64) -> Result<Vec<EncodedPacket>, VideoFileError> {
+        ensure_media_foundation()?;
+        let nv12 = makepad_hal::shared_texture::to_nv12(&picture.texture, self.options.width, self.options.height)
+            .map_err(VideoFileError::new)?;
+        self.encode_nv12_texture(&nv12, pts_100ns)
     }
 
     /// A keyed-mutex surface (its keyed mutex orders the read after the frame that drew it,

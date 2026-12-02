@@ -14,6 +14,10 @@ use makepad_windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use makepad_windows_sys::Win32::UI::Input::Ime::*;
 use std::cell::{Cell, RefCell};
 
+relax_api::option_layouts! {
+    Synced,
+}
+
 /// The text field's composition range the app last synced (`ImeSync`), in chars.
 #[derive(Default, Clone)]
 struct Synced {
@@ -197,7 +201,7 @@ pub(super) fn message(w: &Win, msg: u32, lparam: isize) -> Option<()> {
                         // replaces the preview (start != end: a replaced range)
                         w.push(|q, id| q.ime(id, input::ime::COMMIT, 0, 1, result.as_bytes()));
                     } else {
-                        w.push(|q, id| q.text(id, input::text::TYPED, result.as_bytes()));
+                        w.push(|q, id| q.text(id, input::text::TYPED, result.as_bytes(), 0));
                     }
                 }
             }

@@ -1,4 +1,4 @@
-//! Pixels back from the GPU: `TextureReadback`, `Snapshot`, `Pick` (events when the command
+//! Pixels back from the GPU: `TextureReadback`, `Snapshot` (events when the command
 //! buffer that holds the copy completes, ordered after the frames in the same batch), and the
 //! host's synchronous window read. Moved from os/apple/metal.rs (`encode_texture_readback`,
 //! `encode_render_texture_captures`, the pick readback in metal_pick.rs).
@@ -7,13 +7,10 @@ use super::device::Done;
 use super::resources::*;
 use super::{Metal, Win};
 use crate::backend::Pixels;
-use crate::session::Session;
+use crate::session::{Session, HOST};
 use crate::types::*;
 use makepad_apple_sys::*;
 use std::sync::Mutex;
-
-/// How far (texels) around the pick position the ids are gathered.
-const PICK_RADIUS: i64 = 8;
 
 /// 8-bit colour comes back as RGBA8 rows; any other texel layout as it is.
 fn finish_rows(fmt: u32, bytes: &mut Vec<u8>) -> u32 {
@@ -49,15 +46,15 @@ impl Metal {
         let sid = s.id;
         let (owner, physical) = self.window_key(sid, window);
         let source = self.retained_window(owner, physical);
-        let destination = self.tex.get(&(sid, texture.index)).filter(|t| t.gen == texture.gen);
+        let destination = self.tex.get(sid, texture.index).filter(|t| t.gen == texture.gen);
         let Some((source, destination)) = source.zip(destination) else {
-            s.events.readback(req, readback::FAILED, [0; 4], &[]);
+            s.events.readback(req, readback::FAILED, [0; 4], None);
             return;
         };
         let (width, height) = (source.w, source.h);
         let valid = s.textures.get(sid, texture).is_ok_and(|t| t.val.w == width && t.val.h == height && t.val.format == format::BGRA8);
         if !valid {
-            s.events.readback(req, readback::FAILED, [0; 4], &[]);
+            s.events.readback(req, readback::FAILED, [0; 4], None);
             return;
         }
         let source = source.tex.obj.clone();
@@ -78,7 +75,7 @@ impl Metal {
             let _: () = msg_send![cb, addCompletedHandler: &objc_block!(move |cb: ObjcId| {
                 if resources.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
                     let status: u64 = unsafe { msg_send![cb, status] };
-                    mailbox.push(Done::Readback { sid, incarnation: incarnation.clone(), req, status: if status == 4 { readback::OK } else { readback::FAILED }, rect: [0, 0, width, height], pixels: Vec::new() });
+                    mailbox.push(Done::Readback { sid, incarnation: incarnation.clone(), req, status: if status == 4 { readback::OK } else { readback::FAILED }, rect: [0, 0, width, height], lease: None });
                 }
             })];
         }
@@ -91,8 +88,7 @@ impl Metal {
         let (row, rows) = row_layout(fmt, w, h);
         let stride = (row + 255) & !255;
         let length = stride * rows;
-        let staging = NonNull::new(unsafe { msg_send![self.dev.device, newBufferWithLength: length options: MTLResourceOptions::StorageModeShared] }).map(RcObjcId::from_owned);
-        let Some(staging) = staging else {
+        let Some(staging) = self.dev.pool_buffer(crate::ledger::Pool::Staging, length) else {
             finish(readback::FAILED, Vec::new());
             return;
         };
@@ -134,8 +130,8 @@ impl Metal {
         let Ok(entry) = s.textures.get(sid, id) else { return done(None) };
         let t = entry.val.clone();
         let tex = match t.lent {
-            Some(l) => self.tex.get(&(l.child, l.tex.index)).filter(|x| x.gen == l.tex.gen),
-            None => self.tex.get(&(sid, id.index)).filter(|x| x.gen == id.gen),
+            Some(l) => self.tex.get(l.child, l.tex.index).filter(|x| x.gen == l.tex.gen),
+            None => self.tex.get(sid, id.index).filter(|x| x.gen == id.gen),
         };
         let Some(tex) = tex.map(|x| x.obj.clone()) else { return done(None) };
         if format::is_depth(t.format) {
@@ -153,16 +149,16 @@ impl Metal {
                 length += stride * rows;
             }
         }
-        let staging = NonNull::new(unsafe { msg_send![self.dev.device, newBufferWithLength: length.max(16) options: MTLResourceOptions::StorageModeShared] }).map(RcObjcId::from_owned);
-        let Some(staging) = staging else { return done(None) };
+        let Some(staging) = self.dev.pool_buffer(crate::ledger::Pool::Staging, length.max(16)) else { return done(None) };
         let (cb, _) = self.ensure_batch();
         self.flush_uploads();
         unsafe {
             let blit: ObjcId = msg_send![cb, blitCommandEncoder];
             for &(level, layer, w, h, stride, _, rows, offset) in &regions {
-                let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+                let (slice, z) = if t.is_volume() { (0, u64::from(layer)) } else { (u64::from(layer), 0) };
+                let origin = MTLOrigin { x: 0, y: 0, z };
                 let size = MTLSize { width: w as u64, height: h as u64, depth: 1 };
-                let _: () = msg_send![blit, copyFromTexture: tex.as_id() sourceSlice: layer as u64 sourceLevel: level as u64 sourceOrigin: origin sourceSize: size toBuffer: staging.as_id() destinationOffset: offset destinationBytesPerRow: stride destinationBytesPerImage: stride * rows];
+                let _: () = msg_send![blit, copyFromTexture: tex.as_id() sourceSlice: slice sourceLevel: level as u64 sourceOrigin: origin sourceSize: size toBuffer: staging.as_id() destinationOffset: offset destinationBytesPerRow: stride destinationBytesPerImage: stride * rows];
             }
             let _: () = msg_send![blit, endEncoding];
         }
@@ -203,87 +199,52 @@ impl Metal {
     pub(super) fn readback_texture(&mut self, s: &mut Session, id: Id, req: u32, rect: [u32; 4]) {
         let sid = s.id;
         if self.pick_pending.contains(&(sid, id)) {
-            s.events.readback(req, readback::INCOMPLETE, rect, &[]);
+            s.events.readback(req, readback::INCOMPLETE, rect, None);
             return;
         }
-        let (Some(tex), Ok(entry)) = (self.tex.get(&(sid, id.index)).filter(|t| t.gen == id.gen), s.textures.get(sid, id)) else {
+        let (Some(tex), Ok(entry)) = (self.tex.get(sid, id.index).filter(|t| t.gen == id.gen), s.textures.get(sid, id)) else {
             // the storage was given back, or it is an import without one
-            s.events.readback(req, readback::FAILED, rect, &[]);
+            s.events.readback(req, readback::FAILED, rect, None);
             return;
         };
         let t = entry.val.clone();
         let blocks = format::is_block(t.format) || format::is_depth(t.format);
         let Some(rect) = Self::clamp(rect, t.w, t.h).filter(|_| !blocks) else {
             s.bad();
-            s.events.readback(req, readback::FAILED, rect, &[]);
+            s.events.readback(req, readback::FAILED, rect, None);
             return;
         };
         let (obj, fmt) = (tex.obj.as_id(), t.format);
         let mailbox = self.dev.mailbox.clone();
         let incarnation = s.font_frames.clone();
-        self.queue_copy(obj, fmt, rect, move |status, pixels| mailbox.push(Done::Readback { sid, incarnation: incarnation.clone(), req, status, rect, pixels }));
+        self.queue_copy(obj, fmt, rect, move |status, pixels| mailbox.push(Done::Readback { sid, incarnation: incarnation.clone(), req, status, rect, lease: (!pixels.is_empty()).then(|| crate::lease::Lease::from_vec(pixels, 0)) }));
     }
 
     pub(super) fn readback_window(&mut self, s: &mut Session, window: Id, req: u32) {
         let sid = s.id;
         let (owner, physical) = self.window_key(sid, window);
-        let Some(win) = self.retained_window(owner, physical) else {
+        let source = if sid != HOST && owner == HOST {
+            if let Some(overlay) = self.overlays.get(&physical) {
+                // Both panels and window layers keep the borrower's full frame in the base.
+                overlay.base.as_ref()
+            } else {
+                self.win.get(owner, physical.index).filter(|w| w.gen == physical.gen)
+                    .or_else(|| self.restores.get(&physical))
+            }
+        } else {
+            self.retained_window(owner, physical)
+        };
+        let Some(win) = source else {
             // a real window that keeps no frames has nothing to read; otherwise no frame has been
             // drawn into the window yet
             let status = if self.shell.is_some() && !self.retain { readback::NO_RASTER } else { readback::FAILED };
-            s.events.readback(req, status, [0; 4], &[]);
+            s.events.readback(req, status, [0; 4], None);
             return;
         };
         let (obj, rect) = (win.tex.obj.as_id(), [0, 0, win.w, win.h]);
         let mailbox = self.dev.mailbox.clone();
         let incarnation = s.font_frames.clone();
-        self.queue_copy(obj, format::BGRA8, rect, move |status, pixels| mailbox.push(Done::Readback { sid, incarnation: incarnation.clone(), req, status, rect, pixels }));
-    }
-
-    /// The ids around `pos` in the id texture of the window's newest pick frame, nearest first.
-    pub(super) fn read_pick(&mut self, s: &mut Session, window: Id, req: u32, pos: [f32; 2]) {
-        let sid = s.id;
-        let Some(id) = self.pick_ids.get(&(sid, window.index)).copied() else {
-            s.events.pick_result(req, &[]);
-            return;
-        };
-        let (Some(tex), Ok(entry)) = (self.tex.get(&(sid, id.index)).filter(|t| t.gen == id.gen), s.textures.get(sid, id)) else {
-            s.events.pick_result(req, &[]);
-            return;
-        };
-        let (w, h) = (entry.val.w as i64, entry.val.h as i64);
-        let (cx, cy) = (pos[0].floor() as i64, pos[1].floor() as i64);
-        let (x0, y0) = ((cx - PICK_RADIUS).max(0), (cy - PICK_RADIUS).max(0));
-        let (x1, y1) = ((cx + PICK_RADIUS + 1).min(w), (cy + PICK_RADIUS + 1).min(h));
-        if x1 <= x0 || y1 <= y0 {
-            s.events.pick_result(req, &[]);
-            return;
-        }
-        let rect = [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32];
-        let obj = tex.obj.as_id();
-        let mailbox = self.dev.mailbox.clone();
-        let incarnation = s.font_frames.clone();
-        // the copy comes back as RGBA8 (the id texture is BGRA8): id = blue (high), green, red
-        self.queue_copy(obj, format::BGRA8, rect, move |status, bytes| {
-            let mut found: Vec<(i64, u32)> = Vec::new();
-            if status == readback::OK {
-                for (i, px) in bytes.chunks_exact(4).enumerate() {
-                    let id = px[0] as u32 | (px[1] as u32) << 8 | (px[2] as u32) << 16;
-                    if id != 0 {
-                        let (dx, dy) = (rect[0] as i64 + (i as i64 % rect[2] as i64) - cx, rect[1] as i64 + (i as i64 / rect[2] as i64) - cy);
-                        found.push((dx * dx + dy * dy, id));
-                    }
-                }
-            }
-            found.sort();
-            let mut ids: Vec<u32> = Vec::new();
-            for (_, id) in found {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            mailbox.push(Done::Pick { sid, incarnation, req, ids });
-        });
+        self.queue_copy(obj, format::BGRA8, rect, move |status, pixels| mailbox.push(Done::Readback { sid, incarnation: incarnation.clone(), req, status, rect, lease: (!pixels.is_empty()).then(|| crate::lease::Lease::from_vec(pixels, 0)) }));
     }
 
     /// The window's pixels now, for the host: waits for the GPU. Only the host's thread calls it.
@@ -292,7 +253,7 @@ impl Metal {
         let (row, rows) = row_layout(format::BGRA8, w, h);
         let stride = (row + 255) & !255;
         let length = stride * rows;
-        let staging = RcObjcId::from_owned(NonNull::new(unsafe { msg_send![self.dev.device, newBufferWithLength: length options: MTLResourceOptions::StorageModeShared] })?);
+        let staging = self.dev.pool_buffer(crate::ledger::Pool::Staging, length)?;
         unsafe {
             let cb: ObjcId = msg_send![self.dev.queue, commandBuffer];
             let blit: ObjcId = msg_send![cb, blitCommandEncoder];

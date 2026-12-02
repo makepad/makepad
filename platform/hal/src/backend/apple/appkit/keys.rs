@@ -29,6 +29,36 @@ pub fn event_mods(event: ObjcId) -> u32 {
     modifier_bits(flags)
 }
 
+/// A scroll-wheel event's delta in points (Makepad's direction), whether it is precise (a trackpad
+/// or a Magic Mouse; a wheel's lines are 32 points each) and its `scroll` phase.
+pub fn event_scroll(event: ObjcId) -> ([f64; 2], bool, u32) {
+    let (dx, dy, precise, phase_bits, momentum_bits): (f64, f64, BOOL, u64, u64) = unsafe {
+        (msg_send![event, scrollingDeltaX], msg_send![event, scrollingDeltaY], msg_send![event, hasPreciseScrollingDeltas],
+            msg_send![event, phase], msg_send![event, momentumPhase])
+    };
+    // NSEventPhase bits: Began 1<<0, Stationary 1<<1, Changed 1<<2, Ended 1<<3, Cancelled 1<<4,
+    // MayBegin 1<<5. `phase` covers the finger-driven part of a trackpad gesture, `momentumPhase`
+    // the stream after lift-off; wheel mice report 0 for both.
+    let phase = if momentum_bits & ((1 << 3) | (1 << 4)) != 0 {
+        scroll::MOMENTUM_ENDED
+    } else if momentum_bits != 0 {
+        scroll::MOMENTUM
+    } else if phase_bits & ((1 << 0) | (1 << 5)) != 0 {
+        scroll::BEGAN
+    } else if phase_bits & ((1 << 1) | (1 << 2)) != 0 {
+        scroll::CHANGED
+    } else if phase_bits & (1 << 3) != 0 {
+        scroll::ENDED
+    } else if phase_bits & (1 << 4) != 0 {
+        // cancelled: the system took over the gesture; abort without momentum, which widgets
+        // treat as a reset when it arrives as `Began`
+        scroll::BEGAN
+    } else {
+        scroll::NONE
+    };
+    if precise == YES { ([-dx, -dy], true, phase) } else { ([-dx * 32., -dy * 32.], false, phase) }
+}
+
 /// Mouse button bit (Cx's `MouseButton` mask: primary 1, secondary 2, middle 4, back 8, forward 16)
 /// of an NSEvent button number.
 pub fn button_bit(number: usize) -> u32 {
@@ -47,9 +77,54 @@ pub fn event_button_number(event: ObjcId) -> usize {
     unsafe { msg_send![event, buttonNumber] }
 }
 
+/// The key of a key-down or key-up event. `keyCode` is where the key sits (its US-layout name), so a
+/// letter or punctuation key is named by the character the active layout gives it instead, as
+/// Win32's virtual keys and XKB's keysyms already name it: a shortcut follows the letter a Dvorak,
+/// Colemak or AZERTY user presses. The character is the one the key types under the event's
+/// Command alone (a layout that switches to QWERTY under Command keeps its QWERTY shortcuts).
+/// Main thread only: off it, AppKit's layout lookup waits on the main queue.
 pub fn get_event_keycode(event: ObjcId) -> Option<KeyCode> {
     let scan_code: std::os::raw::c_ushort = unsafe { msg_send![event, keyCode] };
+    let position = position_keycode(scan_code)?;
+    if !LAYOUT_KEYS.iter().any(|(key, _)| *key == position) {
+        return Some(position);
+    }
+    let flags: u64 = unsafe { msg_send![event, modifierFlags] };
+    let command = flags & NSEventModifierFlags::NSCommandKeyMask as u64;
+    let typed: ObjcId = unsafe { msg_send![event, charactersByApplyingModifiers: command] };
+    let typed = if typed == nil { None } else { nsstring_to_string(typed).chars().next() };
+    Some(layout_keycode(position, typed))
+}
 
+/// The keys a layout gives its own characters, and what each types on a US layout.
+const LAYOUT_KEYS: [(KeyCode, char); 37] = [
+    (KeyCode::KeyA, 'a'), (KeyCode::KeyB, 'b'), (KeyCode::KeyC, 'c'), (KeyCode::KeyD, 'd'),
+    (KeyCode::KeyE, 'e'), (KeyCode::KeyF, 'f'), (KeyCode::KeyG, 'g'), (KeyCode::KeyH, 'h'),
+    (KeyCode::KeyI, 'i'), (KeyCode::KeyJ, 'j'), (KeyCode::KeyK, 'k'), (KeyCode::KeyL, 'l'),
+    (KeyCode::KeyM, 'm'), (KeyCode::KeyN, 'n'), (KeyCode::KeyO, 'o'), (KeyCode::KeyP, 'p'),
+    (KeyCode::KeyQ, 'q'), (KeyCode::KeyR, 'r'), (KeyCode::KeyS, 's'), (KeyCode::KeyT, 't'),
+    (KeyCode::KeyU, 'u'), (KeyCode::KeyV, 'v'), (KeyCode::KeyW, 'w'), (KeyCode::KeyX, 'x'),
+    (KeyCode::KeyY, 'y'), (KeyCode::KeyZ, 'z'),
+    (KeyCode::Minus, '-'), (KeyCode::Equals, '='), (KeyCode::LBracket, '['), (KeyCode::RBracket, ']'),
+    (KeyCode::Backslash, '\\'), (KeyCode::Semicolon, ';'), (KeyCode::Quote, '\''), (KeyCode::Comma, ','),
+    (KeyCode::Period, '.'), (KeyCode::Slash, '/'), (KeyCode::Backtick, '`'),
+];
+
+/// The key a layout key at `position` names when it types `typed`: the key of that letter or
+/// punctuation mark, or the position when the character has no key of its own (none for a dead
+/// key, a non-Latin letter: such a layout's shortcuts stay on the US positions, as AppKit's do).
+/// Digits, editing, function and numpad keys are never layout keys and keep their position.
+fn layout_keycode(position: KeyCode, typed: Option<char>) -> KeyCode {
+    if !LAYOUT_KEYS.iter().any(|(key, _)| *key == position) {
+        return position;
+    }
+    typed
+        .and_then(|c| LAYOUT_KEYS.iter().find(|(_, us)| *us == c.to_ascii_lowercase()))
+        .map_or(position, |(key, _)| *key)
+}
+
+/// The key at a `keyCode` position, by its name on a US layout.
+fn position_keycode(scan_code: u16) -> Option<KeyCode> {
     Some(match scan_code {
         0x00 => KeyCode::KeyA,
         0x01 => KeyCode::KeyS,
@@ -293,6 +368,94 @@ pub fn keycode_to_menu_key(keycode: KeyCode, shift: bool) -> &'static str {
             KeyCode::Period => ">",
             KeyCode::Slash => "?",
             _ => "",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::raw::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, wheel_count: u32, wheel1: i32,
+            wheel2: i32, wheel3: i32) -> *mut c_void;
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// A real scroll-wheel NSEvent, as the window server would deliver it: `pixels` for a
+    /// trackpad's precise delta, else wheel lines; `phase` and `momentum` as CGEvent fields.
+    fn scroll_event(pixels: bool, dy: i32, phase: i64, momentum: i64) -> ([f64; 2], bool, u32) {
+        const UNIT_PIXEL: u32 = 0;
+        const UNIT_LINE: u32 = 1;
+        const SCROLL_PHASE: u32 = 99;
+        const MOMENTUM_PHASE: u32 = 123;
+        unsafe {
+            let cg = CGEventCreateScrollWheelEvent2(std::ptr::null(), if pixels { UNIT_PIXEL } else { UNIT_LINE }, 1, dy, 0, 0);
+            assert!(!cg.is_null(), "CoreGraphics made no scroll event");
+            CGEventSetIntegerValueField(cg, SCROLL_PHASE, phase);
+            CGEventSetIntegerValueField(cg, MOMENTUM_PHASE, momentum);
+            let event: ObjcId = msg_send![class!(NSEvent), eventWithCGEvent: cg];
+            CFRelease(cg);
+            assert!(event != nil, "AppKit made no event of the CGEvent");
+            event_scroll(event)
+        }
+    }
+
+    /// The board tells a wheel from a trackpad by these: a wheel is not precise and has no phase.
+    #[test]
+    fn scroll_events_tell_a_wheel_from_a_trackpad() {
+        const BEGAN: i64 = 1;
+        const CHANGED: i64 = 2;
+        const ENDED: i64 = 4;
+        const MOMENTUM_CONTINUE: i64 = 2;
+        const MOMENTUM_END: i64 = 3;
+        let (delta, precise, phase) = scroll_event(false, -1, 0, 0);
+        assert!(!precise && phase == scroll::NONE, "a wheel line: precise {precise}, phase {phase}");
+        assert!(delta[0] == 0. && delta[1] != 0. && delta[1] % 32. == 0., "a wheel scrolls whole 32-point lines: {delta:?}");
+        let (up, ..) = scroll_event(false, 1, 0, 0);
+        assert!(up[1].signum() == -delta[1].signum(), "the other way round scrolls the other way: {up:?} vs {delta:?}");
+        for (cg, expected) in [(BEGAN, scroll::BEGAN), (CHANGED, scroll::CHANGED), (ENDED, scroll::ENDED)] {
+            let (delta, precise, phase) = scroll_event(true, -7, cg, 0);
+            assert!(precise && phase == expected, "a trackpad's phase {cg}: precise {precise}, phase {phase}");
+            assert_eq!(delta[1].abs(), 7., "a trackpad's delta is in points");
+        }
+        for (cg, expected) in [(MOMENTUM_CONTINUE, scroll::MOMENTUM), (MOMENTUM_END, scroll::MOMENTUM_ENDED)] {
+            let (_, precise, phase) = scroll_event(true, -3, 0, cg);
+            assert!(precise && phase == expected, "momentum {cg}: precise {precise}, phase {phase}");
+        }
+    }
+
+    /// Shortcuts follow the typed letter when the active layout gives it a key.
+    /// Dvorak and AZERTY shortcuts used to select the letter at the US position.
+    #[test]
+    fn layout_keys_follow_the_typed_character() {
+        for (case, position, typed, expected) in [
+            ("Dvorak", KeyCode::Period, 'v', KeyCode::KeyV),
+            ("AZERTY", KeyCode::KeyQ, 'a', KeyCode::KeyA),
+            ("upper-case Dvorak", KeyCode::Period, 'V', KeyCode::KeyV),
+        ] {
+            assert_eq!(layout_keycode(position, Some(typed)), expected, "{case} shortcut for {typed:?}");
+        }
+        for (position, typed) in LAYOUT_KEYS {
+            assert_eq!(layout_keycode(position, Some(typed)), position, "the US layout moved {typed:?}");
+        }
+        for typed in [None, Some('ф')] {
+            assert_eq!(
+                layout_keycode(KeyCode::Quote, typed), KeyCode::Quote,
+                "an unmapped character {typed:?} moved the quote key"
+            );
+        }
+        for position in [KeyCode::Key1, KeyCode::ReturnKey] {
+            assert_eq!(
+                layout_keycode(position, Some('a')), position,
+                "typing 'a' moved the fixed key {position:?}"
+            );
         }
     }
 }

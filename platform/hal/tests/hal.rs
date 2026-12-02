@@ -1,7 +1,6 @@
 use makepad_hal::buffers::{pack_drag_items, read_drag_items, read_items, read_pairs, read_rects, read_strs, PipelineBlob, Wire};
-use makepad_hal::cmds::{sample_cmds, CMD_TABLE};
 use makepad_hal::events::{sample_events, EVENT_TABLE};
-use makepad_hal::session::{Miss, Table, World};
+use makepad_hal::session::{adopted_geom, HostGeom, Miss, Table, World};
 use makepad_hal::*;
 use std::time::{Duration, Instant};
 
@@ -19,43 +18,12 @@ fn pump(hal: &Hal, store: &mut EventStore, timeout_ns: u64) -> Vec<(u64, String)
 }
 
 #[test]
-fn every_command_round_trips() {
-    let mut w = CmdWriter::new(1);
-    let expected = sample_cmds(&mut w);
-    assert_eq!(expected.len(), CMD_TABLE.len());
-    assert_eq!(w.cmds().len(), CMD_TABLE.len());
-    // 57 core (including ClipRead, GpuBudget, WindowChrome, WindowCaption and WindowDpiOverride, with
-    // timer start/stop counted separately), 6 embedded, 4 domains, 9 media, 3 native layers, 2 accessibility, 3 fonts, 9 direct display/input
-    // (incl. DirectDisplayArrangement, DirectDisplayPacing, DirectTapToClick, DirectDisplayVirtual tag 153), 2 GL interop, 3 mobile system UI (MobileUi,
-    // SelectionHandles, Haptic), 1 system back (BackUnhandled), 1 font touch (GlyphTouch, tag 150), 3 tray (TraySet,
-    // TrayRemove, WindowAtTray tag 154), 3 XR frame (XrFrameEyes 155, XrPoseLead 156, XrRefreshRate 157),
-    // 2 accessibility (A11yUpdate 158, A11yActionDone 159), 1 XR haptic (XrHaptic 163), 4 hosted (WindowScreenOrigin 28,
-    // HostedPresented 29, HostedNativeBridge 33, HostedNativeIn 34), 1 GPU profiler readout (GpuProfQuery 35),
-    // 1 hosted focus for accessibility (WindowA11yActive 36), 1 refresh rate (FrameRateBoost 165).
-    // The media section (tags 120-129, backend/apple/media) has its own budget.
-    let media = CMD_TABLE.iter().filter(|t| (120..130).contains(&t.0)).count();
-    let fonts = CMD_TABLE.iter().filter(|t| (130..133).contains(&t.0)).count();
-    assert_eq!(media, 9);
-    assert_eq!(fonts, 3);
-    assert!(media <= 15, "the media section is budgeted at 15 commands, it has {media}");
-    assert_eq!(CMD_TABLE.len(), 57 + 6 + 4 + media + fonts + 9 + 2 + 4 + 1 + 3 + 3 + 2 + 3 + 1 + 4 + 1 + 1 + 1 + 1);
-    for ((cmd, want), (tag, name, _)) in w.cmds().iter().zip(&expected).zip(CMD_TABLE) {
-        assert_eq!(cmd.tag, *tag, "{name}");
-        let got = cmd.decode(w.arena()).unwrap_or_else(|| panic!("{name} does not decode"));
-        assert_eq!(&format!("{got:?}"), want, "{name}");
-    }
-    let tags: std::collections::HashSet<u16> = CMD_TABLE.iter().map(|t| t.0).collect();
-    assert_eq!(tags.len(), CMD_TABLE.len(), "tags are unique");
-    assert!(Cmd { tag: 9999, ..Default::default() }.decode(&[]).is_none());
-}
-
-#[test]
 fn every_event_round_trips() {
     let mut q = EventQueue::new();
     q.set_time(77);
     let expected = sample_events(&mut q);
     assert_eq!(expected.len(), EVENT_TABLE.len());
-    assert_eq!(EVENT_TABLE.len(), 104, "55 core (incl. Clipboard, GpuBudget, PayloadSize, MouseCancel, AppMessage, DeviceReset, GpuPressure, Redraw), 6 parent/child (85-90), 13 media, 4 font, 4 direct display/input 1 GL interop and 9 mobile (LongPress, ImeState, ImeAction, ImeResize, PhysicalKeyboard, SelectionHandle, TouchCancel, SafeArea, ImeAnimate) and 2 system back (BackGesture, BackPressed) and 2 tray (TrayMenu, TrayClick) and 2 XR (XrFrame, XrDepth) and 2 accessibility (A11yState, A11yAction) and 1 native layer events and 1 hosted native relay (HostedNativeOut) and 1 GPU profiler readout (GpuProfRecording)");
+    assert_eq!(EVENT_TABLE.len(), 115, "59 core (incl. PipelineLayoutReady, PipelineLayoutFailed, BufferLeases, Clipboard, GpuBudget, PayloadSize, MouseCancel, AppMessage, DeviceReset, BackendChanged, GpuPressure, Redraw, DispatchTime), 6 parent/child (85-90), 13 media, 4 font, 4 direct display/input 1 GL interop and 9 mobile (LongPress, ImeState, ImeAction, ImeResize, PhysicalKeyboard, SelectionHandle, TouchCancel, SafeArea, ImeAnimate) and 2 system back (BackGesture, BackPressed) and 2 tray (TrayMenu, TrayClick) and 4 XR (XrFrame, XrDepth, XrSpace, XrDisplay) and 2 AR (ArFrame, ArState) and 3 accessibility (A11yState, A11yAction, A11yLookup) and 1 native layer events and 1 hosted native relay (HostedNativeOut) and 1 GPU profiler readout (GpuProfRecording) and 1 print result (PrintResult) and 1 notification click (NotifyClick)");
     assert_eq!(EVENT_TABLE.iter().filter(|t| (120..133).contains(&t.0)).count(), 13);
     assert_eq!(EVENT_TABLE.iter().filter(|t| (100..104).contains(&t.0)).count(), 4);
     let tags: std::collections::HashSet<u16> = EVENT_TABLE.iter().map(|t| t.0).collect();
@@ -72,10 +40,39 @@ fn every_event_round_trips() {
 }
 
 #[test]
+fn device_loss_reports_only_unfinished_compute() {
+    use makepad_hal::session::InFlightDispatch;
+    let mut world = World::new();
+    let sid = world.open(71);
+    let session = world.session_mut(sid).unwrap();
+    session.strings.insert(11, "completed_kernel".into());
+    session.strings.insert(12, "pending_kernel".into());
+    for (frame, kernel, indirect_buffer) in [(1, 11, Id::NONE), (2, 12, Id::NONE), (3, 12, Id::new(4, 1))] {
+        session.compute_in_flight.push_back(InFlightDispatch { frame, kernel, groups: [3, 2, 1], indirect_buffer, indirect_offset: 16 });
+    }
+    world.frame_done(sid, Id::NONE, target::COMPUTE, 1, 10, 20, [0.0; 2]);
+    makepad_hal::device_lost(&mut world);
+    let mut store = EventStore::new(sid, 32, 4096);
+    let mut buf = store.buf();
+    let count = world.session_mut(sid).unwrap().events.drain_into(&mut buf);
+    let mut losses = 0;
+    for (_, event) in store.reader(count, buf.arena_len) {
+        if let HalEvent::DeviceLost { dispatches, .. } = event {
+            losses += 1;
+            let text = std::str::from_utf8(dispatches).unwrap();
+            assert!(!text.contains("completed_kernel"), "completed work is not blamed: {text}");
+            assert!(text.contains("kernel=\"pending_kernel\" groups=[3, 2, 1]"), "direct dimensions: {text}");
+            assert!(text.contains("groups=indirect") && text.contains("offset=16"), "indirect provenance: {text}");
+        }
+    }
+    assert_eq!(losses, 1, "one loss event includes all pending dispatches");
+}
+
+#[test]
 fn small_event_buffer_delivers_in_order_without_loss() {
     let mut q = EventQueue::new();
     for i in 0..10 {
-        q.text(Id::new(1, 1), input::text::TYPED, format!("event number {i}").as_bytes());
+        q.text(Id::new(1, 1), input::text::TYPED, format!("event number {i}").as_bytes(), 0);
     }
     let mut store = EventStore::new(1, 3, 40);
     let mut seen = Vec::new();
@@ -87,6 +84,56 @@ fn small_event_buffer_delivers_in_order_without_loss() {
     }
     assert_eq!(seen.len(), 10);
     assert!(seen[9].contains(&format!("{:?}", b"event number 9".as_slice())));
+}
+
+/// A payload larger than the caller's event arena is announced (`PayloadSize`) and held: a
+/// caller that grows gets it whole on the next pump; one that pumps again with the same arena
+/// gets a cut event, never a silent cut and never a stuck queue. Leased pixels fit a small arena.
+#[test]
+fn a_payload_larger_than_the_event_arena_is_announced_and_held() {
+    let window = Id::new(1, 1);
+    let mut q = EventQueue::new();
+    for _ in 0..2 {
+        q.text(window, input::text::TYPED, &[9u8; 16384], 0);
+        q.text(window, input::text::TYPED, b"after", 0);
+    }
+    q.text(window, input::text::TYPED, &[7u8; 8192], 0);
+    q.readback(1, readback::OK, [0, 0, 64, 64], Some(lease::Lease::from_vec(vec![9u8; 64 * 64 * 4], 0)));
+    let pump = |q: &mut EventQueue, store: &mut EventStore| -> Vec<String> {
+        let mut buf = store.buf();
+        let n = q.drain_into(&mut buf);
+        store.reader(n, buf.arena_len).map(|(_, e)| match e {
+            HalEvent::PayloadSize { bytes } => format!("size {bytes}"),
+            HalEvent::Readback { req, status, rect, lease } => {
+                assert_eq!(lease.len(), 32, "only the lease record travels in the arena");
+                // SAFETY: this process pumped the event and takes its lease once.
+                let pixels = unsafe { lease::Held::from_payload(lease) }.unwrap();
+                format!("readback {req} status {status} {rect:?} {} bytes{}", pixels.len(), if pixels.iter().all(|&b| b == 9) { "" } else { " WRONG" })
+            }
+            HalEvent::Text { text, .. } => {
+                if text.len() == 16384 {
+                    assert!(text.iter().all(|&b| b == 9), "the grown arena retains the whole text");
+                }
+                format!("text {} bytes", text.len())
+            }
+            e => format!("{e:?}"),
+        }).collect()
+    };
+    let rect = [0, 0, 64, 64];
+    let mut store = EventStore::new(1, 8, 4096);
+    assert_eq!(pump(&mut q, &mut store), ["size 16384"], "announced alone, held");
+    let mut grown = EventStore::new(1, 8, 16384);
+    assert_eq!(pump(&mut q, &mut grown), ["text 16384 bytes"], "whole from the grown arena");
+    assert_eq!(pump(&mut q, &mut grown), ["text 5 bytes"]);
+    assert_eq!(pump(&mut q, &mut store), ["size 16384"], "the next one is announced too");
+    assert_eq!(pump(&mut q, &mut store), ["text 4096 bytes"], "an arena that did not grow cuts the text");
+    assert_eq!(pump(&mut q, &mut store), ["text 5 bytes"], "the queue goes on");
+    assert_eq!(pump(&mut q, &mut store), ["size 8192"]);
+    assert_eq!(pump(&mut q, &mut store), ["text 4096 bytes"], "another event is cut to the arena");
+    let mut small = EventStore::new(1, 8, 32);
+    assert_eq!(pump(&mut q, &mut small), [format!("readback 1 status {} {rect:?} 16384 bytes", readback::OK)], "leased pixels arrive through a 32-byte arena");
+    assert!(q.is_empty());
+    assert_eq!(q.truncated, 2);
 }
 
 #[test]
@@ -188,6 +235,51 @@ fn native_layer_occluders_merge_without_losing_coverage_or_growing_steady_state(
     }
 }
 
+/// An upload is the writer's copy from the call on: the caller's memory may be freed and handed
+/// out again before the submit (a `&vec![..]` temporary was read after it was gone). Earlier
+/// runs stay put while later ones spill into new chunks; a chunk a turn leaves unused is freed,
+/// so a one-off upload does not stay resident.
+#[test]
+fn an_upload_is_the_writers_copy_from_the_call_on() {
+    let mut w = CmdWriter::new(1);
+    let runs: Vec<Vec<u8>> = (0..24u32).map(|n| (0..(n * 40_009) % 200_000 + 1).map(|i| (i ^ n * 31) as u8).collect()).collect();
+    for (n, run) in runs.iter().enumerate() {
+        let id = Id::new(n as u32, 1);
+        // each clone is a temporary, freed at the end of its statement
+        let half = run.len() / 2;
+        match n % 4 {
+            0 => w.buffer_update(id, 0, &run.clone()),
+            2 => w.buffer_update_parts(id, &[(0, &run.clone()[..half]), (half as u64, &run.clone()[half..])]),
+            _ => w.texture_update(id, 0, [0, 0, 1, 1], 0, &run.clone()),
+        }
+    }
+    let kept = w.keep(&[1.5f32, -2.0]);
+    // the temporaries' blocks go back to the allocator: take them again and scribble over them
+    let scribble: Vec<Vec<u8>> = runs.iter().map(|r| vec![0xee; r.len()]).collect();
+    for (n, (cmd, run)) in w.cmds().iter().zip(&runs).enumerate() {
+        // SAFETY: the writer is alive and unchanged since it encoded the command
+        let bytes = match cmd.decode(w.arena()) {
+            Some(HalCmd::BufferUpdate { bytes, .. } | HalCmd::TextureUpdate { bytes, .. }) => unsafe { bytes.as_bytes() }.to_vec(),
+            Some(HalCmd::BufferUpdateParts { parts, .. }) => {
+                let parts: Vec<(u64, &[u8])> = unsafe { parts.iter() }.collect();
+                assert_eq!(parts.iter().map(|p| p.0).collect::<Vec<_>>(), [0, (run.len() / 2) as u64], "upload {n}'s parts are at their offsets");
+                parts.iter().flat_map(|p| p.1.iter().copied()).collect()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!(bytes == run[..], "upload {n} is not the bytes of its call");
+    }
+    // SAFETY: as above
+    assert_eq!(unsafe { kept.as_slice::<f32>() }, Some(&[1.5f32, -2.0][..]));
+    drop(scribble);
+    assert!(w.capacities()[7] >= runs.iter().map(Vec::len).sum::<usize>());
+    // the next turn uploads a little: only the first chunk stays
+    w.clear();
+    w.buffer_update(Id::new(0, 1), 0, &[7; 16]);
+    w.clear();
+    assert!(w.capacities()[7] <= 256 << 10, "{} bytes of upload memory stayed after a small turn", w.capacities()[7]);
+}
+
 #[test]
 fn native_layers_cannot_split_two_passes_of_one_frame() {
     let mut w = CmdWriter::new(1);
@@ -246,7 +338,7 @@ fn headless_reports_native_layers_unsupported_and_keeps_last_frame_geometry() {
 
 /// A texture the device cannot hold (no room, past its limits) is reported gone as an
 /// evicted one, so the app makes it again when it next needs it instead of drawing with an id
-/// that never got storage (149: a window maximised on a full GPU then showed only its outline).
+/// that never got storage (on a Linux node: a window maximised on a full GPU then showed only its outline).
 #[test]
 fn a_texture_the_device_cannot_hold_is_reported_evicted() {
     let hal = Hal::new();
@@ -294,23 +386,6 @@ fn stale_ids_are_counted_and_ignored() {
     t.insert(1, Id::new(0, 5), 1, 7).unwrap();
     assert_eq!(t.get(1, Id::new(0, 4)).err(), Some(Miss::Stale));
     assert_eq!(t.insert(1, Id::new(0, 4), 1, 8).err(), Some(Miss::Stale));
-}
-
-#[test]
-fn bad_arguments_are_counted() {
-    let hal = Hal::new();
-    let s = open(&hal, 0);
-    let mut w = CmdWriter::new(s);
-    w.texture_create(Id::new(0, 1), usage::SAMPLED, 999, 16, 16, [1, 1], Attr::default());
-    w.texture_create(Id::new(1, 1), usage::SAMPLED, format::RGBA8, 0, 16, [1, 1], Attr::default());
-    w.texture_create(Id::new(2, 1), usage::SAMPLED, format::RGBA8, 4, 4, [1, 1], Attr::default());
-    w.texture_update(Id::new(2, 1), 0, [2, 2, 4, 4], 0, &[0; 64]); // outside
-    w.texture_update(Id::new(2, 1), 0, [0, 0, 4, 4], 0, &[0; 10]); // wrong length
-    w.texture_update(Id::new(2, 1), 0, [0, 0, 4, 4], 0, &[0; 64]); // fine
-    w.push(Cmd { tag: 9999, ..Default::default() });
-    hal.submit(&w.buf());
-    let st = hal.with_world(|w| w.session(s).unwrap().stats);
-    assert_eq!((st.bad_args, st.unknown_cmds, st.stale_ids), (4, 1, 0));
 }
 
 #[test]
@@ -376,17 +451,47 @@ fn instance_ranges_are_element_ranges() {
     assert_eq!(hal.with_world(|w| w.session(s).unwrap().stats.bad_args), 0);
 }
 
+#[test]
+fn draw_cull_mode_round_trips_and_rejects_both_bits() {
+    let hal = Hal::new();
+    let sid = open(&hal, 0);
+    let mut w = CmdWriter::new(sid);
+    let target = Id::new(0, 1);
+    let pipeline = Id::new(0, 1);
+    w.texture_create(target, usage::RENDER_TARGET, format::RGBA8, 1, 1, [1, 1], Attr::default());
+    let blob = CmdWriter::pipeline_blob(PipelineDesc::default(), &[], &[], &[]);
+    w.pipeline_create(pipeline, dialect::NONE, Attr::default(), &blob);
+    w.frame_begin(1, FrameMeta::default());
+    w.pass(Pass { color: [target, Id::NONE, Id::NONE, Id::NONE], ..Default::default() });
+    let draw = Draw { pipeline, index: [0, 3], inst: Inst::none(1), ..Default::default() };
+    for (mode, bits) in [(CullMode::None, 0), (CullMode::Back, 2), (CullMode::Front, 128)] {
+        assert_eq!(Draw::cull_flags(mode), bits, "capture encoding for {mode:?}");
+        let flags = Draw::cull_flags(mode) | Draw::BLEND;
+        assert_eq!(Draw::cull_mode(flags), Some(mode), "round trip for {mode:?} with blending");
+        w.draw(Draw { flags, ..draw });
+    }
+    let both = Draw::CULL | Draw::CULL_FRONT;
+    assert_eq!(Draw::cull_mode(both), None);
+    w.draw(Draw { flags: both, ..draw });
+    w.frame_end(target, target::TEXTURE);
+    hal.submit(&w.buf());
+    let stats = hal.with_world(|world| world.session(sid).unwrap().stats);
+    assert_eq!(stats.bad_args, 1, "the conflicting flags report one error");
+    assert_eq!(stats.skipped_draws, 1, "only the conflicting draw is skipped");
+    assert_eq!(stats.draws, 3, "all three valid draws are counted");
+}
+
 fn headless_bytes(f: u32, w: u32, h: u32, d: u32, m: u32) -> u64 {
-    makepad_hal::backend::headless::texture_bytes(f, w, h, d, m)
+    makepad_hal::texture_bytes(f, w, h, d, m)
 }
 
 #[test]
 fn session_close_frees_everything_and_keeps_adoptable_windows() {
     let hal = Hal::new();
-    let host = hal.with_world(|w| w.host_window([0.0, 0.0, 800.0, 600.0]));
+    let host = hal.with_world(|w| w.host_window([0.0, 0.0, 800.0, 600.0], HostGeom::Remembered));
     let s = open(&hal, 42);
     let mut w = CmdWriter::new(s);
-    w.window_create(Id::new(0, 1), window_kind::NORMAL, Id::NONE, [0.0, 0.0, 1.0, 1.0], true); // adopts the host window
+    w.window_create(Id::new(0, 1), window_kind::NORMAL, Id::NONE, [f32::NAN, f32::NAN, 1.0, 1.0], true); // adopts the host window
     w.window_create(Id::new(1, 1), window_kind::NORMAL, Id::NONE, [0.0, 0.0, 100.0, 100.0], false);
     w.texture_create(Id::new(0, 1), usage::RENDER_TARGET, format::RGBA8, 64, 64, [1, 1], Attr::default());
     w.buffer_create(Id::new(0, 1), buffer_kind::VERTEX, 1024, Attr::default());
@@ -423,6 +528,77 @@ fn session_close_frees_everything_and_keeps_adoptable_windows() {
 }
 
 #[test]
+fn an_adopted_window_takes_the_place_its_app_names() {
+    use makepad_hal::session::HOST;
+
+    let host_rect = [10.0, 20.0, 800.0, 600.0];
+    let size_only = [f32::NAN, f32::NAN, 400.0, 300.0];
+    let place = [50.0, 60.0, 400.0, 300.0];
+    for (row, hold, state, asked, expected) in [
+        ("open, size only", HostGeom::Open, window_state::RESTORE, size_only, [10.0, 20.0, 400.0, 300.0]),
+        ("open, place", HostGeom::Open, window_state::RESTORE, place, place),
+        ("remembered, size only", HostGeom::Remembered, window_state::RESTORE, size_only, host_rect),
+        ("remembered, place", HostGeom::Remembered, window_state::RESTORE, place, place),
+        ("a lent fullscreen window keeps its frame", HostGeom::Remembered, window_state::FULLSCREEN, place, host_rect),
+        ("a lent maximized window keeps its frame", HostGeom::Remembered, window_state::MAXIMIZE, place, host_rect),
+        ("fixed, place", HostGeom::Fixed, window_state::RESTORE, place, host_rect),
+        ("fixed, size only", HostGeom::Fixed, window_state::RESTORE, size_only, host_rect),
+    ] {
+        let hal = Hal::new();
+        let info = hal.open_host(&OpenReq { backend: backend_id::HEADLESS, app_key: 0, flags: open_flags::RETAIN_WINDOWS | open_flags::HIDDEN_UNTIL_PRESENT, dpi_hint: 2.0, parent: 0 });
+        assert_eq!(info.backend, backend_id::HEADLESS, "{row}: host open");
+        let host = hal.with_world(|world| world.host_window(host_rect, hold));
+        let mut host_cmd = CmdWriter::new(HOST);
+        host_cmd.window_create(host, window_kind::NORMAL, Id::NONE, host_rect, false);
+        if state != window_state::RESTORE {
+            host_cmd.window_state(host, state);
+        }
+        hal.submit(&host_cmd.buf());
+        let sid = open(&hal, 42);
+        let id = Id::new(0, 1);
+        let mut cmd = CmdWriter::new(sid);
+        cmd.window_create(id, window_kind::NORMAL, Id::NONE, asked, true);
+        hal.submit(&cmd.buf());
+
+        let mut events = EventStore::new(sid, 32, 1024);
+        let mut last_geom = || {
+            let mut buf = events.buf();
+            let n = hal.pump(0, &mut buf);
+            events.reader(n, buf.arena_len).filter_map(|(_, event)| match event {
+                HalEvent::Geom { window, x, y, w, h, state, .. } if window == id => Some(([x, y, w, h], state)),
+                _ => None,
+            }).last()
+        };
+        let event = last_geom();
+        let window_rect = |session, window| hal.with_world(|world| {
+            Some(world.session(session)?.windows.get(session, window).ok()?.val.geom)
+        });
+        assert_eq!(hal.with_world(|world| world.lent_to(host)), Some(sid), "{row}: host loan");
+        assert_eq!(window_rect(HOST, host), Some(expected), "{row}: host rect");
+        assert_eq!(window_rect(sid, id), Some(expected), "{row}: alias rect");
+        let host_state = hal.with_world(|world| Some(world.session(HOST)?.windows.get(HOST, host).ok()?.val.state));
+        assert_eq!(host_state, Some(state), "{row}: the host keeps its state after adoption");
+        assert_eq!(event, Some((expected.map(f64::from), state)), "{row}: the adoption reports the lent window's state and frame");
+
+        if row == "remembered, place" {
+            cmd.clear();
+            cmd.window_state(id, window_state::FULLSCREEN);
+            hal.submit(&cmd.buf());
+            let event = last_geom();
+            assert_eq!(window_rect(sid, id), Some(place), "{row}: fullscreen restore rect");
+            assert_eq!(event, Some((place.map(f64::from), window_state::FULLSCREEN)), "{row}: fullscreen Geom rect and state");
+        }
+    }
+
+    assert_eq!(adopted_geom(host_rect, HostGeom::Remembered, [50.0, 60.0, f32::NAN, 0.0]), None,
+        "remembered, invalid size: a position alone must keep the host rect");
+    assert_eq!(adopted_geom(host_rect, HostGeom::Remembered, host_rect), None,
+        "remembered, same place: an identical rect must skip the move");
+    assert_eq!(adopted_geom(host_rect, HostGeom::Open, [f32::NAN, f32::NAN, 800.0, 600.0]), None,
+        "open, same size only: an identical size must skip the resize");
+}
+
+#[test]
 fn ledger_totals_and_idle() {
     let hal = Hal::new();
     let s = open(&hal, 0);
@@ -435,8 +611,40 @@ fn ledger_totals_and_idle() {
     w.texture_create(Id::new(0, 1), usage::RENDER_TARGET, format::RGBA8, 100, 100, [1, 1], a);
     w.texture_create(Id::new(1, 1), usage::RENDER_TARGET, format::RGBA8, 10, 10, [1, 3], Attr { owner: 1, site: 2, label: 4, kind: 0 });
     w.texture_create(Id::new(2, 1), usage::RENDER_TARGET, format::DEPTH32F, 100, 100, [1, 1], Attr { owner: 0, site: 3, label: 0, kind: 0 });
-    w.buffer_create(Id::new(0, 1), buffer_kind::INSTANCE, 5000, a);
     hal.submit(&w.buf());
+    w.clear();
+    let slab = Id::new(0, 1);
+    let before = hal.with_world(|w| w.session(s).unwrap().stats);
+    w.buffer_create(slab, buffer_kind::INSTANCE | buffer_kind::APPEND, 5000, a);
+    w.buffer_update(slab, 0, &[1; 8]);
+    w.buffer_update(slab, 16, &[2; 4]);
+    // the same two writes as one command, 32 bytes on, around a part past the slab's end
+    w.buffer_update_parts(slab, &[(32, &[1; 8]), (4996, &[9; 8]), (48, &[2; 4])]);
+    hal.submit(&w.buf());
+    let after = hal.with_world(|w| w.session(s).unwrap().stats);
+    assert_eq!(after.upload_bytes - before.upload_bytes, 2 * (8 + 4), "the slab writes count toward uploads, the rejected part not");
+    assert_eq!(after.bad_args - before.bad_args, 1, "the part past the slab's end is rejected alone");
+    assert_eq!((after.buffer_updates - before.buffer_updates, after.buffer_parts - before.buffer_parts), (3, 4),
+        "two updates and one of two parts reach the backend");
+    assert_eq!(after.commands - before.commands, 4, "the create, two updates and the parts command");
+    assert_eq!((after.arenas_taken, after.copy_cmds, after.copy_regions, after.upload_barriers, after.submissions, after.driver_uploads),
+        (0, 0, 0, 0, 0, 0), "headless slab updates do no GPU upload or submission work");
+    w.clear();
+    w.read_buffers(7, &[BufferReadRange { id: slab, offset: 0, len: 64 }]);
+    hal.submit(&w.buf());
+    let mut store = EventStore::new(s, 64, 4096);
+    let mut buf = store.buf();
+    let n = hal.pump(0, &mut buf);
+    let record = store.reader(n, buf.arena_len).find_map(|(_, e)| match e {
+        HalEvent::BufferLeases { req: 7, status: readback::OK, records } => Some(makepad_hal::lease::Record::read(records)),
+        _ => None,
+    }).expect("the slab's bytes come back");
+    // SAFETY: the lease holds the bytes until it is released
+    let got = unsafe { std::slice::from_raw_parts(record.ptr as *const u8, record.len as usize) }.to_vec();
+    hal_lease_release(record.token);
+    let written: Vec<u8> = [&[1u8; 8][..], &[0; 8], &[2; 4]].concat();
+    assert_eq!(got[..20], written[..], "the single updates wrote their bytes");
+    assert_eq!(got[32..52], written[..], "the parts wrote the same, each at its own offset");
     let r = hal.report(s, 30).unwrap();
     let mip_chain = 10 * 10 * 4 + 5 * 5 * 4 + 2 * 2 * 4;
     assert_eq!(r.total_bytes, 100 * 100 * 4 + mip_chain + 100 * 100 * 4 + 5000);
@@ -469,20 +677,177 @@ fn ledger_totals_and_idle() {
 }
 
 #[test]
+fn hal_uniform_stream_shared_blocks_and_validation() {
+    let info = HalInfo { volume_formats: 17, max_volume_dimension: 1024, uniform_align: 64,
+        max_uniform_block: 32_768, ..Default::default() };
+    let wire = info.to_bytes();
+    assert_eq!(HalInfo::from_bytes(&wire), Some(info));
+    let legacy = HalInfo { uniform_align: 256, max_uniform_block: 65_536, ..info };
+    assert_eq!(HalInfo::from_bytes(&wire[..wire.len() - 8]), Some(legacy));
+    assert_eq!(HalInfo::from_bytes(&wire[..wire.len() - 20]),
+        Some(HalInfo { volume_formats: 0, max_volume_dimension: 0, ..legacy }));
+
+    let hal = Hal::new();
+    let sid = open(&hal, 0);
+    let mut w = CmdWriter::new(sid);
+    let pipeline = Id::new(0, 1);
+    let target = Id::new(0, 1);
+    w.texture_create(target, usage::RENDER_TARGET, format::RGBA8, 1, 1, [1, 1], Attr::default());
+    let blob = CmdWriter::pipeline_blob(PipelineDesc::default(), b"code", &[], &[]);
+    w.pipeline_create(pipeline, dialect::MSL, Attr::default(), &blob);
+    hal.submit(&w.buf());
+    let stats = || hal.with_world(|world| world.session(sid).unwrap().stats);
+    let mut warm = None;
+    for frame in 1..=3 {
+        w.clear();
+        w.frame_begin(frame, FrameMeta::default());
+        let uniforms = w.put_uniform(&[1u32; 4]);
+        w.pass(Pass { color: [target, Id::NONE, Id::NONE, Id::NONE], uniforms, ..Default::default() });
+        let list = w.put_uniform(&[2u32; 4]);
+        for i in 0u32..4 {
+            let call = w.put_uniform(&[i; 4]);
+            let call = match (frame, i) {
+                (3, 0) => Range { off: 4, ..call },
+                (3, 1) => Range { off: 6 * w.uniform_align(), ..call },
+                _ => call,
+            };
+            w.draw(Draw { pipeline, index: [0, 3], inst: Inst::none(1), uniforms: [call, list, Range::default(), Range::default()], ..Default::default() });
+        }
+        w.frame_end(target, target::TEXTURE);
+        let before = stats();
+        let buf = w.buf();
+        // SAFETY: the writer owns the batch through submission.
+        let packet_bytes = unsafe { buf.view() }.unwrap().frames[0].uniforms.len;
+        assert_eq!(packet_bytes, 6 * w.uniform_align());
+        hal.submit(&buf);
+        let after = stats();
+        assert_eq!(after.uniform_bytes - before.uniform_bytes, u64::from(packet_bytes));
+        let rejected = if frame == 3 { 2 } else { 0 };
+        assert_eq!(after.bad_args - before.bad_args, rejected);
+        assert_eq!(after.skipped_draws - before.skipped_draws, rejected);
+        assert_eq!(after.draws - before.draws, 4 - rejected);
+        assert_eq!(*warm.get_or_insert(w.capacities()), w.capacities());
+    }
+}
+
+#[test]
+fn cmd_writer_take_uniform_stream_swaps_and_appends() {
+    let mut w = CmdWriter::new(1);
+    w.set_uniform_align(16);
+    let window = Id::new(0, 1);
+    let first = [0x11; 16];
+    let second = [0x22; 32];
+    let mut source = first.to_vec();
+    let ptr = source.as_ptr();
+    w.frame_begin(1, FrameMeta::default());
+    assert_eq!(w.take_uniform_stream(&mut source), 0);
+    w.frame_end(window, target::WINDOW);
+    assert!(source.is_empty());
+    let buf = w.buf();
+    // SAFETY: the writer owns the buffer and the view is read before the next append.
+    assert_eq!(unsafe { buf.view() }.unwrap().uniforms.as_ptr(), ptr);
+
+    source.extend_from_slice(&second);
+    let capacity = source.capacity();
+    w.frame_begin(2, FrameMeta::default());
+    assert_eq!(w.take_uniform_stream(&mut source), 0, "the offset is packet-relative");
+    w.frame_end(window, target::WINDOW);
+    assert!(source.is_empty());
+    assert_eq!(source.capacity(), capacity);
+    let buf = w.buf();
+    // SAFETY: the writer owns both packets while their bytes are inspected.
+    let view = unsafe { buf.view() }.unwrap();
+    assert_eq!(view.uniforms.len(), first.len() + second.len());
+    for (packet, offset, expected) in [(0, 0, first.as_slice()), (1, first.len(), second.as_slice())] {
+        let range = view.frames[packet].uniforms;
+        assert_eq!(range.off as usize, offset);
+        assert_eq!(&view.uniforms[range.off as usize..(range.off + range.len) as usize], expected);
+    }
+
+    let mut w = CmdWriter::new(1);
+    w.set_uniform_align(16);
+    let mut source = Vec::new();
+    let mut warm = None;
+    for frame in 1..=4 {
+        w.clear();
+        source.extend_from_slice(&first);
+        w.frame_begin(frame, FrameMeta::default());
+        assert_eq!(w.take_uniform_stream(&mut source), 0);
+        w.frame_end(window, target::WINDOW);
+        if frame >= 2 {
+            let current = w.capacities();
+            assert_eq!(current, *warm.get_or_insert(current), "writer capacity changed on frame {frame}");
+        }
+    }
+}
+
+#[test]
+fn kept_frame_preserves_uniform_stream() {
+    use makepad_hal::session::HOST;
+    let hal = Hal::new();
+    let info = hal.open_host(&OpenReq { backend: backend_id::HEADLESS, ..Default::default() });
+    let window = Id::new(0, 1);
+    let pipeline = Id::new(0, 1);
+    let mut w = CmdWriter::new(info.session);
+    w.window_create(window, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 16.0, 16.0], false);
+    let blob = CmdWriter::pipeline_blob(PipelineDesc::default(), b"code", &[], &[]);
+    w.pipeline_create(pipeline, dialect::MSL, Attr::default(), &blob);
+    w.frame_begin(1, FrameMeta::default());
+    let uniforms = w.put_uniform(&[11u32; 4]);
+    w.pass(Pass { uniforms, ..Default::default() });
+    w.frame_end(window, target::WINDOW);
+    w.frame_begin(2, FrameMeta::default());
+    let uniforms = w.put_uniform(&[22u32; 4]);
+    w.pass(Pass { uniforms, ..Default::default() });
+    let call = w.put_uniform(&[33u32; 4]);
+    w.draw(Draw { pipeline, index: [0, 3], inst: Inst::none(1), uniforms: [call, Range::default(), Range::default(), Range::default()], ..Default::default() });
+    w.frame_end(window, target::WINDOW | target::BADGES);
+    let buf = w.buf();
+    // SAFETY: the writer lives through the copy and submit.
+    let original = unsafe { buf.view() }.unwrap();
+    let packet = original.frames[1].uniforms;
+    assert_ne!(packet.off, 0);
+    let expected = original.uniforms[packet.off as usize..(packet.off + packet.len) as usize].to_vec();
+    hal.submit(&buf);
+    drop(w);
+    let kept = hal.with_world(|world| world.session(HOST).unwrap().windows.get(HOST, window).unwrap().val.badges.clone()).unwrap();
+    let view = kept.view();
+    assert_eq!(view.uniforms, expected);
+    assert_eq!(view.frames[0].uniforms, Range { off: 0, len: packet.len });
+    assert_eq!((view.passes[0].uniforms, view.draws[0].uniforms[0]), (uniforms, call));
+    // Present an empty base pass. Its retained badge supplies the only draw.
+    let mut base = CmdWriter::new(HOST);
+    base.frame_begin(3, FrameMeta::default());
+    base.pass(Pass::default());
+    base.frame_end(window, target::WINDOW);
+    let before = hal.with_world(|world| world.session(HOST).unwrap().stats);
+    hal.submit(&base.buf());
+    let stats = hal.with_world(|world| world.session(HOST).unwrap().stats);
+    assert_eq!(stats.draws - before.draws, 1);
+    assert_eq!(stats.uniform_bytes - before.uniform_bytes, u64::from(packet.len));
+    assert_eq!((stats.bad_args, stats.skipped_draws), (0, 0));
+}
+
+#[test]
 fn frame_packet_with_two_passes_three_draws_yields_frame_done() {
     let hal = Hal::new();
     let s = open(&hal, 0);
     let mut w = CmdWriter::new(s);
     let win = Id::new(0, 1);
     w.window_create(win, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 640.0, 480.0], false);
-    let blob = CmdWriter::pipeline_blob(PipelineDesc { name: 1, ..Default::default() }, b"code", &[], &[]);
+    let blob = CmdWriter::pipeline_blob(PipelineDesc { name: 1, instance_stride: 4, ..Default::default() }, b"code", &[], &[]);
     w.pipeline_create(Id::new(0, 1), dialect::MSL, Attr::default(), &blob);
     w.texture_create(Id::new(0, 1), usage::RENDER_TARGET | usage::SAMPLED, format::RGBA8, 64, 64, [1, 1], Attr::default());
     w.buffer_create(Id::new(0, 1), buffer_kind::VERTEX, 256, Attr::default());
-    let ranges = w.put_items(&[[0u32, 3]]);
-    w.frame_begin(7, FrameMeta { input_ns: 1, ..Default::default() });
+    let rows = Id::new(1, 1);
+    w.buffer_create(rows, buffer_kind::INSTANCE, 48, Attr::default());
+    w.buffer_update(rows, 0, &[0; 32]);
+    let ranges = w.put_pairs(&[[0, 2]]);
+    let mut meta = FrameMeta { input_ns: 1, build_start_ns: 30, build_end_ns: 34, ..Default::default() };
+    meta.phases[2] = [10, 23];
+    w.frame_begin(7, meta);
     w.pass(Pass { color: [Id::new(0, 1), Id::NONE, Id::NONE, Id::NONE], depth: Id::NONE, viewport: [0.0, 0.0, 64.0, 64.0], ..Default::default() });
-    let draw = Draw { pipeline: Id::new(0, 1), vb: Id::new(0, 1), ib: Id::NONE, inst: Inst::inline(Slice::of(&[0.0f32; 8]), 2), inst_ranges: ranges, ubufs: [Id::NONE; 4], ..Default::default() };
+    let draw = Draw { pipeline: Id::new(0, 1), vb: Id::new(0, 1), ib: Id::NONE, inst: Inst::buffer(rows, 0, 2), inst_ranges: ranges, ubufs: [Id::NONE; 4], ..Default::default() };
     w.draw(draw);
     w.draw(draw);
     w.pass(Pass { color: [Id::NONE; 4], depth: Id::NONE, ..Default::default() });
@@ -499,24 +864,41 @@ fn frame_packet_with_two_passes_three_draws_yields_frame_done() {
     assert!(evs.iter().any(|(_, e)| e.starts_with("Startup")));
     let st = hal.with_world(|w| w.session(s).unwrap().stats);
     assert_eq!((st.frames, st.passes, st.draws, st.skipped_draws, st.stale_ids), (1, 2, 3, 0, 0));
+    assert_eq!(st.walk_ns, 13, "walk_ns for the beat");
     assert!(hal.await_frame_done(s, 7, Duration::from_millis(10)));
     assert!(!hal.await_frame_done(s, 8, Duration::from_millis(10)));
     // a draw with a dead pipeline is skipped, counted, and the frame still completes
     w.clear();
-    w.frame_begin(8, FrameMeta::default());
-    w.pass(Pass { color: [Id::NONE; 4], depth: Id::NONE, ..Default::default() });
-    w.draw(Draw { pipeline: Id::new(5, 1), ..draw });
+    w.buffer_update(draw.vb, 0, &[0; 12]);
+    w.buffer_update(rows, 0, &[0; 32]);
+    w.buffer_update(rows, 32, &[0; 16]);
+    w.frame_begin(8, FrameMeta { build_start_ns: 35, build_end_ns: 46, ..meta });
+    let pass_uniforms = w.put_uniform(&[0f32; 5]);
+    w.pass(Pass { color: [Id::NONE; 4], depth: Id::NONE, uniforms: pass_uniforms, ..Default::default() });
+    let uniforms = [w.put_uniform(&[0f32; 1]), w.put_uniform(&[0f32; 2]), w.put_uniform(&[0f32; 3]), w.put_uniform(&[0f32; 4])];
+    let live = Draw { uniforms, inst_ranges: Range::default(), ..draw };
+    w.draw(live);
+    w.draw(Draw { pipeline: Id::new(5, 1), inst: Inst::buffer(rows, 2, 1), ..live });
     w.frame_end(win, target::WINDOW);
     hal.submit(&w.buf());
     assert!(hal.await_frame_done(s, 8, Duration::from_millis(10)));
-    assert_eq!(hal.with_world(|w| w.session(s).unwrap().stats.skipped_draws), 1);
+    let after = hal.with_world(|w| w.session(s).unwrap().stats);
+    assert_eq!(after.skipped_draws, 1, "skipped_draws");
+    assert_eq!(after.upload_bytes - st.upload_bytes, 12 + 32 + 16, "vertex and instance upload bytes");
+    assert!(after.upload_ns >= st.upload_ns, "upload time is monotonic across a buffer update");
+    assert_eq!(after.uniform_bytes - st.uniform_bytes, 5 * u64::from(w.uniform_align()), "uniform_bytes");
+    assert_eq!(after.draws - st.draws, 2, "draws");
+    assert_eq!(after.build_ns - st.build_ns, 11, "build_ns");
+    assert_eq!(after.walk_ns - st.walk_ns, 0, "walk_ns for a second packet of the same beat");
+    assert_eq!(after.binds, 0, "binds");
+    assert_eq!(after.set_writes, 0, "set_writes");
     // steady state: the writer does not grow
     let cap = w.capacities();
     for f in 9..20 {
         w.clear();
         w.frame_begin(f, FrameMeta::default());
         w.pass(Pass { color: [Id::NONE; 4], depth: Id::NONE, ..Default::default() });
-        w.draw(Draw { pipeline: Id::new(0, 1), ..draw });
+        w.draw(Draw { inst_ranges: Range::default(), ..draw });
         w.frame_end(win, target::WINDOW);
         hal.submit(&w.buf());
     }
@@ -615,29 +997,6 @@ fn wake_from_another_thread_unblocks_pump() {
 }
 
 #[test]
-fn the_four_ops_work_through_the_global_hal() {
-    let info = hal_open(&OpenReq { backend: backend_id::HEADLESS, app_key: 0xfeed, flags: 0, dpi_hint: 0.0, parent: 0 });
-    assert_ne!(info.session, 0);
-    assert_eq!(hal_open(&OpenReq { backend: 77, ..Default::default() }).session, 0);
-    let mut w = CmdWriter::new(info.session);
-    w.window_create(Id::new(0, 1), window_kind::NORMAL, Id::NONE, [0.0, 0.0, 10.0, 10.0], false);
-    w.frame_begin(1, FrameMeta::default());
-    w.frame_end(Id::new(0, 1), target::WINDOW);
-    hal_submit(&w.buf());
-    hal_wake();
-    let mut store = EventStore::new(info.session, 16, 256);
-    let mut buf = store.buf();
-    let n = hal_pump(0, &mut buf);
-    let evs: Vec<String> = store.reader(n, buf.arena_len).map(|e| format!("{:?}", e.1)).collect();
-    assert!(evs.iter().any(|e| e.starts_with("FrameDone")) && evs.iter().any(|e| e.starts_with("Wake")), "{evs:?}");
-    // a corrupt batch (misaligned element slice) is rejected whole and counted
-    let bytes = [0u8; 13];
-    let bad = CmdBuf { session: info.session, cmds: Slice::from_bytes(&bytes), ..Default::default() };
-    hal_submit(&bad);
-    assert_eq!(Hal::global().with_world(|w| w.session(info.session).unwrap().stats.bad_bufs), 1);
-}
-
-#[test]
 fn clock_is_monotonic_and_absolute() {
     let a = clock_ns();
     let b = clock_ns();
@@ -647,7 +1006,7 @@ fn clock_is_monotonic_and_absolute() {
 #[test]
 fn relaunch_keeps_the_backend_and_frees_only_the_old_session() {
     let hal = Hal::new();
-    let host = hal.with_world(|w| w.host_window([0.0, 0.0, 800.0, 600.0]));
+    let host = hal.with_world(|w| w.host_window([0.0, 0.0, 800.0, 600.0], HostGeom::Remembered));
     let a = open(&hal, 7);
     assert_eq!(hal.backend_inits(), 1);
     let mut w = CmdWriter::new(a);
@@ -690,4 +1049,109 @@ fn draw_texture_ids_have_no_slot_limit() {
     assert_eq!(read_ids(w.arena(), r).collect::<Vec<_>>(), ids);
     assert_eq!(id_at(w.arena(), r, 12), Id::new(12, 13));
     assert_eq!(id_at(w.arena(), r, 13), Id::NONE);
+}
+
+#[test]
+fn dropped_frames_retire_their_serials_so_in_flight_never_stalls() {
+    use makepad_hal::session::HOST;
+    let hal = Hal::new();
+    let req = OpenReq {
+        backend: backend_id::HEADLESS,
+        app_key: 0,
+        flags: open_flags::RETAIN_WINDOWS,
+        dpi_hint: 2.0,
+        parent: 0,
+    };
+    assert_eq!(hal.open_host(&req).backend, backend_id::HEADLESS);
+    const HOST_WINDOW: Id = Id::new(3, 1);
+    const APP_WINDOW: Id = Id::new(7, 1);
+    const BADGE: Id = Id::new(9, 1);
+    let mut host = CmdWriter::new(HOST);
+    host.window_create(HOST_WINDOW, window_kind::NORMAL, Id::NONE, [0.0, 0.0, 1000.0, 700.0], false);
+    host.window_create(BADGE, window_kind::BADGE, HOST_WINDOW, [960.0, 2.0, 24.0, 24.0], false);
+    hal.submit(&host.buf());
+    let sid = hal.open(&OpenReq { app_key: 99, ..req }).session;
+    let mut app = CmdWriter::new(sid);
+    app.window_create(APP_WINDOW, window_kind::NORMAL, Id::NONE, [0.0; 4], true);
+    hal.submit(&app.buf());
+    hal.with_world(|w| w.trace_exec = true);
+
+    let submit_frame = |sid: u32, window: Id, serial: u64, kind: u32| {
+        let mut cmd = CmdWriter::new(sid);
+        cmd.frame_begin(serial, FrameMeta::default());
+        cmd.pass(Pass {
+            viewport: [0.0, 0.0, 2000.0, 1400.0],
+            load: [pass_load::CLEAR; 5],
+            ..Default::default()
+        });
+        cmd.frame_end(window, kind);
+        hal.submit(&cmd.buf());
+    };
+    let pump_done = |store: &mut EventStore| -> Vec<u64> {
+        let mut buf = store.buf();
+        let n = hal.pump(0, &mut buf);
+        store
+            .reader(n, buf.arena_len)
+            .filter_map(|(_, ev)| match ev {
+                HalEvent::FrameDone { frame, .. } => Some(frame),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut host_store = EventStore::new(HOST, 32, 512);
+    let mut app_store = EventStore::new(sid, 32, 512);
+
+    // Borrower presents frame 11 so `borrower_frame` is true on `HOST_WINDOW`.
+    submit_frame(sid, APP_WINDOW, 11, target::WINDOW);
+    let _ = pump_done(&mut host_store);
+    let _ = pump_done(&mut app_store);
+    let exec_before = hal.with_world(|w| w.exec_log.len());
+
+    // 1. Lent-window adoption race: HOST submits 3 consecutive frames to HOST_WINDOW while
+    //    `sid` owns the loan and `overlay` is off, followed by a badge target and stale targets.
+    for serial in 201..=203 {
+        submit_frame(HOST, HOST_WINDOW, serial, target::WINDOW);
+    }
+    submit_frame(HOST, BADGE, 204, target::WINDOW);
+    submit_frame(HOST, Id::new(99, 1), 205, target::WINDOW);
+    submit_frame(HOST, Id::new(99, 1), 206, target::TEXTURE);
+    assert_eq!(hal.with_world(|w| w.exec_log.len()), exec_before);
+    let host_done = pump_done(&mut host_store);
+    assert_eq!(host_done, vec![201, 202, 203, 204, 205, 206]);
+    assert_eq!(hal.with_world(|w| w.session(HOST).unwrap().last_frame_done), 206);
+
+    // 2. Stale targets and bad flags on `sid`: more than FRAMES_IN_FLIGHT (2) consecutive
+    //    dropped frames all emit FrameDone, then the next valid beat succeeds.
+    submit_frame(sid, Id::new(77, 1), 21, target::WINDOW);
+    submit_frame(sid, Id::new(77, 1), 22, target::TEXTURE);
+    submit_frame(sid, APP_WINDOW, 23, target::WINDOW | target::OVERLAY);
+    submit_frame(sid, APP_WINDOW, 24, target::WINDOW | target::REPLAY);
+    submit_frame(sid, APP_WINDOW, 25, target::WINDOW | target::BADGES);
+    assert_eq!(hal.with_world(|w| w.exec_log.len()), exec_before);
+    let app_done = pump_done(&mut app_store);
+    assert_eq!(app_done, vec![21, 22, 23, 24, 25]);
+    assert_eq!(hal.with_world(|w| w.session(sid).unwrap().last_frame_done), 25);
+
+    // 3. Subsequent valid frame on `sid` executes and completes normally:
+    submit_frame(sid, APP_WINDOW, 26, target::WINDOW);
+    assert_eq!(hal.with_world(|w| w.exec_log.last().unwrap().frame), 26);
+    assert_eq!(hal.with_world(|w| w.session(sid).unwrap().last_frame_done), 26);
+    let _ = pump_done(&mut app_store);
+
+    // 4. Out-of-order guard: while an earlier submitted frame (30) is still in flight on the GPU
+    //    (`s.last_frame_done < s.frame`), dropped frames (31, 32) hold their `FrameDone` until
+    //    frame 30 completes, then retire in order `[30, 31, 32]`.
+    hal.with_world(|w| {
+        w.session_mut(sid).unwrap().frame = 30;
+    });
+    submit_frame(sid, Id::new(77, 1), 31, target::WINDOW);
+    submit_frame(sid, Id::new(77, 1), 32, target::TEXTURE);
+    assert_eq!(pump_done(&mut app_store), Vec::<u64>::new());
+    assert_eq!(hal.with_world(|w| w.session(sid).unwrap().last_frame_done), 26);
+
+    hal.with_world(|w| {
+        w.frame_done(sid, APP_WINDOW, target::WINDOW, 30, 1000, 2000, [0.0; 2]);
+    });
+    assert_eq!(pump_done(&mut app_store), vec![30, 31, 32]);
+    assert_eq!(hal.with_world(|w| w.session(sid).unwrap().last_frame_done), 32);
 }

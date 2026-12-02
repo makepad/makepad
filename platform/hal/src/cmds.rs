@@ -13,7 +13,30 @@
 
 use crate::buffers::CmdWriter;
 use crate::codec::{k, Field, Packer, Reader, CMD_WORDS};
-use crate::types::Cmd;
+use crate::types::{Cmd, Id};
+
+/// The render target layout a pipeline was probed in. A window keeps its key if the HAL
+/// replaces its target with another format. Metal can still repaint an unprobed draw it
+/// skipped by posting a repeat `PipelineReady`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineLayout {
+    /// The window whose colour zero is `format::WINDOW_TARGET`, or `Id::NONE` offscreen.
+    pub window: Id,
+    /// HAL formats in attachment order, with `ABSENT` for an unused slot.
+    pub colors: [u32; 4],
+    pub depth: u32,
+    pub samples: u8,
+    /// GPU multiview count. Side-by-side view rects use a single-view pipeline.
+    pub views: u8,
+}
+
+impl PipelineLayout {
+    /// A variant built by a draw before a caller asked for its logical pass layout.
+    pub const UNPROBED: u32 = u32::MAX;
+
+    /// An unused colour or depth attachment. Zero is the valid format `RGBA8`.
+    pub const ABSENT: u32 = u32::MAX;
+}
 
 macro_rules! hal_commands {
     ($($(#[doc = $doc:literal])* $name:ident = $tag:literal, $ctor:ident { $($f:ident : $kind:ident),* $(,)? };)*) => {
@@ -101,6 +124,9 @@ hal_commands! {
     StrDef = 1, str_def { sid: sid, bytes: rng };
     /// The app asks to quit.
     Quit = 2, quit {};
+    /// The app keeps running after it held a quit request (its person cancelled): a quit the system
+    /// asked for and the sessions hold is answered as cancelled.
+    QuitCancel = 5, quit_cancel {};
     /// Starts (or restarts) timer `timer`: fires after `interval_ns` of HAL time, again every
     /// interval when `repeat`.
     TimerStart = 3, timer_start { timer: u32, interval_ns: u64, repeat: bool };
@@ -124,6 +150,10 @@ hal_commands! {
     /// lock / pin / re-pin the pointer
     PointerLock = 20, pointer_lock { id: obj, mode: u32 };
     ShowInDock = 21, show_in_dock { on: bool };
+    /// Sets the UTF-8 label on the application's icon, or clears it when `has_label` is false.
+    AppBadge = 176, app_badge { has_label: bool, label: rng };
+    /// Asks the OS for the user's attention once.
+    RequestAttention = 177, request_attention {};
     ActivateApp = 22, activate_app {};
     /// Geometry supplied by the compositor of a HOSTED window. The client consumes the
     /// host's geometry event itself; this updates HAL state without an OS request or echo.
@@ -145,6 +175,9 @@ hal_commands! {
     /// The GPU profiler for an app's own readout: starts a recording kept `keep_s` seconds when
     /// none runs, else answers `GpuProfRecording` with the busiest session's recording so far.
     GpuProfQuery = 35, gpu_prof_query { keep_s: u32 };
+    /// Stops the recording this session's `GpuProfQuery` started (one another tool started, the
+    /// remote's `gpuprof`, runs on).
+    GpuProfStop = 37, gpu_prof_stop {};
     /// Centers the native window buttons `y_center` points below the window's top edge.
     /// AppKit retains the center across geometry changes; other backends ignore it.
     WindowButtonsCenter = 24, window_buttons_center { id: obj, y_center: f32 };
@@ -175,7 +208,8 @@ hal_commands! {
     ImeSync = 32, ime_sync { id: obj, sel_start: u32, sel_end: u32, comp_start: u32, comp_end: u32, text: rng };
 
     // ---- clipboard, drag, menu, dialogs
-    ClipSet = 40, clip_set { text: rng };
+    /// A copy: a packed `clipboard::ClipboardData` (the text and its richer flavours).
+    ClipSet = 40, clip_set { data: rng };
     /// The Linux primary selection.
     SelectionSet = 41, selection_set { text: rng };
     /// A drag out of the app from window `id`: `items` holds `count` flat `DragItem`s, then the
@@ -204,6 +238,8 @@ hal_commands! {
     /// Uploads `bytes` (borrowed for the submit call, tightly packed rows) into `rect` (x, y, w,
     /// h) of mip level `mip` of layer / cube face `layer`. A block format takes whole 4x4 blocks.
     TextureUpdate = 51, texture_update { id: obj, mip: flags, rect: urect, layer: u32, bytes: slice32 };
+    /// A tight level-zero box in a sampled volume. xywh in texels, followed by z and depth.
+    TextureUpdate3d = 173, texture_update_3d { id: obj, xywh: urect, z_depth: u16x2, bytes: slice32 };
     TextureDestroy = 52, texture_destroy { id: obj };
     /// Answered by a `Readback` event with the same `req`.
     TextureReadback = 53, texture_readback { id: obj, req: u32, rect: urect };
@@ -215,24 +251,39 @@ hal_commands! {
     /// `kind` (flags) is `buffer_kind::*`.
     BufferCreate = 56, buffer_create { id: obj, kind: flags, size: u64, attr: attr };
     BufferUpdate = 57, buffer_update { id: obj, off: u64, bytes: slice };
+    /// Writes at several offsets of one buffer: the same as a `BufferUpdate` per part, in order,
+    /// each part checked on its own, as one command (the frame builder sends one per instance
+    /// slab a frame writes).
+    BufferUpdateParts = 65, buffer_update_parts { id: obj, parts: parts };
     BufferDestroy = 58, buffer_destroy { id: obj };
     /// `desc`: a `PipelineDesc` followed by the parts it names (see `buffers::PipelineSpec`).
     PipelineCreate = 59, pipeline_create { id: obj, dialect: u32, attr: attr, desc: rng };
     PipelineDestroy = 60, pipeline_destroy { id: obj };
     /// Retained instance data the HAL may drop under pressure (-> `BufferEvicted`).
     BufferEvictable = 61, buffer_evictable { id: obj };
+    /// Copy ordered buffer ranges asynchronously; one BufferLeases event answers the request.
+    BufferReadbacks = 62, buffer_readbacks { req: u32, ranges: rng };
+    /// A frame draws the pipeline while the HAL still compiles it: its compile goes ahead of
+    /// those no frame draws.
+    PipelineWanted = 63, pipeline_wanted { id: obj };
+    /// A frame wants this pipeline in the session's interned layout. The low byte of
+    /// `samples_views` is samples per pixel and the high byte is the GPU view count.
+    PipelineWantedIn = 64, pipeline_wanted_in { id: obj, layout: u32, window: id, colors: urect, depth: u32, samples_views: flags };
 
     // ---- frames
     /// Render `packet` (index into `CmdBuf::frames`) to `target`; `kind` is `target::*`.
     Frame = 70, frame { target: obj, kind: u32, packet: u32 };
-    /// A pick-mode frame request at `pos`; answered by `PickResult`.
-    Pick = 71, pick { window: obj, req: u32, pos: v2 };
     /// Answered by a `Readback` event with the same `req`.
+    /// A borrower sees its own newest frame at full size. The host sees the presented window
+    /// including any layer, panel or badge.
     Snapshot = 72, snapshot { window: obj, req: u32 };
 
     /// Answers a `DragQuery` (`to` = [`input::reply::QUERY`], `answer` = a `drag_query` value) or a
     /// `DragOver` (`to` = [`input::reply::OVER`], `answer` = a `drag_response` value).
-    DragReply = 73, drag_reply { window: obj, to: u32, answer: u32 };
+    /// `fullscreen` (a `DragQuery`'s answer): a double click there makes the window fullscreen on
+    /// its screen instead of maximising it, the window's own declaration. A host window manager
+    /// reads it; window systems ignore it.
+    DragReply = 73, drag_reply { window: obj, to: u32, answer: u32, fullscreen: bool };
 
     /// The app has work for `window`: one `FrameReady` follows at the next vsync (a backend with
     /// a display clock; the others answer at once). Asked again after each frame while the app
@@ -328,8 +379,6 @@ hal_commands! {
     // ---- direct display (only the session owning the desktop window)
     /// Set the primary/source connector (UTF-8). Answered by `DirectDisplayResult`.
     DirectDisplaySource = 133, direct_display_source { req: u64, name: rng };
-    /// Connector names in desktop order (`buffers::pack_strs`). Answered by `DirectDisplayResult`.
-    DirectDisplayOrder = 134, direct_display_order { req: u64, count: u32, names: rng };
     /// Two strings: connector and mode (empty = automatic). Answered by `DirectDisplayResult`.
     DirectDisplayMode = 135, direct_display_mode { req: u64, args: rng };
     /// Mouse or touchpad speed in hundredths; the host clamps it to the native preference range.
@@ -347,7 +396,7 @@ hal_commands! {
     // ---- the mobile system UI (the UIKit shell; other backends ignore them)
     /// `mobile_ui::*` and its value: the status bar's icon tone, the orientations the app
     /// allows, keeping the screen on, the screen edges whose system gestures wait for the app,
-    /// the color shown in place of the window before it draws.
+    /// the color shown in place of the window before it draws, and Android's compile screen.
     MobileUi = 139, mobile_ui { op: u32, value: u32 };
     /// The text selection's drag handles in window `id` (window points): `op` is
     /// `selection_handles::*`, `start` / `end` the handles' anchor points (the bottom of the
@@ -368,9 +417,9 @@ hal_commands! {
     /// A system haptic (`media::haptic_kind::*`), the shell's click or tick feedback. Android only;
     /// the other backends ignore it.
     Haptic = 143, haptic { kind: u32 };
-    /// The arrangement (`direct::DisplayArrangement`): mirror every direct output, optimised for
-    /// the named connector (UTF-8), or empty = extended desktop. Answered by `DirectDisplayResult`.
-    DirectDisplayArrangement = 144, direct_display_arrangement { req: u64, name: rng };
+    /// The arrangement (`direct::DisplayArrangement::text`, UTF-8): the screens left to right, each
+    /// the outputs it shows, and the outputs that are off. Answered by `DirectDisplayResult`.
+    DirectDisplayArrangement = 144, direct_display_arrangement { req: u64, text: rng };
     /// The pacing setting (`direct::DisplayPacing`), packed strings: `auto`, `slowest`,
     /// `fastest` or `screen <name>`.
     DirectDisplayPacing = 145, direct_display_pacing { req: u64, args: rng };
@@ -401,6 +450,14 @@ hal_commands! {
     /// next to the Windows notification icon), shows it in front and gives it the focus. Its focus
     /// loss (a click anywhere else) answers `PopupDismissed`.
     WindowAtTray = 154, window_at_tray { id: obj, tray: u64, w: f32, h: f32 };
+    /// Sizes notice window `id` to `w` by `h` points, `margin` points inside `corner`
+    /// (`screen_corner`) of the primary screen's visible area, and shows it without activation.
+    WindowAtCorner = 174, window_at_corner { id: obj, corner: u32, w: f32, h: f32, margin: f32 };
+    /// Posts the app's notification `id` with `title` and `body`, replacing one with the same
+    /// id. A click answers `NotifyClick`.
+    NotifyPost = 169, notify_post { id: u64, title: sid, body: sid };
+    /// Removes the app's delivered and pending notification `id`.
+    NotifyRemove = 170, notify_remove { id: u64 };
     /// The eyes XR window `id`'s next frame shows with, when they are not its `XrFrame`'s (a
     /// picture rendered elsewhere, for other eyes): `eyes` is two `XrEye` (`buffers::Wire`) and
     /// the depth (metres along the view, f32 little-endian; 0 none) of what the frame shows
@@ -417,6 +474,10 @@ hal_commands! {
 
     A11yUpdate = 158, a11y_update { id: obj, bytes: rng };
     A11yActionDone = 159, a11y_action_done { req: u64, result: u32 };
+    /// The app refused injected input in this window for the given UTF-8 reason.
+    InputRefused = 175, input_refused { window: obj, reason: rng };
+    /// Acknowledges an in-process semantic lookup after this session's frame updates.
+    A11yLookupDone = 168, a11y_lookup_done { seq: u32 };
     /// Creates native content (`native_layer::kind`). WEB: UTF-8 initial URL; CAMERA_PREVIEW:
     /// little-endian u64 input id followed by u64 format id. Placement comes from frame layers.
     NativeLayerCreate = 160, native_layer_create { id: obj, kind: u32, params: rng };
@@ -433,4 +494,12 @@ hal_commands! {
     /// Keeps the display at its fastest refresh rate for about another second, for content that
     /// keeps moving on its own, like a fling (input already does this). Android; elsewhere nothing.
     FrameRateBoost = 165, frame_rate_boost {};
+    /// Ask device clients to release reclaimable memory for foreground work.
+    GpuReclaim = 166, gpu_reclaim { bytes: u64 };
+    /// A finished PDF for the system print UI; answered by `PrintResult` with the same `req`.
+    PrintPdf = 167, print_pdf { req: u32, title: sid, pdf: rng };
+    /// Starts the world-tracked camera. Bit 0 of `flags` requests scene depth when supported.
+    ArStart = 171, ar_start { flags: u32 };
+    /// Stops the world-tracked camera owned by this session.
+    ArStop = 172, ar_stop {};
 }

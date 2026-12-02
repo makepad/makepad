@@ -1,5 +1,6 @@
+use crate::http_server::HttpStream;
 use std::io::prelude::*;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -7,6 +8,22 @@ const HTTP_ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) const LOW_LEVEL_SECURITY_HEADERS: &str = "Cross-Origin-Opener-Policy: same-origin\r\n\
 Cross-Origin-Embedder-Policy: require-corp\r\n";
+
+/// An empty error reply must never be sniffed as a page or stored by a shared cache.
+const ERROR_REPLY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n";
+
+/// Where a connection to a listener bound at `bound` goes, such as the one that wakes its
+/// blocking `accept` on stop: its own address, or its family's loopback for a wildcard bind.
+/// A connect to 0.0.0.0 or :: is no dial on every OS (Windows refuses it at once, so an
+/// accept woken that way never wakes).
+pub(crate) fn dial_addr(bound: SocketAddr) -> SocketAddr {
+    let ip = match bound.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, bound.port())
+}
 
 pub fn write_bytes_to_tcp_stream_no_error(tcp_stream: &mut TcpStream, bytes: &[u8]) -> bool {
     let bytes_total = bytes.len();
@@ -28,6 +45,7 @@ pub fn write_bytes_to_tcp_stream_no_error(tcp_stream: &mut TcpStream, bytes: &[u
 fn status_reason(code: u16) -> &'static str {
     match code {
         400 => "Bad Request",
+        404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         411 => "Length Required",
@@ -35,37 +53,76 @@ fn status_reason(code: u16) -> &'static str {
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
     }
 }
 
-pub fn http_error_out(tcp_stream: TcpStream, code: u16) {
-    http_error_out_until(tcp_stream, code, None, Instant::now() + HTTP_ERROR_WRITE_TIMEOUT);
+/// Runs on the accept thread, which must return to accepting peers without draining input.
+pub fn http_error_out<S: HttpStream>(mut tcp_stream: S, code: u16) {
+    write_http_error(&mut tcp_stream, code, None, Instant::now() + HTTP_ERROR_WRITE_TIMEOUT);
+    tcp_stream.close();
 }
 
-pub fn http_error_out_until(
-    mut tcp_stream: TcpStream,
+/// Writes the HTTP error and closes the connection. The write gets at least five
+/// seconds, even if the request deadline has passed, and keeps any later deadline.
+pub fn http_error_out_until<S: HttpStream>(
+    mut tcp_stream: S,
     code: u16,
     allow: Option<&str>,
     deadline: Instant,
 ) {
-    let allow = allow.map(|value| format!("Allow: {value}\r\n")).unwrap_or_default();
-    write_bytes_to_tcp_stream_until(
-        &mut tcp_stream,
-        format!(
-            "HTTP/1.1 {code} {}\r\n{LOW_LEVEL_SECURITY_HEADERS}{allow}Content-Length: 0\r\nConnection: close\r\n\r\n",
-            status_reason(code)
-        )
-        .as_bytes(),
-        deadline,
-    );
-    let _ = tcp_stream.shutdown(Shutdown::Both);
+    let write_deadline = deadline.max(Instant::now() + HTTP_ERROR_WRITE_TIMEOUT);
+    if write_http_error(&mut tcp_stream, code, allow, write_deadline) {
+        close_after_response(tcp_stream, deadline);
+    } else {
+        tcp_stream.close();
+    }
 }
 
-pub fn write_bytes_to_tcp_stream_until(
-    tcp_stream: &mut TcpStream,
+fn http_error_head(code: u16, allow: Option<&str>) -> String {
+    let (allow_prefix, methods, allow_end) = match allow {
+        Some(methods) => ("Allow: ", methods, "\r\n"),
+        None => ("", "", ""),
+    };
+    format!(
+        "HTTP/1.1 {code} {}\r\n{LOW_LEVEL_SECURITY_HEADERS}{ERROR_REPLY_HEADERS}\
+         {allow_prefix}{methods}{allow_end}Content-Length: 0\r\nConnection: close\r\n\r\n",
+        status_reason(code)
+    )
+}
+
+fn write_http_error<S: HttpStream>(
+    tcp_stream: &mut S,
+    code: u16,
+    allow: Option<&str>,
+    write_deadline: Instant,
+) -> bool {
+    write_bytes_to_tcp_stream_until(tcp_stream, http_error_head(code, allow).as_bytes(), write_deadline)
+}
+
+/// Closes after a response when request bytes may still be unread or on their way. Closing at once
+/// makes the kernel answer those bytes with a reset, which can cost the peer the response.
+/// Ends the response, then discards input until the peer's EOF, a read error or `deadline`.
+pub fn close_after_response<S: HttpStream>(mut stream: S, deadline: Instant) {
+    stream.finish_write();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let Some(wait) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        else { break };
+        if stream.set_read_timeout(Some(wait)).is_err() { break }
+        match stream.discard(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    stream.close();
+}
+
+pub fn write_bytes_to_tcp_stream_until<S: HttpStream>(
+    tcp_stream: &mut S,
     bytes: &[u8],
     deadline: Instant,
 ) -> bool {
@@ -87,15 +144,6 @@ pub fn write_bytes_to_tcp_stream_until(
         }
     }
     true
-}
-
-pub fn http_method_not_allowed_out(tcp_stream: TcpStream, allow: &str) {
-    http_error_out_until(
-        tcp_stream,
-        405,
-        Some(allow),
-        Instant::now() + HTTP_ERROR_WRITE_TIMEOUT,
-    );
 }
 
 pub fn split_header_line<'a>(inp: &'a str, what: &str) -> Option<&'a str> {
@@ -181,7 +229,7 @@ fn find_head_end(buf: &[u8], search_from: usize) -> Option<usize> {
         .map(|p| start + p + 4)
 }
 
-fn set_remaining_read_timeout(stream: &TcpStream, deadline: Instant) -> Result<(), HttpHeadError> {
+fn set_remaining_read_timeout<S: HttpStream>(stream: &S, deadline: Instant) -> Result<(), HttpHeadError> {
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
@@ -199,12 +247,12 @@ impl HttpServerHeaders {
             .find_map(|line| split_header_line(line, name))
     }
 
-    pub fn from_tcp_stream(tcp_stream: &mut TcpStream) -> Option<(HttpServerHeaders, Vec<u8>)> {
+    pub fn from_tcp_stream<S: HttpStream>(tcp_stream: &mut S) -> Option<(HttpServerHeaders, Vec<u8>)> {
         Self::from_tcp_stream_until(tcp_stream, Instant::now() + HTTP_READ_TIMEOUT).ok()
     }
 
-    pub fn from_tcp_stream_until(
-        tcp_stream: &mut TcpStream,
+    pub fn from_tcp_stream_until<S: HttpStream>(
+        tcp_stream: &mut S,
         deadline: Instant,
     ) -> Result<(HttpServerHeaders, Vec<u8>), HttpHeadError> {
         let addr = tcp_stream.peer_addr().map_err(|_| HttpHeadError::BadRequest)?;
@@ -352,22 +400,18 @@ impl HttpServerHeaders {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_url_path, HttpHeadError, HttpServerHeaders, MAX_HEAD_BYTES, MAX_HEADER_FIELDS};
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
+    use super::{
+        close_after_response, http_error_head, http_error_out_until, parse_url_path, HttpHeadError,
+        HttpServerHeaders, MAX_HEAD_BYTES, MAX_HEADER_FIELDS,
+    };
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
     fn parse_head(
         request: &[u8],
-    ) -> Option<Result<(HttpServerHeaders, Vec<u8>), HttpHeadError>> {
-        let listener = match TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("HTTP parser test skipped: loopback bind denied");
-                return None;
-            }
-            Err(error) => panic!("bind HTTP parser fixture: {error}"),
-        };
+    ) -> Result<(HttpServerHeaders, Vec<u8>), HttpHeadError> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP parser fixture");
         let addr = listener.local_addr().unwrap();
         let bytes = request.to_vec();
         let client = std::thread::spawn(move || {
@@ -380,16 +424,94 @@ mod tests {
             Instant::now() + Duration::from_secs(2),
         );
         client.join().unwrap();
-        Some(result)
+        result
+    }
+
+    #[test]
+    fn layer_error_replies_are_never_sniffed_or_stored() {
+        for (code, reason) in [
+            (400, "Bad Request"),
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (408, "Request Timeout"),
+            (411, "Length Required"),
+            (413, "Content Too Large"),
+            (415, "Unsupported Media Type"),
+            (431, "Request Header Fields Too Large"),
+            (500, "Internal Server Error"),
+            (501, "Not Implemented"),
+            (503, "Service Unavailable"),
+            (504, "Gateway Timeout"),
+        ] {
+            for allow in [None, Some("GET, HEAD, OPTIONS")] {
+                let head = http_error_head(code, allow);
+                let mut lines = head.split("\r\n");
+                let status = format!("HTTP/1.1 {code} {reason}");
+                assert_eq!(lines.next(), Some(status.as_str()), "{code} status line");
+                for header in [
+                    "Cross-Origin-Opener-Policy: same-origin",
+                    "Cross-Origin-Embedder-Policy: require-corp",
+                    "X-Content-Type-Options: nosniff",
+                    "Cache-Control: no-store",
+                ] {
+                    assert_eq!(lines.next(), Some(header), "{code} must carry one {header} in order");
+                }
+                if let Some(methods) = allow {
+                    let header = format!("Allow: {methods}");
+                    assert_eq!(lines.next(), Some(header.as_str()), "{code} must carry the supplied Allow");
+                }
+                assert!(
+                    lines.eq(["Content-Length: 0", "Connection: close", "", ""]),
+                    "{code} with Allow {allow:?} must end with zero length, close, and an empty body"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn early_error_close_delivers_the_response_and_ends_at_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let worker = std::thread::spawn(move || {
+            http_error_out_until(server, 413, None, Instant::now() + Duration::from_secs(10));
+        });
+
+        let chunk = [0u8; 64 * 1024];
+        client.write_all(&chunk).expect("request bytes the server never reads");
+        let mut response = Vec::new();
+        client.read_to_end(&mut response)
+            .expect("the response and a clean EOF reach a client with unread bytes on the server");
+        assert!(response.starts_with(b"HTTP/1.1 413 Content Too Large\r\n"), "client receives the 413 response");
+        for _ in 0..256 {
+            client.write_all(&chunk)
+                .expect("a peer that keeps sending after the response is drained, not reset");
+        }
+        client.shutdown(Shutdown::Write).expect("client can half-close after sending");
+        let additional = client.read_to_end(&mut response).expect("client still reads a clean EOF after half-close");
+        assert_eq!(additional, 0, "no more response bytes follow the first EOF");
+        worker.join().expect("server finishes after the client's EOF");
+
+        let mut idle_client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            close_after_response(server, Instant::now() + Duration::from_millis(50));
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(Duration::from_secs(5))
+            .expect("the deadline ends the drain while the peer is still open");
+        let mut bytes = Vec::new();
+        idle_client.read_to_end(&mut bytes).expect("the idle peer reads a clean EOF");
+        assert!(bytes.is_empty(), "the idle peer receives no bytes during close");
+        worker.join().expect("server finishes with the idle peer still open");
     }
 
     #[test]
     fn body_sent_with_the_headers_is_returned_not_swallowed() {
-        let Some(Ok((headers, body))) = parse_head(
+        let (headers, body) = parse_head(
             b"POST /pair HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello",
-        ) else {
-            return;
-        };
+        ).expect("parse request head and body prefix");
         assert_eq!(headers.lines.len(), 3);
         assert_eq!(body, b"hello");
     }
@@ -403,24 +525,18 @@ mod tests {
             &b"GET //example.test/x HTTP/1.1\r\nHost: x\r\n\r\n"[..],
             &b"GET /x HTTP/1.1 extra\r\nHost: x\r\n\r\n"[..],
         ] {
-            let Some(result) = parse_head(bad) else { return };
+            let result = parse_head(bad);
             assert_eq!(result.unwrap_err(), HttpHeadError::BadRequest);
         }
     }
 
     #[test]
     fn duplicate_length_and_transfer_encoding_are_rejected() {
-        let Some(duplicate) =
-            parse_head(b"POST /x HTTP/1.1\r\nContent-Length:5\r\nContent-Length: 5\r\n\r\n")
-        else {
-            return;
-        };
+        let duplicate =
+            parse_head(b"POST /x HTTP/1.1\r\nContent-Length:5\r\nContent-Length: 5\r\n\r\n");
         assert_eq!(duplicate.unwrap_err(), HttpHeadError::BadRequest);
-        let Some(chunked) =
-            parse_head(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
-        else {
-            return;
-        };
+        let chunked =
+            parse_head(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
         assert_eq!(chunked.unwrap_err(), HttpHeadError::BadRequest);
     }
 
@@ -432,11 +548,11 @@ mod tests {
                 .map(|index| format!("X-{index}: x\r\n"))
                 .collect::<String>()
         );
-        let Some(too_many) = parse_head(too_many.as_bytes()) else { return };
+        let too_many = parse_head(too_many.as_bytes());
         assert_eq!(too_many.unwrap_err(), HttpHeadError::TooLarge);
 
         let oversized = format!("GET / HTTP/1.1\r\nX-Large: {}\r\n\r\n", "x".repeat(MAX_HEAD_BYTES));
-        let Some(oversized) = parse_head(oversized.as_bytes()) else { return };
+        let oversized = parse_head(oversized.as_bytes());
         assert_eq!(oversized.unwrap_err(), HttpHeadError::TooLarge);
     }
 
@@ -447,5 +563,51 @@ mod tests {
             Some(("/ui/index.html".to_string(), Some("x=1".to_string())))
         );
         assert_eq!(parse_url_path("/x HTTP/1.1?q", true), None);
+    }
+}
+
+/// A second handle on a TCP socket that stays in this process. Every other socket std makes is
+/// not inheritable, but what `try_clone` returns is on Windows, and `Command` passes every
+/// inheritable handle on: a run that outlived its devhub hub kept that hub's links open, so the
+/// peer heard no close and called a process that was gone until the run ended (a Windows node
+/// "down" for up to 10 min per hub restart, 11-04). Elsewhere a clone closes on exec.
+pub fn clone_tcp(s: &std::net::TcpStream) -> std::io::Result<std::net::TcpStream> {
+    let clone = s.try_clone()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+        unsafe { SetHandleInformation(HANDLE(clone.as_raw_socket() as *mut core::ffi::c_void), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+            .map_err(|_| std::io::Error::last_os_error())?;
+    }
+    Ok(clone)
+}
+
+#[cfg(all(test, windows))]
+mod clone_tcp_tests {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    /// The peer of a connection hears its close at once, whatever this process started while it
+    /// held a clone of it. A run that inherited the clone holds the connection open instead.
+    #[test]
+    fn a_run_holds_no_clone_of_a_socket() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closes = |clone: fn(&std::net::TcpStream) -> std::io::Result<std::net::TcpStream>| {
+            let mut peer = std::net::TcpStream::connect(addr).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            let cloned = clone(&accepted).unwrap();
+            let mut run = Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            drop(cloned);
+            drop(accepted);
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let closed = peer.read(&mut [0u8; 1]).is_ok_and(|n| n == 0);
+            let _ = run.kill();
+            let _ = run.wait();
+            closed
+        };
+        assert!(!closes(std::net::TcpStream::try_clone), "what try_clone returns is inheritable here: the run holds it");
+        assert!(closes(super::clone_tcp));
     }
 }

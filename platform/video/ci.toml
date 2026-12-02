@@ -1,0 +1,19 @@
+# CI (devhub ci): [ci] is hand-written settings; the other sections are proofs devhub writes.
+
+[job.jit_15.linux]
+date = "2026-11-04"
+digest = "2155749d65ccd82c1dd6fb028bfee813b83187b0905d432a7a971dc3213f8713"
+main = "5f4597d2fb65f354696542829214d4c6b99c39ab"
+work = "7d8695372c6cd232c174a43ee12e1ee51ba72023"
+
+[tests.linux]
+date = "2026-12-01"
+digest = "1d818ad7ab0ca28c7ad6e497ac17887fd1d51ddc2101dc7605742c9c46a0590e"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[tests.windows]
+date = "2026-11-02"
+digest = "e529e5b3c47a406be62d8337518b2900e548010fc662c63872f2490a6595dc73"
+main = "f74166da6dfdb67f974ba0643cae2eab1c598535"
+work = "887855c1f9abe2cff0add968d8cc4fa6c79fc716"

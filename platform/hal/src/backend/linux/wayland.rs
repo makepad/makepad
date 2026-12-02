@@ -234,6 +234,7 @@ impl State {
             self.shared.window_failed(key, "xdg_wm_base unavailable");
             return;
         };
+        crate::backend::shell::window_made();
         let surface = compositor.create_surface(&self.qh, key);
         if !surface.is_alive() {
             self.shared.window_failed(key, "wl_compositor.create_surface returned a dead proxy");
@@ -270,7 +271,7 @@ impl State {
             || std::env::args()
                 .find_map(|a| a.strip_prefix("--wayland-decoration=").and_then(preference))
                 .or_else(|| {
-                    std::env::var("MAKEPAD_WAYLAND_DECORATION")
+                    relax_api::env::var("MAKEPAD_WAYLAND_DECORATION")
                         .ok()
                         .and_then(|v| preference(&v))
                 })
@@ -821,8 +822,11 @@ impl State {
                     self.ime_sync(k, selection, text);
                 }
             }
-            OsCmd::ClipSet { text } => self.set_clipboard(text, false),
-            OsCmd::SelectionSet { text } => self.set_clipboard(text, true),
+            OsCmd::ClipSet { data } => self.set_clipboard(data, false),
+            OsCmd::SelectionSet { text } => self.set_clipboard(
+                crate::clipboard::ClipboardData { text, ..Default::default() },
+                true,
+            ),
             OsCmd::ClipRead { req, primary } => {
                 self.read_clipboard(selection::Purpose::Reply(sid, req), primary)
             }
@@ -831,10 +835,10 @@ impl State {
                     self.start_drag(k, crate::drag_promise::to_files(items));
                 }
             }
-            OsCmd::DragReply { id, to, answer } => {
+            OsCmd::DragReply { id, to, answer, fullscreen } => {
                 if let Some(k) = self.resolve((sid, id)) {
                     if to == raw::reply::QUERY {
-                        self.caption_answer(k, answer);
+                        self.caption_answer(k, answer, fullscreen);
                     } else {
                         self.drag_reply(k, answer);
                     }
@@ -906,6 +910,7 @@ impl State {
                     }
                 }
             }
+            OsCmd::PrintPdf { req, .. } => self.shared.push((sid, crate::Id::NONE), |q, _| q.print_result(req, crate::print_status::UNSUPPORTED, &[])),
             OsCmd::FileDialog { req, .. } => self
                 .shared
                 .push((sid, crate::Id::NONE), |q, _| q.dialog_result(req, 0, &[])),
@@ -917,12 +922,16 @@ impl State {
             | OsCmd::MenuSet { .. }
             | OsCmd::TraySet { .. }
             | OsCmd::TrayRemove { .. }
+            | OsCmd::NotifyPost { .. }
+            | OsCmd::NotifyRemove { .. }
             | OsCmd::WindowAtTray { .. }
+            | OsCmd::WindowAtCorner { .. }
             | OsCmd::XrFrameEyes { .. }
             | OsCmd::XrPoseLead { .. }
             | OsCmd::XrRefreshRate { .. }
             | OsCmd::XrHaptic { .. }
             | OsCmd::ClipboardActions { .. }
+            | OsCmd::HostMessage { .. }
             | OsCmd::ShareText { .. }
             | OsCmd::MobileUi { .. }
             | OsCmd::BackUnhandled

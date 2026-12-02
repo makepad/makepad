@@ -39,6 +39,9 @@ struct Text {
     position: Cell<Option<[f64; 2]>>,
     /// the number of the last `ImeState` pushed (see `shell::Op::Cmd`)
     forwarded: Cell<u64>,
+    /// The text and UTF-16 selection makepad last pushed, which the next show uses to fill
+    /// a recreated view. A hide wipes the view, so it drops this too.
+    pushed_text: Cell<Option<(String, [u64; 2])>>,
     physical_keyboard: Cell<bool>,
 }
 
@@ -60,6 +63,7 @@ fn text() -> &'static Text {
                 config: Cell::new(None),
                 position: Cell::new(None),
                 forwarded: Cell::new(0),
+                pushed_text: Cell::new(None),
                 physical_keyboard: Cell::new(false),
             })
         })
@@ -218,7 +222,7 @@ unsafe fn create_view(root: ObjcId) -> ObjcId {
 pub(super) fn show(win: &'static Win, area: [f32; 4], config: u32) {
     let t = text();
     t.owner.set(Some(win));
-    configure(config);
+    let replaced_view = configure(config);
     let caret = [area[0] as f64, (area[1] + area[3]) as f64];
     let line_height = area[3] as f64;
     position(caret, line_height);
@@ -227,6 +231,11 @@ pub(super) fn show(win: &'static Win, area: [f32; 4], config: u32) {
         let focused: BOOL = msg_send![view, isFirstResponder];
         if focused != YES {
             let () = msg_send![view, becomeFirstResponder];
+        }
+        if let Some(old) = replaced_view {
+            // Once removed, the old view has no strong refs, so release balances its alloc+1.
+            let () = msg_send![old, removeFromSuperview];
+            let () = msg_send![old, release];
         }
     }
 }
@@ -237,6 +246,7 @@ pub(super) fn hide() {
     if view == nil {
         return;
     }
+    text().pushed_text.set(None);
     unsafe {
         (*view).set_ivar::<BOOL>("programmatic_update", YES);
         let () = msg_send![view, setText: str_to_nsstring("")];
@@ -256,24 +266,41 @@ pub(super) fn session_closed(sid: u32) {
 
 /// The field's traits (`ImeShow::config`): keyboard type, capitalization, correction, return
 /// key, secure entry and AutoFill content type. Applied only when they changed, since
-/// `reloadInputViews` is not free and the app shows the keyboard every frame.
-fn configure(config: u32) {
+/// `reloadInputViews` is not free and the app shows the keyboard every frame. Returns the view
+/// a fresh one replaced, which `show` removes once the fresh one has the keyboard.
+fn configure(config: u32) -> Option<ObjcId> {
     let t = text();
+    // Every show takes it, since only the next one is sure to be for the field that pushed it.
+    let pushed_text = t.pushed_text.take();
     let before = t.config.replace(Some(config));
     if before == Some(config) {
-        return;
+        return None;
     }
     // leaving a credential field: a fresh view for the next field (see `create_view`)
     let taints = |c: u32| c & cfg::SECURE != 0 || matches!(cfg::field(c, cfg::CONTENT_TYPE_SHIFT, 4), 1..=4);
-    if before.is_some_and(taints) && !taints(config) {
+    let replaced_view = if before.is_some_and(taints) && !taints(config) {
         let old = t.view.get();
         unsafe {
-            let () = msg_send![old, removeFromSuperview];
-            let () = msg_send![old, release];
-            t.view.set(create_view(t.root.get()));
+            // The old view still has the keyboard if this show cancelled its hide. A resign here would read as
+            // the user closing it, so `show` hands it straight over, and makepad won't hear what the old view commits.
+            (*old).set_ivar::<BOOL>("programmatic_update", YES);
+            let new_view = create_view(t.root.get());
+            // Nothing re-pushes the field's text into the fresh view, so we fill it with makepad's
+            // last push, or the first keystroke would leave the field holding just that character.
+            if let Some((text_now, [sel_start, sel_end])) = pushed_text {
+                (*new_view).set_ivar::<BOOL>("programmatic_update", YES);
+                let () = msg_send![new_view, setText: str_to_nsstring(&text_now)];
+                let range = NSRange { location: sel_start, length: sel_end.saturating_sub(sel_start) };
+                let () = msg_send![new_view, setSelectedRange: range];
+                (*new_view).set_ivar::<BOOL>("programmatic_update", NO);
+            }
+            t.view.set(new_view);
         }
         t.position.set(None);
-    }
+        Some(old)
+    } else {
+        None
+    };
     let view = t.view.get();
     // the Cx enums' variants in declaration order (see `ime_config`)
     let keyboard: i64 = match cfg::field(config, cfg::INPUT_MODE_SHIFT, 4) {
@@ -325,6 +352,7 @@ fn configure(config: u32) {
         (*view).set_ivar::<bool>("is_read_only", config & cfg::READ_ONLY != 0);
         let () = msg_send![view, reloadInputViews];
     }
+    replaced_view
 }
 
 /// The view moves to a sliver at the caret line (a tall frame drops the first candidate in
@@ -349,6 +377,9 @@ fn position(caret: [f64; 2], line_height: f64) {
 /// wins. The delegate callbacks the writes trigger do not echo back to the app.
 pub(super) fn sync(text_now: &str, selection: [u32; 2], composition: [u32; 2], taken: u64) {
     let t = text();
+    let utf16 = |chars: u32| -> u64 { text_now.chars().take(chars as usize).map(|c| c.len_utf16() as u64).sum() };
+    let (sel_start, sel_end) = (utf16(selection[0]), utf16(selection[1]));
+    t.pushed_text.set(Some((text_now.to_string(), [sel_start, sel_end])));
     if taken < t.forwarded.get() {
         return;
     }
@@ -356,8 +387,6 @@ pub(super) fn sync(text_now: &str, selection: [u32; 2], composition: [u32; 2], t
     if view == nil {
         return;
     }
-    let utf16 = |chars: u32| -> u64 { text_now.chars().take(chars as usize).map(|c| c.len_utf16() as u64).sum() };
-    let (sel_start, sel_end) = (utf16(selection[0]), utf16(selection[1]));
     unsafe {
         let ns_text: ObjcId = msg_send![view, text];
         let live = if ns_text == nil { String::new() } else { nsstring_to_string(ns_text) };
@@ -486,18 +515,26 @@ pub(super) fn paste(win: &Win) {
     };
     if !content.is_empty() {
         let id = win.id.get();
-        win.push(|q| q.text(id, input::text::PASTE, content.as_bytes()));
+        win.push(|q| q.text(id, input::text::PASTE, content.as_bytes(), 0));
     }
 }
 
-pub(super) fn clipboard_set(content: &str) {
+pub(super) fn clipboard_set(content: &ClipboardData) {
     unsafe {
         let pasteboard: ObjcId = msg_send![class!(UIPasteboard), generalPasteboard];
-        let () = msg_send![pasteboard, setString: str_to_nsstring(content)];
+        let item: ObjcId = msg_send![class!(NSMutableDictionary), dictionary];
+        let () = msg_send![item, setObject: str_to_nsstring(&content.text) forKey: str_to_nsstring("public.utf8-plain-text")];
+        for (uti, value) in [("public.html", &content.html), ("net.daringfireball.markdown", &content.markdown)] {
+            if !value.is_empty() {
+                let () = msg_send![item, setObject: str_to_nsstring(value) forKey: str_to_nsstring(uti)];
+            }
+        }
+        let items: ObjcId = msg_send![class!(NSArray), arrayWithObject: item];
+        let () = msg_send![pasteboard, setItems: items];
     }
 }
 
-/// The pasteboard's text and its image (PNG), for `ClipRead`.
+/// The pasteboard's text, rich flavours and image (PNG), for `ClipRead`.
 pub(super) fn clipboard_read() -> Vec<u8> {
     let mut content = ClipboardData::default();
     unsafe {
@@ -505,6 +542,22 @@ pub(super) fn clipboard_read() -> Vec<u8> {
         let string: ObjcId = msg_send![pasteboard, string];
         if string != nil {
             content.text = nsstring_to_string(string);
+        }
+        for (uti, value) in [("public.html", &mut content.html), ("net.daringfireball.markdown", &mut content.markdown)] {
+            let data: ObjcId = msg_send![pasteboard, valueForPasteboardType: str_to_nsstring(uti)];
+            if data == nil { continue; }
+            let is_string: BOOL = msg_send![data, isKindOfClass: class!(NSString)];
+            if is_string == YES {
+                *value = nsstring_to_string(data);
+            } else {
+                let is_data: BOOL = msg_send![data, isKindOfClass: class!(NSData)];
+                if is_data != YES { continue; }
+                let len: u64 = msg_send![data, length];
+                let bytes: *const u8 = msg_send![data, bytes];
+                if len > 0 && !bytes.is_null() {
+                    *value = String::from_utf8_lossy(std::slice::from_raw_parts(bytes, len as usize)).trim_end_matches('\0').to_string();
+                }
+            }
         }
         let data: ObjcId = msg_send![pasteboard, dataForPasteboardType: str_to_nsstring("public.png")];
         if data != nil {

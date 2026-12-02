@@ -5,11 +5,20 @@ edition = "2021"
 description = "Offline hardware video file encode/decode (Media Foundation / VideoToolbox), no Cx"
 license = "MIT OR Apache-2.0"
 
+[package.metadata.makepad.fuzz]
+"test:fuzz" = { targets = ["annex_b", "hevc_config"], minutes = 5 }
+
 [lib]
 name = "makepad_video"
 path = "src/lib.rs"
 
 [dependencies]
+makepad-mp4-index = { path = "../../libs/mp4_index", version = "0.1.0" }
+
+[dev-dependencies]
+# tests/fuzz.rs: the video parameter-set fuzz targets. Path only, so publishing drops it.
+makepad-fuzz = { path = "../../libs/fuzz" }
+makepad-mp4-write = { path = "../../libs/mp4_write" }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
 makepad-apple-sys = { path = "../../libs/apple_sys", version = "1.0.0" }

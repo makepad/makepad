@@ -2,7 +2,7 @@
 use crate::os::web::CxOsTexture;
 use {
     crate::{
-        cx::Cx, id_pool::*, makepad_error_log::*, makepad_math::*, makepad_script::*, script::vm::*,
+        cx::Cx, id_pool::*, makepad_error_log::*, makepad_math::*, makepad_script::*, script::vm::*, HostBuf,
     },
     std::{
         rc::Rc,
@@ -74,6 +74,8 @@ pub enum ReadbackError {
     UnsupportedFormat,
     InvalidSize,
     NotRendered,
+    /// The context has [`TEXTURE_READBACK_MAX_REQUESTS`] outstanding tickets.
+    /// No ticket is accepted; retain the request and retry after taking results.
     Backpressure,
     Cancelled,
     AllocationChanged,
@@ -104,10 +106,10 @@ pub(crate) enum ReadbackOrigin {
     BottomLeft,
 }
 
-/// The attachment's UNORM8 pixels as RGBA, rows top to bottom, packed
-/// (`width * 4` bytes a row) on every backend; the alpha convention is the
-/// attachment's. An error is a terminal result for the ticket, with no
-/// payload.
+/// The attachment's pixels in packed rows, top to bottom, with no padding.
+/// BGRA8 attachments return RGBA8; other accepted formats retain their native
+/// texel layout (see [`Texture::read_back`]). The alpha convention is the
+/// attachment's. An error is a terminal result for the ticket, with no payload.
 #[derive(Debug)]
 pub struct TextureReadback {
     pub ticket: ReadbackTicket,
@@ -116,19 +118,27 @@ pub struct TextureReadback {
     pub producer_serial: u64,
     pub width: usize,
     pub height: usize,
-    pub data: Result<Arc<[u8]>, ReadbackError>,
+    pub data: Result<crate::HostBuf, ReadbackError>,
 }
 
-/// Per-context limits. Admission reserves staging AND result capacity before
-/// returning a ticket. Keep/retry a rejected request after draining results.
+/// Per-context admitted staging/result byte bound. Requests that cannot fit
+/// wait with tickets in first-come, first-served order, uncharged until room
+/// frees. Later requests cannot overtake a waiter. An oversized request is
+/// admitted alone when no bytes are reserved.
 pub const TEXTURE_READBACK_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const TEXTURE_READBACK_MAX_REQUESTS: usize = 256;
 
+/// Per-context requests and admitted reservations. Requests of any size that
+/// cannot fit wait with tickets in first-come, first-served order; later
+/// requests queue behind them. Waiting tickets reserve no bytes until admitted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextureReadbackUsage {
     pub requests: usize,
-    /// Includes queued, in-flight and undelivered results. Each reservation
-    /// covers a staging allocation and, independently, its CPU result.
+    /// Uncharged tickets of any size waiting for room or behind an earlier
+    /// waiter, in first-come, first-served order.
+    pub waiting: usize,
+    /// Admitted staging/result capacity, including requests awaiting a producer,
+    /// in-flight copies and undelivered results.
     pub reserved_bytes: usize,
 }
 
@@ -144,9 +154,11 @@ pub(crate) struct ReadbackSlot {
     pub previous_serial: u64,
     pub pending: bool,
     pub cancelled: bool,
+    /// The reservation is charged until this slot's result is taken.
+    pub admitted: bool,
     pub reserved_bytes: usize,
     pub result: TextureReadback,
-    pub receive: Option<crate::makepad_network::mpsc::Receiver<Result<Arc<[u8]>, ReadbackError>>>,
+    pub receive: Option<crate::makepad_network::mpsc::Receiver<Result<crate::HostBuf, ReadbackError>>>,
 }
 
 #[derive(Default)]
@@ -154,17 +166,20 @@ pub(crate) struct TextureReadbacks {
     pub next_ticket: u64,
     pub slots: Vec<ReadbackSlot>,
     pub reserved_bytes: usize,
+    /// Legacy captures refused a ticket, retained until a later frame admits them.
+    pub legacy_waiting: Vec<Texture>,
+    pub legacy_retry: crate::event::NextFrame,
 }
 
 /// A one-shot completion sender. Capacity is reserved per ticket; unrelated
 /// completions can never fill it. A dropped sender becomes an explicit error
 /// when the owning renderer polls the receiver.
 pub(crate) struct ReadbackCompletion(
-    pub crate::makepad_network::mpsc::SyncSender<Result<Arc<[u8]>, ReadbackError>>,
+    pub crate::makepad_network::mpsc::SyncSender<Result<crate::HostBuf, ReadbackError>>,
 );
 
 impl ReadbackCompletion {
-    pub fn finish(self, result: Result<Arc<[u8]>, ReadbackError>) {
+    pub fn finish(self, result: Result<crate::HostBuf, ReadbackError>) {
         // There is exactly one producer and one message in this channel. The
         // only possible send failure is teardown of the owning Cx.
         let _ = self.0.try_send(result);
@@ -184,7 +199,40 @@ pub(crate) struct ReadbackWork {
 }
 
 impl Cx {
+    pub(crate) fn defer_render_texture_capture(&mut self, texture: &Texture) {
+        if !self.textures.1.readbacks.legacy_waiting.contains(texture) {
+            crate::log!("render texture capture: context readback request limit reached; texture {:?} waits", texture.texture_id());
+            self.textures.1.readbacks.legacy_waiting.push(texture.clone());
+        }
+        if self.textures.1.readbacks.legacy_retry == crate::event::NextFrame::default() {
+            self.textures.1.readbacks.legacy_retry = self.new_next_frame();
+        }
+    }
+
+    /// Admit waiting tickets in slot order. Returns whether a copy can issue
+    /// without a producer repaint, so callers outside the poll path can poll it.
+    pub(crate) fn admit_waiting_readbacks(&mut self) -> bool {
+        let mut copy_ready = false;
+        for index in 0..self.textures.1.readbacks.slots.len() {
+            let state = &self.textures.1.readbacks;
+            let slot = &state.slots[index];
+            if !slot.pending || slot.admitted { continue; }
+            let fits = if slot.reserved_bytes > TEXTURE_READBACK_MAX_BYTES { state.reserved_bytes == 0 }
+                else { slot.reserved_bytes <= TEXTURE_READBACK_MAX_BYTES.saturating_sub(state.reserved_bytes) };
+            if !fits { break; }
+            let painted = self.textures[slot.texture.texture_id()].producer_serial > slot.previous_serial;
+            let state = &mut self.textures.1.readbacks;
+            let slot = &mut state.slots[index];
+            slot.admitted = true;
+            if painted { slot.pass = None; }
+            state.reserved_bytes += slot.reserved_bytes;
+            copy_ready |= slot.pass.is_none();
+        }
+        copy_ready
+    }
+
     pub(crate) fn validate_pending_readbacks(&mut self) {
+        let mut latest = None;
         for index in 0..self.textures.1.readbacks.slots.len() {
             let slot = &self.textures.1.readbacks.slots[index];
             if !slot.pending { continue; }
@@ -198,14 +246,21 @@ impl Cx {
                     && !self.passes.0.is_free(pass.0)
                     && self.passes[pass].color_textures.iter().any(|attachment| attachment.texture.texture_id() == id);
                 if !valid { Some(ReadbackError::Cancelled) }
-                else if !slot.next_render && !self.passes[pass].paint_dirty && texture.producer_serial == slot.previous_serial {
-                    Some(ReadbackError::NotRendered)
+                // A pass that is neither dirty nor incomplete has nothing more to paint: no new
+                // picture will answer the request. The texture holds the pass's latest picture, so the
+                // request reads that one instead (never rendered at all: NotRendered). An incomplete
+                // pass (kept its picture while a pipeline compiles) paints again when it is ready,
+                // and the request waits for that.
+                else if !slot.next_render && !self.passes[pass].paint_dirty && !self.passes[pass].incomplete && texture.producer_serial == slot.previous_serial {
+                    if texture.producer_serial == 0 { Some(ReadbackError::NotRendered) } else { latest = Some(index); None }
                 } else { None }
             } else { None };
             if let Some(error) = error {
                 let slot = &mut self.textures.1.readbacks.slots[index];
                 slot.pending = false;
                 slot.result.data = Err(error);
+            } else if latest == Some(index) {
+                self.textures.1.readbacks.slots[index].pass = None;
             }
         }
     }
@@ -220,7 +275,7 @@ impl Cx {
         let mut work = Vec::new();
         for index in 0..self.textures.1.readbacks.slots.len() {
             let slot = &self.textures.1.readbacks.slots[index];
-            if !slot.pending || slot.pass != pass { continue; }
+            if !slot.pending || !slot.admitted || slot.pass != pass { continue; }
             let id = slot.texture.texture_id();
             let texture = &self.textures[id];
             let error = if texture.allocation_generation != slot.result.allocation_generation {
@@ -261,7 +316,6 @@ impl Cx {
 
 impl TextureId {
     /// The pool generation of the slot this id names.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn generation(self) -> u64 {
         self.1
     }
@@ -299,17 +353,29 @@ impl Texture {
         serial != 0 && cx.frame_completion_serial() >= serial
     }
 
-    /// Queue a full RenderBGRAu8 attachment without waiting for the GPU. The
-    /// request follows its pending producer, or issues only an ordered copy
-    /// when already rendered. On the HAL a SharedBGRAu8 image that no pass of
+    /// Queue a full colour render attachment without waiting for the GPU.
+    /// RenderBGRAu8 returns RGBA8 bytes. On the HAL, RenderRGBAf16 and
+    /// RenderRGBAf32 return little-endian floats in RGBA order (8 and 16 bytes
+    /// per texel); RenderRGf16 returns two half-floats (4 bytes), RenderRf16
+    /// and RenderRf32 one float (2 and 4 bytes), RenderRu32 one little-endian
+    /// u32 (4 bytes), and RenderRu8 one byte. Rows are tightly packed.
+    /// The browser bridge supports only RenderBGRAu8.
+    ///
+    /// The request follows its pending producer, or issues only an ordered
+    /// copy when already rendered. On the HAL a SharedBGRAu8 image that no pass of
     /// this Cx renders (another process or renderer writes it: a hosted app's
     /// frame) is copied as it is now, whatever `next_render` says; its result
     /// carries `producer_serial` 0. Other formats return UnsupportedFormat.
     ///
-    /// Admission reserves bounded staging/result bytes and pins this handle.
-    /// Backpressure accepts no ticket: retain the request and retry after
-    /// draining results. Every accepted ticket yields exactly one result,
-    /// including cancellation, allocation changes and device errors. Poll
+    /// Tickets pin this handle. Requests of any size that cannot fit the room
+    /// under [`TEXTURE_READBACK_MAX_BYTES`] wait with tickets, uncharged, in
+    /// first-come, first-served order; later requests cannot overtake them.
+    /// Oversized requests are admitted alone when no bytes are reserved.
+    /// Backpressure means [`TEXTURE_READBACK_MAX_REQUESTS`] tickets are already
+    /// outstanding (or the ticket counter overflowed). It accepts no ticket:
+    /// retain the request and retry after taking results.
+    /// Every accepted ticket yields exactly one result, including cancellation,
+    /// allocation changes and device errors. Poll
     /// `Cx::try_take_texture_readbacks` on Event::Signal. No redraw is needed
     /// for a copy of an existing allocation.
     pub fn read_back(&self, cx: &mut Cx, request: ReadbackRequest) -> Result<ReadbackTicket, ReadbackError> {
@@ -319,9 +385,20 @@ impl Texture {
                 .any(|attachment| attachment.texture.texture_id() == id)
         });
         let external = cfg!(not(target_arch = "wasm32")) && producer.is_none() && cx.textures[id].format.is_shared();
-        let size = match &cx.textures[id].format {
-            TextureFormat::RenderBGRAu8 { size, .. } => Some(size),
-            _ if external => None,
+        let format = &cx.textures[id].format;
+        if cfg!(target_arch = "wasm32") && !matches!(format, TextureFormat::RenderBGRAu8 { .. }) {
+            return Err(ReadbackError::UnsupportedFormat);
+        }
+        let (size, bytes_per_texel) = match format {
+            TextureFormat::RenderBGRAu8 { size, .. }
+            | TextureFormat::RenderRf32 { size, .. }
+            | TextureFormat::RenderRGf16 { size, .. }
+            | TextureFormat::RenderRu32 { size, .. } => (Some(size), 4),
+            TextureFormat::RenderRGBAf16 { size, .. } => (Some(size), 8),
+            TextureFormat::RenderRGBAf32 { size, .. } => (Some(size), 16),
+            TextureFormat::RenderRf16 { size, .. } => (Some(size), 2),
+            TextureFormat::RenderRu8 { size, .. } => (Some(size), 1),
+            _ if external => (None, 4),
             _ => return Err(ReadbackError::UnsupportedFormat),
         };
         let pending_pass = producer.filter(|pass| request.next_render || cx.passes[*pass].paint_dirty);
@@ -344,7 +421,7 @@ impl Texture {
         if width == 0 || height == 0 || width > i32::MAX as usize || height > i32::MAX as usize {
             return Err(ReadbackError::InvalidSize);
         }
-        let row = width.checked_mul(4).ok_or(ReadbackError::InvalidSize)?;
+        let row = width.checked_mul(bytes_per_texel).ok_or(ReadbackError::InvalidSize)?;
         // Covers row padding through 4 KiB on native staging textures. Drivers
         // with a larger mapped pitch fail explicitly before copying memory.
         let reserved_bytes = row.checked_add(4095).and_then(|row| (row & !4095).checked_mul(height))
@@ -359,17 +436,28 @@ impl Texture {
         let previous_serial = texture.producer_serial;
         let pass_generation = pending_pass.map(|pass| cx.passes.0.pool[pass.0].generation);
         let state = &mut cx.textures.1.readbacks;
-        if state.slots.len() >= TEXTURE_READBACK_MAX_REQUESTS || reserved_bytes > TEXTURE_READBACK_MAX_BYTES.saturating_sub(state.reserved_bytes) {
+        let oversized = reserved_bytes > TEXTURE_READBACK_MAX_BYTES;
+        let fits = if oversized { state.reserved_bytes == 0 }
+            else { reserved_bytes <= TEXTURE_READBACK_MAX_BYTES.saturating_sub(state.reserved_bytes) };
+        let waiting = state.slots.iter().any(|slot| slot.pending && !slot.admitted) || !fits;
+        if state.slots.len() >= TEXTURE_READBACK_MAX_REQUESTS {
             return Err(ReadbackError::Backpressure);
         }
         let ticket = ReadbackTicket(state.next_ticket.checked_add(1).ok_or(ReadbackError::Backpressure)?);
+        if oversized {
+            if waiting {
+                crate::log!("texture readback {width}x{height}: {} MiB is over the {} MiB per-context bound; waiting with {} MiB reserved by other readbacks; later requests queue behind it", reserved_bytes as f64 / (1024.0 * 1024.0), TEXTURE_READBACK_MAX_BYTES / (1024 * 1024), state.reserved_bytes as f64 / (1024.0 * 1024.0));
+            } else {
+                crate::log!("texture readback {width}x{height}: {} MiB is over the {} MiB per-context bound; admitted alone", reserved_bytes as f64 / (1024.0 * 1024.0), TEXTURE_READBACK_MAX_BYTES / (1024 * 1024));
+            }
+        }
         state.next_ticket = ticket.0;
-        state.reserved_bytes += reserved_bytes;
+        if !waiting { state.reserved_bytes += reserved_bytes; }
         state.slots.push(ReadbackSlot {
             legacy: false,
             texture: self.clone(), pass: pending_pass, pending: true, cancelled: false,
             pass_generation, next_render: request.next_render, external, previous_serial,
-            reserved_bytes, receive: None,
+            admitted: !waiting, reserved_bytes, receive: None,
             result: TextureReadback {
                 ticket, allocation_generation: generation, producer_serial, width, height,
                 data: Err(ReadbackError::NotRendered),
@@ -414,6 +502,8 @@ pub(crate) struct TextureLifetime {
     pub(crate) partial: std::collections::VecDeque<u64>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) retired: Vec<RetiredTexture>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) post_upload_discard: Vec<TextureId>,
     pub(crate) readbacks: TextureReadbacks,
 }
 
@@ -553,8 +643,100 @@ pub enum TextureWrap {
     Repeat,
 }
 
+/// Sampled, linear, single-level 3D texture formats. Bytes are ordered R or RGBA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeFormat { R8Unorm, Rgba8Unorm }
+
+impl VolumeFormat {
+    pub(crate) fn bytes(self) -> usize {
+        match self { Self::R8Unorm => 1, Self::Rgba8Unorm => 4 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VolumeCaps {
+    pub max_dimension: u32,
+    pub r8_unorm: bool,
+    pub rgba8_unorm: bool,
+}
+
+impl VolumeCaps {
+    pub fn supports(self, format: VolumeFormat) -> bool {
+        match format { VolumeFormat::R8Unorm => self.r8_unorm, VolumeFormat::Rgba8Unorm => self.rgba8_unorm }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeDesc { pub extent: [u32; 3], pub format: VolumeFormat }
+
+/// Origin and extent in texels, in x, y, z order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeRegion { pub origin: [u32; 3], pub extent: [u32; 3] }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeTextureError {
+    CapabilitiesPending, UnsupportedFormat, InvalidExtent, InvalidLayout, WrongTextureKind, MissingCpuImage,
+}
+
+impl std::fmt::Display for VolumeTextureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+}
+impl std::error::Error for VolumeTextureError {}
+
+/// The validated CPU backing of a volume. Construct it through `Texture::new_volume`.
+#[derive(Clone)]
+pub struct VolumeImage {
+    pub(crate) desc: VolumeDesc,
+    pub(crate) data: Option<Vec<u8>>,
+    pub(crate) dirty: std::collections::VecDeque<VolumeRegion>,
+}
+
+impl VolumeImage {
+    pub(crate) fn full(&self) -> VolumeRegion { VolumeRegion { origin: [0; 3], extent: self.desc.extent } }
+
+    pub(crate) fn mark_full(&mut self) {
+        self.dirty.clear();
+        if self.data.is_some() { self.dirty.push_back(self.full()); }
+    }
+
+    fn write(&mut self, region: VolumeRegion, row_pitch: usize, slice_pitch: usize, src: &[u8]) -> Result<(), VolumeTextureError> {
+        use VolumeTextureError::{InvalidExtent, InvalidLayout, MissingCpuImage};
+        for axis in 0..3 {
+            if region.origin[axis].checked_add(region.extent[axis]).is_none_or(|end| end > self.desc.extent[axis]) {
+                return Err(InvalidExtent);
+            }
+        }
+        if region.extent.contains(&0) { return Ok(()); }
+        let [w, h, d] = region.extent.map(|n| n as usize);
+        let bpp = self.desc.format.bytes();
+        let row = w.checked_mul(bpp).ok_or(InvalidLayout)?;
+        let plane = (h - 1).checked_mul(row_pitch).and_then(|n| n.checked_add(row)).ok_or(InvalidLayout)?;
+        let required = (d - 1).checked_mul(slice_pitch).and_then(|n| n.checked_add(plane)).ok_or(InvalidLayout)?;
+        if row_pitch < row || (d > 1 && slice_pitch < plane) || src.len() < required { return Err(InvalidLayout); }
+
+        let full = self.full();
+        if self.data.is_none() && region != full { return Err(MissingCpuImage); }
+        let [width, height, _] = self.desc.extent.map(|n| n as usize);
+        let [x, y, z] = region.origin.map(|n| n as usize);
+        // Creation checked the complete image length. A discarded base is rebuilt only by a full write.
+        let dst = self.data.get_or_insert_with(|| vec![0; row * h * d]);
+        for dz in 0..d {
+            for dy in 0..h {
+                let target = (((z + dz) * height + y + dy) * width + x) * bpp;
+                let source = dz * slice_pitch + dy * row_pitch;
+                dst[target..target + row].copy_from_slice(&src[source..source + row]);
+            }
+        }
+        if region == full { self.dirty.clear(); }
+        if self.dirty.front() != Some(&full) { self.dirty.push_back(region); }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub enum TextureFormat {
+    VecVolume(VolumeImage),
+    Storage { format: crate::makepad_script::shader_ir_compute::StorageTextureFormat, width: usize, height: usize },
     Unknown,
     VecBGRAu8_32 {
         width: usize,
@@ -569,10 +751,11 @@ pub enum TextureFormat {
         data: Option<Vec<u32>>,
         updated: TextureUpdated,
     },
+    /// The mip chain is shared, not copied, with its producer; a clone shares it.
     VecMipBGRAu8_32 {
         width: usize,
         height: usize,
-        data: Option<Vec<u32>>,
+        data: Option<HostBuf<u32>>,
         max_level: Option<usize>,
         wrap: TextureWrap,
         updated: TextureUpdated,
@@ -588,11 +771,12 @@ pub enum TextureFormat {
     /// level 0 first, each level's 16-byte 4x4 blocks in raster order
     /// (`ceil(w/4) * ceil(h/4)` blocks). Only create one for a format the
     /// backend reports in `GpuInfo` (`texture_bc7`, `texture_astc4x4`).
+    /// The mip chain is shared, not copied, with its producer; a clone shares it.
     VecMipCompressed {
         width: usize,
         height: usize,
         format: CompressedTextureFormat,
-        data: Option<Vec<u8>>,
+        data: Option<HostBuf<u8>>,
         max_level: Option<usize>,
         wrap: TextureWrap,
         updated: TextureUpdated,
@@ -601,23 +785,25 @@ pub enum TextureFormat {
     /// coordinate's z, an integer). `layers` images of `width` x `height`,
     /// layer-major: each layer's mip chain as in [`TextureFormat::VecMipBGRAu8_32`]
     /// (levels 0..=max_level concatenated), then the next layer's.
+    /// The mip chains are shared, not copied, with their producer; a clone shares them.
     VecArrayMipBGRAu8_32 {
         width: usize,
         height: usize,
         layers: usize,
-        data: Option<Vec<u32>>,
+        data: Option<HostBuf<u32>>,
         max_level: Option<usize>,
         wrap: TextureWrap,
         updated: TextureUpdated,
     },
     /// The block-compressed [`TextureFormat::VecArrayMipBGRAu8_32`]: each
     /// layer's mip chain as in [`TextureFormat::VecMipCompressed`], layer-major.
+    /// The mip chains are shared, not copied, with their producer; a clone shares them.
     VecArrayMipCompressed {
         width: usize,
         height: usize,
         layers: usize,
         format: CompressedTextureFormat,
-        data: Option<Vec<u8>>,
+        data: Option<HostBuf<u8>>,
         max_level: Option<usize>,
         wrap: TextureWrap,
         updated: TextureUpdated,
@@ -747,7 +933,9 @@ pub enum TextureFormat {
 impl std::fmt::Debug for TextureFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> Result<(), std::fmt::Error> {
         match self {
+            TextureFormat::VecVolume(v) => write!(f, "VecVolume({:?})", v.desc),
             TextureFormat::Unknown => write!(f, "TextureFormat::Unknown"),
+            TextureFormat::Storage { format, width, height } => write!(f, "Storage({format:?}, {width}x{height})"),
             TextureFormat::VecBGRAu8_32 { width, height, .. } => write!(
                 f,
                 "TextureFormat::VecBGRAu8_32(width:{width},height:{height})"
@@ -845,18 +1033,6 @@ pub struct TextureAnimation {
     pub frame_delays: Vec<f64>,
 }
 
-#[cfg(test)]
-mod texture_animation_tests {
-    use super::*;
-
-    #[test]
-    fn test_texture_animation_default_frame_delays_is_empty() {
-        let animation = TextureAnimation::default();
-        assert!(animation.frame_delays.is_empty());
-        assert_eq!(animation.frame_delays.len(), 0);
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextureAlloc {
     pub category: TextureCategory,
@@ -873,6 +1049,7 @@ pub enum TextureCategory {
     VecCube,
     /// a sampled 2D array of this many layers
     VecArray(usize),
+    VecVolume(u32),
     Render,
     RenderCube,
     DepthBuffer,
@@ -899,6 +1076,7 @@ impl PartialEq for TextureCategory {
                     false
                 }
             }
+            Self::VecVolume(d) => matches!(other, Self::VecVolume(other_depth) if other_depth == d),
             Self::VecArray(n) => matches!(other, Self::VecArray(m) if m == n),
             Self::VecCube { .. } => {
                 if let Self::VecCube { .. } = other {
@@ -991,6 +1169,7 @@ impl TextureUpdated {
 #[allow(unused)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TexturePixel {
+    RGBAu8,
     BGRAu8,
     RGBAf16,
     RGBAf32,
@@ -1025,7 +1204,9 @@ impl CxTexture {
         self.producer_serial = 0;
         self.alloc = None;
         if self.format.is_vec() {
-            self.set_updated(TextureUpdated::Full);
+            if self.format.cpu_data_bytes() > 0 {
+                self.set_updated(TextureUpdated::Full);
+            }
         } else if self.format.is_render() || self.format.is_depth() {
             self.set_initial(true);
         }
@@ -1034,6 +1215,7 @@ impl CxTexture {
     #[allow(unused)]
     pub(crate) fn updated(&self) -> TextureUpdated {
         match self.format {
+            TextureFormat::VecVolume(ref v) => if v.dirty.is_empty() { TextureUpdated::Empty } else { TextureUpdated::Full },
             TextureFormat::VecBGRAu8_32 { updated, .. } => updated,
             TextureFormat::VecCubeBGRAu8_32 { updated, .. } => updated,
             TextureFormat::VecMipBGRAu8_32 { updated, .. } => updated,
@@ -1070,6 +1252,10 @@ impl CxTexture {
 
     #[allow(unused)]
     pub(crate) fn set_updated(&mut self, updated: TextureUpdated) {
+        if let TextureFormat::VecVolume(v) = &mut self.format {
+            if updated.is_empty() { v.dirty.clear(); } else { v.mark_full(); }
+            return;
+        }
         *match &mut self.format {
             TextureFormat::VecBGRAu8_32 { updated, .. } => updated,
             TextureFormat::VecCubeBGRAu8_32 { updated, .. } => updated,
@@ -1107,6 +1293,9 @@ impl CxTexture {
     #[allow(unused)]
     pub(crate) fn take_updated(&mut self) -> TextureUpdated {
         let updated = self.updated();
+        if !updated.is_empty() {
+            self.texel_generation += 1;
+        }
         self.set_updated(TextureUpdated::Empty);
         updated
     }
@@ -1193,12 +1382,12 @@ impl CxTexture {
 }
 
 impl TextureFormat {
-    /// CPU pixel bytes this format currently holds (capacity, not length).
+    /// CPU pixel bytes this format currently holds (Vec capacity or shared chain length).
     pub(crate) fn cpu_data_bytes(&self) -> usize {
         match self {
+            Self::VecVolume(v) => v.data.as_ref().map_or(0, Vec::capacity),
             TextureFormat::VecBGRAu8_32 { data, .. }
-            | TextureFormat::VecCubeBGRAu8_32 { data, .. }
-            | TextureFormat::VecMipBGRAu8_32 { data, .. } => data
+            | TextureFormat::VecCubeBGRAu8_32 { data, .. } => data
                 .as_ref()
                 .map_or(0, |data| data.capacity().saturating_mul(4)),
             TextureFormat::VecMipRGBAf32 { data, .. }
@@ -1209,9 +1398,28 @@ impl TextureFormat {
             TextureFormat::VecRu8 { data, .. } | TextureFormat::VecRGu8 { data, .. } => {
                 data.as_ref().map_or(0, |data| data.capacity())
             }
-            TextureFormat::VecMipCompressed { data, .. } | TextureFormat::VecArrayMipCompressed { data, .. } => data.as_ref().map_or(0, |data| data.capacity()),
-            TextureFormat::VecArrayMipBGRAu8_32 { data, .. } => data.as_ref().map_or(0, |data| data.capacity().saturating_mul(4)),
+            TextureFormat::VecMipCompressed { data, .. } | TextureFormat::VecArrayMipCompressed { data, .. } => data.as_ref().map_or(0, |data| data.len() * std::mem::size_of::<u8>()),
+            TextureFormat::VecMipBGRAu8_32 { data, .. } | TextureFormat::VecArrayMipBGRAu8_32 { data, .. } => data.as_ref().map_or(0, |data| data.len() * std::mem::size_of::<u32>()),
             _ => 0,
+        }
+    }
+
+    /// Release any CPU pixel storage held by a `Vec*` variant, keeping format and dimensions intact.
+    pub(crate) fn discard_cpu_data(&mut self) {
+        match self {
+            Self::VecVolume(v) => v.data = None,
+            TextureFormat::VecBGRAu8_32 { data, .. }
+            | TextureFormat::VecCubeBGRAu8_32 { data, .. } => *data = None,
+            TextureFormat::VecMipBGRAu8_32 { data, .. }
+            | TextureFormat::VecArrayMipBGRAu8_32 { data, .. } => *data = None,
+            TextureFormat::VecMipRGBAf32 { data, .. }
+            | TextureFormat::VecRGBAf32 { data, .. }
+            | TextureFormat::VecRf32 { data, .. } => *data = None,
+            TextureFormat::VecMipCompressed { data, .. }
+            | TextureFormat::VecArrayMipCompressed { data, .. } => *data = None,
+            TextureFormat::VecRu8 { data, .. }
+            | TextureFormat::VecRGu8 { data, .. } => *data = None,
+            _ => {}
         }
     }
 
@@ -1223,6 +1431,7 @@ impl TextureFormat {
     }
     pub fn is_vec(&self) -> bool {
         match self {
+            Self::VecVolume(_) => true,
             Self::VecBGRAu8_32 { .. } => true,
             Self::VecCubeBGRAu8_32 { .. } => true,
             Self::VecMipBGRAu8_32 { .. } => true,
@@ -1239,6 +1448,7 @@ impl TextureFormat {
 
     pub fn is_render(&self) -> bool {
         match self {
+            Self::Storage { .. } => true,
             Self::RenderBGRAu8 { .. } => true,
             Self::RenderCubeBGRAu8 { .. } => true,
             Self::RenderRGBAf16 { .. } => true,
@@ -1293,6 +1503,7 @@ impl TextureFormat {
 
     pub fn vec_width_height(&self) -> Option<(usize, usize)> {
         match self {
+            Self::VecVolume(v) => Some((v.desc.extent[0] as usize, v.desc.extent[1] as usize)),
             Self::VecBGRAu8_32 { width, height, .. } => Some((*width, *height)),
             Self::VecCubeBGRAu8_32 { width, height, .. } => Some((*width, *height)),
             Self::VecMipBGRAu8_32 { width, height, .. } => Some((*width, *height)),
@@ -1324,6 +1535,11 @@ impl TextureFormat {
     #[allow(unused)]
     pub(crate) fn as_vec_alloc(&self) -> Option<TextureAlloc> {
         match self {
+            Self::VecVolume(v) => Some(TextureAlloc {
+                width: v.desc.extent[0] as usize, height: v.desc.extent[1] as usize,
+                category: TextureCategory::VecVolume(v.desc.extent[2]),
+                pixel: match v.desc.format { VolumeFormat::R8Unorm => TexturePixel::Ru8, VolumeFormat::Rgba8Unorm => TexturePixel::RGBAu8 },
+            }),
             Self::VecBGRAu8_32 { width, height, .. } => Some(TextureAlloc {
                 width: *width,
                 height: *height,
@@ -1396,6 +1612,11 @@ impl TextureFormat {
     #[allow(unused)]
     pub(crate) fn as_render_alloc(&self, width: usize, height: usize) -> Option<TextureAlloc> {
         match self {
+            Self::Storage { format, width, height } => {
+                use crate::makepad_script::shader_ir_compute::StorageTextureFormat as F;
+                let pixel = match format { F::R16f => TexturePixel::Rf16, F::R8unorm => TexturePixel::Ru8, F::R32f => TexturePixel::Rf32, F::R32uint => TexturePixel::Ru32, F::Rgba8unorm => TexturePixel::RGBAu8, F::Rgba16f => TexturePixel::RGBAf16 };
+                Some(TextureAlloc { width: *width, height: *height, pixel, category: TextureCategory::Render })
+            }
             Self::RenderBGRAu8 { size, .. } => {
                 let (width, height) = size.width_height(width, height);
                 Some(TextureAlloc {
@@ -1601,6 +1822,30 @@ impl Texture {
         texture
     }
 
+    /// Create a sampled volume from initialized, tightly packed texels in x-fastest order.
+    /// A Splash `shader.texture_3d(float)` reads level zero with `.load(vec3i)`.
+    /// Its `.size()` returns the width, height and depth as a `vec3f`.
+    /// R8Unorm stores a normalized red channel. Recover a byte index with `round(sample.r * 255.0)`.
+    #[track_caller]
+    pub fn new_volume(cx: &mut Cx, desc: VolumeDesc, texels: Vec<u8>) -> Result<Self, VolumeTextureError> {
+        let caps = cx.gpu_info().volume.ok_or(VolumeTextureError::CapabilitiesPending)?;
+        if !caps.supports(desc.format) { return Err(VolumeTextureError::UnsupportedFormat); }
+        if desc.extent.contains(&0) || desc.extent.iter().any(|&n| n > caps.max_dimension) || desc.extent[2] > u32::from(u16::MAX) {
+            return Err(VolumeTextureError::InvalidExtent);
+        }
+        let length = desc.extent.into_iter().try_fold(desc.format.bytes(), |n, side| n.checked_mul(side as usize));
+        if length != Some(texels.len()) { return Err(VolumeTextureError::InvalidLayout); }
+        let mut v = VolumeImage { desc, data: Some(texels), dirty: Default::default() };
+        v.mark_full();
+        Ok(Self::new_with_format(cx, TextureFormat::VecVolume(v)))
+    }
+
+    /// Update a box in place. Both pitches are in bytes. Padding after the final row is optional.
+    pub fn update_volume(&self, cx: &mut Cx, region: VolumeRegion, row_pitch: usize, slice_pitch: usize, texels: &[u8]) -> Result<(), VolumeTextureError> {
+        let TextureFormat::VecVolume(v) = &mut cx.textures[self.texture_id()].format else { return Err(VolumeTextureError::WrongTextureKind) };
+        v.write(region, row_pitch, slice_pitch, texels)
+    }
+
     /// A tight NV12 frame, `width` x `height` (the Y plane, then the
     /// interleaved UV rows), as one byte texture `width` x
     /// [`Texture::nv12_rows`]`(height)`: what `DrawNv12` draws as RGB.
@@ -1647,6 +1892,52 @@ impl Texture {
         cx.textures[self.texture_id()].transient
     }
 
+    /// [`Self::set_discard_cpu_after_upload`]`(true)` as a builder step.
+    pub fn discard_cpu_after_upload(self, cx: &mut Cx) -> Self {
+        self.set_discard_cpu_after_upload(cx, true);
+        self
+    }
+
+    /// Release a `Vec*` texture's CPU pixel buffer (`data = None`) once its upload batch has been
+    /// submitted to the GPU backend, keeping the GPU allocation and dimensions intact. Do not
+    /// combine with `take_vec_*` or partial rect updates unless a new full `Vec` is supplied; on
+    /// `Event::GpuReset` (device loss), re-populate or recreate the texture because `Cx` no
+    /// longer retains the CPU copy.
+    pub fn set_discard_cpu_after_upload(&self, cx: &mut Cx, discard: bool) {
+        cx.textures[self.texture_id()].discard_cpu_after_upload = discard;
+    }
+
+    /// Whether the platform releases this `Vec*` texture's CPU pixel buffer after upload (see
+    /// [`Texture::set_discard_cpu_after_upload`]).
+    pub fn discards_cpu_after_upload(&self, cx: &Cx) -> bool {
+        cx.textures[self.texture_id()].discard_cpu_after_upload
+    }
+
+    /// Stage this `Vec*` texture's uploads: what it waits to upload (all of it once allocated, a
+    /// dirty rect after) goes up in row bands within the frame's staged-upload budget
+    /// ([`STAGED_UPLOAD_BYTES`]), on each frame whether it is drawn or not, so a large image
+    /// lands over a few frames instead of costing one. While [`Self::upload_pending`], a draw
+    /// samples a part-uploaded image: show it once that is false.
+    pub fn set_staged_upload(&self, cx: &mut Cx, staged: bool) {
+        let id = self.texture_id();
+        cx.textures[id].staged_upload = staged;
+        if staged && !cx.staged_textures.contains(&id) {
+            cx.staged_textures.push(id);
+        }
+    }
+
+    /// Whether some of this texture's data has not gone to the GPU yet.
+    pub fn upload_pending(&self, cx: &Cx) -> bool {
+        !cx.textures[self.texture_id()].updated().is_empty()
+    }
+
+    /// Content revision of an uploaded CPU-backed image. A pending write (including
+    /// a partially uploaded volume) has no stable revision to reuse in a sampled result.
+    pub fn uploaded_texel_generation(&self, cx: &Cx) -> Option<u64> {
+        let texture = &cx.textures[self.texture_id()];
+        (texture.format.is_vec() && texture.updated().is_empty()).then_some(texture.texel_generation)
+    }
+
     /// Records that this texture holds a shrunk copy of an image (or of each frame of an
     /// animation) that's `natural_size` pixels big, so it can still be laid out at that size.
     pub fn set_natural_size(&self, cx: &mut Cx, natural_size: Option<(usize, usize)>) {
@@ -1676,6 +1967,12 @@ impl Texture {
     /// `CxTexture::append_rows`). Off by default.
     pub fn set_append_rows(&self, cx: &mut Cx, append_rows: bool) {
         cx.textures[self.texture_id()].append_rows = append_rows;
+    }
+
+    /// Says that texels a draw already samples only change when `epoch` does,
+    /// like in a glyph atlas that only reuses its slots after a reset.
+    pub fn set_content_epoch(&self, cx: &mut Cx, epoch: u64) {
+        cx.textures[self.texture_id()].content_epoch = Some(epoch);
     }
 
     pub fn animation<'a>(&self, cx: &'a mut Cx) -> &'a Option<TextureAnimation> {
@@ -1809,6 +2106,10 @@ pub struct CxTexture {
     pub(crate) alloc: Option<TextureAlloc>,
     pub(crate) allocation_generation: u64,
     pub(crate) producer_serial: u64,
+    /// Goes up whenever an update of its texels goes up to the GPU.
+    pub(crate) texel_generation: u64,
+    /// Set by `Texture::set_content_epoch`, and `None` when its texels can change without us knowing.
+    pub(crate) content_epoch: Option<u64>,
     pub(crate) animation: Option<TextureAnimation>,
     pub(crate) natural_size: Option<(usize, usize)>,
     /// A render target the application keeps as a cache: a software backend
@@ -1816,8 +2117,9 @@ pub struct CxTexture {
     /// handle lives (GPU backends keep every target anyway).
     pub(crate) retained_render_target: bool,
     /// A render target that carries a mip chain, rebuilt from level 0 after
-    /// every pass that renders into it (for shaders that minify it with
-    /// `sample_grad` / `sample_lod`). Metal; other backends keep level 0 only.
+    /// every pass that renders into it (for shaders that minify it: a plain
+    /// `sample`, `sample_grad`, `sample_lod`). Every GPU backend builds the
+    /// levels on the GPU after the pass.
     pub(crate) render_mips: bool,
     /// An append-only data texture that grows by rows (the SLUG glyph
     /// atlas): a backend that updates rows in place may allocate spare rows
@@ -1835,6 +2137,30 @@ pub struct CxTexture {
     /// platform gives its GPU storage back once nothing bound or attached it for a while
     /// (the backend's idle policy); the next pass allocates it again.
     pub(crate) transient: bool,
+    /// Release `Vec*` CPU pixel data (`data = None`) once the upload batch has been submitted.
+    pub(crate) discard_cpu_after_upload: bool,
+    /// Uploads go up in row bands within each frame's budget ([`Texture::set_staged_upload`]).
+    pub(crate) staged_upload: bool,
+}
+
+/// The bytes staged uploads ([`Texture::set_staged_upload`]) send in one frame, all such
+/// textures together: about a millisecond of copying into upload memory on a laptop.
+pub const STAGED_UPLOAD_BYTES: usize = 4 << 20;
+
+impl Cx {
+    /// Whether a staged texture still waits to upload: the loop keeps beating until it is up.
+    pub(crate) fn staged_uploads_pending(&self) -> bool {
+        self.staged_textures.iter().any(|id| {
+            self.textures.0.is_live_generation(id.0, id.generation()) && !self.textures[*id].updated().is_empty()
+        })
+    }
+
+    /// The staged textures still alive and staged, in the order they were staged.
+    pub(crate) fn take_staged_textures(&mut self) -> Vec<TextureId> {
+        let mut ids = std::mem::take(&mut self.staged_textures);
+        ids.retain(|id| self.textures.0.is_live_generation(id.0, id.generation()) && self.textures[*id].staged_upload);
+        ids
+    }
 }
 
 #[cfg(test)]

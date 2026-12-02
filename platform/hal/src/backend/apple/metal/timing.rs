@@ -19,7 +19,10 @@ pub struct PassClock {
     device: RcObjcId,
     descriptor: RcObjcId,
     pub stage: bool,
-    pool: Mutex<Vec<RcObjcId>>,
+    /// the free sample buffers and when each came back (HAL clock ns); `trim` lets go of those
+    /// no batch took for a while
+    pool: Mutex<Vec<(SampleBuffer, u64)>>,
+    pools: Arc<crate::ledger::Pools>,
     /// (host seconds, GPU timestamp) sampled together at creation: with a second pair at resolve
     /// time, the GPU clock's rate and offset.
     anchor: (f64, u64),
@@ -28,11 +31,26 @@ pub struct PassClock {
 /// hardware: timestamps in one command buffer's sample buffer; a batch with more timed passes
 /// starts another command buffer.
 pub const PASS_CLOCK_SAMPLES: usize = 1024;
+/// A free sample buffer no batch took for this long is released (`PassClock::trim`).
+const SAMPLE_BUFFER_IDLE_NS: u64 = 2_000_000_000;
+
+/// A counter sample buffer, on the ledger's timestamps row while it lives (Metal reports no size
+/// for it).
+pub struct SampleBuffer {
+    obj: RcObjcId,
+    _charge: crate::ledger::Charge,
+}
+
+impl SampleBuffer {
+    pub fn as_id(&self) -> ObjcId {
+        self.obj.as_id()
+    }
+}
 /// Timestamps per pass: vertex start and end, fragment start and end.
 pub const PASS_CLOCK_STRIDE: usize = 4;
 
 impl PassClock {
-    pub fn new(device: ObjcId) -> Option<Arc<Self>> {
+    pub fn new(device: ObjcId, pools: Arc<crate::ledger::Pools>) -> Option<Arc<Self>> {
         unsafe {
             let available: bool = msg_send![device, respondsToSelector: sel!(supportsCounterSampling:)];
             if !available {
@@ -81,6 +99,7 @@ impl PassClock {
                 descriptor,
                 stage,
                 pool: Mutex::new(Vec::new()),
+                pools,
                 anchor: Self::now(device),
             }))
         }
@@ -94,13 +113,21 @@ impl PassClock {
         }
     }
 
-    pub fn take(&self) -> Option<RcObjcId> {
-        if let Some(buffer) = self.pool.lock().ok().and_then(|mut pool| pool.pop()) {
+    pub fn take(&self) -> Option<SampleBuffer> {
+        if let Some((buffer, _)) = self.pool.lock().ok().and_then(|mut pool| pool.pop()) {
             return Some(buffer);
         }
         let mut error: ObjcId = nil;
         let buffer: ObjcId = unsafe { msg_send![self.device.as_id(), newCounterSampleBufferWithDescriptor: self.descriptor.as_id() error: &mut error] };
-        NonNull::new(buffer).map(RcObjcId::from_owned)
+        NonNull::new(buffer).map(|b| SampleBuffer { obj: RcObjcId::from_owned(b), _charge: self.pools.charge_unsized(crate::ledger::Pool::Timestamps) })
+    }
+
+    /// Releases the free sample buffers no batch took for `SAMPLE_BUFFER_IDLE_NS`: the pool
+    /// grew to the most batches ever in flight at once, and kept them all.
+    pub fn trim(&self, now: u64) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.retain(|(_, at)| now.saturating_sub(*at) < SAMPLE_BUFFER_IDLE_NS);
+        }
     }
 }
 
@@ -108,9 +135,11 @@ impl PassClock {
 /// the first); the sample buffer goes back to the pool when the last handler lets go.
 pub struct PassSamples {
     pub clock: Arc<PassClock>,
-    pub buffer: Option<RcObjcId>,
+    pub buffer: Option<SampleBuffer>,
     /// Samples reserved (backend thread only; atomic to share with handlers).
     used: AtomicUsize,
+    /// Compute encoders use two timestamps, including on stage-boundary devices.
+    simple: [AtomicBool; PASS_CLOCK_SAMPLES / PASS_CLOCK_STRIDE],
     /// per sample group: its four times in host seconds (`None`: not sampled)
     raw: OnceLock<Vec<[Option<f64>; 4]>>,
 }
@@ -118,8 +147,10 @@ pub struct PassSamples {
 impl PassSamples {
     pub fn new(clock: Arc<PassClock>) -> Option<Arc<PassSamples>> {
         let buffer = clock.take()?;
-        Some(Arc::new(PassSamples { clock, buffer: Some(buffer), used: AtomicUsize::new(0), raw: OnceLock::new() }))
+        Some(Arc::new(PassSamples { clock, buffer: Some(buffer), used: AtomicUsize::new(0), simple: std::array::from_fn(|_| AtomicBool::new(false)), raw: OnceLock::new() }))
     }
+
+    pub fn simple_encoder(&self, index: usize) { self.simple[index / PASS_CLOCK_STRIDE].store(true, Ordering::Release); }
 
     pub fn reserve(&self) -> Option<usize> {
         let at = self.used.load(Ordering::Relaxed);
@@ -149,6 +180,9 @@ impl PassSamples {
     /// `GPUStartTime`; `None` for a pass whose fragment stage left no time inside the buffer's span.
     pub fn span(&self, command_buffer: ObjcId, index: usize) -> Option<(f64, f64)> {
         let [v0, v1, f0, f1] = self.raw(command_buffer, index);
+        if self.simple[index / PASS_CLOCK_STRIDE].load(Ordering::Acquire) {
+            return v0.zip(v1).filter(|(a, b)| b >= a);
+        }
         if !self.clock.stage {
             // encoder samples: first and last
             return v0.zip(f1).filter(|(a, b)| b >= a);
@@ -200,7 +234,7 @@ impl PassSamples {
 impl Drop for PassSamples {
     fn drop(&mut self) {
         if let (Some(buffer), Ok(mut pool)) = (self.buffer.take(), self.clock.pool.lock()) {
-            pool.push(buffer);
+            pool.push((buffer, crate::clock_ns()));
         }
     }
 }
@@ -242,13 +276,36 @@ impl PassTime {
 
 // ------------------------------------------------------------------ in-flight registry, watchdog
 
+/// A command buffer's passes for the hang watchdog: interned names, pass i's shaders at `shaders[range]`.
+#[derive(Default)]
+pub struct PassNames {
+    passes: Vec<(Arc<str>, std::ops::Range<usize>)>,
+    shaders: Vec<Arc<str>>,
+}
+
+impl PassNames {
+    pub fn push(&mut self, name: Arc<str>, shaders: &mut Vec<Arc<str>>) {
+        let start = self.shaders.len();
+        self.shaders.append(shaders);
+        self.passes.push((name, start..self.shaders.len()));
+    }
+
+    pub fn clear(&mut self) {
+        self.passes.clear();
+        self.shaders.clear();
+    }
+}
+
+/// Cleared `PassNames` that completion handlers hand back for the next command buffer.
+pub type PassNamePool = Arc<Mutex<Vec<PassNames>>>;
+
 /// One in-flight command buffer as the hang watchdog sees it. Entries are born when the buffer
 /// is created, stamped at commit, and removed by the buffer's completion handler.
 pub struct InFlightCb {
     pub seq: u64,
     pub committed_at: Option<Instant>,
     /// the passes in the buffer: name and the shaders' names
-    pub passes: Vec<(String, Vec<String>)>,
+    pub passes: PassNames,
 }
 
 /// The command buffers committed and not completed: pushed by the submitter thread, removed by
@@ -259,12 +316,13 @@ pub fn lock_in_flight(queue: &InFlightQueue) -> std::sync::MutexGuard<'_, VecDeq
     queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn describe_passes(passes: &[(String, Vec<String>)]) -> String {
-    if passes.is_empty() {
+fn describe_passes(names: &PassNames) -> String {
+    if names.passes.is_empty() {
         return "(no draw pass recorded)".to_string();
     }
     let mut out = String::new();
-    for (name, shaders) in passes {
+    for (name, range) in &names.passes {
+        let shaders = &names.shaders[range.clone()];
         out.push_str(&format!("\"{}\" shaders [{}]; ", if name.is_empty() { "main" } else { name }, shaders.join(", ")));
     }
     out
@@ -293,6 +351,7 @@ pub fn spawn_hang_watchdog(in_flight: InFlightQueue, completed: Arc<AtomicU64>, 
             let diagnostic = {
                 let mut queue = lock_in_flight(&in_flight);
                 while queue.front().is_some_and(|entry| entry.seq <= completed.load(Ordering::Acquire)) {
+                    // If the watchdog gets here first, this entry's name buffers miss the pool.
                     queue.pop_front();
                 }
                 let Some(oldest) = queue.iter().find(|entry| entry.committed_at.is_some()) else { continue };
@@ -324,35 +383,80 @@ pub fn spawn_hang_watchdog(in_flight: InFlightQueue, completed: Arc<AtomicU64>, 
 /// `MTLCommandBufferStatusError`: the buffer's GPU work did not run.
 const MTL_COMMAND_BUFFER_STATUS_ERROR: u64 = 5;
 
+/// What a command buffer that ended in error took with it. Decided here alone
+/// ([`command_buffer_failure`]), from its `MTLCommandBufferError` code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The buffer's own work: its frames are dropped (finished, never presented), its readbacks
+    /// fail. The device and everything on it stand; the next frame draws as usual.
+    Work,
+    /// The device: it was removed, or this process's access to it was revoked. Every session
+    /// hears `DeviceLost`.
+    Device,
+}
+
+/// The `MTLCommandBufferError` codes (`MTLCommandBuffer.h`) that take the device:
+/// `AccessRevoked` (4) and `DeviceRemoved` (11). Every other code fails the buffer's work alone:
+/// `Internal` (1), `Timeout` (2), `PageFault` (3), `NotPermitted` (7), `OutOfMemory` (8),
+/// `InvalidResource` (9), `Memoryless` (10: more geometry than memoryless attachments survive),
+/// `StackOverflow` (12), and a code this list does not know (its log line names it). A run of
+/// failures stays what each one is: no count turns into a lost device, and no failed buffer is
+/// sent again.
+fn failure_of(code: i64) -> Failure {
+    match code {
+        4 | 11 => Failure::Device,
+        _ => Failure::Work,
+    }
+}
+
+/// The buffer's error code and description; code 0 when it carries no `NSError`.
+fn command_buffer_error(cb: ObjcId) -> (i64, String) {
+    let error: ObjcId = unsafe { msg_send![cb, error] };
+    if error == nil {
+        return (0, "no NSError attached".to_string());
+    }
+    let code: i64 = unsafe { msg_send![error, code] };
+    let desc: ObjcId = unsafe { msg_send![error, localizedDescription] };
+    (code, nsstring_to_string(desc))
+}
+
+/// How a completed command buffer failed, `None` when it ran. Every completion handler that
+/// answers for a buffer's work asks this.
+pub fn command_buffer_failure(cb: ObjcId) -> Option<Failure> {
+    let status: u64 = unsafe { msg_send![cb, status] };
+    (status == MTL_COMMAND_BUFFER_STATUS_ERROR).then(|| failure_of(command_buffer_error(cb).0))
+}
+
 /// Command buffers that ended in error since launch. Bounds the log below.
 static CB_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// (`backend::end_run`) The log's bound counts per run.
+pub(crate) fn end_run() {
+    CB_ERRORS.store(0, Ordering::Relaxed);
+}
 
 /// A command buffer that ends in `MTLCommandBufferStatusError` produced no pixels: whatever it
 /// was going to draw is missing from the frame, and nothing else in the backend notices, because
 /// Metal runs the completion handler either way, so the completion frontier advances and the
-/// watchdog stays quiet over a stale or black window. Names the failure and the passes that were
-/// in the buffer. Returns whether the buffer failed.
-pub fn report_command_buffer_error(cb: ObjcId, seq: u64, entry: Option<&InFlightCb>) -> bool {
+/// watchdog stays quiet over a stale or black window. Names the failure, what it took (the
+/// frame alone, or the device: [`Failure`]) and the passes that were in the buffer.
+pub fn report_command_buffer_error(cb: ObjcId, seq: u64, entry: Option<&InFlightCb>) {
     let status: u64 = unsafe { msg_send![cb, status] };
     if status != MTL_COMMAND_BUFFER_STATUS_ERROR {
-        return false;
+        return;
     }
     let count = CB_ERRORS.fetch_add(1, Ordering::Relaxed);
     if count >= 32 {
-        return true;
+        return;
     }
-    let error: ObjcId = unsafe { msg_send![cb, error] };
-    let (code, description) = if error != nil {
-        let code: i64 = unsafe { msg_send![error, code] };
-        let desc: ObjcId = unsafe { msg_send![error, localizedDescription] };
-        (code, nsstring_to_string(desc))
-    } else {
-        (0, "no NSError attached".to_string())
+    let (code, description) = command_buffer_error(cb);
+    let took = match failure_of(code) {
+        Failure::Work => "Its frame did not render; the device stays",
+        Failure::Device => "The device is lost",
     };
     let passes = entry.map(|entry| describe_passes(&entry.passes)).unwrap_or_else(|| "(no in-flight entry)".to_string());
     eprintln!(
-        "[metal] command buffer #{seq} failed with MTLCommandBufferError {code}: {description}. Its frame did not render. Passes: {passes}{}",
+        "[metal] command buffer #{seq} failed with MTLCommandBufferError {code}: {description}. {took}. Passes: {passes}{}",
         if count == 31 { " (further command-buffer errors suppressed)" } else { "" },
     );
-    true
 }

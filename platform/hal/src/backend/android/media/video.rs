@@ -1,9 +1,14 @@
-//! Java MediaPlayer control plus worker-owned OES -> RGBA readback -> Vulkan staging.
+//! Java MediaPlayer control plus worker-owned OES -> RGBA readback -> staging into the GPU core's textures.
 //! The EGL context is private to this worker, never shared with the renderer.
 use super::{exception, field, java, lock, method, string, void, Engine, Global, Message, Output, Ticket};
-use crate::{backend::{exec::Gpu, vulkan::Vulkan}, ledger::{Kind, LedgerEntry}, media::*, session::{Session, TextureObj}, types::{format, usage, Attr, Id}};
+use crate::{backend::exec::{self, Gpu}, ledger::{Kind, LedgerEntry}, media::*, session::{Session, TextureObj}, types::{format, usage, Attr, Id}};
 use makepad_jni_sys::{registration as reg, *};
 use std::{collections::{HashMap, VecDeque}, ffi::{c_char, c_void, CStr}, sync::{Arc, Mutex, OnceLock}, thread::Thread};
+
+relax_api::option_layouts! {
+    Egl,
+    Global,
+}
 
 pub(super) struct Plane { pub width: u32, pub height: u32, pub format: u32, pub bytes: Vec<u8> }
 pub(super) struct Frame { pub planes: Vec<Plane>, pub yuv: u32, pub matrix: f32 }
@@ -75,7 +80,7 @@ fn row(s: &mut Session, id: Id, desc: &TextureObj) {
     if let Some(row) = s.ledger.get_mut(Kind::Texture, id.index).filter(|row| row.gen == id.gen) {
         row.bytes = desc.bytes; row.width = desc.w; row.height = desc.h; row.format = desc.format;
     } else {
-        s.ledger.add(LedgerEntry { kind: Kind::Texture, detail: "Android media frame", index: id.index, gen: id.gen, bytes: desc.bytes, format: desc.format, width: desc.w, height: desc.h, mips: 1, attr: Attr::default(), created_ns: crate::clock_ns(), created_frame: s.frame, last_used_frame: 0, last_used_ns: 0 });
+        s.ledger.add(LedgerEntry { kind: Kind::Texture, detail: "Android media frame", index: id.index, gen: id.gen, bytes: desc.bytes, format: desc.format, width: desc.w, height: desc.h, mips: 1, attr: Attr::default(), created_ns: crate::clock_ns(), created_frame: s.frame, last_used_frame: 0, last_used_ns: 0, objects: 1, note: "" });
     }
 }
 pub(super) fn declare(s: &mut Session, ids: [Id; 4]) -> Result<(), String> {
@@ -87,7 +92,7 @@ pub(super) fn declare(s: &mut Session, ids: [Id; 4]) -> Result<(), String> {
     }
     Ok(())
 }
-pub(super) fn present(gpu: &mut Vulkan, s: &mut Session, ids: [Id; 4], frame: &Frame) -> Result<bool, String> {
+pub(super) fn present(gpu: &mut dyn Gpu, s: &mut Session, ids: [Id; 4], frame: &Frame) -> Result<bool, String> {
     if frame.planes.is_empty() { return Ok(true); } // audio-only clock update
     let targets = if frame.yuv & yuv::ENABLED != 0 { &ids[1..] } else { &ids[..1] };
     if targets.len() != frame.planes.len() { return Err("video plane/texture count differs".into()); }
@@ -99,20 +104,20 @@ pub(super) fn present(gpu: &mut Vulkan, s: &mut Session, ids: [Id; 4], frame: &F
         if current.bytes == 0 || current.format != desc.format || current.w != desc.w || current.h != desc.h {
             gpu.texture_create(s, *id, &mut desc)?;
         } else { desc.bytes = current.bytes; }
-        // Vulkan's upload resolves the image using the session's extent. Publish
+        // The core's upload resolves the image using the session's extent. Publish
         // the new descriptor before upload, including on the first 1x1 -> frame
         // resize; otherwise an imported video placeholder cannot be resolved.
         s.textures.get_mut(s.id, *id).map_err(|_| "stale video texture")?.val = desc.clone();
         row(s, *id, &desc);
         let bad = s.stats.bad_args;
-        gpu.texture_update(s, *id, &desc, 0, [0, 0, desc.w, desc.h], 0, &plane.bytes);
-        if s.stats.bad_args != bad { return Err("Vulkan video staging failed".into()); }
+        exec::upload_texture(gpu, s, *id, &desc, 0, [0, 0, desc.w, desc.h], 0, &plane.bytes);
+        if s.stats.bad_args != bad { return Err("video staging failed".into()); }
         desc.uploaded = plane.bytes.len() as u64;
         s.textures.get_mut(s.id, *id).map_err(|_| "stale video texture")?.val = desc.clone();
     }
     Ok(true)
 }
-pub(super) fn release(gpu: &mut Vulkan, s: &mut Session, ids: [Id; 4]) {
+pub(super) fn release(gpu: &mut dyn Gpu, s: &mut Session, ids: [Id; 4]) {
     for id in ids {
         if id.is_none() || s.textures.get(s.id, id).is_err() { continue; }
         gpu.texture_destroy(s.id, id);

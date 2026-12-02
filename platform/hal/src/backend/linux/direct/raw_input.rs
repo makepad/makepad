@@ -7,6 +7,11 @@ use makepad_math::*;
 use std::{collections::HashSet, fs::{File, OpenOptions}, io::{self, Read},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt}, path::PathBuf};
 
+relax_api::option_layouts! {
+    AbsInfo,
+    [AbsInfo; 2],
+}
+
 #[allow(non_snake_case)]
 mod InputEventType {
     pub const EV_SYN: u16 = 0x00;
@@ -162,16 +167,30 @@ fn wheel_follows_setting(id: &InputId) -> bool {
 
 const BUS_VIRTUAL: u16 = 0x06;
 
-/// One device report of a person's input (keys, buttons, motion, touch): noted for the WM's
-/// `activity` (`crate::user_input`); keyboard keys (below the button range 0x100..0x160) are
-/// keys, the rest pointer. Key repeats are the kernel's while a key is held: a person.
-fn note_presence(origin: crate::user_input::Origin, report: &[InputEvent]) {
+/// One device report of a person's deliberate input, noted for the WM's `activity`
+/// (`crate::user_input`): a key press or release (below the button range 0x100..0x160), a
+/// button press or release, a wheel step, or motion while a button or touch is down (a drag).
+/// The kernel's autorepeat (value 2) never counts, for keys or buttons: a stuck or lost-release
+/// button repeats for ever with nobody there (one node's mouse pinned it "present" all day). Bare
+/// pointer motion never counts either: a stray move from a Desk Link viewer or a bumped mouse is
+/// not a person needing the box. `down` is the device's held-button state across reports.
+fn note_presence(origin: crate::user_input::Origin, report: &[InputEvent], down: &mut bool) {
     use crate::user_input::What;
-    let key = report.iter().any(|e| e.ty == InputEventType::EV_KEY && (e.code < 0x100 || e.code >= 0x160));
-    let pointer = report.iter().any(|e| matches!(e.ty, InputEventType::EV_KEY | InputEventType::EV_REL | InputEventType::EV_ABS));
+    const REPEAT: i32 = 2;
+    let is_button = |e: &InputEvent| e.ty == InputEventType::EV_KEY && (0x100..0x160).contains(&e.code);
+    let key = report.iter().any(|e| e.ty == InputEventType::EV_KEY && !(0x100..0x160).contains(&e.code) && e.value != REPEAT);
+    let button = report.iter().any(|e| is_button(e) && e.value != REPEAT);
+    for e in report.iter().filter(|e| is_button(e)) {
+        *down = e.value != 0;
+    }
+    let wheel = report.iter().any(|e| {
+        e.ty == InputEventType::EV_REL
+            && matches!(e.code, EvRelCodes::REL_WHEEL | EvRelCodes::REL_HWHEEL | EvRelCodes::REL_WHEEL_HI_RES | EvRelCodes::REL_HWHEEL_HI_RES)
+    });
+    let motion = report.iter().any(|e| matches!(e.ty, InputEventType::EV_REL | InputEventType::EV_ABS));
     if key {
         crate::user_input::note(origin, What::Key);
-    } else if pointer {
+    } else if button || wheel || (motion && *down) {
         crate::user_input::note(origin, What::Pointer);
     }
 }
@@ -526,6 +545,8 @@ struct InputDevice {
     /// Its reports are a person's input (`crate::user_input`): a physical device or Desk
     /// Link's; None for other virtual devices and accelerometers.
     presence: Option<crate::user_input::Origin>,
+    /// A button or touch is down on it (presence counts motion only as a drag).
+    button_down: bool,
 }
 
 pub struct RawInput {
@@ -633,6 +654,7 @@ impl RawInput {
         paths.sort();
         self.denied.retain(|path| paths.contains(path));
         self.pads.retain(|path| paths.contains(path));
+        let opened = self.devices.len();
         for path in paths {
             if self.pads.contains(&path) || self.devices.iter().any(|device| device.path == path) {
                 continue;
@@ -671,7 +693,7 @@ impl RawInput {
                     self.next_device_id += 1;
                     self.devices.push(InputDevice { id: self.next_device_id, path, file,
                         pending: Vec::new(), dropped: false, reported_input: false, touchpad, absolute_axes, absolute_mt,
-                        wheel_natural_setting, presence });
+                        wheel_natural_setting, presence, button_down: false });
                 }
                 Err(error) => {
                     if self.denied.insert(path.clone()) {
@@ -680,10 +702,23 @@ impl RawInput {
                 }
             }
         }
+        if self.devices.len() != opened {
+            self.publish_open();
+        }
+    }
+
+    /// Says which devices are open and which have reported (`user_input::open_device`, the WM's
+    /// devices panel).
+    fn publish_open(&self) {
+        crate::user_input::set_open(self.devices.iter().filter_map(|device| {
+            let event = device.path.file_name()?.to_str()?.strip_prefix("event")?.parse().ok()?;
+            Some(crate::user_input::OpenDevice { event, reported: device.reported_input })
+        }).collect());
     }
 
     pub fn suspend(&mut self) {
         self.devices.clear();
+        self.publish_open();
         self.modifier_keys.clear();
         self.modifiers = Modifiers::default();
         self.next_scan = 0.0;
@@ -708,6 +743,7 @@ impl RawInput {
         let mut pad_out = Vec::new();
         let natural = super::preferences::natural_scroll(true);
         let tap = super::preferences::tap_to_click();
+        let (open, reported) = (self.devices.len(), self.devices.iter().filter(|d| d.reported_input).count());
         // Poll nonblocking descriptors directly. Packet state belongs to each
         // device, so a partial report never spins the UI or mixes two devices.
         self.devices.retain_mut(|device| {
@@ -743,7 +779,7 @@ impl RawInput {
                                     device.reported_input = true;
                                 }
                                 if let Some(origin) = device.presence {
-                                    note_presence(origin, &device.pending);
+                                    note_presence(origin, &device.pending, &mut device.button_down);
                                 }
                                 if let Some(pad) = device.touchpad.as_mut() {
                                     device.pending.retain_mut(|event| !pad.consume(event));
@@ -773,6 +809,9 @@ impl RawInput {
             }
             true
         });
+        if self.devices.len() != open || self.devices.iter().filter(|d| d.reported_input).count() != reported {
+            self.publish_open();
+        }
         // Composite keyboards can report modifiers and keys on different
         // event nodes. Preserve kernel order, not device enumeration order.
         packets.sort_by_key(|(_, time, _)| (time.tv_sec, time.tv_usec));
@@ -816,7 +855,7 @@ impl RawInput {
                     continue;
                 }
                 DeviceEvent::Touchpad(PadOutput::Pinch { scale, phase }) => {
-                    dir_evts.pinch(window_id, self.abs.x, self.abs.y, scale, phase);
+                    dir_evts.pinch(window_id, self.abs.x, self.abs.y, scale, phase, 0);
                     continue;
                 }
                 DeviceEvent::Touchpad(PadOutput::Tap(button)) => {
@@ -1112,7 +1151,7 @@ impl RawInput {
                             let uc = self.modifiers.shift;
                             let inp = key_code.to_char(uc);
                             if let Some(inp) = inp {
-                                dir_evts.text(window_id, input::text::TYPED, inp.to_string().as_bytes());
+                                dir_evts.text(window_id, input::text::TYPED, inp.to_string().as_bytes(), 0);
                             }
                         }
                         dir_evts.key_down(window_id, key_code.to_index(), false, self.modifiers.bits())
@@ -1135,7 +1174,7 @@ impl RawInput {
                     let uc = self.modifiers.shift;
                     let inp = key_code.to_char(uc);
                     if let Some(inp) = inp {
-                        dir_evts.text(window_id, input::text::TYPED, inp.to_string().as_bytes());
+                        dir_evts.text(window_id, input::text::TYPED, inp.to_string().as_bytes(), 0);
                     }
                 }
                 dir_evts.key_down(window_id, key_code.to_index(), true, self.modifiers.bits())
@@ -1471,20 +1510,39 @@ mod wheel_tests {
     }
 
     #[test]
-    fn a_key_report_is_a_key_and_motion_a_pointer() {
+    fn presence_is_deliberate_input_never_bare_motion() {
         use crate::user_input::{last, Origin, What};
         let _turn = crate::user_input::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let ev = |ty: u16, code: u16, value: i32| super::InputEvent { ty, code, value, ..Default::default() };
-        super::note_presence(Origin::Device, &[ev(1, 30, 1)]);
+        let mut down = false;
+        super::note_presence(Origin::Device, &[ev(1, 30, 1)], &mut down);
         assert_eq!(last().map(|l| (l.origin, l.what)), Some((Origin::Device, What::Key)));
-        super::note_presence(Origin::DeskLink, &[ev(2, 0, 3), ev(2, 1, -2)]);
+        let seq = last().unwrap().seq;
+        // injected or stray motion: unchanged
+        super::note_presence(Origin::DeskLink, &[ev(2, 0, 3), ev(2, 1, -2)], &mut down);
+        super::note_presence(Origin::DeskLink, &[ev(3, 0, 300), ev(3, 1, 200)], &mut down);
+        assert_eq!(last().unwrap().seq, seq);
+        // a click is presence
+        super::note_presence(Origin::DeskLink, &[ev(1, 0x110, 1)], &mut down);
         assert_eq!(last().map(|l| (l.origin, l.what)), Some((Origin::DeskLink, What::Pointer)));
-        // a mouse button is the pointer's
-        super::note_presence(Origin::Device, &[ev(1, 0x110, 1)]);
-        assert_eq!(last().map(|l| l.what), Some(What::Pointer));
+        assert!(down);
+        // a drag: motion while the button is down
+        let seq = last().unwrap().seq;
+        super::note_presence(Origin::DeskLink, &[ev(2, 0, 3)], &mut down);
+        assert_eq!(last().unwrap().seq, seq + 1);
+        super::note_presence(Origin::DeskLink, &[ev(1, 0x110, 0)], &mut down);
+        assert!(!down);
+        // a scroll
+        let seq = last().unwrap().seq;
+        super::note_presence(Origin::DeskLink, &[ev(2, 0x0b, 120)], &mut down);
+        assert_eq!(last().unwrap().seq, seq + 1);
         // a report with no input (a bare sync) notes nothing
         let seq = last().unwrap().seq;
-        super::note_presence(Origin::Device, &[]);
+        super::note_presence(Origin::Device, &[], &mut down);
+        assert_eq!(last().unwrap().seq, seq);
+        // the kernel's autorepeat of a stuck button or a held key is nobody there
+        super::note_presence(Origin::Device, &[ev(1, 0x111, 2)], &mut down);
+        super::note_presence(Origin::Device, &[ev(1, 30, 2)], &mut down);
         assert_eq!(last().unwrap().seq, seq);
     }
 

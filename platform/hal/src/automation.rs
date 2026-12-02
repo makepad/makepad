@@ -294,10 +294,16 @@ impl Script {
     }
 }
 
+#[relax_api::relax_api(loader = "the loader runs automation scripts: JIT code has no use for it")]
 impl Script {
     /// Reads and parses a script file; the error names the file and the line.
+    #[relax_api::relax_api(loader = "the loader runs automation scripts: JIT code has no use for it")]
     pub fn load(path: &std::path::Path) -> Result<Script, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let bytes = match crate::read_virtual(&path.to_string_lossy()) {
+            Some(read) => read,
+            None => std::fs::read(path),
+        };
+        let text = bytes.and_then(|b| String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         Script::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
@@ -318,8 +324,8 @@ pub struct Config {
 impl Config {
     pub fn new(session: u32, dpi: f32) -> Config {
         // (a cold compile of the app takes longer than a step normally waits)
-        let ms = std::env::var("MAKEPAD_HAL_STEP_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).filter(|ms| *ms > 0).unwrap_or(10_000);
-        let first = std::env::var("MAKEPAD_HAL_FIRST_FRAME_S").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(300);
+        let ms = relax_api::env::var("MAKEPAD_HAL_STEP_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).filter(|ms| *ms > 0).unwrap_or(10_000);
+        let first = relax_api::env::var("MAKEPAD_HAL_FIRST_FRAME_S").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(300);
         Config { session, dpi, step_timeout: Duration::from_millis(ms), first_frame_timeout: Duration::from_secs(first), snapshot_dir: None }
     }
 }
@@ -354,6 +360,7 @@ pub struct Outcome {
     pub gpu_ns_max: u64,
 }
 
+#[relax_api::relax_api(loader = "the loader runs automation scripts: JIT code has no use for it")]
 impl Outcome {
     pub fn ok(&self) -> bool {
         self.failure.is_none()
@@ -484,6 +491,7 @@ pub struct Runner {
     first_frame_waited: bool,
 }
 
+#[relax_api::relax_api(loader = "the loader runs automation scripts: JIT code has no use for it")]
 impl Runner {
     /// The run counts the session's frames from here: a frame the app presents before `run`
     /// gets to its first step (the app's thread races the runner's) is one the first `wait_frame` waits for.
@@ -494,6 +502,7 @@ impl Runner {
     }
 
     /// Runs the steps against the session, one JSON line each; stops at the first failure.
+    #[relax_api::relax_api(loader = "the loader runs automation scripts: JIT code has no use for it")]
     pub fn run(&mut self, hal: &Hal) -> Outcome {
         let mut outcome = Outcome { steps: self.script.lines.len(), ..Default::default() };
         let lines = self.script.lines.clone();
@@ -553,7 +562,6 @@ impl Runner {
 
     fn ask_in(&self, hal: &Hal, session: u32, request: &str) -> Option<String> {
         if request == "ui" || request.starts_with("ui ") {
-            crate::a11y::request_consumer_in(hal, makepad_a11y::consumer::TEST, true);
             hal.wait_until(self.cfg.step_timeout, |_| crate::a11y::with_mirror(|m| m.trees.iter().any(|(k,t)| (*k >> 32) as u32 == session && !t.nodes.is_empty())));
             let query = request.strip_prefix("ui").unwrap().trim();
             let query = query.strip_prefix("q=").unwrap_or(query);
@@ -592,7 +600,6 @@ impl Runner {
 
     fn find_node(&self, hal: &Hal, session: u32, query: &str) -> Result<(u64, Node), String> {
         Query::parse(query)?;
-        crate::a11y::request_consumer_in(hal, makepad_a11y::consumer::TEST, true);
         let mut rows = Vec::new();
         hal.wait_until(self.cfg.step_timeout, |_| {
             rows = self.semantic_rows(session, query).unwrap_or_default();
@@ -634,6 +641,14 @@ impl Runner {
 
     fn step(&mut self, hal: &Hal, step: &Step) -> Result<String, String> {
         let session = self.cfg.session;
+        let ui_query = |request: &str| request == "ui" || request.starts_with("ui ");
+        let reads_tree = match step {
+            Step::Query(request) => ui_query(request),
+            Step::Expect(_) => self.last_query.as_ref().is_some_and(|(request, _)| ui_query(request)),
+            Step::Click(Target::Path(_) | Target::PathAt(..)) | Step::ExpectText(..) | Step::Snapshot(_) => true,
+            _ => false,
+        };
+        let _hold = reads_tree.then(|| crate::a11y::SnapshotHold::new(hal, makepad_a11y::consumer::TEST, self.cfg.step_timeout));
         match step {
             Step::Domain(app) => {
                 self.target = match app {
@@ -662,40 +677,43 @@ impl Runner {
                 }
             }
             Step::Click(target) => {
-                let (win, x, y, what) = match target {
-                    Target::Point(x, y) => (self.first_window(hal)?, *x, *y, format!("({x}, {y})")),
+                // a node's bounds are the app's layout points; a raw point is native
+                let (win, x, y, what, mods) = match target {
+                    Target::Point(x, y) => (self.first_window(hal)?, *x, *y, format!("({x}, {y})"), 0),
                     Target::PathAt(query, dx, dy) => {
                         let (key,node) = self.find_node(hal, session, query)?;
                         let win = hal.with_world(|w| w.session(session).and_then(|s| s.windows.keys_of(session).into_iter().find(|id| id.index == key as u32))).ok_or("window closed")?;
-                        (win, node.bounds.x as f64 + dx, node.bounds.y as f64 + dy, format!("{} at ({dx}, {dy})", node.path))
+                        (win, node.bounds.x as f64 + dx, node.bounds.y as f64 + dy, format!("{} at ({dx}, {dy})", node.path), input::MOD_LAYOUT_POINTS)
                     }
                     Target::Path(query) => {
                         let (key,node) = self.find_node(hal, session, query)?;
-                        let req = crate::a11y::inject_action_in(hal, key, ActionRequest { req: 0, node: node.id, action: Actions::PRESS, arg: Default::default() });
+                        let req = crate::a11y::inject_action_in(hal, key, ActionRequest { req: 0, node: node.id, action: Actions::PRESS, arg: Default::default() }, input::MOD_INJECTED);
                         let result = crate::a11y::wait_done(req, self.cfg.step_timeout).map(ActionResult::from_u8).ok_or("press timed out; inspect before retrying")?;
                         return if matches!(result, ActionResult::Handled | ActionResult::Fallback) { Ok(format!("{}: {}", result.short(), render::node_line(&node))) } else { Err(result.short().into()) };
                     }
                 };
-                hal.inject(session, RawEvent::mouse_move(win, x, y, 0.0, 0.0, 0));
-                hal.inject(session, RawEvent::mouse_down(win, x, y, 1, 0));
-                hal.inject(session, RawEvent::mouse_up(win, x, y, 1, 0));
+                let mods = mods | input::MOD_INJECTED;
+                hal.inject(session, RawEvent::mouse_move(win, x, y, 0.0, 0.0, mods));
+                hal.inject(session, RawEvent::mouse_down(win, x, y, 1, mods));
+                hal.inject(session, RawEvent::mouse_up(win, x, y, 1, mods));
                 Ok(format!("clicked {what}"))
             }
             Step::Key { name, key, mods } => {
                 let win = self.first_window(hal)?;
-                hal.inject(session, RawEvent::key_down(win, *key, false, *mods));
-                hal.inject(session, RawEvent::key_up(win, *key, *mods));
+                let mods = *mods | input::MOD_INJECTED;
+                hal.inject(session, RawEvent::key_down(win, *key, false, mods));
+                hal.inject(session, RawEvent::key_up(win, *key, mods));
                 Ok(format!("key {name}"))
             }
             Step::Text(text) => {
                 let win = self.first_window(hal)?;
-                hal.with_events(session, |q| q.text(win, input::text::TYPED, text.as_bytes()));
+                hal.with_events(session, |q| q.text(win, input::text::TYPED, text.as_bytes(), input::MOD_INJECTED));
                 Ok(format!("{} bytes", text.len()))
             }
             Step::Scroll { dx, dy, x, y } => {
                 let win = self.first_window(hal)?;
-                hal.inject(session, RawEvent::mouse_move(win, *x, *y, 0.0, 0.0, 0));
-                hal.inject(session, RawEvent::scroll(win, *x, *y, *dx, *dy, 0, false, input::scroll::NONE));
+                hal.inject(session, RawEvent::mouse_move(win, *x, *y, 0.0, 0.0, input::MOD_INJECTED));
+                hal.inject(session, RawEvent::scroll(win, *x, *y, *dx, *dy, input::MOD_INJECTED, false, input::scroll::NONE));
                 Ok(format!("scrolled ({dx}, {dy}) at ({x}, {y})"))
             }
             Step::Resize { w, h } => {
@@ -739,7 +757,6 @@ impl Runner {
             }
             Step::ExpectText(query, text) => {
                 Query::parse(query)?;
-                crate::a11y::request_consumer_in(hal, makepad_a11y::consumer::TEST, true);
                 let mut seen = Vec::new();
                 let ok = hal.wait_until(self.cfg.step_timeout, |_| {
                     seen = self.semantic_rows(self.target, query).unwrap_or_default();
@@ -794,8 +811,10 @@ pub struct Running {
     handle: std::thread::JoinHandle<Outcome>,
 }
 
+#[relax_api::relax_api(loader = "the loader runs automation scripts: JIT code has no use for it")]
 impl Running {
     /// Starts the steps, one JSON line each on stdout.
+    #[relax_api::relax_api(loader = "the loader runs automation scripts: JIT code has no use for it")]
     pub fn start(hal: &'static Hal, script: Script, cfg: Config) -> Running {
         let session = cfg.session;
         let mut runner = Runner::new(hal, script, cfg, Box::new(std::io::stdout()));

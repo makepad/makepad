@@ -13,15 +13,14 @@ use crate::ledger::Kind;
 use crate::session::*;
 use crate::types::*;
 
-pub use super::exec::texture_bytes;
-
 #[derive(Default)]
-pub struct Headless;
+pub struct Headless { buffers: crate::FastMap<(u32, Id), Vec<u8>> }
 
 impl Backend for Headless {
     fn session_closed(&mut self, world: &mut World, sid: u32) {
         // the objects are table entries: drop them and their ledger rows (lent windows go back
         // to the host in World::close)
+        self.buffers.retain(|(owner, _), _| *owner != sid);
         exec::free_session(world, sid);
     }
 
@@ -41,6 +40,8 @@ impl Backend for Headless {
             dpi: 1.0,
             max_texture: MAX_TEXTURE,
             max_window: [MAX_TEXTURE, MAX_TEXTURE],
+            uniform_align: 256,
+            max_uniform_block: 65_536,
             max_buffer: 0,
             working_set: 0,
             ..Default::default()
@@ -75,7 +76,7 @@ impl Gpu for Headless {
     fn texture_update(&mut self, _s: &mut Session, _id: Id, _t: &TextureObj, _mip: u16, _rect: [u32; 4], _layer: u32, _data: &[u8]) {}
     fn texture_destroy(&mut self, _sid: u32, _id: Id) {}
     fn texture_readback(&mut self, s: &mut Session, _id: Id, req: u32, rect: [u32; 4]) {
-        s.events.readback(req, readback::NO_RASTER, rect, &[]);
+        s.events.readback(req, readback::NO_RASTER, rect, None);
     }
     fn texture_share(&mut self, s: &mut Session, id: Id) {
         // no shareable surface: handle 0
@@ -84,11 +85,33 @@ impl Gpu for Headless {
     fn texture_import(&mut self, _s: &mut Session, _id: Id, _handle: u64, _kind: u32) -> Option<TextureObj> {
         Some(TextureObj { format: format::RGBA8, w: 0, h: 0, depth: 1, mips: 1, usage: usage::SAMPLED, bytes: 0, imported: true, uploaded: 0, lent: None })
     }
-    fn buffer_create(&mut self, _s: &mut Session, _id: Id, _b: &mut BufferObj) -> Result<(), String> {
+    fn buffer_create(&mut self, s: &mut Session, id: Id, b: &mut BufferObj) -> Result<(), String> {
+        let len = usize::try_from(b.size).map_err(|_| "buffer size overflow")?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|e| e.to_string())?;
+        bytes.resize(len, 0);
+        self.buffers.insert((s.id, id), bytes);
         Ok(())
     }
-    fn buffer_update(&mut self, _s: &mut Session, _id: Id, _b: &mut BufferObj, _off: u64, _data: &[u8]) {}
-    fn buffer_destroy(&mut self, _sid: u32, _id: Id) {}
+    fn buffer_update_parts(&mut self, s: &mut Session, id: Id, _b: &mut BufferObj, parts: BufferParts<'_>) {
+        // SAFETY: called inside the hal_submit call that lent the parts
+        for (off, data) in unsafe { parts.iter() } {
+            if let Some(bytes) = self.buffers.get_mut(&(s.id, id)) { bytes[off as usize..off as usize + data.len()].copy_from_slice(data); }
+        }
+    }
+    fn buffer_destroy(&mut self, sid: u32, id: Id) { self.buffers.remove(&(sid, id)); }
+    fn buffer_readbacks(&mut self, s: &mut Session, req: u32, ranges: &[BufferReadRange]) {
+        let result: Option<Vec<_>> = ranges.iter().enumerate().map(|(order, r)| {
+            let source = self.buffers.get(&(s.id, r.id))?.get(r.offset as usize..(r.offset + r.len) as usize)?;
+            // The headless driver's read into heap storage is the producer, not a copy after it.
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(source.len()).ok()?;
+            bytes.extend_from_slice(source);
+            Some(crate::lease::Lease::from_vec(bytes, order as u32))
+        }).collect();
+        let status = if result.is_some() { readback::OK } else { readback::FAILED };
+        s.events.buffer_leases(req, status, result.unwrap_or_default());
+    }
     fn buffer_evictable(&mut self, _sid: u32, _id: Id) {}
     fn pipeline_create(&mut self, _s: &mut Session, _id: Id, _dialect: u32, _blob: &PipelineBlob, _attr: Attr) -> PipeStatus {
         PipeStatus::Ready
@@ -108,12 +131,9 @@ impl Gpu for Headless {
         })
     }
     fn badges(&self) -> bool { true }
-    fn pick(&mut self, s: &mut Session, _window: Id, req: u32, _pos: [f32; 2]) {
-        s.events.pick_result(req, &[]);
-    }
     fn snapshot(&mut self, s: &mut Session, window: Id, req: u32) {
         let g = s.windows.get(s.id, window).map_or([0.0; 4], |e| e.val.geom);
-        s.events.readback(req, readback::NO_RASTER, [0, 0, g[2] as u32, g[3] as u32], &[]);
+        s.events.readback(req, readback::NO_RASTER, [0, 0, g[2] as u32, g[3] as u32], None);
     }
     fn window_closed(&mut self, _sid: u32, _id: Id) {}
     fn completes_inline(&self) -> bool {
@@ -136,6 +156,8 @@ fn frame(s: &mut Session, sid: u32, _target: Id, _kind: u32, packet: u32, view: 
         s.stats.bad_args += 1;
         return None;
     };
+    let Some(stream) = exec::packet_uniforms(view, p) else { s.bad(); return None };
+    let mut views = Vec::new();
     s.last_frame_layers.clear();
     s.last_frame_occluders.clear();
     for layer in &view.layers[lr] {
@@ -152,6 +174,8 @@ fn frame(s: &mut Session, sid: u32, _target: Id, _kind: u32, packet: u32, view: 
     let mut deps: Vec<LentRef> = Vec::new();
     s.stats.max_frame_ns = s.stats.max_frame_ns.max(p.meta.build_end_ns.saturating_sub(p.meta.build_start_ns));
     for pass in &view.passes[pr] {
+        if pass.kind == pass_kind::COMPUTE { crate::compute::unsupported(); continue; }
+        if exec::pass_views_into(pass, view.arena, stream, 256, &mut views).is_err() { s.bad(); continue; }
         s.stats.passes += 1;
         for id in pass.color.iter().chain(std::iter::once(&pass.depth)).filter(|i| !i.is_none()) {
             touch(s, sid, Kind::Texture, *id, frame, now);
@@ -161,6 +185,14 @@ fn frame(s: &mut Session, sid: u32, _target: Id, _kind: u32, packet: u32, view: 
             continue;
         };
         for d in &view.draws[dr] {
+            if Draw::cull_mode(d.flags).is_none()
+                || d.uniforms.iter().any(|r| exec::uniform_slice(stream, *r, 256).is_none())
+            {
+                s.bad();
+                s.stats.skipped_draws += 1;
+                continue;
+            }
+            if d.storage_buffers.len != 0 { crate::compute::unsupported(); continue; }
             s.stats.draws += 1;
             // a surface lent by a session that is gone (or relaunched) is never sampled
             let mut dead_lent = false;
@@ -211,7 +243,7 @@ fn touch(s: &mut Session, sid: u32, kind: Kind, id: Id, frame: u64, now: u64) {
         Kind::Texture => s.textures.get(sid, id).is_ok(),
         Kind::Buffer => s.buffers.get(sid, id).is_ok(),
         Kind::Pipeline => s.pipelines.get(sid, id).is_ok(),
-        Kind::Window => false,
+        Kind::Window | Kind::Backend => false,
     };
     if ok {
         s.ledger.touch(kind, id.index, id.gen, frame, now);

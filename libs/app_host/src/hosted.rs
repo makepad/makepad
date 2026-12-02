@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 
 use crate::hub::ClientId;
-use makepad_platform::makepad_micro_serde::SerBin;
 use makepad_platform::shared_framebuf::HostSwapchain;
 #[cfg(not(target_os = "linux"))]
 use makepad_platform::shared_framebuf::shared_swapchain_from_host_swapchain;
@@ -25,9 +24,20 @@ use makepad_platform::shared_framebuf::aux_chan::ExternalEndpointListener;
 use makepad_platform::*;
 use makepad_studio_protocol::{
     AppToStudio, MouseButton, PresentableDraw, RemoteKeyModifiers, RemoteMouseDown, RemoteMouseMove,
-    PinchPhase, RemoteMouseUp, RemotePinch, RemoteScroll, ScrollPhase, StudioToApp, StudioToAppVec,
+    PinchPhase, RemoteMouseUp, RemotePinch, RemoteScroll, ScrollPhase, StudioToApp,
 };
 use makepad_error_log::log;
+
+/// Appends forwarded input with its sender, if any, at the point it was received.
+pub fn append_input(msgs: &mut Vec<StudioToApp>, by: Option<String>, input: impl IntoIterator<Item = StudioToApp>) {
+    if by.is_some() {
+        msgs.push(StudioToApp::InputOrigin { by });
+        msgs.extend(input);
+        msgs.push(StudioToApp::InputOrigin { by: None });
+    } else {
+        msgs.extend(input);
+    }
+}
 
 /// The host's two clocks. A host passes its own (the WM's `host::now` is
 /// `Cx::monotonic_now`, which also works on the web, where `Instant` traps).
@@ -81,9 +91,6 @@ pub struct Presented {
     pub tex_scale: [f32; 2],
     /// The allocation, in texels.
     pub tex_size: [f32; 2],
-    /// 1.0 when the frame carries the child's size in its first two pixels
-    /// (the Linux software path), else 0.0.
-    pub packed_header: f32,
 }
 
 /// Seconds between two Ticks at the least: the frame. A timer may fire a
@@ -129,6 +136,8 @@ const BOOTSTRAP_RETRY: f64 = 0.062;
 
 pub struct HostedApp {
     clock: Clock,
+    pub(crate) input_peer: Option<crate::hub::InputPeer>,
+    input_origin: Option<makepad_platform::remote::InputOrigin>,
     current_target: Option<RunTarget>,
     /// The one-shot timer of the next send ([`HostedApp::ensure_beat`]);
     /// empty while nothing is due.
@@ -194,7 +203,7 @@ pub struct HostedApp {
     /// The pointer's latest position since the last Tick went out: the
     /// child sees at most one MouseMove per frame, flushed ahead of the
     /// Tick or of any Down/Up/Scroll so their order holds.
-    pending_move: Option<RemoteMouseMove>,
+    pending_move: Option<(RemoteMouseMove, Option<String>)>,
     last_rect: Rect,
     last_dpi_factor: f64,
     screen_origin: Option<Vec2d>,
@@ -222,8 +231,8 @@ pub struct HostedApp {
     /// new would show until the drag stopped. When it ends the frames go back to the
     /// window's exact size (`set_live_resize`).
     live_resize: bool,
-    /// Batches for the child, serialized, oldest first.
-    outgoing: Vec<(ClientId, Vec<u8>)>,
+    /// Batches for the child, oldest first.
+    outgoing: Vec<(ClientId, Vec<StudioToApp>)>,
     #[cfg(not(target_arch = "wasm32"))]
     a11y: crate::a11y::RemoteUi,
 
@@ -252,6 +261,8 @@ impl HostedApp {
     pub fn new(clock: Clock) -> HostedApp {
         HostedApp {
             clock,
+            input_peer: None,
+            input_origin: None,
             current_target: None,
             tick_timer: Timer::empty(),
             tick_timer_due: 0.0,
@@ -311,6 +322,7 @@ impl HostedApp {
 
     /// Start the tick beat. Called once, when the owner has a `Cx`.
     pub fn start(&mut self, cx: &mut Cx) {
+        self.input_origin = Some(cx.input_origin());
         // 240 Hz direct sessions must not be throttled by the old 125 Hz poll.
         self.tick_period = if matches!(cx.os_type(), OsType::LinuxDirect) { 1.0 / 240.0 } else { 0.008 };
         self.tick_wanted = true;
@@ -339,14 +351,38 @@ impl HostedApp {
     /// as `StudioToAppVec` frames with the client they are for. The owner
     /// writes each to that client's socket after every call into this type.
     pub fn take_outgoing(&mut self) -> Vec<(ClientId, Vec<u8>)> {
+        self.take_outgoing_messages().into_iter().filter_map(|(client, msgs)| {
+            crate::hub::InputPeer::encode(self.input_peer.as_ref(), msgs).map(|bytes| (client, bytes))
+        }).collect()
+    }
+
+    /// Binds the version negotiated by this child's current connection.
+    pub fn set_input_peer(&mut self, peer: crate::hub::InputPeer) {
+        self.input_peer = Some(peer);
+    }
+
+    /// A host that routes a batch later checks the receiving socket's version when it writes it.
+    pub fn take_outgoing_messages(&mut self) -> Vec<(ClientId, Vec<StudioToApp>)> {
         #[cfg(not(target_arch = "wasm32"))]
         self.send(self.a11y.drain());
         std::mem::take(&mut self.outgoing)
     }
 
+    fn injected_by(&self) -> Option<String> {
+        self.input_origin.as_ref().and_then(|origin| origin.injected_by())
+    }
+
     /// Queue messages for the child (input, anything else of the protocol).
     pub fn send(&mut self, msgs: Vec<StudioToApp>) {
         if let Some(target) = self.current_target {
+            if msgs.iter().any(StudioToApp::is_forwarded_input) {
+                if let Some(by) = self.injected_by() {
+                    let mut bracket = Vec::with_capacity(msgs.len() + 2);
+                    append_input(&mut bracket, Some(by), msgs);
+                    self.emit(target.client, bracket);
+                    return;
+                }
+            }
             self.emit(target.client, msgs);
         }
     }
@@ -356,29 +392,34 @@ impl HostedApp {
             return;
         }
         self.tick_wanted = true;
-        self.outgoing.push((client, StudioToAppVec(msgs).serialize_bin()));
+        self.outgoing.push((client, msgs));
     }
 
     /// Whether the beat has anything to drive: a Tick the child asked for
     /// or input waits for, one still unanswered, the startup handshake, or
     /// the swapchain transport.
+    ///
+    /// The handshake and the first frame are owed only to a window the owner
+    /// gave a size: one it never laid out (a service's run view with its
+    /// dropdown closed) has no geometry to send and nothing to present, and
+    /// ticking it for that first frame woke owner and child every frame for
+    /// good. Its first layout wakes the beat (`ensure_swapchain_for_rect`).
     fn beat_needed(&self) -> bool {
         if self.at_rest() {
             return false;
         }
+        let sized = self.last_rect.size.x > 0.0 && self.last_rect.size.y > 0.0;
         if !self.paces_ticks {
             // The pacing window ticks the child; this one only owes it its
             // bootstrap and the pointer it holds.
             return self.pending_move.is_some()
-                || (self.app_ready_for_swapchain && !self.presenting())
-                || self.bootstrap_pending
+                || (sized && ((self.app_ready_for_swapchain && !self.presenting()) || self.bootstrap_pending))
                 || self.transport_busy();
         }
         self.tick_wanted
             || self.tick_outstanding.is_some()
             || self.pending_move.is_some()
-            || !self.presenting()
-            || self.bootstrap_pending
+            || (sized && (!self.presenting() || self.bootstrap_pending))
             || self.transport_busy()
     }
 
@@ -576,8 +617,8 @@ impl HostedApp {
 
     /// The pointer samples owed to the child, oldest first.
     fn take_moves(&mut self, msgs: &mut Vec<StudioToApp>) {
-        if let Some(mv) = self.pending_move.take() {
-            msgs.push(StudioToApp::MouseMove(mv));
+        if let Some((mv, by)) = self.pending_move.take() {
+            append_input(msgs, by, [StudioToApp::MouseMove(mv)]);
         }
     }
 
@@ -587,7 +628,7 @@ impl HostedApp {
     fn emit_after_pending_move(&mut self, client: ClientId, msg: StudioToApp) {
         let mut msgs = Vec::with_capacity(2);
         self.take_moves(&mut msgs);
-        msgs.push(msg);
+        append_input(&mut msgs, self.injected_by(), [msg]);
         self.emit(client, msgs);
     }
 
@@ -616,24 +657,24 @@ impl HostedApp {
         self.trace("mm");
         self.tick_wanted = true;
         let local = self.at_origin(local);
-        self.pending_move = Some(RemoteMouseMove {
+        self.pending_move = Some((RemoteMouseMove {
             x: local.x,
             y: local.y,
             time,
             modifiers: RemoteKeyModifiers::from_key_modifiers(modifiers),
-        });
+        }, self.injected_by()));
     }
 
     /// The pointer hovers: remembered, sent with the next Tick.
     pub fn hover_move(&mut self, local: Vec2d, time: f64, modifiers: &KeyModifiers) {
         self.tick_wanted = true;
         let local = self.at_origin(local);
-        self.pending_move = Some(RemoteMouseMove {
+        self.pending_move = Some((RemoteMouseMove {
             x: local.x,
             y: local.y,
             time,
             modifiers: RemoteKeyModifiers::from_key_modifiers(modifiers),
-        });
+        }, self.injected_by()));
     }
 
     /// A release. `cancelled`: a press the host took away is relayed as a
@@ -651,25 +692,25 @@ impl HostedApp {
             }
             return;
         }
-        let local = local.or_else(|| cancelled.then(Default::default)).map(|local| self.at_origin(local));
-        let release = if cancelled && self.child_mouse_cancel { StudioToApp::MouseCancel } else { StudioToApp::MouseUp };
-        if let Some(local) = local {
-            // A cancel travels in a batch of its own.
-            if cancelled {
-                if let Some(mv) = self.pending_move.take() {
-                    self.emit(target.client, vec![StudioToApp::MouseMove(mv)]);
-                }
-            }
-            self.emit_after_pending_move(
-                target.client,
-                release(RemoteMouseUp {
-                    button_raw_bits: button.bits(),
-                    x: local.x,
-                    y: local.y,
-                    time,
-                    modifiers: RemoteKeyModifiers::from_key_modifiers(modifiers),
-                }),
-            );
+        let send_cancel = (cancelled || local.is_none()) && self.child_mouse_cancel;
+        // A real release after the tile lost its area must land outside any clickable content.
+        let point = self.at_origin(local.unwrap_or_else(|| {
+            if cancelled { Vec2d::default() } else { dvec2(-100_000.0, -100_000.0) }
+        }));
+        let up = RemoteMouseUp {
+            button_raw_bits: button.bits(),
+            x: point.x,
+            y: point.y,
+            time,
+            modifiers: RemoteKeyModifiers::from_key_modifiers(modifiers),
+        };
+        if send_cancel {
+            let mut moves = Vec::new();
+            self.take_moves(&mut moves);
+            self.emit(target.client, moves);
+            self.send(vec![StudioToApp::MouseCancel(up)]);
+        } else {
+            self.emit_after_pending_move(target.client, StudioToApp::MouseUp(up));
         }
     }
 
@@ -1106,8 +1147,8 @@ impl HostedApp {
             self.last_dpi_factor = dpi_factor;
             return;
         }
-        let min_width = ((rect.size.x * dpi_factor).ceil() as u32).max(1);
-        let min_height = ((rect.size.y * dpi_factor).ceil() as u32).max(1);
+        // the window's pixels, as the app's frames size them
+        let [min_width, min_height] = makepad_platform::window_size::window_pixels([rect.size.x, rect.size.y], dpi_factor);
         #[cfg(target_os = "linux")]
         let live = self.live_resize;
         let needs_new_swapchain = self
@@ -1277,15 +1318,6 @@ impl HostedApp {
             return None;
         }
         let texture = drawn.texture_for_draw(cx, &presentable_draw, swapchain.alloc_width, swapchain.alloc_height, &swapchain.snapshot)?;
-        // The in-band size header exists only on the Linux software path;
-        // reading it elsewhere blanks tiles whose top-left pixel is black
-        // (see the studio RunView note).
-        // macOS children always draw with sequence 0 and carry no header:
-        // reading that as "in band" made every macOS frame a placeholder.
-        #[cfg(not(target_os = "linux"))]
-        let packed_header = 0.0f32;
-        #[cfg(target_os = "linux")]
-        let packed_header = if presentable_draw.sequence == 0 { 1.0f32 } else { 0.0f32 };
         Some(Presented {
             texture,
             tex_scale: [
@@ -1293,7 +1325,6 @@ impl HostedApp {
                 (presentable_draw.height as f32) / (swapchain.alloc_height as f32),
             ],
             tex_size: [swapchain.alloc_width as f32, swapchain.alloc_height as f32],
-            packed_header,
         })
     }
 
@@ -1572,6 +1603,7 @@ impl SharedOutbox {
 #[cfg(test)]
 mod pacing_tests {
     use super::*;
+    use makepad_studio_protocol::StudioToAppVec;
     use std::cell::Cell;
 
     thread_local!(static NOW: Cell<f64> = Cell::new(0.0));
@@ -1586,6 +1618,118 @@ mod pacing_tests {
         let mut app = HostedApp::new(Clock { now, wall_now: now });
         app.current_target = Some(RunTarget { client: 1, window_id: 0 });
         app
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hosted_input_keeps_the_origin_of_each_copy_and_buffered_move() {
+        use std::{cell::RefCell, rc::Rc};
+        let host = Rc::new(RefCell::new(app()));
+        let mut cx = Cx::new(Box::new({
+            let host = host.clone();
+            move |_, event| {
+                let Event::KeyDown(key) = event else { return };
+                let mut host = host.borrow_mut();
+                match key.key_code {
+                    KeyCode::KeyC => host.text_copy(),
+                    KeyCode::KeyM => host.mouse_move(dvec2(3.0, 4.0), 1.0, &key.modifiers),
+                    KeyCode::KeyD => host.mouse_down(dvec2(3.0, 4.0), MouseButton::PRIMARY, 2.0, &key.modifiers),
+                    _ => {}
+                }
+            }
+        }));
+        host.borrow_mut().start(&mut cx);
+        host.borrow_mut().input_origin = Some(cx.input_origin());
+        let warned = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::<ClientId>::new()));
+        host.borrow_mut().set_input_peer(crate::hub::InputPeer::new(1, makepad_studio_protocol::HOSTED_VERSIONS.1, warned.clone()));
+        let window = WindowHandle::new(&mut cx).window_id();
+        let mut forward = |by: Option<&str>, code| {
+            let pos = dvec2(0.0, 0.0);
+            if let Some(by) = by {
+                cx.dispatch_studio_msg(StudioToApp::InputOrigin { by: Some(by.into()) }, window, pos);
+            }
+            cx.dispatch_studio_msg(StudioToApp::KeyDown(KeyEvent { key_code: code, ..Default::default() }), window, pos);
+            if by.is_some() {
+                cx.dispatch_studio_msg(StudioToApp::InputOrigin { by: None }, window, pos);
+            }
+        };
+        let sent = || {
+            let mut messages = Vec::new();
+            for (_, bytes) in host.borrow_mut().take_outgoing() {
+                let (batch, errors) = StudioToAppVec::decode_bin(&bytes).unwrap();
+                assert!(errors.is_empty());
+                messages.extend(batch.0);
+            }
+            messages
+        };
+        forward(Some("watcher"), KeyCode::KeyC);
+        assert!(matches!(sent().as_slice(), [StudioToApp::InputOrigin { by: Some(by) },
+            StudioToApp::TextCopy, StudioToApp::InputOrigin { by: None }] if by == "watcher"), "missing copy bracket");
+        forward(None, KeyCode::KeyC);
+        assert!(matches!(sent().as_slice(), [StudioToApp::TextCopy]), "local copy must be plain");
+        forward(Some("watcher"), KeyCode::KeyM);
+        forward(None, KeyCode::KeyD);
+        assert!(matches!(sent().as_slice(), [StudioToApp::InputOrigin { by: Some(by) }, StudioToApp::MouseMove(_),
+            StudioToApp::InputOrigin { by: None }, StudioToApp::MouseDown(_)] if by == "watcher"), "local edge lost the move's sender");
+        forward(None, KeyCode::KeyM);
+        forward(Some("watcher"), KeyCode::KeyD);
+        assert!(matches!(sent().as_slice(), [StudioToApp::MouseMove(_), StudioToApp::InputOrigin { by: Some(by) },
+            StudioToApp::MouseDown(_), StudioToApp::InputOrigin { by: None }] if by == "watcher"), "injected edge claimed the local move");
+
+        thread_local!(static WARNINGS: Cell<usize> = const { Cell::new(0) });
+        fn count_warning(message: &str, _: makepad_error_log::LogLevel) {
+            if message.contains("this app predates input origins; injected input is not forwarded to it") {
+                WARNINGS.with(|n| n.set(n.get() + 1));
+            }
+        }
+        host.borrow_mut().set_input_peer(crate::hub::InputPeer::new(1, 3, warned.clone()));
+        makepad_error_log::set_log_tap(Some(count_warning));
+        forward(Some("watcher"), KeyCode::KeyC);
+        let mut dropped = sent();
+        host.borrow_mut().set_input_peer(crate::hub::InputPeer::new(1, 3, warned));
+        forward(Some("watcher"), KeyCode::KeyC);
+        dropped.extend(sent());
+        makepad_error_log::set_log_tap(None);
+        assert!(dropped.is_empty(), "an older child received injected input");
+        assert_eq!(WARNINGS.with(Cell::get), 1, "warn once for this child");
+        forward(None, KeyCode::KeyC);
+        assert!(matches!(sent().as_slice(), [StudioToApp::TextCopy]), "an older child still receives local input");
+    }
+
+    #[test]
+    fn release_after_tile_invalidation_follows_the_move_and_ends_the_press() {
+        for takes_cancel in [false, true] {
+            let mut app = app();
+            app.child_mouse_cancel = takes_cancel;
+            app.set_window_origin(dvec2(300.0, 40.0));
+            let mods = KeyModifiers::default();
+            app.mouse_down(dvec2(1.0, 2.0), MouseButton::PRIMARY, 0.0, &mods);
+            app.take_outgoing();
+            app.mouse_move(dvec2(3.0, 4.0), 1.0, &mods);
+            app.mouse_up(None, MouseButton::PRIMARY, 2.0, &mods, false);
+
+            let batches: Vec<_> = app.take_outgoing().iter().map(|(client, bytes)| {
+                assert_eq!(*client, 1);
+                let (messages, errors) = StudioToAppVec::decode_bin(bytes).unwrap();
+                assert!(errors.is_empty(), "{errors:?}");
+                messages.0
+            }).collect();
+            let (mv, up) = if takes_cancel {
+                let [moves, cancel] = batches.as_slice() else { panic!("expected separate move and cancel batches") };
+                let ([StudioToApp::MouseMove(mv)], [StudioToApp::MouseCancel(up)]) =
+                    (moves.as_slice(), cancel.as_slice()) else { panic!("expected a move before the cancel") };
+                (mv, up)
+            } else {
+                let [batch] = batches.as_slice() else { panic!("expected one release batch") };
+                let [StudioToApp::MouseMove(mv), StudioToApp::MouseUp(up)] = batch.as_slice() else {
+                    panic!("expected a move before the release");
+                };
+                (mv, up)
+            };
+            assert_eq!((mv.x, mv.y, mv.time), (303.0, 44.0, 1.0));
+            assert_eq!((up.x, up.y, up.time), (-99_700.0, -99_960.0, 2.0));
+            assert_eq!(up.button_raw_bits, MouseButton::PRIMARY.bits());
+        }
     }
 
     #[test]
@@ -1679,6 +1823,40 @@ mod pacing_tests {
         assert_eq!(made, 1);
     }
 
+    /// A tile's frames are exactly the shared images the WM makes for them, at every size and
+    /// scale. The WM sizes the images from its f64 rect and dpi; an app and the boot window size
+    /// their window pass from the same size and dpi as f32 (`HalEvent::Geom`, a session's
+    /// geometry); the HAL makes a frame's image the pass viewport's extent rounded up and shows it
+    /// only when the images hold it. All of them convert with `makepad_hal::window_pixels`: the
+    /// boot window's own f32 points × dpi made 1352 × 789 frames for the 1352 × 788 images of a
+    /// tile at 2.43, the HAL drew them offscreen, and the app behind it never started.
+    #[test]
+    fn a_tiles_frames_are_its_shared_images() {
+        let window_pixels = makepad_platform::window_size::window_pixels;
+        let mut checked = 0;
+        for dpi in [1.0f64, 1.25, 1.3, 1.5, 1.75, 2.0, 2.25, 2.43, 2.5, 2.625, 3.0] {
+            for n in 1..4000u32 {
+                // a tile laid out in whole pixels, and tiles laid out in points between them
+                for frac in [0.0, 0.4, 0.5, 0.6] {
+                    let points = (n as f64 + frac) / dpi;
+                    let need = window_pixels([points, points], dpi);
+                    let images = swapchain_alloc(false, need);
+                    let grown = swapchain_alloc(true, need);
+                    let frame = window_pixels([points as f32 as f64; 2], dpi as f32 as f64);
+                    let viewport = [0.0, 0.0, frame[0] as f32, frame[1] as f32];
+                    let image = [(viewport[0] + viewport[2]).ceil() as u32, (viewport[1] + viewport[3]).ceil() as u32];
+                    assert_eq!(image, images, "{points} points at {dpi}: a {image:?} frame for {images:?} images");
+                    assert!(swapchain_size_holds(true, image, grown), "{points} points at {dpi}: a {image:?} frame for {grown:?} images");
+                    if frac == 0.0 {
+                        assert_eq!(need, [n, n], "{n} px at {dpi}: the window is {need:?} px");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 11 * 3999 * 4);
+    }
+
     #[test]
     fn no_request_no_tick() {
         at_ms(200.0);
@@ -1691,6 +1869,24 @@ mod pacing_tests {
         assert!(!app.beat_needed(), "nothing asked, nothing owed: no timer, no tick");
         app.tick_wanted = true;
         assert!(app.beat_needed());
+    }
+
+    /// A window the owner never laid out (a service's run view while its dropdown is closed)
+    /// is not ticked towards a first frame it cannot present: only what the child asks for
+    /// drives it. Once it has a size the handshake and the first frame are owed again.
+    #[test]
+    fn an_unsized_window_is_not_ticked_for_its_first_frame() {
+        at_ms(300.0);
+        let mut app = app();
+        app.bootstrap_pending = true;
+        app.tick_wanted = false;
+        assert!(!app.presenting());
+        assert!(!app.beat_needed(), "no size: no handshake, no first frame to wait for");
+        app.tick_wanted = true;
+        assert!(app.beat_needed(), "the child's own request is served");
+        app.tick_wanted = false;
+        app.last_rect = Rect { pos: dvec2(0.0, 0.0), size: dvec2(320.0, 200.0) };
+        assert!(app.beat_needed(), "laid out: the first frame is owed");
     }
 }
 

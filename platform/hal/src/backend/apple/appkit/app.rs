@@ -14,12 +14,15 @@ use makepad_apple_sys::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::os::raw::c_void;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRunLoopPerformBlock(rl: *mut c_void, mode: ObjcId, block: *const c_void);
 }
+
+#[link(name = "PDFKit", kind = "framework")]
+extern "C" {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +94,11 @@ pub(super) fn read_appearance() {
 
 static EXIT_REQUESTED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
+/// A termination AppKit asked for that the sessions still hold. The process's, not a run's: AppKit
+/// waits for the answer past a run that ends in place, so the next run is asked in its stead
+/// ([`ask_if_quit_held`]).
+static TERMINATE_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// What only the main thread touches.
 pub struct App {
     classes: OnceCell<Classes>,
@@ -98,6 +106,10 @@ pub struct App {
     /// pointers to them past `windowWillClose:`) and are flagged retired
     windows: RefCell<Vec<&'static Win>>,
     ime: RefCell<ImeKeyboard>,
+    /// the key each held key (by `keyCode`) reported when pressed: its release reports the same
+    /// one when the layout's character for it moved meanwhile (Command let go first on a layout
+    /// that switches under Command), so no key stays down
+    held_keys: RefCell<HashMap<u16, makepad_key_code::KeyCode>>,
     last_key_mod: Cell<u32>,
     /// the main menu consumed the key event being dispatched (`menuAction:` ran)
     menu_command_fired: Cell<bool>,
@@ -107,7 +119,6 @@ pub struct App {
     /// The Dock icon's menu (`menu_kind::DOCK` items; the system adds the windows), nil: none.
     dock_menu: Cell<ObjcId>,
     pasteboard: Cell<ObjcId>,
-    nap: Cell<ObjcId>,
     marked_attributes: Cell<ObjcId>,
     cursor: Cell<u32>,
     cursors: RefCell<HashMap<u32, ObjcId>>,
@@ -139,6 +150,7 @@ pub fn app() -> &'static App {
             classes: OnceCell::new(),
             windows: RefCell::new(Vec::new()),
             ime: RefCell::new(ImeKeyboard::default()),
+            held_keys: RefCell::new(HashMap::new()),
             last_key_mod: Cell::new(0),
             menu_command_fired: Cell::new(false),
             menu_sid: Cell::new(0),
@@ -146,7 +158,6 @@ pub fn app() -> &'static App {
             menu_delegate: Cell::new(nil),
             dock_menu: Cell::new(nil),
             pasteboard: Cell::new(nil),
-            nap: Cell::new(nil),
             marked_attributes: Cell::new(nil),
             cursor: Cell::new(cursor::DEFAULT),
             cursors: RefCell::new(HashMap::new()),
@@ -259,20 +270,124 @@ pub(crate) fn wake_idle_main() {
     }
 }
 
-/// Ends [`run_main_loop`] (any thread).
+/// Ends [`run_main_loop`] (any thread), as [`stop_main_loop_with`] with 0.
 pub fn stop_main_loop() {
+    stop_main_loop_with(0)
+}
+
+/// Ends [`run_main_loop`] (any thread); `code` is what the process ends with. A termination AppKit
+/// asked for and the sessions hold (NSTerminateLater) is answered here: pending ops applied,
+/// windows gone, the HAL's driver threads stopped, then YES (AppKit exits 0, as on NOW). A `code`
+/// other than 0 ends the process with it instead of the YES, and so does a call while a thread
+/// unwinds (the app thread's end in `run_app`), with 101, the code a returned main loop gives a
+/// panicked app. Without a held termination the main loop returns and its caller exits. Cost: O(1)
+/// here, one main-thread block for a held termination.
+pub fn stop_main_loop_with(code: i32) {
+    let panicked = code == 0 && std::thread::panicking();
+    let code = if panicked { 101 } else { code };
     let shared = Shared::global();
-    {
+    // under the run lock, as `hold_terminate`: a stop either finds the hold or comes before it
+    let held = {
         let mut run = lock(&shared.run);
         run.stop = true;
         shared.run_cv.notify_all();
+        TERMINATE_PENDING.swap(false, Ordering::AcqRel)
+    };
+    if held {
+        run_on_main(move || unsafe {
+            drain_ops();
+            windows_gone_before_exit();
+            crate::Hal::global().before_exit();
+            if code != 0 {
+                makepad_core_util::process_end::end(code);
+            }
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let () = msg_send![ns_app, replyToApplicationShouldTerminate: YES];
+        });
     }
     wake_idle_main();
     // an event ends the main loop's wait for the next event, which then sees the stop
     let ready = lock(&shared.run).ready;
     if ready {
+        if !held {
+            // A modal panel or an open menu runs its own nested loop, which never looks at the
+            // stop: end it from a block that runs in that loop's modes.
+            run_on_main(|| unsafe { end_nested_loops() });
+        }
         wake_event_loop();
     }
+}
+
+/// Main thread, any run-loop mode: ends a modal session (`file_dialog`'s `runModal` then returns
+/// `NSModalResponseAbort`, not OK, so it reports no path) and a menu-bar menu being tracked.
+unsafe fn end_nested_loops() {
+    let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+    // abortModal outside a modal session raises, so only when one runs
+    let modal: ObjcId = msg_send![ns_app, modalWindow];
+    if modal != nil {
+        let () = msg_send![ns_app, abortModal];
+    }
+    let main_menu: ObjcId = msg_send![ns_app, mainMenu];
+    if main_menu != nil {
+        let () = msg_send![main_menu, cancelTracking];
+    }
+}
+
+/// Whether a termination is held. O(1).
+pub(super) fn terminate_held() -> bool {
+    TERMINATE_PENDING.load(Ordering::Acquire)
+}
+
+/// A run that began while AppKit waits on a held termination (the run that held it ended in
+/// place before answering): its new top-level session `sid` is asked to quit as the old run's
+/// were, so its `Quit` or `QuitCancel` answers AppKit. O(1); nothing when no quit is held.
+pub fn ask_if_quit_held(sid: u32) {
+    if TERMINATE_PENDING.load(Ordering::Acquire) {
+        Shared::global().push(sid, |q| q.lifecycle(lifecycle::QUIT_REQUESTED));
+    }
+}
+
+/// `applicationShouldTerminate:` with sessions asked: holds the termination (true: answer LATER)
+/// unless the main loop is already stopping (false: answer NOW, no stop would answer a hold).
+/// O(1), under the run lock.
+pub(super) fn hold_terminate() -> bool {
+    let run = lock(&Shared::global().run);
+    if run.stop {
+        return false;
+    }
+    TERMINATE_PENDING.store(true, Ordering::Release);
+    true
+}
+
+/// Answers a held AppKit termination NO so the app keeps running; otherwise does nothing.
+/// O(1): a held termination queues one main-thread block for the reply.
+pub fn cancel_terminate() {
+    if TERMINATE_PENDING.swap(false, Ordering::AcqRel) {
+        run_on_main(|| unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let () = msg_send![ns_app, replyToApplicationShouldTerminate: NO];
+        });
+    }
+}
+
+/// Asks AppKit to quit this app (`terminate:`), the call AppKit's quit Apple event handler
+/// makes for a logout and that Cmd+Q and the Dock's Quit make: `applicationShouldTerminate:`
+/// asks the sessions and holds the quit as for a logout. (A quit Apple event the app sends
+/// itself is refused, errAEEventNotHandled, and one from another process needs the person's
+/// consent.) For automation (`makepad-remote ... quit native=1`), so an app's held quit is
+/// driven on its real path. False, and nothing asked, while no backend wants AppKit windows
+/// (an offscreen run, `MAKEPAD_HIDE_WINDOWS` on the default backend): AppKit's app is not set up
+/// there, and `terminate:` without its delegate ends the process on the spot.
+/// Cost: one main-thread block.
+pub fn ask_terminate() -> bool {
+    if !lock(&Shared::global().run).wanted {
+        return false;
+    }
+    run_on_main(|| unsafe {
+        let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+        let () = msg_send![ns_app, terminate: nil];
+    });
+    true
 }
 
 fn stopping() -> bool {
@@ -364,7 +479,7 @@ unsafe fn init() {
     // a minimal app menu (About, Quit with Cmd+Q) named after the bundle; an app's own menu
     // (`MenuSet`) replaces it
     install_app_menu();
-    begin_test_instance_activity();
+    begin_unseen_activity(policy == NSApplicationActivationPolicy::NSApplicationActivationPolicyAccessory);
     // the system appearance, now and whenever it changes
     read_appearance();
     let center: ObjcId = msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
@@ -379,23 +494,73 @@ unsafe fn init() {
     Shared::global().publish_ready(scale as f32);
 }
 
-/// Holds an `ACTIVITY_USER_INITIATED` token so a no-focus (agent, test) instance is not
-/// App-Napped during a long rest.
-unsafe fn begin_test_instance_activity() {
-    if focus_allowed() || app().nap.get() != nil {
+/// Holds an activity token so an app that works unseen is not App-Napped (its timers coalesced,
+/// its threads and I/O throttled): a no-focus (agent, test) instance during a long rest, which
+/// also keeps the Mac from idle sleep, and a menu-bar app (`accessory`: devhub's master, the AI
+/// Hub), whose work goes on with no window shown and which lets the Mac sleep as before.
+unsafe fn begin_unseen_activity(accessory: bool) {
+    let kind = if !focus_allowed() {
+        UNSEEN_NO_FOCUS
+    } else if accessory {
+        UNSEEN_MENU_BAR
+    } else {
+        return;
+    };
+    UNSEEN_KIND.store(kind, Ordering::Release);
+    start_unseen_activity();
+}
+
+/// The activity [`begin_unseen_activity`] holds (an `NSActivity` token, retained; 0: none), and
+/// which kind it is (0: none asked): held outside the main thread's state, so it ends from the
+/// thread that execs the process ([`end_unseen_activity`]).
+static UNSEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UNSEEN_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const UNSEEN_NO_FOCUS: u8 = 1;
+const UNSEEN_MENU_BAR: u8 = 2;
+
+unsafe fn start_unseen_activity() {
+    let (options, reason) = match UNSEEN_KIND.load(Ordering::Acquire) {
+        UNSEEN_NO_FOCUS => (ACTIVITY_USER_INITIATED, "makepad no-focus instance"),
+        UNSEEN_MENU_BAR => (ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP, "makepad menu-bar app at work"),
+        _ => return,
+    };
+    if UNSEEN.load(Ordering::Acquire) != 0 {
         return;
     }
     let info: ObjcId = msg_send![class!(NSProcessInfo), processInfo];
-    let reason = str_to_nsstring("makepad no-focus instance");
-    let options = ACTIVITY_USER_INITIATED | ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED;
-    let token: ObjcId = msg_send![info, beginActivityWithOptions: options reason: reason];
+    let token: ObjcId = msg_send![info, beginActivityWithOptions: options reason: str_to_nsstring(reason)];
     let () = msg_send![token, retain];
-    app().nap.set(token);
+    if UNSEEN.compare_exchange(0, token as usize, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        let () = msg_send![info, endActivity: token];
+        let () = msg_send![token, release];
+    }
 }
 
-/// Foundation `NSActivityIdleSystemSleepDisabled` (`1ULL << 20`) and `NSActivityUserInitiated`.
+/// Ends the activity [`begin_unseen_activity`] holds, from any thread: before the process execs
+/// itself in place. The power assertion behind it is the pid's, which an exec keeps, so powerd
+/// never sees it end, and the next image begins its own: each self-update of devhub's master left
+/// one more (28 in a day, 11-13).
+pub fn end_unseen_activity() {
+    let token = UNSEEN.swap(0, Ordering::AcqRel) as ObjcId;
+    if token != nil {
+        unsafe {
+            let info: ObjcId = msg_send![class!(NSProcessInfo), processInfo];
+            let () = msg_send![info, endActivity: token];
+            let () = msg_send![token, release];
+        }
+    }
+}
+
+/// Begins the activity again after [`end_unseen_activity`] when the exec did not happen.
+pub fn resume_unseen_activity() {
+    unsafe { start_unseen_activity() }
+}
+
+/// Foundation `NSActivityIdleSystemSleepDisabled` (`1ULL << 20`), and
+/// `NSActivityUserInitiatedAllowingIdleSystemSleep` with and without it (`NSActivityUserInitiated`).
 const ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED: u64 = 1 << 20;
-const ACTIVITY_USER_INITIATED: u64 = 0x00FFFFFF | ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED;
+const ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 = 0x00FFFFFF;
+const ACTIVITY_USER_INITIATED: u64 = ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP | ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED;
 
 extern "C" {
     /// libobjc: the hook called with an exception object before it is thrown. The only place that
@@ -450,7 +615,7 @@ pub fn windows_gone_before_exit() {
             }
         }
         let () = msg_send![class!(CATransaction), flush];
-        if std::env::var_os("MAKEPAD_EXIT_TRACE").is_some() {
+        if relax_api::env::var_os("MAKEPAD_EXIT_TRACE").is_some() {
             let since = EXIT_REQUESTED.lock().ok().and_then(|t| *t).map(|t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3);
             eprintln!("makepad-exit: windows gone ({} ordered out, {} already closed) {} ms after the close/quit request", ordered_out, count - ordered_out, since.map_or("?".to_string(), |ms| format!("{:.1}", ms)));
         }
@@ -510,10 +675,11 @@ unsafe fn process_ns_event(event: ObjcId) {
     match kind {
         NSEventType::NSKeyUp => {
             let native_key: u16 = msg_send![event, keyCode];
+            let held = a.held_keys.borrow_mut().remove(&native_key);
             if !a.ime.borrow_mut().key_up(native_key) {
                 return;
             }
-            if let (Some(key), Some(win)) = (keys::get_event_keycode(event), key_window(event)) {
+            if let (Some(key), Some(win)) = (held.or_else(|| keys::get_event_keycode(event)), key_window(event)) {
                 win.key(key.to_index(), false, keys::event_mods(event), false);
             }
         }
@@ -526,6 +692,7 @@ unsafe fn process_ns_event(event: ObjcId) {
                 return;
             }
             let (Some(key), Some(win)) = (keys::get_event_keycode(event), key_window(event)) else { return };
+            a.held_keys.borrow_mut().insert(native_key, key);
             let mods = keys::event_mods(event);
             if (mods & (input::MOD_LOGO | input::MOD_CONTROL)) != 0 && key == makepad_key_code::KeyCode::KeyV {
                 // the paste chord: the pasteboard's text arrives as an event, ahead of the key
@@ -555,37 +722,8 @@ unsafe fn process_ns_event(event: ObjcId) {
             let Some(win) = window_of_ns_event(event) else { return };
             let point: NSPoint = msg_send![event, locationInWindow];
             win.set_pointer(win.view_point(point));
-            let dx: f64 = msg_send![event, scrollingDeltaX];
-            let dy: f64 = msg_send![event, scrollingDeltaY];
-            let precise: BOOL = msg_send![event, hasPreciseScrollingDeltas];
-            // NSEventPhase bits: Began 1<<0, Stationary 1<<1, Changed 1<<2, Ended 1<<3,
-            // Cancelled 1<<4, MayBegin 1<<5. `phase` covers the finger-driven part of a trackpad
-            // gesture, `momentumPhase` the stream after lift-off; wheel mice report 0 for both.
-            let phase_bits: u64 = msg_send![event, phase];
-            let momentum_bits: u64 = msg_send![event, momentumPhase];
-            let phase = if momentum_bits & ((1 << 3) | (1 << 4)) != 0 {
-                input::scroll::MOMENTUM_ENDED
-            } else if momentum_bits != 0 {
-                input::scroll::MOMENTUM
-            } else if phase_bits & ((1 << 0) | (1 << 5)) != 0 {
-                input::scroll::BEGAN
-            } else if phase_bits & ((1 << 1) | (1 << 2)) != 0 {
-                input::scroll::CHANGED
-            } else if phase_bits & (1 << 3) != 0 {
-                input::scroll::ENDED
-            } else if phase_bits & (1 << 4) != 0 {
-                // cancelled: the system took over the gesture; abort without momentum, which
-                // widgets treat as a reset when it arrives as `Began`
-                input::scroll::BEGAN
-            } else {
-                input::scroll::NONE
-            };
-            let mods = keys::event_mods(event);
-            if precise == YES {
-                win.scroll([-dx, -dy], mods, true, phase);
-            } else {
-                win.scroll([-dx * 32., -dy * 32.], mods, false, phase);
-            }
+            let (delta, precise, phase) = keys::event_scroll(event);
+            win.scroll(delta, keys::event_mods(event), precise, phase);
         }
         NSEventType::NSEventTypeMagnify => {
             let Some(win) = window_of_ns_event(event) else { return };
@@ -669,7 +807,7 @@ impl App {
     }
 
     /// `applicationShouldTerminate:`: each session with a window or a tray is asked to quit; true when
-    /// there is anyone to ask (the termination is cancelled, the app's `Quit` ends it).
+    /// there is anyone to ask (the termination is held until the app quits or cancels it).
     pub fn ask_sessions_to_quit(&self) -> bool {
         let mut sids: Vec<u32> = self.windows.borrow().iter().filter(|w| !w.retired.get()).map(|w| w.sid.get()).collect();
         // a tray app without a window is asked too
@@ -701,26 +839,18 @@ impl App {
     /// The first pointer motion of a window brings the app to the front, as a launch from a
     /// terminal or by an agent otherwise stays behind: activation goes through the Dock, which
     /// macOS lets take the focus from another app. A no-focus process never does.
+    /// A restarted run whose old window was not key: no pointer motion takes the focus.
+    pub fn focus_hack_done(&self) {
+        self.focus_hack_ran.set(true);
+    }
+
     pub fn startup_focus_hack(&self) {
-        if self.focus_hack_ran.replace(true) || !focus_allowed() {
+        // a launch the person asked to see is raised without the focus: their click takes it,
+        // not a pointer passing over the raised window (keys typed elsewhere then went to it)
+        if self.focus_hack_ran.replace(true) || !focus_allowed() || shown_for_person() {
             return;
         }
-        unsafe {
-            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
-            let active: bool = msg_send![ns_app, isActive];
-            if active {
-                return;
-            }
-            let dock_array: ObjcId = msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: str_to_nsstring("com.apple.dock")];
-            let dock_count: u64 = msg_send![dock_array, count];
-            if dock_count == 0 {
-                return;
-            }
-            let dock: ObjcId = msg_send![dock_array, objectAtIndex: 0];
-            let _: BOOL = msg_send![dock, activateWithOptions: NSApplicationActivationOptions::NSApplicationActivateIgnoringOtherApps];
-            let me: ObjcId = msg_send![class!(NSRunningApplication), currentApplication];
-            let () = msg_send![me, activateWithOptions: NSApplicationActivationOptions::NSApplicationActivateIgnoringOtherApps];
-        }
+        activate_through_dock();
     }
 
     pub fn marked_text_attributes(&self) -> ObjcId {
@@ -1084,7 +1214,7 @@ fn apply(op: Op) {
             }
             super::tray::session_closed(sid);
         }
-        Op::Cmd(sid, cmd, _) => command(sid, cmd),
+        Op::Cmd(sid, cmd) => command(sid, cmd),
     }
 }
 
@@ -1100,6 +1230,12 @@ fn command(sid: u32, cmd: OsCmd) {
         }
         OsCmd::WindowClose { id } => {
             if let Some(win) = window_of(id) {
+                // (session 0 is the host: `makepad run` closes the window it lent the app when its
+                // run ends, and says why)
+                if !win.popup && !win.dropdown && !win.notice {
+                    eprintln!("makepad-hal: window {} closes: session {sid}{} closed it", id.index, if sid == 0 { " (the host)" } else { "" });
+                }
+                win.close_sent.set(true);
                 unsafe {
                     let () = msg_send![win.window, close];
                 }
@@ -1169,6 +1305,17 @@ fn command(sid: u32, cmd: OsCmd) {
             let policy = if on { NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular } else { NSApplicationActivationPolicy::NSApplicationActivationPolicyAccessory };
             let () = msg_send![ns_app, setActivationPolicy: policy as i64];
         },
+        OsCmd::AppBadge { label } => unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let tile: ObjcId = msg_send![ns_app, dockTile];
+            let () = msg_send![tile, setBadgeLabel: label.as_deref().map_or(nil, str_to_nsstring)];
+            let () = msg_send![tile, display];
+        },
+        OsCmd::RequestAttention => unsafe {
+            const NS_INFORMATIONAL_REQUEST: i64 = 10;
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let _: i64 = msg_send![ns_app, requestUserAttention: NS_INFORMATIONAL_REQUEST];
+        },
         // `setAppearance:` lays each window's titlebar out again before it returns
         OsCmd::NativeAppearance { value } => unsafe {
             let appearance: ObjcId = match value {
@@ -1184,15 +1331,24 @@ fn command(sid: u32, cmd: OsCmd) {
             if !focus_allowed() {
                 return;
             }
-            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
-            let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
+            a.focus_hack_done();
+            if shown_for_person() {
+                activate_through_dock();
+            } else {
+                let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+                let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
+            }
+            // its windows on screen, a minimised one back; a hidden one stays hidden (a tray app's
+            // closed window, its dismissed dropdown)
             let windows: Vec<&'static Win> = a.windows.borrow().iter().copied().filter(|w| !w.retired.get()).collect();
             for win in windows {
                 let miniaturized: BOOL = msg_send![win.window, isMiniaturized];
+                let visible: BOOL = msg_send![win.window, isVisible];
                 if miniaturized != NO {
                     let () = msg_send![win.window, deminiaturize: nil];
+                } else if visible != NO {
+                    let () = msg_send![win.window, orderFrontRegardless];
                 }
-                let () = msg_send![win.window, orderFrontRegardless];
             }
         },
         OsCmd::ImeShow { id, area, .. } => {
@@ -1214,11 +1370,22 @@ fn command(sid: u32, cmd: OsCmd) {
                 q.clipboard(req, true, &content);
             });
         }
-        OsCmd::ClipSet { text } => unsafe {
+        OsCmd::ClipSet { data } => unsafe {
             let pasteboard = a.pasteboard.get();
-            let array: ObjcId = msg_send![class!(NSArray), arrayWithObject: NSStringPboardType];
+            let mut types = vec![NSStringPboardType];
+            let html = str_to_nsstring("public.html");
+            let markdown = str_to_nsstring("net.daringfireball.markdown");
+            if !data.html.is_empty() { types.push(html); }
+            if !data.markdown.is_empty() { types.push(markdown); }
+            let array: ObjcId = msg_send![class!(NSArray), arrayWithObjects: types.as_ptr() count: types.len()];
             let () = msg_send![pasteboard, declareTypes: array owner: nil];
-            let () = msg_send![pasteboard, setString: str_to_nsstring(&text) forType: NSStringPboardType];
+            let () = msg_send![pasteboard, setString: str_to_nsstring(&data.text) forType: NSStringPboardType];
+            if !data.html.is_empty() {
+                let () = msg_send![pasteboard, setString: str_to_nsstring(&data.html) forType: html];
+            }
+            if !data.markdown.is_empty() {
+                let () = msg_send![pasteboard, setString: str_to_nsstring(&data.markdown) forType: markdown];
+            }
         },
         OsCmd::DragStart { id, items, image } => {
             if let Some(win) = window_of(id) {
@@ -1235,19 +1402,27 @@ fn command(sid: u32, cmd: OsCmd) {
             update_menu(&items);
         }
         OsCmd::TraySet { tray, w, h, flags, alpha, tooltip, items } => super::tray::set(sid, tray, w, h, flags, &alpha, &tooltip, &items),
+        OsCmd::WindowAtCorner { id, corner, w, h, margin } => {
+            if let Some(win) = window_of(id) {
+                win.show_at_corner(corner, w, h, margin);
+            }
+        }
         OsCmd::WindowAtTray { id, tray, w, h } => {
             if let Some(win) = window_of(id) {
                 super::tray::window_at(sid, win, tray, w, h);
             }
         }
         OsCmd::TrayRemove { tray } => super::tray::remove(sid, tray),
+        OsCmd::NotifyPost { id, title, body } => super::notify::post(sid, id, &title, &body),
+        OsCmd::NotifyRemove { id } => super::notify::remove(sid, id),
         // (no headset here)
         OsCmd::XrFrameEyes { .. } | OsCmd::XrPoseLead { .. } | OsCmd::XrRefreshRate { .. } | OsCmd::XrHaptic { .. } => {}
         OsCmd::FileDialog { req, kind, title, location, filename, filters } => file_dialog(sid, req, kind, &title, &location, &filename, &filters),
-        OsCmd::DragReply { id, to, answer } => {
+        OsCmd::PrintPdf { req, title, pdf } => print_pdf(sid, req, &title, &pdf),
+        OsCmd::DragReply { id, to, answer, fullscreen } => {
             if let Some(win) = window_of(id) {
                 match to {
-                    input::reply::QUERY => win.caption_answer(answer),
+                    input::reply::QUERY => win.caption_answer(answer, fullscreen),
                     _ => win.drag_answer.set(answer),
                 }
             }
@@ -1583,6 +1758,106 @@ pub fn dock_menu() -> ObjcId {
 
 const NS_MODAL_RESPONSE_OK: i64 = 1;
 
+// PDFKit's PDFPrintScalingMode (NSInteger): None = 0, ToFit = 1, DownToFit = 2.
+const PDF_PRINT_PAGE_SCALE_DOWN_TO_FIT: isize = 2;
+
+/// Owned until AppKit calls the sheet's completion delegate. All references are created and
+/// released on the main thread; neither the submitted byte buffer nor an autorelease pool
+/// needs to outlive the command that starts the sheet.
+struct PendingPrint {
+    sid: u32,
+    req: u32,
+    data: ObjcId,
+    document: ObjcId,
+    operation: ObjcId,
+    delegate: ObjcId,
+}
+
+impl Drop for PendingPrint {
+    fn drop(&mut self) {
+        unsafe {
+            let () = msg_send![self.operation, release];
+            let () = msg_send![self.document, release];
+            let () = msg_send![self.data, release];
+            let () = msg_send![self.delegate, release];
+        }
+    }
+}
+
+/// Called once by the print delegate with the context allocated by `print_pdf`.
+///
+/// # Safety
+/// `context` must be the live `PendingPrint` handed to AppKit, consumed once on the main thread.
+pub(super) unsafe fn print_operation_did_run(success: BOOL, context: *mut c_void) {
+    let pending = Box::from_raw(context as *mut PendingPrint);
+    let status = if success != NO { print_status::PRINTED } else { print_status::CANCELLED };
+    Shared::global().push(pending.sid, |q| q.print_result(pending.req, status, &[]));
+    // Dropping the context releases the operation, PDF, data and delegate even if posting panics.
+}
+
+/// Starts a document-modal print sheet and returns; completion is an event, never a wait on
+/// the UI thread or an application-modal print loop.
+fn print_pdf(sid: u32, req: u32, title: &str, pdf: &[u8]) {
+    let failed = |message: &str| Shared::global().push(sid, |q| q.print_result(req, print_status::FAILED, message.as_bytes()));
+    let mut pending = Box::new(PendingPrint { sid, req, data: nil, document: nil, operation: nil, delegate: nil });
+    unsafe {
+        let data: ObjcId = msg_send![class!(NSData), alloc];
+        pending.data = msg_send![data, initWithBytes: pdf.as_ptr() as *const c_void length: pdf.len()];
+        if pending.data == nil {
+            failed("could not create PDF data");
+            return;
+        }
+        let document: ObjcId = msg_send![class!(PDFDocument), alloc];
+        pending.document = msg_send![document, initWithData: pending.data];
+        if pending.document == nil {
+            failed("not a PDF");
+            return;
+        }
+
+        let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+        let mut window: ObjcId = msg_send![ns_app, keyWindow];
+        if window == nil {
+            window = msg_send![ns_app, mainWindow];
+        }
+        if window == nil {
+            let windows: ObjcId = msg_send![ns_app, windows];
+            window = msg_send![windows, firstObject];
+        }
+        if window == nil {
+            failed("no window");
+            return;
+        }
+
+        let print_info: ObjcId = msg_send![class!(NSPrintInfo), sharedPrintInfo];
+        let operation: ObjcId = msg_send![pending.document,
+            printOperationForPrintInfo: print_info
+            scalingMode: PDF_PRINT_PAGE_SCALE_DOWN_TO_FIT
+            autoRotate: YES
+        ];
+        if operation == nil {
+            failed("could not create print operation");
+            return;
+        }
+        pending.operation = msg_send![operation, retain];
+        let () = msg_send![operation, setJobTitle: str_to_nsstring(title)];
+        let () = msg_send![operation, setShowsPrintPanel: YES];
+        let () = msg_send![operation, setShowsProgressPanel: YES];
+        pending.delegate = msg_send![app().classes().print_delegate, new];
+        if pending.delegate == nil {
+            failed("could not create print delegate");
+            return;
+        }
+        let delegate = pending.delegate;
+        let context = Box::into_raw(pending) as *mut c_void;
+        let () = msg_send![operation,
+            runOperationModalForWindow: window
+            delegate: delegate
+            didRunSelector: sel!(printOperationDidRun:success:contextInfo:)
+            contextInfo: context
+        ];
+    }
+}
+
 /// Every extension the dialog's filters name, flattened. A filter of `*` means "no restriction at
 /// all" and wins over every other filter. `filters` are (description, "ext,ext") pairs.
 fn filter_extensions(filters: &[String]) -> Vec<String> {
@@ -1720,4 +1995,34 @@ fn file_dialog(sid: u32, req: u32, kind: u32, title: &str, location: &str, filen
         bytes.extend_from_slice(p.as_bytes());
     }
     Shared::global().push(sid, |q| q.dialog_result(req, paths.len() as u32, &bytes));
+}
+
+/// A launch a person asked to see (`devhub show` sets `MAKEPAD_SHOW=1`): launched by a background
+/// process, its activation must go through the Dock, or its windows open behind the person's.
+pub(super) fn shown_for_person() -> bool {
+    static SHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHOWN.get_or_init(|| std::env::var_os("MAKEPAD_SHOW").is_some_and(|v| v == "1"))
+}
+
+/// Brings this app to the front from wherever it was launched (a background process, a terminal,
+/// an agent): through the Dock, which macOS lets take the focus from another app, as a plain
+/// `activateIgnoringOtherApps` from a process the person did not start is refused. Nothing when
+/// it is the active app already.
+fn activate_through_dock() {
+    unsafe {
+        let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+        let active: bool = msg_send![ns_app, isActive];
+        if active {
+            return;
+        }
+        let dock_array: ObjcId = msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: str_to_nsstring("com.apple.dock")];
+        let dock_count: u64 = msg_send![dock_array, count];
+        if dock_count == 0 {
+            return;
+        }
+        let dock: ObjcId = msg_send![dock_array, objectAtIndex: 0];
+        let _: BOOL = msg_send![dock, activateWithOptions: NSApplicationActivationOptions::NSApplicationActivateIgnoringOtherApps];
+        let me: ObjcId = msg_send![class!(NSRunningApplication), currentApplication];
+        let () = msg_send![me, activateWithOptions: NSApplicationActivationOptions::NSApplicationActivateIgnoringOtherApps];
+    }
 }

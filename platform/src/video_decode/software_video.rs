@@ -2,6 +2,7 @@ use crate::{
     event::video_playback::VideoSource,
     makepad_live_id::LiveId,
     media_plugin::{media_plugin, MediaPlaybackSession, PlaybackPrepared},
+    playback_session::take_registered_media_playback_session,
     texture::TextureId,
     video::VideoDecodeError,
     video_decode::yuv::YuvPlaneData,
@@ -22,20 +23,29 @@ impl PlaybackSessionHandle {
         autoplay: bool,
         is_looping: bool,
     ) -> Self {
-        let (inner, failed) = match media_plugin() {
-            Some(plugin) => match plugin
-                .create_playback_session(video_id, texture_id, source, autoplay, is_looping)
-            {
-                Ok(player) => (Some(player), None),
-                Err(err) => (
+        let (inner, failed) = match &source {
+            VideoSource::PlaybackSession(id) => match take_registered_media_playback_session(*id) {
+                Some(session) => (Some(session as Box<dyn MediaPlaybackSession>), None),
+                None => (
                     None,
-                    Some(format!("playback session unavailable: {:?}", err)),
+                    Some("playback session unavailable: not registered, or already taken".into()),
                 ),
             },
-            None => (
-                None,
-                Some("playback session unavailable: no media plugin installed".to_string()),
-            ),
+            _ => match media_plugin() {
+                Some(plugin) => match plugin
+                    .create_playback_session(video_id, texture_id, source, autoplay, is_looping)
+                {
+                    Ok(player) => (Some(player), None),
+                    Err(err) => (
+                        None,
+                        Some(format!("playback session unavailable: {:?}", err)),
+                    ),
+                },
+                None => (
+                    None,
+                    Some("playback session unavailable: no media plugin installed".to_string()),
+                ),
+            },
         };
 
         Self {
@@ -59,6 +69,12 @@ impl PlaybackSessionHandle {
 
     pub fn take_yuv_frame(&mut self) -> Option<YuvPlaneData> {
         self.inner.as_mut().and_then(|p| p.take_yuv_frame())
+    }
+
+    pub fn recycle_yuv_frame(&mut self, planes: YuvPlaneData) {
+        if let Some(inner) = &mut self.inner {
+            inner.recycle_yuv_frame(planes);
+        }
     }
 
     #[cfg(target_os = "android")]

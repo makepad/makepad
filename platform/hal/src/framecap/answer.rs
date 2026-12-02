@@ -17,16 +17,16 @@ use std::time::Duration;
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("cap grab", "[session=<n>] [window=<index>] [timeout=3000] [file=<path.mkcap>]", "record the app's next complete frame (every pass, draw, shader, buffer and texture) and save it"),
-    ("cap frame", "[file=<x.mkcap>]", "the captured frame: passes, draws by owner, shaders, resources, what was not captured"),
-    ("cap draws", "[pass=P<k>] [owner=<text>] [sort=order|pixels] [n=40]", "the draw list with owners, shaders and pixels each draw changed"),
+    ("cap frame", "[file=<x.mkcap>]", "the newest capture (recorded on first use when there is none; cap grab records a new one): passes, draws by owner, shaders, resources, what was not captured"),
+    ("cap draws", "[pass=P<k>] [owner=<text>] [sort=order|pixels] [n=40]", "the newest capture's draw list with owners, shaders and pixels each draw changed (cap grab records a new frame)"),
     ("cap draw", "D<k>", "one draw: owner, shader and its source, state, bound textures and buffers, instances, pixels changed"),
-    ("cap code", "D<k>|S<k> [full=1]", "a draw's pipeline: its shader's source location and the backend code it runs"),
+    ("cap code", "D<k>|S<k>", "a draw's pipeline: its shader's source location and the backend code it runs"),
     ("cap rt", "D<k> [png=<path>] [max=1000] [mark=0] [wire=1]", "the render target right after a draw, as a PNG for viewing (wire=1: the draw's triangle edges over it)"),
     ("cap pixel", "<x>,<y> [pass=P<k>]", "pixel history: the draws that changed a pixel, with the value before and after each"),
     ("cap overdraw", "[png=<path>] [max=1000]", "per-pixel count of draws that changed it, as a heatmap PNG and numbers"),
     ("cap mesh", "D<k> [n=8]", "a draw's vertex and instance inputs, decoded"),
-    ("cap tex", "X<k> [png=<path>] [mip=0] [layer=0]", "a texture as the frame found it"),
-    ("cap time", "[n=15] [repeat=16]", "per-draw GPU time measured in replay (each draw repeated in place)"),
+    ("cap tex", "X<k> [png=<path>] [max=1000]", "a texture as the frame found it"),
+    ("cap time", "[n=15] [repeat=16]", "per-draw GPU time measured in replay (each draw repeated in place, against base runs beside it)"),
     ("cap save", "<path.mkcap>", "write the newest capture to a file"),
     ("cap list", "", "the captures this process keeps"),
     ("cap scanout", "[png=<path>] [timeout=3000]", "direct display only: the next image handed to the display plane, read back from the swapchain image, compared with the desktop frame it was copied from (1:1 or scaled, pixels that differ); writes both PNGs"),
@@ -49,6 +49,12 @@ struct Coverage {
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// (`framecap::end_run`) The replay of a frame of the ended run, with its GPU objects.
+pub(super) fn end_run() {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(live);
+}
 
 fn source(req: &Req) -> Result<Arc<Capture>, String> {
     if let Some(path) = req.get("file") {
@@ -85,14 +91,14 @@ fn grab(req: &Req) -> Result<(Arc<Capture>, Option<String>), String> {
         }
         hal.wake();
     };
-    crate::a11y::remote_activity();
+    let timeout = Duration::from_millis(req.num("timeout", 3000));
+    let _hold = crate::a11y::SnapshotHold::new(hal, makepad_a11y::consumer::REMOTE, timeout);
     redraw(false);
     if let Some(sid) = session {
-        hal.await_frames(sid, 1, Duration::from_millis(req.num("timeout", 3000)));
+        hal.await_frames(sid, 1, timeout);
     }
     let seq = arm(session, window);
     redraw(true);
-    let timeout = Duration::from_millis(req.num("timeout", 3000));
     let Some(c) = wait(seq, timeout) else {
         disarm(seq);
         return Err(format!("no window frame of session {} within {} ms (is a window open and drawing?); try: cap grab session=<n> timeout=10000", session.map_or("any".into(), |s| s.to_string()), timeout.as_millis()));
@@ -203,6 +209,17 @@ fn kb(b: u64) -> String {
 fn ms(ns: u64) -> String {
     let m = ns as f64 / 1e6;
     if m < 0.1 { format!("{} µs", sig(ns as f64 / 1e3)) } else { format!("{} ms", sig(m)) }
+}
+
+fn capture_age(at_unix_ms: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let age = now.saturating_sub(Duration::from_millis(at_unix_ms));
+    match age.as_secs() {
+        0 => format!("{:.1} s", age.as_secs_f64()),
+        s @ 1..=59 => format!("{s} s"),
+        s @ 60..=3599 => format!("{} min", s / 60),
+        s => format!("{} h", s / 3600),
+    }
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -479,12 +496,22 @@ fn scanout(_: &Req) -> Result<String, String> {
 // ------------------------------------------------------------------ the commands
 
 /// `cap ...`; true when this was a capture command.
+#[relax_api::relax_api(loader = "the loader serves the frame-capture inspect commands: JIT code has no use for it")]
 pub fn dispatch(req: &Req, out: &mut Out) -> bool {
     if req.cmd != "cap" {
         return false;
     }
     let sub = req.pos.first().map(String::as_str).unwrap_or("frame");
+    // `cap start` / `cap stop` / `cap pause` / `cap resume` record the window to a video: the
+    // platform's commands, answered after this (the GPU capture would refuse them as unknown)
+    if matches!(sub, "start" | "stop" | "pause" | "resume") {
+        return false;
+    }
     let what = format!("cap {sub}");
+    if let Some(params) = makepad_remote::params::inspect(&what) {
+        if let Err(e) = req.validate_params(params) { out.err(&e); return true; }
+    }
+    let mut newest = None;
     let r = match sub {
         "grab" => grab(req).map(|(c, path)| {
             let mut t = frame_text(&c);
@@ -500,17 +527,20 @@ pub fn dispatch(req: &Req, out: &mut Out) -> bool {
             (None, _) => Err("no capture yet; try: cap grab".into()),
             (_, None) => Err("cap save <path.mkcap>".into()),
         },
-        "frame" | "draws" | "draw" | "code" | "rt" | "pixel" | "overdraw" | "mesh" | "tex" | "time" => source(req).and_then(|c| match sub {
-            "frame" => Ok(frame_text(&c)),
-            "draws" => draws_text(&c, req),
-            "draw" => draw_text(&c, req),
-            "code" => code_text(&c, req),
-            "mesh" => mesh_text(&c, req),
-            "rt" => rt_text(&c, req),
-            "pixel" => pixel_text(&c, req),
-            "overdraw" => overdraw_text(&c, req),
-            "tex" => tex_text(&c, req),
-            _ => time_text(&c, req),
+        "frame" | "draws" | "draw" | "code" | "rt" | "pixel" | "overdraw" | "mesh" | "tex" | "time" => source(req).and_then(|c| {
+            newest = req.get("file").is_none().then_some((c.frame, c.at_unix_ms));
+            match sub {
+                "frame" => Ok(frame_text(&c)),
+                "draws" => draws_text(&c, req),
+                "draw" => draw_text(&c, req),
+                "code" => code_text(&c, req),
+                "mesh" => mesh_text(&c, req),
+                "rt" => rt_text(&c, req),
+                "pixel" => pixel_text(&c, req),
+                "overdraw" => overdraw_text(&c, req),
+                "tex" => tex_text(&c, req),
+                _ => time_text(&c, req),
+            }
         }),
         _ => Err(format!("no cap command `{sub}`; try: cap grab | frame | draws | draw D<k> | code D<k> | rt D<k> | pixel x,y | overdraw | mesh D<k> | tex X<k> | time | save | list")),
     };
@@ -521,16 +551,14 @@ pub fn dispatch(req: &Req, out: &mut Out) -> bool {
         _ => "replay",
     };
     out.measured(&what, src, &[]);
+    if let Some((frame, at)) = newest {
+        let age = capture_age(at);
+        out.line(&format!("F{frame} was recorded {age} ago and is the newest capture; cap grab records the current frame."));
+    }
     match r {
         Ok(text) => {
-            if req.get("full") == Some("1") {
-                out.limit = usize::MAX;
-            }
             for l in text.lines() {
                 out.line(l);
-            }
-            if out.truncated {
-                out.always("(cut at the size limit; ask with full=1)");
             }
         }
         Err(e) => out.err(&e),
@@ -674,14 +702,28 @@ fn draw_text(c: &Arc<Capture>, req: &Req) -> Result<String, String> {
     }
     t.push_str(&format!("| draw list | {}list {}, item {} |\n", match c.s(d.list_name) { "" => String::new(), n => format!("{n}, ") }, d.list, d.item));
     t.push_str(&format!("| pass | P{} {} |\n", d.pass, pass_name(c, d.pass as usize)));
-    let inst = if d.inst_kind == Inst::INLINE { format!("{} inline ({})", instances(d), kb(d.inst_data.len() as u64)) } else { format!("{} from buffer B{}", instances(d), c.buffers.iter().position(|b| b.id == d.inst_id).map_or("?".into(), |b| b.to_string())) };
+    let inst = if d.inst_id.is_none() {
+        format!("{} without instance data", instances(d))
+    } else {
+        let buffer = c.buffer_index(d.inst_id, d.pass).map_or("?".into(), |i| i.to_string());
+        format!("{} from buffer B{buffer}, first row {}", instances(d), d.inst_off)
+    };
     t.push_str(&format!("| instances | {inst}{} |\n", if d.inst_ranges.is_empty() { String::new() } else { format!(" in {} ranges", d.inst_ranges.len()) }));
     t.push_str(&format!("| indices | {} from {} |\n", d.index[1], d.index[0]));
     let mut flags = Vec::new();
-    for (bit, name) in [(Draw::BLEND, "blend"), (Draw::DEPTH_WRITE, "depth-write"), (Draw::CULL, "cull back faces (front = counter-clockwise in clip space)"), (Draw::INDEX_U32, "u32 indices")] {
+    for (bit, name) in [(Draw::BLEND, "blend"), (Draw::DEPTH_WRITE, "depth-write"), (Draw::DEPTH_GREATER, "depth-greater")] {
         if d.flags & bit != 0 {
             flags.push(name);
         }
+    }
+    match Draw::cull_mode(d.flags) {
+        Some(CullMode::None) => {}
+        Some(CullMode::Back) => flags.push("cull back faces (front = counter-clockwise in clip space)"),
+        Some(CullMode::Front) => flags.push("cull front faces (front = counter-clockwise in clip space)"),
+        None => flags.push("invalid cull mode (both front and back bits set)"),
+    }
+    if d.flags & Draw::INDEX_U32 != 0 {
+        flags.push("u32 indices");
     }
     t.push_str(&format!("| state | {} zbias {} |\n", if flags.is_empty() { "-".into() } else { flags.join(", ") }, sig(d.zbias as f64)));
     if d.scissor.iter().all(|v| v.is_finite()) {
@@ -742,17 +784,12 @@ fn code_text(c: &Arc<Capture>, req: &Req) -> Result<String, String> {
     );
     if p.dialect == dialect::MSL || p.dialect == dialect::GLSL || p.dialect == dialect::HLSL {
         let code = String::from_utf8_lossy(blob.code);
-        let lines: Vec<&str> = code.lines().collect();
-        let n = if req.get("full") == Some("1") { lines.len() } else { lines.len().min(80) };
         t.push_str("```\n");
-        for l in &lines[..n] {
+        for l in code.lines() {
             t.push_str(l);
             t.push('\n');
         }
         t.push_str("```\n");
-        if lines.len() > n {
-            t.push_str(&format!("+{} more lines (full=1)\n", lines.len() - n));
-        }
     } else {
         t.push_str("(binary code; the shader's source location above is where to read it)\n");
     }
@@ -766,23 +803,30 @@ fn mesh_text(c: &Arc<Capture>, req: &Req) -> Result<String, String> {
     let (si, name, _) = shader_of(c, d);
     let p = c.pipelines.get(si).ok_or("the draw's pipeline is not in the capture")?;
     let blob = crate::buffers::PipelineBlob::parse(&p.blob).ok_or("the pipeline blob is malformed")?;
-    let stride = p.desc.instance_stride.max(1) as usize;
+    let stride = p.desc.instance_stride as usize;
     let floats = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect() };
-    let inst: Vec<f32> = if d.inst_kind == Inst::INLINE {
-        floats(&d.inst_data)
+    let count = instances(d);
+    let mut t = format!("D{k} S{si} {name}: {count} instances, {} indices; vertex layout {:?}\n\n", d.index[1], blob.vertex_layout);
+    if d.inst_id.is_none() {
+        t.push_str("no instance data\n");
     } else {
-        c.buffer(d.inst_id).and_then(|b| b.contents.as_ref()).map(|b| floats(&b[(d.inst_off as usize).min(b.len())..])).unwrap_or_default()
-    };
-    let count = instances(d) as usize;
-    let mut t = format!("D{k} S{si} {name}: {count} instances of {stride} floats, {} indices; vertex layout {:?}\n\n", d.index[1], blob.vertex_layout);
-    t.push_str("instance inputs (floats in declaration order of the shader's instance fields):\n\n| inst | values |\n|---|---|\n");
-    let firsts: Vec<usize> = if d.inst_ranges.is_empty() { (0..count).collect() } else { d.inst_ranges.iter().flat_map(|r| r[0] as usize..(r[0] + r[1]) as usize).collect() };
-    for &i in firsts.iter().take(n) {
-        let row = inst.get(i * stride..(i + 1) * stride).map_or("(past the data)".to_string(), |v| v.iter().map(|f| sig(*f as f64)).collect::<Vec<_>>().join(" "));
-        t.push_str(&format!("| {i} | {row} |\n"));
-    }
-    if firsts.len() > n {
-        t.push_str(&format!("+{} more instances (n=<count>)\n", firsts.len() - n));
+        let data = c.buffer_index(d.inst_id, d.pass).and_then(|i| c.buffers[i].contents.as_deref());
+        t.push_str(&format!("instance inputs ({stride} floats per buffer row):\n\n| buffer row | values |\n|---|---|\n"));
+        let whole = [0, d.inst_count];
+        let ranges: &[[u32; 2]] = if d.inst_ranges.is_empty() { std::slice::from_ref(&whole) } else { &d.inst_ranges };
+        for i in ranges.iter().flat_map(|&[start, len]| (0..len).map(move |i| u64::from(start) + u64::from(i))).take(n) {
+            let row = u64::from(d.inst_off) + i;
+            let size = stride.checked_mul(4);
+            let bytes = size.and_then(|size| {
+                let at = usize::try_from(row).ok()?.checked_mul(size)?;
+                data?.get(at..at.checked_add(size)?)
+            });
+            let values = bytes.map_or("(past the data)".into(), |b| floats(b).iter().map(|f| sig(*f as f64)).collect::<Vec<_>>().join(" "));
+            t.push_str(&format!("| {row} | {values} |\n"));
+        }
+        if count > n as u64 {
+            t.push_str(&format!("+{} more instances (n=<count>)\n", count - n as u64));
+        }
     }
     if let Some(vb) = c.buffer(d.vb).and_then(|b| b.contents.as_ref()) {
         let vstride = blob.vertex_layout.first().copied().unwrap_or(16).max(4) as usize / 4;
@@ -1007,40 +1051,57 @@ fn time_text(c: &Arc<Capture>, req: &Req) -> Result<String, String> {
     session_for(c, |s| {
         let cap = s.cap.clone();
         let all = Cut::all(&cap);
-        // the frame's own time, best of three
-        let mut base = u64::MAX;
+        // the frame's own time, best of three after a warm-up run; their spread is the replay's noise
+        s.replayer.run(&cap, all, Opts::default())?;
+        let (mut base, mut worst) = (u64::MAX, 0u64);
         for _ in 0..3 {
             s.replayer.run(&cap, all, Opts::default())?;
             base = base.min(s.replayer.last_gpu_ns);
+            worst = worst.max(s.replayer.last_gpu_ns);
         }
         if base == 0 {
             return Err("this backend reports no GPU time for replayed frames".into());
         }
-        let mut per: Vec<(usize, u64)> = Vec::new();
+        let noise = (worst - base).max(1_000);
+        // Each draw's repeats are compared with base runs taken right beside them, never with the
+        // first base: the GPU's clocks drift over the series (a later run is faster), which read
+        // as zero for every small draw.
+        let mut per: Vec<(usize, Option<u64>)> = Vec::new();
         for d in 0..cap.draws.len() {
-            let mut best = u64::MAX;
+            let (mut near, mut best) = (u64::MAX, u64::MAX);
             for _ in 0..2 {
+                s.replayer.run(&cap, all, Opts::default())?;
+                near = near.min(s.replayer.last_gpu_ns);
                 s.replayer.run(&cap, all, Opts { repeat: Some((d, repeat)), ..Default::default() })?;
                 best = best.min(s.replayer.last_gpu_ns);
             }
-            per.push((d, best.saturating_sub(base) / (repeat as u64 - 1)));
+            let added = best.saturating_sub(near);
+            // under the noise: too small for this many repeats to show
+            per.push((d, (added > noise).then(|| added / (repeat as u64 - 1))));
         }
-        let sum: u64 = per.iter().map(|x| x.1).sum::<u64>().max(1);
+        let floor = noise / (repeat as u64 - 1);
+        let sum: u64 = per.iter().filter_map(|x| x.1).sum::<u64>().max(1);
         per.sort_by(|a, b| b.1.cmp(&a.1));
+        let time = |ns: Option<u64>| ns.map_or_else(|| format!("< {}", ms(floor)), ms);
+        let share = |ns: Option<u64>| ns.map_or_else(|| "-".to_string(), |ns| sig(100.0 * ns as f64 / sum as f64));
         let mut t = format!(
-            "replayed frame: {} GPU; the costliest draw is D{} ({}) at {} alone, {}% of the draws' summed cost\n\n| draw | owner | shader | GPU alone | % of sum |\n|---|---|---|---|---|\n",
-            ms(base), per.first().map_or(0, |x| x.0), per.first().map_or(String::new(), |x| owner_of(&cap, &cap.draws[x.0])), per.first().map_or("0".into(), |x| ms(x.1)),
-            per.first().map_or("0".into(), |x| sig(100.0 * x.1 as f64 / sum as f64))
+            "replayed frame: {} GPU (noise {}); the costliest draw is D{} ({}) at {} alone, {}% of the draws' summed cost\n\n| draw | owner | shader | GPU alone | % of sum |\n|---|---|---|---|---|\n",
+            ms(base), ms(noise), per.first().map_or(0, |x| x.0), per.first().map_or(String::new(), |x| owner_of(&cap, &cap.draws[x.0])),
+            per.first().map_or("0".into(), |x| time(x.1)), per.first().map_or("0".into(), |x| share(x.1))
         );
         for (d, ns) in per.iter().take(n) {
             let (si, name, _) = shader_of(&cap, &cap.draws[*d]);
-            t.push_str(&format!("| D{d} | {} | S{si} {} | {} | {} |\n", short(&owner_of(&cap, &cap.draws[*d]), 40), short(&name, 28), ms(*ns), sig(100.0 * *ns as f64 / sum as f64)));
+            t.push_str(&format!("| D{d} | {} | S{si} {} | {} | {} |\n", short(&owner_of(&cap, &cap.draws[*d]), 40), short(&name, 28), time(*ns), share(*ns)));
         }
         if per.len() > n {
-            let rest: u64 = per[n..].iter().map(|x| x.1).sum();
-            t.push_str(&format!("+{} more draws, {} total\n", per.len() - n, ms(rest)));
+            let rest: u64 = per[n..].iter().filter_map(|x| x.1).sum();
+            let below = per[n..].iter().filter(|x| x.1.is_none()).count();
+            t.push_str(&format!("+{} more draws, {} total{}\n", per.len() - n, ms(rest), if below > 0 { format!(" ({below} of them under {} each)", ms(floor)) } else { String::new() }));
         }
-        t.push_str(&format!("\nmethod: each draw repeated {repeat}x in place in the replayed frame, (frame - base) / {}; best of 2. A draw alone costs more than its share of the frame (the GPU overlaps draws; the sum is {} against a {} frame): rank by it, do not add it up. Replay timing, not the live frame's (live: gpu prof).\nmore: cap draw D<k>", repeat - 1, ms(sum), ms(base)));
+        t.push_str(&format!(
+            "\nmethod: each draw repeated {repeat}x in place in the replayed frame, (frame - base) / {}, against base runs taken beside it; best of 2. A draw whose repeats add less than the replay's noise ({}, the spread of 3 base runs) reads `< {}` (raise repeat= to resolve it). A draw alone costs more than its share of the frame (the GPU overlaps draws; the sum is {} against a {} frame): rank by it, do not add it up. Replay timing, not the live frame's (live: gpu prof).\nmore: cap draw D<k>",
+            repeat - 1, ms(noise), ms(floor), ms(sum), ms(base)
+        ));
         Ok(t)
     })
 }

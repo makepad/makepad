@@ -33,13 +33,16 @@ const MAX_HEAD: usize = 16 * 1024;
 const HEAD_DEADLINE: Duration = Duration::from_secs(15);
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(10 * 60);
-const POLL: Duration = Duration::from_millis(5);
-/// The poll while bytes moved within [`BUSY`].
-const BUSY_POLL: Duration = Duration::from_millis(1);
-const BUSY: Duration = Duration::from_millis(250);
+/// How often a quiet side of a connection looks at the idle limit and at
+/// the other side having ended. Bytes never wait on it: each side wakes on
+/// its own input.
+const WAKE: Duration = Duration::from_millis(250);
 const MAX_FAILURES: usize = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const BAN: Duration = Duration::from_secs(15 * 60);
+/// At this many tracked addresses, a new failure first drops the expired ones
+/// (live failures and bans always stay).
+const MAX_TRACKED_FAILURES: usize = 4096;
 
 /// Who may reach which route of the service behind a front:
 /// `(peer, method, path)`; the path may carry a query. Admin routes check
@@ -97,8 +100,16 @@ impl Limits {
     }
 
     fn fail(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
+        self.fail_at(ip, Instant::now())
+    }
+
+    fn fail_at(&self, ip: IpAddr, now: Instant) -> bool {
         let mut f = self.failures.lock().unwrap();
+        if f.len() >= MAX_TRACKED_FAILURES {
+            f.retain(|_, (fails, ban)| {
+                ban.is_some_and(|until| until > now) || fails.iter().any(|t| now.duration_since(*t) < FAILURE_WINDOW)
+            });
+        }
         let (fails, ban) = f.entry(ip).or_default();
         fails.retain(|t| now.duration_since(*t) < FAILURE_WINDOW);
         fails.push(now);
@@ -168,8 +179,9 @@ impl FrontHandle {
         let Some(join) = self.join.take() else { return };
         self.stop.store(true, Ordering::SeqCst);
         // The acceptor blocks in accept (no polling while idle): one local
-        // connection wakes it to see the flag.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        // connection wakes it to see the flag (a LAN front's wildcard bind is
+        // dialled at its loopback).
+        let _ = TcpStream::connect_timeout(&crate::utils::dial_addr(self.addr), Duration::from_secs(1));
         let _ = join.join();
     }
 }
@@ -208,15 +220,15 @@ pub fn start_front(config: FrontConfig) -> io::Result<FrontHandle> {
                 let limits = limits.clone();
                 let _ = std::thread::Builder::new().name(format!("fleet-{}-conn", config.label)).spawn(move || {
                     let _slot = slot;
-                    match serve(&config, tcp, peer) {
-                        Ok(()) => {}
-                        Err(Refusal::Auth(why)) => {
-                            audit(config.label, &peer, &format!("auth refused: {why}"));
-                            if limits.fail(ip) {
-                                audit(config.label, &peer, &format!("banned for {} s", BAN.as_secs()));
-                            }
+                    let count = |why: &str| {
+                        audit(config.label, &peer, &format!("auth refused: {why}"));
+                        if limits.fail(ip) {
+                            audit(config.label, &peer, &format!("banned for {} s", BAN.as_secs()));
                         }
-                        Err(Refusal::Quiet) => {}
+                    };
+                    match serve(&config, tcp, peer, &count) {
+                        Ok(()) | Err(Refusal::Quiet) => {}
+                        Err(Refusal::Auth(why)) => count(&why),
                         Err(Refusal::Other(why)) => audit(config.label, &peer, &why),
                     }
                 });
@@ -232,7 +244,8 @@ pub fn normalize(ip: IpAddr) -> IpAddr {
 enum Refusal {
     /// Counts toward a ban.
     Auth(String),
-    /// Port probes and disconnects: nothing to say.
+    /// Nothing more to record: port probes, disconnects, or a refused
+    /// credential already counted before its answer.
     Quiet,
     Other(String),
 }
@@ -292,6 +305,11 @@ pub struct ParsedHead {
 
 pub fn parse_head(head: &[u8]) -> Option<ParsedHead> {
     let text = std::str::from_utf8(head).ok()?;
+    // A bare CR or LF would end a line for a laxer inner parser, letting a
+    // header past the filter below.
+    if text.split("\r\n").any(|line| line.contains(['\r', '\n'])) {
+        return None;
+    }
     let mut lines = text.split("\r\n").filter(|l| !l.is_empty());
     let request_line = lines.next()?;
     let mut parts = request_line.split(' ');
@@ -336,7 +354,10 @@ impl ParsedHead {
     }
 }
 
-fn serve(config: &FrontConfig, tcp: TcpStream, peer: SocketAddr) -> Result<(), Refusal> {
+/// `count`: records a refused credential toward a ban. A refusal the client
+/// hears is counted before it is answered, so its next try already meets
+/// the ban.
+fn serve(config: &FrontConfig, tcp: TcpStream, peer: SocketAddr, count: &dyn Fn(&str)) -> Result<(), Refusal> {
     // Responses go out as the inner server writes them (a websocket frame's
     // header and payload are separate writes): no Nagle wait between them.
     let _ = tcp.set_nodelay(true);
@@ -357,13 +378,23 @@ fn serve(config: &FrontConfig, tcp: TcpStream, peer: SocketAddr) -> Result<(), R
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = tcp.shutdown(Shutdown::Both);
+            // A close with the request still unread resets the connection,
+            // and on Windows the reset drops the answer from the client's
+            // buffer before it reads it. End the write side, read what the
+            // client sent until it closes (within the head deadline), then
+            // close.
+            let _ = tcp.shutdown(Shutdown::Write);
+            let deadline = Instant::now() + HEAD_DEADLINE;
+            let mut sink = [0u8; 1024];
+            while Instant::now() < deadline && matches!(tcp.read(&mut sink), Ok(n) if n > 0) {}
             return Err(Refusal::Other("plain HTTP refused".into()));
         }
         Ok(1) => {}
         _ => return Err(Refusal::Quiet),
     }
-    let mut tls = config.tls.accept(tcp).map_err(|e| Refusal::Auth(format!("tls: {e}")))?;
+    // One deadline for the whole handshake: a client trickling bytes cannot
+    // renew it (Android bounds each read only; see `tls.rs`).
+    let mut tls = config.tls.accept_until(tcp, Instant::now() + TLS_TIMEOUT).map_err(|e| Refusal::Auth(format!("tls: {e}")))?;
     let _ = tls.set_read_timeout(Some(Duration::from_millis(500)));
     let (head, rest) = read_head(&mut tls)?;
     let Some(parsed) = parse_head(&head) else {
@@ -371,18 +402,20 @@ fn serve(config: &FrontConfig, tcp: TcpStream, peer: SocketAddr) -> Result<(), R
         return Err(Refusal::Other("malformed request head".into()));
     };
     let Some(authorization) = parsed.authorization.as_deref() else {
+        count("no credential");
         respond(&mut tls, 401, "a fleet credential is required");
-        return Err(Refusal::Auth("no credential".into()));
+        return Err(Refusal::Quiet);
     };
     let cred = match config.verifier.check(authorization, peer.ip(), now_secs()) {
         Ok(c) => c,
         Err(e) => {
-            respond(&mut tls, 401, "credential refused");
             // Who it claims to be (the id and role are not secret; the proof
             // is never logged), so a refusal names its client.
             let claimed = authorization.trim().strip_prefix("MKID ").map(|v| v.split('.').skip(1).take(2).collect::<Vec<_>>().join(".")).unwrap_or_default();
             let claimed: String = claimed.chars().filter(|c| c.is_ascii_graphic()).take(80).collect();
-            return Err(Refusal::Auth(format!("{e} (claims {claimed:?}, {} {})", parsed.method, parsed.path.chars().take(80).collect::<String>())));
+            count(&format!("{e} (claims {claimed:?}, {} {})", parsed.method, parsed.path.chars().take(80).collect::<String>()));
+            respond(&mut tls, 401, "credential refused");
+            return Err(Refusal::Quiet);
         }
     };
     if !(config.policy)(&cred, &parsed.method, &parsed.path) {
@@ -397,67 +430,110 @@ fn serve(config: &FrontConfig, tcp: TcpStream, peer: SocketAddr) -> Result<(), R
         .write_all(&parsed.rewrite(&config.front_secret, &config.inner_headers, &cred))
         .and_then(|_| inner.write_all(&rest))
         .map_err(|e| Refusal::Other(format!("inner write: {e}")))?;
-    pump(&mut tls, &mut inner);
-    let _ = inner.shutdown(Shutdown::Both);
-    tls.shutdown();
+    pump(tls, inner);
     Ok(())
 }
 
 /// Copies both ways until the inner side closes (the response is done) or
-/// nothing moves for [`IDLE`]. One thread: the TLS object cannot be split,
-/// so both directions are polled with short timeouts.
-fn pump(tls: &mut TlsStream, inner: &mut TcpStream) {
-    // Both sides are polled with timed reads, so a byte waits up to one poll
-    // on each side: 1 ms while the connection is busy (a kernel stream
-    // pushing tiles, a submit), POLL once it has been quiet for a moment.
-    let mut poll = POLL;
-    let _ = tls.set_read_timeout(Some(poll));
-    let _ = inner.set_read_timeout(Some(poll));
-    let mut a = vec![0u8; 64 * 1024];
-    let mut b = vec![0u8; 64 * 1024];
-    let mut last = Instant::now();
-    let mut client_open = true;
-    loop {
-        let mut moved = false;
-        if client_open {
-            match tls.read(&mut a) {
-                Ok(0) => {
-                    client_open = false;
-                    let _ = inner.shutdown(Shutdown::Write);
-                }
-                Ok(n) => {
-                    if inner.write_all(&a[..n]).is_err() {
-                        return;
+/// nothing moves for [`IDLE`], then closes both. The TLS object cannot be
+/// split, so the two directions share it under a lock, held only to read
+/// what has arrived or to write what the inner side sent: the client's input
+/// is waited for on its TCP socket (`peek`) without the lock, and the inner
+/// side's on this thread's own handle of it, on a thread of its own. Nothing
+/// waits on a poll timeout.
+fn pump(tls: TlsStream, inner: TcpStream) {
+    let (Ok(client), Ok(inner_back)) = (tls.try_clone_tcp(), inner.try_clone()) else {
+        let mut tls = tls;
+        let _ = inner.shutdown(Shutdown::Both);
+        tls.shutdown();
+        return;
+    };
+    // One socket under both handles: this is the TLS stream's timeout too.
+    let _ = client.set_read_timeout(Some(WAKE));
+    let _ = inner.set_read_timeout(Some(WAKE));
+    let tls = Arc::new(Mutex::new(tls));
+    let start = Instant::now();
+    let moved_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let moved = move |at: &std::sync::atomic::AtomicU64| at.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    let idle = move |at: &std::sync::atomic::AtomicU64| (start.elapsed().as_millis() as u64).saturating_sub(at.load(Ordering::Relaxed)) > IDLE.as_millis() as u64;
+    let ended = Arc::new(AtomicBool::new(false));
+
+    // Inner to client.
+    let back = {
+        let (tls, moved_ms, ended) = (tls.clone(), moved_ms.clone(), ended.clone());
+        let client = client.try_clone();
+        let mut inner = inner_back;
+        std::thread::spawn(move || {
+            let mut b = vec![0u8; 64 * 1024];
+            loop {
+                match inner.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if locked(&tls).write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                        moved(&moved_ms);
                     }
-                    moved = true;
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                        if ended.load(Ordering::Relaxed) || idle(&moved_ms) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
                 }
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
-                Err(_) => client_open = false,
+            }
+            ended.store(true, Ordering::Relaxed);
+            // Wakes the client side's wait.
+            if let Ok(client) = client {
+                let _ = client.shutdown(Shutdown::Read);
+            }
+        })
+    };
+
+    // Client to inner.
+    let mut inner = inner;
+    let mut a = vec![0u8; 64 * 1024];
+    let mut probe = [0u8; 1];
+    while !ended.load(Ordering::Relaxed) {
+        if locked(&tls).buffered() == 0 {
+            match client.peek(&mut probe) {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
+                    if idle(&moved_ms) {
+                        ended.store(true, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            }
+            if ended.load(Ordering::Relaxed) {
+                break;
             }
         }
-        match inner.read(&mut b) {
-            Ok(0) => return,
+        let read = locked(&tls).read(&mut a);
+        match read {
+            // The client sent all it will; the response goes on.
+            Ok(0) => {
+                let _ = inner.shutdown(Shutdown::Write);
+                break;
+            }
             Ok(n) => {
-                if tls.write_all(&b[..n]).is_err() {
-                    return;
+                if inner.write_all(&a[..n]).is_err() {
+                    break;
                 }
-                moved = true;
+                moved(&moved_ms);
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
-            Err(_) => return,
-        }
-        if moved {
-            last = Instant::now();
-        } else if last.elapsed() > IDLE {
-            return;
-        }
-        let want = if last.elapsed() < BUSY { BUSY_POLL } else { POLL };
-        if want != poll {
-            poll = want;
-            let _ = tls.set_read_timeout(Some(poll));
-            let _ = inner.set_read_timeout(Some(poll));
+            Err(_) => break,
         }
     }
+    let _ = back.join();
+    let _ = inner.shutdown(Shutdown::Both);
+    locked(&tls).shutdown();
+}
+
+fn locked(tls: &Mutex<TlsStream>) -> std::sync::MutexGuard<'_, TlsStream> {
+    tls.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Inner-server side: the caller of a request, when it came through a front
@@ -522,6 +598,80 @@ pub fn is_loopback(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A LAN front listens on every interface; its stop still returns: the wake-up connection
+    /// dials its loopback (Windows refuses a connect to 0.0.0.0, and accept never woke). Its
+    /// return is the proof the listener closed: the acceptor owned it. A dial afterwards proves
+    /// nothing: a child another test spawned holds a copy of every socket of ours until it
+    /// execs, and that copy still listens (1 run in 50 on a loaded box).
+    #[test]
+    fn a_front_on_every_interface_stops() {
+        use super::super::id::{generate_key, point_of, Fleet, Me, Root};
+        let root = Root::generate().unwrap();
+        let key = generate_key().unwrap();
+        let me = Me::new(key, root.issue("stop-test", Role::Node, now_secs() + 3600, None, &point_of(&key)).unwrap()).unwrap();
+        let identity = me.tls_identity("stop-test").unwrap();
+        let verifier = Arc::new(Verifier::new(Fleet::new(root.point(), Default::default()), identity.fingerprint, &me.cred));
+        let inner: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut front = start_front(FrontConfig {
+            listen: "0.0.0.0:0".parse().unwrap(),
+            inner: Arc::new(move |_: &str| inner),
+            inner_headers: Vec::new(),
+            tls: TlsServer::new(identity).unwrap(),
+            verifier,
+            front_secret: "s".into(),
+            policy: Arc::new(|_: &Peer, _: &str, _: &str| false),
+            max_total: LAN_MAX_TOTAL,
+            max_per_ip: LAN_MAX_PER_IP,
+            label: "stop-test",
+        })
+        .unwrap();
+        let bound = front.local_addr();
+        assert!(bound.ip().is_unspecified());
+        front.stop();
+        assert_eq!(crate::utils::dial_addr("[::]:7".parse().unwrap()), "[::1]:7".parse().unwrap());
+    }
+
+    #[test]
+    fn bare_lf_in_header_rejected() {
+        assert!(parse_head(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").is_some());
+        for head in [
+            &b"GET / HTTP/1.1\r\nHost: x\nX-Makepad-Admin: 1\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: x\rX-Makepad-Admin: 1\r\n\r\n",
+            b"GET / HTTP/1.1\nX-Makepad-Admin: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\n\n\r\n\r\n",
+        ] {
+            assert!(parse_head(head).is_none(), "{:?}", String::from_utf8_lossy(head));
+        }
+    }
+
+    #[test]
+    fn failures_map_evicts_expired() {
+        let limits = Limits {
+            per_ip: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
+            total: AtomicUsize::new(0),
+            max_total: 1,
+            max_per_ip: 1,
+        };
+        let ip = |n: usize| IpAddr::from((n as u32).to_be_bytes());
+        let start = Instant::now();
+        for _ in 0..MAX_FAILURES {
+            limits.fail_at(ip(0), start);
+        }
+        for n in 1..MAX_TRACKED_FAILURES {
+            limits.fail_at(ip(n), start);
+        }
+        // Full of live entries: none is dropped for a new one.
+        limits.fail_at(ip(MAX_TRACKED_FAILURES), start);
+        assert_eq!(limits.failures.lock().unwrap().len(), MAX_TRACKED_FAILURES + 1);
+        // Past the window the single failures are expired; the longer ban is not.
+        let later = start + FAILURE_WINDOW + Duration::from_secs(1);
+        limits.fail_at(ip(MAX_TRACKED_FAILURES + 1), later);
+        let failures = limits.failures.lock().unwrap();
+        assert_eq!(failures.len(), 2);
+        assert!(failures[&ip(0)].1.is_some(), "the live ban stays");
+    }
 
     #[test]
     fn head_rewrite_strips_credentials_and_spoofed_identity() {

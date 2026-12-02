@@ -1,0 +1,113 @@
+;; The native app file lock. The kernel applies this profile to the process and its children.
+;; System frameworks can read their resources and use the network. App data and optional
+;; microphone access come from the rules appended at launch. Path parameters are canonical.
+(version 1)
+(deny default)
+(import "system.sb")                         ; /System/Library/Sandbox/Profiles/system.sb
+
+;; --- processes: itself only ---
+(allow process-fork)
+(allow process-exec (literal (param "SELF_EXE")))
+(allow process-info* (target self))
+(allow process-info-pidinfo) (allow process-info-setcontrol (target self))
+(allow signal (target self))
+(allow sysctl-read)
+(allow system-fsctl) (allow system-socket)
+(deny appleevent-send) (deny lsopen) (deny job-creation)
+(deny process-exec* (with no-report) (subpath "/usr/bin") (subpath "/bin"))
+
+;; --- files: the OS, read-only ---
+(allow file-read-metadata)                   ; names and sizes anywhere; dyld and path walks need it
+(allow file-read*
+    (literal "/")
+    (subpath "/System") (subpath "/Library/Apple")
+    (subpath "/usr/lib") (subpath "/usr/share") (subpath "/usr/libexec")
+    (subpath "/private/etc")
+    (subpath "/private/var/db/dyld") (subpath "/private/var/db/timezone")
+    (subpath "/private/var/db/mds/system")
+    (subpath "/Library/Fonts") (subpath "/Library/Audio/Plug-Ins")
+    (subpath "/Library/CoreMediaIO/Plug-Ins") (subpath "/Library/Video/Plug-Ins")
+    (subpath "/Library/ColorSync") (subpath "/Library/GPUBundles")
+    (subpath "/Library/Keyboard Layouts") (subpath "/Library/Input Methods")
+    (subpath "/Library/Preferences/Logging")
+    (literal "/Library/Preferences/.GlobalPreferences.plist")
+    (literal "/Library/Preferences/com.apple.security.plist")
+    (literal "/Library/Preferences/com.apple.audio.SystemSettings.plist")
+    (literal (string-append (param "HOME") "/Library/Preferences/.GlobalPreferences.plist"))
+    (regex (string-append "^" (regex-quote (param "HOME"))
+           "/Library/Preferences/ByHost/\\.GlobalPreferences\\."))
+    (subpath (string-append (param "HOME") "/Library/Fonts"))
+    (subpath (string-append (param "HOME") "/Library/Keyboard Layouts"))
+    (subpath (string-append (param "HOME") "/Library/Input Methods"))
+    (subpath (string-append (param "HOME") "/Library/ColorSync"))
+    (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random")
+    (literal "/dev/urandom") (literal "/dev/dtracehelper") (literal "/dev/tty")
+    (literal (param "SELF_EXE")) (subpath (param "SELF_DIR")))
+(allow file-write-data (literal "/dev/null") (literal "/dev/dtracehelper") (literal "/dev/tty"))
+(allow file-ioctl (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))
+
+;; --- files: the per-user temp and cache folders macOS gives every process ---
+(allow file-read* file-write*
+    (subpath (param "DARWIN_TEMP"))          ; confstr(_CS_DARWIN_USER_TEMP_DIR)
+    (subpath (param "DARWIN_CACHE")))        ; confstr(_CS_DARWIN_USER_CACHE_DIR): Metal shader cache
+
+;; --- preferences through cfprefsd, read-only ---
+(allow user-preference-read)
+
+;; --- shared memory and semaphores the frameworks use ---
+(allow ipc-posix-shm*) (allow ipc-posix-sem*)
+
+;; --- devices: GPU, audio, HID. A file lock gains nothing from narrowing IOKit ---
+(allow iokit-open) (allow iokit-get-properties) (allow iokit-set-properties)
+
+;; --- network: as before the lock ---
+(allow network*)                             ; TCP/UDP in and out, and Unix sockets by path rule below
+(allow mach-lookup
+    ;; launch, window server, AppKit
+    (global-name "com.apple.windowserver.active") (global-name "com.apple.CARenderServer")
+    (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.lsd.mapdb")
+    (global-name "com.apple.dock.server") (global-name "com.apple.dock.fullscreen")
+    (global-name "com.apple.window_proxies") (global-name "com.apple.tsm.uiserver")
+    (global-name "com.apple.SystemUIServer.agent")
+    (global-name "com.apple.iconservices") (global-name "com.apple.iconservices.store")
+    (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent")
+    (global-name "com.apple.distributed_notifications@Uv3")
+    (global-name "com.apple.system.notification_center")
+    (global-name "com.apple.logd") (global-name "com.apple.logd.events")
+    (global-name "com.apple.diagnosticd") (global-name "com.apple.system.logger")
+    (global-name "com.apple.runningboard") (global-name "com.apple.analyticsd")
+    (global-name "com.apple.system.opendirectoryd.libinfo")
+    (global-name "com.apple.system.opendirectoryd.membership")
+    (global-name "com.apple.PowerManagement.control")
+    (global-name "com.apple.backlightd") (global-name "com.apple.colorsyncd")
+    (global-name "com.apple.colorsync.useragent")
+    ;; text input, fonts, pasteboard
+    (global-name "com.apple.fonts") (global-name "com.apple.FontObjectsServer")
+    (global-name "com.apple.pasteboard.1") (global-name "com.apple.pbs.fetch_services")
+    (global-name-regex #"^com\.apple\.inputmethodkit\.")
+    (global-name "com.apple.iohideventsystem")
+    (global-name-regex #"^com\.apple\.accessibility\.")
+    (global-name "com.apple.usernotifications.usernotificationservice")
+    (global-name "com.apple.usernoted.client")
+    ;; Metal and OpenGL
+    (global-name "com.apple.MTLCompilerService") (global-name "com.apple.cvmsServ")
+    (global-name "com.apple.gpumemd.source")
+    ;; CoreAudio
+    (global-name "com.apple.audio.audiohald") (global-name "com.apple.audio.coreaudiod")
+    (global-name "com.apple.audio.AudioComponentRegistrar")
+    (global-name "com.apple.audio.SystemSoundServer-OSX")
+    (global-name-regex #"^com\.apple\.audio\.")
+    ;; VideoToolbox / CoreMedia
+    (global-name-regex #"^com\.apple\.coremedia\.")
+    (global-name "com.apple.VideoToolbox.server")
+    ;; network
+    (global-name "com.apple.SystemConfiguration.configd")
+    (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+    (global-name "com.apple.dnssd.service") (global-name "com.apple.networkd")
+    (global-name "com.apple.nehelper") (global-name "com.apple.nesessionmanager")
+    (global-name "com.apple.symptomsd") (global-name "com.apple.usymptomsd")
+    (global-name "com.apple.trustd.agent") (global-name "com.apple.trustd")
+    (global-name "com.apple.ocspd") (global-name "com.apple.SecurityServer")
+    ;; permissions (microphone, local network)
+    (global-name "com.apple.tccd") (global-name "com.apple.tccd.system"))
+(allow ipc-posix-shm-read* (ipc-posix-name "apple.shm.notification_center"))

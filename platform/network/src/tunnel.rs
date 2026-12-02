@@ -490,7 +490,11 @@ pub fn connect_with_credentials(addr: &str, creds: &ClientCredentials) -> io::Re
             }
         }
         if let Some(known) = &creds.known_hosts {
-            known.observe(host, &seen);
+            // Refused before anything of the key is sent.
+            if let Err(e) = known.observe(host, &seen) {
+                stream.shutdown();
+                return Err(e);
+            }
         }
         stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
         match client_authenticate(&mut stream, key, &seen) {
@@ -678,6 +682,45 @@ mod tests {
         c.read_exact(&mut status).unwrap();
         assert_eq!(status[0], AUTH_REJECTED);
         assert!(matches!(server.join().unwrap(), Err(AuthFailure::BadProof(_))));
+    }
+
+    #[test]
+    fn changed_known_host_pin_is_refused() {
+        let identity = crate::tls::TlsIdentity::in_memory(crate::tls::generate_p256().unwrap(), "tunnel test", None).unwrap();
+        let fp = identity.fingerprint;
+        let tls = crate::tls::TlsServer::new(identity).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let key = Psk::generate().unwrap();
+        let dir = std::env::temp_dir().join(format!("makepad-tunnel-pin-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pins = dir.join("pins");
+        let old_pin = format!("127.0.0.1 {}\n", to_hex(&[8; 32]));
+        fs::write(&pins, &old_pin).unwrap();
+        let server_key = key.clone();
+        let server = std::thread::spawn(move || {
+            let mut results = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                // A client that refuses the certificate may leave before or after the handshake ends here.
+                results.push(match tls.accept(tcp) {
+                    Ok(mut s) => server_authenticate(&mut s, &[server_key.clone()], &fp).is_ok(),
+                    Err(_) => false,
+                });
+            }
+            results
+        });
+        let creds = ClientCredentials { keys: vec![key], known_hosts: Some(crate::tls::KnownHosts::new(pins.clone())), expect: None };
+        let refused = connect_with_credentials(&addr, &creds).err().expect("a changed pin is refused");
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+        assert!(refused.to_string().contains("remove old pin to re-trust"), "{refused}");
+        assert_eq!(fs::read_to_string(&pins).unwrap(), old_pin, "the pin stays");
+        // With the old pin removed the host is pinned afresh and the key is accepted.
+        fs::remove_file(&pins).unwrap();
+        connect_with_credentials(&addr, &creds).unwrap().shutdown();
+        assert_eq!(server.join().unwrap(), [false, true], "no key proof reached the refused connection");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

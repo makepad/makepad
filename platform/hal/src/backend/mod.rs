@@ -1,12 +1,31 @@
 //! Backends: what a session's commands execute against. A backend is chosen at `hal_open`.
 
 pub mod exec;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod screen;
+
+/// (`hal::end_run`) What the backend of this platform holds of the ended run outside its session.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn end_run() {
+    shell::end_run();
+    #[cfg(target_os = "linux")]
+    {
+        linux::end_run();
+        vulkan::share::copy::end_run();
+    }
+    #[cfg(target_vendor = "apple")]
+    apple::metal::end_run();
+    #[cfg(windows)]
+    windows::end_run();
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod shell;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod main_lag;
 pub mod headless;
 #[cfg(target_os = "linux")]
 pub mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod gl;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod vulkan;
@@ -17,6 +36,14 @@ pub mod windows;
 
 use crate::buffers::CmdView;
 
+/// Native window-system work stays outside the GPU core (Vulkan's and GLES's).
+#[cfg(target_os = "android")]
+pub trait Shell: Send {
+    fn command(&mut self, session: u32, cmd: exec::OsCmd) -> bool;
+    fn lent(&mut self, session: u32, alias: crate::types::Id, host: crate::types::Id, attach: bool);
+    fn auto_adopt(&self) -> bool { false }
+}
+
 /// Makes one session's pump look: what a GPU completion calls for the session that owns it
 /// (the pump that steps drains every completion; others' pumps sleep on).
 /// The flag: a window frame or presentation, news also for the sessions that hear of the owner's
@@ -25,6 +52,7 @@ pub type SessionNotify = std::sync::Arc<dyn Fn(u32, bool) + Send + Sync>;
 
 /// A frame of `kind` that is a window's (not a texture, pick, capture or snapshot pass): its
 /// completion is news for the window's compositor.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 pub fn window_frame(kind: u32) -> bool {
     kind & !(crate::types::target::CAPTURE | crate::types::target::SNAPSHOT) == crate::types::target::WINDOW
 }
@@ -35,17 +63,17 @@ use crate::types::{HalInfo, Id};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn log_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MAKEPAD_HAL_LOG").is_some())
+    *ON.get_or_init(|| relax_api::env::var_os("MAKEPAD_HAL_LOG").is_some())
 }
 
 /// When a device loss is simulated (HAL clock ns): `MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_MS` after
 /// now (the backend is being made). With `MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_APP` only the
 /// process whose executable has that name simulates it: one hosted app under a host that
 /// passes its environment on (the host's own device stays).
-#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+#[cfg(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(crate) fn simulated_loss_at() -> Option<u64> {
-    let ms = std::env::var("MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_MS").ok()?.parse::<u64>().ok()?;
-    if let Ok(app) = std::env::var("MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_APP") {
+    let ms = relax_api::env::var("MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_MS").ok()?.parse::<u64>().ok()?;
+    if let Ok(app) = relax_api::env::var("MAKEPAD_HAL_SIMULATE_DEVICE_LOSS_APP") {
         let exe = std::env::current_exe().ok()?;
         if exe.file_stem().is_none_or(|stem| stem != app.as_str()) { return None; }
     }
@@ -108,6 +136,10 @@ pub trait Backend: Send {
     /// driver's exit handlers, which fault a thread still inside it. The last call a backend
     /// gets; no wait with a time limit (a thread that is gone is the only proof).
     fn before_exit(&mut self) {}
+    /// The HAL drops this backend for another one while the process goes on (Android moves to
+    /// GLES): like [`Backend::before_exit`], and what it still owed its sessions is delivered.
+    #[cfg(target_os = "android")]
+    fn retire(&mut self, _world: &mut World) { self.before_exit(); }
     /// Tests and automation: the next step handles the device as lost (removed by the OS) and
     /// replaces it as a real loss does (`exec::device_reset`). Backends without a device reset
     /// ignore it.

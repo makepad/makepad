@@ -5,18 +5,55 @@ use super::{
     gstreamer_sys::*,
     video::{DmaPlane, Frame, Plane, Prepared, Storage},
 };
+use crate::media::LoopSeam;
 use crate::types::format;
 use std::{
     collections::VecDeque,
     ffi::{c_void, CStr, CString},
     os::{
         fd::BorrowedFd,
-        raw::c_uint,
+        raw::{c_int, c_uint},
     },
     path::PathBuf,
     sync::Arc,
+    thread::Thread,
     time::{Duration, Instant},
 };
+
+relax_api::option_layouts! {
+    (DmaPlaneLayout, DmaPlaneLayout),
+    (std::time::Instant, f64),
+    DmaPlaneLayout,
+    I420Layout,
+    VideoMetaLayout,
+}
+
+unsafe fn enable_sample_wakes(gst: &LibGStreamer, appsink: *mut GstElement) {
+    unsafe extern "C" fn wake_worker(_sink: *mut GstElement, data: *mut c_void) -> c_int {
+        (&*data.cast::<Thread>()).unpark();
+        GST_FLOW_OK
+    }
+
+    unsafe extern "C" fn release_worker(data: *mut c_void, _closure: *mut c_void) {
+        drop(Box::from_raw(data.cast::<Thread>()));
+    }
+
+    let worker = std::thread::current();
+    for signal in [c"new-preroll", c"new-sample"] {
+        // Each signal closure owns its handle until GObject finalizes the closure.
+        let data = Box::into_raw(Box::new(worker.clone()));
+        (gst.g_signal_connect_data)(
+            appsink,
+            signal.as_ptr(),
+            wake_worker,
+            data.cast(),
+            release_worker,
+            0,
+        );
+    }
+    (gst.g_object_set_int)(appsink, c"emit-signals".as_ptr(), 1, std::ptr::null());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VideoCapsProfile {
     DmaBuf,
@@ -68,6 +105,12 @@ pub struct Player {
     prepare_notified: bool,
     eos_notified: bool,
     is_looping: bool,
+    segment_looping: bool,
+    logged_segment_seek_refusal: bool,
+    logged_segment_eos: bool,
+    seam: Option<LoopSeam>,
+    last_presented: Option<(Instant, f64)>,
+    loop_gap: Duration,
     audio_only: bool,
     video_width: u32,
     video_height: u32,
@@ -307,7 +350,7 @@ impl Player {
             .is_some_and(|s| s.ends_with(".m3u8") || s.ends_with(".mpd"));
         let profile = if !audio_only
             && !adaptive
-            && std::env::var_os("MAKEPAD_GST_NO_DMABUF").is_none()
+            && relax_api::env::var_os("MAKEPAD_GST_NO_DMABUF").is_none()
             && library.has_dmabuf_support()
         {
             VideoCapsProfile::DmaBuf
@@ -327,6 +370,12 @@ impl Player {
             prepare_notified: false,
             eos_notified: false,
             is_looping,
+            segment_looping: false,
+            logged_segment_seek_refusal: false,
+            logged_segment_eos: false,
+            seam: LoopSeam::new(),
+            last_presented: None,
+            loop_gap: Duration::ZERO,
             audio_only,
             video_width: 0,
             video_height: 0,
@@ -428,6 +477,9 @@ impl Player {
         true
     }
     fn destroy_pipeline(&mut self) {
+        self.segment_looping = false;
+        self.last_presented = None;
+        self.loop_gap = Duration::ZERO;
         self.preroll = None;
         self.pending_frame = None;
         unsafe {
@@ -611,6 +663,7 @@ impl Player {
                     (appsink, appsink)
                 };
 
+                enable_sample_wakes(gst, appsink);
                 let video_sink_prop = CString::new("video-sink").unwrap();
                 (gst.g_object_set_ptr)(
                     pipeline,
@@ -625,6 +678,20 @@ impl Player {
                 (gst.gst_object_ref)(video_sink.cast());
             }
             let bus = (gst.gst_element_get_bus)(pipeline);
+            // The pulsesink clock can start late at PLAYING. Use the system clock
+            // so playback uses the same clock with or without an audio track.
+            if let (Some(use_clock), Some(obtain_clock)) =
+                (gst.gst_pipeline_use_clock, gst.gst_system_clock_obtain)
+            {
+                let clock = obtain_clock();
+                use_clock(pipeline, clock);
+                (gst.gst_object_unref)(clock);
+            } else {
+                static CLOCK_FALLBACK_LOG: std::sync::Once = std::sync::Once::new();
+                CLOCK_FALLBACK_LOG.call_once(|| {
+                    eprintln!("[hal-video] System clock symbols unavailable, using automatic clock selection");
+                });
+            }
             (gst.gst_element_set_state)(pipeline, GST_STATE_PAUSED);
             Some(BuiltPipeline {
                 pipeline,
@@ -945,6 +1012,16 @@ impl Player {
             if structure.is_null() {
                 return;
             }
+            if let Some(seam) = self.seam.as_mut() {
+                if seam.needs_frame_secs() {
+                    if let Some(get_fraction) = gst.gst_structure_get_fraction {
+                        let (mut num, mut den) = (0, 0);
+                        let found = get_fraction(structure, c"framerate".as_ptr(), &mut num, &mut den);
+                        let secs = (found != 0 && num > 0 && den > 0).then(|| f64::from(den) / f64::from(num));
+                        seam.set_frame_secs(secs);
+                    }
+                }
+            }
             let width_key = CString::new("width").unwrap();
             let height_key = CString::new("height").unwrap();
             let mut w: i32 = 0;
@@ -1026,6 +1103,7 @@ impl Player {
                 GST_MESSAGE_ERROR
                     | GST_MESSAGE_WARNING
                     | GST_MESSAGE_EOS
+                    | GST_MESSAGE_SEGMENT_DONE
                     | GST_MESSAGE_STREAM_COLLECTION
                     | GST_MESSAGE_BUFFERING
             ) {
@@ -1039,6 +1117,24 @@ impl Player {
             .position(|m| m.0 == kind)
             .and_then(|i| self.messages.remove(i))
             .map_or(std::ptr::null_mut(), |m| m.1)
+    }
+
+    unsafe fn drain_segment_done(&mut self, gst: &LibGStreamer) -> bool {
+        let message = self.pop_message(gst, GST_MESSAGE_SEGMENT_DONE);
+        if message.is_null() {
+            return false;
+        }
+        (gst.gst_mini_object_unref)(message.cast());
+        // pop_message has already moved the rest of the bus into this queue.
+        self.messages.retain(|&(kind, message)| {
+            if kind == GST_MESSAGE_SEGMENT_DONE {
+                (gst.gst_mini_object_unref)(message.cast());
+                false
+            } else {
+                true
+            }
+        });
+        true
     }
 
     pub fn check_prepared(&mut self) -> Option<Result<Prepared, String>> {
@@ -1223,11 +1319,16 @@ impl Player {
             // Query seekable range
             let is_seekable = self.query_is_seekable(gst);
 
+            self.segment_looping = self.is_looping && self.source_uri.starts_with("file:");
             if let Some((position, rate, video, audio)) = self.restore.take() {
                 self.seek_to(position);
                 self.set_playback_rate(rate);
                 self.select_video_track(video);
                 self.select_audio_track(audio);
+            } else if self.segment_looping {
+                // The retained preroll sample is the first frame at the seek target.
+                let flags = self.flushing_seek_flags(gst, 0);
+                self.seek_loop_segment(gst, flags);
             }
             // Honour controls received while preparation was still in progress.
             if !self.user_paused {
@@ -1249,6 +1350,43 @@ impl Player {
                 audio_tracks,
             )))
         }
+    }
+
+    unsafe fn seek_loop_segment(&mut self, gst: &LibGStreamer, flags: c_uint) {
+        if (gst.gst_element_seek)(
+            self.pipeline,
+            self.playback_rate,
+            GST_FORMAT_TIME,
+            flags,
+            GST_SEEK_TYPE_SET,
+            0,
+            GST_SEEK_TYPE_NONE,
+            -1,
+        ) == 0
+        {
+            if !self.logged_segment_seek_refusal {
+                eprintln!("[media] looping: segment seek refused, flushing seek used");
+                self.logged_segment_seek_refusal = true;
+            }
+            self.flush_loop_to_start(gst);
+        }
+    }
+
+    unsafe fn flushing_seek_flags(&mut self, gst: &LibGStreamer, flags: c_uint) -> c_uint {
+        let flags = GST_SEEK_FLAG_FLUSH | flags;
+        if self.segment_looping {
+            // The old segment may have finished upstream while its tail was still playing.
+            self.drain_segment_done(gst);
+            self.last_presented = None;
+            flags | GST_SEEK_FLAG_SEGMENT
+        } else {
+            flags
+        }
+    }
+
+    unsafe fn flush_loop_to_start(&mut self, gst: &LibGStreamer) {
+        let flags = self.flushing_seek_flags(gst, GST_SEEK_FLAG_KEY_UNIT);
+        (gst.gst_element_seek_simple)(self.pipeline, GST_FORMAT_TIME, flags, 0);
     }
 
     fn query_track_labels(&mut self, gst: &LibGStreamer) -> (Vec<String>, Vec<String>) {
@@ -1812,16 +1950,22 @@ impl Player {
                 }
                 (gst.gst_mini_object_unref)(msg as *mut GstMiniObject);
                 if self.is_looping {
-                    (gst.gst_element_seek_simple)(
-                        self.pipeline,
-                        GST_FORMAT_TIME,
-                        GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
-                        0,
-                    );
+                    if let Some(seam) = self.seam.as_mut() {
+                        seam.wrap(self.pending_frame.is_some());
+                    }
+                    if self.segment_looping && !self.logged_segment_eos {
+                        eprintln!("[media] looping: EOS in segment mode, flushing seek used");
+                        self.logged_segment_eos = true;
+                    }
+                    self.flush_loop_to_start(gst);
                 } else if !self.eos_notified {
                     self.eos_notified = true;
                     out.push(GstRuntimeEvent::Eos);
                 }
+            }
+            // The sinks are still playing the tail. Queue the next pass without flushing it.
+            if self.drain_segment_done(gst) && self.segment_looping {
+                self.seek_loop_segment(gst, GST_SEEK_FLAG_SEGMENT);
             }
         }
         out
@@ -1954,12 +2098,8 @@ impl Player {
                 self.query_position_ns()
             };
             if pos >= 0 {
-                (gst.gst_element_seek_simple)(
-                    self.pipeline,
-                    GST_FORMAT_TIME,
-                    GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
-                    pos,
-                );
+                let flags = self.flushing_seek_flags(gst, GST_SEEK_FLAG_ACCURATE);
+                (gst.gst_element_seek_simple)(self.pipeline, GST_FORMAT_TIME, flags, pos);
             }
             (gst.gst_element_set_state)(self.pipeline, GST_STATE_PLAYING);
         }
@@ -2033,6 +2173,7 @@ impl Player {
         if self.pipeline.is_null() {
             return;
         }
+        self.last_presented = None;
         self.resume_position_ns = self.query_position_ns();
         self.user_paused = true;
         self.pause_muted = true;
@@ -2067,13 +2208,10 @@ impl Player {
         self.preroll = None;
         self.pending_frame = None;
         unsafe {
+            let gst = &*self.gst;
             let position_ns = position_ms as i64 * 1_000_000;
-            ((*self.gst).gst_element_seek_simple)(
-                self.pipeline,
-                GST_FORMAT_TIME,
-                GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
-                position_ns,
-            );
+            let flags = self.flushing_seek_flags(gst, GST_SEEK_FLAG_ACCURATE);
+            (gst.gst_element_seek_simple)(self.pipeline, GST_FORMAT_TIME, flags, position_ns);
         }
     }
 
@@ -2104,11 +2242,12 @@ impl Player {
             if pos_ns < 0 {
                 pos_ns = 0;
             }
+            let flags = self.flushing_seek_flags(gst, GST_SEEK_FLAG_ACCURATE);
             (gst.gst_element_seek)(
                 self.pipeline,
                 rate,
                 GST_FORMAT_TIME,
-                GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
+                flags,
                 GST_SEEK_TYPE_SET,
                 pos_ns,
                 GST_SEEK_TYPE_NONE,
@@ -2201,7 +2340,40 @@ impl Player {
             self.pending_frame = self.decode_frame();
         }
         match self.pending_frame.as_ref()?.ready() {
-            Ok(true) => self.pending_frame.take(),
+            Ok(true) => {
+                if let Some(seam) = self.seam.as_mut() {
+                    let mut position_ns = 0;
+                    let found = unsafe {
+                        ((*self.gst).gst_element_query_position)(
+                            self.pipeline,
+                            GST_FORMAT_TIME,
+                            &mut position_ns,
+                        )
+                    };
+                    let secs = (found != 0 && position_ns >= 0).then(|| position_ns as f64 / 1e9);
+                    let clip_secs = self.duration_ns as f64 / 1e9;
+                    if self.segment_looping {
+                        let now = Instant::now();
+                        let (last_time, last_secs) = self.last_presented.get_or_insert((now, -1.0));
+                        self.loop_gap = self.loop_gap.max(now.duration_since(*last_time));
+                        *last_time = now;
+                        if let Some(position) = secs {
+                            // The sink position rolls over when the queued tail has played.
+                            if clip_secs > 0.0 && *last_secs - position > clip_secs / 2.0 {
+                                seam.wrap(false);
+                                eprintln!(
+                                    "[videoloop] loop_gap_ms={:.1}",
+                                    self.loop_gap.as_secs_f64() * 1000.0
+                                );
+                                self.loop_gap = Duration::ZERO;
+                            }
+                            *last_secs = position;
+                        }
+                    }
+                    seam.presented(secs, clip_secs);
+                }
+                self.pending_frame.take()
+            }
             Ok(false) => None,
             Err(error) => {
                 self.pending_frame = None;

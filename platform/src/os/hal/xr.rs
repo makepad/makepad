@@ -1,17 +1,16 @@
 //! XR on the HAL (`info_flags::XR`): `xr_start_presenting` makes a `window_kind::XR` window (the
-//! headset's stereo view, both eyes side by side). Each `XrFrame` the HAL sends becomes an
-//! `Event::XrUpdate` and the eyes the next frame of that window is drawn with; the app's XR
-//! pass (`DrawPass::set_as_xr_pass`) paints into it once per eye, the camera matrices of each
-//! pass being that eye's view and projection -- or, on a backend with `info_flags::MULTIVIEW`,
-//! once for both eyes (one multiview pass, both cameras in its uniforms).
+//! display's views side by side). Each `XrFrame` the HAL sends becomes an `Event::XrUpdate`
+//! and supplies the cameras for the next frame. The app's XR pass (`DrawPass::set_as_xr_pass`)
+//! paints once per view with its camera, or once for both eyes in a native multiview pass.
 use super::super::super::{
     cx::Cx,
+    cx_api::XrDisplayKind,
     draw_pass::{CxDrawPassParent, DrawPassUniforms},
     event::{xr::{normalize_xr_controller_stick, XrController, XrHand, XrState, XrUpdateEvent}, Event, hal_intake::hal_window_id},
     makepad_math::{CameraFov, Mat4f, Pose, Quat, Vec2f, Vec3f},
     window::{WindowHandle, WindowId},
 };
-use makepad_hal::{buffers::{read_items, Wire}, window_kind, Id, XrDepth, XrFrame, XrPose};
+use makepad_hal::{buffers::{read_items, Wire}, window_kind, xr_display_kind, Id, XrDepth, XrFrame, XrPose};
 use std::rc::Rc;
 
 /// Near and far planes of the eye projections (metres in the room): the HAL's one definition.
@@ -19,10 +18,26 @@ use makepad_hal::{XR_EYE_FAR_M as EYE_FAR, XR_EYE_NEAR_M as EYE_NEAR};
 
 /// The app uses the room field (`Cx::xr_set_room_field`): the depth readback is integrated.
 pub(crate) static ROOM_FIELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The app keeps the newest environment depth image's texels (`Cx::xr_set_depth_tap`), and
+/// that image.
+pub(crate) static DEPTH_TAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static NEWEST_DEPTH: std::sync::Mutex<Option<XrDepthTexels>> = std::sync::Mutex::new(None);
+
+/// An environment depth image read back (`Cx::xr_newest_depth_texels`): the display time of
+/// the frame that acquired it (HAL clock, ns), its header (size, layers, range, each eye's depth
+/// camera) and its texels, the layers one after another (eye 0's first).
+#[derive(Clone, Debug)]
+pub struct XrDepthTexels {
+    pub display_ns: u64,
+    pub header: XrDepth,
+    pub texels: std::sync::Arc<[u16]>,
+}
 
 pub(crate) struct HalXr {
     /// the Cx window standing for the HAL's XR window
     pub(crate) window: WindowId,
+    views: usize,
+    display_kind: u32,
     /// the newest `XrFrame`: the eyes of the next frame
     pub(crate) frame: Option<XrFrame>,
     /// its predicted display time (HAL clock, ns)
@@ -55,6 +70,8 @@ pub(crate) struct HalXr {
     pub(crate) supersample: f32,
     /// `Cx::xr_set_msaa`: the XR passes' samples per pixel (1: none)
     pub(crate) msaa: u32,
+    /// The tracking space's generation (the newest `XrSpace`): `XrState::space` of the frames
+    pub(crate) space: u32,
 }
 
 /// A local-space point seen by eye 0's environment depth camera: its depth along that camera's
@@ -129,7 +146,7 @@ impl Cx {
         self.hal.windows.insert(window.0, super::HalWindow::default());
         // the HAL sizes it (its first Geom confirms it)
         self.hal.frames.w.window_create(hal_window_id(window), window_kind::XR, Id::NONE, [0.0; 4], false);
-        self.hal.xr = Some(HalXr { window, frame: None, display_ns: 0, clock_offset_ns: 0, last: Rc::new(XrState::default()), eye_uniforms: Default::default(), depth_writer: None, env_depth: None, hand_check_at: None, env_images: Vec::new(), env_depth_ns: 0, scene_to_room: Mat4f::identity(), supersample: SUPERSAMPLE.with(|s| s.get()), msaa: MSAA.with(|m| m.get()) });
+        self.hal.xr = Some(HalXr { window, views: 2, display_kind: xr_display_kind::WORN, frame: None, display_ns: 0, clock_offset_ns: 0, last: Rc::new(XrState::default()), eye_uniforms: Default::default(), depth_writer: None, env_depth: None, hand_check_at: None, env_images: Vec::new(), env_depth_ns: 0, scene_to_room: Mat4f::identity(), supersample: SUPERSAMPLE.with(|s| s.get()), msaa: MSAA.with(|m| m.get()), space: 0 });
         if SEE_THROUGH.with(|s| s.get()) { self.hal_xr_see_through(true); }
         let refresh = REFRESH_MHZ.with(|r| r.get());
         if refresh != 0 { self.hal_xr_refresh_rate(refresh); }
@@ -202,8 +219,19 @@ impl Cx {
         self.hal.xr.as_ref().map_or(1.0, |xr| xr.supersample)
     }
 
-    /// `Cx::xr_pass_eyes`: the eye cameras of `hal_xr_eye_uniforms` and the eye size the XR
-    /// pass's target gets in `frame_build` (an offscreen pass supersampled, eyes side by side).
+    pub(crate) fn hal_xr_views(&self) -> usize {
+        self.hal.xr.as_ref().map_or(2, |xr| xr.views)
+    }
+
+    pub(crate) fn hal_xr_display_kind(&self) -> XrDisplayKind {
+        match self.hal.xr.as_ref().map(|xr| xr.display_kind) {
+            Some(xr_display_kind::HANDHELD) => XrDisplayKind::Handheld,
+            _ => XrDisplayKind::Worn,
+        }
+    }
+
+    /// `Cx::xr_pass_eyes`: the cameras of `hal_xr_eye_uniforms` and the per-view size in
+    /// `frame_build` (an offscreen pass supersampled, its views side by side).
     pub(crate) fn hal_xr_pass_eyes(&self) -> Option<([(Mat4f, Mat4f); 2], crate::makepad_math::DVec2)> {
         let xr = self.hal.xr.as_ref()?;
         let frame = xr.frame?;
@@ -219,9 +247,12 @@ impl Cx {
             return None;
         }
         let offscreen = self.hal_info_flags() & makepad_hal::info_flags::XR_OFFSCREEN != 0;
+        let views = if offscreen { xr.views } else { 2 };
         let s = if offscreen { xr.supersample as f64 } else { 1.0 };
-        let half = if offscreen { (inner.x * 0.5 * s).round() } else { (inner.x / 2.0).floor() };
-        Some(([eye(0), eye(1)], crate::makepad_math::dvec2(half, (inner.y * s).round())))
+        let width = if offscreen { (inner.x / views as f64 * s).round() } else { (inner.x / 2.0).floor() };
+        let first = eye(0);
+        let eyes = [first, if views == 2 { eye(1) } else { first }];
+        Some((eyes, crate::makepad_math::dvec2(width, (inner.y * s).round())))
     }
 
     /// `Cx::xr_set_pose_lead`.
@@ -270,6 +301,7 @@ impl Cx {
         let state = Rc::new(XrState {
             time,
             head_pose: pose(&frame.head),
+            space: xr.space,
             order_counter: last.order_counter.wrapping_add(1),
             left_controller: controller(&frame.controllers[0]),
             right_controller: controller(&frame.controllers[1]),
@@ -281,10 +313,26 @@ impl Cx {
         // the XR pass draws with the new eyes
         // (what is redrawn from here is for the headset's frame: it paints no window)
         let in_xr = std::mem::replace(&mut self.in_xr_update, true);
+        self.xr_frame_due = true;
         let passes: Vec<_> = self.passes.id_iter().filter(|p| matches!(self.passes[*p].parent, CxDrawPassParent::Xr)).collect();
         for pass in passes { self.redraw_pass_and_child_passes(pass); }
         self.call_event_handler(&Event::XrUpdate(XrUpdateEvent { state, last }));
         self.in_xr_update = in_xr;
+    }
+
+    /// An `XrSpace`: the tracking space was set up again; the frames from here on carry its
+    /// generation (`XrState::space`).
+    pub(crate) fn hal_xr_space(&mut self, generation: u32) {
+        if let Some(xr) = self.hal.xr.as_mut() {
+            xr.space = generation;
+        }
+    }
+
+    pub(crate) fn hal_xr_display(&mut self, views: u32, kind: u32) {
+        if let Some(xr) = self.hal.xr.as_mut() {
+            xr.views = views.clamp(1, 2) as usize;
+            xr.display_kind = kind;
+        }
     }
 
     /// An `XrDepth`: the headset's environment depth. A header alone announces a newly
@@ -315,9 +363,13 @@ impl Cx {
             xr.env_depth_ns = display_ns;
             return;
         };
+        let all: Vec<u16> = raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        if DEPTH_TAP.load(std::sync::atomic::Ordering::Acquire) {
+            let kept = XrDepthTexels { display_ns, header, texels: all.as_slice().into() };
+            *NEWEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
+        }
         // (a readback still in flight when the app stopped wanting the field: dropped)
         if !ROOM_FIELD.load(std::sync::atomic::Ordering::Acquire) { return; }
-        let all: Vec<u16> = raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
         let Some(xr) = self.hal.xr.as_mut() else { return };
         if xr.depth_writer.is_none() {
             match makepad_tsdf::DepthWriter::new() {
@@ -381,6 +433,14 @@ impl Cx {
         u.depth_projection = projection; u.depth_projection_r = projection;
         u.camera_inv = inv; u.camera_inv_r = inv;
         Some(&xr.eye_uniforms[i])
+    }
+
+    /// The side-by-side pass reads one contiguous uniform block per view, in rect order.
+    pub(crate) fn hal_xr_view_uniforms(&mut self, base: &DrawPassUniforms, views: usize) -> Option<&[DrawPassUniforms]> {
+        for i in 0..views {
+            self.hal_xr_eye_uniforms(base, i)?;
+        }
+        Some(&self.hal.xr.as_ref()?.eye_uniforms[..views])
     }
 
     /// The uniforms of a multiview XR pass: the left eye's camera in the plain fields, the

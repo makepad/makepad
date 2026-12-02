@@ -66,12 +66,10 @@ pub const GST_STATE_PAUSED: c_uint = 3;
 pub const GST_STATE_PLAYING: c_uint = 4;
 
 pub const GST_STATE_CHANGE_FAILURE: c_int = 0;
-pub const GST_STATE_CHANGE_SUCCESS: c_int = 1;
 pub const GST_STATE_CHANGE_ASYNC: c_int = 2;
 pub const GST_STATE_CHANGE_NO_PREROLL: c_int = 3;
 
-/// Wait until state change completes (`gst_element_get_state` timeout).
-pub const GST_CLOCK_TIME_NONE: GstClockTime = u64::MAX;
+pub const GST_FLOW_OK: c_int = 0;
 
 // GstFormat
 pub const GST_FORMAT_TIME: c_int = 3;
@@ -80,6 +78,7 @@ pub const GST_FORMAT_TIME: c_int = 3;
 pub const GST_SEEK_FLAG_FLUSH: c_uint = 1 << 0;
 pub const GST_SEEK_FLAG_ACCURATE: c_uint = 1 << 1;
 pub const GST_SEEK_FLAG_KEY_UNIT: c_uint = 1 << 2;
+pub const GST_SEEK_FLAG_SEGMENT: c_uint = 1 << 3;
 
 // GstSeekType
 pub const GST_SEEK_TYPE_NONE: c_int = 0;
@@ -90,18 +89,13 @@ pub const GST_MESSAGE_EOS: c_uint = 1 << 0;
 pub const GST_MESSAGE_ERROR: c_uint = 1 << 1;
 pub const GST_MESSAGE_WARNING: c_uint = 1 << 2;
 pub const GST_MESSAGE_BUFFERING: c_uint = 1 << 5;
-pub const GST_MESSAGE_ELEMENT: c_uint = 1 << 15;
-pub const GST_MESSAGE_NEED_CONTEXT: c_uint = 1 << 29;
-pub const GST_MESSAGE_HAVE_CONTEXT: c_uint = 1 << 30;
+pub const GST_MESSAGE_SEGMENT_DONE: c_uint = 1 << 17;
 /// GST_MESSAGE_EXTENDED | 4
 pub const GST_MESSAGE_STREAM_COLLECTION: c_uint = 0x8000_0004;
-/// GST_MESSAGE_EXTENDED | 5
-pub const GST_MESSAGE_STREAMS_SELECTED: c_uint = 0x8000_0005;
 
 // GstStreamType
 pub const GST_STREAM_TYPE_AUDIO: c_uint = 1 << 1;
 pub const GST_STREAM_TYPE_VIDEO: c_uint = 1 << 2;
-pub const GST_STREAM_TYPE_TEXT: c_uint = 1 << 4;
 
 // GstMapFlags
 pub const GST_MAP_READ: c_uint = 1 << 0;
@@ -149,6 +143,8 @@ pub struct LibGStreamer {
         unsafe extern "C" fn(*mut GstElement, f64, c_int, c_uint, c_int, i64, c_int, i64) -> c_int,
     pub gst_element_query: unsafe extern "C" fn(*mut GstElement, *mut c_void) -> c_int,
     pub gst_element_send_event: unsafe extern "C" fn(*mut GstElement, *mut GstEvent) -> c_int,
+    pub gst_pipeline_use_clock: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    pub gst_system_clock_obtain: Option<unsafe extern "C" fn() -> *mut c_void>,
     // Building a custom audio-sink bin (`volume ! pulsesink`).
     pub gst_bin_new: Option<unsafe extern "C" fn(*const c_char) -> *mut GstElement>,
     pub gst_bin_add: Option<unsafe extern "C" fn(*mut GstElement, *mut GstElement) -> c_int>,
@@ -187,6 +183,8 @@ pub struct LibGStreamer {
     pub gst_caps_get_structure: unsafe extern "C" fn(*mut GstCaps, c_uint) -> *mut GstStructure,
     pub gst_structure_get_int:
         unsafe extern "C" fn(*mut GstStructure, *const c_char, *mut c_int) -> c_int,
+    pub gst_structure_get_fraction:
+        Option<unsafe extern "C" fn(*const GstStructure, *const c_char, *mut c_int, *mut c_int) -> c_int>,
     pub gst_structure_get_string:
         unsafe extern "C" fn(*mut GstStructure, *const c_char) -> *const c_char,
     pub gst_mini_object_unref: unsafe extern "C" fn(*mut GstMiniObject),
@@ -203,6 +201,8 @@ pub struct LibGStreamer {
     pub gst_registry_get: Option<unsafe extern "C" fn() -> *mut GstRegistry>,
     pub gst_registry_lookup_feature:
         Option<unsafe extern "C" fn(*mut GstRegistry, *const c_char) -> *mut GstPluginFeature>,
+    pub gst_element_factory_can_src_any_caps:
+        Option<unsafe extern "C" fn(*mut GstPluginFeature, *const GstCaps) -> c_int>,
     pub gst_plugin_feature_set_rank: Option<unsafe extern "C" fn(*mut GstPluginFeature, c_uint)>,
 
     // libgstapp-1.0.so.0
@@ -235,6 +235,15 @@ pub struct LibGStreamer {
     pub g_object_set_int64: unsafe extern "C" fn(*mut GObject, *const c_char, i64, *const c_void),
     pub g_object_get_int:
         unsafe extern "C" fn(*mut GObject, *const c_char, *mut c_int, *const c_void),
+    // The appsink's new-preroll and new-sample signals have the same callback signature.
+    pub g_signal_connect_data: unsafe extern "C" fn(
+        *mut GObject,
+        *const c_char,
+        unsafe extern "C" fn(*mut GstElement, *mut c_void) -> c_int,
+        *mut c_void,
+        unsafe extern "C" fn(*mut c_void, *mut c_void),
+        c_uint,
+    ) -> c_ulong,
     // libglib-2.0.so.0
     pub g_free: unsafe extern "C" fn(*mut c_void),
     pub g_error_free: unsafe extern "C" fn(*mut GError),
@@ -275,6 +284,8 @@ impl LibGStreamer {
             gst_element_seek: gst.get_symbol("gst_element_seek").ok()?,
             gst_element_query: gst.get_symbol("gst_element_query").ok()?,
             gst_element_send_event: gst.get_symbol("gst_element_send_event").ok()?,
+            gst_pipeline_use_clock: gst.get_symbol("gst_pipeline_use_clock").ok(),
+            gst_system_clock_obtain: gst.get_symbol("gst_system_clock_obtain").ok(),
             gst_bin_new: gst.get_symbol("gst_bin_new").ok(),
             gst_bin_add: gst.get_symbol("gst_bin_add").ok(),
             gst_element_link: gst.get_symbol("gst_element_link").ok(),
@@ -311,6 +322,7 @@ impl LibGStreamer {
             gst_caps_unref: gst.get_symbol("gst_caps_unref").ok()?,
             gst_caps_get_structure: gst.get_symbol("gst_caps_get_structure").ok()?,
             gst_structure_get_int: gst.get_symbol("gst_structure_get_int").ok()?,
+            gst_structure_get_fraction: gst.get_symbol("gst_structure_get_fraction").ok(),
             gst_structure_get_string: gst.get_symbol("gst_structure_get_string").ok()?,
             gst_mini_object_unref: gst.get_symbol("gst_mini_object_unref").ok()?,
             gst_event_new_select_streams: gst.get_symbol("gst_event_new_select_streams").ok(),
@@ -324,6 +336,9 @@ impl LibGStreamer {
             gst_tag_list_get_string: gst.get_symbol("gst_tag_list_get_string").ok(),
             gst_registry_get: gst.get_symbol("gst_registry_get").ok(),
             gst_registry_lookup_feature: gst.get_symbol("gst_registry_lookup_feature").ok(),
+            gst_element_factory_can_src_any_caps: gst
+                .get_symbol("gst_element_factory_can_src_any_caps")
+                .ok(),
             gst_plugin_feature_set_rank: gst.get_symbol("gst_plugin_feature_set_rank").ok(),
 
             gst_app_sink_try_pull_preroll: gstapp
@@ -355,6 +370,7 @@ impl LibGStreamer {
             g_object_set_double: gobject.get_symbol("g_object_set").ok()?,
             g_object_set_int64: gobject.get_symbol("g_object_set").ok()?,
             g_object_get_int: gobject.get_symbol("g_object_get").ok()?,
+            g_signal_connect_data: gobject.get_symbol("g_signal_connect_data").ok()?,
             g_free: glib.get_symbol("g_free").ok()?,
             g_error_free: glib.get_symbol("g_error_free").ok()?,
             g_list_append: glib.get_symbol("g_list_append").ok(),
@@ -452,11 +468,14 @@ impl LibGStreamer {
         }
     }
 
-    /// True when a decoder that can output DMA-Buf memory is registered.
+    /// A decoder counts only when its source pad template offers `memory:DMABuf`.
+    /// Otherwise caps negotiation would fail and force a pipeline rebuild on every open.
     pub fn has_hardware_dmabuf_decoder(&self) -> bool {
-        let (Some(get_registry), Some(lookup)) =
-            (self.gst_registry_get, self.gst_registry_lookup_feature)
-        else {
+        let (Some(get_registry), Some(lookup), Some(can_src_any_caps)) = (
+            self.gst_registry_get,
+            self.gst_registry_lookup_feature,
+            self.gst_element_factory_can_src_any_caps,
+        ) else {
             return false;
         };
         unsafe {
@@ -464,7 +483,11 @@ impl LibGStreamer {
             if registry.is_null() {
                 return false;
             }
-            for name in [
+            let caps = (self.gst_caps_from_string)(c"video/x-raw(memory:DMABuf)".as_ptr());
+            if caps.is_null() {
+                return false;
+            }
+            let has_decoder = [
                 "vah264dec",
                 "vah265dec",
                 "vavp9dec",
@@ -478,15 +501,20 @@ impl LibGStreamer {
                 "nvh265dec",
                 "nvdec",
                 "nvv4l2decoder",
-            ] {
+            ]
+            .into_iter()
+            .any(|name| {
                 let cname = CString::new(name).unwrap();
                 let feature = lookup(registry, cname.as_ptr());
-                if !feature.is_null() {
-                    (self.gst_object_unref)(feature as *mut c_void);
-                    return true;
+                if feature.is_null() {
+                    return false;
                 }
-            }
-            false
+                let supports_dmabuf = can_src_any_caps(feature, caps) != 0;
+                (self.gst_object_unref)(feature as *mut c_void);
+                supports_dmabuf
+            });
+            (self.gst_caps_unref)(caps);
+            has_decoder
         }
     }
 }

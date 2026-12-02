@@ -8,11 +8,15 @@
 
 use super::util::OSError;
 use super::Signal;
-use crate::media::{camera_layout, name_hash, pack_camera_frame, CameraFrameData, CameraPlane, VideoFormatInfo, VideoInputInfo, VideoPixel};
+use crate::media::{camera_layout, name_hash, pack_camera_frame, CameraCalibration, CameraExposure, CameraFrameData, CameraPlane, VideoFormatInfo, VideoInputInfo, VideoPixel};
 use makepad_apple_sys::*;
 use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
+
+relax_api::option_layouts! {
+    CameraStreamKey,
+}
 
 /// Slots of `VideoInput`, as `MAX_VIDEO_DEVICE_INDEX` of the app side.
 pub const MAX_VIDEO_DEVICE_INDEX: usize = 32;
@@ -78,7 +82,6 @@ struct CameraStreamNode {
 unsafe impl Send for CameraStreamNode {}
 
 pub struct AvCaptureAccess {
-    pub access_granted: bool,
     inputs: Vec<AvVideoInput>,
     streams: HashMap<CameraStreamKey, CameraStreamNode>,
     slot_streams: [Option<CameraStreamKey>; MAX_VIDEO_DEVICE_INDEX],
@@ -146,6 +149,7 @@ impl CameraStreamNode {
                                 CameraPlane { row_stride: y_stride as u32, pixel_stride: 1, bytes: y_slice },
                                 CameraPlane { row_stride: uv_stride as u32, pixel_stride: 2, bytes: uv_slice },
                             ],
+                            exposure: CameraExposure::default(),
                         })
                     })
                 } else {
@@ -161,6 +165,7 @@ impl CameraStreamNode {
                             matrix: 0,
                             display_rotation: 0,
                             planes: vec![CameraPlane { row_stride: bytes_per_row as u32, pixel_stride: 2, bytes: packed }],
+                            exposure: CameraExposure::default(),
                         })
                     })
                 };
@@ -243,10 +248,9 @@ impl CameraStreamNode {
 
 impl AvCaptureAccess {
     pub fn new(change_signal: Signal, frame_signal: Signal) -> Arc<Mutex<Self>> {
-        Self::observe_device_changes(change_signal.clone());
+        Self::observe_device_changes(change_signal);
 
-        let capture_access = Arc::new(Mutex::new(Self {
-            access_granted: false,
+        Arc::new(Mutex::new(Self {
             inputs: Default::default(),
             streams: Default::default(),
             slot_streams: [None; MAX_VIDEO_DEVICE_INDEX],
@@ -255,22 +259,7 @@ impl AvCaptureAccess {
             routes: Arc::new(Mutex::new([None; MAX_VIDEO_DEVICE_INDEX])),
             frames: Frames::default(),
             signal: frame_signal,
-        }));
-
-        let capture_access_clone = capture_access.clone();
-        let request_cb = objc_block!(move |accept: BOOL| {
-            let accept = accept == YES;
-            capture_access_clone.lock().unwrap_or_else(|e| e.into_inner()).access_granted = accept;
-            if !accept {
-                return;
-            }
-            change_signal.set();
-        });
-        unsafe {
-            let () = msg_send![class!(AVCaptureDevice), requestAccessForMediaType: AVMediaTypeVideo completionHandler: &request_cb];
-        }
-
-        capture_access
+        }))
     }
 
     /// The frames the capture queues left.
@@ -360,6 +349,13 @@ impl AvCaptureAccess {
     }
 
     pub fn get_updated_descs(&mut self) -> Vec<VideoInputInfo> {
+        if super::permission::check(crate::media::permission_kind::CAMERA) != crate::media::permission_status::GRANTED {
+            self.inputs.clear();
+            for (_, stream) in self.streams.drain() {
+                stream.stop_session();
+            }
+            return Vec::new();
+        }
         unsafe {
             let types: ObjcId = msg_send![class!(NSMutableArray), array];
             let () = msg_send![types, addObject: str_to_nsstring("AVCaptureDeviceTypeBuiltInDualCamera")];
@@ -443,7 +439,7 @@ impl AvCaptureAccess {
                 }
                 inputs.push(AvVideoInput {
                     device_obj: RcObjcId::from_unowned(NonNull::new(device_obj).unwrap()),
-                    desc: VideoInputInfo { id: name_hash(&uuid), name, sensor_orientation: sensor_orientation(device_obj), formats },
+                    desc: VideoInputInfo { id: name_hash(&uuid), name, sensor_orientation: sensor_orientation(device_obj), formats, calibration: CameraCalibration::default() },
                     av_formats,
                 });
             }

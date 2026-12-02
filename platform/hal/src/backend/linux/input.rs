@@ -249,18 +249,26 @@ pub(super) fn shortcut(modifiers: u32) -> bool {
 pub(super) fn printable(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(char::is_control)
 }
+
+/// Whether a caption press follows the first by under 350 ms and under 5 points on each axis.
+pub(super) fn closes_caption_double(elapsed_ms: u64, dx: f64, dy: f64) -> bool {
+    elapsed_ms < 350 && dx.abs() < 5.0 && dy.abs() < 5.0
+}
+
 pub(super) fn button(code: u32) -> u32 {
     match code {
         0x110 | 1 => 1,
         0x111 | 3 => 2,
         0x112 | 2 => 4,
-        0x113 | 8 => 8,
-        0x114 | 9 => 16,
+        // most mice send their back/forward thumb buttons as BTN_SIDE/BTN_EXTRA (X11 buttons 8/9),
+        // but some send BTN_BACK (0x116)/BTN_FORWARD (0x115)
+        0x113 | 0x116 | 8 => 8,
+        0x114 | 0x115 | 9 => 16,
         _ => 0,
     }
 }
 
-pub(super) fn cursor_name(cursor: u32) -> &'static CStr {
+fn cursor_name(cursor: u32) -> &'static CStr {
     match cursor {
         2 => c"crosshair",
         3 => c"pointer",
@@ -289,6 +297,16 @@ pub(super) fn cursor_name(cursor: u32) -> &'static CStr {
     }
 }
 
+pub(super) fn cursor_names(cursor: u32) -> impl Iterator<Item = &'static CStr> {
+    // `closedhand` is the Qt/KDE name; `fleur` is a core X cursor, so on X11 it always loads.
+    let fallbacks: &[&CStr] = if cursor == crate::types::cursor::GRABBING {
+        &[c"closedhand", c"fleur"]
+    } else {
+        &[]
+    };
+    std::iter::once(cursor_name(cursor)).chain(fallbacks.iter().copied())
+}
+
 pub(super) const TEXT_MIMES: [&str; 4] = [
     "text/plain;charset=utf-8",
     "UTF8_STRING",
@@ -296,19 +314,217 @@ pub(super) const TEXT_MIMES: [&str; 4] = [
     "STRING",
 ];
 pub(super) const URI_MIME: &str = "text/uri-list";
+pub(super) const GNOME_FILES_MIME: &str = "x-special/gnome-copied-files";
 pub(super) const PNG_MIME: &str = "image/png";
+pub(super) const IMAGE_MIMES: [&str; 4] = [PNG_MIME, "image/jpeg", "image/webp", "image/bmp"];
+pub(super) const HTML_MIME: &str = "text/html";
+pub(super) const MARKDOWN_MIME: &str = "text/markdown";
+
+pub(super) fn drag_mimes() -> impl Iterator<Item = &'static str> {
+    [URI_MIME, GNOME_FILES_MIME]
+        .into_iter()
+        .chain(IMAGE_MIMES)
+        .chain(TEXT_MIMES)
+}
+
+pub(super) fn preferred_drag_mime(mimes: &[String]) -> Option<&str> {
+    drag_mimes().find(|mime| mimes.iter().any(|m| m == mime))
+}
+
+/// A rich read requests one representation of each kind. The paste chord inserts text.
+pub(super) fn clipboard_mimes(
+    rich: bool,
+    mut offered: impl FnMut(&str) -> bool,
+) -> Vec<&'static str> {
+    let mut wanted = Vec::new();
+    wanted.extend(TEXT_MIMES.into_iter().find(|m| offered(m)));
+    wanted.extend(
+        [URI_MIME, GNOME_FILES_MIME]
+            .into_iter()
+            .find(|m| offered(m)),
+    );
+    if rich {
+        wanted.extend(
+            [PNG_MIME, "image/bmp", "image/jpeg"]
+                .into_iter()
+                .find(|m| offered(m)),
+        );
+        wanted.extend(
+            [HTML_MIME, MARKDOWN_MIME]
+                .into_iter()
+                .filter(|m| offered(m)),
+        );
+    }
+    wanted
+}
+
+fn image_extension(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        PNG_MIME => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => return None,
+    })
+}
+
+pub(super) fn preview_drag_items(mime: &str) -> Vec<(u32, String)> {
+    let extension = match mime {
+        URI_MIME | GNOME_FILES_MIME => "file",
+        m if TEXT_MIMES.contains(&m) => return vec![(input::drag_item::STRING, String::new())],
+        m => match image_extension(m) {
+            Some(ext) => ext,
+            None => return Vec::new(),
+        },
+    };
+    vec![(input::drag_item::FILE, format!("drop.{extension}"))]
+}
+
+pub(super) fn materialize_dropped_image(mime: &str, bytes: &[u8]) -> Option<(u32, String)> {
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        time::SystemTime,
+    };
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    let ext = image_extension(mime)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    // On a shared /tmp another user may already own the default name. Only
+    // return paths in a real directory whose entries that user cannot replace.
+    let uid = unsafe { getuid() };
+    let tmp = std::env::temp_dir();
+    let dir = [
+        tmp.join("makepad-drop"),
+        tmp.join(format!("makepad-drop-{uid}")),
+    ]
+    .into_iter()
+    .find(|dir| {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .is_ok()
+            && fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0)
+    })?;
+    let time = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let pid = std::process::id();
+    // Exclusive creation also covers concurrent drops within one clock tick.
+    for seq in 0u64.. {
+        let path = dir.join(format!("drop-{pid}-{time}-{seq}.{ext}"));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if file.write_all(bytes).is_err() {
+            let _ = fs::remove_file(path);
+            return None;
+        }
+        return Some((input::drag_item::FILE, path.to_string_lossy().into_owned()));
+    }
+    None
+}
+
+fn bmp_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let u32_at = |at| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let u16_at = |at| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let offset = u32_at(10)? as usize;
+    let header = u32_at(14)? as usize;
+    let width = u32_at(18)? as i32;
+    let height = u32_at(22)? as i32;
+    if bytes.get(..2)? != b"BM"
+        || header < 40
+        || offset < header.checked_add(14)?
+        || width <= 0
+        || height == 0
+        || u16_at(26)? != 1
+        || u32_at(30)? != 0
+    {
+        return None;
+    }
+    let pixel_size = match u16_at(28)? {
+        24 => 3,
+        32 => 4, // BI_RGB stores BGRX; the reserved byte is not alpha.
+        _ => return None,
+    };
+    let row_len = (width as usize).checked_mul(pixel_size)?;
+    let stride = row_len.checked_add(3)? & !3;
+    let rows = height.unsigned_abs() as usize;
+    let pixels = bytes.get(offset..)?.get(..stride.checked_mul(rows)?)?;
+    let mut rgba = Vec::with_capacity((width as usize).checked_mul(rows)?.checked_mul(4)?);
+    for y in 0..rows {
+        let start = (if height > 0 { rows - y - 1 } else { y }) * stride;
+        for bgr in pixels[start..start + row_len].chunks_exact(pixel_size) {
+            rgba.extend_from_slice(&[bgr[2], bgr[1], bgr[0], 255]);
+        }
+    }
+    Some(crate::automation::png_rgba(
+        width as u32,
+        rows as u32,
+        &rgba,
+    ))
+}
+
+fn jpeg_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use makepad_zune_jpeg::{
+        makepad_zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+        JpegDecoder,
+    };
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let rgba = decoder.decode().ok()?;
+    let (width, height) = decoder.dimensions()?;
+    Some(crate::automation::png_rgba(
+        width as u32,
+        height as u32,
+        &rgba,
+    ))
+}
+
+fn uri_lines<'a>(mime: &str, text: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut lines = text.trim_end_matches('\0').lines().map(str::trim);
+    let valid = mime != GNOME_FILES_MIME || matches!(lines.next(), Some("copy" | "cut"));
+    lines.filter(move |s| valid && !s.is_empty() && !s.starts_with('#'))
+}
 
 pub(super) fn decode_clipboard(content: &mut ClipboardData, mime: &str, bytes: Vec<u8>) {
     if mime == PNG_MIME {
         content.png = bytes;
-    } else if mime == URI_MIME {
-        for uri in String::from_utf8_lossy(&bytes).lines().map(str::trim) {
+    } else if mime == "image/bmp" && content.png.is_empty() {
+        content.png = bmp_to_png(&bytes).unwrap_or_default();
+    } else if mime == "image/jpeg" && content.png.is_empty() {
+        content.png = jpeg_to_png(&bytes).unwrap_or_default();
+    } else if matches!(mime, URI_MIME | GNOME_FILES_MIME) {
+        let mut seen: std::collections::HashSet<_> =
+            content.files.iter().map(|(_, p)| p.clone()).collect();
+        for uri in uri_lines(mime, &String::from_utf8_lossy(&bytes)) {
             if let Some(path) = file_url_path(uri) {
-                content.files.push((uri.to_string(), path));
+                if seen.insert(path.clone()) {
+                    content.files.push((uri.to_string(), path));
+                }
             }
         }
-    } else if TEXT_MIMES.contains(&mime) {
-        content.text = String::from_utf8_lossy(&bytes)
+    } else if TEXT_MIMES.contains(&mime) || mime == HTML_MIME || mime == MARKDOWN_MIME {
+        let text = match mime {
+            HTML_MIME => &mut content.html,
+            MARKDOWN_MIME => &mut content.markdown,
+            _ => &mut content.text,
+        };
+        *text = String::from_utf8_lossy(&bytes)
             .trim_end_matches('\0')
             .to_string();
     }
@@ -340,20 +556,16 @@ fn file_url_path(uri: &str) -> Option<String> {
 }
 
 pub(super) fn decode_items(mime: &str, bytes: &[u8]) -> Vec<(u32, String)> {
-    if mime == URI_MIME {
-        String::from_utf8_lossy(bytes)
-            .lines()
-            .filter_map(|line| {
-                let uri = line.trim();
-                if uri.is_empty() || uri.starts_with('#') {
-                    return None;
-                }
-                Some(match file_url_path(uri) {
-                    Some(path) => (input::drag_item::FILE, path),
-                    None => (input::drag_item::STRING, uri.to_string()),
-                })
+    if matches!(mime, URI_MIME | GNOME_FILES_MIME) {
+        uri_lines(mime, &String::from_utf8_lossy(bytes))
+            .filter_map(|uri| match file_url_path(uri) {
+                Some(path) => Some((input::drag_item::FILE, path)),
+                None if mime == URI_MIME => Some((input::drag_item::STRING, uri.to_string())),
+                None => None,
             })
             .collect()
+    } else if IMAGE_MIMES.contains(&mime) {
+        materialize_dropped_image(mime, bytes).into_iter().collect()
     } else {
         vec![(
             input::drag_item::STRING,
@@ -363,6 +575,41 @@ pub(super) fn decode_items(mime: &str, bytes: &[u8]) -> Vec<(u32, String)> {
         )]
     }
 }
+
+/// Keep raw images in memory until the app accepts the drop. Leaving a target or
+/// refusing its final position must not leave a file from a speculative read.
+#[derive(Default)]
+pub(super) struct DragData {
+    pub items: Vec<(u32, String)>,
+    image: Option<(String, Vec<u8>)>,
+}
+
+impl DragData {
+    pub fn read(&mut self, mime: &str, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if IMAGE_MIMES.contains(&mime) {
+            self.image = Some((mime.to_owned(), bytes));
+        } else {
+            self.items.extend(decode_items(mime, &bytes));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.image.is_none()
+    }
+
+    pub fn finish(self, accepted: bool) -> Vec<(u32, String)> {
+        if let Some((mime, bytes)) = self.image {
+            if accepted {
+                return decode_items(&mime, &bytes);
+            }
+        }
+        self.items
+    }
+}
+
 pub(super) fn encode_uris(items: &[(u32, String)]) -> Vec<u8> {
     let mut out = String::new();
     for (_, path) in items
@@ -501,5 +748,187 @@ pub(super) fn keycode(keysym: u32) -> KeyCode {
         0x0027 => KeyCode::Quote,
 
         _ => KeyCode::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gnome_copied_files_decodes_clipboard_and_drag_items() {
+        let paths = ["/home/user/a b.png", "/tmp/c.jpg"];
+        let uris = "file:///home/user/a%20b.png\n\nfile:///tmp/c.jpg\n";
+        for action in ["copy", "cut"] {
+            let bytes = format!("{action}\r\n{uris}").into_bytes();
+            let items = decode_items(GNOME_FILES_MIME, &bytes);
+            assert_eq!(items, paths.map(|p| (input::drag_item::FILE, p.into())));
+            let mut data = ClipboardData::default();
+            decode_clipboard(
+                &mut data,
+                URI_MIME,
+                b"file://localhost/home/user/a%20b.png".to_vec(),
+            );
+            decode_clipboard(&mut data, GNOME_FILES_MIME, bytes);
+            decode_clipboard(&mut data, URI_MIME, uris.as_bytes().to_vec());
+            assert_eq!(
+                data.files
+                    .iter()
+                    .map(|(_, p)| p.as_str())
+                    .collect::<Vec<_>>(),
+                paths
+            );
+        }
+        assert!(decode_items(GNOME_FILES_MIME, uris.as_bytes()).is_empty());
+        assert!(decode_items(GNOME_FILES_MIME, b"copy\nhttps://example.org/image").is_empty());
+    }
+
+    #[test]
+    fn preferred_drag_mime_orders_uri_gnome_image_text() {
+        let ordered = [
+            URI_MIME,
+            GNOME_FILES_MIME,
+            PNG_MIME,
+            "image/jpeg",
+            "image/webp",
+            "image/bmp",
+            TEXT_MIMES[0],
+        ];
+        let mut offered = vec!["application/unknown".to_owned()];
+        assert_eq!(preferred_drag_mime(&offered), None);
+        for mime in ordered.into_iter().rev() {
+            offered.push(mime.into());
+            assert_eq!(preferred_drag_mime(&offered), Some(mime));
+        }
+        for (mime, name) in ordered.into_iter().zip([
+            "drop.file",
+            "drop.file",
+            "drop.png",
+            "drop.jpg",
+            "drop.webp",
+            "drop.bmp",
+        ]) {
+            assert_eq!(
+                preview_drag_items(mime),
+                [(input::drag_item::FILE, name.into())]
+            );
+        }
+        assert_eq!(
+            preview_drag_items(TEXT_MIMES[0]),
+            [(input::drag_item::STRING, String::new())]
+        );
+        assert_eq!(
+            clipboard_mimes(true, |m| ordered.contains(&m)),
+            [TEXT_MIMES[0], URI_MIME, PNG_MIME]
+        );
+        assert_eq!(
+            clipboard_mimes(true, |m| [GNOME_FILES_MIME, "image/webp", "image/jpeg"]
+                .contains(&m)),
+            [GNOME_FILES_MIME, "image/jpeg"]
+        );
+        assert_eq!(
+            clipboard_mimes(false, |m| ordered.contains(&m)),
+            [TEXT_MIMES[0], URI_MIME]
+        );
+    }
+
+    // One grey pixel, with a single quantization table and one zero code for DC and AC.
+    fn gray_jpeg() -> Vec<u8> {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        jpeg.extend([0xff, 0xc4, 0, 38]);
+        for table in [0, 0x10] {
+            jpeg.extend([table, 1]);
+            jpeg.extend([0; 16]);
+        }
+        jpeg.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
+        jpeg
+    }
+
+    #[test]
+    fn materialize_dropped_image_writes_temp_file() {
+        let png = crate::automation::png_rgba(1, 1, &[1, 2, 3, 255]);
+        for (mime, ext, bytes) in [(PNG_MIME, "png", png), ("image/jpeg", "jpg", gray_jpeg())] {
+            let (kind, path) = materialize_dropped_image(mime, &bytes).unwrap();
+            let stored = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(kind, input::drag_item::FILE);
+            assert_eq!(std::path::Path::new(&path).extension().unwrap(), ext);
+            assert_eq!(stored, bytes);
+        }
+        assert!(materialize_dropped_image(PNG_MIME, &[]).is_none());
+        assert!(materialize_dropped_image("text/plain", b"text").is_none());
+        for accepted in [false, true] {
+            let mut drop = DragData::default();
+            drop.read("image/webp", b"raw WebP payload".to_vec());
+            assert!(!drop.is_empty());
+            assert!(drop.items.is_empty(), "a hover must not create a file");
+            let items = drop.finish(accepted);
+            if accepted {
+                let [(kind, path)] = items.as_slice() else {
+                    panic!("expected one image file")
+                };
+                let stored = std::fs::read(path).unwrap();
+                std::fs::remove_file(path).unwrap();
+                assert_eq!(*kind, input::drag_item::FILE);
+                assert!(path.ends_with(".webp"));
+                assert_eq!(stored, b"raw WebP payload");
+            } else {
+                assert!(items.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn bmp_clipboard_decodes_to_valid_png() {
+        let mut bmp = vec![0; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&70u32.to_le_bytes());
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 2;
+        bmp[22] = 2;
+        bmp[26] = 1;
+        bmp[28] = 24;
+        // Bottom-up BGR with two bytes of row padding.
+        bmp.extend([255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
+        let expected = crate::automation::png_rgba(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255,
+            ],
+        );
+        let mut data = ClipboardData::default();
+        decode_clipboard(&mut data, "image/bmp", bmp.clone());
+        assert_eq!(&data.png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&data.png[12..24], b"IHDR\0\0\0\x02\0\0\0\x02");
+        assert_eq!(data.png, expected);
+        assert!(bmp_to_png(&bmp[..69]).is_none());
+        bmp[22..26].copy_from_slice(&(-2i32).to_le_bytes());
+        bmp[28] = 32;
+        bmp[54..].copy_from_slice(&[0, 0, 255, 0, 255, 255, 255, 0, 255, 0, 0, 0, 0, 255, 0, 0]);
+        assert_eq!(bmp_to_png(&bmp), Some(expected));
+
+        let mut data = ClipboardData::default();
+        decode_clipboard(&mut data, "image/jpeg", gray_jpeg());
+        assert_eq!(
+            data.png,
+            crate::automation::png_rgba(1, 1, &[128, 128, 128, 255])
+        );
+        let original = crate::automation::png_rgba(1, 1, &[1, 2, 3, 4]);
+        decode_clipboard(&mut data, PNG_MIME, original.clone());
+        decode_clipboard(&mut data, "image/bmp", bmp);
+        assert_eq!(data.png, original);
+    }
+
+    #[test]
+    fn caption_double_is_under_350_ms_and_5_points() {
+        assert!(closes_caption_double(349, 4.9, -4.9), "just inside all three bounds");
+        assert!(closes_caption_double(0, 0.0, 0.0), "zero elapsed time and distance are valid");
+        assert!(!closes_caption_double(350, 0.0, 0.0), "350 ms is outside the time bound");
+        assert!(!closes_caption_double(0, 5.0, 0.0), "5 points is outside the horizontal bound");
+        assert!(!closes_caption_double(0, 0.0, -5.0), "-5 points is outside the vertical bound");
     }
 }

@@ -19,6 +19,8 @@
 //! web view (macOS, iOS: tvOS has no WebKit) and location (macOS, iOS: tvOS has no
 //! continuous updates).
 
+#[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+pub(crate) mod ar;
 mod audio;
 #[cfg(target_os = "macos")]
 mod audio_tap;
@@ -115,6 +117,8 @@ pub(crate) fn external_texture(fmt: u32, w: u32, h: u32) -> TextureObj {
 
 /// What one session has running.
 struct SessionMedia {
+    #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+    ar: Option<ar::ArSession>,
     players: HashMap<u64, video::Player>,
     audio: Option<Arc<Mutex<audio::AudioUnitAccess>>>,
     audio_change: Signal,
@@ -142,6 +146,8 @@ struct SessionMedia {
 impl SessionMedia {
     fn new(sid: u32) -> SessionMedia {
         SessionMedia {
+            #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+            ar: None,
             players: HashMap::new(),
             audio: None,
             audio_change: Signal::new(sid),
@@ -209,9 +215,38 @@ impl Media {
         Media::default()
     }
 
+    /// The backend draws with another device: every player makes its texture cache on it.
+    pub fn device_replaced(&mut self, device: ObjcId) {
+        for sm in self.sessions.values_mut() {
+            for player in sm.players.values_mut() {
+                player.device_replaced(device);
+            }
+        }
+    }
+
     /// Executes a media command. False when the command is not one of this module's.
     pub fn command(&mut self, sink: &mut dyn Sink, s: &mut Session, c: &HalCmd) -> bool {
         match *c {
+            #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+            HalCmd::ArStart { flags } => {
+                let sm = self.sessions.entry(s.id).or_insert_with(|| SessionMedia::new(s.id));
+                if sm.ar.as_mut().is_some_and(|ar| ar.reconfigure(flags)) { return true; }
+                if let Some(ar) = sm.ar.take() { ar.stop(&mut s.events); }
+                match ar::ArSession::start(s.id, flags) {
+                    Ok(ar) => sm.ar = Some(ar),
+                    Err(code) => s.events.ar_state(crate::ar_state::FAILED, code),
+                }
+                true
+            }
+            #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+            HalCmd::ArStop {} => {
+                if let Some(ar) = self.sessions.get_mut(&s.id).and_then(|sm| sm.ar.take()) {
+                    ar.stop(&mut s.events);
+                } else {
+                    s.events.ar_state(crate::ar_state::STOPPED, 0);
+                }
+                true
+            }
             HalCmd::VideoPrepare { tex, mode, video, y, u, v, src } => {
                 self.video_prepare(sink, s, tex, mode, video, [y, u, v], src);
                 true
@@ -247,7 +282,7 @@ impl Media {
                 let entry = audio::Entry::from_cmd(entry, ctx);
                 // waits for a block of the old entry that is running: when this returns the old
                 // entry is not called any more
-                *lock(&slot) = entry;
+                slot.replace(entry);
                 true
             }
             HalCmd::Midi { op, port, data, ports } => {
@@ -338,6 +373,10 @@ impl Media {
             HalCmd::VideoInput { consumers, inputs } => {
                 let sm = self.sessions.entry(s.id).or_insert_with(|| SessionMedia::new(s.id));
                 let camera = sm.camera();
+                if inputs == crate::media::REFRESH_VIDEO_INPUTS {
+                    sm.camera_change.set();
+                    return true;
+                }
                 let ids = read_u64s(inputs);
                 let pairs: Vec<(u64, u64)> = ids.chunks_exact(2).map(|p| (p[0], p[1])).collect();
                 lock(&camera).use_video_input(&pairs, consumers);
@@ -366,6 +405,11 @@ impl Media {
             }
             HalCmd::Permission { op, kind, req } => {
                 let sm = self.sessions.entry(s.id).or_insert_with(|| SessionMedia::new(s.id));
+                #[cfg(target_os = "macos")]
+                if kind == permission_kind::SCREEN_CAPTURE && op == permission_op::REQUEST {
+                    permission::request_screen_capture(req, sm.permissions.clone(), sm.system.clone());
+                    return true;
+                }
                 let current = permission::check(kind);
                 let ask = op == permission_op::REQUEST && current == permission_status::NOT_DETERMINED;
                 match (ask, kind) {
@@ -485,6 +529,8 @@ impl Media {
     /// the OS threads left for the session into events.
     pub fn step(&mut self, sink: &mut dyn Sink, s: &mut Session) {
         let Some(sm) = self.sessions.get_mut(&s.id) else { return };
+        #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+        if let Some(ar) = &sm.ar { ar.step(&mut s.events); }
         if sm.camera_change.take() {
             if let Some(camera) = &sm.camera {
                 let inputs = lock(camera).get_updated_descs();
@@ -510,6 +556,9 @@ impl Media {
                 s.events.native_layer_state(id, layer_state::REALIZED, if supported { layer_mode::COMPOSITED } else { layer_mode::UNSUPPORTED }, 0, b"");
             }
             for (req, kind, status) in std::mem::take(&mut *lock(&sm.permissions)) {
+                if kind == permission_kind::CAMERA && status == permission_status::GRANTED && sm.camera.is_some() {
+                    sm.camera_change.set();
+                }
                 s.events.permission(req, kind, status);
             }
             #[cfg(not(target_os = "tvos"))]
@@ -595,6 +644,9 @@ impl Media {
                 }
                 s.events.video_frame(video, p.current_position_ms(), bits, info.matrix);
             }
+            if p.take_completed() {
+                s.events.video_status(video, video_status::COMPLETED, b"");
+            }
         }
     }
 
@@ -607,6 +659,8 @@ impl Media {
     /// The session is closing: everything it started stops.
     pub fn session_closed(&mut self, sid: u32) {
         if let Some(mut sm) = self.sessions.remove(&sid) {
+            #[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+            drop(sm.ar.take());
             for (_, mut p) in sm.players.drain() {
                 p.cleanup();
             }
@@ -618,7 +672,7 @@ impl Media {
             if let Some(audio) = sm.audio.take() {
                 let access = lock(&audio);
                 for slot in access.input_cb.iter().chain(access.output_cb.iter()) {
-                    *lock(slot) = None;
+                    slot.replace(None);
                 }
             }
         }

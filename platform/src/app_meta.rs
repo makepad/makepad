@@ -30,8 +30,7 @@ pub struct AppBuildMeta {
 
 static APP_BUILD_META: OnceLock<AppBuildMeta> = OnceLock::new();
 
-/// Called by `app_main!` (through `_app_main_event_closure!`) before
-/// `init_cx_os`. The first call wins.
+/// Native app startup sets this before confinement. The first call wins.
 #[doc(hidden)]
 pub fn set_app_build_meta(meta: AppBuildMeta) {
     let _ = APP_BUILD_META.set(meta);
@@ -77,10 +76,8 @@ macro_rules! _app_build_meta {
 // `__TEXT,__info_plist` section. CoreFoundation reads that section for an
 // executable that is not inside a `.app` (a `cargo run` launch): macOS takes
 // the application menu's title from its CFBundleName, whatever NSMenu title
-// the app sets. The embedded plist wins over the `Info.plist` platform's
-// build script writes beside the executables (the fallback for binaries that
-// do not start through `app_main!`). In a `.app` the bundle's own
-// Contents/Info.plist is used instead.
+// the app sets. The embedded section supplies the unbundled app's only
+// Info.plist. In a `.app`, CoreFoundation reads Contents/Info.plist.
 
 const INFO_PLIST_PARTS: [&str; 4] = [
     r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -109,6 +106,8 @@ const INFO_PLIST_PARTS: [&str; 4] = [
     <string>Used to capture camera video when you request it.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Used to capture microphone audio when you request it.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Used to turn your speech into text when you request it.</string>
     <key>NSLocationUsageDescription</key>
     <string>Used to show your position on the map.</string>
     <key>NSLocationWhenInUseUsageDescription</key>

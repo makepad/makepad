@@ -1,4 +1,11 @@
+#[path = "confirmation.rs"]
+mod confirmation;
+
 use crate::file_dialogs::{FileDialog, VirtualFileLimits};
+use crate::print::{PrintId, PrintJob};
+use crate::script::HostGrants;
+
+use crate::ar::{ArCaps, ArConfig, ArHit, ThermalState};
 
 use {
     crate::{
@@ -7,13 +14,14 @@ use {
         cx::{Cx, CxRef, GpuBackend, OsType, XrCapabilities},
         display_context::{NativeAppearance, ScreenOrientation, SystemBarAppearance},
         draw_list::DrawListId,
-        draw_pass::{CxDrawPassParent, CxDrawPassRect, DrawPassId},
+        draw_pass::{CxDrawPassParent, CxDrawPassRect, DrawPassId, PassReader},
         dvec2,
-        event::keyboard::CharOffset,
+        event::keyboard::{CharOffset, ClipboardWrite},
         event::xr::XrAnchor,
         event::{
             video_playback::CameraPreviewMode, DigitId, DragItem, Event, NextFrame, QuitReason,
-            QuitRequestedEvent, ScrollDirection, ScrollEvent, Timer, Trigger, VideoSource,
+            QuitRequestedEvent, ScrollDirection, ScrollEvent, Timer, TouchPoint, Trigger,
+            VideoSource,
         },
         gpu_info::GpuInfo,
         ime::TextInputConfig,
@@ -23,10 +31,10 @@ use {
         makepad_math::{Rect, Vec2Index, Vec2d},
         makepad_network::HttpRequest,
         makepad_script::value::ScriptHandle,
-        shared_bytes::SharedBytes,
+        shared_bytes::HostBuf,
         texture::{Texture, TextureId},
         window::WindowVisuals,
-        window::{CxWindow, WindowId},
+        window::{CxWindow, NoticePlace, WindowId},
     },
     std::{
         any::{Any, TypeId},
@@ -34,6 +42,7 @@ use {
         rc::Rc,
     },
 };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenUrlInPlace {
     Yes,
     No,
@@ -49,6 +58,20 @@ pub enum CxThreadPriority {
     Background,
     Idle,
 }
+
+/// A redraw asked during a draw event for a list the drawing had not recorded yet.
+#[derive(Clone, Copy)]
+pub(crate) struct InDrawRedraw {
+    pub(crate) list: DrawListId,
+    /// and every list drawn inside it
+    pub(crate) children: bool,
+    /// who asked (frame sources)
+    pub(crate) by: &'static std::panic::Location<'static>,
+}
+
+/// How the person uses the XR display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XrDisplayKind { Worn, Handheld }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct XrFrameCpuBreakdown {
@@ -236,6 +259,9 @@ pub enum CxOsOp {
     #[cfg(not(target_arch = "wasm32"))]
     SetOwnChrome(bool),
 
+    OpenUrl { url: String, in_place: OpenUrlInPlace },
+    BrowserUpdateUrl { url: String, replace: bool },
+    BrowserHistoryGo(i32),
     CreateWindow(WindowId),
     CreatePopupWindow {
         window_id: WindowId,
@@ -262,6 +288,7 @@ pub enum CxOsOp {
     /// A dropdown window (`WindowHandle::show_at_tray`): sized to the points given, shown at
     /// the tray's icon.
     ShowWindowAtTray(WindowId, LiveId, Vec2d),
+    ShowWindowNotice(WindowId, NoticePlace),
     HideWindowButtons(WindowId),
     ShowWindowButtons(WindowId),
     /// Centre the native window buttons (macOS traffic lights) on this
@@ -341,6 +368,8 @@ pub enum CxOsOp {
     },
     StopTimer(u64),
     Quit,
+    /// Keeps the app running and answers a held system quit request as cancelled.
+    CancelQuit,
 
     StartDragging(Vec<DragItem>),
     /// Begin an operating-system drag whose destination may be another
@@ -355,13 +384,19 @@ pub enum CxOsOp {
     UpdateMacosMenu(MacosMenu),
     SetTray(crate::tray::TrayIcon),
     RemoveTray(LiveId),
+    SetAppBadge(Option<String>),
+    RequestAttention,
+    PostNotification(crate::notification::Notification),
+    RemoveNotification(LiveId),
     ShowClipboardActions {
         has_selection: bool,
         rect: Rect,
         keyboard_shift: f64,
     },
     HideClipboardActions,
-    CopyToClipboard(String),
+    CopyToClipboard(ClipboardWrite),
+    /// `Cx::read_clipboard`'s request, in line with the copies asked before it.
+    ReadClipboard(u64),
     ShareText(String),
     SetPrimarySelection(String),
     ShowSelectionHandles {
@@ -374,8 +409,12 @@ pub enum CxOsOp {
     },
     HideSelectionHandles,
     A11yUpdate { window: WindowId, bytes: Vec<u8> },
-    A11yActionDone { req: u64, result: u8 },
+    A11yActionDone { req: u64, result: u8, refused: Option<String> },
+    A11yTypeDone { req: u64, refused: Option<String> },
+    A11yLookupDone { seq: u32 },
+    A11yHostLookupDone { req: u64 },
 
+    OpenPermissionSettings(crate::permission::Permission),
     CheckPermission {
         permission: crate::permission::Permission,
         request_id: i32,
@@ -442,6 +481,7 @@ pub enum CxOsOp {
     SelectVideoTrack(LiveId, usize),
     SelectAudioTrack(LiveId, usize),
 
+    PrintPdf(PrintId, PrintJob),
     SaveFileDialog(FileDialog),
     SelectFileDialog(FileDialog),
     SaveFolderDialog(FileDialog),
@@ -478,6 +518,9 @@ impl CxOsOp {
             Self::ListDomains(..) => "ListDomains",
             #[cfg(not(target_arch = "wasm32"))]
             Self::SetOwnChrome(..) => "SetOwnChrome",
+            Self::OpenUrl { .. } => "OpenUrl",
+            Self::BrowserUpdateUrl { .. } => "BrowserUpdateUrl",
+            Self::BrowserHistoryGo(..) => "BrowserHistoryGo",
             Self::CreateWindow(..) => "CreateWindow",
             Self::CreatePopupWindow { .. } => "CreatePopupWindow",
             Self::CloseWindow(..) => "CloseWindow",
@@ -491,6 +534,7 @@ impl CxOsOp {
             Self::ShowWindow(..) => "ShowWindow",
             Self::RequestCloseWindow(..) => "RequestCloseWindow",
             Self::ShowWindowAtTray(..) => "ShowWindowAtTray",
+            Self::ShowWindowNotice(..) => "ShowWindowNotice",
             Self::HideWindowButtons(..) => "HideWindowButtons",
             Self::ShowWindowButtons(..) => "ShowWindowButtons",
             Self::CenterWindowButtons(..) => "CenterWindowButtons",
@@ -519,15 +563,21 @@ impl CxOsOp {
             Self::StartTimer { .. } => "StartTimer",
             Self::StopTimer(..) => "StopTimer",
             Self::Quit => "Quit",
+            Self::CancelQuit => "CancelQuit",
 
             Self::StartDragging(..) => "StartDragging",
             Self::StartExternalDragging { .. } => "StartExternalDragging",
             Self::UpdateMacosMenu(..) => "UpdateMacosMenu",
             Self::SetTray(..) => "SetTray",
             Self::RemoveTray(..) => "RemoveTray",
+            Self::SetAppBadge(..) => "SetAppBadge",
+            Self::RequestAttention => "RequestAttention",
+            Self::PostNotification(..) => "PostNotification",
+            Self::RemoveNotification(..) => "RemoveNotification",
             Self::ShowClipboardActions { .. } => "ShowClipboardActions",
             Self::HideClipboardActions => "HideClipboardActions",
             Self::CopyToClipboard(..) => "CopyToClipboard",
+            Self::ReadClipboard(..) => "ReadClipboard",
             Self::ShareText(..) => "ShareText",
             Self::SetPrimarySelection(..) => "SetPrimarySelection",
             Self::ShowSelectionHandles { .. } => "ShowSelectionHandles",
@@ -535,7 +585,11 @@ impl CxOsOp {
             Self::HideSelectionHandles => "HideSelectionHandles",
             Self::A11yUpdate { .. } => "A11yUpdate",
             Self::A11yActionDone { .. } => "A11yActionDone",
+            Self::A11yTypeDone { .. } => "A11yTypeDone",
+            Self::A11yLookupDone { .. } => "A11yLookupDone",
+            Self::A11yHostLookupDone { .. } => "A11yHostLookupDone",
 
+            Self::OpenPermissionSettings(_) => "OpenPermissionSettings",
             Self::CheckPermission { .. } => "CheckPermission",
             Self::RequestPermission { .. } => "RequestPermission",
             Self::StartLocationUpdates => "StartLocationUpdates",
@@ -566,6 +620,7 @@ impl CxOsOp {
             Self::SetVideoPlaybackRate(..) => "SetVideoPlaybackRate",
             Self::SelectVideoTrack(..) => "SelectVideoTrack",
             Self::SelectAudioTrack(..) => "SelectAudioTrack",
+            Self::PrintPdf(..) => "PrintPdf",
             Self::SaveFileDialog(..) => "SaveFileDialog",
             Self::SelectFileDialog(..) => "SelectFileDialog",
             Self::SaveFolderDialog(..) => "SaveFolderDialog",
@@ -1054,15 +1109,15 @@ impl Cx {
     ///
     /// This maps local files and stored Android assets, then falls back to
     /// already-loaded resource bytes (required for wasm/network-backed assets).
-    pub fn get_resource_font_bytes(&mut self, heap_key: usize, handle: ScriptHandle) -> Option<SharedBytes> {
+    pub fn get_resource_font_bytes(&mut self, heap_key: usize, handle: ScriptHandle) -> Option<HostBuf> {
         let path = self.get_resource_abs_path(heap_key, handle)?;
         self.get_resource_font_bytes_by_path(&path)
     }
 
     /// Font identity captured in its owning script heap. A local handle alone
     /// cannot identify a resource once a draw object leaves that heap.
-    pub fn get_resource_font_bytes_by_path(&self, path: &str) -> Option<SharedBytes> {
-        if let Ok(bytes) = SharedBytes::from_file_mmap_or_read(path) {
+    pub fn get_resource_font_bytes_by_path(&self, path: &str) -> Option<HostBuf> {
+        if let Ok(bytes) = HostBuf::from_file_mmap_or_read(path) {
             return Some(bytes);
         }
         #[cfg(target_os = "android")]
@@ -1072,18 +1127,18 @@ impl Cx {
         let resources = self.script_data.resources.resources.borrow();
         let res = resources.iter().find(|res| res.abs_path == path)?;
         if let crate::script::res::CxScriptResourceData::Loaded(data) = &res.data {
-            return Some(SharedBytes::from_owned(data.clone()));
+            return Some(HostBuf::from_vec(data.as_slice().to_vec()));
         }
         res.dependency_path
             .as_deref()
             .and_then(|path| self.get_dependency(path).ok())
-            .map(SharedBytes::from_owned)
+            .map(|data| HostBuf::from_vec(data.as_slice().to_vec()))
     }
 
     /// Maps an APK font by its resource or dependency path, reusing the mapping across
     /// family loads. Cache actual asset paths so package-root and resource changes can resolve anew.
     #[cfg(target_os = "android")]
-    pub fn get_resource_font_asset_bytes_by_path(&self, path: &str) -> Option<SharedBytes> {
+    pub fn get_resource_font_asset_bytes_by_path(&self, path: &str) -> Option<HostBuf> {
         let map_asset = |path: &str| {
             let mut assets = self.hal.mapped_font_assets.borrow_mut();
             if let Some(bytes) = assets.get(path) {
@@ -1152,6 +1207,10 @@ impl Cx {
             self.drawing_id += 1;
             self.drawing_start = self.redraw_id;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.redraw_id == self.drawing_start {
+            self.apply_pending_sampler_rebuild();
+        }
         self.redraw_id += 1;
     }
 
@@ -1203,6 +1262,14 @@ impl Cx {
         self.in_makepad_studio
     }
 
+    /// A host runs this app: Makepad Studio's run view, or a makepad window manager (it launched
+    /// the app, adopted it, or the app's HAL shell is the WM's client). The host owns what
+    /// surrounds the app: its look (the host's style sheet), its AI pane and its status line.
+    /// `in_makepad_studio` alone says a studio socket carries the app's messages.
+    pub fn in_host(&self) -> bool {
+        self.in_makepad_studio || crate::app_main::hosted_by_window_manager()
+    }
+
     pub fn cpu_cores(&self) -> usize {
         self.cpu_cores
     }
@@ -1210,20 +1277,37 @@ impl Cx {
         &self.gpu_info
     }
 
+    /// The device's answer for sampled 3D textures, or None when there is no native graphics session.
+    pub fn sampled_volume_support(&self) -> Option<Result<(), &'static str>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.hal.info.as_ref().map(makepad_hal::HalInfo::sampled_volume_support) }
+        #[cfg(target_arch = "wasm32")]
+        { None }
+    }
+
     pub fn update_macos_menu(&mut self, menu: MacosMenu) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         self.platform_ops.push_back(CxOsOp::UpdateMacosMenu(menu));
     }
 
-    /// A head-mounted display shows this app (`xr_start_presenting` gives it a stereo view).
-    /// The XR display has no display of its own (`info_flags::XR_OFFSCREEN`, a remote headset):
-    /// the XR passes render into their own colour and depth textures, both eyes side by side,
-    /// and the app hands them on (an encoder); they paint before every other pass.
+    /// The XR display is offscreen (`info_flags::XR_OFFSCREEN`). Its passes paint before every
+    /// other pass and render its views side by side (two eyes on a headset, one on a handheld)
+    /// into their own colour and depth textures, which the app hands to its encoder.
     pub fn xr_offscreen(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         { self.hal_info_flags() & makepad_hal::info_flags::XR_OFFSCREEN != 0 }
         #[cfg(target_arch = "wasm32")]
         { false }
+    }
+
+    /// The drawing under way is the first since an XR frame came (`Event::XrUpdate`): the one
+    /// that draws the XR pass for it. An app that draws its XR pass from its desktop's draw walk
+    /// draws it only then, so a desktop frame (a redraw of the desktop alone, an animation,
+    /// `redraw_all`) never renders the headset's view again.
+    pub fn drawing_xr_frame(&self) -> bool {
+        self.drawing_xr_frame
     }
 
     /// Repaints that painted a window since the start: with a remote headset streaming, what
@@ -1232,10 +1316,9 @@ impl Cx {
         self.window_paints
     }
 
-    /// Supersampling of an offscreen XR display's passes (`xr_offscreen`; a no-op elsewhere):
-    /// they render at `scale` (0.5..2) of the eye pixels per axis, both eyes side by side, and
-    /// the app filters them down (or scales them up) to the eye size itself (a remote headset's
-    /// encoder input).
+    /// An offscreen XR display renders its views side by side (two eyes on a headset, one on a
+    /// handheld) at `scale` (0.5..2) of each view's pixels per axis. The app scales each view
+    /// to its encoder input size. Applies only to offscreen XR passes (`xr_offscreen`).
     pub fn xr_set_supersample(&mut self, scale: f32) {
         #[cfg(not(target_arch = "wasm32"))]
         self.hal_xr_supersample(scale);
@@ -1243,9 +1326,10 @@ impl Cx {
         let _ = scale;
     }
 
-    /// Multisampling of the XR passes (both eyes): `samples` per pixel (2, 4 or 8 where the
-    /// GPU has that count, `xr_msaa_counts`; 1 or anything else: none), resolved into the
-    /// passes' colour and depth textures at the end of each eye.
+    /// Multisampling of the XR passes (each view: two eyes on a headset, one on a handheld):
+    /// `samples` per pixel (2, 4 or 8 where the GPU has that count, `xr_msaa_counts`; 1 or
+    /// anything else: none), resolved into the passes' colour and depth textures at the end of
+    /// each view.
     pub fn xr_set_msaa(&mut self, samples: u32) {
         #[cfg(not(target_arch = "wasm32"))]
         self.hal_xr_msaa(samples);
@@ -1269,10 +1353,9 @@ impl Cx {
         { 1 }
     }
 
-    /// The offscreen XR passes' pixels per eye pixel (1 without supersampling).
-    /// The eyes an XR pass draws its next frame with, as its pass uniforms carry them (the
-    /// scene-to-room transform applied: `[(view, projection); 2]`), and each eye's pixel size
-    /// in the XR pass's target: what a renderer marching its own stereo target matches.
+    /// The next XR pass's `[(view, projection); 2]` cameras with the scene-to-room transform
+    /// applied, and the pixel size of one view in the pass's target. A single view fills the
+    /// target and supplies both entries in the camera pair.
     pub fn xr_pass_eyes(&self) -> Option<([(crate::makepad_math::Mat4f, crate::makepad_math::Mat4f); 2], crate::makepad_math::DVec2)> {
         #[cfg(not(target_arch = "wasm32"))]
         { self.hal_xr_pass_eyes() }
@@ -1280,6 +1363,66 @@ impl Cx {
         { None }
     }
 
+    /// World tracking, depth and mesh reconstruction available on this device.
+    pub fn ar_caps(&self) -> ArCaps {
+        #[cfg(not(target_arch = "wasm32"))]
+        { ArCaps::from_hal(makepad_hal::hal_ar_caps()) }
+        #[cfg(target_arch = "wasm32")]
+        { ArCaps::default() }
+    }
+
+    /// Start the world-tracked camera with plane detection and the requested features.
+    pub fn ar_start(&mut self, config: ArConfig) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.hal.frames.w.ar_start(u32::from(config.scene_depth) | (u32::from(config.scene_mesh) << 1));
+        #[cfg(target_arch = "wasm32")]
+        let _ = config;
+    }
+
+    /// Stop the world-tracked camera and release the session's pictures.
+    pub fn ar_stop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.hal.frames.w.ar_stop();
+    }
+
+    /// Cast through the newest sensor image at normalized coordinates from its top left.
+    pub fn ar_raycast(&self, u: f32, v: f32) -> Option<ArHit> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut hit = [0.0; 6];
+            makepad_hal::hal_ar_raycast(u, v, &mut hit).then(|| ArHit::from_hal(hit))
+        }
+        #[cfg(target_arch = "wasm32")]
+        { let _ = (u, v); None }
+    }
+
+    /// The device's thermal state, when the system reports one.
+    pub fn thermal_state(&self) -> Option<ThermalState> {
+        #[cfg(not(target_arch = "wasm32"))]
+        { ThermalState::from_hal(makepad_hal::hal_thermal_state()) }
+        #[cfg(target_arch = "wasm32")]
+        { None }
+    }
+
+    /// How many views the XR display has: 2 for a headset's eyes, 1 for a handheld window. The
+    /// pass renders them side by side; `xr_pass_eyes` gives the pair either way (the one view
+    /// twice).
+    pub fn xr_views(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.hal_xr_views() }
+        #[cfg(target_arch = "wasm32")]
+        { 2 }
+    }
+
+    /// The XR display's kind: worn (a headset) or held in the hand (a window onto the room).
+    pub fn xr_display_kind(&self) -> XrDisplayKind {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.hal_xr_display_kind() }
+        #[cfg(target_arch = "wasm32")]
+        { XrDisplayKind::Worn }
+    }
+
+    /// The offscreen XR pass's pixels per view pixel on each axis (1 without supersampling).
     pub fn xr_supersample(&self) -> f32 {
         #[cfg(not(target_arch = "wasm32"))]
         { self.hal_xr_supersample_now() }
@@ -1323,11 +1466,30 @@ impl Cx {
     pub fn xr_set_room_field(&mut self, on: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         if crate::os::hal::xr::ROOM_FIELD.swap(on, std::sync::atomic::Ordering::AcqRel) != on {
-            makepad_hal::hal_xr_depth_readback(on);
+            makepad_hal::hal_xr_depth_readback(on || crate::os::hal::xr::DEPTH_TAP.load(std::sync::atomic::Ordering::Acquire));
             if !on { if let Some(xr) = self.hal.xr.as_mut() { xr.depth_writer = None; } }
         }
         #[cfg(target_arch = "wasm32")]
         let _ = on; // no headset on the web
+    }
+
+    /// Keep the newest environment depth image's texels for `xr_newest_depth_texels` (a capture
+    /// that records the headset's depth with its pictures). On, the depth is read back (as for
+    /// the room field, without integrating it); off, the kept image goes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn xr_set_depth_tap(&mut self, on: bool) {
+        use crate::os::hal::xr::{DEPTH_TAP, NEWEST_DEPTH, ROOM_FIELD};
+        if DEPTH_TAP.swap(on, std::sync::atomic::Ordering::AcqRel) != on {
+            makepad_hal::hal_xr_depth_readback(on || ROOM_FIELD.load(std::sync::atomic::Ordering::Acquire));
+            if !on { *NEWEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = None; }
+        }
+    }
+
+    /// The newest environment depth image read back while the tap is on (`xr_set_depth_tap`);
+    /// readable from any thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn xr_newest_depth_texels() -> Option<crate::os::hal::xr::XrDepthTexels> {
+        crate::os::hal::xr::NEWEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Whether this app uses the room field (`xr_set_room_field`).
@@ -1455,17 +1617,35 @@ impl Cx {
         self.platform_ops.push_back(CxOsOp::XrDiscoverAnchor(id));
     }
 
-    #[cfg_attr(target_os = "linux", track_caller)]
+    /// Ends the app; the log names the caller (an end the person did not ask for is then the
+    /// app's, 11-06).
+    #[track_caller]
     pub fn quit(&mut self) {
-        #[cfg(target_os = "linux")]
-        if std::env::var_os("MAKEPAD_HAL_LOG").is_some() {
-            eprintln!("[hal-linux] Cx::quit queued at {}", std::panic::Location::caller());
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
         }
+        crate::log!("the app quits: Cx::quit at {}", std::panic::Location::caller());
         crate::cx::relax_quit_started();
         self.platform_ops.push_back(CxOsOp::Quit);
     }
 
+    /// The app stays after it held a `QuitRequested` (its person cancelled the prompt it showed):
+    /// a quit the system asked for (macOS: a logout, Cmd+Q, the Dock) is answered as cancelled
+    /// instead of waiting for the app's `Quit`. Nothing when no quit is held.
+    #[track_caller]
+    pub fn cancel_quit(&mut self) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        crate::log!("the app keeps running: Cx::cancel_quit at {}", std::panic::Location::caller());
+        self.platform_ops.push_back(CxOsOp::CancelQuit);
+    }
+
+    #[track_caller]
     pub fn request_quit(&mut self, reason: QuitReason) -> bool {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         if std::env::var_os("MAKEPAD_HAL_LOG").is_some() {
             eprintln!("[hal-linux] Cx::request_quit reason={reason:?}");
@@ -1478,7 +1658,9 @@ impl Cx {
             _ => false,
         };
         if !was_handled {
-            self.quit();
+            crate::log!("the app quits: asked ({reason:?}) at {}, and nothing kept it", std::panic::Location::caller());
+            crate::cx::relax_quit_started();
+            self.platform_ops.push_back(CxOsOp::Quit);
         }
         was_handled
     }
@@ -1490,14 +1672,24 @@ impl Cx {
         }
     }
 
+    pub fn open_url(&mut self, url: &str, in_place: OpenUrlInPlace) {
+        if !self.script_data.std.has_grant(HostGrants::OPEN_URL) {
+            return;
+        }
+        self.platform_ops.push_back(CxOsOp::OpenUrl { url: url.to_owned(), in_place });
+    }
+
     pub fn browser_update_url(&mut self, url: &str, replace: bool) {
-        if self.script_data.std.host_io_only() { return; }
-        <Self as CxOsApi>::browser_update_url(self, url, replace);
+        if !self.script_data.std.has_grant(HostGrants::BROWSER_NAV) {
+            return;
+        }
+        self.platform_ops.push_back(CxOsOp::BrowserUpdateUrl { url: url.to_owned(), replace });
     }
 
     pub fn browser_history_go(&mut self, delta: i32) {
-        if self.script_data.std.host_io_only() { return; }
-        <Self as CxOsApi>::browser_history_go(self, delta);
+        if delta != 0 && self.script_data.std.has_grant(HostGrants::BROWSER_NAV) {
+            self.platform_ops.push_back(CxOsOp::BrowserHistoryGo(delta));
+        }
     }
 
     // Determines whether to show your application in the dock when it runs. The default value is true.
@@ -1506,13 +1698,54 @@ impl Cx {
     /// deltas keep flowing as MouseMove events; unlock restores the cursor.
     /// Convention: lock on the game's own click, RELEASE ON ESCAPE.
     pub fn lock_mouse_pointer(&mut self, lock: bool) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         self.platform_ops.push_back(CxOsOp::LockMousePointer(lock));
     }
 
     /// Call once per frame while holding the lock — keeps the hardware
     /// cursor pinned even when the OS quietly drops the disassociation.
     pub fn repin_mouse_pointer(&mut self) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         self.platform_ops.push_back(CxOsOp::RepinMousePointer);
+    }
+
+    /// The input being handled now was injected (an inspect `ui` command, the HAL's automation),
+    /// not the window system's: who sent it (the agent and its process, as the command's connection
+    /// names them), for a log line of what it reached (a window's close or caption button). None:
+    /// the window system's input (the person's pointer or keys, or a viewer's such as a Desk Link).
+    pub fn injected_by(&self) -> Option<String> {
+        self.input_origin().injected_by()
+    }
+
+    /// Dispatches `event` to the app as remote input from `by`. While the app handles it,
+    /// [`Self::injected_by`] reports the sender as it does for an inspect `ui` command.
+    /// Use this to test which events an app refuses. It can only make input less trusted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn dispatch_injected(&mut self, by: &str, event: &Event) {
+        let _origin = crate::remote::remote_input_scope_by(self, by);
+        self.call_event_handler(event);
+    }
+
+    /// Refuses the current injected input and reports the reason to its sender.
+    pub fn refuse_injected_input(&mut self, reason: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(by) = self.injected_by() {
+            let activity = &mut self.remote_activity;
+            if !activity.logged_refusals.contains(&by) {
+                crate::log!("refused input injected by {}: {}", by.replace(['\r', '\n'], " "), reason.replace(['\r', '\n'], " "));
+                activity.logged_refusals.insert(by);
+            }
+            activity.refusal.borrow_mut().get_or_insert_with(|| reason.to_owned());
+            if let Some(window) = activity.remote_window.get() {
+                self.hal.frames.w.input_refused(window, reason.as_bytes());
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = reason;
     }
 
     /// Pin the CURRENT mouse capture for value scrubbing: the hardware
@@ -1556,7 +1789,29 @@ impl Cx {
     }
 
     pub fn show_in_dock(&mut self, show: bool) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         self.platform_ops.push_back(CxOsOp::ShowInDock(show));
+    }
+
+    /// Sets the app icon's badge label, or clears it with `None`. The last request
+    /// in a frame wins. Currently supported by standalone macOS apps.
+    pub fn set_app_badge(&mut self, label: Option<String>) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        self.platform_ops.retain(|op| !matches!(op, CxOsOp::SetAppBadge(_)));
+        self.platform_ops.push_back(CxOsOp::SetAppBadge(label));
+    }
+
+    /// Asks for attention once. On macOS the Dock icon bounces once. An active app or an app without a Dock icon shows nothing.
+    pub fn request_attention(&mut self) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        self.platform_ops.retain(|op| !matches!(op, CxOsOp::RequestAttention));
+        self.platform_ops.push_back(CxOsOp::RequestAttention);
     }
 
     /// Controls how the system bars (status bar and navigation bar) icons and
@@ -1579,6 +1834,9 @@ impl Cx {
     /// Honored on iOS and macOS, by Android's copy/paste toolbar and splash screen,
     /// by KWin's and some other Linux title bars, and by the window menu on Windows.
     pub fn set_native_appearance(&mut self, appearance: NativeAppearance) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         if self.display_context.native_appearance == Some(appearance) {
             return;
         }
@@ -1596,6 +1854,9 @@ impl Cx {
     /// (`preferredScreenEdgesDeferringSystemGestures`), nothing where the OS
     /// has no such gesture.
     pub fn defer_system_gestures(&mut self, edges: ScreenEdges) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         if !matches!(self.os_type(), OsType::Ios(_)) {
             return;
         }
@@ -1610,6 +1871,9 @@ impl Cx {
     /// Info.plist does not allow is the app's own error. The latest request
     /// of a frame wins.
     pub fn set_screen_orientation(&mut self, orientation: ScreenOrientation) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         if !matches!(self.os_type(), OsType::Android(_) | OsType::Ios(_)) {
             return;
         }
@@ -1623,6 +1887,9 @@ impl Cx {
     /// a video plays. Honored on Android and iOS; nothing elsewhere. The
     /// latest request of a frame wins.
     pub fn set_keep_screen_on(&mut self, on: bool) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         if !matches!(self.os_type(), OsType::Android(_) | OsType::Ios(_)) {
             return;
         }
@@ -1635,6 +1902,15 @@ impl Cx {
         if self.platform_ops.iter().find(|o| **o == op).is_none() {
             self.platform_ops.push_back(op);
         }
+    }
+
+    /// Drains and returns the OS operations currently queued on this `Cx`.
+    ///
+    /// Intended for headless tests that inspect queued [`CxOsOp`]s without running a platform
+    /// backend; calling this in a live app discards operations before the backend processes them.
+    #[doc(hidden)]
+    pub fn take_platform_ops(&mut self) -> Vec<CxOsOp> {
+        self.platform_ops.drain(..).collect()
     }
 
     pub fn show_text_ime(&mut self, area: Area, pos: Vec2d) {
@@ -1657,7 +1933,9 @@ impl Cx {
         config: TextInputConfig,
     ) {
         if !self.keyboard.text_ime_dismissed {
+            self.keyboard.is_text_ime_hide_deferred = false;
             self.ime_area = area;
+            self.ime_area_scope = self.ime_scope;
             let rect = area.rect(self);
             self.publish_hosted_ime(crate::ime::HostedImeState {
                 visible: !config.is_read_only
@@ -1688,10 +1966,41 @@ impl Cx {
         });
     }
 
+    /// Hides the soft keyboard, once no widget is being pressed by a finger.
+    ///
+    /// Hiding it moves everything above it, which would move a pressed widget out from under the finger.
     pub fn hide_text_ime(&mut self) {
-        self.publish_hosted_ime(crate::ime::HostedImeState::default());
+        // A text input that just took the focus already synced its text into iOS's text view, which a hide would wipe,
+        // and it shows the keyboard again anyway.
+        #[cfg(target_os = "ios")]
+        if self.keyboard.is_text_ime_hide_cancelled {
+            return;
+        }
         self.keyboard.reset_text_ime_dismissed();
-        self.platform_ops.push_back(CxOsOp::HideTextIME);
+        self.keyboard.is_text_ime_hide_deferred = true;
+        self.flush_text_ime_hide();
+    }
+
+    /// Cancels a hide of the soft keyboard that's still waiting for a press to end,
+    /// e.g., because a text input that shows it took the key focus again.
+    pub fn cancel_text_ime_hide(&mut self) {
+        self.keyboard.is_text_ime_hide_deferred = false;
+        self.keyboard.is_text_ime_hide_cancelled = true;
+    }
+
+    /// Sends out a hide of the soft keyboard that's been waiting, unless a widget is still being pressed.
+    fn flush_text_ime_hide(&mut self) {
+        if self.keyboard.is_text_ime_hide_deferred && !self.fingers.is_touch_press_held() {
+            self.keyboard.is_text_ime_hide_deferred = false;
+            self.publish_hosted_ime(crate::ime::HostedImeState::default());
+            self.platform_ops.push_back(CxOsOp::HideTextIME);
+        }
+    }
+
+    /// Ends a touch update after it was dispatched.
+    pub(crate) fn end_touch_update(&mut self, touches: &[TouchPoint]) {
+        self.fingers.process_touch_update_end(touches);
+        self.flush_text_ime_hide();
     }
 
     /// Whether keys go to a text field now: the widget with the key focus
@@ -1705,6 +2014,7 @@ impl Cx {
 
     pub fn text_ime_was_dismissed(&mut self) {
         self.publish_hosted_ime(crate::ime::HostedImeState::default());
+        self.keyboard.is_text_ime_hide_deferred = false;
         self.keyboard.set_text_ime_dismissed();
         // A focused TextInput re-pushes ShowTextIME on every draw, so a show op
         // queued by a frame drawn just before this dismissal landed can still be
@@ -1726,7 +2036,13 @@ impl Cx {
         if self.get_global_ref::<crate::ime::HostedImeState>() == Some(&state) {
             return;
         }
-        if self.in_makepad_studio {
+        // to the app's window host (its parent domain, or the WM its HAL shell is a client of),
+        // else over Studio's socket
+        #[cfg(not(target_arch = "wasm32"))]
+        let sent = self.hal_send_parent_message(&state.to_json());
+        #[cfg(target_arch = "wasm32")]
+        let sent = false;
+        if !sent && self.in_makepad_studio {
             Self::send_studio_message(crate::studio::AppToStudio::Custom(state.to_json()));
         }
         *self.global::<crate::ime::HostedImeState>() = state;
@@ -1740,6 +2056,9 @@ impl Cx {
     /// button bounds. The resulting synthetic `WindowGeomChange` is queued so
     /// this can be called from inside normal event/action handlers.
     pub fn set_window_dpi_override(&mut self, window_id: WindowId, dpi_override: Option<f64>) {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
         let dpi_override = dpi_override.and_then(CxWindow::valid_dpi_factor);
         if matches!(self.os_type(), OsType::Macos) {
             self.platform_ops
@@ -1826,6 +2145,9 @@ impl Cx {
     /// started). macOS and Windows; false where unsupported or refused.
     #[cfg(not(target_os = "linux"))]
     pub fn activate_process(&mut self, pid: u32) -> bool {
+        if !self.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return false;
+        }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         return makepad_hal::activate_process(pid);
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1836,14 +2158,32 @@ impl Cx {
     }
 
     pub fn copy_to_clipboard(&mut self, content: &str) {
-        if self.script_data.std.host_io_only() { return; }
-        self.platform_ops
-            .push_back(CxOsOp::CopyToClipboard(content.to_owned()));
+        if !self.script_data.std.has_grant(HostGrants::CLIPBOARD) {
+            return;
+        }
+        self.copy_to_clipboard_flavours(ClipboardWrite::text(content));
+    }
+
+    /// Copies text with its richer flavours (HTML, Markdown) beside it: a paste target takes the
+    /// richest it understands. A platform without a flavour's clipboard type offers the rest.
+    pub fn copy_to_clipboard_flavours(&mut self, write: ClipboardWrite) {
+        if !self.script_data.std.has_grant(HostGrants::CLIPBOARD) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sender) = self.injected_by() {
+            *self.injected_clipboard(sender) = write;
+            return;
+        }
+        self.platform_ops.push_back(CxOsOp::CopyToClipboard(write));
     }
 
     /// Open the OS share sheet (Android `ACTION_SEND` chooser) with `content`.
     /// No-op on platforms whose backend doesn't handle `CxOsOp::ShareText`.
     pub fn share_text(&mut self, content: &str) {
+        if !self.script_data.std.has_grant(HostGrants::CLIPBOARD) {
+            return;
+        }
         self.platform_ops
             .push_back(CxOsOp::ShareText(content.to_owned()));
     }
@@ -1851,7 +2191,9 @@ impl Cx {
     /// Sets the primary selection (Linux middle-click paste).
     /// No-op on non-Linux platforms.
     pub fn set_primary_selection(&mut self, content: &str) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::CLIPBOARD) {
+            return;
+        }
         self.platform_ops
             .push_back(CxOsOp::SetPrimarySelection(content.to_owned()));
     }
@@ -1885,7 +2227,9 @@ impl Cx {
     /// or end, and the next drag would find the last one still running. Their
     /// backends drive every drag from the touch stream, cancel included.
     pub fn start_dragging(&mut self, items: Vec<DragItem>) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::DRAG) {
+            return;
+        }
         let files_only = items
             .iter()
             .all(|item| matches!(item, DragItem::FilePath { internal_id: None, .. }));
@@ -1907,6 +2251,11 @@ impl Cx {
         }
     }
 
+    /// Whether a platform-independent in-app drag started by [`Self::start_dragging`] is active.
+    pub fn has_internal_drag(&self) -> bool {
+        self.drag_drop.has_internal_drag()
+    }
+
     /// Starts a native drag-and-drop session that can leave the Makepad app, from the press
     /// in progress in `window_id`: files another app can take (a chat, a mail, the file
     /// manager), each an existing file by absolute path or a [`crate::event::FilePromise`] whose
@@ -1915,7 +2264,9 @@ impl Cx {
     /// Every accepted or rejected request completes with `Event::DragEnd`, so callers release
     /// their gesture state without platform-specific timeouts.
     pub fn start_external_dragging(&mut self, window_id: WindowId, drag: crate::event::DragOut) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::DRAG) {
+            return;
+        }
         self.platform_ops.iter().for_each(|op| {
             if matches!(op, CxOsOp::StartExternalDragging { .. }) {
                 panic!("start external drag twice");
@@ -1996,6 +2347,7 @@ impl Cx {
     /// Call it once those widgets saw the touch get canceled.
     pub fn release_touch_captures(&mut self, uid: u64) {
         self.fingers.release_digit(live_id_num!(touch, uid).into());
+        self.flush_text_ime_hide();
     }
 
     pub fn sweep_unlock(&mut self, value: Area) {
@@ -2166,7 +2518,51 @@ impl Cx {
         }
     }
 
+    /// Posts a bare DesktopSourcesEvent action. Zero means the host refused enumeration.
+    pub fn list_desktop_sources(&mut self, include_thumbnails: bool) -> u64 {
+        if !self.script_data.std.has_grant(HostGrants::SCREEN_CAPTURE) { return 0; }
+        crate::desktop_capture::list(include_thumbnails)
+    }
+
+    pub fn start_desktop_capture(
+        &mut self,
+        opts: crate::desktop_capture::DesktopCaptureOptions,
+        sink: Box<dyn FnMut(crate::desktop_capture::DesktopCaptureUpdate) + Send + 'static>,
+    ) -> Result<crate::desktop_capture::DesktopCaptureHandle, String> {
+        if !self.script_data.std.has_grant(HostGrants::SCREEN_CAPTURE) {
+            return Err("SCREEN_CAPTURE host grant required".into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let session = self.hal.info.map_or(0, |info| info.session);
+        #[cfg(target_arch = "wasm32")]
+        let session = 0;
+        crate::desktop_capture::start(session, opts, sink)
+    }
+
+    pub fn update_desktop_capture_region(&mut self, handle: &crate::desktop_capture::DesktopCaptureHandle,
+        display_id: u64, rect: Rect) -> Result<(), String> {
+        if !self.script_data.std.has_grant(HostGrants::SCREEN_CAPTURE) {
+            return Err("SCREEN_CAPTURE host grant required".into());
+        }
+        crate::desktop_capture::update(handle, display_id, rect)
+    }
+
+    pub fn stop_desktop_capture(&mut self, handle: crate::desktop_capture::DesktopCaptureHandle) {
+        // Ownership is consumed even after grant revocation: Drop still releases the stream.
+        if self.script_data.std.has_grant(HostGrants::SCREEN_CAPTURE) { drop(handle); }
+    }
+
+    /// Opens the system settings pane for this permission where available.
+    pub fn open_permission_settings(&mut self, permission: crate::permission::Permission) {
+        if self.script_data.std.has_grant(permission.host_grant()) {
+            self.platform_ops.push_back(CxOsOp::OpenPermissionSettings(permission));
+        }
+    }
+
     pub fn request_permission(&mut self, permission: crate::permission::Permission) -> i32 {
+        if !self.script_data.std.has_grant(permission.host_grant()) {
+            return 0;
+        }
         self.permissions_request_id += 1;
         self.platform_ops.push_back(CxOsOp::RequestPermission {
             request_id: self.permissions_request_id,
@@ -2176,6 +2572,9 @@ impl Cx {
     }
 
     pub fn check_permission(&mut self, permission: crate::permission::Permission) -> i32 {
+        if !self.script_data.std.has_grant(permission.host_grant()) {
+            return 0;
+        }
         self.permissions_request_id += 1;
         self.platform_ops.push_back(CxOsOp::CheckPermission {
             request_id: self.permissions_request_id,
@@ -2191,11 +2590,17 @@ impl Cx {
     /// platform, failures arrive as [`Event::LocationError`]. Platforms
     /// without a location service log an error and stay silent.
     pub fn start_location_updates(&mut self) {
+        if !self.script_data.std.has_grant(HostGrants::DEVICE_IO) {
+            return;
+        }
         self.platform_ops.push_back(CxOsOp::StartLocationUpdates);
     }
 
     /// Stop streaming position fixes.
     pub fn stop_location_updates(&mut self) {
+        if !self.script_data.std.has_grant(HostGrants::DEVICE_IO) {
+            return;
+        }
         self.platform_ops.push_back(CxOsOp::StopLocationUpdates);
     }
 
@@ -2211,6 +2616,33 @@ impl Cx {
         let draw_list_id = area.draw_list_id()?;
         let draw_pass_id = self.draw_lists[draw_list_id].draw_pass_id?;
         self.get_pass_window_id(draw_pass_id)
+    }
+
+    /// Retain a window's last image, holding GPU work for its entire pass tree.
+    /// Input and offscreen passes keep running. Callers should also skip recording expensive
+    /// window content. Resuming requests one full redraw, including child passes.
+    pub fn set_window_paused(&mut self, window: WindowId, paused: bool) {
+        if !self.windows.is_valid(window) || self.windows[window].paint_paused == paused {
+            return;
+        }
+        self.windows[window].paint_paused = paused;
+        self.windows[window].paint_once = false;
+        if !paused {
+            if let Some(pass) = self.windows[window].main_pass_id {
+                self.redraw_pass_and_child_passes(pass);
+            }
+            // Resuming from inside an offscreen update still owes the window its final frame.
+            self.window_redrawn = true;
+        }
+    }
+
+    /// Permit one pending paint of a paused window (for example a low-rate preview).
+    /// This does not record content; the caller requests the relevant area's redraw too.
+    pub fn repaint_window_once(&mut self, window: WindowId) {
+        if self.windows.is_valid(window) {
+            self.windows[window].paint_once = true;
+            self.window_redrawn = true;
+        }
     }
 
     /// Measure where the frame time goes: every pass's GPU time by what it draws for (the
@@ -2365,7 +2797,11 @@ impl Cx {
     }
 
     /// An external grab/input-frame request is work even for an idle, hidden
-    /// window. Repaint its pass tree without invalidating tweaked draw buffers.
+    /// window. Repaint its window pass without invalidating tweaked draw
+    /// buffers; its child passes paint when dirty, as on any frame. A clean
+    /// child's picture is current, and painting it again changes what the
+    /// grab sees where a pass reads its own last picture (a probe field's
+    /// relight, a temporal resolve): each grab stepped it once more.
     /// Standalone macOS first records any already-pending Draw, then submits
     /// this window before later input, without advancing NextFrame. Other
     /// backends service this work on their ordinary next-render path.
@@ -2374,8 +2810,9 @@ impl Cx {
         // an external request waits for this window's frame: it paints also while a headset
         // streams
         self.window_redrawn = true;
+        self.remote_present_owed = true;
         if let Some(pass) = self.windows[window_id].main_pass_id {
-            self.repaint_pass_and_child_passes(pass);
+            self.passes[pass].paint_dirty = true;
         }
     }
 
@@ -2404,6 +2841,28 @@ impl Cx {
         cxpass.attached_by = attached_by;
     }
 
+    /// Declare that `reader` samples `producer`. Each declaration replaces the
+    /// reader's previous one. With no draw list open, the read lasts for the
+    /// reader's lifetime or until the producer is detached or withdrawn.
+    pub fn add_pass_reader(
+        &mut self,
+        producer: DrawPassId,
+        reader: DrawPassId,
+        declared_by: Option<DrawListId>,
+    ) {
+        let entry = PassReader {
+            pass: reader,
+            generation: self.passes.0.pool[reader.0].generation,
+            declared_by: declared_by.map(|list| (list, self.draw_lists[list].redraw_id)),
+        };
+        let readers = &mut self.passes[producer].readers;
+        if let Some(previous) = readers.iter_mut().find(|r| r.pass == reader) {
+            *previous = entry;
+        } else {
+            readers.push(entry);
+        }
+    }
+
     /// True when the draw list that attached `draw_pass_id` has been recorded
     /// again since without re-attaching it, or was freed: nothing samples the
     /// pass any more. Its own draw list is frozen at the frame that last began
@@ -2414,7 +2873,16 @@ impl Cx {
     /// geometries under other tiles' meshes: tens of millions of triangles into
     /// a texture nobody read).
     pub fn pass_attachment_is_stale(&self, draw_pass_id: DrawPassId) -> bool {
-        let Some((list_id, redraw_id)) = self.passes[draw_pass_id].attached_by else {
+        self.pass_recording_is_stale(self.passes[draw_pass_id].attached_by)
+    }
+
+    pub(crate) fn pass_reader_is_stale(&self, reader: &PassReader) -> bool {
+        !self.passes.0.is_live_generation(reader.pass.0, reader.generation)
+            || self.pass_recording_is_stale(reader.declared_by)
+    }
+
+    fn pass_recording_is_stale(&self, recording: Option<(DrawListId, u64)>) -> bool {
+        let Some((list_id, redraw_id)) = recording else {
             return false;
         };
         // A dropped list (its widget is gone) keeps its slot and generation
@@ -2451,7 +2919,6 @@ impl Cx {
         }
     }
 
-    #[track_caller]
     /// A redraw asked for: unless it is a remote headset's frame (`in_xr_update`), the windows
     /// paint with it.
     #[inline]
@@ -2461,6 +2928,7 @@ impl Cx {
         }
     }
 
+    #[track_caller]
     pub fn redraw_all(&mut self) {
         self.frame_requests += 1;
         crate::frame_sources::note(crate::frame_sources::Kind::Redraw, std::panic::Location::caller());
@@ -2481,6 +2949,40 @@ impl Cx {
         }
     }
 
+    /// Record this list the next time a draw reaches it, however many draws pass
+    /// first. Mark its detached codeflow ancestors in the same pass so the walk
+    /// will visit it. This asks for no frame.
+    pub fn record_list_when_reached(&mut self, draw_list_id: DrawListId) {
+        if self.draw_lists.is_id_freed(draw_list_id) {
+            return;
+        }
+        let list = &mut self.draw_lists[draw_list_id];
+        list.record_when_reached = true;
+        let Some(pass) = list.draw_pass_id else { return };
+        let mut parent = list.codeflow_parent_id;
+        let mut reached = self.attached_draw_lists(pass);
+        while let Some(id) = parent {
+            if self.draw_lists.is_id_freed(id) || !reached.insert(id) {
+                break;
+            }
+            let list = &mut self.draw_lists[id];
+            if list.draw_pass_id != Some(pass) {
+                break;
+            }
+            list.record_when_reached = true;
+            parent = list.codeflow_parent_id;
+        }
+    }
+
+    /// Record the area's list when next reached, if the area is still valid.
+    pub fn record_area_when_reached(&mut self, area: Area) {
+        if area.is_valid(self) {
+            if let Some(list) = area.draw_list_id() {
+                self.record_list_when_reached(list);
+            }
+        }
+    }
+
     #[track_caller]
     pub fn redraw_area_and_children(&mut self, area: Area) {
         if let Some(draw_list_id) = area.draw_list_id() {
@@ -2488,9 +2990,14 @@ impl Cx {
         }
     }
 
+    /// The list records again in the next drawing. Asked while the frame draws: a list this
+    /// drawing has not recorded yet records in it (its turn in the walk is still to come), one it
+    /// recorded already, or is recording, in the next frame. Nothing asked in a draw is lost, and
+    /// nothing records twice in one.
     #[track_caller]
     pub fn redraw_list(&mut self, draw_list_id: DrawListId) {
         if self.in_draw_event {
+            self.redraw_while_drawing(draw_list_id, false, std::panic::Location::caller());
             return;
         }
         self.frame_requests += 1;
@@ -2512,9 +3019,11 @@ impl Cx {
         self.new_draw_event.draw_lists.push(draw_list_id);
     }
 
+    /// [`Self::redraw_list`] of the list and every list drawn inside it.
     #[track_caller]
     pub fn redraw_list_and_children(&mut self, draw_list_id: DrawListId) {
         if self.in_draw_event {
+            self.redraw_while_drawing(draw_list_id, true, std::panic::Location::caller());
             return;
         }
         self.frame_requests += 1;
@@ -2534,8 +3043,52 @@ impl Cx {
             .push(draw_list_id);
     }
 
+    fn redraw_while_drawing(&mut self, list: DrawListId, children: bool, by: &'static std::panic::Location<'static>) {
+        if self.draw_lists.is_id_freed(list) {
+            return;
+        }
+        if self.recorded_in_this_drawing(list) {
+            self.redraw_next_frame(list, children, by);
+        } else if !self.in_draw_redraws.iter().any(|r| r.list == list && r.children == children) {
+            self.in_draw_redraws.push(InDrawRedraw { list, children, by });
+        }
+    }
+
+    fn redraw_next_frame(&mut self, list: DrawListId, children: bool, by: &'static std::panic::Location<'static>) {
+        self.frame_requests += 1;
+        crate::frame_sources::note(crate::frame_sources::Kind::Redraw, by);
+        self.note_window_redraw();
+        let lists = if children { &mut self.new_draw_event.draw_lists_and_children } else { &mut self.new_draw_event.draw_lists };
+        if !lists.contains(&list) {
+            lists.push(list);
+        }
+    }
+
+    /// The drawing under way recorded `list`, or is recording it.
+    fn recorded_in_this_drawing(&self, list: DrawListId) -> bool {
+        self.draw_lists.checked_index(list).is_some_and(|l| l.redraw_id > self.drawing_start)
+    }
+
+    /// The draw event ended: a list asked for in it that it never recorded (behind a list the
+    /// frame kept, or gone from the walk) records in the next frame.
+    pub(crate) fn carry_in_draw_redraws(&mut self) {
+        // taken and put back: the list keeps its room for the next draw
+        let mut asked = std::mem::take(&mut self.in_draw_redraws);
+        for r in asked.drain(..) {
+            if !self.draw_lists.is_id_freed(r.list) && !self.recorded_in_this_drawing(r.list) {
+                self.redraw_next_frame(r.list, r.children, r.by);
+            }
+        }
+        self.in_draw_redraws = asked;
+    }
+
     pub fn get_ime_area_rect(&self) -> Rect {
         self.ime_area.rect(self)
+    }
+
+    /// The `ime_scope` that the focused text input last showed the IME from.
+    pub fn ime_area_scope(&self) -> u64 {
+        self.ime_area_scope
     }
 
     pub fn update_area_refs(&mut self, old_area: Area, new_area: Area) -> Area {
@@ -2556,6 +3109,22 @@ impl Cx {
         self.keyboard.set_key_focus(focus_area);
     }
 
+    /// Like [`Self::set_key_focus`], for focus the user gave, e.g., by pressing on `focus_area` or tabbing to it.
+    pub fn set_key_focus_from_user(&mut self, focus_area: Area) {
+        self.keyboard.set_key_focus_from_user(focus_area);
+    }
+
+    /// Gives `focus_area` the key focus back, as the user's if `is_from_user`,
+    /// e.g., where it was before a popup took it.
+    pub fn restore_key_focus(&mut self, focus_area: Area, is_from_user: bool) {
+        self.keyboard.restore_key_focus(focus_area, is_from_user);
+    }
+
+    /// Whether `focus_area` has key focus that the user gave it, rather than code.
+    pub fn has_key_focus_from_user(&self, focus_area: Area) -> bool {
+        self.keyboard.has_key_focus_from_user(focus_area)
+    }
+
     /// The window lost the keyboard: its key focus is kept (and followed through redraws) for
     /// `unpark_key_focus`, and the live focus is cleared.
     pub fn park_key_focus(&mut self, window: WindowId) {
@@ -2568,6 +3137,27 @@ impl Cx {
 
     pub fn key_focus(&self) -> Area {
         self.keyboard.key_focus()
+    }
+
+    /// The area queued to hold key focus once the current event settles
+    /// (equals [`Self::key_focus`] when no focus change is pending).
+    pub fn next_key_focus(&self) -> Area {
+        self.keyboard.next_key_focus()
+    }
+
+    /// Says whether the widget at `focus_area` takes its keys as typed text: a text field, a code
+    /// editor, a terminal, a web page. Only the holder of the key focus can say it (any other area
+    /// changes nothing). It says it from its `Hit::KeyFocus`, and again when it turns read-only or
+    /// editable; every focus move clears it. Shortcuts and canvases that act on bare keys ask
+    /// [`Self::key_focus_takes_text`] and leave the keys alone while it is true.
+    pub fn set_key_focus_takes_text(&mut self, focus_area: Area, takes_text: bool) {
+        self.keyboard.set_key_focus_takes_text(focus_area, takes_text);
+    }
+
+    /// Whether the key focus belongs to a widget that takes its keys as typed text, see
+    /// [`Self::set_key_focus_takes_text`].
+    pub fn key_focus_takes_text(&self) -> bool {
+        self.keyboard.key_focus_takes_text()
     }
 
     pub fn revert_key_focus(&mut self) {
@@ -2616,6 +3206,22 @@ impl Cx {
         if !self.platform_ops.iter().any(|queued| matches!(queued, CxOsOp::BoostFrameRate)) {
             self.platform_ops.push_back(CxOsOp::BoostFrameRate);
         }
+    }
+
+    /// Whether a screen created now gets its shaders built in the background, ready by the time it opens.
+    /// The HAL compiles pipelines asynchronously, but this only reads true on Android, once the first frame has shown.
+    pub fn is_building_shaders_in_background(&self) -> bool {
+        cfg!(target_os = "android") && crate::first_present_seen()
+    }
+
+    /// Sets whether a frame repaints only the parts of the window that changed.
+    /// It is off by default, so a frame repaints in full until an app calls this with `true`.
+    /// Only the Vulkan and GLES backends do it, and the others ignore the setting.
+    pub fn set_partial_repainting(&mut self, is_enabled: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw_damage.set_enabled(is_enabled);
+        #[cfg(target_arch = "wasm32")]
+        let _ = is_enabled;
     }
 
     pub fn send_trigger(&mut self, area: Area, trigger: Trigger) {
@@ -2673,13 +3279,18 @@ impl Cx {
     }
 
     pub fn http_request(&mut self, request_id: LiveId, request: HttpRequest) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::NETWORK) {
+            return;
+        }
         if let Err(err) = self.net.http_start(request_id, request) {
             crate::error!("http_request failed for {}: {}", request_id.0, err);
         }
     }
 
     pub fn cancel_http_request(&mut self, request_id: LiveId) {
+        if !self.script_data.std.has_grant(HostGrants::NETWORK) {
+            return;
+        }
         if let Err(err) = self.net.http_cancel(request_id) {
             crate::error!("cancel_http_request failed for {}: {}", request_id.0, err);
         }
@@ -2754,7 +3365,9 @@ impl Cx {
         should_loop: bool,
         permission: crate::permission::Permission,
     ) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(video_source_grant(&source)) {
+            return;
+        }
         if let VideoSource::Camera(..) = &source {
             self.pending_camera_playbacks
                 .push(crate::cx::PendingCameraPlayback {
@@ -2917,7 +3530,9 @@ impl Cx {
         autoplay: bool,
         should_loop: bool,
     ) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(video_source_grant(&source)) {
+            return;
+        }
         self.platform_ops.push_back(CxOsOp::PrepareAudioPlayback(
             video_id,
             source,
@@ -2931,7 +3546,9 @@ impl Cx {
     }
 
     pub fn open_system_savefile_dialog(&mut self) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::FILE_DIALOGS) {
+            return;
+        }
         self.platform_ops
             .push_back(CxOsOp::SaveFileDialog(FileDialog::new()));
     }
@@ -2948,7 +3565,9 @@ impl Cx {
     /// On web this should be called directly from a user input handler:
     /// browsers may reject a picker requested after that activation expires.
     pub fn open_select_file_dialog(&mut self, dialog: FileDialog) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::FILE_DIALOGS) {
+            return;
+        }
         self.file_dialogs.begin(&dialog);
         self.platform_ops
             .push_back(CxOsOp::SelectFileDialog(dialog));
@@ -2957,6 +3576,9 @@ impl Cx {
     /// Set the maximum bytes accepted for one virtual file and for one
     /// multi-file selection/drop. Both limits default to 512 MiB.
     pub fn set_virtual_file_limits(&mut self, max_file_size: u64, max_total_size: u64) {
+        if !self.script_data.std.has_grant(HostGrants::FILE_DIALOGS) {
+            return;
+        }
         let limits = VirtualFileLimits {
             max_file_size,
             max_total_size,
@@ -2977,18 +3599,51 @@ impl Cx {
     /// Open the platform's native save panel. The OS asks about
     /// overwriting before answering `SaveFileSelected`.
     pub fn open_save_file_dialog(&mut self, dialog: FileDialog) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::FILE_DIALOGS) {
+            return;
+        }
         self.platform_ops.push_back(CxOsOp::SaveFileDialog(dialog));
     }
 
+    /// Queues a finished PDF for the system print UI without waiting for its completion.
+    /// The outcome arrives as [`Event::PrintResult`], including on unsupported backends.
+    pub fn print_pdf(&mut self, job: PrintJob) -> PrintId {
+        let id = PrintId::next();
+        if !self.script_data.std.has_grant(HostGrants::FILE_DIALOGS) {
+            return id;
+        }
+        self.platform_ops.push_back(CxOsOp::PrintPdf(id, job));
+        id
+    }
+
+    /// Whether the active backend offers a PDF print UI. Currently only macOS AppKit does;
+    /// applications can offer their own PDF export when this returns false.
+    pub fn can_print_pdf(&self) -> bool {
+        #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+        {
+            self.hal.info.is_some_and(|info| {
+                info.backend == makepad_hal::backend_id::METAL
+                    && info.flags & makepad_hal::info_flags::DISPLAY_CLOCK != 0
+            })
+        }
+        #[cfg(not(all(target_os = "macos", not(target_arch = "wasm32"))))]
+        {
+            false
+        }
+    }
+
     pub fn open_system_savefolder_dialog(&mut self) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::FILE_DIALOGS) {
+            return;
+        }
         self.platform_ops
             .push_back(CxOsOp::SaveFolderDialog(FileDialog::new()));
     }
 
     pub fn open_system_openfolder_dialog(&mut self) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::FILE_DIALOGS) {
+            return;
+        }
         self.platform_ops
             .push_back(CxOsOp::SelectFolderDialog(FileDialog::new()));
     }
@@ -2998,13 +3653,24 @@ impl Cx {
     /// [`crate::file_dialogs::FileDialogAction`] in the actions pass —
     /// `FolderSelected` with the chosen path, or `FolderCancelled`.
     pub fn open_select_folder_dialog(&mut self, dialog: FileDialog) {
-        if self.script_data.std.host_io_only() { return; }
+        if !self.script_data.std.has_grant(HostGrants::FILE_DIALOGS) {
+            return;
+        }
         self.platform_ops
             .push_back(CxOsOp::SelectFolderDialog(dialog));
     }
 
     pub fn event_id(&self) -> u64 {
         self.event_id
+    }
+}
+
+fn video_source_grant(source: &VideoSource) -> HostGrants {
+    match source {
+        VideoSource::Network(_) => HostGrants::DEVICE_IO.union(HostGrants::NETWORK),
+        VideoSource::Filesystem(_) => HostGrants::DEVICE_IO.union(HostGrants::LOCAL_RESOURCES),
+        VideoSource::InMemory(_) | VideoSource::Camera(_, _) | VideoSource::PlaybackSession(_)
+        | VideoSource::Session(_) => HostGrants::DEVICE_IO,
     }
 }
 
@@ -3136,6 +3802,28 @@ macro_rules! register_component_factory {
 mod tests {
     use super::*;
 
+    #[test]
+    fn app_badge_coalesces_to_last_label() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.take_platform_ops();
+        cx.set_app_badge(Some("1".into()));
+        cx.set_app_badge(Some("2".into()));
+        assert_eq!(cx.take_platform_ops(), vec![CxOsOp::SetAppBadge(Some("2".into()))]);
+    }
+
+    #[test]
+    fn attention_requests_coalesce_to_one() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.take_platform_ops();
+        cx.request_attention();
+        cx.request_attention();
+        assert_eq!(cx.take_platform_ops(), vec![CxOsOp::RequestAttention]);
+
+        cx.script_data.std.set_grants(HostGrants::ALL.without(HostGrants::DESKTOP_SHELL));
+        cx.request_attention();
+        assert!(cx.take_platform_ops().is_empty(), "attention requires the desktop shell grant");
+    }
+
     /// A cached view (the WM's whole desk, `WmScene`) is drawn back at the rect its pass renders:
     /// whole device pixels at every scale, and a draw-back at that rect snaps to itself. At 1.75 the
     /// desk sits 26 pt (45.5 px) below the top; drawn there its texture was resampled half a pixel
@@ -3162,7 +3850,7 @@ mod tests {
     /// window size: the target sized with `pass_pixel_size` of the logical size the pass is set
     /// to, the pass by `get_pass_rect` (snapped to `pass_logical_size`) and then the frame's
     /// pass size (`pass_pixel_size` again). A target floored where the pass was ceiled was a
-    /// pixel short at 1.25 / 1.41 / 1.75 and the GPU refused the pass (149, Scope's Glass).
+    /// pixel short at 1.25 / 1.41 / 1.75 and the GPU refused the pass (a node, an app's Glass).
     #[test]
     fn a_pass_is_exactly_its_target_at_every_scale_and_size() {
         let sizes = [1.0, 7.0, 99.5, 333.0, 640.0, 875.25, 876.0, 1179.0, 1180.0, 1235.7, 1920.0, 2559.0, 4097.3];
@@ -3280,7 +3968,7 @@ impl Cx {
 
 impl Cx {
     /// Drain completed tickets without waiting. Call on Event::Signal, also
-    /// when no pass needs repainting. Returned Arc payloads belong to the
+    /// when no pass needs repainting. Returned HostBuf payloads belong to the
     /// caller and are no longer charged to the platform's result budget.
     pub fn try_take_texture_readbacks(&mut self) -> Vec<crate::texture::TextureReadback> {
         self.take_texture_readback_results(false)
@@ -3351,7 +4039,7 @@ impl Cx {
             }
             if !slot.pending && slot.receive.is_none() {
                 let mut slot = state.slots.remove(index);
-                state.reserved_bytes -= slot.reserved_bytes;
+                if slot.admitted { state.reserved_bytes -= slot.reserved_bytes; }
                 if slot.cancelled {
                     slot.result.data = Err(ReadbackError::Cancelled);
                 }
@@ -3360,6 +4048,7 @@ impl Cx {
                 index += 1;
             }
         }
+        if self.admit_waiting_readbacks() { self.poll_texture_readbacks(); }
         results
     }
 
@@ -3380,6 +4069,7 @@ impl Cx {
         if slot.pending {
             slot.pending = false;
         }
+        if !slot.admitted { self.poll_texture_readbacks(); }
         crate::thread::SignalToUI::set_ui_signal();
         true
     }
@@ -3387,6 +4077,7 @@ impl Cx {
     pub fn texture_readback_usage(&self) -> crate::texture::TextureReadbackUsage {
         crate::texture::TextureReadbackUsage {
             requests: self.textures.1.readbacks.slots.len(),
+            waiting: self.textures.1.readbacks.slots.iter().filter(|slot| slot.pending && !slot.admitted).count(),
             reserved_bytes: self.textures.1.readbacks.reserved_bytes,
         }
     }
@@ -3448,6 +4139,32 @@ impl Cx {
         self.textures.1.partial.iter().any(|serial| (first..=last).contains(serial))
     }
 
+    /// The time from one window frame to the next, in seconds: the display's refresh where a
+    /// display paces the app, else the event loop's own frame period.
+    pub fn display_frame_interval(&self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.hal.frame_interval > 0.0 { self.hal.frame_interval } else { crate::os::hal::BEAT.as_secs_f64() }
+        }
+        #[cfg(target_arch = "wasm32")]
+        { 1.0 / 60.0 }
+    }
+
+    /// The longest GPU time of the last eight window frames the backend reported a time for, in
+    /// seconds. One frame's time varies from the next; the longest of the recent ones seldom falls
+    /// short of it. What is left of [`Self::display_frame_interval`] is the GPU's time for work no
+    /// window frame waits for (`DrawPass::set_background`). `None` before the first such frame
+    /// and where the backend reports no times: then none of the interval is known to be free.
+    pub fn window_frame_gpu_time(&self) -> Option<f64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ns = self.hal.window_gpu_ns.iter().copied().max().unwrap_or(0);
+            (ns > 0).then(|| ns as f64 * 1e-9)
+        }
+        #[cfg(target_arch = "wasm32")]
+        { None }
+    }
+
     /// Last observed completed prefix, without polling the backend. Progress
     /// timers use `frame_completion_serial` to refresh this nonblocking snapshot.
     pub fn frame_completed_serial(&self) -> u64 {
@@ -3497,13 +4214,592 @@ impl Cx {
 }
 
 #[cfg(test)]
+mod grant_sink_tests {
+    use super::*;
+    use crate::{
+        area::RectArea,
+        draw_list::{CxRectArea, DrawList},
+        event::{DragOut, Hit},
+        native_layer::{NativeContent, NativeLayerMode, NativeLayerOperation},
+        notification::Notification,
+        permission::Permission,
+        tray::TrayIcon,
+        window::WindowHandle,
+    };
+    use makepad_script_std::ScriptStd;
+
+    const DESKTOP_BITS: [HostGrants; 8] = [
+        HostGrants::CLIPBOARD, HostGrants::OPEN_URL, HostGrants::BROWSER_NAV,
+        HostGrants::DESKTOP_SHELL, HostGrants::DRAG, HostGrants::NATIVE_LAYERS,
+        HostGrants::FILE_DIALOGS, HostGrants::DEVICE_IO,
+    ];
+
+    fn context(grants: HostGrants) -> Cx {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.script_data.std.set_grants(grants);
+        cx.platform_ops.clear();
+        cx
+    }
+
+    #[test]
+    fn host_grants_blocks_desktop_capture_without_grant() {
+        use crate::desktop_capture::{DesktopCaptureOptions, DesktopSource};
+        let mut cx = context(HostGrants::ALL.without(HostGrants::SCREEN_CAPTURE));
+        assert_eq!(cx.list_desktop_sources(true), 0);
+        let opts = DesktopCaptureOptions { source: DesktopSource::Display(1), max_fps: 30,
+            max_width: 1920, max_height: 1080, show_cursor: true, capture_audio: true, exclude_self: true };
+        let result = cx.start_desktop_capture(opts, Box::new(|_| panic!("denied stream called sink")));
+        assert_eq!(result.err().as_deref(), Some("SCREEN_CAPTURE host grant required"));
+
+        // An impossible size exercises the granted native entry and its discard thunk
+        // without enumerating a screen or asking the user for permission.
+        cx.script_data.std.set_grants(HostGrants::SCREEN_CAPTURE);
+        let owner = std::sync::Arc::new(());
+        let held = owner.clone();
+        let result = cx.start_desktop_capture(
+            DesktopCaptureOptions { max_width: 1, ..opts },
+            Box::new(move |_| { let _ = &held; panic!("invalid capture called sink"); }),
+        );
+        assert!(result.is_err());
+        assert_ne!(result.err().as_deref(), Some("SCREEN_CAPTURE host grant required"));
+        assert_eq!(std::sync::Arc::strong_count(&owner), 1, "failed start must release the app's sink");
+    }
+
+    #[test]
+    fn host_grants_bit_layout_and_algebra() {
+        let mut all = HostGrants::NONE;
+        let mut desktop = HostGrants::NONE;
+        for (index, bit) in [HostGrants::NETWORK, HostGrants::LOCAL_RESOURCES].into_iter()
+            .chain(DESKTOP_BITS).enumerate()
+        {
+            assert_eq!(bit.bits(), 1 << index, "wrong grant at bit {index}");
+            all = all.union(bit);
+            if index >= 2 {
+                desktop = desktop.union(bit);
+            }
+        }
+        assert_eq!(desktop, HostGrants::DESKTOP_ALL, "desktop mask covers exactly the desktop bits");
+        assert_eq!(HostGrants::SCREEN_CAPTURE.bits(), 1 << 10);
+        assert!(!desktop.contains(HostGrants::SCREEN_CAPTURE));
+        all = all.union(HostGrants::SCREEN_CAPTURE);
+        assert_eq!(all, HostGrants::ALL, "host mask covers every bit");
+        assert!(all.without(all).is_empty(), "removing all grants leaves the empty mask");
+        assert_eq!(all.without(HostGrants::CLIPBOARD).bits(), 0b111_1111_1011, "only clipboard is removed");
+
+        let cx = Cx::new(Box::new(|_, _| {}));
+        let mut std = ScriptStd::with_network_runtime(cx.net.clone());
+        assert_eq!(std.grants(), HostGrants::ALL, "the main host starts fully granted");
+        std.restrict_grants(HostGrants::NETWORK);
+        assert!(std.net.is_some(), "retaining NETWORK keeps its installed runtime");
+        std.restrict_grants(HostGrants::ALL);
+        assert_eq!(std.grants(), HostGrants::NETWORK, "restriction cannot add a bit");
+        std.set_grants(HostGrants::NONE);
+        assert!(std.net.is_none(), "revoking NETWORK drops its installed runtime");
+    }
+
+    fn check_clipboard_hits(cx: &mut Cx, allowed: bool) {
+        let list = DrawList::new(cx);
+        let draw_list = &mut cx.draw_lists[list.id()];
+        draw_list.rect_areas.push(CxRectArea { rect: Rect::default(), draw_clip: Default::default() });
+        let area = Area::Rect(RectArea { draw_list_id: list.id(), rect_id: 0, redraw_id: draw_list.redraw_id });
+        cx.set_key_focus(area);
+        cx.keyboard.cycle_key_focus_changed();
+        assert!(area.is_valid(cx) && cx.keyboard.has_key_focus(area), "clipboard target must be live and focused");
+        let copy = Event::TextCopy(Default::default()).hits(cx, area);
+        let cut = Event::TextCut(Default::default()).hits(cx, area);
+        if allowed {
+            assert!(matches!(copy, Hit::TextCopy(_)), "a focused clipboard grantee receives copy");
+            assert!(matches!(cut, Hit::TextCut(_)), "a focused clipboard grantee receives cut");
+        } else {
+            assert!(matches!(copy, Hit::Nothing), "copy reached a focused widget without CLIPBOARD");
+            assert!(matches!(cut, Hit::Nothing), "cut reached a focused widget without CLIPBOARD");
+        }
+    }
+
+    // Check each operation at its call site, including its payload and any unexpected queued op.
+    fn expect_op(cx: &mut Cx, allowed: bool, op: CxOsOp) {
+        let name = op.name();
+        let grants = cx.script_data.std.grants();
+        assert_eq!(cx.platform_ops.pop_front(), allowed.then_some(op), "{name} under {grants:?}");
+    }
+
+    #[test]
+    fn notice_ops_need_the_desktop_shell_grant() {
+        let mut cx = context(HostGrants::ALL.without(HostGrants::DESKTOP_SHELL));
+        let mut window = WindowHandle::new(&mut cx);
+        let id = window.window_id();
+        window.configure_notice(&mut cx);
+        assert!(!cx.windows[id].notice, "configuring requires the desktop shell grant");
+        let place = NoticePlace { corner: crate::ScreenCorner::TopRight, size: dvec2(100.0, 50.0), margin: 4.0 };
+        cx.script_data.std.set_grants(HostGrants::DESKTOP_SHELL);
+        window.configure_notice(&mut cx);
+        assert!(cx.windows[id].notice, "the desktop shell grant permits configuring");
+        cx.script_data.std.set_grants(HostGrants::NONE);
+        window.show_notice(&mut cx, place);
+        assert!(cx.platform_ops.is_empty(), "showing a configured notice still requires the grant");
+    }
+
+    fn check_desktop_families(cx: &mut Cx, grants: HostGrants) {
+        let clipboard = grants.contains(HostGrants::CLIPBOARD);
+        check_clipboard_hits(cx, clipboard);
+        cx.copy_to_clipboard("selection");
+        expect_op(cx, clipboard, CxOsOp::CopyToClipboard(ClipboardWrite::text("selection")));
+        let read = cx.read_clipboard();
+        assert_eq!(read, if clipboard { 1 } else { 0 }, "clipboard read ID under {grants:?}");
+        #[cfg(not(target_arch = "wasm32"))]
+        expect_op(cx, clipboard, CxOsOp::ReadClipboard(read));
+
+        let open = grants.contains(HostGrants::OPEN_URL);
+        let url = "https://example.invalid/";
+        cx.open_url(url, OpenUrlInPlace::Yes);
+        expect_op(cx, open, CxOsOp::OpenUrl { url: url.into(), in_place: OpenUrlInPlace::Yes });
+        <Cx as CxOsApi>::open_url(cx, url, OpenUrlInPlace::No);
+        expect_op(cx, open, CxOsOp::OpenUrl { url: url.into(), in_place: OpenUrlInPlace::No });
+
+        let nav = grants.contains(HostGrants::BROWSER_NAV);
+        cx.browser_update_url("/one", false);
+        expect_op(cx, nav, CxOsOp::BrowserUpdateUrl { url: "/one".into(), replace: false });
+        <Cx as CxOsApi>::browser_update_url(cx, "/two", true);
+        expect_op(cx, nav, CxOsOp::BrowserUpdateUrl { url: "/two".into(), replace: true });
+        cx.browser_history_go(1);
+        expect_op(cx, nav, CxOsOp::BrowserHistoryGo(1));
+        <Cx as CxOsApi>::browser_history_go(cx, -1);
+        expect_op(cx, nav, CxOsOp::BrowserHistoryGo(-1));
+        cx.browser_history_go(0);
+        assert!(cx.platform_ops.is_empty(), "zero history delta queued an op under {grants:?}");
+
+        let shell = grants.contains(HostGrants::DESKTOP_SHELL);
+        let id = LiveId(7);
+        cx.update_macos_menu(MacosMenu::Line);
+        expect_op(cx, shell, CxOsOp::UpdateMacosMenu(MacosMenu::Line));
+        let tray = TrayIcon { id, image: Default::default(), tooltip: "tray".into(), menu: vec![], dropdown: false };
+        cx.set_tray(tray.clone());
+        expect_op(cx, shell, CxOsOp::SetTray(tray));
+        cx.remove_tray(id);
+        expect_op(cx, shell, CxOsOp::RemoveTray(id));
+        let note = Notification { id, title: "title".into(), body: "body".into() };
+        cx.post_notification(note.clone());
+        expect_op(cx, shell, CxOsOp::PostNotification(note));
+        cx.remove_notification(id);
+        expect_op(cx, shell, CxOsOp::RemoveNotification(id));
+        cx.show_in_dock(false);
+        expect_op(cx, shell, CxOsOp::ShowInDock(false));
+        cx.lock_mouse_pointer(true);
+        expect_op(cx, shell, CxOsOp::LockMousePointer(true));
+        cx.cancel_quit();
+        expect_op(cx, shell, CxOsOp::CancelQuit);
+        cx.os_type = OsType::Ios(Default::default());
+        cx.defer_system_gestures(ScreenEdges::BOTTOM);
+        expect_op(cx, shell, CxOsOp::DeferSystemGestures(ScreenEdges::BOTTOM));
+        cx.set_screen_orientation(ScreenOrientation::Portrait);
+        expect_op(cx, shell, CxOsOp::SetScreenOrientation(ScreenOrientation::Portrait));
+        cx.set_keep_screen_on(true);
+        expect_op(cx, shell, CxOsOp::SetKeepScreenOn(true));
+        cx.os_type = OsType::Macos;
+        let mut window = WindowHandle::new(cx);
+        let wid = window.window_id();
+        expect_op(cx, shell, CxOsOp::CreateWindow(wid));
+        cx.windows[wid].is_created = true;
+        window.set_title(cx, "New title".into());
+        expect_op(cx, shell, CxOsOp::SetWindowTitle(wid, crate::window::badge_window_title("New title".into())));
+        let visuals = WindowVisuals { transparent: true, ..WindowVisuals::default() };
+        window.set_window_visuals(cx, visuals);
+        expect_op(cx, shell, CxOsOp::SetWindowVisuals(wid, visuals));
+        cx.set_window_dpi_override(wid, Some(2.0));
+        expect_op(cx, shell, CxOsOp::SetWindowDpiOverride(wid, Some(2.0)));
+        assert_eq!(cx.windows[wid].dpi_override, shell.then_some(2.0), "window DPI under {grants:?}");
+
+        let drag = grants.contains(HostGrants::DRAG);
+        cx.start_dragging(vec![DragItem::String { value: "item".into(), internal_id: None }]);
+        assert_eq!(cx.drag_drop.has_internal_drag(), drag, "internal drag under {grants:?}");
+        cx.start_external_dragging(wid, DragOut { items: vec![], image: None });
+        expect_op(cx, drag, CxOsOp::StartExternalDragging { window_id: wid, items: vec![], image: None });
+
+        let native = grants.contains(HostGrants::NATIVE_LAYERS);
+        let content = NativeContent::Web { url: url.into() };
+        let layer = cx.native_layer_new(content.clone());
+        expect_op(cx, native, CxOsOp::NativeLayerCreate { id: layer.id(), content });
+        let mode = if native { NativeLayerMode::Pending } else { NativeLayerMode::Unsupported };
+        assert_eq!(layer.mode(cx), mode, "native-layer creation mode under {grants:?}");
+        cx.native_layer(layer.id()).navigate(url, true);
+        expect_op(cx, native, CxOsOp::NativeLayerOp { id: layer.id(), op: NativeLayerOperation::Navigate { url: url.into(), replace: true } });
+        if native {
+            cx.script_data.std.restrict_grants(grants.without(HostGrants::NATIVE_LAYERS));
+            cx.native_layer(layer.id()).navigate(url, false);
+            assert!(cx.platform_ops.is_empty(), "revoking NATIVE_LAYERS stops operations on a live layer");
+            cx.native_layer(layer.id()).close();
+            expect_op(cx, true, CxOsOp::NativeLayerDestroy { id: layer.id() });
+            cx.script_data.std.set_grants(grants);
+        }
+
+        let dialogs = grants.contains(HostGrants::FILE_DIALOGS);
+        cx.open_select_file_dialog(FileDialog::new());
+        expect_op(cx, dialogs, CxOsOp::SelectFileDialog(FileDialog::new()));
+        let device = grants.contains(HostGrants::DEVICE_IO);
+        let req = cx.request_permission(Permission::Location);
+        assert_eq!(req, if device { 1 } else { 0 }, "permission request ID under {grants:?}");
+        expect_op(cx, device, CxOsOp::RequestPermission { request_id: req, permission: Permission::Location });
+        cx.open_permission_settings(Permission::Camera);
+        expect_op(cx, device, CxOsOp::OpenPermissionSettings(Permission::Camera));
+        let capture = grants.contains(HostGrants::SCREEN_CAPTURE);
+        let id = cx.request_permission(Permission::ScreenCapture);
+        assert_eq!(id != 0, capture);
+        expect_op(cx, capture, CxOsOp::RequestPermission { request_id: id, permission: Permission::ScreenCapture });
+        let id = cx.check_permission(Permission::ScreenCapture);
+        assert_eq!(id != 0, capture);
+        expect_op(cx, capture, CxOsOp::CheckPermission { request_id: id, permission: Permission::ScreenCapture });
+        cx.open_permission_settings(Permission::ScreenCapture);
+        expect_op(cx, capture, CxOsOp::OpenPermissionSettings(Permission::ScreenCapture));
+        cx.start_location_updates();
+        expect_op(cx, device, CxOsOp::StartLocationUpdates);
+        assert!(cx.platform_ops.is_empty(), "unexpected trailing ops under {grants:?}: {:?}", cx.platform_ops);
+    }
+
+    #[test]
+    fn each_grant_bit_enables_only_its_own_sink_family() {
+        for bit in DESKTOP_BITS.into_iter().chain([HostGrants::SCREEN_CAPTURE]) {
+            for grants in [bit, HostGrants::ALL.without(bit)] {
+                let mut cx = context(grants);
+                check_desktop_families(&mut cx, grants);
+            }
+        }
+    }
+
+    fn prepare_media(cx: &mut Cx, source: &VideoSource) {
+        cx.prepare_video_playback_with_permission(
+            LiveId(1), source.clone(), CameraPreviewMode::Auto, 0, cx.null_texture().texture_id(),
+            false, false, Permission::Camera,
+        );
+        cx.prepare_audio_playback(LiveId(2), source.clone(), false, false);
+    }
+
+    #[test]
+    fn none_grants_refuse_every_desktop_sink() {
+        let mut cx = context(HostGrants::NONE);
+        check_desktop_families(&mut cx, HostGrants::NONE);
+        cx.copy_to_clipboard_flavours(ClipboardWrite { html: Some("selection".into()), ..Default::default() });
+        cx.set_primary_selection("selection");
+        cx.share_text("share");
+        cx.repin_mouse_pointer();
+        cx.set_native_appearance(NativeAppearance::Dark);
+        assert_ne!(cx.display_context.native_appearance, Some(NativeAppearance::Dark), "denied appearance changed host state");
+        #[cfg(not(target_os = "linux"))]
+        assert!(!cx.activate_process(1), "denied process activation reported success");
+        cx.quit();
+        assert!(!cx.request_quit(QuitReason::App), "denied quit request reported handled");
+
+        let mut parent = WindowHandle::new(&mut cx);
+        let id = parent.window_id();
+        let pos = dvec2(1., 2.);
+        let size = dvec2(3., 4.);
+        let mut popup = WindowHandle::new_popup(&mut cx, id, pos, size);
+        parent.show_at_tray(&mut cx, LiveId(1), size);
+        parent.show(&mut cx);
+        cx.windows[id].is_created = true;
+        parent.minimize(&mut cx);
+        parent.maximize(&mut cx);
+        parent.fullscreen(&mut cx);
+        parent.normal(&mut cx);
+        parent.set_topmost(&mut cx, true);
+        parent.set_chromeless_when_maximized(&mut cx, true);
+        parent.resize(&mut cx, size);
+        parent.reposition(&mut cx, pos);
+        parent.restore(&mut cx);
+        parent.request_close(&mut cx);
+        parent.set_visible(&mut cx, false);
+        popup.close(&mut cx);
+
+        cx.open_system_savefile_dialog();
+        cx.open_system_openfile_dialog();
+        cx.open_save_file_dialog(FileDialog::new());
+        cx.open_system_savefolder_dialog();
+        cx.open_system_openfolder_dialog();
+        cx.open_select_folder_dialog(FileDialog::new());
+        let limits = cx.virtual_file_limits();
+        cx.set_virtual_file_limits(1, 2);
+        assert_eq!(cx.virtual_file_limits(), limits, "denied picker limits changed host state");
+        let print = cx.print_pdf(PrintJob { pdf: Default::default(), title: "document".into() });
+        assert_ne!(print.0, 0, "denied print still returns its request ID");
+
+        for source in [VideoSource::InMemory(Rc::default()), VideoSource::Network("https://example.invalid/".into()),
+            VideoSource::Filesystem("clip".into()), VideoSource::Camera(Default::default(), Default::default())]
+        {
+            prepare_media(&mut cx, &source);
+        }
+        assert!(cx.pending_camera_playbacks.is_empty(), "denied camera was scheduled");
+        assert_eq!(cx.check_permission(Permission::Location), 0, "denied permission check consumed an ID");
+        assert_eq!(cx.permissions_request_id, 0, "denied device requests advanced the counter");
+        cx.stop_location_updates();
+        assert!(cx.platform_ops.is_empty(), "denied sinks queued {:?}", cx.platform_ops);
+        cx.script_data.std.set_grants(HostGrants::CLIPBOARD);
+        assert_eq!(cx.read_clipboard(), 1, "denied clipboard reads consumed an ID");
+    }
+
+    #[test]
+    fn media_playback_requires_both_device_io_and_source_grant() {
+        use crate::{playback_session::MediaPlaybackSessionId, video_session::VideoFrameSessionId};
+        let mut cx = context(HostGrants::NONE);
+        let device = HostGrants::DEVICE_IO;
+        let net = HostGrants::NETWORK;
+        let local = HostGrants::LOCAL_RESOURCES;
+        for grants in [device, device.union(net), device.union(local), net, local] {
+            cx.script_data.std.set_grants(grants);
+            for (source, needed) in [
+                (VideoSource::InMemory(Rc::default()), device),
+                (VideoSource::Network("https://example.invalid/clip".into()), device.union(net)),
+                (VideoSource::Filesystem("clip".into()), device.union(local)),
+                (VideoSource::PlaybackSession(MediaPlaybackSessionId(1)), device),
+                (VideoSource::Session(VideoFrameSessionId(1)), device),
+            ] {
+                prepare_media(&mut cx, &source);
+                if grants.contains(needed) {
+                    let texture = cx.null_texture().texture_id();
+                    assert_eq!(cx.platform_ops.pop_front(), Some(CxOsOp::PrepareVideoPlayback(
+                        LiveId(1), source.clone(), CameraPreviewMode::Auto, 0, texture, false, false,
+                    )), "video source {source:?} under {grants:?}");
+                    assert_eq!(cx.platform_ops.pop_front(), Some(CxOsOp::PrepareAudioPlayback(
+                        LiveId(2), source.clone(), false, false,
+                    )), "audio source {source:?} under {grants:?}");
+                }
+                assert!(cx.platform_ops.is_empty(), "unexpected ops for {source:?} under {grants:?}: {:?}", cx.platform_ops);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod host_io_tests {
     use super::*;
+
+    /// A read asked right after a copy goes out after it, so it answers with the copied text
+    /// (the read used to go straight to the platform, ahead of the turn's copy).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_clipboard_read_goes_out_after_the_copy_before_it() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.copy_to_clipboard("copied");
+        let request = cx.read_clipboard();
+        let ops: Vec<&CxOsOp> = cx.platform_ops.iter().filter(|op| matches!(op, CxOsOp::CopyToClipboard(_) | CxOsOp::ReadClipboard(_))).collect();
+        assert!(matches!(ops.as_slice(), [CxOsOp::CopyToClipboard(w), CxOsOp::ReadClipboard(r)] if w.text == "copied" && *r == request), "{:?}", ops.iter().map(|op| op.name()).collect::<Vec<_>>());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Default)]
+    struct ClipboardField {
+        text: String,
+        paste_request: u64,
+        replies: Vec<crate::clipboard_read::ClipboardEvent>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clipboard_field(text: &str) -> Cx {
+        let mut cx = Cx::new(Box::new(|cx, event| match event {
+            Event::TextCopy(e) => e.answer(ClipboardWrite::text(cx.global::<ClipboardField>().text.clone())),
+            Event::TextCut(e) => e.answer(ClipboardWrite::text(std::mem::take(&mut cx.global::<ClipboardField>().text))),
+            Event::KeyDown(e) if e.modifiers.logo && e.key_code == crate::event::KeyCode::KeyV => {
+                let request = cx.read_clipboard();
+                cx.global::<ClipboardField>().paste_request = request;
+            }
+            Event::Clipboard(reply) => {
+                let field = cx.global::<ClipboardField>();
+                if field.paste_request == reply.request {
+                    if let Some(text) = &reply.content.text {
+                        field.text.push_str(text);
+                    }
+                }
+                field.replies.push(reply.clone());
+            }
+            _ => {}
+        }));
+        cx.global::<ClipboardField>().text = text.into();
+        cx
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clipboard_key(cx: &mut Cx, key: crate::event::KeyCode) {
+        cx.hal_intake(0, makepad_hal::HalEvent::KeyDown {
+            window: makepad_hal::Id::default(), key: key.to_index(), repeat: false, mods: makepad_hal::input::MOD_LOGO,
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hal_has_clipboard_write(cx: &Cx) -> bool {
+        let writer = &cx.hal.frames.w;
+        writer.cmds().iter().any(|cmd| matches!(cmd.decode(writer.arena()), Some(makepad_hal::HalCmd::ClipSet { .. })))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn remote_hal_refusal_names_the_injected_window() {
+        use makepad_hal::{input, HalCmd, HalEvent, Id};
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if matches!(event, Event::TextInput(_) | Event::KeyDown(_)) { cx.refuse_injected_input("declined"); }
+        }));
+        let first = Id::new(0, 2);
+        let other = Id::new(1, 4);
+        cx.hal_intake(0, HalEvent::KeyDown {
+            window: other, key: crate::event::KeyCode::ReturnKey.to_index(), repeat: false, mods: input::MOD_INJECTED,
+        });
+        for flags in [0, input::MOD_INJECTED] {
+            cx.hal_intake(0, HalEvent::Text { window: first, kind: input::text::TYPED, text: b"x", flags });
+        }
+        let writer = &cx.hal.frames.w;
+        let refusals: Vec<_> = writer.cmds().iter().filter_map(|cmd| match cmd.decode(writer.arena())? {
+            HalCmd::InputRefused { window, reason } => Some((window, reason)),
+            _ => None,
+        }).collect();
+        assert_eq!(refusals, [(other, "declined".as_bytes()), (first, "declined".as_bytes())]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hosted_hal_flagged_copy_keeps_the_selection_in_the_injected_clipboard() {
+        use makepad_hal::{input, HalEvent, Id};
+        let mut cx = clipboard_field("x");
+        cx.hal_intake(0, HalEvent::KeyDown {
+            window: Id::default(), key: crate::event::KeyCode::KeyC.to_index(), repeat: false,
+            mods: input::MOD_CONTROL | input::MOD_INJECTED,
+        });
+        assert!(!hal_has_clipboard_write(&cx), "a flagged Ctrl+C wrote to the HAL clipboard");
+        assert_eq!(cx.injected_clipboards.len(), 1);
+        assert_eq!(cx.injected_clipboards.values().next().unwrap().text, "x");
+        assert_eq!(cx.injected_by(), None, "the input scope must end with the key");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hosted_clipboard_chords_keep_injected_and_local_replies_separate() {
+        use crate::studio::{KeyCode, KeyEvent, KeyModifiers, StudioToApp};
+        use crate::web_socket::TEST_CLIPBOARD_MESSAGES;
+        let mut cx = clipboard_field("x");
+        let window = crate::window::CxWindowPool::id_zero();
+        let dispatch = |cx: &mut Cx, msgs: Vec<StudioToApp>| {
+            for msg in msgs {
+                cx.dispatch_studio_msg(msg, window, dvec2(0.0, 0.0));
+            }
+        };
+        let open = || StudioToApp::InputOrigin { by: Some("watcher".into()) };
+        let close = || StudioToApp::InputOrigin { by: None };
+        TEST_CLIPBOARD_MESSAGES.with(|messages| messages.replace(Some(Vec::new())));
+        dispatch(&mut cx, vec![open(), StudioToApp::TextCopy, close()]);
+        TEST_CLIPBOARD_MESSAGES.with_borrow(|sent| assert!(sent.as_ref().unwrap().is_empty(),
+            "the injected selection was sent to the host"));
+        dispatch(&mut cx, vec![open(), StudioToApp::KeyDown(KeyEvent {
+            key_code: KeyCode::KeyV, modifiers: KeyModifiers { logo: true, ..Default::default() }, ..Default::default()
+        }), close()]);
+        cx.call_next_frame_event(0.0);
+        let replies = &cx.global::<ClipboardField>().replies;
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].content.text.as_deref(), Some("x"), "the watcher must get its own copy");
+        cx.global::<ClipboardField>().text = "local".into();
+        dispatch(&mut cx, vec![StudioToApp::TextCopy]);
+        assert_eq!(TEST_CLIPBOARD_MESSAGES.with(|sent| sent.take()).unwrap(), ["local"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn injected_copy_leaves_the_system_clipboard_for_a_local_paste() {
+        use crate::{event::KeyCode, remote::remote_input_scope_by};
+        let mut cx = clipboard_field("selection");
+        {
+            let _sender = remote_input_scope_by(&cx, "first");
+            clipboard_key(&mut cx, KeyCode::KeyC);
+        }
+        assert!(!hal_has_clipboard_write(&cx), "injected copy queued a system clipboard write in the HAL");
+        assert!(!cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::CopyToClipboard(_))),
+            "injected copy queued a platform clipboard write");
+
+        clipboard_key(&mut cx, KeyCode::KeyV);
+        let request = cx.global::<ClipboardField>().paste_request;
+        assert!(cx.platform_ops.contains(&CxOsOp::ReadClipboard(request)), "local paste must read the system clipboard");
+        let data = makepad_hal::clipboard::ClipboardData { text: "local".into(), ..Default::default() };
+        cx.hal_intake(0, makepad_hal::HalEvent::Clipboard { req: request, supported: true, content: &data.pack() });
+        assert_eq!(cx.global::<ClipboardField>().text, "selectionlocal");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn injected_paste_after_local_copy_reads_an_empty_sender_clipboard() {
+        let mut cx = clipboard_field("");
+        cx.copy_to_clipboard("local");
+        assert!(cx.platform_ops.contains(&CxOsOp::CopyToClipboard(ClipboardWrite::text("local"))));
+        {
+            let _sender = crate::remote::remote_input_scope_by(&cx, "first");
+            clipboard_key(&mut cx, crate::event::KeyCode::KeyV);
+        }
+        assert!(!cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::ReadClipboard(_))),
+            "injected paste queued a system clipboard read");
+        assert!(cx.global::<ClipboardField>().replies.is_empty(), "paste answered before the next frame");
+        cx.call_next_frame_event(0.0);
+        let field = cx.global::<ClipboardField>();
+        assert_eq!(field.replies.len(), 1, "empty clipboard must still answer the request");
+        let reply = &field.replies[0];
+        assert_ne!(field.paste_request, 0);
+        assert_eq!(reply.request, field.paste_request);
+        let content = &reply.content;
+        assert!(content.supported && content.text.is_none() && content.html.is_none() && content.markdown.is_none()
+            && content.image.is_none() && content.files.is_empty(), "new sender must receive an empty clipboard");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn injected_clipboard_reads_only_return_their_senders_copy() {
+        use crate::remote::remote_input_scope_by;
+        let mut cx = clipboard_field("");
+        let first = {
+            let _sender = remote_input_scope_by(&cx, "first");
+            cx.copy_to_clipboard_flavours(ClipboardWrite {
+                text: "one".into(), html: Some("<b>one</b>".into()), markdown: Some("**one**".into()),
+            });
+            {
+                let _second = remote_input_scope_by(&cx, "second");
+                cx.copy_to_clipboard("two");
+            }
+            cx.read_clipboard()
+        };
+        let second = {
+            let _sender = remote_input_scope_by(&cx, "second");
+            let request = cx.read_clipboard();
+            cx.copy_to_clipboard("three");
+            request
+        };
+        cx.call_next_frame_event(0.0);
+        let replies = &cx.global::<ClipboardField>().replies;
+        assert_eq!(replies.len(), 2, "both senders must receive their own clipboard reply");
+        assert_ne!(first, second);
+        assert_eq!((replies[0].request, replies[1].request), (first, second));
+        let one = &replies[0].content;
+        assert_eq!((one.text.as_deref(), one.html.as_deref(), one.markdown.as_deref()),
+            (Some("one"), Some("<b>one</b>"), Some("**one**")));
+        let two = &replies[1].content;
+        assert_eq!((two.text.as_deref(), two.html.as_deref(), two.markdown.as_deref()), (Some("two"), None, None));
+        assert!(!cx.platform_ops.iter().any(|op| matches!(op, CxOsOp::CopyToClipboard(_) | CxOsOp::ReadClipboard(_))),
+            "a sender's clipboard request reached the system clipboard queue");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn injected_cut_returns_its_text_on_the_same_senders_clipboard_paste() {
+        use crate::{event::KeyCode, remote::remote_input_scope_by};
+        let mut cx = clipboard_field("cut text");
+        {
+            let _sender = remote_input_scope_by(&cx, "first");
+            clipboard_key(&mut cx, KeyCode::KeyX);
+        }
+        assert!(cx.global::<ClipboardField>().text.is_empty(), "cut must remove the selected text");
+        {
+            let _sender = remote_input_scope_by(&cx, "first");
+            clipboard_key(&mut cx, KeyCode::KeyV);
+        }
+        cx.call_next_frame_event(0.0);
+        assert_eq!(cx.global::<ClipboardField>().text, "cut text", "paste must restore this sender's cut text");
+        assert!(!hal_has_clipboard_write(&cx), "injected cut wrote to the system clipboard");
+    }
 
     #[test]
     fn host_io_native_widget_paths_do_not_enqueue_external_operations() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.script_data.std.restrict_to_host_io();
+        cx.script_data.std.set_grants(HostGrants::NONE);
         let before = cx.platform_ops.len();
         cx.copy_to_clipboard("private");
         cx.set_primary_selection("private");
@@ -3525,21 +4821,21 @@ mod host_io_tests {
 mod readback_routing_tests {
     use super::*;
     use crate::draw_pass::{DrawPass, DrawPassClearColor};
-    use crate::texture::{ReadbackError, ReadbackRequest, TextureFormat, TextureSize};
+    use crate::texture::{ReadbackError, ReadbackRequest, TextureFormat, TextureSize, TEXTURE_READBACK_MAX_BYTES, TEXTURE_READBACK_MAX_REQUESTS};
 
     /// A render target with a pass that has yet to paint it, so a
-    /// readback is admitted and stays pending until the pass renders.
-    fn pending_target(cx: &mut Cx) -> (Texture, DrawPass) {
+    /// readback stays pending without submitting a GPU copy.
+    fn pending_target(cx: &mut Cx, (width, height): (usize, usize)) -> (Texture, DrawPass) {
         let texture = Texture::new_with_format(
             cx,
             TextureFormat::RenderBGRAu8 {
-                size: TextureSize::Fixed { width: 8, height: 8 },
+                size: TextureSize::Fixed { width, height },
                 initial: true,
             },
         );
         let pass = DrawPass::new(cx);
         pass.add_color_texture(cx, &texture, DrawPassClearColor::ClearWith(crate::makepad_math::vec4(0.0, 0.0, 0.0, 1.0)));
-        pass.set_size(cx, dvec2(8.0, 8.0));
+        pass.set_size(cx, dvec2(width as f64, height as f64));
         cx.passes[pass.draw_pass_id()].dpi_factor = Some(1.0);
         cx.passes[pass.draw_pass_id()].paint_dirty = true;
         (texture, pass)
@@ -3550,7 +4846,7 @@ mod readback_routing_tests {
         // Two consumers in one process: each takes only its own tickets,
         // once; the take-all API still drains whatever is left.
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        let targets: Vec<_> = (0..3).map(|_| pending_target(&mut cx)).collect();
+        let targets: Vec<_> = (0..3).map(|_| pending_target(&mut cx, (8, 8))).collect();
         let tickets: Vec<_> = targets
             .iter()
             .map(|(texture, _)| texture.read_back(&mut cx, ReadbackRequest::default()).unwrap())
@@ -3571,6 +4867,110 @@ mod readback_routing_tests {
         let rest = cx.try_take_texture_readbacks();
         assert_eq!(rest.iter().map(|r| r.ticket).collect::<Vec<_>>(), vec![tickets[2]]);
         assert_eq!(cx.texture_readback_usage().reserved_bytes, 0);
+
+        let small_targets: Vec<_> = (0..3).map(|_| pending_target(&mut cx, (8, 8))).collect();
+        let small_tickets: Vec<_> = small_targets
+            .iter()
+            .map(|(texture, _)| texture.read_back(&mut cx, ReadbackRequest::default()).expect("small requests receive tickets"))
+            .collect();
+        let small_usage = cx.texture_readback_usage();
+        assert!(small_usage.reserved_bytes > 0, "the three small requests reserve bytes immediately");
+        assert_eq!(small_usage.waiting, 0, "small requests that fit do not wait for room");
+
+        let (big_target, _big_pass) = pending_target(&mut cx, (4096, 2100));
+        let big_reservation = 4096 * 2100 * 4;
+        assert!(big_reservation > TEXTURE_READBACK_MAX_BYTES, "the big request exceeds the byte bound");
+        let big_ticket = big_target.read_back(&mut cx, ReadbackRequest::default()).expect("an oversized request receives a waiting ticket");
+        assert_eq!(cx.texture_readback_usage().waiting, 1, "the oversized request waits for existing reservations");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, small_usage.reserved_bytes, "the waiting oversized request is uncharged");
+
+        let (later_target, _later_pass) = pending_target(&mut cx, (8, 8));
+        let later_ticket = later_target.read_back(&mut cx, ReadbackRequest::default()).expect("a later small request receives a waiting ticket");
+        assert_eq!(cx.texture_readback_usage().waiting, 2, "the later small request waits behind the oversized request");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, small_usage.reserved_bytes, "the later small request cannot overtake the oversized request");
+
+        for ticket in &small_tickets {
+            assert!(cx.cancel_texture_readback(*ticket), "each admitted small request can be cancelled");
+        }
+        let small_results = cx.try_take_texture_readbacks_for(&small_tickets);
+        assert_eq!(small_results.len(), 3, "taking the three small requests returns all their charges");
+        assert!(small_results.iter().all(|result| matches!(result.data, Err(ReadbackError::Cancelled))), "cancelled small requests finish with Cancelled");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, big_reservation, "the oversized head is admitted alone when the small charges return");
+        assert_eq!(cx.texture_readback_usage().waiting, 1, "the later small request still waits while the oversized request holds its charge");
+
+        assert!(cx.cancel_texture_readback(big_ticket), "the admitted oversized request can be cancelled");
+        let big_results = cx.try_take_texture_readbacks_for(&[big_ticket]);
+        assert_eq!(big_results.len(), 1, "taking the oversized request returns its charge");
+        assert!(matches!(big_results[0].data, Err(ReadbackError::Cancelled)), "the cancelled oversized request finishes with Cancelled");
+        assert_eq!(cx.texture_readback_usage().waiting, 0, "the later small request is admitted after the oversized charge returns");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, small_usage.reserved_bytes / 3, "only the later small request holds a reservation");
+
+        assert!(cx.cancel_texture_readback(later_ticket), "the later admitted small request can be cancelled");
+        let later_results = cx.try_take_texture_readbacks_for(&[later_ticket]);
+        assert_eq!(later_results.len(), 1, "taking the later small request returns its charge");
+        assert!(matches!(later_results[0].data, Err(ReadbackError::Cancelled)), "the cancelled later request finishes with Cancelled");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, 0, "taking all results returns every admitted reservation");
+
+        let (first_target, _first_pass) = pending_target(&mut cx, (2048, 2048));
+        let (second_target, _second_pass) = pending_target(&mut cx, (2048, 1536));
+        let first_ticket = first_target.read_back(&mut cx, ReadbackRequest::default()).expect("the 16 MiB request receives a ticket");
+        let second_ticket = second_target.read_back(&mut cx, ReadbackRequest::default()).expect("the 12 MiB request receives a ticket");
+        let near_full = cx.texture_readback_usage();
+        assert_eq!(near_full.reserved_bytes, 28 * 1024 * 1024, "the first two requests reserve 28 MiB");
+        assert_eq!(near_full.waiting, 0, "both requests fit and are admitted immediately");
+
+        let (medium_target, _medium_pass) = pending_target(&mut cx, (2048, 1024));
+        let medium_ticket = medium_target.read_back(&mut cx, ReadbackRequest::default()).expect("a within-bound request that cannot fit receives a ticket");
+        assert_eq!(cx.texture_readback_usage().waiting, 1, "the 8 MiB request waits for room");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, near_full.reserved_bytes, "the waiting within-bound request is uncharged");
+
+        let (small_target, _small_pass) = pending_target(&mut cx, (8, 8));
+        let small_reservation = 4096 * 8;
+        assert!(small_reservation <= TEXTURE_READBACK_MAX_BYTES - near_full.reserved_bytes, "the later small request would fit the remaining room");
+        let small_ticket = small_target.read_back(&mut cx, ReadbackRequest::default()).expect("the later small request receives a waiting ticket");
+        assert_eq!(cx.texture_readback_usage().waiting, 2, "the small request waits behind the within-bound head");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, near_full.reserved_bytes, "the small request cannot overtake the within-bound head");
+
+        assert!(cx.cancel_texture_readback(first_ticket), "the 16 MiB request can be cancelled");
+        let first_results = cx.try_take_texture_readbacks_for(&[first_ticket]);
+        assert_eq!(first_results.len(), 1, "taking the 16 MiB request returns its reservation");
+        assert!(matches!(first_results[0].data, Err(ReadbackError::Cancelled)), "the cancelled 16 MiB request finishes with Cancelled");
+        assert_eq!(cx.texture_readback_usage().waiting, 0, "the medium head and then the small request are admitted when room frees");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, 20 * 1024 * 1024 + small_reservation, "the 12 MiB, 8 MiB and small requests hold the remaining reservations");
+
+        let remaining = [second_ticket, medium_ticket, small_ticket];
+        for ticket in remaining {
+            assert!(cx.cancel_texture_readback(ticket), "each remaining admitted request can be cancelled");
+        }
+        let remaining_results = cx.try_take_texture_readbacks_for(&remaining);
+        assert_eq!(remaining_results.len(), remaining.len(), "all remaining admitted requests return their results");
+        assert!(remaining_results.iter().all(|result| matches!(result.data, Err(ReadbackError::Cancelled))), "all remaining cancelled requests finish with Cancelled");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, 0, "taking the remaining results returns every reservation");
+
+        let limit_targets: Vec<_> = (0..TEXTURE_READBACK_MAX_REQUESTS).map(|_| pending_target(&mut cx, (8, 8))).collect();
+        let mut limit_tickets: Vec<_> = limit_targets.iter()
+            .map(|(texture, _)| texture.read_back(&mut cx, ReadbackRequest::default()).expect("every request below the ticket limit receives a ticket"))
+            .collect();
+        assert_eq!(cx.texture_readback_usage().requests, TEXTURE_READBACK_MAX_REQUESTS, "all outstanding tickets count toward the request limit");
+        let (extra_target, _extra_pass) = pending_target(&mut cx, (8, 8));
+        assert_eq!(extra_target.read_back(&mut cx, ReadbackRequest::default()), Err(ReadbackError::Backpressure), "the request limit returns Backpressure without a ticket");
+        assert_eq!(cx.texture_readback_usage().requests, TEXTURE_READBACK_MAX_REQUESTS, "a rejected request adds no outstanding ticket");
+        let taken_ticket = limit_tickets.remove(0);
+        assert!(cx.cancel_texture_readback(taken_ticket), "an outstanding ticket at the limit can be cancelled");
+        let taken_results = cx.try_take_texture_readbacks_for(&[taken_ticket]);
+        assert_eq!(taken_results.len(), 1, "taking a cancelled ticket frees a request slot");
+        assert!(matches!(taken_results[0].data, Err(ReadbackError::Cancelled)), "the ticket taken to free a slot finishes with Cancelled");
+        let retry_ticket = extra_target.read_back(&mut cx, ReadbackRequest::default()).expect("a request receives a ticket after an outstanding result is taken");
+        limit_tickets.push(retry_ticket);
+        for ticket in &limit_tickets {
+            assert!(cx.cancel_texture_readback(*ticket), "each ticket remaining after the retry can be cancelled");
+        }
+        let limit_results = cx.try_take_texture_readbacks_for(&limit_tickets);
+        assert_eq!(limit_results.len(), limit_tickets.len(), "every ticket remaining after the retry returns a result");
+        assert!(limit_results.iter().all(|result| matches!(result.data, Err(ReadbackError::Cancelled))), "all tickets remaining after the retry finish with Cancelled");
+        assert_eq!(cx.texture_readback_usage().requests, 0, "taking all request-limit results leaves no outstanding tickets");
+        assert_eq!(cx.texture_readback_usage().reserved_bytes, 0, "taking all request-limit results returns every reservation");
+        assert_eq!(cx.texture_readback_usage().waiting, 0, "taking all request-limit results leaves no waiting tickets");
     }
 }
 

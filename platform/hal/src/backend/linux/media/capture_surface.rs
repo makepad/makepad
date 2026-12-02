@@ -1,6 +1,6 @@
 //! Completed Linux capture buffers. The HAL owns the mapped allocation until every recorder
 //! lease is released. Handles in ScreenSurface are session-scoped tickets, never raw pointers.
-use makepad_relax_api::relax_api;
+use relax_api::relax_api;
 use std::{
     collections::HashMap,
     sync::{
@@ -36,7 +36,7 @@ pub(crate) fn publish(session: u32, surface: Arc<Surface>) -> u64 {
     super::lock(surfaces()).insert((session, id), surface);
     id
 }
-pub fn take(session: u32, handle: u64) -> Option<Arc<Surface>> {
+pub(crate) fn take(session: u32, handle: u64) -> Option<Arc<Surface>> {
     super::lock(surfaces()).remove(&(session, handle))
 }
 pub(crate) fn close_session(session: u32) {
