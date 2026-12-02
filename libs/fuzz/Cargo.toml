@@ -1,0 +1,22 @@
+# makepad-fuzz: a small std-only fuzz-testing engine. A target is one #[test] fn per package;
+# the same function is the in-test smoke pass, a campaign's parent and child, and the replay of
+# one saved input, chosen by MAKEPAD_FUZZ_ROLE. Consumers take it as a path-only dev-dependency.
+
+[package]
+name = "makepad-fuzz"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A std-only fuzz-testing engine: deterministic mutation, panic capture, minimisation and child-process campaigns"
+repository = "https://github.com/makepad/makepad/"
+
+[lib]
+name = "makepad_fuzz"
+path = "src/lib.rs"
+
+[package.metadata.makepad.native-tests]
+"test:campaign" = "it re-executes its own test binary as the campaign child and for each of the minimiser's runs"
+
+[[test]]
+name = "campaign"
+path = "tests/campaign.rs"

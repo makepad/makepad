@@ -56,16 +56,24 @@ impl HuffmanTree {
             return Ok(Self::build_single_node(root_symbol));
         };
 
-        // Assign codes
-        let mut curr_code = 0;
-        let mut next_codes = [0; MAX_ALLOWED_CODE_LENGTH + 1];
+        // Assign codes. The code lengths come from the stream, so they can over-subscribe the
+        // tree: the codes of one length then run past its bits. That is an error as soon as it
+        // shows, and the sum is a u32, so neither it nor the final check below can wrap.
+        let mut curr_code = 0u32;
+        let mut next_codes = [0u16; MAX_ALLOWED_CODE_LENGTH + 1];
         let max_code_length = code_length_hist.iter().rposition(|&x| x != 0).unwrap() as u16;
         for code_len in 1..usize::from(max_code_length) + 1 {
-            next_codes[code_len] = curr_code;
-            curr_code = (curr_code + code_length_hist[code_len]) << 1;
+            // At most `1 << code_len`, which fits a u16 for every length up to 15.
+            next_codes[code_len] = curr_code as u16;
+            curr_code += u32::from(code_length_hist[code_len]);
+            if curr_code > 1 << code_len {
+                return Err(DecodingError::HuffmanError);
+            }
+            curr_code <<= 1;
         }
 
-        // Confirm that the huffman tree is valid
+        // Confirm that the huffman tree is complete: every table entry is then filled, which
+        // `read_symbol` relies on.
         if curr_code != 2 << max_code_length {
             return Err(DecodingError::HuffmanError);
         }

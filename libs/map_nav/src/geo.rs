@@ -29,9 +29,16 @@ pub fn lon_lat_to_norm(p: LonLat) -> (f64, f64) {
     (x, y)
 }
 
+/// The latitude in degrees of a Mercator ordinate (radians): atan(sinh(merc)).
+/// sinh is computed from expm1, accurate near 0, because libm's sinh raises the
+/// binary's glibc floor to 2.44.
+pub fn mercator_lat_deg(merc: f64) -> f64 {
+    (0.5 * (merc.exp_m1() - (-merc).exp_m1())).atan().to_degrees()
+}
+
 pub fn norm_to_lon_lat(x: f64, y: f64) -> LonLat {
     let lon = x * 360.0 - 180.0;
-    let lat = (std::f64::consts::PI * (1.0 - 2.0 * y)).sinh().atan().to_degrees();
+    let lat = mercator_lat_deg(std::f64::consts::PI * (1.0 - 2.0 * y));
     LonLat::new(lon, lat)
 }
 
@@ -163,6 +170,26 @@ pub fn project_on_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mercator_lat_matches_libm_sinh() {
+        for magnitude in [0.0, 1e-12, 1e-6, 0.1, 0.5, 1.0, 2.0, 3.0, std::f64::consts::PI] {
+            for x in [magnitude, -magnitude] {
+                let expected_sinh = x.sinh();
+                let sinh = 0.5 * (x.exp_m1() - (-x).exp_m1());
+                assert!(
+                    (sinh - expected_sinh).abs() <= 1e-15 * expected_sinh.abs(),
+                    "sinh({x}) gave {sinh}, expected {expected_sinh}"
+                );
+                let expected_lat = expected_sinh.atan().to_degrees();
+                let lat = mercator_lat_deg(x);
+                assert!(
+                    (lat - expected_lat).abs() <= 1e-15 * expected_lat.abs(),
+                    "mercator_lat_deg({x}) gave {lat}, expected {expected_lat}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn mercator_roundtrip() {

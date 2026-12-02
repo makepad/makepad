@@ -1,0 +1,9 @@
+[package]
+name = "makepad-mp4-write"
+version = "0.1.0"
+edition = "2021"
+description = "In-memory fragmented MP4 writer for AVC, AAC and integer PCM"
+license = "MIT OR Apache-2.0"
+
+[dev-dependencies]
+makepad-mp4-index = { path = "../mp4_index" }

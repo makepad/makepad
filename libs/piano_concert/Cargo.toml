@@ -1,0 +1,6 @@
+[package]
+name = "makepad-piano-concert"
+version = "0.1.0"
+edition = "2021"
+description = "Coupled modal concert grand with a spatial spruce soundboard"
+license = "MIT OR Apache-2.0"

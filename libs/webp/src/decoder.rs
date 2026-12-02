@@ -598,9 +598,15 @@ impl<R: BufRead + Seek> WebPDecoder<R> {
                     return Err(DecodingError::MemoryLimitExceeded);
                 }
 
+                // A chunk's length is the file's word: the data grows with the bytes that are there,
+                // never to a length the header claims before they are read.
+                let len = range.end - range.start;
                 self.r.seek(io::SeekFrom::Start(range.start))?;
-                let mut data = vec![0; (range.end - range.start) as usize];
-                self.r.read_exact(&mut data)?;
+                let mut data = Vec::new();
+                (&mut self.r).take(len).read_to_end(&mut data)?;
+                if data.len() as u64 != len {
+                    return Err(DecodingError::IoError(io::ErrorKind::UnexpectedEof.into()));
+                }
                 Ok(Some(data))
             }
             None => Ok(None),

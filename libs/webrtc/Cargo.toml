@@ -1,0 +1,30 @@
+# makepad-webrtc — the receiving end of a WebRTC call, for a phone's camera
+# into local compute: ICE-lite (STUN), DTLS-SRTP, SRTP/SRTCP, the SDP answer
+# and RTP H.264 to access units, with RTCP feedback (RR, NACK, PLI, REMB).
+# Receive-only and app-neutral. The protocol pieces are sans-IO (bytes in,
+# bytes and events out). The Linux camera peer uses OpenSSL for DTLS. SRTP
+# uses the network layer's native AES and HMAC-SHA1 and builds on every OS.
+
+[package]
+name = "makepad-webrtc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[package.metadata.makepad.fuzz]
+lib = { targets = ["dtls_garbage_never_panics", "sctp_garbage_never_panics", "srtp_unprotect"], minutes = 30 }
+
+[lib]
+name = "makepad_webrtc"
+path = "src/lib.rs"
+
+[features]
+# A phone browser's end of a call (`browser`), for other crates' tests.
+browser = []
+
+[dependencies]
+# The network layer: the STUN codec, and P-256, X.509, AES and HMAC from the OS.
+makepad-network = { path = "../../platform/network" }
+
+[dev-dependencies]
+makepad-fuzz = { path = "../fuzz" }

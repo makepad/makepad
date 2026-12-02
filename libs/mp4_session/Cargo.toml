@@ -1,0 +1,17 @@
+[package]
+name = "makepad-mp4-session"
+version = "0.1.0"
+edition = "2021"
+description = "Indexed MP4 file playback through a registered Makepad session"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-mp4-index = { path = "../mp4_index", version = "0.1.0" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+makepad-platform = { path = "../../platform", version = "2.0.0" }
+makepad-video = { package = "makepad-platform-video", path = "../../platform/video", version = "1.0.0" }
+
+[dev-dependencies]
+makepad-mp4-write = { path = "../mp4_write" }
+makepad-fuzz = { path = "../fuzz" }

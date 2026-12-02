@@ -1,0 +1,14 @@
+[package]
+name = "makepad-opus"
+version = "0.1.0"
+edition = "2021"
+authors = ["Makepad <info@makepad.nl>"]
+license = "BSD-3-Clause"
+repository = "https://github.com/makepad/makepad/"
+description = "Opus (RFC 6716) in safe Rust, ported from libopus 1.5.2"
+
+[dependencies]
+
+[dev-dependencies]
+makepad-audio-encode = { path = "../audio_encode" }
+makepad-audio-decode = { path = "../audio_decode" }

@@ -25,7 +25,13 @@
 //! plain file in `MacOS` is taken for an unsigned nested code object.
 //!
 //! Name, identifier and icon come from `[package.metadata.makepad.desktop]`
-//! in the app's `Cargo.toml`:
+//! in the app's `Cargo.toml`; `--name=`, `--identifier=` and `--icon=<png>` override them.
+//! `--agent` makes a macOS agent app (`LSUIElement`): no Dock icon, app-switcher entry or menu
+//! bar, for an app another app starts.
+//! The icon override is relative to the command's working directory. The display name stays
+//! intact in metadata and launcher entries; reserved filename characters become `-` on disk.
+//! Cargo arguments, including `--message-format=json-render-diagnostics`, pass through to
+//! the build; `[cargo-makepad] building`, `bundling`, `installing` and `installed:` mark stages.
 //!
 //! ```toml
 //! [package.metadata.makepad.desktop]
@@ -38,8 +44,10 @@
 //! audio_capture = "Routes another app's sound through the equalizer."
 //! ```
 //!
-//! `usage` takes `audio_capture`, `microphone` and `camera`, which become
-//! the matching `NS...UsageDescription` keys; anything else is an error.
+//! `usage` takes `audio_capture`, `microphone`, `camera` and `local_network`,
+//! which become the matching `NS...UsageDescription` keys; anything else is an
+//! error. macOS shows the `local_network` text when the app first sends to a
+//! device on the local network.
 //!
 //! Signing uses the one Apple Development identity in the keychain when
 //! there is exactly one (or `--cert=`): macOS keys privacy grants such as
@@ -63,11 +71,15 @@ const DEFAULT_INSTALL_DIR: &str = ".makepad/apps";
 struct BundleOptions {
     /// `Some(dir)` installs the finished bundle into `dir`.
     install: Option<PathBuf>,
+    name: Option<String>,
+    identifier: Option<String>,
+    icon: Option<PathBuf>,
     cert: Option<String>,
     adhoc: bool,
+    agent: bool,
 }
 
-/// What the app's manifest says about its bundle.
+/// The app's manifest metadata with any command-line overrides applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BundleMeta {
     name: String,
@@ -76,16 +88,21 @@ struct BundleMeta {
     /// Privacy prompts the app declares, as (Info.plist key, text), in
     /// [`USAGE_KEYS`] order.
     usage: Vec<(&'static str, String)>,
+    /// `--agent`: `LSUIElement` (macOS)
+    agent: bool,
 }
 
 /// The privacy prompts an app may declare under
 /// `[package.metadata.makepad.desktop.usage]`, by manifest name. Only an app
 /// that names one gets its prompt: a key macOS finds in the plist is a
 /// permission the app can ask for.
-const USAGE_KEYS: [(&str, &str); 3] = [
+const USAGE_KEYS: [(&str, &str); 6] = [
     ("audio_capture", "NSAudioCaptureUsageDescription"),
     ("microphone", "NSMicrophoneUsageDescription"),
+    ("speech_recognition", "NSSpeechRecognitionUsageDescription"),
     ("camera", "NSCameraUsageDescription"),
+    ("screen_capture", "NSScreenCaptureUsageDescription"),
+    ("local_network", "NSLocalNetworkUsageDescription"),
 ];
 
 pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
@@ -103,7 +120,7 @@ pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
         cargo_args.push(binary_name.clone());
     }
     let crate_dir = get_crate_dir(&build_crate)?;
-    let meta = read_bundle_meta(&crate_dir, &build_crate, &binary_name)?;
+    let meta = read_bundle_meta(&crate_dir, &build_crate, &binary_name, &options)?;
     let profile = get_profile_from_args(&cargo_args);
     let target_dir = bundle_target_dir();
 
@@ -127,15 +144,18 @@ pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
     if !built.is_file() {
         return Err(format!("built binary not found at {}", built.display()));
     }
+    println!("[cargo-makepad] bundling {}", meta.name);
+    let file_name = file_title(&meta.name);
     if !cfg!(target_os = "macos") {
         let out_dir = target_dir.join("bundles").join(&profile);
-        let app_dir = out_dir.join(&meta.name);
-        let stage = out_dir.join(format!(".{}.staging", meta.name));
+        let app_dir = out_dir.join(&file_name);
+        let stage = out_dir.join(format!(".{file_name}.staging"));
         remove_dir_if_present(&stage)?;
         assemble_dir(&stage, &built, &exe_name, &binary_name, &build_crate, &crate_dir, &target_dir, &meta)?;
         replace_dir(&stage, &app_dir, &meta.identifier)?;
         println!("[cargo-makepad] app folder: {}", app_dir.display());
         if let Some(dir) = options.install {
+            println!("[cargo-makepad] installing {}", meta.name);
             let installed = install_dir(&app_dir, &dir, &exe_name, &meta)?;
             println!("[cargo-makepad] installed: {}", installed.display());
         }
@@ -143,8 +163,8 @@ pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
     }
 
     let out_dir = target_dir.join("bundles").join(&profile);
-    let app_dir = out_dir.join(format!("{}.app", meta.name));
-    let stage = out_dir.join(format!(".{}.app.staging", meta.name));
+    let app_dir = out_dir.join(format!("{}.app", file_title(&meta.name)));
+    let stage = out_dir.join(format!(".{}.app.staging", file_title(&meta.name)));
     remove_dir_if_present(&stage)?;
     assemble(&stage, &built, &binary_name, &build_crate, &crate_dir, &target_dir, &meta)?;
 
@@ -168,6 +188,7 @@ pub fn handle_desktop_bundle(args: &[String]) -> Result<(), String> {
     println!("[cargo-makepad] signed with: {}", if identity == "-" { "ad hoc" } else { &identity });
 
     if let Some(dir) = options.install {
+        println!("[cargo-makepad] installing {}", meta.name);
         let installed = install(&app_dir, &dir, &meta)?;
         println!("[cargo-makepad] installed: {}", installed.display());
     }
@@ -185,10 +206,23 @@ fn parse_options(args: &[String]) -> Result<(BundleOptions, Vec<String>), String
                 return Err("--install= needs a directory".to_string());
             }
             options.install = Some(expand_home(dir)?);
+        } else if let Some(name) = arg.strip_prefix("--name=") {
+            if name.trim().is_empty() { return Err("--name= needs a display name".to_string()); }
+            options.name = Some(name.to_string());
+        } else if let Some(identifier) = arg.strip_prefix("--identifier=") {
+            if identifier.is_empty() || !identifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+                return Err("--identifier= needs an identifier containing letters, digits, '.', '-' or '_'".to_string());
+            }
+            options.identifier = Some(identifier.to_string());
+        } else if let Some(icon) = arg.strip_prefix("--icon=") {
+            if icon.is_empty() { return Err("--icon= needs a PNG path".to_string()); }
+            options.icon = Some(expand_home(icon)?);
         } else if let Some(cert) = arg.strip_prefix("--cert=") {
             options.cert = Some(cert.to_string());
         } else if arg == "--adhoc" {
             options.adhoc = true;
+        } else if arg == "--agent" {
+            options.agent = true;
         } else {
             cargo_args.push(arg.clone());
         }
@@ -228,11 +262,27 @@ fn bundle_target_dir() -> PathBuf {
     base.join("makepad-bundle")
 }
 
-fn read_bundle_meta(crate_dir: &Path, build_crate: &str, binary_name: &str) -> Result<BundleMeta, String> {
+fn read_bundle_meta(crate_dir: &Path, build_crate: &str, binary_name: &str, options: &BundleOptions) -> Result<BundleMeta, String> {
     let manifest = crate_dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
     let toml = parse_toml(&text).map_err(|e| format!("cannot parse {}: {}", manifest.display(), e.msg))?;
-    bundle_meta_from(&toml, crate_dir, build_crate, binary_name)
+    let mut meta = bundle_meta_from(&toml, crate_dir, build_crate, binary_name)?;
+    apply_overrides(&mut meta, options, &std::env::current_dir().map_err(|e| e.to_string())?);
+    Ok(meta)
+}
+
+fn apply_overrides(meta: &mut BundleMeta, options: &BundleOptions, cwd: &Path) {
+    if let Some(name) = &options.name { meta.name = name.clone(); }
+    if let Some(identifier) = &options.identifier { meta.identifier = identifier.clone(); }
+    if let Some(icon) = &options.icon { meta.icon = Some(cwd.join(icon)); }
+    meta.agent |= options.agent;
+}
+
+/// Keep the display name intact in metadata and use a single safe component on disk.
+fn file_title(title: &str) -> String {
+    let name: String = title.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect();
+    let name = name.trim().trim_matches('.');
+    if name.is_empty() { "App".to_string() } else { name.to_string() }
 }
 
 /// `[package.metadata.makepad.desktop]`, then the `packager` names other
@@ -269,14 +319,11 @@ fn bundle_meta_from(toml: &makepad_toml_parser::TomlDocument, crate_dir: &Path, 
         }
         Some(_) => return Err("[package.metadata.makepad.desktop.usage] must be a table".to_string()),
     }
-    Ok(BundleMeta { name, identifier, icon, usage })
+    Ok(BundleMeta { name, identifier, icon, usage, agent: false })
 }
 
 /// Build the whole bundle at `stage`.
 fn assemble(stage: &Path, built: &Path, binary_name: &str, build_crate: &str, crate_dir: &Path, target_dir: &Path, meta: &BundleMeta) -> Result<(), String> {
-    if meta.name.contains('/') || meta.name.starts_with('.') {
-        return Err(format!("bundle name {:?} cannot be a file name", meta.name));
-    }
     let contents = stage.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -311,10 +358,12 @@ fn copy_resources(resources: &Path, built: &Path, binary_name: &str, build_crate
     let mut deps: Vec<(String, PathBuf)> = get_crate_dep_dirs(build_crate, target_dir, &host).into_iter().collect();
     deps.sort();
     crates.extend(deps);
-    let mut mapped: Vec<String> = Vec::new();
-    for (name, dir) in &crates {
-        let name = name.replace('-', "_");
-        if mapped.contains(&name) {
+    // (the name its resource paths carry, its package's), for each crate that has resources
+    let mut mapped: Vec<(String, String)> = Vec::new();
+    for (package, dir) in &crates {
+        let package = package.replace('-', "_");
+        let name = resource_name(dir).unwrap_or_else(|| package.clone());
+        if mapped.iter().any(|(n, _)| *n == name) {
             continue;
         }
         let dest = resources.join(&name);
@@ -323,23 +372,41 @@ fn copy_resources(resources: &Path, built: &Path, binary_name: &str, build_crate
         // A font kept under fonts/ that also sits in resources/ is already there.
         fonts.copy_tree_filtered(&dir.join("fonts"), &dest.join("fonts"), &format!("{name}/fonts"), |relative| !is_font_path(relative) || resource_dir.join(relative).is_file(), |_| Ok(()))?;
         if dest.is_dir() {
-            mapped.push(name);
+            mapped.push((name, package));
         }
     }
     fonts.finish()?.print();
+    Ok(package_map(&mapped, &build_crate.replace('-', "_"), &binary_name.replace('-', "_")))
+}
 
-    // A bin target's own crate name is the binary's, which is what its
-    // `crate://self` paths name; it maps to the package's resources.
-    let own = build_crate.replace('-', "_");
-    let alias = binary_name.replace('-', "_");
-    let mut map = String::new();
-    for name in &mapped {
-        map.push_str(&format!("{name}\tresources/{name}\n"));
+/// The name a crate's resource paths carry, when its `[lib] name` is not its package's: the
+/// first segment of its module paths, which `crate_resource("self:...")` resolves to
+/// (`makepad-story`'s lib is `story`). `None`: the package's name.
+fn resource_name(crate_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
+    match parse_toml(&text).ok()?.get_path(&["lib", "name"]) {
+        Some(Toml::Str(name, _)) if !name.trim().is_empty() => Some(name.trim().replace('-', "_")),
+        _ => None,
     }
-    if alias != own && mapped.contains(&own) && !mapped.contains(&alias) {
-        map.push_str(&format!("{alias}\tresources/{own}\n"));
+}
+
+/// The package map's text: each crate with resources by the name its resource paths carry, and by
+/// its package's name where that differs; a bin target's own crate name is the binary's, which is
+/// what its `crate://self` paths name, so it maps to the package's resources too. `build`: the
+/// built package's name, `binary`: its binary's (both with `_`).
+fn package_map(mapped: &[(String, String)], build: &str, binary: &str) -> String {
+    let mut rows: Vec<(String, &str)> = mapped.iter().map(|(name, _)| (name.clone(), name.as_str())).collect();
+    for (name, package) in mapped {
+        if !rows.iter().any(|(n, _)| n == package) {
+            rows.push((package.clone(), name));
+        }
     }
-    Ok(map)
+    if let Some((own, _)) = mapped.iter().find(|(_, package)| package == build) {
+        if !rows.iter().any(|(n, _)| n == binary) {
+            rows.push((binary.to_string(), own));
+        }
+    }
+    rows.iter().map(|(name, dir)| format!("{name}\tresources/{dir}\n")).collect()
 }
 
 /// The Linux / Windows layout: one folder the app runs from wherever it is.
@@ -355,16 +422,16 @@ fn copy_resources(resources: &Path, built: &Path, binary_name: &str, build_crate
 /// ```
 #[allow(clippy::too_many_arguments)]
 fn assemble_dir(stage: &Path, built: &Path, exe_name: &str, binary_name: &str, build_crate: &str, crate_dir: &Path, target_dir: &Path, meta: &BundleMeta) -> Result<(), String> {
-    if meta.name.contains(['/', '\\']) || meta.name.starts_with('.') {
-        return Err(format!("app name {:?} cannot be a folder name", meta.name));
-    }
     let resources = stage.join("resources");
     fs::create_dir_all(&resources).map_err(|e| format!("cannot create {}: {e}", resources.display()))?;
     let exe = stage.join(exe_name);
     fs::copy(built, &exe).map_err(|e| format!("cannot copy {} into the folder: {e}", built.display()))?;
     let map = copy_resources(&resources, built, binary_name, build_crate, crate_dir, target_dir)?;
     fs::write(stage.join(format!("{exe_name}.makepad-package-paths")), map).map_err(|e| format!("cannot write the package map: {e}"))?;
-    let icon = meta.icon.clone().filter(|p| p.is_file()).or_else(|| {
+    if let Some(icon) = &meta.icon {
+        if !icon.is_file() { return Err(format!("icon {} does not exist", icon.display())); }
+    }
+    let icon = meta.icon.clone().or_else(|| {
         ["icon_1024.png", "icon_512.png", "icon_256.png"].iter().map(|n| crate_dir.join("resources").join(n)).find(|p| p.is_file())
     });
     if let Some(icon) = icon {
@@ -418,8 +485,9 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 /// launcher entry, `~/.local/share/applications/<identifier>.desktop`.
 fn install_dir(app_dir: &Path, dir: &Path, exe_name: &str, meta: &BundleMeta) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let dest = dir.join(&meta.name);
-    let stage = dir.join(format!(".{}.staging", meta.name));
+    let file_name = file_title(&meta.name);
+    let dest = dir.join(&file_name);
+    let stage = dir.join(format!(".{file_name}.staging"));
     remove_dir_if_present(&stage)?;
     copy_tree(app_dir, &stage)?;
     replace_dir(&stage, &dest, &meta.identifier)?;
@@ -465,12 +533,12 @@ fn symlink(target: &str, link: &Path) -> Result<(), String> {
     }
 }
 
-/// The icon: the manifest's PNG resampled to an `.icns`, else a ready
+/// The icon: the override or manifest's PNG resampled to an `.icns`, else a ready
 /// `resources/icon.icns`, else cargo-makepad's own icon files.
 fn write_icon(dest: &Path, crate_dir: &Path, meta: &BundleMeta, stage: &Path) -> Result<(), String> {
     if let Some(source) = &meta.icon {
         if !source.is_file() {
-            return Err(format!("icon {} (from [package.metadata.makepad.desktop]) does not exist", source.display()));
+            return Err(format!("icon {} (from --icon or [package.metadata.makepad.desktop]) does not exist", source.display()));
         }
         return icns_from_png(source, dest, stage);
     }
@@ -523,6 +591,7 @@ fn info_plist(binary_name: &str, meta: &BundleMeta) -> String {
     let id = xml_escape(&meta.identifier);
     let name = xml_escape(&meta.name);
     let usage: String = meta.usage.iter().map(|(key, text)| format!("    <key>{key}</key>\n    <string>{}</string>\n", xml_escape(text))).collect();
+    let agent = meta.agent;
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
@@ -547,7 +616,7 @@ fn info_plist(binary_name: &str, meta: &BundleMeta) -> String {
     <key>CFBundleVersion</key>
     <string>1.0</string>
     <key>LSUIElement</key>
-    <false/>
+    <{agent}/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
@@ -606,8 +675,8 @@ fn replace_bundle(stage: &Path, dest: &Path, identifier: &str) -> Result<(), Str
 /// modes and signature, then swap it in like a fresh build.
 fn install(app_dir: &Path, dir: &Path, meta: &BundleMeta) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let dest = dir.join(format!("{}.app", meta.name));
-    let stage = dir.join(format!(".{}.app.staging", meta.name));
+    let dest = dir.join(format!("{}.app", file_title(&meta.name)));
+    let stage = dir.join(format!(".{}.app.staging", file_title(&meta.name)));
     remove_dir_if_present(&stage)?;
     let cwd = std::env::current_dir().unwrap_or_default();
     shell_env_cap(&[], &cwd, "ditto", &[&app_dir.to_string_lossy(), &stage.to_string_lossy()])?;
@@ -633,6 +702,25 @@ fn remove_dir_if_present(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_crate_whose_lib_has_its_own_name_finds_its_resources_by_it() {
+        let dir = std::env::temp_dir().join(format!("makepad-resource-name-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"makepad-story\"\n\n[lib]\nname = \"story\"\npath = \"src/lib.rs\"\n").unwrap();
+        assert_eq!(resource_name(&dir).as_deref(), Some("story"), "its module paths start with its lib's name");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"makepad-demo\"\n").unwrap();
+        assert_eq!(resource_name(&dir), None);
+        fs::remove_dir_all(&dir).unwrap();
+        let mapped = [("story".to_string(), "makepad_story".to_string()), ("makepad_widgets".to_string(), "makepad_widgets".to_string())];
+        assert_eq!(
+            package_map(&mapped, "makepad_story", "makepad_story"),
+            "story\tresources/story\nmakepad_widgets\tresources/makepad_widgets\nmakepad_story\tresources/story\n",
+            "the lib's name and the package's (and so the binary's) all reach its resources"
+        );
+        let mapped = [("makepad_demo".to_string(), "makepad_demo".to_string())];
+        assert_eq!(package_map(&mapped, "makepad_demo", "demo"), "makepad_demo\tresources/makepad_demo\ndemo\tresources/makepad_demo\n");
+    }
+
     fn meta_of(manifest: &str) -> BundleMeta {
         let toml = parse_toml(manifest).unwrap();
         bundle_meta_from(&toml, Path::new("/src/app"), "makepad-demo", "demo").unwrap()
@@ -643,15 +731,15 @@ mod tests {
         let meta = meta_of(
             "[package]\nname = \"makepad-demo\"\n\n[package.metadata.makepad.desktop]\nname = \"Makepad Demo\"\nidentifier = \"nl.makepad.demo\"\nicon = \"resources/demo.png\"\n",
         );
-        assert_eq!(meta, BundleMeta { name: "Makepad Demo".into(), identifier: "nl.makepad.demo".into(), icon: Some(PathBuf::from("/src/app/resources/demo.png")), usage: Vec::new() });
+        assert_eq!(meta, BundleMeta { name: "Makepad Demo".into(), identifier: "nl.makepad.demo".into(), icon: Some(PathBuf::from("/src/app/resources/demo.png")), usage: Vec::new(), agent: false });
     }
 
     #[test]
     fn without_a_desktop_table_the_packager_names_or_the_crate_are_used() {
         let meta = meta_of("[package]\nname = \"makepad-demo\"\n\n[package.metadata.packager]\nproduct_name = \"Demo\"\nidentifier = \"rs.demo\"\n");
-        assert_eq!(meta, BundleMeta { name: "Demo".into(), identifier: "rs.demo".into(), icon: None, usage: Vec::new() });
+        assert_eq!(meta, BundleMeta { name: "Demo".into(), identifier: "rs.demo".into(), icon: None, usage: Vec::new(), agent: false });
         let meta = meta_of("[package]\nname = \"makepad-demo\"\n");
-        assert_eq!(meta, BundleMeta { name: "demo".into(), identifier: "dev.makepad.makepad-demo".into(), icon: None, usage: Vec::new() });
+        assert_eq!(meta, BundleMeta { name: "demo".into(), identifier: "dev.makepad.makepad-demo".into(), icon: None, usage: Vec::new(), agent: false });
     }
 
     #[test]
@@ -666,9 +754,35 @@ mod tests {
     }
 
     #[test]
+    fn bundle_overrides_and_cargo_json_option() {
+        let args: Vec<String> = ["--name=Clock / Timer: native", "--identifier=nl.makepad.clock.native", "--icon=icons/clock.png", "--agent", "--message-format=json-render-diagnostics", "-p", "clock"].iter().map(|s| s.to_string()).collect();
+        let (options, cargo) = parse_options(&args).unwrap();
+        assert_eq!(options.name.as_deref(), Some("Clock / Timer: native"));
+        assert_eq!(options.identifier.as_deref(), Some("nl.makepad.clock.native"));
+        assert_eq!(options.icon, Some(PathBuf::from("icons/clock.png")));
+        assert_eq!(cargo, ["--message-format=json-render-diagnostics", "-p", "clock"]);
+        let mut meta = meta_of("[package.metadata.makepad.desktop]\nname = \"Old\"\nidentifier = \"old.id\"\nicon = \"old.png\"\n");
+        apply_overrides(&mut meta, &options, Path::new("workspace"));
+        assert_eq!(meta.name, "Clock / Timer: native");
+        assert_eq!(meta.identifier, "nl.makepad.clock.native");
+        assert_eq!(meta.icon, Some(PathBuf::from("workspace/icons/clock.png")));
+        assert_eq!(file_title(&meta.name), "Clock - Timer- native");
+        assert!(info_plist("clock", &meta).contains("<string>Clock / Timer: native</string>"));
+        assert!(info_plist("clock", &meta).contains("<key>LSUIElement</key>\n    <true/>"), "--agent: an agent app");
+        assert!(info_plist("clock", &meta_of("[package]\nname = \"clock\"\n")).contains("<key>LSUIElement</key>\n    <false/>"));
+        assert!(desktop_entry(Path::new("apps/clock"), "clock", &meta).contains("Name=Clock / Timer: native\n"));
+        for option in ["--name=", "--identifier=", "--identifier=../clock", "--icon="] {
+            assert!(parse_options(&[option.to_string()]).is_err(), "{option}");
+        }
+    }
+
+    #[test]
     fn usage_prompts_are_opt_in_and_allowlisted() {
-        let meta = meta_of("[package]\nname = \"makepad-demo\"\n\n[package.metadata.makepad.desktop.usage]\naudio_capture = \"Routes <sound> & more\"\n");
-        assert_eq!(meta.usage, vec![("NSAudioCaptureUsageDescription", "Routes <sound> & more".to_string())]);
+        let meta = meta_of("[package]\nname = \"makepad-demo\"\n\n[package.metadata.makepad.desktop.usage]\nlocal_network = \"Links on this network\"\naudio_capture = \"Routes <sound> & more\"\n");
+        assert_eq!(meta.usage, vec![
+            ("NSAudioCaptureUsageDescription", "Routes <sound> & more".to_string()),
+            ("NSLocalNetworkUsageDescription", "Links on this network".to_string()),
+        ], "keys follow USAGE_KEYS order, whatever the manifest order");
         let plist = info_plist("demo", &meta);
         assert!(plist.contains("<key>NSAudioCaptureUsageDescription</key>\n    <string>Routes &lt;sound&gt; &amp; more</string>"));
         // No table, no prompt.
@@ -682,15 +796,21 @@ mod tests {
     }
 
     #[test]
+    fn desktop_bundle_usage_keys_include_screen_capture() {
+        let meta = meta_of("[package]\nname = \"makepad-demo\"\n[package.metadata.makepad.desktop.usage]\nscreen_capture = \"Share a window\"\n");
+        assert!(info_plist("demo", &meta).contains("<key>NSScreenCaptureUsageDescription</key>\n    <string>Share a window</string>"));
+    }
+
+    #[test]
     fn plist_text_is_escaped() {
-        let meta = BundleMeta { name: "A & B <C>".into(), identifier: "x.y".into(), icon: None, usage: Vec::new() };
+        let meta = BundleMeta { name: "A & B <C>".into(), identifier: "x.y".into(), icon: None, usage: Vec::new(), agent: false };
         let plist = info_plist("demo", &meta);
         assert!(plist.contains("<string>A &amp; B &lt;C&gt;</string>"));
     }
 
     #[test]
     fn a_folder_install_gets_a_launcher_entry() {
-        let meta = BundleMeta { name: "Demo".into(), identifier: "nl.makepad.demo".into(), icon: None, usage: Vec::new() };
+        let meta = BundleMeta { name: "Demo".into(), identifier: "nl.makepad.demo".into(), icon: None, usage: Vec::new(), agent: false };
         let text = desktop_entry(Path::new("/home/x/apps/De$mo"), "demo", &meta);
         assert!(text.contains("Exec=\"/home/x/apps/De\\$mo/demo\"\n"), "{text}");
         assert!(text.contains("StartupWMClass=nl.makepad.demo\n"));

@@ -1,0 +1,16 @@
+[package]
+name = "makepad-markdown-edit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Markdown editing without a window: a block index over a document's lines that reparses incrementally, the visible-text projection of a block, and edit plans as source range replacements"
+
+[package.metadata.makepad.fuzz]
+"test:fuzz" = { targets = ["markdown"], minutes = 30 }
+
+[dependencies]
+pulldown-cmark = { path = "../pulldown-cmark", default-features = false, features = ["html"] }
+
+[dev-dependencies]
+# tests/fuzz.rs: the markdown fuzz target. Path only, so publishing drops it.
+makepad-fuzz = { path = "../fuzz" }

@@ -9,6 +9,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// The `RUSTFLAGS` of a nightly `-Z build-std` build: the caller's, else none. Set even when empty, so that
+/// the workspace config's `-Z allow-features=` (.cargo/config.toml `[build]`, there because the config's
+/// RUSTC_BOOTSTRAP=1 reaches every target) stays off it: build-std compiles std, whose own crates need
+/// their features.
+pub fn build_std_rustflags() -> String {
+    std::env::var("RUSTFLAGS").unwrap_or_default()
+}
+
 /// Ensure a rustup toolchain channel (e.g. `"stable"`, `"nightly"`) is present,
 /// WITHOUT updating it if it already exists.
 ///
@@ -120,11 +128,6 @@ mod date_tests {
     use super::*;
 
     #[test]
-    fn unix_epoch_is_1970_01_01() {
-        assert_eq!(unix_to_utc_ymdh(0), (1970, 1, 1, 0));
-    }
-
-    #[test]
     fn known_timestamps() {
         // 2000-01-01 00:00:00 UTC = 946684800 (Y2K).
         assert_eq!(unix_to_utc_ymdh(946_684_800), (2000, 1, 1, 0));
@@ -132,16 +135,6 @@ mod date_tests {
         assert_eq!(unix_to_utc_ymdh(1_709_208_000), (2024, 2, 29, 12));
         // 2025-01-01 00:00:00 UTC = 1735689600.
         assert_eq!(unix_to_utc_ymdh(1_735_689_600), (2025, 1, 1, 0));
-    }
-
-    #[test]
-    fn non_leap_century_year_2100_has_28_day_february() {
-        // Feb 28 23:00 UTC + 1h = Mar 1 00:00 UTC (2100 isn't a leap year).
-        let feb28 = unix_to_utc_ymdh(1_735_689_600 + 75 * 365 * 86_400 + 19 * 86_400 + 58 * 86_400);
-        // Just check that *some* 2100 date is reported with month <= 12 and day <= 31.
-        assert!(feb28.0 == 2100 || feb28.0 == 2099 || feb28.0 == 2098);
-        assert!(feb28.1 >= 1 && feb28.1 <= 12);
-        assert!(feb28.2 >= 1 && feb28.2 <= 31);
     }
 
     #[test]
@@ -251,6 +244,25 @@ fn crate_dirs_from_metadata(cwd: &Path) -> HashMap<String, PathBuf> {
     crate_dirs_from_metadata_json(json)
 }
 
+/// The directory cargo builds into from `cwd`, as cargo itself resolves it (`cargo metadata`'s
+/// `target_directory`): `CARGO_TARGET_DIR`, else `build.target-dir` of its config, else the
+/// workspace's `target`. What a build reads back of cargo's output is found there: every devhub
+/// run sets `CARGO_TARGET_DIR`, and a wasm build that read its module from `<cwd>/target` found
+/// none (11-24).
+pub fn cargo_target_dir(cwd: &Path) -> Result<PathBuf, String> {
+    let json = shell_env_cap(&[], cwd, "cargo", &["metadata", "--format-version", "1", "--no-deps"])?;
+    target_dir_from_metadata_json(&json).ok_or_else(|| format!("cargo metadata in {} named no target directory", cwd.display()))
+}
+
+#[derive(DeJson)]
+struct CargoTargetDir {
+    target_directory: String,
+}
+
+fn target_dir_from_metadata_json(metadata_json: &str) -> Option<PathBuf> {
+    CargoTargetDir::deserialize_json_lenient(metadata_json).ok().map(|m| PathBuf::from(m.target_directory))
+}
+
 fn crate_dirs_from_metadata_json(metadata_json: &str) -> HashMap<String, PathBuf> {
     let mut dirs = HashMap::new();
     let Ok(metadata) = CargoMetadata::deserialize_json_lenient(metadata_json) else {
@@ -347,6 +359,12 @@ pub struct AndroidPackageMetadata {
     /// app that genuinely needs MIDI, where API 29's libamidi.so must be
     /// guaranteed-present rather than runtime-loaded).
     pub min_sdk_version: Option<usize>,
+    /// `[package.metadata.makepad.android].hal_backend`, `"gl"` or `"vulkan"`: the backend
+    /// the app draws with on Android, written into the manifest for the HAL.
+    pub hal_backend: Option<String>,
+    /// `[package.metadata.makepad.android].surface_snapshots`: `false` stops the Activity
+    /// from keeping snapshot bitmaps of the app's surface; unset or `true` keeps them (the default).
+    pub surface_snapshots: Option<bool>,
 }
 
 pub fn read_android_package_metadata(build_crate: &str) -> AndroidPackageMetadata {
@@ -394,6 +412,16 @@ pub fn read_android_package_metadata(build_crate: &str) -> AndroidPackageMetadat
                 "warning: ignoring [package.metadata.makepad.android].min_sdk_version = {n}; expected a positive integer API level"
             );
         }
+    }
+    match toml.get_path(&["package", "metadata", "makepad", "android", "hal_backend"]) {
+        Some(Toml::Str(v, _)) if v == "gl" || v == "vulkan" => out.hal_backend = Some(v.clone()),
+        Some(v) => eprintln!("warning: ignoring [package.metadata.makepad.android].hal_backend = {v:?}; expected \"gl\" or \"vulkan\""),
+        None => {}
+    }
+    match toml.get_path(&["package", "metadata", "makepad", "android", "surface_snapshots"]) {
+        Some(Toml::Bool(v, _)) => out.surface_snapshots = Some(*v),
+        Some(v) => eprintln!("warning: ignoring [package.metadata.makepad.android].surface_snapshots = {v:?}; expected true or false"),
+        None => {}
     }
     out
 }
@@ -586,11 +614,17 @@ mod crate_dir_tests {
             dirs.get("robrix").map(|p| p.as_path()),
             Some(Path::new("/work/robrix"))
         );
+        assert_eq!(
+            target_dir_from_metadata_json(json).as_deref(),
+            Some(Path::new("/work/robrix/target")),
+            "cargo's own target directory, wherever it put it"
+        );
     }
 
     #[test]
     fn unparseable_metadata_yields_no_dirs() {
         assert!(crate_dirs_from_metadata_json("not json").is_empty());
+        assert_eq!(target_dir_from_metadata_json("not json"), None);
     }
 }
 

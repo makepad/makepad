@@ -1,0 +1,72 @@
+//! Browser media and negotiated data channels over ICE-lite on a shared UDP port.
+//! A camera peer receives H.264 video. A data peer can exchange Opus packets
+//! alongside binary SCTP messages on the same checked path.
+//!
+//! Every piece but `calls` is sans-IO: it takes bytes and the time and answers bytes to
+//! send and events; the caller owns the socket and the thread.
+//!
+//! - `stun`: STUN binding requests and answers (RFC 5389), with
+//!   MESSAGE-INTEGRITY and FINGERPRINT; what ICE-lite needs (RFC 8445).
+//! - `ice`: checked paths, replay detection and nomination shared by ICE-lite peers.
+//! - `srtp`: SRTP and SRTCP with AES-128 counter mode and HMAC-SHA1-80
+//!   (RFC 3711): key derivation, rollover counter, replay window.
+//! - `sdp`: the browser's offer read, and the answer written.
+//! - `data`: an ICE-lite, DTLS and SCTP peer for a negotiated binary data channel.
+//! - `sctp`: the SCTP responder for WebRTC data channels.
+//! - `rtp`: RTP packets in order, H.264 depacketized (RFC 6184: single NAL
+//!   units, STAP-A, FU-A) into Annex-B access units.
+//! - `rtcp`: sender and receiver reports, SDES, NACK and PLI (RFC 4585), REMB.
+//! - `media`: a call's SRTP sessions, Opus packets, pictures and protected RTCP feedback.
+//! - `media_client`: the test browser's DTLS-independent media endpoint.
+//! - `browser` feature: the call test client in `browser.rs` and the data client in `data_browser.rs`.
+//! - `dtls12`: fingerprint-pinned DTLS 1.2 for WebRTC data channels, with optional SRTP key export.
+//! - `dtls`: the DTLS-SRTP handshake (RFC 5764) on the system's OpenSSL,
+//!   the peer known by its SDP fingerprint; it gives the SRTP keys.
+//! - `peer`: one browser's call put together: its offer answered, its
+//!   checks, handshake and packets taken, its pictures and our feedback out.
+//! - `calls`: every call on one UDP port, run by one worker thread; the
+//!   one piece that does IO.
+//! - `browser` (tests, and the `browser` feature): a phone browser's end of
+//!   a call, for tests of the apps that take calls.
+//!
+//! The camera peer uses OpenSSL for DTLS on Linux. SRTP builds on every
+//! platform using the network layer's HMAC-SHA1 and native AES.
+
+#[cfg(all(target_os = "linux", any(test, feature = "browser")))]
+pub mod browser;
+#[cfg(target_os = "linux")]
+pub mod calls;
+#[cfg(target_os = "linux")]
+pub mod dtls;
+pub mod data;
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "browser")))]
+pub mod data_browser;
+pub mod dtls12;
+pub mod ice;
+pub mod media;
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "browser")))]
+pub mod media_client;
+#[cfg(target_os = "linux")]
+pub mod peer;
+pub mod rtcp;
+pub mod rtp;
+pub mod sctp;
+pub mod sdp;
+pub mod srtp;
+pub mod stun;
+
+fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: the byte is live and exclusively borrowed.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+}
+
+#[derive(Clone)]
+struct Secret<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for Secret<N> {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}

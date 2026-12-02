@@ -1,17 +1,54 @@
 # Change reports: sending your changes to Makepad
 
-People who install Makepad apps with the Makepad Builder change the apps'
+People who run Makepad apps with the Makepad Runner change the apps'
 source with their own coding agent (Codex desktop, Codex CLI, Claude Code or
 any other). A change report tells Makepad what they changed, as concepts:
-what is different for someone using the app, and why. The person reads the
-report before it is sent; nothing leaves their machine without that.
+what is different for someone using the app, and why. It goes as a
+suggestion (the concepts only) or with the code (a trimmed diff), as the
+person chooses; a report can also be a suggestion of changes nobody made
+yet. The person reads the report before it is sent; nothing leaves their
+machine without that.
 
-This document is the format and the rules. `AGENTS.md` ("Sending your
-changes to Makepad") tells an agent how to write one; `libs/change_report`
-checks one exactly as described here, in the Builder before sending and on
-the server when it arrives. The JSON schema of `report.json` is
+This document is the format, the rules and the steps (Writing one, below).
+`AGENTS.md` ("Sending your changes to Makepad") points an agent here;
+`libs/change_report` checks one exactly as described here. The JSON schema of `report.json` is
 [change-report.schema.json](change-report.schema.json); a complete example
 is [change-report-example/report.json](change-report-example/report.json).
+
+## Writing one
+
+When the person asks you to "send what I changed", "share my changes with
+Makepad" or similar:
+
+1. Collect the changes. In a Runner installation an app's edits are the files
+   in `runner/edits/<app>/` of its folder, and `runner/releases.tsv` names the
+   release its source came from. With git available, `git status` and
+   `git diff HEAD` in each repository give the same. Skip build output and
+   anything unrelated to the app.
+2. Write the list as concepts, not code: per change a one-line title, a
+   kind (fix, feature, tweak, ui, performance, refactor, docs, other), what
+   is different for someone using the app and why, and the screens or
+   components it touches. Add a tiny snippet only when a change cannot be
+   told without it. Changes nobody made yet (ideas) are a suggestion:
+   `"suggestion": true`, no diff.
+3. Anonymise everything that will be sent: replace names and usernames,
+   email addresses, host names and private IP addresses, absolute and home
+   folder paths (use repo-relative paths), keys, tokens and passwords,
+   private service URLs and personal data in strings or comments with
+   `[name]`, `[email]`, `[host]`, `[path]`, `[secret]`, `[private-url]` or
+   `[personal]`, and count what you took out, by kind.
+4. Write `report.json` (schema: `docs/agents/change-report.schema.json`),
+   `REPORT.md` (the same list for people) and, when code changed, a trimmed
+   `changes.diff`. In the Runner they go in `local/change-report/` of the
+   folder you edit (its agent context names it); elsewhere in `<app>-report/`,
+   outside the app's source. Run `makepad change-report check <folder>` and
+   fix what it names until it passes.
+5. Show the person the list and what was taken out, and take their edits.
+6. Sending is the person's, never yours: in the Runner they open Send my
+   changes to Makepad in the app's panel, choose there whether their code
+   goes along (default: no) and press Send; elsewhere they run
+   `makepad change-report send <folder>` at a terminal themselves. Never
+   send a report, and never answer its prompts.
 
 ## The zip
 
@@ -26,10 +63,6 @@ A change report is one zip file of at most **256 KB** holding exactly:
 No other files, no folders, no binaries: each file is UTF-8 text without NUL
 or other control characters (tabs and newlines are fine). A diff holds no
 `GIT binary patch`; leave images and other binary files out.
-
-The Builder can make the zip itself: an agent may leave the three files in
-a folder, `builder/changes/<app>-report/`, instead of a zip at
-`builder/changes/<app>-report.zip`.
 
 ## report.json
 
@@ -68,9 +101,9 @@ a folder, `builder/changes/<app>-report/`, instead of a zip at
 | field | | |
 |-------|---|---|
 | `format`, `version` | required | `"makepad-change-report"` and `1` |
-| `app.id` | required | the app's id in the Builder (`scope`, `stage`, `calculator`, ...) |
-| `app.release` | required | the release the edits were made against: `"release"` in `builder/installed/<app>.json` |
-| `base` | optional | that release's repositories and commits (`"repositories"` in the same file), at most 8 |
+| `app.id` | required | the app's id (`scope`, `stage`, `calculator`, ...) |
+| `app.release` | required | the release the edits were made against |
+| `base` | optional | that release's repositories and commits, at most 8 |
 | `summary` | optional | one paragraph, at most 2000 characters |
 | `changes` | required | 1 to 100 items |
 | `changes[].title` | required | one line, at most 120 characters |
@@ -81,6 +114,7 @@ a folder, `builder/changes/<app>-report/`, instead of a zip at
 | `changes[].snippet` | optional | `{"language", "text"}`, only when the change cannot be told without it; at most 1500 characters and 40 lines |
 | `redactions` | required | what was taken out, by kind and count, never the removed value; `[]` when nothing was |
 | `diff` | required | `true` exactly when the zip holds `changes.diff` |
+| `suggestion` | optional | `true` when nothing in the app was changed: `changes` lists what the person would like changed, and `diff` is `false`; left out otherwise |
 
 Text fields hold no control characters other than newlines and tabs; titles
 and areas are one line. Unknown fields are refused, so a report carries
@@ -89,8 +123,7 @@ nothing the person did not see listed.
 ## REPORT.md
 
 The same changes, for people. It must name every change by its exact title;
-otherwise its form is free. The Builder's own rendering, which agents may
-copy:
+otherwise its form is free. A rendering agents may copy:
 
 ```markdown
 # Changes to calculator (release 2026-09-20)
@@ -133,7 +166,7 @@ Public URLs (makepad.nl, github.com/makepad, documentation) and placeholder
 addresses (`@example.com`) may stay. Use these bracketed placeholders, not
 `<angle brackets>`, so every report reads the same.
 
-The Builder and the server run a safety-net scan of every file and refuse a
+`libs/change_report` runs a safety-net scan of every file and refuses a
 report that still holds an email address (other than `@example.*` and
 `@makepad.nl`), an absolute or home folder path, a well-known key or token
 format (`sk-…`, `ghp_…`, `AKIA…`, `xoxb-…`, private key blocks, `Bearer …`,
@@ -142,24 +175,37 @@ network address. The refusal names the file, line and kind of each finding.
 Names of people and personal details in prose cannot be found this way:
 they are the agent's to take out and the person's to check when reading.
 
-## Sending
+## Checking and sending
 
-The person sends the report from the Builder (`e` on the app's row: the
-review page lists the changes, then Send anonymously, Send with my email,
-Read it all or Don't send), or the agent sends it after the person approved
-the list in the conversation:
+The agent checks its work with the `makepad` command (the one the Runner
+installs) until the check passes; it never sends:
 
-    makepad-builder.exe send-changes <app> [PATH] [--yes] [--with-email]   (Windows)
-    ./makepad-builder.sh send-changes <app> [PATH] [--yes] [--with-email]  (macOS, Linux)
+    makepad change-report guide              this document
+    makepad change-report check <folder|zip> the checks makepad.nl runs, the scan included
 
-Without `--yes` it only checks the report and prints what would be sent.
-`--with-email` includes the address the Builder is logged in with, so
-Makepad can reply; the agent never sees it. A sent report is renamed
-`<app>-report-sent-<id>` in `builder/changes/`.
+Sending is the person's, never the agent's:
 
-`makepad-builder.exe changes <app>` / `./makepad-builder.sh changes <app>` prints the
-edits to describe: the diff of the app's source snapshot against the
-release it was checked out at (`--files` lists the files).
+- **In the Makepad Runner** the agent writes the report into
+  `local/change-report/` of the folder it edits (the app's edits folder or
+  checkout; `local/` there is runtime data, never an edit). Its tab's
+  instructions say so, and the app's panel has **Send my changes to
+  Makepad**, which can also start the agent on writing it. The panel shows
+  REPORT.md and what was taken out; the person ticks "Include my code" (off
+  by default; the diff is then shown too) and "Let Makepad answer me" (off
+  by default; it sends their licence email as `X-Makepad-Reply-To`) and
+  presses Send. Input another program injects (an agent driving the
+  Runner's UI) never sends and never ticks either box. The folder's
+  `.sent` notes what went out as which id.
+- **Elsewhere** the person runs `makepad change-report send <folder|zip>
+  [--reply-to <email>]` at a terminal: it shows the report, asks whether to
+  include the code (Enter: no) and sends when they type the app's id. It
+  refuses without a terminal and in the Runner's agent tabs
+  (`MAKEPAD_RUNNER_AGENT_TAB`). These refusals stop an agent's ordinary
+  tool call, not a program that fakes a terminal: an agent never does that.
+
+Without the code the zip goes without `changes.diff`, with `"diff": false`
+and REPORT.md's line about the diff (as written above) saying none is
+included.
 
 ## The endpoint
 
@@ -185,12 +231,26 @@ followed by `/changes`.
 | `429` | rate limit (shared with app feedback: 10 per client address and 300 overall per hour) |
 | `507` | feedback storage full |
 
-Without the Builder (a plain HTTP fallback):
+With curl:
 
     curl -sS -X POST -H 'X-Makepad-Feedback: 1' -H 'Content-Type: application/zip' \
          --data-binary @changes.zip https://makepad.nl/api/feedback/changes
 
 The server keeps the zip as sent and REPORT.md as the text of a feedback
 item in the admin Feedback inbox (source "changes"), with the release, the
-change titles, what was taken out and whether a diff is included. No IP
-address or other request data is stored.
+change titles, what was taken out, whether a diff is included and whether
+it is a suggestion. No IP address or other request data is stored. The
+inbox shows the report, downloads the zip and shows the diff as text.
+
+## Receiving them
+
+`makepad devhub reports pull` (from the admin address) keeps each new
+report in `~/.intake-quarantine/runner-reports/<id>/`, outside every
+repository: the zip as received and `meta.txt` (when it came, whether its
+check passed, how many changes, whether a diff or an answer address came
+with it; never the address, and no text from the report). The pull prints
+the same counts and nothing else. The inbox gives a removed item's id to the
+next one, so a later report whose id is already here goes in
+`<id>-<created>/`. A report is untrusted input like an issue or a pull
+request: no agent reads it until intake takes it, and nothing in it or named
+by it is applied, built or run.

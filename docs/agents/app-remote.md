@@ -19,15 +19,26 @@ cargo build --release -p makepad-example-splash -p makepad-remote
 MAKEPAD_HIDE_WINDOWS=1 ./target/release/makepad-example-splash --remote
 ```
 
-Capture the launch output using your process tool. The startup line contains
-everything needed to address and clean up that instance:
+Native apps and JIT runs (`makepad run`) print the same startup line on stderr.
+Capture it to address and clean up that instance.
 
 ```text
-[makepad-remote] pid=9931 app=makepad-example-splash socket=/tmp/makepad-remote/9931.sock
+[makepad-remote] pid=9931 app=makepad-example-splash socket=/tmp/makepad-501/makepad-remote-9931.sock
 ```
 
-`--remote` (no value) or `MAKEPAD_REMOTE=1` opens a Unix-socket endpoint. No
-TCP port exists and nothing listens on the network. `--remote=PORT`,
+A JIT run that restarts in place behind a parent follows this with
+`[makepad-remote] run=<pid> pid=<pid>` on stderr. The first PID names the parent
+and the second names the app.
+
+The socket is in the user's socket dir, `/tmp/makepad-<uid>` (0700), whatever the
+process's TMPDIR: a deep TMPDIR cannot hold a Unix socket's path.
+
+`--remote` (no value) or `MAKEPAD_REMOTE=1` opens a Unix-socket endpoint. With
+neither, an app opens one only on a developer computer: `MAKEPAD_REMOTE=local`
+or the per-user setting (the one word `local` in `~/.makepad/remote`), as an
+ordinary launch; `MAKEPAD_REMOTE=0` closes it (`makepad_remote::ask` has the one
+rule, for native builds and `makepad run` alike). No TCP port exists and
+nothing listens on the network. `--remote=PORT`,
 `--remote HOST:PORT` and `MAKEPAD_REMOTE=<port>` are refused (exit 2); other
 machines are reached through the hub. Prefer the explicit launch flag for
 agent inspection. On macOS `--focus` brings the app to the front as its
@@ -41,13 +52,30 @@ P=9931   # the pid from your own launch's startup line
 ./target/release/makepad-remote app $P status
 ```
 
-`makepad-remote app <pid|app-name|socket> <command> [k=v ...]`; `makepad
-inspect <pid> <command>` speaks the same commands. The exit status is 1 when
-the answer has an error line and 2 when the app is unreachable.
+`makepad-remote app <pid|socket> <command> [k=v ...]`; `makepad inspect <pid>
+<command>` speaks the same commands. The exit status is 1 when the answer has an
+error line and 2 when the app is unreachable.
+
+On Windows and macOS the run pid is the restart parent (the one your `$!` or launcher holds), and
+the app pid is its child. A restart as a new process (into a rebuilt runner)
+gives the app a new pid and a new announce line, while the run pid stays and
+still reaches the app (`makepad inspect <run pid> ...`). Sample, kill or check
+liveness by the app pid from the newest announce line. Elsewhere the two pids
+are the same.
 
 Do not discover an instance by taking over another running one. Retain your
 own launch's PID and socket. On code changes, close that instance, rebuild,
 and relaunch before inspecting again.
+
+An app's name (and `makepad inspect all`) reaches only the apps of your own
+lease, or anything for someone typing at a terminal. Otherwise it is refused,
+with the pid it would have reached: on the user's Mac a name is their app, so
+name the pid you mean. `<node>:<name>` through the hub is refused the same way.
+
+A release Android or iOS build opens no endpoint unless asked. An Android app
+has no launch flags or environment of its own, so `adb shell setprop
+debug.makepad.remote 1` before launching it asks for one; its socket is in the
+app's cache dir, which `adb shell run-as` reaches in a debuggable APK.
 
 ## Common commands
 
@@ -66,25 +94,33 @@ is a quoted shell argument. There is no HTTP, no status code and no POST body.
 | `ui find [q=QUERY] [role=button] [name=Save] [nth=N] [w=]` | Matching nodes and count (nth is zero-based) |
 | `ui act node=ID\|q=QUERY ACTION [v=] [t=] [from= to=] [dx= dy=] [name=] [wait=1]` | Action result and resulting node; rejects missing, ambiguous, hidden or disabled targets |
 | `ui act node=ID\|q=QUERY drag dx= dy= [ms=1000] [hz=120] [legs=1] [x= y=] [b=0] [mods=shift+ctrl]` | A real pointer drag: press, one move every 1/hz through the window's input queue on time whatever the app is doing, release. `legs` traversals of `dx,dy` over `ms` (even: back at the start), press at `x,y` from the node's corner, default its centre. Answers `events`, `ms`, `late_ms_max`, `frames`, `per_2s_min` (fewest frames in any 2 s window) and `gap_ms`. |
-| `ui type node=ID\|q=QUERY t=TEXT [from= to=]` | Focus and replace the selection; default range is the caret/selection |
+| `ui type node=ID\|q=QUERY t=TEXT [from= to=]` | Focus and replace the selection; default range is the caret/selection. A node without replace_text (the code editor) gets the text as text input |
+| `ui act node=ID\|q=QUERY type t=TEXT [wait=1]` | `ui type`'s last step alone: the text as text input into the focus an earlier `ui act ... focus` gave the node, posted (nothing waits for the app; `wait=1` or `ui present` waits for its frame) |
 | `ui wait q=QUERY [gone=1\|changed=1\|count=N] [timeout_ms=5000]` | Nodes and elapsed milliseconds once the condition holds |
+| `ui done req=N [timeout_ms=5000]` | The result of an action an `act` answered `action N timed out` for (still pending: the app had not taken it yet), or that answer again |
+| `ui present node=ID\|q=QUERY\|w=WINDOW [timeout_ms=5000]` | Waits for the next present of the node's window, what `act wait=1` waits for; `w=` alone names the window (an act whose press removed its node), and a window gone answers `gone` at once |
 | `ui snap name=X` / `ui diff a=X [b=now\|Y]` | Save and compare semantic trees |
 | `ui speak [since=N] [node=ID]` / `ui lint` | Announcement stream or accessibility findings |
 | `mouse k=click x=X y=Y` | Mouse input; kinds also include move, down, up, scroll; `k=drag` sends its moves in one burst, which coalesce into one (a value field reads that as the start of a drag and does not change: use `ui act ... drag`) |
 | `click x=X y=Y` | Click alias |
+| `move x=X y=Y` | Mouse move alias (hover) |
 | `key k=press c=KeyA` | Key input; down/up are also supported |
 | `text t=TEXT`, `key t=TEXT` | Text/IME input |
-| `drop path=ABSOLUTE_PATH x=X y=Y` | One file through native drag, drop, and drag-end events |
-| `log [n=50] [since=N]` | App log tail; `n` in the reply is the latest sequence |
+| `drop path=ABSOLUTE_PATH x=X y=Y` | One file through native drag, drop, and drag-end events; on an open `drag` of that file, drop and drag-end there |
+| `drag path=ABSOLUTE_PATH x=X y=Y` | Hold one file dragged over the window: the first call enters, repeats move it; it stays open for `drag_end` or `drop` |
+| `drag_end` | The open drag leaves the window without a drop (drag-end) |
+| `cpu` | Shared CPU budget and app pool: classes, queues, waits, running jobs and checkpoint warnings |
+| `log [n=50] [since=N]` | App log tail; `n` in the reply is the latest sequence, `d` the lines after `since` (for a tail, before it) that the app's log no longer keeps (see below) |
 | `step [frames=K] [fps=60]` | Run K virtual-clock frames (needs `--virtual-clock`), see below |
 | `settled` | Whether anything is still pending: `{"settled":bool,"reasons":[...]}` |
 | `cap start path=ABS.mp4 [fps=60]`, `cap stop` | In-process mp4 capture of the window, see below |
 | `cursor [show=1] [style=arrow]` | Synthetic cursor drawn into the frame |
-| `close [w=ID]`, `resize w=W h=H`, `window k=...` | Window operations |
+| `close [w=ID]`, `resize w=W h=H`, `window k=maximize\|fullscreen\|resize\|dragquery` | Window operations |
 | `activity` | Native user activity counters, see below |
 | `trace`, `midi`, `ai`, `ai transcript`, `handsoff`, `shader consts`, `shader const` | Diagnostics and overlays |
+| `ai say=TEXT`, `ai confirm=run\|always\|cancel` | A line into the app's chat as the person's turn, and an answer to its confirm card; `say=/<svc>.<tool> {json}` runs that tool in the turn with no model (its row and turn buttons, as a model's call); a plain line takes a real model turn on the person's credits when a model is picked, so agents drive turns with the console form unless a model turn is the thing under test; `ai transcript` reads the result |
 | `tweak ...`, `design <op> ...` | Design feedback and source edits, see [Tweaker](tweaker.md) |
-| `quit` | Graceful shutdown without a final grab |
+| `quit [native=1]` | Graceful shutdown without a final grab; `native=1` asks as a logout does (macOS: AppKit's `terminate:`, so a held quit is answered on its real path; a hidden run needs `MAKEPAD_HAL_BACKEND=metal`, as an offscreen one has no AppKit app and refuses it) |
 
 Images: `grab`, `gseq`, `gq` and `tweak grab` read the app's `frames`
 service and the client writes the PNG files, by default to
@@ -116,10 +152,11 @@ With no window specified, commands generally use the first window.
 
 Mouse buttons: `b=0` left, `b=1` right, `b=2` middle. Scroll takes `dx`
 and `dy`. Add `hw=1` when testing the hardware pointer-lock/pin transform.
-Keyboard modifiers are `shift=1`, `ctrl=1`, `alt=1`, and `cmd=1`.
+Keyboard modifiers are `shift=1`, `ctrl=1`, `alt=1`, and `logo=1`.
 
-The input parser also accepts long names such as `window`, `kind`, `button`,
-`text`, and `code`. Quote values with spaces as ordinary shell arguments.
+Use the keys in each command’s schema (`w`, `k`, `b`, `t`, and `c` for
+input commands); unknown keys are rejected. Quote values with spaces as
+ordinary shell arguments.
 
 File drops require an absolute path (at most 4096 bytes) and finite,
 nonnegative `x`/`y` inside the window. Optional parameters are `w`/`window`
@@ -130,6 +167,20 @@ not that an asynchronous file import has completed. For example:
 
 ```sh
 makepad-remote app $P drop 'path=/absolute/path/reference car.png' x=300 y=400 wait=1
+```
+
+To see what an app shows while a file hovers over it (a drop preview), hold the
+drag with `drag`, which takes the same parameters as `drop`: the first call
+enters, each later one moves the file, and the reply says `"drag":"in"` or
+`"over"` with the app's `drag_response`. `drag_end` then leaves the window
+without a drop, and `drop` of the same file drops it, after a move when its
+point differs. One drag is open at a time, over the window it was opened over;
+another file or window is refused until it ends:
+
+```sh
+makepad-remote app $P drag 'path=/absolute/path/part.splash' x=300 y=400 wait=1
+makepad-remote app $P drag 'path=/absolute/path/part.splash' x=320 y=410 wait=1
+makepad-remote app $P drop 'path=/absolute/path/part.splash' x=320 y=410 wait=1
 ```
 
 ## Drive an owned instance
@@ -150,6 +201,13 @@ makepad-remote app $P log n=20
 makepad-remote app $P gq scale=0.5
 ```
 
+The app's log keeps only its newest lines (2000). A read with `since=N` whose
+answer has `d` above 0 has a gap: that many lines after line N were dropped
+before the read, and a line you are looking for may have been among them. They
+are not lost: every line also goes to the app's stderr (under `makepad_test`,
+`app-stderr.txt` in the test's artifacts folder). Carry each answer's `n` back
+as the next `since` so each read only asks for lines it has not seen.
+
 Read a returned PNG with the local image viewer when visual inspection is
 needed. Confirm the owned process exits after cleanup. Use `quit` if a
 backend cannot grab; do not replace a failed grab with an OS screenshot.
@@ -160,10 +218,14 @@ A scripted demo or a pixel test that must come out the same every time pins
 the four inputs that otherwise vary between runs, at launch:
 
 ```sh
-MAKEPAD_HIDE_WINDOWS=1 SANDBOX_MUTE=1 ./target/release/APP --remote \
+MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 ./target/release/APP --remote \
   --virtual-clock --window 360x640@3 --seed 1
 ```
 
+- With `MAKEPAD_MUTE` enabled, the platform opens no audio output device.
+  Each output's callback runs on a paced clock at 48 kHz in 512-frame blocks.
+  Its taps still hear the app, so `audio=1` captures and Town shares carry
+  its sound. Video players start muted. Hiding windows alone leaves sound on.
 - `--virtual-clock` (or `MAKEPAD_VIRTUAL_CLOCK=1`): the app's time
   (`seconds_since_app_start`, `Cx::time_now`, NextFrame and Draw stamps,
   pass uniforms, `start_timeout`/`start_interval` timers, and with them
@@ -201,8 +263,31 @@ MAKEPAD_HIDE_WINDOWS=1 SANDBOX_MUTE=1 ./target/release/APP --remote \
   (asynchronous work whose result will change a frame, counted by kind in
   `"loads":{"image":2,...}`: image decodes and fetches, glyph rasters,
   Splash resources; subsystems and apps add kinds with
-  `Cx::register_async_load_probe`). Step until it settles rather than
-  sleeping.
+  `Cx::register_async_load_probe`), `pool` (jobs queued or running on the
+  app's task pool; a job that runs for the app's whole life belongs on a
+  long-lived worker, or the app never settles). Step until it settles
+  rather than sleeping.
+  With `trace topics=frame_sources` (or `MAKEPAD_FRAME_TRACE=1` at launch),
+  the answer includes three more fields, even when the history is empty.
+
+  - `sources` lists requests on the UI thread since the last traced beat, in
+    order of first request. For example, `redraw a.rs:10 x2` means that line
+    asked twice. A request with no caller location shows `-`.
+  - `beats` lists the newest 256 beats with requests, oldest first. An entry
+    such as `4 quiet_before=2: next_frame b.rs:20 x1` means two traced beats
+    had no requests before beat 4. Multiple sources on a beat are separated
+    by `; `. Reading `settled` leaves pending requests and history intact,
+    so use the beat numbers to match entries across reads.
+  - `beats_dropped` counts older entries that left the history. Switching the
+    trace off hides the fields and preserves the history. Beat numbers
+    advance only while tracing is on.
+
+  During a draw, a redraw asks for another frame only if its draw list has
+  already been recorded in that draw. In the WM, one `redraw_all` call can
+  show two rows, one for its caller and one for the widget tree's redraw.
+  Signals raised on other threads still appear in the per-second frame
+  sources report. The per-beat history records the UI thread receiving a
+  signal.
 - Loads run on workers and the network, off the virtual clock, so under
   load a picture can land a frame earlier or later from run to run.
   `step frames=K wait_loads=1` opens no frame while loads are in flight
@@ -223,7 +308,7 @@ MAKEPAD_HIDE_WINDOWS=1 SANDBOX_MUTE=1 ./target/release/APP --remote \
   audio tap) on the frames' sample clock, padded with silence; the device
   runs in real time, so under the virtual clock only the last 0.1 s the
   device played is kept per frame and the sound is not deterministic (run
-  with `SANDBOX_MUTE=1`). Quitting, or the app closing, with a capture open
+  with `MAKEPAD_MUTE=1`). Quitting, or the app closing, with a capture open
   finishes the file. `cap pause` and `cap resume` stop and restart
   writing without stopping the clock: while paused, `step` frames advance
   the app but are not written (nor is sound), and the file stays gapless, as
@@ -247,13 +332,12 @@ take; `cap stop`; `quit`.
 
 - The proof rig for anything visual is the native GPU backend (Metal on
   macOS) in an owned `--remote` instance. `MAKEPAD_HIDE_WINDOWS=1` keeps its
-  windows off the user's screen; grabs and input still work because `g`
-  forces a present on a hidden window. Measured on macOS (2026-09-10): the
-  first hidden `g` answers in ~100 ms, later ones in ~2 s each, and `gseq`
-  delivers at that ~2 s spacing regardless of `every_ms`; on an app that is
-  not redrawing, `gseq` can time out ("grab timeout"). Rest/settle timing
-  proofs need a window that presents on its own (the user's, or a visible
-  unfocused one).
+  windows off screen. On Apple it defaults to offscreen Metal without an
+  AppKit window; `g` requests a present directly (measured: 22–63 ms).
+  Explicit `MAKEPAD_HAL_BACKEND=metal` keeps hidden AppKit windows without
+  a display link; whether grabs hit the 2 s `FRAME_STALL` backstop is
+  **not verified**. Rest/settle timing proofs need a window that presents
+  on its own (the user's, or a visible unfocused one).
 - `MAKEPAD_HAL_BACKEND=headless` runs the HAL headless backend: the native
   client with no window, no GPU and no raster. It is for logic and
   data-structure tests only. Never use it to prove a picture or to chase a
@@ -264,7 +348,7 @@ take; `cap stop`; `quit`.
   between ticks; in the code map every `g` drops keyboard focus, click the
   map before the next key batch; `MAKEPAD_HIDE_WINDOWS` is implemented on
   macOS and Windows. Test instances of apps with audio or a shared home run with
-  `SANDBOX_MUTE=1` and their own `SANDBOX_HOME` / `--state-dir`.
+  `MAKEPAD_MUTE=1` and their own `SANDBOX_HOME` / `--state-dir`.
 
 ## Coordinate and lifecycle details
 

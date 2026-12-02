@@ -88,6 +88,16 @@ cargo run -p makepad-example-gltf --release
 cargo run -p makepad-example-map --release
 ```
 
+## Live-Edit An App With Your Coding AI
+
+Run an app under the Relax JIT and let your own coding agent (Claude Code, Codex, Antigravity, Cursor, ...) change it while it runs: saved edits hot-patch into the running app, `Shift+F10` sends annotated on-screen requests to the agent, and a star in the window's corner shows its progress.
+
+```bash
+makepad run --ahead makepad-example-splash
+```
+
+The agent's manual: [docs/agents/live-ai-workflow.md](docs/agents/live-ai-workflow.md).
+
 ## Maps And Voice Assets
 
 For built-in maps and voice support, download the assets first:
