@@ -1,19 +1,13 @@
-//! `devhub verify`: the rolling full verifier (was tools/run/fixture/verify_tip.py and
-//! verified-tips.txt). The master verifies the newest landed work + main pair, one run at a time,
-//! at the lowest lease priority; its legs ([`legs`]) run on their own boxes at once:
-//! - `full-a`, `full-b`: the two halves of land_gate.sh `full`, timed leases on two x64 pool nodes;
-//! - `arm64`: arm64_leg.sh `--diff-fast`, a timed lease on an arm64 Mac;
-//! - CI ([`super::ci::gate`]): its shards (the `check:` shards cover what the platforms leg did),
-//!   its verdict folded in, so a push of a verified tip has passed CI too.
+//! `devhub verify`: the correctness-leg verifier of the newest landed work + main pair. The long
+//! JIT correctness legs (`legs()`) run independently in [`super::jitlegs`]. Full verification runs
+//! the Mac correctness legs, bypassing arm64 classification. Full CI belongs to the CI bucket.
 //!
-//! The diff leg diffs only when the JIT, platform or diff programs changed since the last verified
-//! tip (`DIFF_SCOPE=affected`), and every program once a day; the fuzzer runs 500 programs (the
-//! script rotates the window with the tip). A passing pair is a verified tip. A failing one is
-//! bisected over the landings since the newest verified tip (first-parent order, landing times
-//! from the reflogs) to the first bad landed commit, kept as a failure and said as an `err` event;
+//! A passing pair is a verified tip. A failing one is bisected over the landings since the newest
+//! verified tip (first-parent order, landing times from the reflogs) to the first bad landed
+//! commit, kept as a failure and said as an `err` event;
 //! that pair is not tried again, newer tips are. A started pair runs to its verdict and only then
 //! the newest tip is picked: a landing never restarts a run, and neither does a master restart (the
-//! run is state, its legs and CI shards go on where they are on their boxes). Incomplete evidence
+//! run is state, its legs go on where they are on their boxes). Incomplete evidence
 //! (no verdict, a node lost) goes on a minute later on the same pair, what passed standing, up to
 //! [`TRIES`] times.
 
@@ -22,7 +16,7 @@ use super::{age, git, snapshot, stamp, Ctx};
 use crate::lease::Kind;
 use crate::proto::{wall_ms, Sev};
 use crate::state::{Asked, Blame, Failure, Leg, Pair, Run, Tip};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,7 +28,7 @@ pub enum Verdict {
     Incomplete,
 }
 
-/// One leg of a verify run: its own lease on its own box.
+/// One correctness leg, with its own lease.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LegDef {
     pub name: String,
@@ -47,26 +41,58 @@ pub struct LegDef {
     pub argv: Vec<String>,
     /// a preferred node
     pub node: Option<String>,
+    /// its verdict is reported, never the run's: a failure or a missing verdict is an event and the
+    /// leg's state, and the run counts it as passed (a leg on its way to gating)
+    pub report_only: bool,
+    /// its command prints no marker line (a plain argv, as a Windows box runs one): its exit code
+    /// is the verdict ([`exit_verdict`])
+    pub exit_verdict: bool,
 }
 
 impl LegDef {
     pub fn new(name: &str, kind: Kind, needs: &str, marker: &str, argv: &[&str]) -> LegDef {
-        LegDef { name: name.into(), kind, needs: needs.into(), marker: marker.into(), argv: argv.iter().map(|a| a.to_string()).collect(), node: None }
+        LegDef { name: name.into(), kind, needs: needs.into(), marker: marker.into(), argv: argv.iter().map(|a| a.to_string()).collect(), node: None, report_only: false, exit_verdict: false }
+    }
+
+    /// The leg's exit code is its verdict: a command without a shell to print a marker line.
+    pub fn exit_decides(mut self) -> LegDef {
+        self.exit_verdict = true;
+        self
+    }
+
+    /// The leg reports its verdict without deciding the run's (`report_only`).
+    pub fn report_only(mut self) -> LegDef {
+        self.report_only = true;
+        self
     }
 }
 
-/// The legs of a run (`_full`: the nightly run that diffs every program; legs that differ by it,
-/// such as orch/ci.rs's platform legs, read it).
-pub fn legs(_full: bool) -> Vec<LegDef> {
+/// The long correctness legs; `arm` includes the Mac legs, the environment sets the diff scope.
+pub(crate) fn legs(arm: bool) -> Vec<LegDef> {
     #[cfg(test)]
     if let Ok(cmd) = std::env::var("DEVHUB_TEST_LEG") {
         return vec![LegDef::new("leg", Kind::Test, "", "TESTLEG", &[&cmd])];
     }
-    vec![
+    let mut legs = vec![
         LegDef::new("full-a", Kind::Test, "arch=x64,os=linux,role=pool", "NODEGATE", &["bash", "tools/run/fixture/land_gate.sh", "full-a"]),
         LegDef::new("full-b", Kind::Test, "arch=x64,os=linux,role=pool", "NODEGATE", &["bash", "tools/run/fixture/land_gate.sh", "full-b"]),
+        // the steps whose verdicts are times (a JIT spinner, first compiles, UI blocked ms): a timed
+        // lease, a bench box to itself. On a shared pool box beside 8 other leases (32-44 of its 32
+        // cores granted) full-a's warm_after_app_edit failed, every session twice as slow (11-05)
+        LegDef::new("warm", Kind::Timed, "arch=x64,os=linux", "NODEGATE", &["bash", "tools/run/fixture/land_gate.sh", "full-t"]),
         LegDef::new("arm64", Kind::Test, "arch=arm64,os=macos,rustc=1.97", "ARM64", &["bash", "tools/run/fixture/arm64_leg.sh", "--diff-fast"]),
-    ]
+        // makepad run's no-codegen mode (iOS's constraint: every function interpreted) on an arm64
+        // Mac: diff_fast's nocodegen tier, agree.sh, app boots. Report-only until the Macs'
+        // toolchains agree (agree's rustc-side q_object_default_type_relative on rustc 1.97)
+        LegDef::new("nocodegen", Kind::Test, "arch=arm64,os=macos,rustc=1.97", "NOCODEGEN", &["bash", "tools/run/fixture/nocodegen_leg.sh"]).report_only(),
+        // the JIT's Windows leg: the codegen and backend crates' tests (the arm64 leg's cargo step) on a
+        // Windows x64 box, as plain argv; the exit code is the verdict. Report-only until the Windows
+        // box has passed it for a while (a gating leg makes devhub route JIT work there: lease/native.rs
+        // jit_runs counts only gating legs)
+        LegDef::new("windows", Kind::Test, "arch=x64,os=windows", "WINJIT", &["cargo", "test", "--release", "-p", "relax-codegen", "-p", "relax-backend", "--no-fail-fast"]).exit_decides().report_only(),
+    ];
+    legs.retain(|d| arm || !d.needs.contains("arch=arm64,os=macos"));
+    legs
 }
 
 /// How many error lines a leg keeps.
@@ -78,8 +104,6 @@ pub const PRIO: i32 = super::leg::BACKGROUND_PRIO;
 pub const OLD_PAIR_PRIO: i32 = PRIO + 1;
 /// The fuzzer's fixed-seed programs per run.
 pub const FUZZ: u32 = 500;
-/// Every program is diffed this often (the nightly full diff).
-pub const FULL_EVERY_MS: u64 = 24 * 3600 * 1000;
 const IDLE: Duration = Duration::from_secs(60);
 /// How often a pair may end incomplete before the newest tip takes its place.
 const TRIES: u32 = 3;
@@ -97,6 +121,18 @@ pub fn leg_verdict(_name: &str, marker: &str, text: &str, exit: Option<i32>) -> 
         Some(_) => Verdict::Incomplete,
     };
     (v, summary)
+}
+
+/// The verdict of a leg whose command prints no marker line: a marker line still decides when one is
+/// there, else the exit code (0 passes, another code fails, none: the run's exit was lost).
+pub fn exit_verdict(marker: &str, text: &str, exit: Option<i32>) -> (Verdict, String) {
+    let said = leg_verdict("", marker, text, exit);
+    if text.lines().any(|l| l.starts_with(&format!("{marker}-"))) { return said; }
+    match exit {
+        Some(0) => (Verdict::Ok, format!("{marker}-OK exit 0")),
+        Some(c) => (Verdict::Fail, format!("{marker}-FAIL exit {c}")),
+        None => (Verdict::Incomplete, "no verdict (exit lost)".to_string()),
+    }
 }
 
 /// The first-parent commits after `base` up to `tip`, oldest first.
@@ -151,7 +187,33 @@ pub fn steps(base: &Pair, mut events: Vec<(u64, u8, usize, String)>) -> Vec<Pair
     pairs
 }
 
+/// A verify run this old raises an error, again each time this long passes.
+const VERIFY_STALLED_MS: u64 = 2 * 60 * 60 * 1000;
+
+/// Report a stalled regression run and what it waits for.
+fn watch_stall(ctx: Arc<Ctx>) {
+    let mut said = 0u64;
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+        let line = ctx.store.read(|d| {
+            let r = d.verify.run.as_ref()?;
+            let age = wall_ms().saturating_sub(r.started_ms);
+            if age < VERIFY_STALLED_MS || wall_ms().saturating_sub(said) < VERIFY_STALLED_MS {
+                return None;
+            }
+            let legs: Vec<String> = r.legs.iter().map(|l| format!("{} {}", l.name, l.state)).collect();
+            Some(format!("verify {}: not concluded after {} min: {}", r.pair.short(), age / 60_000, legs.join(", ")))
+        });
+        if let Some(line) = line {
+            said = wall_ms();
+            ctx.store.event("verify", Sev::Err, line, None);
+        }
+    }
+}
+
 pub fn start(ctx: Arc<Ctx>) {
+    let watched = ctx.clone();
+    let _ = std::thread::Builder::new().name("devhub-verify-stall".into()).spawn(move || watch_stall(watched));
     let _ = std::thread::Builder::new().name("devhub-verify".into()).spawn(move || Verifier { ctx }.main());
 }
 
@@ -189,11 +251,13 @@ impl Verifier {
                 continue;
             };
             let mut ask = asked.clone().unwrap_or_default();
+            let weekly = on && started.is_none() && asked.is_none() && self.ctx.store.read(|d| super::arm::weekly_due(wall_ms(), d.verify.last_full_ms));
+            ask.full |= weekly;
             if let Some(r) = &started {
                 ask.dry = r.dry;
             }
             let known = self.ctx.store.read(|d| d.verify.verified.iter().any(|t| t.pair == pair) || d.verify.failures.iter().any(|f| f.pair == pair));
-            if started.is_none() && explicit.is_none() && known {
+            if started.is_none() && explicit.is_none() && known && !ask.full {
                 if asked.is_some() {
                     self.pop_asked();
                     self.ctx.store.event("verify", Sev::Info, format!("verify: {} is already {}", pair.short(), self.ctx.store.read(|d| if d.verify.verified.iter().any(|t| t.pair == pair) { "verified" } else { "failed" })), None);
@@ -207,9 +271,16 @@ impl Verifier {
             }
             let full = match &started {
                 Some(r) => r.diff == "all",
-                None => ask.full || self.ctx.store.read(|d| d.verify.verified.is_empty() || wall_ms().saturating_sub(d.verify.last_full_ms) >= FULL_EVERY_MS),
+                // `--full` sets the diff scope and forces the weekly Mac correctness sweep
+                None => ask.full,
             };
             let (verdict, legs) = self.gate(&pair, full, ask.dry, "tip", asked.is_some(), None);
+            // `verify skip`: this pair is given up, the newest one is next
+            // (the state already says so: `verify skip` dropped the run)
+            if SKIP.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                self.ctx.store.update(|d| d.verify.run = None).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
+                continue;
+            }
             // (a run that goes on is still what was asked for)
             if asked.is_some() && self.ctx.store.read(|d| d.verify.run.is_none()) {
                 self.pop_asked();
@@ -217,7 +288,8 @@ impl Verifier {
             match verdict {
                 Verdict::Ok => {
                     self.record_good(&pair, full, ask.dry);
-                    self.ctx.store.event("verify", Sev::Info, format!("verify OK {} {n}/{n} legs and CI (diff {})", pair.short(), if full { "all" } else { "affected" }, n = self::legs(full).len()), None);
+                    let classified = legs.iter().find(|l| l.name == "arm64" && l.summary.starts_with("arm64: skipped (")).map_or(String::new(), |l| format!("; {}", l.summary));
+                    self.ctx.store.event("verify", Sev::Info, format!("verify OK {}: correctness legs (diff {}){classified}", pair.short(), if full { "all" } else { "affected" }), None);
                 }
                 Verdict::Fail => self.failed(&pair, ask.dry, legs),
                 Verdict::Incomplete => {
@@ -239,11 +311,11 @@ impl Verifier {
         } else {
             let known = self.ctx.store.read(|d| d.verify.failing.clone().filter(|f| f.pair == *pair));
             let failing = crate::state::Failing { pair: pair.clone(), legs: legs.clone(), gated: known.as_ref().map_or(Vec::new(), |f| f.gated.clone()), old: known.and_then(|f| f.old) };
-            self.ctx.store.update(|d| d.verify.failing = Some(failing));
+            self.ctx.store.update(|d| d.verify.failing = Some(failing)).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
             match self.bisect(pair) {
                 Bisected::OldOnly(base, old) => {
                     self.record_good(pair, false, false);
-                    self.ctx.store.update(|d| d.verify.failing = None);
+                    self.ctx.store.update(|d| d.verify.failing = None).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
                     self.ctx.store.event("verify", Sev::Warn, format!("verify OK {} with old failures, they fail on {} too: {}", pair.short(), base.short(), old.join(" ")), None);
                     return;
                 }
@@ -261,9 +333,11 @@ impl Verifier {
             self.ctx.store.update(|d| {
                 d.verify.failures.push(failure);
                 d.verify.failing = None;
-            });
+            }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
         }
         self.ctx.store.event("verify", Sev::Err, line, detail);
+        // a skip that gave this bisect up is spent: the next pair's run is not stopped by it
+        SKIP.store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// What failed the pair being bisected and did not fail on the verified pair too.
@@ -281,6 +355,9 @@ impl Verifier {
         if let Some(old) = self.ctx.store.read(|d| d.verify.failing.as_ref().and_then(|f| f.old.clone())) {
             return Some(old);
         }
+        if SKIP.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         let (verdict, legs) = self.gate(base, false, false, "baseline", false, Some(&self.still_failing()));
         if verdict == Verdict::Incomplete {
             return None;
@@ -290,7 +367,7 @@ impl Verifier {
             if let Some(f) = d.verify.failing.as_mut() {
                 f.old = Some(old.clone());
             }
-        });
+        }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
         Some(old)
     }
 
@@ -305,12 +382,15 @@ impl Verifier {
         if let Some(v) = known {
             return [Verdict::Ok, Verdict::Fail, Verdict::Incomplete].into_iter().find(|x| word(*x) == v).unwrap_or(Verdict::Incomplete);
         }
+        if SKIP.load(std::sync::atomic::Ordering::Acquire) {
+            return Verdict::Incomplete;
+        }
         let v = self.gate(pair, false, false, purpose, false, Some(&self.still_failing())).0;
         self.ctx.store.update(|d| {
             if let Some(f) = d.verify.failing.as_mut() {
                 f.gated.push((pair.clone(), word(v).to_string()));
             }
-        });
+        }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
         v
     }
 
@@ -319,7 +399,7 @@ impl Verifier {
             if !d.verify.asked.is_empty() {
                 d.verify.asked.remove(0);
             }
-        });
+        }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     }
 
     fn record_good(&self, pair: &Pair, full: bool, dry: bool) {
@@ -333,20 +413,19 @@ impl Verifier {
             if !d.verify.verified.iter().any(|t| &t.pair == pair) {
                 d.verify.verified.push(Tip { pair: pair.clone(), at_ms: wall_ms(), diff: if full { "all" } else { "affected" }.into() });
             }
-        });
+        }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
+
     }
 
-    /// The legs of `pair` at once, each on its own box; the run is state while it goes. The run
-    /// of this pair that is in the state (a previous master's, or one that ended incomplete) goes
-    /// on: what passed stands, what runs on a lease that came back is followed, the rest asks again.
-    /// `only`: just the legs and CI shards of these names, on an older pair.
+    /// Correctness legs of `pair`; a previous master's run goes on, what passed standing.
+    /// `only`: just the legs of these names, on an older pair.
     fn gate(&self, pair: &Pair, full: bool, dry: bool, purpose: &str, asked: bool, only: Option<&[String]>) -> (Verdict, Vec<Leg>) {
         let (prior, stale) = self.ctx.store.update(|d| match d.verify.run.take() {
             Some(r) if r.pair == *pair && r.purpose == purpose => (Some(r), None),
             r => (None, r),
-        });
-        // (another run in the state has no one to go on: its leases go with it)
-        for l in stale.iter().flat_map(|r| r.legs.iter()).filter(|l| super::leg::lease_held(&self.ctx, &l.lease)) {
+        }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
+        // an older master's JIT legs no longer belong to verify
+        for l in stale.iter().chain(prior.iter()).flat_map(|r| r.legs.iter()).filter(|l| super::leg::lease_held(&self.ctx, &l.lease)) {
             let _ = crate::cli::ask(&makepad_remote::link::Client::new(makepad_remote::link::Target::Unix(crate::proto::control_socket()), "devhub-verify"), None, "release", &l.lease);
         }
         let id = prior.as_ref().map_or_else(|| stamp(wall_ms()), |r| r.id.clone());
@@ -354,25 +433,53 @@ impl Verifier {
         let _ = std::fs::create_dir_all(&dir);
         super::prune(&self.ctx.logs("verify"), 60);
         let base = self.ctx.store.read(|d| d.verify.verified.iter().rev().find(|t| &t.pair != pair).map(|t| t.pair.clone()));
+        let macs = full || only.is_some_and(|o| o.iter().any(|n| n == "arm64" || n == "nocodegen"));
+        let arm = prior.as_ref().and_then(|_| super::arm::Decision::read(&dir.join("arm64-classification.log"))).unwrap_or_else(|| super::arm::classify(&self.ctx.repo, base.as_ref(), pair, macs));
+        self.ctx.store.event("verify", Sev::Info, format!("verify {}: {}", pair.short(), arm.summary), None);
+        let _ = std::fs::write(dir.join("arm64-classification.log"), format!("{}\n", arm.summary));
+        if full && prior.is_none() && purpose == "tip" {
+            self.ctx.store.update(|d| {
+                // Record the attempt too: a failed Sunday sweep must not loop all day.
+                if !dry { d.verify.last_full_ms = wall_ms(); }
+            }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
+        }
         let mut env = vec!["env".to_string(), "CARGO_INCREMENTAL=0".into(), format!("DIFF_SCOPE={}", if full || base.is_none() { "all" } else { "affected" }), format!("FUZZ_FIXED={FUZZ}")];
+        env.push(format!("DEVHUB_ARM64_VERDICT={}", arm.summary));
         if let Some(b) = &base {
             env.push(format!("VERIFY_BASE={}", b.work));
             env.push(format!("VERIFY_CBASE={}", b.main));
         }
-        let mut defs = legs(full);
+        let mut defs: Vec<LegDef> = if macs { legs(arm.required).into_iter().filter(|d| d.needs.contains("arch=arm64,os=macos")).collect() } else { Vec::new() };
         if let Some(only) = only {
             defs.retain(|d| only.contains(&d.name));
         }
-        // CI goes along unless what is asked for is all legs
-        let with_ci = only.is_none_or(|o| o.iter().any(|n| !defs.iter().any(|d| d.name == *n)));
+        let job_units: Vec<super::ci::Unit> = defs.iter().map(|d| super::ci::Unit { dir: "tools/run".into(), section: format!("job.{}", d.name) }).collect();
+        let job_digests = if job_units.is_empty() { None } else {
+            let lock = prior.as_ref().and_then(|_| std::fs::read_to_string(dir.join("Cargo.lock")).ok()).map(Ok)
+                .unwrap_or_else(|| std::fs::read_to_string(self.ctx.repo.join("Cargo.lock")).map_err(|e| format!("Cargo.lock: {e}")));
+            match lock.and_then(|lock| super::ci::Tree::at(&self.ctx.repo, pair).and_then(|t| super::ci::Digests::with_lock(&t, &job_units, lock))) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    self.ctx.store.event("verify", Sev::Err, format!("job proofs: {e}"), None);
+                    return (Verdict::Incomplete, Vec::new());
+                }
+            }
+        };
+        if let Some(dg) = &job_digests {
+            let lock = dir.join("Cargo.lock");
+            if let Err(e) = std::fs::write(lock, &dg.lock) {
+                self.ctx.store.event("verify", Sev::Err, format!("job lock snapshot: {e}"), None);
+                return (Verdict::Incomplete, Vec::new());
+            }
+        }
         let leg_prio = if only.is_some() { OLD_PAIR_PRIO } else { PRIO };
         let earlier = |name: &str| prior.as_ref().and_then(|r| r.legs.iter().find(|l| l.name == name)).cloned();
         let legs: Vec<Leg> = defs.iter().map(|d| &d.name).map(|name| earlier(name).unwrap_or_else(|| Leg { name: name.to_string(), state: "wait".into(), log: dir.join(format!("{name}.log")).to_string_lossy().into_owned(), ..Default::default() })).collect();
         let tries = prior.as_ref().map_or(0, |r| r.tries);
         let run = Run { id: id.clone(), pair: pair.clone(), started_ms: prior.as_ref().map_or_else(wall_ms, |r| r.started_ms), diff: if full { "all" } else { "affected" }.into(), dry, purpose: purpose.into(), legs: legs.clone(), asked, tries };
-        self.ctx.store.update(|d| d.verify.run = Some(run));
+        self.ctx.store.update(|d| d.verify.run = Some(run)).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
         let word = if prior.is_some() { "goes on" } else { "started" };
-        self.ctx.store.event("verify", Sev::Info, format!("verify {purpose} {} {word} (run {id}, diff {})", pair.short(), if full { "all" } else { "affected" }), None);
+        self.ctx.store.event("verify", Sev::Info, format!("verify {purpose} {} {word} (run {id}, diff {}); {}", pair.short(), if full { "all" } else { "affected" }, arm.summary), None);
         let results: Arc<Mutex<Vec<Verdict>>> = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
         for (def, leg) in defs.iter().cloned().zip(legs.iter().cloned()) {
@@ -391,33 +498,39 @@ impl Verifier {
             let (ctx, pair, results, env) = (self.ctx.clone(), pair.clone(), results.clone(), env.clone());
             let log = dir.join(format!("{}.log", def.name));
             threads.push(std::thread::spawn(move || {
-                let spec = Spec { only: false, lane: format!("verify-{}", def.name), agent: "devhub-verify".into(), kind: def.kind, needs: def.needs.clone(), prio: leg_prio, rev: pair.rev(), repo_dir: ctx.repo.to_string_lossy().into_owned(), node: def.node.clone() };
-                let held = super::leg::lease_held(&ctx, &leg.lease);
-                if held && leg.run_n == 0 {
-                    // its lease came back with no run started: asked again
-                    let _ = Held::attach(&leg.lease, &leg.node);
-                }
-                let back = (held && leg.run_n > 0 && leg.state == "run").then_some(leg);
-                let v = run_leg(&ctx, &spec, &pair, &def, &env, &log, back);
+                // (the fleet's toolchain only)
+                let os = def.needs.split(',').find_map(|kv| kv.strip_prefix("os=")).unwrap_or("linux");
+                let needs = match super::fleet_rustc(&ctx, os) {
+                    Some(v) => format!("{}{}rustc_eq={v}", def.needs, if def.needs.is_empty() { "" } else { "," }),
+                    None => def.needs.clone(),
+                };
+                let spec = Spec { since_ms: None, lane: format!("verify-{}", def.name), agent: "devhub-verify".into(), kind: def.kind, needs, prio: leg_prio, rev: pair.rev(), repo_dir: ctx.repo.to_string_lossy().into_owned(), node: def.node.clone() };
+                let v = run_leg(&ctx, &spec, &pair, &def, &env, &log, Some(leg), None);
                 results.lock().unwrap().push(v);
             }));
         }
-        // CI next to the legs: its shards on their boxes, its verdict folded in
-        let ci = with_ci.then(|| {
-            let (ctx, pair, only) = (self.ctx.clone(), pair.clone(), only.map(<[String]>::to_vec));
-            let c2 = self.ctx.clone();
-            std::thread::spawn(move || super::ci::gate(&ctx, &pair, dry, only.as_deref(), Arc::new(move || !c2.store.read(|d| d.verify.on))))
-        });
         for t in threads {
             let _ = t.join();
         }
-        let (ci_verdict, ci_legs) = ci.map_or((Verdict::Ok, Vec::new()), |ci| ci.join().unwrap_or((Verdict::Incomplete, Vec::new())));
         let mut results = results.lock().unwrap().clone();
-        results.push(ci_verdict);
+        if let Some(dg) = job_digests {
+            let mut updates = super::ci::Updates::new();
+            let passed = self.ctx.store.read(|d| d.verify.run.as_ref().map(|r| r.legs.clone()).unwrap_or_default());
+            for (def, unit) in defs.iter().zip(job_units) {
+                if !passed.iter().any(|l| l.name == def.name && l.state == "ok") { continue; }
+                let os = super::ci::Os::of(def.needs.split(',').find_map(|s| s.strip_prefix("os=")).unwrap_or("linux"));
+                if os == super::ci::Os::Any { continue; }
+                updates.insert((unit.clone(), os), super::ci::Proof { digest: dg.of(&unit, os).into(), pair: pair.clone(), capture: String::new(), date: super::ci::date(wall_ms()) });
+            }
+            if let Err(e) = super::ci::commit_proofs(&self.ctx, pair, &updates) {
+                self.ctx.store.event("verify", Sev::Err, format!("job proofs: {e}"), None);
+                results.push(Verdict::Incomplete);
+            }
+        }
         let ok = results.iter().filter(|v| **v == Verdict::Ok).count();
         let verdict = if results.contains(&Verdict::Fail) {
             Verdict::Fail
-        } else if results.len() < defs.len() + 1 || results.contains(&Verdict::Incomplete) {
+        } else if results.len() < defs.len() || results.contains(&Verdict::Incomplete) {
             Verdict::Incomplete
         } else {
             Verdict::Ok
@@ -438,9 +551,13 @@ impl Verifier {
                 l.run_n = 0;
             }
             Some(legs)
-        }).unwrap_or_default();
-        legs.extend(ci_legs);
-        let _ = std::fs::write(dir.join("pair"), format!("{} {} {ok}/{} (CI included)\n", pair.work, pair.main, defs.len() + 1));
+        }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() }).unwrap_or_default();
+        if !arm.required {
+            for name in ["arm64", "nocodegen"] {
+                legs.push(Leg { name: name.into(), state: "ok".into(), summary: arm.summary.clone(), log: dir.join("arm64-classification.log").to_string_lossy().into_owned(), ..Default::default() });
+            }
+        }
+        let _ = std::fs::write(dir.join("pair"), format!("{} {} {ok}/{}; {}\n", pair.work, pair.main, defs.len(), arm.summary));
         (verdict, legs)
     }
 
@@ -456,7 +573,17 @@ impl Verifier {
                 break;
             }
         }
-        let Some((base, work, commercial)) = found else { return Bisected::Unresolved("no verified first-parent baseline".into()) };
+        let Some((base, work, commercial)) = found else {
+            // work was re-pointed since (`devhub promote`): no landing to blame across it, but the
+            // newest verified pair still says what is an old failure
+            let Some(base) = verified.last().cloned() else { return Bisected::Unresolved("no verified baseline".into()) };
+            let Some(old) = self.old_failures(&base) else { return Bisected::Unresolved(format!("no verdict on the baseline {}", base.short())) };
+            return if self.still_failing().is_empty() && !old.is_empty() {
+                Bisected::OldOnly(base, old)
+            } else {
+                Bisected::Unresolved(format!("no first-parent baseline (work was re-pointed after {})", base.short()))
+            };
+        };
         let events = (|| -> Result<_, String> {
             let wl = git(&repo, &["reflog", "show", "--format=%H %gd", "--date=raw", "work"])?;
             let cl = git(&com, &["reflog", "show", "--format=%H %gd", "--date=raw", "main"])?;
@@ -499,13 +626,57 @@ impl Verifier {
     }
 }
 
+/// `verify skip`: the run going gives up (legs not started do not start; running steps finish)
+/// and the newest landed pair is verified next.
+static SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A leg's command is its lease's third run, after the two `git rev-parse` of the tree check.
+const LEG_RUN: u64 = 3;
+
+fn active_leg<'a>(d: &'a mut crate::state::Doc, job: &str, pair: &Pair, name: &str) -> Option<&'a mut Leg> {
+    let legs = if job == "jitlegs" {
+        &mut d.jitlegs.runs.last_mut().filter(|r| r.pair == *pair && r.ended_ms == 0)?.legs
+    } else {
+        &mut d.verify.run.as_mut().filter(|r| r.pair == *pair)?.legs
+    };
+    legs.iter_mut().find(|l| l.name == name)
+}
+
 /// One leg: lease, check the tree is at the pair, run, verdict; its state as it goes. `back`: a
-/// previous master's run of it, on the lease this master took back, is followed instead.
-fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], log: &Path, mut back: Option<Leg>) -> Verdict {
+/// previous master's run of it, on the lease this master took back, is followed instead. A run
+/// whose exit was lost ([`super::leg::exit_lost`]) is no verdict: the leg runs again.
+/// `then_timed`: the needs of a timed leg its run asks as this one ends (`Req::then_timed`).
+pub(crate) fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], log: &Path, back: Option<Leg>, then_timed: Option<&str>) -> Verdict {
+    run_leg_with(ctx, spec, pair, def, env, log, back, then_timed, Held::acquire_with, super::job::pause_again)
+}
+
+fn run_leg_with(
+    ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], log: &Path, mut back: Option<Leg>, then_timed: Option<&str>,
+    mut acquire: impl FnMut(&Spec, &dyn Fn(&mut crate::lease::sched::Req), &mut dyn FnMut(&str), &dyn Fn() -> bool) -> Result<Held, String>,
+    mut pause_again: impl FnMut(u32, &dyn Fn() -> bool) -> bool,
+) -> Verdict {
     let (name, marker) = (def.name.as_str(), def.marker.as_str());
+    let job = if spec.agent == "devhub-jitlegs" { "jitlegs" } else { "verify" };
+    back = back.and_then(|mut l| {
+        if !super::leg::lease_held(ctx, &l.lease) {
+            return None;
+        }
+        if l.state == "run" && l.run_n > 0 {
+            return Some(l);
+        }
+        // the node may have started the command before the master noted its run number
+        let h = Held::attach(&l.lease, &l.node);
+        if l.state == "run" && h.has_run(LEG_RUN) == Ok(true) {
+            l.run_n = LEG_RUN;
+            h.keep();
+            Some(l)
+        } else {
+            None
+        }
+    });
     let set = |state: &str, lease: &str, node: &str, summary: &str| {
         ctx.store.update(|d| {
-            if let Some(l) = d.verify.run.as_mut().and_then(|r| r.legs.iter_mut().find(|l| l.name == name)) {
+            if let Some(l) = active_leg(d, job, pair, name) {
                 l.state = state.into();
                 if !lease.is_empty() {
                     l.lease = lease.into();
@@ -514,16 +685,31 @@ fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], lo
                 }
                 l.summary = summary.into();
             }
-        })
+        }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() })
     };
-    // a background leg: preempted by lane work, it asks again (a fresh log)
+    // a background leg: preempted by lane work, it asks again (a fresh log); a run whose exit was
+    // lost runs again too, as a job whose box was lost is placed again: however often, after a
+    // pause that grows ([`super::job::again_after`]); a skipped verify waits no more
+    let mut lost: Vec<String> = Vec::new();
+    let mut again = |r: &Result<i32, String>| -> bool {
+        let Some(e) = r.as_ref().err().filter(|e| super::leg::exit_lost(e)) else { return false };
+        lost.push(e.clone());
+        let pause = super::job::again_after(lost.len() as u32).as_secs();
+        ctx.store.event(job, Sev::Info, format!("{job} leg {name} of {}: its exit was lost ({e}); it runs again in {pause} s", pair.short()), None);
+        set("wait", "", "", &format!("its exit was lost ({e}); asks again in {pause} s"));
+        pause_again(lost.len() as u32, &|| job == "verify" && SKIP.load(std::sync::atomic::Ordering::Acquire))
+    };
     let (r, exit) = loop {
         if let Some(l) = back.take() {
             let off = std::fs::metadata(log).map_or(0, |m| m.len());
             let held = Held::attach(&l.lease, &l.node);
-            ctx.store.event("verify", Sev::Info, format!("verify leg {name} of {} on {} ({}): the master restarted, its run goes on", pair.short(), l.node, l.lease), None);
+            ctx.store.event(job, Sev::Info, format!("{job} leg {name} of {} on {} ({}): the master restarted, its run goes on", pair.short(), l.node, l.lease), None);
             let r = match std::fs::OpenOptions::new().append(true).create(true).open(log) {
-                Ok(mut f) => held.follow(l.run_n, off, &mut f),
+                Ok(mut f) => {
+                    let r = held.follow(l.run_n, off, &mut f);
+                    if r.is_ok() { held.save_kept(&spec.lane, &log.with_extension("keep"), &mut f); }
+                    r
+                }
                 Err(e) => Err(format!("{}: {e}", log.display())),
             };
             let exit = r.as_ref().ok().copied();
@@ -532,6 +718,7 @@ fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], lo
                 set("wait", "", "", "preempted by lane work; asks again");
                 continue;
             }
+            if again(&r) { continue; }
             break (r, exit);
         }
         let mut file = match std::fs::File::create(log) {
@@ -541,15 +728,27 @@ fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], lo
                 return Verdict::Incomplete;
             }
         };
-        let held = match Held::acquire(spec, &mut |l| set("wait", "", "", l), &|| false) {
+        let configure = |r: &mut crate::lease::sched::Req| {
+            r.class = format!("leg:{}", spec.lane);
+            r.then_timed = then_timed.map(crate::lease::sched::parse_needs);
+            let abs = crate::lease::client::abs_keep_path(&log.with_extension("keep"), &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+            if let Some(s) = abs.to_str().filter(|p| !p.chars().any(char::is_control)) { r.keep_dir = Some(s.to_owned()); }
+        };
+        let held = match acquire(spec, &configure, &mut |l| set("wait", "", "", l), &|| job == "verify" && SKIP.load(std::sync::atomic::Ordering::Acquire)) {
             Ok(h) => h,
+            Err(e) if again(&Err(e.clone())) => continue,
             Err(e) => {
                 set("incomplete", "", "", &e);
                 return Verdict::Incomplete;
             }
         };
+        if let Err(e) = super::ci::ship_lock(&held, log.parent().unwrap_or_else(|| Path::new(".")), false) {
+            held.release(None);
+            set("incomplete", "", "", &e);
+            return Verdict::Incomplete;
+        }
         set("run", &held.id, &held.node, "");
-        ctx.store.event("verify", Sev::Info, format!("verify leg {name} of {} on {} ({})", pair.short(), held.node, held.id), None);
+        ctx.store.event(job, Sev::Info, format!("{job} leg {name} of {} on {} ({})", pair.short(), held.node, held.id), None);
         // the tree must hold the pair before any gate command
         let at = held.output(&["git", "rev-parse", "HEAD"]).and_then(|(_, w)| held.output(&["git", "-C", "apps/commercial", "rev-parse", "HEAD"]).map(|(_, c)| (w, c)));
         match at {
@@ -570,23 +769,27 @@ fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], lo
         let id = held.id.clone();
         let r = held.run_noted(&argv, &mut file, &mut |n| {
             ctx.store.update(|d| {
-                if let Some(l) = d.verify.run.as_mut().and_then(|r| r.legs.iter_mut().find(|l| l.name == name)) {
+                if let Some(l) = active_leg(d, job, pair, name) {
                     l.run_n = n;
                 }
-            });
+            }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
         });
+        // a failed step's logs (settle_stress's run.log, the gate's own), before the lease's end takes them
+        if r.is_ok() { held.save_kept(&spec.lane, &log.with_extension("keep"), &mut file); }
         let exit = r.as_ref().ok().copied();
         held.release(exit);
         if r.is_err() && super::leg::was_preempted(&id) {
             set("wait", "", "", "preempted by lane work; asks again");
             continue;
         }
+        if again(&r) { continue; }
         break (r, exit);
     };
     let text = std::fs::read_to_string(log).unwrap_or_default();
-    let (v, mut summary) = leg_verdict(name, marker, &text, exit);
+    let (v, mut summary) = if def.exit_verdict { exit_verdict(marker, &text, exit) } else { leg_verdict(name, marker, &text, exit) };
     if let Err(e) = r {
         summary = format!("{summary}; {e}");
+        if super::leg::exit_lost(&e) && lost.len() > 1 { summary = format!("{summary} (its exit was lost on all {} runs)", lost.len()); }
     }
     let state = match v {
         Verdict::Ok => "ok",
@@ -597,12 +800,17 @@ fn run_leg(ctx: &Ctx, spec: &Spec, pair: &Pair, def: &LegDef, env: &[String], lo
     if v != Verdict::Ok {
         let errors: Vec<String> = crate::land::failure_lines(&text).into_iter().take(LEG_ERRORS).collect();
         ctx.store.update(|d| {
-            if let Some(l) = d.verify.run.as_mut().and_then(|r| r.legs.iter_mut().find(|l| l.name == name)) {
+            if let Some(l) = active_leg(d, job, pair, name) {
                 l.errors = errors;
             }
-        });
+        }).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     }
-    ctx.store.event("verify", if v == Verdict::Fail { Sev::Warn } else { Sev::Info }, format!("verify leg {name} {} {}: {summary}", state.to_uppercase(), pair.short()), None);
+    if job == "verify" {
+        ctx.store.event("verify", if v == Verdict::Fail { Sev::Warn } else { Sev::Info }, format!("verify leg {name} {}{} {}: {summary}", state.to_uppercase(), if def.report_only && v != Verdict::Ok { " (report-only)" } else { "" }, pair.short()), None);
+        if def.report_only {
+            return Verdict::Ok;
+        }
+    }
     v
 }
 
@@ -612,17 +820,32 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
     let full = w.contains(&"--full");
     let dry = w.contains(&"--dry");
     match w.first().copied() {
-        None | Some("status") => Ok(ctx.store.read(|d| d.section(Some("verify"))).unwrap_or_default()),
+        None | Some("status") => Ok(ctx.store.read(|d| d.to_value().get("verify").cloned().unwrap_or(makepad_strict_json::Value::Null).to_json())),
         Some(on @ ("on" | "off")) => {
-            ctx.store.update(|d| d.verify.on = on == "on");
+            ctx.store.update(|d| d.verify.on = on == "on")?;
             ctx.store.event("verify", Sev::Info, format!("verify: rolling verification {on}"), None);
             Ok(format!("{{\"on\":{}}}", on == "on"))
+        }
+        Some("skip") => {
+            // in the state at once (a master restart before the run gives up goes to the newest pair)
+            let pair = ctx.store.update(|d| {
+                // (a bisect of a failure is given up too)
+                let failing = d.verify.failing.take().map(|f| f.pair.short());
+                let pair = d.verify.run.take().map(|r| r.pair.short()).or(failing)?;
+                d.verify.asked.clear();
+                d.verify.asked.push(Asked { pair: None, dry: false, full: false });
+                Some(pair)
+            })?.ok_or("verify skip: no run is going")?;
+            SKIP.store(true, std::sync::atomic::Ordering::Release);
+            ctx.store.event("verify", Sev::Warn, format!("verify {pair}: skipped by hand; the newest landed pair is next"), None);
+            ctx.store.kick();
+            Ok(format!("{{\"skipping\":{}}}", makepad_remote::json_str(&pair)))
         }
         Some("kick") => {
             let n = ctx.store.update(|d| {
                 d.verify.asked.push(Asked { pair: None, dry: false, full });
                 d.verify.asked.len()
-            });
+            })?;
             ctx.store.event("verify", Sev::Info, format!("verify: asked for the newest landed pair{}", if full { " (full diff)" } else { "" }), None);
             Ok(format!("{{\"queued\":{n}}}"))
         }
@@ -633,7 +856,7 @@ pub fn serve(ctx: &Ctx, line: &str) -> Result<String, String> {
             let n = ctx.store.update(|d| {
                 d.verify.asked.push(Asked { pair: Some(pair.clone()), dry, full });
                 d.verify.asked.len()
-            });
+            })?;
             ctx.store.event("verify", Sev::Info, format!("verify: asked for {}{}", pair.short(), if dry { " (dry)" } else { "" }), None);
             Ok(format!("{{\"queued\":{n},\"pair\":{}}}", makepad_remote::json_str(&pair.short())))
         }
@@ -677,6 +900,81 @@ pub fn render(v: &makepad_strict_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_run_leg_retries_acquire_exit_lost_and_stops_on_denied() {
+        let dir = makepad_git::test_support::tempdir().unwrap();
+        let home = dir.path();
+        let ctx = Ctx {
+            store: crate::state::Store::open(home, "test", Arc::new(|_| 0)).unwrap(),
+            leases: Arc::new(crate::lease::master::LeaseMaster::new("test", home.into(), Arc::new(|_, _, _| panic!("unexpected node call")), Arc::new(|_| {}), Arc::new(|| 1), None, true)),
+            monitor: crate::monitor::Monitor::start(&[]), machine: "test".into(), repo: home.into(), home: home.into(),
+        };
+        let pair = Pair::new("work", "main");
+        let def = LegDef::new("leg", Kind::Test, "", "TEST", &[]);
+        let spec = Spec {
+            lane: "verify-leg".into(), agent: "devhub-verify".into(), kind: def.kind, needs: String::new(),
+            prio: PRIO, rev: pair.rev(), repo_dir: home.display().to_string(), node: None, since_ms: None,
+        };
+        for (errors, pauses) in [
+            (&["beat: no answer", "L1 ended (denied): denied"][..], &[1][..]),
+            (&["L2 ended (cancelled): cancelled"][..], &[][..]),
+        ] {
+            let leg = Leg { name: def.name.clone(), ..Leg::default() };
+            ctx.store.update(|d| d.verify.run = Some(Run { pair: pair.clone(), legs: vec![leg], ..Run::default() })).unwrap();
+            let mut answers = errors.iter();
+            let mut waited = Vec::new();
+            let verdict = run_leg_with(&ctx, &spec, &pair, &def, &[], &home.join("leg.log"), None, None,
+                |_, _, _, _| Err(answers.next().expect("retried a terminal acquire error").to_string()),
+                |losses, _| { waited.push(losses); true },
+            );
+            assert_eq!(answers.len(), 0, "stopped before acquiring again after a loss");
+            assert_eq!(waited, pauses, "only a lost acquire pauses");
+            assert_eq!(verdict, Verdict::Incomplete);
+            ctx.store.read(|d| {
+                let leg = &d.verify.run.as_ref().unwrap().legs[0];
+                assert_eq!(leg.state, "incomplete");
+                assert_eq!(leg.summary, *errors.last().unwrap());
+            });
+        }
+    }
+
+    /// A leg whose verdict is a time runs where nothing else does: a timed lease (a bench box,
+    /// exclusive); the shared legs take none of its steps, and the three halves are full's steps.
+    #[test]
+    fn the_windows_leg_is_plain_argv_decided_by_its_exit_and_reports_only() {
+        let leg = legs(false).into_iter().find(|d| d.needs.contains("os=windows")).expect("a Windows leg");
+        assert!(leg.exit_verdict && leg.report_only && leg.argv[0] == "cargo", "{leg:?}");
+        assert_eq!(exit_verdict("WINJIT", "test result: ok\n", Some(0)), (Verdict::Ok, "WINJIT-OK exit 0".to_string()));
+        assert_eq!(exit_verdict("WINJIT", "x\n", Some(101)), (Verdict::Fail, "WINJIT-FAIL exit 101".to_string()));
+        assert_eq!(exit_verdict("WINJIT", "", None).0, Verdict::Incomplete);
+        assert_eq!(exit_verdict("WINJIT", "WINJIT-FAIL: x\n", Some(0)).0, Verdict::Fail, "a marker line still decides");
+    }
+
+    #[test]
+    fn the_legs_whose_verdicts_are_times_run_timed() {
+        let defs = legs(false);
+        let warm = defs.iter().find(|d| d.argv.last().map(String::as_str) == Some("full-t")).expect("a full-t leg");
+        assert_eq!(warm.kind, Kind::Timed);
+        assert!(!warm.needs.contains("role="), "a bench box meets it: {}", warm.needs);
+        let gate = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/run/fixture/land_gate.sh")).unwrap();
+        let steps = |name: &str| gate.lines().find_map(|l| l.strip_prefix(&format!("{name}=\""))).map(|s| s.trim_end_matches('"').split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap_or_else(|| panic!("no {name}"));
+        let (a, b, t) = (steps("STEPS_A"), steps("STEPS_B"), steps("STEPS_T"));
+        for timed in ["step_warm_app_edit", "step_warm_zero", "step_warm_hal", "step_inspect_cold", "step_relaunch", "step_rt_lock_copies"] {
+            assert!(t.iter().any(|s| s == timed) && !a.iter().chain(&b).any(|s| s == timed), "{timed} runs timed only");
+        }
+        // the real-time case's three copies (a verdict on its thread's longest call) run in their timed step alone; its
+        // single copy stays in the shared checks' live cases, which run every case not marked `timed`
+        let body = |f: &str| gate.split(&format!("\n{f}() {{\n")).nth(1).and_then(|r| r.split("\n}\n").next()).unwrap_or_else(|| panic!("no {f}"));
+        assert!(body("step_rt_lock_copies").contains("--only rt_lock --copies 3") && !body("step_checks").contains("--copies"), "the copies run only timed");
+        assert!(body("step_checks").contains("tests/live/run_cases.py --makepad \"$jit\" > \"$log/live-cases\""), "the shared checks keep the live cases");
+        assert!(!Path::new(env!("CARGO_MANIFEST_DIR")).join("../relax/compiler/tests/live/rt_lock/timed").exists(), "and with them rt_lock's single copy");
+        let mut split: Vec<String> = a.into_iter().chain(b).chain(t).collect();
+        let mut full = steps("STEPS_FULL");
+        split.sort();
+        full.sort();
+        assert_eq!(split, full, "the three halves are full's steps");
+    }
 
     #[test]
     fn verdicts_follow_the_last_marker_line() {

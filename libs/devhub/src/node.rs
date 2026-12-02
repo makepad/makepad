@@ -17,11 +17,57 @@ use crate::proto::{self, hub_record, Sev};
 use crate::trust::{PeerRole, Trust};
 use makepad_remote::json_str;
 use makepad_remote::{lines, relay, Endpoint};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub use crate::conf::{NodeConf, NODE_CONF_ENV};
+use makepad_devhub_conf::NodeConf;
+
+/// A hub's start, timed step by step ([`start_step`]) on the thread that starts it, and said in
+/// one line once it listens ([`start_said`]): a Windows hub's restart took 91 s, 65 of them
+/// before it listened, and its log could not say where they went (11-26). Only a thread that
+/// begins a hub's start ([`start_timing`]) records: a test's `Exec` of its own records nothing.
+struct StartTimes {
+    began: std::time::Instant,
+    /// how long its process ran before its hub's start began, where a process's start is a time
+    /// (macOS, Windows: a new process each start; Linux's is in ticks since boot, and a self-update
+    /// starts its next image in the same process)
+    before: Option<std::time::Duration>,
+    steps: Vec<(&'static str, std::time::Duration)>,
+}
+
+thread_local! {
+    static START: std::cell::RefCell<Option<StartTimes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A hub's start begins on this thread: its steps are timed from here ([`start_step`]).
+pub fn start_timing() {
+    #[cfg(not(target_os = "linux"))]
+    let before = makepad_remote::group::start_time(std::process::id())
+        .map(|us| std::time::Duration::from_millis(proto::wall_ms().saturating_sub(us / 1000)));
+    #[cfg(target_os = "linux")]
+    let before = None;
+    START.with(|s| *s.borrow_mut() = Some(StartTimes { began: std::time::Instant::now(), before, steps: Vec::new() }));
+}
+
+/// Runs `f`, the step `what` of a hub's start: timed when this thread starts a hub.
+pub fn start_step<T>(what: &'static str, f: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let r = f();
+    START.with(|s| if let Some(t) = s.borrow_mut().as_mut() { t.steps.push((what, began.elapsed())); });
+    r
+}
+
+/// The start's line, once: what it took, each step's time in order, and the rest (what no step
+/// timed). None on a thread that started no hub.
+pub fn start_said() -> Option<String> {
+    let t = START.with(|s| s.borrow_mut().take())?;
+    let total = t.began.elapsed();
+    let rest = total.saturating_sub(t.steps.iter().map(|(_, d)| *d).sum());
+    let before = t.before.map(|d| format!(", {:.1} s after its process began", d.as_secs_f64())).unwrap_or_default();
+    let steps: Vec<String> = t.steps.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect();
+    Some(format!("devhub: its start took {:.1} s{before}: {}; the rest {:.1} s", total.as_secs_f64(), steps.join(", "), rest.as_secs_f64()))
+}
 
 /// A hub this node knows: name, address, its fleet identity (the credential name its signed
 /// announcement checked out under), when it was last heard.
@@ -70,18 +116,84 @@ pub struct Node {
     pub local: Arc<Local>,
     pub master_ep: Endpoint,
     pub peers: Arc<Mutex<Peers>>,
-    /// the LAN listener's address, when it listens
-    pub addr: Option<SocketAddr>,
-    /// why it does not listen (no LAN address, no fleet key, ...)
-    pub lan_off: Option<String>,
+    /// the LAN listener's address once it listens, else why not (yet): no LAN address, no fleet
+    /// key, ...
+    pub lan: Lan,
+}
+
+/// Where a node listens on the LAN, or why it does not (yet).
+pub type Lan = Arc<Mutex<Result<SocketAddr, String>>>;
+
+/// What a [`Lan`] refused for good says first ([`refused`]).
+const NOT_LISTENING: &str = "not listening on the LAN";
+
+/// Why a node's LAN listener refused for good (its fleet TLS key, its bind), not a wait for its
+/// address: the master can never dial it, so its hub ends ([`Node::start`]).
+pub fn refused(lan: &Lan) -> Option<String> {
+    match &*lan.lock().unwrap() {
+        Err(why) if why.starts_with(NOT_LISTENING) => Some(why.clone()),
+        _ => None,
+    }
+}
+
+/// A [`Lan`] as a status line says it: `LAN <addr>`, or why not.
+pub fn lan_said(lan: &Lan) -> String {
+    match &*lan.lock().unwrap() {
+        Ok(a) => format!("LAN {a}"),
+        Err(why) => why.clone(),
+    }
+}
+
+/// A node's fleet listener, on its LAN address once the machine has one. A box's hub starts with
+/// its session, which can be before DHCP gave the box its address: it listened nowhere then, and
+/// the box stayed out of the fleet for 30 min until its hub was restarted (11-07). A node with no
+/// address yet (none private, or its conf's `host` not on the box yet) looks again on each tick
+/// of its JIT scan ([`Local::on_scan`]) and listens once it has one. A wildcard bind would need no
+/// wait, but the fleet's bind rule refuses it (`check_lan_bind`): it serves every interface.
+struct LanListener {
+    host: Option<IpAddr>,
+    port: u16,
+    lan: Lan,
+    listen: Box<dyn Fn(SocketAddr) -> std::io::Result<SocketAddr> + Send>,
+    /// once it listens (the LAN beacon)
+    listening: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
+}
+
+impl LanListener {
+    /// One look (`ip`: this machine's private LAN address, if it has one): whether it is done,
+    /// listening or refused for good; else it waits for the address, and [`Lan`] says so.
+    fn tick(&mut self, ip: &dyn Fn() -> Option<IpAddr>) -> bool {
+        let Some(ip) = self.host.or_else(ip) else {
+            *self.lan.lock().unwrap() = Err("no private LAN address yet: it listens once the machine has one".into());
+            return false;
+        };
+        match (self.listen)(SocketAddr::new(ip, self.port)) {
+            Ok(a) => {
+                *self.lan.lock().unwrap() = Ok(a);
+                if let Some(listening) = self.listening.take() {
+                    listening(a);
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                *self.lan.lock().unwrap() = Err(format!("{ip} is not on this machine yet: it listens once it is"));
+                false
+            }
+            Err(e) => {
+                *self.lan.lock().unwrap() = Err(format!("{NOT_LISTENING}: {e}"));
+                true
+            }
+        }
+    }
 }
 
 /// The endpoint the master (and this machine's own user, on the control socket) is served by.
 pub fn master_endpoint(name: &str, launch: Vec<String>, local: &Arc<Local>, peers: &Arc<Mutex<Peers>>) -> (Endpoint, makepad_remote::watch::WatchSink) {
     // sessions the master launches run hidden and muted, like every agent launch
-    let env = vec![("MAKEPAD_HIDE_WINDOWS".to_string(), "1".to_string()), ("SANDBOX_MUTE".to_string(), "1".to_string())];
+    let env = vec![("MAKEPAD_HIDE_WINDOWS".to_string(), "1".to_string()), ("MAKEPAD_MUTE".to_string(), "1".to_string())];
     let ep = relay::endpoint(relay::Config { name: format!("devhub {name}"), launch, env, ledger: relay::default_ledger() });
     let sink = ep.register_watch();
+    crate::hot::register(&ep);
     let l = local.clone();
     ep.register("ps", 1, lines::service("ps", Arc::new(move |_, out| l.ps(out))));
     let l = local.clone();
@@ -116,21 +228,54 @@ pub fn master_endpoint(name: &str, launch: Vec<String>, local: &Arc<Local>, peer
     );
     let l = local.clone();
     ep.register("jitlog", 1, lines::service("jitlog", Arc::new(move |line, out| jit_log(&l, line, out))));
+    let l = local.clone();
+    register_procview(&ep, move |app| find_jit(&l.jits(), app).map(|j| j.pid));
     // the Desk Link endpoint of a JIT host that embeds one (`crate::embed`)
     ep.register("desk", 1, lines::service("desk", Arc::new(|line, out| out.push(crate::embed::desk_service(line)))));
+    // this machine's USB serial devices: listed always, offered to the fleet as serial.conf says
+    crate::serial::Node::of_this_machine(name).register(&ep);
     (ep, sink)
 }
 
-/// `jitlog <pid|app> [n]`: the last `n` lines of a JIT's session log, or of its launch log when
-/// devhub launched it.
+/// The named pid, or the newest JIT of that app.
+fn find_jit<'a>(jits: &'a [crate::local::Jit], who: &str) -> Option<&'a crate::local::Jit> {
+    jits.iter().find(|j| j.pid.to_string() == who).or_else(|| jits.iter().filter(|j| j.app == who).max_by_key(|j| j.started_ms))
+}
+
+/// `procview <pid|app>` on a machine's control endpoint. A numeric pid need not be a JIT.
+pub(crate) fn register_procview(ep: &Endpoint, named: impl Fn(&str) -> Option<u32> + Send + Sync + 'static) {
+    ep.register("procview", 1, lines::service("procview", Arc::new(move |line, out| {
+        let mut words = line.split_whitespace();
+        let (Some("procview"), Some(who), None) = (words.next(), words.next(), words.next()) else {
+            return out.push(r#"{"err":"procview <pid|app>"}"#.into());
+        };
+        let Some(pid) = who.parse::<u32>().ok().or_else(|| named(who)) else {
+            return out.push(format!("{{\"err\":{}}}", json_str(&format!("no app `{who}` here"))));
+        };
+        // Unix kill(pid, 0) treats zero and negative signed pids as process groups.
+        if pid == 0 || (cfg!(unix) && pid > i32::MAX as u32) || !crate::procinfo::exists(pid) {
+            return out.push(format!("{{\"err\":\"pid {pid} is not a live process\"}}"));
+        }
+        out.extend(crate::os::processes_view(&[pid]).lines().map(str::to_string));
+    })));
+}
+
+/// `jitlog <pid|app> [n]`: the last `n` lines of a JIT's log: its launch log when devhub launched
+/// it, the WM's log of it when the WM did (a dock app, a node show), else its session log. The
+/// first two outlive the run (a clean exit deletes the session log): a show's end reads why it
+/// ended from them.
 fn jit_log(local: &Local, line: &str, out: &mut Vec<String>) {
     let mut w = line.split_whitespace().skip_while(|x| *x == "jitlog");
     let who = w.next().unwrap_or("");
     let n = w.next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(40).min(2000);
     let jits = local.jits();
-    let jit = jits.iter().find(|j| j.pid.to_string() == who).or_else(|| jits.iter().filter(|j| j.app == who).max_by_key(|j| j.started_ms));
+    let jit = find_jit(&jits, who);
     let pid = jit.map(|j| j.pid).or_else(|| who.parse().ok());
-    let path = jit.and_then(|j| j.session_log.clone()).filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| pid.and_then(crate::sync::launch_log));
+    let path = pid.and_then(crate::sync::launch_log)
+        .or_else(|| pid.and_then(|p| wm_client_log(&std::env::temp_dir(), p)))
+        .or_else(|| jit.and_then(|j| j.session_log.clone()).filter(|p| !p.is_empty()).map(PathBuf::from))
+        // a JIT that panicked and ended: its log under its kept name
+        .or_else(|| pid.and_then(|p| local.kept_log(p)));
     let Some(path) = path else {
         return out.push(format!("{{\"err\":{}}}", json_str(&format!("no JIT or launch `{who}` with a log here"))));
     };
@@ -140,6 +285,21 @@ fn jit_log(local: &Local, line: &str, out: &mut Vec<String>) {
     for l in &lines[lines.len().saturating_sub(n)..] {
         out.push(format!("{{\"line\":{}}}", json_str(&proto::clean(l, 1000))));
     }
+}
+
+/// The WM's log of the client process `pid` (`<dir>/wm-client-<id>.log`, the WM's temp dir): the
+/// one whose program announced that pid near its start. None
+/// once the WM reused the client's id for another run.
+pub(crate) fn wm_client_log(dir: &std::path::Path, pid: u32) -> Option<PathBuf> {
+    use std::io::Read;
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        name.strip_prefix("wm-client-").and_then(|r| r.strip_suffix(".log")).is_some_and(|id| id.bytes().all(|b| b.is_ascii_digit()))
+    }).find(|p| {
+        let mut head = Vec::new();
+        std::fs::File::open(p).and_then(|f| f.take(256 << 10).read_to_end(&mut head)).is_ok()
+            && String::from_utf8_lossy(&head).lines().filter_map(makepad_remote::parse_startup_line).any(|(app_pid, _, _)| app_pid == pid)
+    })
 }
 
 /// The last `max` bytes of a file, from a line start.
@@ -162,26 +322,243 @@ pub fn peer_endpoint(name: &str, peers: &Arc<Mutex<Peers>>) -> Endpoint {
     ep
 }
 
-/// Listens on the control socket unless a live hub already serves it.
+/// The control socket's listener, kept open over the master's exec into its next build
+/// ([`keep_control_over_exec`]): a client that dials meanwhile queues on it and is served once the
+/// new build listens, where the closed socket refused it and every holder said "master not
+/// reachable" (11-05). `<pid>:<fd>`: an exec keeps the pid, so a child, which inherits the
+/// environment but not the descriptor, takes nothing.
+#[cfg(unix)]
+const CONTROL_FD: &str = "DEVHUB_CONTROL_FD";
+/// The control socket's listener in this process, once [`listen_control`] has it.
+#[cfg(unix)]
+static CONTROL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// The descriptor of the control socket's listener at `path` that this process's previous image
+/// kept open for it, if there is one.
+#[cfg(unix)]
+fn kept_control(path: &std::path::Path) -> Option<i32> {
+    use std::os::unix::io::FromRawFd;
+    let kept = std::env::var(CONTROL_FD).ok()?;
+    let (pid, fd) = kept.split_once(':')?;
+    let fd: i32 = fd.parse().ok().filter(|_| pid.parse() == Ok(std::process::id()))?;
+    // only looked at: ManuallyDrop leaves the descriptor as it is, whatever it turns out to be
+    // SAFETY: a socket call on a descriptor number; one that is no socket fails (ENOTSOCK, EBADF)
+    let listener = std::mem::ManuallyDrop::new(unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) });
+    (listener.local_addr().ok()?.as_pathname() == Some(path)).then_some(fd)
+}
+
+/// This process holds the control socket's listener from its previous image: no other hub
+/// serves it, however a dial to it goes now (it queues until this one listens).
+pub fn control_kept() -> bool {
+    #[cfg(unix)]
+    {
+        kept_control(&proto::control_socket()).is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Sets or clears close-on-exec on `fd`: fcntl only (F_GETFD 1, F_SETFD 2, FD_CLOEXEC 1 on Linux
+/// and macOS), so an exec's pre_exec hook may call it.
+#[cfg(unix)]
+pub(crate) fn close_on_exec(fd: i32, on: bool) -> std::io::Result<()> {
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // SAFETY: descriptor flags only; a bad descriptor fails (EBADF)
+    let flags = unsafe { fcntl(fd, 1) };
+    if flags < 0 || unsafe { fcntl(fd, 2, if on { flags | 1 } else { flags & !1 }) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Keeps the control socket's listener open over `cmd`'s exec of this process ([`exec`]):
+/// [`listen_control`] in the new image serves it.
+#[cfg(unix)]
+pub fn keep_control_over_exec(cmd: &mut std::process::Command) {
+    keep_over_exec(cmd, CONTROL.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[cfg(unix)]
+fn keep_over_exec(cmd: &mut std::process::Command, fd: i32) {
+    use std::os::unix::process::CommandExt;
+    if fd < 0 {
+        cmd.env_remove(CONTROL_FD);
+        return;
+    }
+    cmd.env(CONTROL_FD, format!("{}:{fd}", std::process::id()));
+    // close-on-exec off at the exec itself (an exec runs these hooks in place, last), so no child
+    // started before it gets the listener; the new image sets it again as it takes the listener
+    // SAFETY: close_on_exec is fcntl only
+    unsafe {
+        cmd.pre_exec(move || close_on_exec(fd, false));
+    }
+}
+
+/// Execs `cmd` in place of this process, the control listener ([`keep_control_over_exec`]), the
+/// log's stamper ([`crate::logstamp::keep_over_exec`]) and [`keep_fds`]'s descriptors kept over
+/// it, every connection shut down first ([`makepad_remote::conn::shut_down_all`]). Returns only
+/// when the exec failed, with its error: the hooks ran in this process, so close-on-exec is set
+/// again and no child this image starts inherits the listener, the log or those descriptors; the
+/// connections' peers dial again.
+#[cfg(unix)]
+pub fn exec(cmd: &mut std::process::Command) -> std::io::Error {
+    crate::logstamp::keep_over_exec(cmd);
+    let kept = keep_kept_fds(cmd);
+    let hooks = EXEC_HOOKS.get();
+    if let Some((before, _)) = hooks { before(); }
+    // each connection ends for its peer, even where a child holds a copy of its socket
+    makepad_remote::conn::shut_down_all();
+    let e = exec_keeping(cmd, CONTROL.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some((_, failed)) = hooks { failed(); }
+    crate::logstamp::exec_failed();
+    for fd in kept {
+        let _ = close_on_exec(fd, true);
+    }
+    e
+}
+
+/// Descriptors kept over [`exec`] besides the control listener and the log's: each with the
+/// environment variable that tells the new image where they are ([`keep_fds`]); `None`: the
+/// variable is cleared.
+#[cfg(unix)]
+static KEPT_FDS: std::sync::Mutex<Vec<(&'static str, Option<(String, Vec<i32>)>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps `fds` open over this process's [`exec`] in place, with `env=value` in the new image's
+/// environment (a helper process's pipes, [`crate::helper`]); `None` keeps nothing under `env` and
+/// clears it.
+#[cfg(unix)]
+pub fn keep_fds(env: &'static str, kept: Option<(String, Vec<i32>)>) {
+    let mut all = KEPT_FDS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(e, _)| *e != env);
+    all.push((env, kept));
+}
+
+/// [`keep_fds`]'s descriptors and variables on `cmd`: close-on-exec off at the exec itself, as
+/// the control listener's. Returns the descriptors, to close on exec again should it fail.
+#[cfg(unix)]
+fn keep_kept_fds(cmd: &mut std::process::Command) -> Vec<i32> {
+    use std::os::unix::process::CommandExt;
+    let all = KEPT_FDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut fds = Vec::new();
+    for (env, kept) in all {
+        match kept {
+            Some((value, kept)) => {
+                cmd.env(env, value);
+                fds.extend(kept);
+            }
+            None => {
+                cmd.env_remove(env);
+            }
+        }
+    }
+    let open = fds.clone();
+    // SAFETY: close_on_exec is fcntl only
+    unsafe {
+        cmd.pre_exec(move || open.iter().try_for_each(|&fd| close_on_exec(fd, false)));
+    }
+    fds
+}
+
+/// What the app hosting this process lets go before an exec in place, and takes back when it
+/// failed ([`set_exec_hooks`]).
+static EXEC_HOOKS: std::sync::OnceLock<(fn(), fn())> = std::sync::OnceLock::new();
+
+/// The host app's `before` and `failed` around [`exec`]: what its platform holds by the pid,
+/// which the exec keeps (the macOS App Nap activity: each self-update of the master left its
+/// power assertion behind, 11-13). Set once, at start.
+pub fn set_exec_hooks(before: fn(), failed: fn()) {
+    let _ = EXEC_HOOKS.set((before, failed));
+}
+
+#[cfg(unix)]
+fn exec_keeping(cmd: &mut std::process::Command, fd: i32) -> std::io::Error {
+    let e = std::os::unix::process::CommandExt::exec(cmd);
+    if fd >= 0 {
+        if let Err(again) = close_on_exec(fd, true) {
+            return std::io::Error::new(e.kind(), format!("{e}; the control listener (fd {fd}) stays open over a child's exec: {again}"));
+        }
+    }
+    e
+}
+
+/// Who serves the control socket at `path`, once a dial there has had its answer: the process
+/// its HELLO_OK names. A listener a child inherited from a hub that is gone queues the dial and
+/// answers nothing, so it is never taken for a hub (a bare connect was: a takeover measured
+/// 0.15 s where the next master listened 24 s later, 11-08).
+pub fn who_serves(path: &std::path::Path) -> Option<Serving> {
+    let c = makepad_remote::link::Client::new(makepad_remote::link::Target::Unix(path.to_path_buf()), "probe");
+    let conn = c.conn().ok()?;
+    let who = conn.peer();
+    Some(Serving { pid: who.serving_pid, since_ms: who.serving_since_ms })
+}
+
+/// The process that answers a control socket ([`who_serves`]) and when its endpoint began (ms
+/// since the epoch): an exec keeps the pid, not the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Serving {
+    pub pid: u32,
+    pub since_ms: u64,
+}
+
+impl std::fmt::Display for Serving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pid={} since_ms={}", self.pid, self.since_ms)
+    }
+}
+
+/// Listens on the control socket unless a live hub already serves it; the listener this
+/// process's previous image kept open for it ([`keep_control_over_exec`]) is served as it is.
 pub fn listen_control(ep: &Endpoint) -> Result<PathBuf, String> {
     let path = proto::control_socket();
-    if makepad_remote::link::Client::new(makepad_remote::link::Target::Unix(path.clone()), "probe").conn().is_ok() {
-        return Err(format!("a devhub already serves {}", path.display()));
+    #[cfg(unix)]
+    if let Some(fd) = kept_control(&path) {
+        use std::os::unix::io::FromRawFd;
+        // close-on-exec again first: the exec cleared it to hand the listener over, and every
+        // child this image started inherited it, so a master that was gone still had its socket
+        // held open by its runs, and a dial there queued unanswered (11-08)
+        close_on_exec(fd, true).map_err(|e| format!("{}: the kept listener (fd {fd}): {e}", path.display()))?;
+        // SAFETY: kept_control found the listening socket at `path` there, and nothing else owns it
+        makepad_remote::carrier::unix::serve_listener(ep, unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) });
+        CONTROL.store(fd, std::sync::atomic::Ordering::Relaxed);
+        return Ok(path);
     }
-    makepad_remote::carrier::unix::listen_at(ep, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(who) = who_serves(&path) {
+        return Err(format!("a devhub ({who}) already serves {}", path.display()));
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let listening = makepad_remote::carrier::unix::listen_at(ep, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    CONTROL.store(listening, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(unix))]
+    let () = listening;
     Ok(path)
 }
 
 impl Node {
     /// Starts the node: local JITs, the control socket, and the LAN listener when `trust` allows it.
     pub fn start(conf: NodeConf, trust: Option<Arc<dyn Trust>>, log: crate::trust::Log) -> Result<Node, String> {
+        // (its caller's own steps, its conf and trust, are timed when it began the start)
+        if START.with(|s| s.borrow().is_none()) { start_timing(); }
+        let node = Self::start_steps(conf, trust, &log);
+        if let Some(line) = start_said() { log(&line); }
+        node
+    }
+
+    fn start_steps(conf: NodeConf, trust: Option<Arc<dyn Trust>>, log: &crate::trust::Log) -> Result<Node, String> {
+        let log = log.clone();
         // now, the commit it was built at: a lease this hub takes back moves the tree to its pin
-        let _ = crate::lease::caps::hub_rev();
+        let _ = start_step("its commit", crate::lease::caps::hub_rev);
+        // what holds its memory, by call site (`devhub heap <node>`)
+        start_step("its heap sample", crate::heap::sample);
         crate::os::raise_fd_limit();
         let peers = Arc::new(Mutex::new(Peers::default()));
         let sink_slot: Arc<Mutex<Option<makepad_remote::watch::WatchSink>>> = Arc::new(Mutex::new(None));
         let s = sink_slot.clone();
-        let local = Local::start(
+        let local = start_step("its JITs' watch", || Local::start(
             &conf.name,
             conf.hitch_ms,
             conf.embedded,
@@ -190,12 +567,14 @@ impl Node {
                     sink.emit(&r.to_json());
                 }
             }),
-        );
-        let (master_ep, sink) = master_endpoint(&conf.name, conf.launch.clone(), &local, &peers);
+        ));
+        let (master_ep, sink) = start_step("its master endpoint", || master_endpoint(&conf.name, conf.launch.clone(), &local, &peers));
         *sink_slot.lock().unwrap() = Some(sink.clone());
+        local.ready();
         let s2 = sink.clone();
         let sync_ctx = Arc::new(crate::sync::NodeCtx { machine: conf.name.clone(), publish: Arc::new(move |r| { s2.emit(&r.to_json()); }) });
-        crate::sync::register_master(&master_ep, &sync_ctx);
+        start_step("its sync", || crate::sync::register_master(&master_ep, &sync_ctx));
+        // (its steps are its own: `Exec::new`'s)
         crate::lease::exec::register(&master_ep, &sync_ctx);
         let (machine, s3) = (conf.name.clone(), sink.clone());
         master_ep.register(
@@ -203,16 +582,20 @@ impl Node {
             1,
             lines::service("jitcache", Arc::new(move |line, out| crate::jitcache::service(&machine, line, out, &|r| { s3.emit(&r.to_json()); }))),
         );
-        listen_control(&master_ep)?;
-        let mut node = Node { conf, local, master_ep, peers, addr: None, lan_off: None };
+        start_step("its control socket", || listen_control(&master_ep))?;
+        let node = Node { conf, local, master_ep, peers, lan: Arc::new(Mutex::new(Err("local only".into()))) };
         let Some(trust) = trust else {
-            node.lan_off = Some("no fleet trust on this machine: local only".into());
+            *node.lan.lock().unwrap() = Err("no fleet trust on this machine: local only".into());
             return Ok(node);
         };
-        let Some(ip) = node.conf.host.or_else(|| proto::lan_ipv4().map(std::net::IpAddr::V4)) else {
-            node.lan_off = Some("no private LAN address: local only".into());
-            return Ok(node);
-        };
+        // a box the fleet manages is a developer computer: its apps open their remote endpoint as
+        // an ordinary launch (makepad_remote::ask's per-user setting), which devhub's sessions,
+        // the WM and agents reach them by. Asserted at each start: a box holds no state of its own.
+        match start_step("its apps' remote setting", makepad_remote::ask::turn_on) {
+            Ok(true) => log("devhub: this box's apps open their remote endpoint now (the per-user setting)"),
+            Ok(false) => {}
+            Err(e) => log(&format!("devhub: this box's apps' remote endpoint could not be turned on: {e}")),
+        }
         let peer_ep = peer_endpoint(&node.conf.name, &node.peers);
         crate::sync::register_peer(&peer_ep, &sync_ctx);
         let (mep, pep) = (node.master_ep.clone(), peer_ep);
@@ -232,18 +615,171 @@ impl Node {
             }
             log2(&format!("devhub: {} `{}` ({}) connected from {}", match p.role { PeerRole::Master => "master", PeerRole::Node => "hub", PeerRole::Other => "peer" }, p.name, p.id, p.addr));
         });
-        match trust.listen(SocketAddr::new(ip, node.conf.port), pick, Some(accepted), log.clone()) {
-            Ok(a) => {
-                node.addr = Some(a);
-                if !node.conf.discovery {
-                    log("devhub: discovery off: no LAN beacon (the master dials this node from its nodes.conf)");
-                } else if let Err(e) = crate::cluster::start(&node.conf.name, a.port(), node.peers.clone(), log.clone()) {
-                    log(&format!("devhub: {e}"));
+        let (name, discovery, peers, beacon_log, listen_log) = (node.conf.name.clone(), node.conf.discovery, node.peers.clone(), log.clone(), log.clone());
+        let mut listener = LanListener {
+            host: node.conf.host,
+            port: node.conf.port,
+            lan: node.lan.clone(),
+            listen: Box::new(move |bind| trust.listen(bind, pick.clone(), Some(accepted.clone()), listen_log.clone())),
+            listening: Some(Box::new(move |a: SocketAddr| {
+                if !discovery {
+                    beacon_log("devhub: discovery off: no LAN beacon (the master dials this node from its nodes.conf)");
+                } else if let Err(e) = crate::cluster::start(&name, a.port(), peers, beacon_log.clone()) {
+                    beacon_log(&format!("devhub: {e}"));
                 }
+            })),
+        };
+        // A node that cannot listen ends, loudly: the master can never dial it, so it serves
+        // nothing. A Windows box's hub could not load its TLS key (NCryptImportKey: NTE_PERM), said so
+        // once in its log and ran on, and the box stayed out of the fleet two days with nothing
+        // reporting it (11-14).
+        let lan_ip = || makepad_devhub_conf::lan_ipv4().map(IpAddr::V4);
+        if start_step("listening", || listener.tick(&lan_ip)) {
+            if let Some(why) = refused(&node.lan) {
+                return Err(format!("{why}: the master cannot dial this node, so its hub ends"));
             }
-            Err(e) => node.lan_off = Some(format!("not listening on the LAN: {e}")),
+        } else {
+            let lan = node.lan.clone();
+            node.local.on_scan(Box::new(move || {
+                let done = listener.tick(&lan_ip);
+                if done {
+                    log(&format!("devhub: {}", lan_said(&lan)));
+                    if let Some(why) = refused(&lan) {
+                        log(&format!("devhub: {why}: the master cannot dial this node, so its hub ends"));
+                        std::process::exit(2);
+                    }
+                }
+                done
+            }));
         }
         Ok(node)
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    /// A hub's start says in one line what it took and each step's time, in order, with what no
+    /// step timed: a Windows hub's 65 s before it listened could not be placed (11-26). The line
+    /// is said once, and a thread that began no hub's start (a test's own `Exec`) records nothing.
+    #[test]
+    fn a_hubs_start_says_where_its_time_went() {
+        use super::{start_said, start_step, start_timing};
+        assert_eq!(start_step("a step outside a start", || 7), 7, "a step runs alike");
+        assert_eq!(start_said(), None, "no start began on this thread");
+        start_timing();
+        start_step("its conf", || ());
+        start_step("its ledger", || std::thread::sleep(std::time::Duration::from_millis(120)));
+        let line = start_said().expect("its start's line");
+        let (head, steps) = line.split_once(": ").and_then(|(_, rest)| rest.split_once(": ")).expect(&line);
+        assert!(head.starts_with("its start took ") && line.starts_with("devhub: "), "{line}");
+        // (a process start is a time on macOS and Windows: how long it ran before is said there)
+        assert_eq!(head.contains(" after its process began"), cfg!(not(target_os = "linux")), "{line}");
+        let (steps, rest) = steps.split_once("; the rest ").expect(&line);
+        let named: Vec<&str> = steps.split(", ").map(|s| s.rsplit_once(' ').and_then(|(s, _)| s.rsplit_once(' ')).map_or(s, |(n, _)| n)).collect();
+        assert_eq!(named, ["its conf", "its ledger"], "each step in order: {line}");
+        assert!(!steps.contains("its ledger 0.0 s"), "a step's time is its own: {line}");
+        assert!(rest.ends_with(" s"), "{line}");
+        assert_eq!(start_said(), None, "the line is said once");
+        let other = std::thread::spawn(|| { start_step("another thread's step", || ()); start_said() }).join().unwrap();
+        assert_eq!(other, None, "a thread that began no start records nothing");
+    }
+
+    /// A hub started before its machine has its LAN address listens once the address appears: a
+    /// box's hub came up 4 s before DHCP gave the box its address and listened nowhere for 30 min
+    /// (11-07). Each look before says why it waits, an address its conf names that is not on the
+    /// box yet waits the same, the beacon starts once it listens, and any other refusal is for
+    /// good.
+    #[test]
+    fn a_hub_started_before_its_lan_address_listens_once_it_appears() {
+        use super::{Lan, LanListener};
+        use std::net::{IpAddr, SocketAddr};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let lan: Lan = Arc::new(Mutex::new(Err(String::new())));
+        let (bindable, beacons) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (b, n) = (bindable.clone(), beacons.clone());
+        let mut listener = LanListener {
+            host: None,
+            port: 8797,
+            lan: lan.clone(),
+            listen: Box::new(move |bind: SocketAddr| -> std::io::Result<SocketAddr> { if b.load(Ordering::Relaxed) { Ok(bind) } else { Err(std::io::ErrorKind::AddrNotAvailable.into()) } }),
+            listening: Some(Box::new(move |_: SocketAddr| { n.fetch_add(1, Ordering::Relaxed); })),
+        };
+        let addr: Arc<Mutex<Option<IpAddr>>> = Arc::new(Mutex::new(None));
+        let a = addr.clone();
+        let ip = move || *a.lock().unwrap();
+        let why = || lan.lock().unwrap().clone().unwrap_err();
+        assert!(!listener.tick(&ip), "no address yet");
+        assert!(why().starts_with("no private LAN address yet"), "{}", why());
+        *addr.lock().unwrap() = Some("10.77.0.5".parse().unwrap());
+        assert!(!listener.tick(&ip), "its address, not yet bindable");
+        assert!(why().starts_with("10.77.0.5 is not on this machine yet"), "{}", why());
+        assert_eq!(super::refused(&lan), None, "a wait for its address is no refusal: the hub stays");
+        bindable.store(true, Ordering::Relaxed);
+        assert!(listener.tick(&ip), "it listens once the address is there");
+        assert_eq!(*lan.lock().unwrap(), Ok("10.77.0.5:8797".parse::<SocketAddr>().unwrap()));
+        assert_eq!(super::lan_said(&lan), "LAN 10.77.0.5:8797");
+        assert_eq!(super::refused(&lan), None, "listening: no refusal");
+        assert_eq!(beacons.load(Ordering::Relaxed), 1, "the beacon starts once it listens");
+        // a conf's own address waits for the box the same; another refusal ends the looks
+        let refused: Lan = Arc::new(Mutex::new(Err(String::new())));
+        let mut listener = LanListener {
+            host: Some("10.77.0.6".parse().unwrap()),
+            port: 8797,
+            lan: refused.clone(),
+            listen: Box::new(|_: SocketAddr| -> std::io::Result<SocketAddr> { Err(std::io::ErrorKind::PermissionDenied.into()) }),
+            listening: None,
+        };
+        assert!(listener.tick(&|| None));
+        assert!(super::lan_said(&refused).starts_with("not listening on the LAN"), "{}", super::lan_said(&refused));
+        assert!(super::refused(&refused).is_some(), "refused for good: the hub ends");
+    }
+
+    /// A node show's log is the WM's log of its client: found by the pid its program announced, the
+    /// build's log and another client's aside, after the run ended too (11-06: a Fab show's close
+    /// on a node read "names no close or quit" from an empty log path).
+    #[test]
+    fn a_wm_clients_log_is_found_by_the_pid_its_program_announced() {
+        let dir = std::env::temp_dir().join(format!("devhub-wm-client-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wm-client-3.log"), "booting\n[makepad-remote] pid=4242 app=makepad-fab socket=/x\nwindow 0: the app asks to close it at a.rs:1:1\n").unwrap();
+        std::fs::write(dir.join("wm-client-3-build.log"), "[makepad-remote] pid=77 app=makepad-fab socket=/x\n").unwrap();
+        std::fs::write(dir.join("wm-client-4.log"), "[makepad-remote] pid=424 app=makepad-scope socket=/y\n").unwrap();
+        assert_eq!(super::wm_client_log(&dir, 4242), Some(dir.join("wm-client-3.log")));
+        assert_eq!(super::wm_client_log(&dir, 424), Some(dir.join("wm-client-4.log")), "a pid is a whole word");
+        assert_eq!(super::wm_client_log(&dir, 77), None, "a build's log is no client's");
+        assert_eq!(super::wm_client_log(&dir, 42), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An exec that fails leaves the control listener this image's again: close-on-exec on, so no
+    /// child it starts later inherits it (the exec's hook had cleared it in this process). Its
+    /// exec runs in a child of its own: a failed exec resets the process's signal handling.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_exec_closes_the_listener_on_exec_again() {
+        use std::os::unix::io::AsRawFd;
+        let Some(base) = std::env::var_os("DEVHUB_FAILED_EXEC_BASE").map(std::path::PathBuf::from) else {
+            let base = std::env::temp_dir().join(format!("devhub-failed-exec-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let mut role = crate::testenv::role("node::tests::a_failed_exec_closes_the_listener_on_exec_again", &base);
+            let ran = role.args(["--nocapture", "--test-threads=1"]).env("DEVHUB_FAILED_EXEC_BASE", &base).output().unwrap();
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("1 passed"), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+            return;
+        };
+        extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        let listener = std::os::unix::net::UnixListener::bind(base.join("c.sock")).unwrap();
+        let fd = listener.as_raw_fd();
+        let mut cmd = std::process::Command::new(base.join("no-such-build"));
+        super::keep_over_exec(&mut cmd, fd);
+        let e = super::exec_keeping(&mut cmd, fd);
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+        // SAFETY: F_GETFD on this test's own listener
+        assert_eq!(unsafe { fcntl(fd, 1) } & 1, 1, "close-on-exec again");
+    }
+}

@@ -367,6 +367,7 @@ impl DevhubView {
         let title = format!("{}{}{role}", m.name, if m.local { " (this Mac)" } else { "" });
         self.d.label(cx, rect(row.pos.x + 36.0, row.pos.y, 220.0, row.size.y), true, tok.font.body_small, fg, HAlign::Left, &title);
         let tail = match (&m.err, &node) {
+            _ if m.pending_ms.is_some() => format!("pending: asked {} s ago, no answer yet", makepad_devhub::proto::wall_ms().saturating_sub(m.pending_ms.unwrap_or(0)) / 1000),
             (Some(e), _) => format!("down: {}", e.chars().take(60).collect::<String>()),
             (None, Some(n)) => format!("{} \u{b7} {jits} JITs \u{b7} {} leases{}", n.state_word(), n.leases, if n.waiting > 0 { format!(", {} waiting", n.waiting) } else { String::new() }),
             (None, None) => format!("{jits} JITs"),
@@ -380,11 +381,16 @@ impl DevhubView {
         if let Some(n) = &node {
             let dev_hit = Hit::Dev(mi);
             let r = rect(row.pos.x + row.size.x - 166.0, row.pos.y + 3.0, 84.0, 22.0);
-            self.d.button(cx, r, &tok, self.ctrl(&dev_hit, n.dev), None, if n.dev && n.user().is_some() { "user" } else if n.dev { "dev on" } else { "dev off" }, tok.font.caption, fg, true);
+            self.d.button(cx, r, &tok, self.ctrl(&dev_hit, n.dev), None, if n.dev { "dev on" } else { "dev off" }, tok.font.caption, fg, true);
             self.hits.push((dev_hit, r));
             if n.leases > 0 || n.dev {
                 self.small_button(cx, rect(row.pos.x, row.pos.y + 2.0, row.size.x, 24.0), 0.0, 76.0, Hit::Override(mi), "Take it");
             }
+        }
+        if let Some(hub) = &m.ai_hub {
+            let (row, r2) = cut_top(rest, 20.0);
+            rest = r2;
+            self.d.label_elided(cx, rect(row.pos.x + 36.0, row.pos.y, row.size.x - 36.0, row.size.y), false, tok.font.caption, if hub.serving == Some(true) { dim } else { WARN }, HAlign::Left, &hub.line());
         }
         // meters: CPU, GPU(s), RAM, disk
         if let Some(c) = node.as_ref().and_then(|n| n.caps.clone()).filter(|_| up) {

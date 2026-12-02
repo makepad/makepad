@@ -1,5 +1,5 @@
 //! This machine's JITs as sync sees them: which run from the synced checkout, what their live
-//! patcher did with a sync's edits (the JIT's `makepad-run-live-<pid>.jsonl`, its `edit`
+//! patcher did with a sync's edits (the JIT's `relax-live-<pid>.jsonl`, its `edit`
 //! records), whether they still run a `makepad` binary a build replaced, and the session tick a
 //! JIT reports (for coordinated patches).
 //!
@@ -40,10 +40,16 @@ pub fn list() -> Vec<Jit> {
     out
 }
 
-/// Whether `pid` announced itself (its discovery file exists).
-pub fn announced(pid: u32) -> Option<String> {
-    let f = discovery::registry_dir().join(format!("makepad-remote-{pid}.json"));
-    std::fs::read_to_string(f).ok().and_then(|t| discovery::parse(&t)).map(|a| a.app)
+/// Whether `pid` announced itself (a discovery file answers to it: what started a run holds a pid
+/// that on Windows is the parent the run stands behind, on a Mac `makepad run`, which runs the
+/// program in a child of its own): its app name and the JIT's own pid, what inspect names it by.
+pub fn announced_jit(pid: u32) -> Option<(String, u32)> {
+    let dir = std::fs::read_dir(discovery::registry_dir()).ok()?;
+    dir.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("makepad-remote-"))
+        .filter_map(|e| discovery::parse(&std::fs::read_to_string(e.path()).ok()?))
+        .find(|a| a.answers_to(pid))
+        .map(|a| (a.app, a.pid))
 }
 
 fn environ(pid: u32, key: &str) -> Option<String> {
@@ -66,13 +72,71 @@ pub fn exe_replaced(pid: u32) -> bool {
     std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
 }
 
-/// Where the JIT writes its live-edit records.
+/// When a build replaced the executable `pid` runs (wall ms; 0: not replaced, or this platform
+/// cannot tell): the change time of the file it runs, which its unlink set and nothing moves
+/// after it (a later build replaces a file this process does not run), so a hub's restart reads
+/// it the same. Not its start: an app 25 min old whose binary a build replaced 34 s before was
+/// read as 25 min behind its checkout (11-24).
+pub fn replaced_ms(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !exe_replaced(pid) {
+            return 0;
+        }
+        return std::fs::metadata(format!("/proc/{pid}/exe")).map_or(0, |m| (m.ctime().max(0) as u64) * 1000 + m.ctime_nsec().max(0) as u64 / 1_000_000);
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = pid;
+        0
+    }
+}
+
+/// Whether what the JIT `pid` itself is built from changed since the binary it runs (its `session
+/// pending`'s `inputs_changed`). A build that replaced its loader for sources it does not run
+/// (devhub's own, which the makepad binary links, and which no running app takes as an update)
+/// changed nothing it runs. None: it did not answer, or it is from before that field.
+pub fn own_inputs_changed(pid: u32) -> Option<bool> {
+    let client = Client::connect(&pid.to_string()).ok()?;
+    client.set_timeout(Some(Duration::from_secs(1)));
+    let said = client.cmd("session pending").ok().and_then(|lines| lines.map_while(Result::ok).find_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()?.get("inputs_changed")?.as_bool()));
+    client.close();
+    said
+}
+
+/// When the process started (wall ms; 0: gone, or this platform cannot tell): the code it runs
+/// is at least that old. Not its binary's replacement: each later build rewrites the file again.
+pub fn started_ms(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let boot = std::fs::read_to_string("/proc/stat").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse::<u64>().ok()));
+        match (boot, makepad_remote::relay::proc_start(pid)) {
+            (Some(boot), Some(ticks)) => boot * 1000 + (ticks as f64 * 1000.0 / crate::top::ticks_per_s()) as u64,
+            _ => 0,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
+/// Where the JIT writes its live-edit records: its discovery file names it (`live_log`, the run's
+/// `RELAX_LIVE_LOG`: one log per run, whichever of its processes writes it now). A run from before
+/// that field: its environment (Linux), else its pid's own name, which misses once a process
+/// restart behind a restart parent changed the app's pid (macOS has no environment to read).
 pub fn live_log(pid: u32) -> PathBuf {
-    if let Some(p) = environ(pid, "MAKEPAD_RUN_LIVE_LOG").filter(|p| !p.is_empty()) {
+    let file = discovery::registry_dir().join(format!("makepad-remote-{pid}.json"));
+    if let Some(p) = std::fs::read_to_string(file).ok().and_then(|t| discovery::parse(&t)).and_then(|a| a.text("live_log")).filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = environ(pid, &crate::run_names::var("LIVE_LOG")).filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
     let tmp = environ(pid, "TMPDIR").filter(|t| !t.is_empty()).unwrap_or_else(|| "/tmp".into());
-    Path::new(&tmp).join(format!("makepad-run-live-{pid}.jsonl"))
+    crate::run_names::live_log(Path::new(&tmp), pid)
 }
 
 pub fn log_len(path: &Path) -> u64 {
@@ -181,6 +245,26 @@ impl Ticker {
         }
         found.ok_or_else(|| format!("JIT {pid}: `{}` answered no tick", self.cmd))
     }
+}
+
+/// Asks the JIT `pid` for `session relaunch`: the edits waiting for a restart apply (the app
+/// starts again in place). Its answer, or why not.
+pub fn relaunch(pid: u32) -> Result<String, String> {
+    let client = Client::connect(&pid.to_string()).map_err(|e| format!("JIT {pid}: {e}"))?;
+    client.set_timeout(Some(Duration::from_secs(5)));
+    let answer = client.cmd("session relaunch").map_err(|e| format!("JIT {pid}: {e}")).and_then(|lines| {
+        let mut said = Vec::new();
+        for l in lines {
+            let l = l.map_err(|e| format!("JIT {pid}: {e}"))?;
+            if l.starts_with("{\"err\":") {
+                return Err(format!("JIT {pid}: {}", crate::proto::clean(&l, 200)));
+            }
+            said.push(l);
+        }
+        Ok(crate::proto::clean(&said.join(" "), 200))
+    });
+    client.close();
+    answer
 }
 
 pub fn tick_of(line: &str) -> Option<u64> {

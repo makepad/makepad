@@ -16,13 +16,33 @@
 //!   node ([`Board`], `prewarm.state` in its state dir) for `devhub prewarm` and the panel.
 //!
 //! Only dev-on nodes that hold no lease and are under their load limits start one: the master
-//! asks for it in the apply order (`prewarm=on`), the node checks its own switch and leases again.
+//! asks for it in the apply order (`prewarm=on`), the node checks its own switch and leases again
+//! ([`refusal`]). A bench box never pre-warms: its `makepad check` ran outside any lease at 2.3
+//! cores and kept a timed lease waiting for a quiet box (11-14).
 
 use crate::proto::{self, Record};
 use makepad_remote::json_str;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+/// Why a node does not pre-warm after an apply that asks for it (None: it does): dev off, a
+/// bench box (timed work there needs the box quiet, and a pre-warm runs outside any lease), a
+/// lease on it, or a failed prebuild. A person's input there is none of these: only the dev
+/// switch takes a box out of the pool.
+pub fn refusal(dev: bool, bench: bool, leased: bool, built_ok: bool) -> Option<&'static str> {
+    if !dev {
+        Some("dev off")
+    } else if bench {
+        Some("a bench box: timed work needs it quiet")
+    } else if leased {
+        Some("a lease holds the node")
+    } else if !built_ok {
+        Some("the prebuild failed")
+    } else {
+        None
+    }
+}
 
 /// The smoke apps: (registry id, package, dir from the tree's root, extra run args).
 pub const SMOKE: &[(&str, &str, &str, &[&str])] = &[
@@ -43,7 +63,7 @@ pub struct Board {
 
 impl Board {
     pub fn new(home: PathBuf) -> Board {
-        let store = crate::state::Store::open_quiet(&home, "");
+        let store = crate::state::Store::open_quiet(&home, "").expect("workflow state must open before services start");
         let mut last = BTreeMap::new();
         for v in store.read(|d| d.prewarm.clone()) {
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -64,7 +84,7 @@ impl Board {
             l.insert(r.machine.clone(), (r.sev.as_str().to_string(), r.line.clone(), r.at_ms));
             l.iter().filter_map(|(n, (s, line, at))| makepad_strict_json::parse(Self::json(n, s, line, *at).as_bytes()).ok()).collect::<Vec<_>>()
         };
-        self.store.update(|d| d.prewarm = text);
+        self.store.update(|d| d.prewarm = text).unwrap_or_else(|e| { eprintln!("devhub state: {e}"); Default::default() });
     }
 
     fn json(node: &str, sev: &str, line: &str, at: u64) -> String {
@@ -96,25 +116,48 @@ mod board_tests {
     use super::*;
     use crate::proto::Sev;
 
+    /// A bench box never pre-warms, whatever else holds: its pre-warm's `makepad check` ran
+    /// outside any lease and kept a timed lease waiting for a quiet box (11-14). An idle dev box
+    /// that built pre-warms; each other reason keeps it from it.
+    #[test]
+    fn a_bench_box_never_prewarms() {
+        assert_eq!(refusal(true, true, false, true), Some("a bench box: timed work needs it quiet"), "an idle bench box that built");
+        assert_eq!(refusal(true, false, false, true), None, "an idle pool box that built pre-warms");
+        assert_eq!(refusal(false, true, false, true), Some("dev off"), "dev off says so first");
+        for (leased, built, why) in [(true, true, "a lease holds the node"), (false, false, "the prebuild failed")] {
+            assert_eq!(refusal(true, false, leased, built), Some(why));
+        }
+    }
+
     #[test]
     fn the_board_keeps_the_last_record_per_node_across_restarts() {
         let home = std::env::temp_dir().join(format!("devhub-board-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let b = Board::new(home.clone());
         let rec = |node: &str, kind: &str, line: &str| proto::hub_record(node, "", 0, kind, Sev::Info, line.into(), String::new());
-        b.see(&rec("101", "prewarm", "prewarm: started at a/b"));
-        b.see(&rec("101", "sync", "sync: not a prewarm"));
-        b.see(&rec("101", "prewarm", "prewarm: done at a/b in 90 s"));
-        b.see(&rec("107", "prewarm", "prewarm: cancelled after 3 s at a/b (lease L7 (x)): 1 of 12 steps done"));
+        b.see(&rec("node-a", "prewarm", "prewarm: started at a/b"));
+        b.see(&rec("node-a", "sync", "sync: not a prewarm"));
+        b.see(&rec("node-a", "prewarm", "prewarm: done at a/b in 90 s"));
+        b.see(&rec("node-b", "prewarm", "prewarm: cancelled after 3 s at a/b (lease L7 (x)): 1 of 12 steps done"));
         let b = Board::new(home.clone());
         let mut out = Vec::new();
         b.serve(&mut out);
         let r = rows(&out);
         assert_eq!(r.len(), 2);
-        assert!(r[0].1.starts_with("101      done at a/b in 90 s"), "{r:?}");
+        assert!(r[0].1.starts_with("node-a   done at a/b in 90 s"), "{r:?}");
         assert!(r[1].1.contains("cancelled") && r[1].1.contains("L7"));
         let _ = std::fs::remove_dir_all(&home);
     }
+}
+
+/// The leader (pid and process group) of this node's running pre-warm step, 0 while none runs:
+/// what runs under it is named the hub's pre-warm (`top`, a timed run's look at its box), not just
+/// `makepad run` of no lease (11-10).
+static STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The leader of the running pre-warm step ([`STEP`]).
+pub fn step_leader() -> Option<u32> {
+    Some(STEP.load(std::sync::atomic::Ordering::Acquire)).filter(|p| *p != 0)
 }
 
 #[cfg(feature = "checkout")]
@@ -173,7 +216,7 @@ mod node {
             args.push(pkg);
             args.extend(extra.iter().copied());
             args.extend(["--", "--remote"]);
-            env.extend([("MAKEPAD_HIDE_WINDOWS", "1"), ("SANDBOX_MUTE", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            env.extend([("MAKEPAD_HIDE_WINDOWS", "1"), ("MAKEPAD_MUTE", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())));
             steps.push(Step { app: id.to_string(), what: "present", program: cargo.clone(), dir, argv: jit(root, &args), env, report: Some(report) });
         }
         steps
@@ -188,10 +231,12 @@ mod node {
     /// The node's pre-warm slot: at most one runs.
     pub struct Prewarm {
         run: Mutex<Option<Run>>,
+        // A second cancel waits for the first to finish joining the worker.
+        joining: Mutex<()>,
     }
 
     /// This node's ([`start`], [`cancel`], [`running`]).
-    static NODE: Prewarm = Prewarm { run: Mutex::new(None) };
+    static NODE: Prewarm = Prewarm { run: Mutex::new(None), joining: Mutex::new(()) };
 
     /// Whether a pre-warm runs on this node now.
     pub fn running() -> bool {
@@ -210,6 +255,7 @@ mod node {
         }
 
         pub fn cancel(&self, why: &str) -> bool {
+            let _joining = self.joining.lock().unwrap();
             let Some(r) = self.run.lock().unwrap().take() else { return false };
             let was = !r.thread.is_finished();
             *r.why.lock().unwrap() = why.to_string();
@@ -241,9 +287,28 @@ mod node {
         cmd
     }
 
+    /// The sockets of the JITs announced in `registry` (their discovery files) that run in the
+    /// process group `leader` leads: a step's JIT under its `cargo run`. Read without
+    /// `discovery::apps`, which deletes the files of ended processes (the crash watch needs them).
+    fn group_sockets(registry: &Path, leader: u32, hold: &crate::os::Hold) -> Vec<String> {
+        let Ok(dir) = std::fs::read_dir(registry) else { return Vec::new() };
+        dir.flatten().filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let pid = name.strip_prefix("makepad-remote-")?.strip_suffix(".json")?.parse::<u32>().ok()?;
+            if !crate::os::in_group(pid, leader, hold) { return None; }
+            let app = makepad_remote::discovery::parse(&std::fs::read_to_string(e.path()).ok()?)?;
+            (!app.socket.is_empty()).then_some(app.socket)
+        }).collect()
+    }
+
     /// Runs one step in its own process group, logging to `log`; Ok(true) when it did its job,
     /// Err on cancel or failure.
     fn run_step(step: &Step, log: &Path, cancel: &AtomicBool) -> Result<(), String> {
+        run_step_in(step, log, cancel, &makepad_remote::discovery::registry_dir())
+    }
+
+    /// [`run_step`] with the JITs announcing themselves in `registry`.
+    fn run_step_in(step: &Step, log: &Path, cancel: &AtomicBool, registry: &Path) -> Result<(), String> {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| format!("{}: {e}", log.display()))?;
         let _ = writeln!(file, "== {} {}: {}", step.app, step.what, step.argv.join(" "));
@@ -255,10 +320,24 @@ mod node {
         if cancel.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
-        let (mut child, hold) = crate::os::lease_spawn(&mut cmd).map_err(|e| format!("{} {}: {e}", step.app, step.what))?;
+        let (mut child, hold) = crate::os::lease_spawn(&mut cmd, None).map_err(|e| format!("{} {}: {e}", step.app, step.what))?;
         let pid = child.id();
+        // named the pre-warm's while it runs, whichever way the step ends
+        struct Named;
+        impl Drop for Named {
+            fn drop(&mut self) {
+                super::STEP.store(0, Ordering::Release);
+            }
+        }
+        super::STEP.store(pid, Ordering::Release);
+        let _named = Named;
         let t0 = Instant::now();
         let stop = |child: &mut std::process::Child| {
+            // what it started ends by this stop, not by a crash: said before the TERM, while
+            // their discovery files still name their sockets
+            for socket in group_sockets(registry, pid, &hold) {
+                crate::lease::exec::note_stopped("by prewarm", Path::new(&socket));
+            }
             crate::os::signal_group(pid, false, &hold);
             let end = Instant::now() + TERM_GRACE;
             loop {
@@ -358,7 +437,7 @@ mod node {
     /// foreground (no hub), its records on stdout; `cancel_after`: cancelled then, the way a lease
     /// preempts it. 0 when it finished (or was cancelled as asked) with no failed step.
     pub fn foreground(root: PathBuf, cancel_after: Option<u64>) -> i32 {
-        let pw = Prewarm { run: Mutex::new(None) };
+        let pw = Prewarm { run: Mutex::new(None), joining: Mutex::new(()) };
         let failed = Arc::new(AtomicBool::new(false));
         let f2 = failed.clone();
         let t0 = Instant::now();
@@ -368,7 +447,7 @@ mod node {
                 f2.store(true, Ordering::Release);
             }
             println!("[{:>4} s] {}", t0.elapsed().as_secs(), r.line);
-        }), proto::default_machine_name(), Arc::new(run_step));
+        }), makepad_devhub_conf::default_machine_name(), Arc::new(run_step));
         if let Some(s) = cancel_after {
             let end = t0 + Duration::from_secs(s);
             while pw.running() && Instant::now() < end {
@@ -408,20 +487,45 @@ mod node {
 
         #[test]
         fn the_plan_is_check_then_present_per_app_through_cargo_run() {
-            let steps = plan(Path::new("/t"), Path::new("/s"));
+            let root = Path::new("/t");
+            let scratch = Path::new("/s");
+            let steps = plan(root, scratch);
+            let manifest = root.join("Cargo.toml").display().to_string();
+            let report = scratch.join("calculator.report").display().to_string();
             assert_eq!(steps.len(), 2 * SMOKE.len());
             assert_eq!(steps.iter().map(|s| s.app.as_str()).collect::<Vec<_>>().chunks(2).map(|c| c[0]).collect::<Vec<_>>(), vec!["stage", "scope", "fab", "sandbox", "synth", "calculator"]);
-            let head = ["run", "--profile", "host", "-q", "--manifest-path", "/t/Cargo.toml", "-p", "makepad-run", "--bin", "makepad", "--"];
+            let head = ["run", "--profile", "host", "-q", "--manifest-path", &manifest, "-p", "makepad-run", "--bin", "makepad", "--"];
             for (i, s) in steps.iter().enumerate() {
                 assert_eq!(&s.argv[..head.len()], head);
                 assert_eq!(s.what, if i % 2 == 0 { "check" } else { "present" });
                 assert_eq!(s.report.is_some(), s.what == "present");
             }
             assert_eq!(steps[0].argv[head.len()..], ["check", "makepad-stage"]);
-            assert_eq!(steps[0].dir, Path::new("/t/apps/commercial"));
+            assert_eq!(steps[0].dir, root.join("apps/commercial"));
             let calc = steps.last().unwrap();
-            assert_eq!(calc.argv[head.len()..], ["run", "--report-to", "/s/calculator.report", "makepad-app-calculator", "--no-default-features", "--features", "standalone", "--", "--remote"]);
-            assert!(calc.env.contains(&("MAKEPAD_HIDE_WINDOWS".into(), "1".into())) && calc.env.contains(&("SANDBOX_MUTE".into(), "1".into())));
+            assert_eq!(calc.argv[head.len()..], ["run", "--report-to", &report, "makepad-app-calculator", "--no-default-features", "--features", "standalone", "--", "--remote"]);
+            assert!(calc.env.contains(&("MAKEPAD_HIDE_WINDOWS".into(), "1".into())) && calc.env.contains(&("MAKEPAD_MUTE".into(), "1".into())));
+        }
+
+        /// A present step's JIT, stopped once it presented, ended by that stop: the node's crash
+        /// watch reads it as stopped by prewarm, not as a crash (each landing's prewarm of stage
+        /// "crashed" on three boxes, 11-04). Its socket is the one its discovery file names.
+        #[cfg(unix)]
+        #[test]
+        fn a_prewarm_stop_is_no_crash() {
+            let base = std::env::temp_dir().join(format!("devhub-prewarm-stop-{}", std::process::id()));
+            let registry = base.join("registry");
+            std::fs::create_dir_all(&registry).unwrap();
+            let (report, socket) = (base.join("app.report"), base.join("app.sock"));
+            // the JIT: announces itself in the registry, reports present, and runs on
+            let script = format!(
+                "printf '{{\"pid\":%s,\"app\":\"makepad-app\",\"socket\":\"{}\",\"started_ms\":1,\"caps\":[]}}\\n' $$ > {}/makepad-remote-$$.json; echo present > {}; exec sleep 60",
+                socket.display(), registry.display(), report.display());
+            let step = Step { app: "app".into(), what: "present", program: "sh".into(), dir: base.clone(), argv: vec!["-c".into(), script], env: Vec::new(), report: Some(report) };
+            run_step_in(&step, &base.join("log"), &AtomicBool::new(false), &registry).unwrap();
+            assert_eq!(crate::lease::exec::stopped_with(0, None, &socket.display().to_string()).as_deref(), Some("by prewarm"), "{}", std::fs::read_to_string(base.join("log")).unwrap_or_default());
+            assert_eq!(crate::lease::exec::stopped_with(0, None, &base.join("other.sock").display().to_string()), None, "only what it stopped");
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         /// A lease preempts at once: the running step sees the cancel, the thread is joined before
@@ -448,12 +552,26 @@ mod node {
                 lv.fetch_sub(1, Ordering::SeqCst);
                 r
             });
-            let pw = Prewarm { run: Mutex::new(None) };
+            let pw = Prewarm { run: Mutex::new(None), joining: Mutex::new(()) };
             pw.start_with(PathBuf::from("/t"), "abc/def".into(), Arc::new(move |r: crate::proto::Record| ev.lock().unwrap().push(r.line)), "n1".into(), run);
             // stage check+present, scope check, then the scope present blocks
             wait_for(|| started.load(Ordering::SeqCst) == 4);
             assert!(pw.running());
-            assert!(pw.cancel("lease L7"));
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let cancel = || {
+                    together.wait();
+                    let stopped = pw.cancel("lease L7");
+                    if !stopped {
+                        assert!(events.lock().unwrap().last().is_some_and(|e| e.contains("cancelled")),
+                            "the cancel that found no run waited for the worker's last record");
+                    }
+                    stopped
+                };
+                let first = scope.spawn(cancel);
+                let second = scope.spawn(cancel);
+                assert_ne!(first.join().unwrap(), second.join().unwrap(), "exactly one cancel stopped the running pre-warm");
+            });
             // joined: nothing runs, nothing more starts
             assert_eq!(live.load(Ordering::SeqCst), 0);
             assert!(!pw.running());
@@ -485,7 +603,9 @@ mod node {
             let t0 = Instant::now();
             let r = run_step(&step("sleep", &["30"], Some(dir.join("never.report"))), &log, &flag);
             assert_eq!(r, Err("cancelled".to_string()));
-            assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+            // (it ended before its 30 s sleep did: the cancel, not the step's end; a 3 s bound was
+            // the box's speed, not the property)
+            assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
             canceller.join().unwrap();
             // a present whose report says present: Ok (cp writes the report and exits)
             let src = dir.join("src");

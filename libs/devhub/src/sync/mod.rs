@@ -37,16 +37,20 @@ mod build;
 #[cfg(feature = "checkout")]
 mod cli;
 #[cfg(feature = "checkout")]
+pub(crate) use cli::fleet_nodes;
+#[cfg(feature = "checkout")]
 mod conf;
 pub mod files;
 #[cfg(feature = "checkout")]
 pub(crate) mod git;
 #[cfg(feature = "checkout")]
-mod jits;
+pub(crate) mod jits;
 #[cfg(feature = "checkout")]
 pub mod lanes;
 #[cfg(feature = "checkout")]
 mod launch;
+#[cfg(feature = "checkout")]
+mod put;
 pub mod prewarm;
 #[cfg(feature = "checkout")]
 pub(crate) mod serve;
@@ -59,6 +63,8 @@ use makepad_remote::Endpoint;
 
 #[cfg(feature = "checkout")]
 pub use conf::SyncConf;
+#[cfg(feature = "checkout")]
+pub use build::kept_dir;
 pub use store::{set_source_store, SourceStore};
 
 /// What a node gives sync: its name and the records sink.
@@ -84,6 +90,12 @@ pub fn ensure_rev(control: &makepad_remote::Client, node: &str, repo: &str, dir:
     cli::ensure_rev(control, node, repo, dir, branch, sha)
 }
 
+/// Leases: sends `node`'s store of `repo` the objects `ids` it lacks ([`crate::lease::NO_OBJECTS`]).
+#[cfg(feature = "checkout")]
+pub fn fill_objects(control: &makepad_remote::Client, node: &str, repo: &str, dir: &std::path::Path, ids: &[String]) -> Result<(), String> {
+    cli::fill_objects(control, node, repo, dir, ids)
+}
+
 /// Whether the master's auto-sync follows `node` (its `nodes` list, all when it has none).
 #[cfg(feature = "checkout")]
 pub fn autosync_covers(home: &std::path::Path, node: &str) -> bool {
@@ -92,14 +104,36 @@ pub fn autosync_covers(home: &std::path::Path, node: &str) -> bool {
     c.enabled && c.nodes.as_ref().is_none_or(|n| n.iter().any(|x| x == node))
 }
 
-/// Moves `node`'s tree to the tips of work and commercial main, with no build and no restart (a
-/// node the auto-sync does not follow: the self-update brings its code itself). Returns the exit
-/// code and the node's lines.
+/// The repositories the deployments follow from the checkout at `repo`, each with its branch,
+/// makepad first: makepad's `work`, then the nested ones the buckets prove
+/// ([`crate::nested::branches`]: the paired one's `main`, each other at the branch its checkout is
+/// on).
 #[cfg(feature = "checkout")]
-pub fn push_tree(control: &makepad_remote::Client, repo: &std::path::Path, node: &str) -> (i32, Vec<String>) {
+pub fn followed(repo: &std::path::Path) -> Vec<(String, String)> {
+    std::iter::once(("makepad".to_string(), "work".to_string())).chain(crate::nested::branches(repo)).collect()
+}
+
+/// Moves `node`'s tree to the tips of the followed repositories ([`followed`]), with no restart (a
+/// node the auto-sync does not follow: the self-update brings its code itself), or to `at` (a
+/// timed ask's pin, or the deployment it has, [`crate::lease::Pin::key`]). Returns the exit code
+/// and the node's lines. `build`: the node's own prebuild runs too (its sync.conf says what), in
+/// its deployment-build room, which a timed run or ask there makes wait (`waits:`): the services
+/// it keeps follow the tip only through it ([`kept_dir`]).
+#[cfg(feature = "checkout")]
+pub fn push_tree(control: &makepad_remote::Client, repo: &std::path::Path, node: &str, at: Option<&str>, build: bool) -> (i32, Vec<String>) {
     let mut lines = Vec::new();
-    let code = cli::push_and_apply(control, repo, "work", Some("main"), &[node.to_string()], "off", "none", false, "", &mut |n, l| lines.push(format!("{n} {l}")));
+    let build = if build { "on" } else { "off" };
+    let code = cli::push_and_apply(control, repo, &followed(repo), at, &[node.to_string()], build, "none", false, "", None, &mut |n, l| lines.push(format!("{n} {l}")));
     (code, lines)
+}
+
+/// Whether deployment `deploy` holds `at` (both pins' keys, [`crate::lease::Pin::key`]; each
+/// nested repository's checkout sits in `repo`'s apps/<name>): a move there would be none, or one
+/// back.
+pub fn deploy_has(repo: &std::path::Path, deploy: &str, at: &str) -> bool {
+    let (Some(d), Some(a)) = (crate::lease::Pin::parse(deploy), crate::lease::Pin::parse(at)) else { return false };
+    crate::gitread::is_ancestor(repo, &a.makepad, &d.makepad)
+        && a.nested.iter().all(|(name, sha)| d.nested.get(name).is_some_and(|has| crate::gitread::is_ancestor(&repo.join(crate::nested::dir(name)), sha, has)))
 }
 
 /// The node's bare store of `repo` (`~/devhub/git/<repo>.git`): where lease worktrees come from.
@@ -111,6 +145,8 @@ pub fn store_dir(repo: &str) -> std::path::PathBuf {
 pub fn register_peer(_ep: &Endpoint, _ctx: &std::sync::Arc<NodeCtx>) {}
 
 pub fn register_control(ep: &Endpoint, _hub: &makepad_remote::hub::Hub) {
+    // how many git processes this hub started, and from where (a loop must start none)
+    ep.register("gitexecs", 1, makepad_remote::lines::service("gitexecs", std::sync::Arc::new(|_line, out| out.push(crate::git_exec::answer()))));
     #[cfg(feature = "checkout")]
     ep.register(
         "autosync",
@@ -128,6 +164,18 @@ pub fn register_control(ep: &Endpoint, _hub: &makepad_remote::hub::Hub) {
     );
     #[cfg(not(feature = "checkout"))]
     let _ = ep;
+}
+
+/// Why the auto-sync holds `node`'s deployment where it is: a user's WM node, for a tip the fast
+/// bucket has not proven (None: it follows the tips, or moves).
+pub fn deploy_held(node: &str) -> Option<String> {
+    #[cfg(feature = "checkout")]
+    return autosync::held(node);
+    #[cfg(not(feature = "checkout"))]
+    {
+        let _ = node;
+        None
+    }
 }
 
 /// A landing happened (`landed_ms`): the master's auto-sync starts a round now.
@@ -167,18 +215,20 @@ pub fn register_flow(ep: &Endpoint, machine: &str, board: std::sync::Arc<prewarm
     }
 }
 
-/// Starts the master's watcher when this hub has checkout support.
-pub fn start_autosync(sock: std::path::PathBuf) {
+/// Starts the master's watcher when this hub has checkout support; `say_waits` tells the
+/// scheduler which nodes' applies wait for a timed run (Some) and when one waits no more (None);
+/// `pin_of` asks it which node a timed ask pinned, and where.
+pub fn start_autosync(sock: std::path::PathBuf, say_waits: Box<dyn Fn(&str, Option<String>) + Send>, pin_of: std::sync::Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>) {
     #[cfg(feature = "checkout")]
-    autosync::start(sock);
+    autosync::start(sock, say_waits, pin_of);
     #[cfg(not(feature = "checkout"))]
-    let _ = sock;
+    let _ = (sock, say_waits, pin_of);
 }
 
 /// The log of a running launch of this node (None: not one of its launches).
 pub fn launch_log(pid: u32) -> Option<std::path::PathBuf> {
     #[cfg(feature = "checkout")]
-    return launch::ledger(pid).map(|(_, _, log)| log);
+    return launch::ledger(pid).map(|(_, _, log, _)| log);
     #[cfg(not(feature = "checkout"))]
     {
         let _ = pid;
