@@ -69,8 +69,23 @@ impl Builder {
         self.ops.push(Op::Plus(greedy));
     }
 
-    pub fn rep(&mut self, min: u32, max: Option<u32>, greedy: bool) {
-        let start = self.start_stack.last().unwrap();
+    pub fn rep(&mut self, min: u32, max: Option<u32>, greedy: bool, max_size: usize) -> bool {
+        let start = *self.start_stack.last().unwrap();
+        let copies = max.unwrap_or(min.max(1)) as usize;
+        // Each adjacent pair needs a Cat. Count the optional suffix's Ques nodes,
+        // the unbounded repeat's Star/Plus, or the single Empty for {0}.
+        let extra = match max {
+            Some(0) | None => 1,
+            Some(max) => (max - min) as usize,
+        };
+        let expanded = (self.ops.len() - start)
+            .checked_mul(copies)
+            .and_then(|len| len.checked_add(copies.saturating_sub(1)))
+            .and_then(|len| len.checked_add(extra))
+            .and_then(|len| start.checked_add(len));
+        if !matches!(expanded, Some(len) if len <= max_size) {
+            return false;
+        }
         self.tmp_ops.extend(self.ops.drain(start..));
         match max {
             Some(max) => {
@@ -121,6 +136,7 @@ impl Builder {
             }
         }
         self.tmp_ops.clear();
+        true
     }
 
     pub fn assert(&mut self, pred: Pred) {

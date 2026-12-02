@@ -27,15 +27,18 @@ fn wm(a: i32, b: i32) -> i32 {
     a.wrapping_mul(b)
 }
 
+/// A block with only its DC coefficient: eight rows of one value, `stride` apart. As in the other
+/// IDCTs, a row past the end of `out_vector` (a block that a corrupt picture's MCU layout puts
+/// beyond its plane) is dropped.
 #[inline]
-pub fn idct_int_1x1(in_vector: &mut [i32; 64], mut out_vector: &mut [i16], stride: usize) {
+pub fn idct_int_1x1(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
     let coeff = ((wa(wa(in_vector[0], 4), 1024) >> 3).clamp(0, 255)) as i16;
 
-    out_vector[..8].fill(coeff);
-    for _ in 0..7 {
-        out_vector = &mut out_vector[stride..];
-        out_vector[..8].fill(coeff);
-
+    for row in 0..8 {
+        let start = row * stride;
+        if let Some(out) = out_vector.get_mut(start..start + 8) {
+            out.fill(coeff);
+        }
     }
 }
 

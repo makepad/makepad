@@ -10,13 +10,27 @@ use {
     std::collections::HashMap,
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Options {
     pub dot_star: bool,
     pub ignore_caps: bool,
     pub byte_based: bool,
     pub reversed: bool,
     pub ascii_word_boundary: bool,
+    pub max_size: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            dot_star: false,
+            ignore_caps: false,
+            byte_based: false,
+            reversed: false,
+            ascii_word_boundary: false,
+            max_size: crate::DEFAULT_MAX_SIZE,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -36,7 +50,7 @@ impl Allocs {
     }
 }
 
-pub fn compile(ops: &Vec<Op>, options: Options, cache: &mut Allocs) -> Prog {
+pub fn compile(ops: &Vec<Op>, options: Options, cache: &mut Allocs) -> Option<Prog> {
     let mut compiler = Compiler::new(options, cache);
     for op in ops {
         match *op {
@@ -51,8 +65,13 @@ pub fn compile(ops: &Vec<Op>, options: Options, cache: &mut Allocs) -> Prog {
             Op::Char(c) => compiler.char(c),
             Op::CharClass(ref class) => compiler.char_class(class),
         }
+        // Finishing the program emits one more instruction, Match.
+        if compiler.emitter.insts.len() >= options.max_size {
+            compiler.frag_stack.clear();
+            return None;
+        }
     }
-    compiler.compile()
+    Some(compiler.compile())
 }
 
 #[derive(Debug)]

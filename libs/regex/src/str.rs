@@ -1,27 +1,18 @@
-use {
-    super::{input, input::Input},
-    std::ops::Range,
-};
+use super::{input, input::Input};
 
 impl<'a> Input<'a> for &'a str {
     type Cursor = Cursor<'a>;
 
-    fn slice(&self, range: Range<usize>) -> &'a str {
-        &self[range]
+    fn cursor_at(&self, index: usize) -> Self::Cursor {
+        Cursor { str: self, index }
     }
 
     fn cursor_start(&self) -> Self::Cursor {
-        Cursor {
-            str: &self,
-            index: 0,
-        }
+        self.cursor_at(0)
     }
 
     fn cursor_end(&self) -> Self::Cursor {
-        Cursor {
-            str: self,
-            index: self.len(),
-        }
+        self.cursor_at(self.len())
     }
 }
 

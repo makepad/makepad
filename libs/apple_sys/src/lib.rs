@@ -87,6 +87,23 @@ extern "C" {
 }
 
 #[cfg(target_os = "ios")]
+#[link(name = "ARKit", kind = "framework")]
+extern "C" {}
+
+// ARKit returns homogeneous aggregates of SIMD columns in vector registers on arm64.
+#[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+#[repr(C)]
+pub struct simd_float4x4 {
+    pub columns: [core::arch::aarch64::float32x4_t; 4],
+}
+
+#[cfg(all(target_os = "ios", target_arch = "aarch64"))]
+#[repr(C)]
+pub struct simd_float3x3 {
+    pub columns: [core::arch::aarch64::float32x4_t; 3],
+}
+
+#[cfg(target_os = "ios")]
 #[link(name = "UIKit", kind = "framework")]
 extern "C" {
     pub static UIKeyboardFrameBeginUserInfoKey: ObjcId;
@@ -130,6 +147,7 @@ extern "C" {
 extern "C" {
     pub fn dispatch_queue_create(label: *const u8, attr: ObjcId) -> ObjcId;
     pub fn dispatch_get_global_queue(ident: u64, flags: u64) -> ObjcId;
+    pub fn dispatch_async_f(queue: ObjcId, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
     pub fn dispatch_release(object: ObjcId);
     pub fn _NSGetExecutablePath(buf: *mut u8, buf_size: &mut u32);
 
@@ -197,12 +215,23 @@ extern "C" {
 pub const kCGEventLeftMouseDown: u32 = 1;
 pub const kCGEventLeftMouseUp: u32 = 2;
 pub const kCGMouseEventClickState: u32 = 1;
+/// The process that made or posted an event (0: the hardware, the window server's HID stream).
+pub const kCGEventSourceUnixProcessID: u32 = 41;
+/// What the poster's event source carries as its own (`CGEventSourceSetUserData`).
+pub const kCGEventSourceUserData: u32 = 42;
+/// The event source's state: 1 the HID system's, 0 the session's combined, else a private one.
+pub const kCGEventSourceStateID: u32 = 45;
 //pub const kCGEventSourceStateHIDSystemState: u32 = 1;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    #[cfg(target_os = "macos")]
+    pub fn CGPreflightScreenCaptureAccess() -> bool;
+    #[cfg(target_os = "macos")]
+    pub fn CGRequestScreenCaptureAccess() -> bool;
     pub fn CGEventSourceCreate(state_id: u32) -> ObjcId;
     pub fn CGEventSetIntegerValueField(event: ObjcId, field: u32, value: u64);
+    pub fn CGEventGetIntegerValueField(event: ObjcId, field: u32) -> i64;
     pub fn CGEventCreateMouseEvent(
         source: ObjcId,
         mouse_type: u32,
@@ -228,6 +257,14 @@ extern "C" {
     ) -> ObjcId;
     pub fn CGMainDisplayID() -> u32;
     pub fn CGDisplayPixelsHigh(display: u32) -> u64;
+    #[cfg(target_os = "macos")]
+    pub fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+    #[cfg(target_os = "macos")]
+    pub fn CGDisplayModeGetWidth(mode: *mut c_void) -> usize;
+    #[cfg(target_os = "macos")]
+    pub fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+    #[cfg(target_os = "macos")]
+    pub fn CGDisplayModeRelease(mode: *mut c_void);
     /// Pointer lock (FPS mouse capture): 0 freezes the hardware cursor
     /// while NSEvent deltaX/deltaY keep flowing; nonzero restores normal
     /// cursor-follows-mouse behaviour. boolean_t is a 32-BIT int — declared
@@ -251,6 +288,14 @@ extern "C" {
     pub fn MTLCreateSystemDefaultDevice() -> ObjcId;
     #[cfg(target_os = "macos")]
     pub fn MTLCopyAllDevices() -> ObjcId; //TODO: Array
+    /// The devices (+1) and, through `observer` (+0), the token `MTLRemoveDeviceObserver` takes;
+    /// `handler` is a block `(device, notification name)` the system copies.
+    #[cfg(target_os = "macos")]
+    pub fn MTLCopyAllDevicesWithObserver(observer: *mut ObjcId, handler: *const c_void) -> ObjcId;
+    #[cfg(target_os = "macos")]
+    pub fn MTLRemoveDeviceObserver(observer: ObjcId);
+    #[cfg(target_os = "macos")]
+    pub static MTLDeviceWasRemovedNotification: ObjcId;
 }
 
 #[link(name = "AVFoundation", kind = "framework")]
@@ -336,6 +381,7 @@ pub const kCMVideoCodecType_JPEG: u32 = four_char_as_u32("jpeg");
 pub const kCMVideoCodecType_JPEG_OpenDML: u32 = four_char_as_u32("dmb1");
 pub const kCMPixelFormat_8IndexedGray_WhiteIsZero: u32 = 0x00000028;
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = four_char_as_u32("420v");
+pub const kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange: u32 = four_char_as_u32("444v");
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: u32 = four_char_as_u32("420f");
 pub const kCVPixelFormatType_420YpCbCr8Planar: u32 = four_char_as_u32("y420");
 pub const kCVPixelFormatType_32BGRA: u32 = four_char_as_u32("BGRA");
@@ -491,6 +537,17 @@ extern "C" {
     ) -> OSStatus;
 
     pub fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVImageBufferRef;
+    pub fn CMSampleBufferGetNumSamples(sbuf: CMSampleBufferRef) -> isize;
+    pub fn CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sbuf: CMSampleBufferRef,
+        size_needed: *mut usize,
+        list: *mut AudioBufferList,
+        size: usize,
+        structure_allocator: CFAllocatorRef,
+        block_allocator: CFAllocatorRef,
+        flags: u32,
+        block: *mut CMBlockBufferRef,
+    ) -> OSStatus;
     /// The codec's own sample-description extensions — for HEVC this is where
     /// the ready-made `hvcC` atom lives, which an mp4 needs verbatim.
     pub fn CMFormatDescriptionGetExtension(
@@ -543,6 +600,10 @@ extern "C" {
 
     pub fn CMTimeMakeWithSeconds(seconds: f64, preferredTimescale: i32) -> CMTime;
     pub fn CMTimeGetSeconds(time: CMTime) -> f64;
+    pub static kCMTimeZero: CMTime;
+    pub fn CMTimeRangeGetIntersection(range: CMTimeRange, other: CMTimeRange) -> CMTimeRange;
+    pub fn CMTimeAdd(lhs: CMTime, rhs: CMTime) -> CMTime;
+    pub fn CMTimeCompare(lhs: CMTime, rhs: CMTime) -> i32;
 
     // Video file codec seam (AVAssetReader/Writer backends).
     pub fn CMAudioFormatDescriptionCreate(
@@ -648,6 +709,7 @@ extern "C" {
     ) -> *mut c_void;
     pub fn CVPixelBufferRelease(pixelBuffer: CVPixelBufferRef);
     pub fn CVPixelBufferRetain(pixelBuffer: CVPixelBufferRef) -> CVPixelBufferRef;
+    pub fn CVPixelBufferGetIOSurface(pixelBuffer: CVPixelBufferRef) -> IOSurfaceRef;
     pub fn CVPixelBufferCreateWithPlanarBytes(
         allocator: *const c_void,
         width: usize,
@@ -748,6 +810,12 @@ extern "C" {
     pub static kVTCompressionPropertyKey_MaximizePowerEfficiency: CFStringRef;
     /// A CFArray of byte count, seconds pairs: hard limits on the stream's rate over those windows.
     pub static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
+    /// macOS 12+: a CFNumber: the highest frame QP; the encoder drops pictures rather than exceed it.
+    pub static kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef;
+    /// A CFBoolean indicating support for per-frame base QP requests.
+    pub static kVTCompressionPropertyKey_SupportsBaseFrameQP: CFStringRef;
+    /// A CFNumber requesting the base QP for this picture.
+    pub static kVTEncodeFrameOptionKey_BaseFrameQP: CFStringRef;
     /// The dictionary of codec atoms hung off a format description, keyed by
     /// atom name (`hvcC` for HEVC).
     pub static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
@@ -1204,6 +1272,7 @@ pub struct MTLClearColor {
 #[allow(non_camel_case_types)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum MTLPixelFormat {
+    Invalid = 0,
     R8Unorm = 10,
     R16Float = 25,
     RG8Unorm = 30,
@@ -1301,6 +1370,7 @@ pub enum MTLTextureType {
     Cube = 5,
     CubeArray = 6,
     D3 = 7,
+    D2MultisampleArray = 8,
 }
 
 #[repr(u64)]
@@ -1971,6 +2041,7 @@ extern "C" {
     pub static SCContentFilter: ObjcId;
     pub static SCStreamConfiguration: ObjcId;
     pub static SCStream: ObjcId;
+    pub static SCStreamFrameInfoStatus: ObjcId;
 }
 
 #[link(name = "GameController", kind = "framework")]

@@ -331,7 +331,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         // Size of our output image(width*height)
         let is_hv = usize::from(self.is_interleaved);
-        let upsampler_scratch_size = is_hv * self.components[0].width_stride;
+        // hv upsampling takes twice the row it upsamples, and that row can be any component's:
+        // the first component need not be the largest-sampled one.
+        let upsampler_scratch_size = is_hv * 2 * self.components.iter().map(|c| c.width_stride).max().unwrap_or(0);
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 

@@ -34,7 +34,6 @@ pub(crate) fn run_first_pass(text: &str, options: Options) -> (Tree<Item>, Alloc
         allocs: Allocations::new(),
         options,
         lookup_table,
-        next_paragraph_task: None,
         brace_context_next: 0,
         brace_context_stack: Vec::new(),
     };
@@ -61,9 +60,6 @@ struct FirstPass<'a, 'b> {
     allocs: Allocations<'a>,
     options: Options,
     lookup_table: &'b LookupTable,
-    /// This is `Some(item)` when the next paragraph
-    /// starts with a task list marker.
-    next_paragraph_task: Option<Item>,
     /// Math environment brace nesting.
     brace_context_stack: Vec<u8>,
     brace_context_next: usize,
@@ -142,12 +138,15 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                 }
             }
             let container_start = start_ix + line_start.bytes_scanned();
+            // Where this container's own indentation begins, in bytes: `outer_indent` counts
+            // columns, which a tab spreads over one byte.
+            let item_start = start_ix + save.bytes_scanned();
             if let Some((ch, index, indent)) = line_start.scan_list_marker_with_indent(outer_indent)
             {
                 let after_marker_index = start_ix + line_start.bytes_scanned();
-                self.continue_list(container_start - outer_indent, ch, index);
+                self.continue_list(item_start, ch, index);
                 self.tree.append(Item {
-                    start: container_start - outer_indent,
+                    start: item_start,
                     end: after_marker_index, // will get updated later if item not empty
                     body: ItemBody::ListItem(indent),
                 });
@@ -169,7 +168,12 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                             self.begin_list_item = Some(task_list_marker.end + n);
                             return task_list_marker.end + n;
                         } else {
-                            self.next_paragraph_task = Some(task_list_marker);
+                            // GFM: the item's first block is a paragraph that begins with the
+                            // box. Nothing after the box opens a container or another kind of
+                            // block on this line.
+                            line_start.scan_all_space();
+                            let ix = start_ix + line_start.bytes_scanned();
+                            return self.parse_paragraph(ix, Some(task_list_marker));
                         }
                     }
                 }
@@ -224,7 +228,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                 }
                 let after_marker_index = start_ix + line_start.bytes_scanned();
                 self.tree.append(Item {
-                    start: container_start - outer_indent,
+                    start: item_start,
                     end: after_marker_index, // will get updated later if item not empty
                     body: ItemBody::DefinitionListDefinition(indent),
                 });
@@ -412,11 +416,16 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                     &mut lazy_line_start,
                     self.options.has_gfm_footnotes(),
                 ) == self.tree.spine_len();
-                if !lazy_line_start.scan_space(4)
-                    && self.scan_paragraph_interrupt(
-                        &bytes[ix + lazy_line_start.bytes_scanned()..],
-                        current_container,
-                    )
+                // A line of only spaces and tabs is blank however far it is indented: it ends
+                // the definitions' paragraph, as a blank line ends any (a tab-only line was
+                // taken for an indented continuation and opened an empty paragraph).
+                let blank = scan_blank_line(&bytes[ix + lazy_line_start.bytes_scanned()..]).is_some();
+                if blank
+                    || !lazy_line_start.scan_space(4)
+                        && self.scan_paragraph_interrupt(
+                            &bytes[ix + lazy_line_start.bytes_scanned()..],
+                            current_container,
+                        )
                 {
                     self.finish_list(start_ix);
                     return ix;
@@ -433,7 +442,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
 
         let ix = start_ix + line_start.bytes_scanned();
 
-        self.parse_paragraph(ix)
+        self.parse_paragraph(ix, None)
     }
 
     /// Returns the offset of the first line after the table.
@@ -582,7 +591,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
     }
 
     /// Returns offset of line start after paragraph.
-    fn parse_paragraph(&mut self, start_ix: usize) -> usize {
+    fn parse_paragraph(&mut self, start_ix: usize, task: Option<Item>) -> usize {
         let body = if let Some(ItemBody::DefinitionList(_)) =
             self.tree.peek_up().map(|idx| self.tree[idx].item.body)
         {
@@ -610,9 +619,8 @@ impl<'a, 'b> FirstPass<'a, 'b> {
         });
         self.tree.push();
 
-        if let Some(item) = self.next_paragraph_task {
+        if let Some(item) = task {
             self.tree.append(item);
-            self.next_paragraph_task = None;
         }
 
         let bytes = self.text.as_bytes();
@@ -973,7 +981,11 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                             .as_bytes()
                             .last()
                             .copied()
-                            .map_or(true, is_ascii_whitespace);
+                            .map_or(true, is_ascii_whitespace)
+                        && !string_suffix[1..]
+                            .as_bytes()
+                            .first()
+                            .map_or(false, u8::is_ascii_digit);
 
                     // 0xFFFF_FFFF... represents the root brace context. Using None would require
                     // storing Option<u8>, which is bigger than u8.
@@ -2876,5 +2888,190 @@ mod simd {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod task_box_tests {
+    use crate::{Event, Options, Parser, Tag, TagEnd};
+    use std::ops::Range;
+
+    fn events(text: &str) -> Vec<(Event<'_>, Range<usize>)> {
+        Parser::new_ext(text, Options::ENABLE_TASKLISTS)
+            .into_offset_iter()
+            .collect()
+    }
+
+    /// The in-repo parser differs from upstream here on purpose: after a task box the rest of
+    /// its line is the item's paragraph (GFM), and no upstream spec suite covers it.
+    #[test]
+    fn a_task_box_takes_the_rest_of_its_line() {
+        // (line, box checked, text events that follow the box)
+        let lines: &[(&str, bool, &str)] = &[
+            ("- [ ] -\n", false, "-"),
+            ("- [ ] - a\n", false, "- a"),
+            ("- [x] > a\n", true, "> a"),
+            ("- [ ] # h\n", false, "# h"),
+            ("- [ ] ---\n", false, "---"),
+            ("- [ ] <div>\n", false, ""),
+            ("- [ ]     code\n", false, "code"),
+            ("- [ ] [a]: /u\n", false, "[a]: /u"),
+            ("1. [ ] -\n", false, "-"),
+        ];
+        for &(line, checked, rest) in lines {
+            let ev = events(line);
+            let kinds = format!("{:?}", ev);
+            let markers: Vec<_> = ev
+                .iter()
+                .filter(|(e, _)| matches!(e, Event::TaskListMarker(_)))
+                .collect();
+            assert_eq!(markers.len(), 1, "{line:?}: one marker: {kinds}");
+            assert_eq!(markers[0].0, Event::TaskListMarker(checked), "{line:?}: {kinds}");
+            let ix = line.find('[').unwrap();
+            assert_eq!(markers[0].1, ix..ix + 3, "{line:?}: marker range: {kinds}");
+            let count = |f: &dyn Fn(&Event) -> bool| ev.iter().filter(|(e, _)| f(e)).count();
+            assert_eq!(count(&|e| matches!(e, Event::Start(Tag::List(_)))), 1, "{line:?}: lists: {kinds}");
+            assert_eq!(count(&|e| matches!(e, Event::Start(Tag::Item))), 1, "{line:?}: items: {kinds}");
+            let other = count(&|e| {
+                matches!(
+                    e,
+                    Event::Start(
+                        Tag::BlockQuote(_)
+                            | Tag::Heading { .. }
+                            | Tag::CodeBlock(_)
+                            | Tag::HtmlBlock
+                    ) | Event::Rule
+                )
+            });
+            assert_eq!(other, 0, "{line:?}: no other block: {kinds}");
+            let text: String = ev
+                .iter()
+                .filter_map(|(e, _)| match e {
+                    Event::Text(t) => Some(t.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !rest.is_empty() {
+                assert_eq!(text.trim_end(), rest, "{line:?}: text: {kinds}");
+            }
+        }
+
+        let ev = events("- [ ] -\n");
+        assert_eq!(
+            ev,
+            vec![
+                (Event::Start(Tag::List(None)), 0..8),
+                (Event::Start(Tag::Item), 0..8),
+                (Event::TaskListMarker(false), 2..5),
+                (Event::Text("-".into()), 6..7),
+                (Event::End(TagEnd::Item), 0..8),
+                (Event::End(TagEnd::List(false)), 0..8),
+            ]
+        );
+
+        // The box never travels to a later paragraph.
+        let ev = events("- [ ] # h\n\npara\n");
+        let markers: Vec<_> = ev
+            .iter()
+            .filter(|(e, _)| matches!(e, Event::TaskListMarker(_)))
+            .collect();
+        assert_eq!(markers.len(), 1, "one marker: {ev:?}");
+        assert!(markers[0].1.end <= 9, "the marker is on the first line: {ev:?}");
+
+        // Unchanged readings.
+        // The scanner needs a space after `]`, so only the second is a box.
+        for (line, markers) in [("- [ ]\n", 0), ("- [ ] \n", 1)] {
+            let ev = events(line);
+            assert_eq!(
+                ev.iter().filter(|(e, _)| matches!(e, Event::TaskListMarker(false))).count(),
+                markers,
+                "{line:?}: empty task item: {ev:?}"
+            );
+        }
+        let ev = events("- [ ] a\n  - b\n");
+        assert_eq!(
+            ev.iter().filter(|(e, _)| matches!(e, Event::Start(Tag::List(_)))).count(),
+            2,
+            "a nested list on a later line still nests: {ev:?}"
+        );
+        let ev = events("- [ ]a\n");
+        assert!(
+            !ev.iter().any(|(e, _)| matches!(e, Event::TaskListMarker(_))),
+            "no space after the box, no marker: {ev:?}"
+        );
+
+        // Order: every event starts at or after the enclosing Start's start.
+        for text in [
+            "- [ ] -\n",
+            "- [ ] - a\n",
+            "- [x] > a\n",
+            "- [ ] # h\n\npara\n",
+            "- [ ] ---\n",
+            "- [ ] <div>\n",
+            "- [ ]     code\n",
+            "- [ ] [a]: /u\n",
+            "1. [ ] -\n",
+            "- [ ] a\n  - b\n",
+        ] {
+            let mut stack: Vec<usize> = Vec::new();
+            for (e, r) in events(text) {
+                if let Some(&s) = stack.last() {
+                    assert!(r.start >= s, "{text:?}: {e:?} {r:?} starts before its parent at {s}");
+                }
+                match e {
+                    Event::Start(_) => stack.push(r.start),
+                    Event::End(_) => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod item_start_tests {
+    use crate::{Event, Options, Parser, Tag};
+
+    /// An item's range starts on the line its marker is on, at or before the marker, with only
+    /// spaces or tabs between. A tab the outer item's columns cover belongs to the outer item.
+    #[test]
+    fn an_item_starts_on_its_own_line() {
+        // (document, the nested marker's offset)
+        let cases: &[(&str, usize)] = &[
+            ("- a\n\t- b\n", 5),
+            ("- a\n  - b\n", 6),
+            ("- a\n    - b\n", 8),
+            ("1. a\n\t1. b\n", 6),
+            ("- a\n \t- b\n", 6),
+        ];
+        for &(text, marker) in cases {
+            let items: Vec<usize> = Parser::new_ext(text, Options::all())
+                .into_offset_iter()
+                .filter(|(e, _)| matches!(e, Event::Start(Tag::Item)))
+                .map(|(_, range)| range.start)
+                .collect();
+            assert_eq!(items.len(), 2, "{text:?}: two items");
+            let start = items[1];
+            let line = text[..marker].rfind('\n').map_or(0, |i| i + 1);
+            assert!(start >= line && start <= marker, "{text:?}: item starts at {start}, on the marker's line {line}..{marker}");
+            assert!(
+                text[start..marker].bytes().all(|b| matches!(b, b' ' | b'\t')),
+                "{text:?}: only spaces and tabs from {start} to the marker"
+            );
+        }
+        let start = |text: &str| {
+            Parser::new_ext(text, Options::all())
+                .into_offset_iter()
+                .filter(|(e, _)| matches!(e, Event::Start(Tag::Item)))
+                .nth(1)
+                .unwrap()
+                .1
+                .start
+        };
+        assert_eq!(start("- a\n\t- b\n"), 5, "a tab-nested item starts after the tab its outer item takes");
+        assert_eq!(start("- a\n  - b\n"), 6, "two spaces: the item's own indentation is the outer item's");
+        assert_eq!(start("- a\n    - b\n"), 6, "four spaces");
     }
 }

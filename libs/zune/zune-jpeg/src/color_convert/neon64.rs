@@ -125,6 +125,7 @@ unsafe fn ycbcr_to_rgb_baseline_no_clamp(
 pub fn ycbcr_to_rgb_neon(
     y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
 ) {
+    let out: &mut [u8; 48] = (&mut out[..48]).try_into().unwrap();
     // call this in another function to tell RUST to vectorize this
     // storing
     unsafe {
@@ -138,6 +139,7 @@ pub fn ycbcr_to_rgb_neon(
 pub fn ycbcr_to_rgba_neon(
     y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
 ) {
+    let out: &mut [u8; 64] = (&mut out[..64]).try_into().unwrap();
     unsafe {
         let (r, g, b) = ycbcr_to_rgb_baseline_no_clamp(y, cb, cr);
         vst4q_u8(out.as_mut_ptr(), uint8x16x4_t(r, g, b, vdupq_n_u8(255)));

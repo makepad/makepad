@@ -7,6 +7,8 @@ use super::{
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
     pub want_first_match: bool,
+    /// Stop consuming at this absolute index. Assertions still see the whole input.
+    pub end: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -17,10 +19,17 @@ pub struct Allocs {
 }
 
 impl Allocs {
+    pub(crate) fn program_cache_bytes(&self) -> usize {
+        let bytes = |threads: &Threads| {
+            threads.inst.heap_bytes() + threads.slots.row_of.capacity() * size_of::<u32>()
+        };
+        bytes(&self.current_threads) + bytes(&self.next_threads)
+    }
+
     pub fn new(prog: &Prog) -> Self {
         Self {
-            current_threads: Threads::new(prog.insts.len(), prog.slot_count),
-            next_threads: Threads::new(prog.insts.len(), prog.slot_count),
+            current_threads: Threads::new(prog.insts.len()),
+            next_threads: Threads::new(prog.insts.len()),
             add_thread_stack: Vec::new(),
         }
     }
@@ -37,6 +46,7 @@ pub fn run<C: Cursor>(
         prog,
         cursor,
         want_first_match: options.want_first_match,
+        end: options.end,
         curr_threads: &mut allocs.current_threads,
         next_threads: &mut allocs.next_threads,
         add_thread_stack: &mut allocs.add_thread_stack,
@@ -49,6 +59,7 @@ struct Nfa<'a, C: Cursor> {
     prog: &'a Prog,
     cursor: C,
     want_first_match: bool,
+    end: Option<usize>,
     curr_threads: &'a mut Threads,
     next_threads: &'a mut Threads,
     add_thread_stack: &'a mut Vec<AddThreadFrame>,
@@ -58,6 +69,11 @@ impl<'a, C: Cursor> Nfa<'a, C> {
     fn run(&mut self, slots: &mut [Option<usize>]) -> bool {
         use {super::prog::Inst, std::mem};
 
+        let width = self.prog.slot_count.min(slots.len());
+        self.curr_threads.inst.clear();
+        self.curr_threads.slots.start(width);
+        self.next_threads.inst.clear();
+        self.next_threads.slots.start(width);
         let mut matched = false;
         loop {
             if !matched {
@@ -70,10 +86,15 @@ impl<'a, C: Cursor> Nfa<'a, C> {
             }
             mem::swap(&mut self.curr_threads, &mut self.next_threads);
             self.next_threads.inst.clear();
+            self.next_threads.slots.clear();
             if self.curr_threads.inst.is_empty() {
                 break;
             }
-            let c = self.cursor.current_char();
+            let c = if self.end.is_some_and(|end| self.cursor.index() >= end) {
+                None
+            } else {
+                self.cursor.current_char()
+            };
             if c.is_some() {
                 self.cursor.move_next_char();
             }
@@ -85,9 +106,7 @@ impl<'a, C: Cursor> Nfa<'a, C> {
             for &inst in self.curr_threads.inst.as_slice() {
                 match &self.prog.insts[inst] {
                     Inst::Match => {
-                        let len = slots.len().min(self.curr_threads.slots.get(inst).len());
-                        (&mut slots[..len])
-                            .copy_from_slice(&self.curr_threads.slots.get(inst)[..len]);
+                        slots[..width].copy_from_slice(self.curr_threads.slots.get(inst));
                         if self.want_first_match {
                             return true;
                         }
@@ -131,12 +150,14 @@ struct Threads {
 }
 
 impl Threads {
-    fn new(inst_count: usize, slot_count: usize) -> Self {
+    fn new(inst_count: usize) -> Self {
         Self {
             inst: SparseSet::new(inst_count),
             slots: Slots {
-                slots: (0..inst_count * slot_count).map(|_| None).collect(),
-                slot_count,
+                rows: Vec::new(),
+                row_of: vec![0; inst_count],
+                count: 0,
+                width: 0,
             },
         }
     }
@@ -144,17 +165,38 @@ impl Threads {
 
 #[derive(Clone, Debug)]
 struct Slots {
-    slots: Vec<Option<usize>>,
-    slot_count: usize,
+    rows: Vec<Option<usize>>,
+    // Only instructions given a row in this step have a current index.
+    row_of: Vec<u32>,
+    count: u32,
+    width: usize,
 }
 
 impl Slots {
+    fn start(&mut self, width: usize) {
+        self.clear();
+        self.width = width;
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.count = 0;
+    }
+
+    fn add(&mut self, inst: InstPtr, from: &[Option<usize>]) {
+        self.row_of[inst] = self.count;
+        self.count += 1;
+        self.rows.extend_from_slice(&from[..self.width]);
+    }
+
     fn get(&self, inst: InstPtr) -> &[Option<usize>] {
-        &self.slots[inst * self.slot_count..][..self.slot_count]
+        let start = self.row_of[inst] as usize * self.width;
+        &self.rows[start..start + self.width]
     }
 
     fn get_mut(&mut self, inst: InstPtr) -> &mut [Option<usize>] {
-        &mut self.slots[inst * self.slot_count..][..self.slot_count]
+        let start = self.row_of[inst] as usize * self.width;
+        &mut self.rows[start..start + self.width]
     }
 }
 
@@ -197,9 +239,7 @@ impl<'a, C: Cursor> AddThreadView<'a, C> {
                         }
                         match &self.prog.insts[inst] {
                             Inst::Match | Inst::ByteRange(_) | Inst::Char(_) | Inst::Class(_) => {
-                                let len = threads.slots.get(inst).len().min(slots.len());
-                                (&mut threads.slots.get_mut(inst)[..len])
-                                    .copy_from_slice(&slots[..len]);
+                                threads.slots.add(inst, slots);
                                 break;
                             }
                             Inst::Nop(inst_ref) => {
@@ -242,5 +282,67 @@ impl<'a, C: Cursor> AddThreadView<'a, C> {
                 AddThreadFrame::UnsaveSlots(slot_index, old_pos) => slots[slot_index] = old_pos,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run, Allocs, Options};
+    use crate::{compile, parse, Input};
+
+    #[test]
+    fn a_first_match_leaves_nothing_for_the_next_run() {
+        let ast = parse::parse("ab|a", parse::Options::default(), &mut parse::Allocs::new()).unwrap();
+        let prog = compile::compile(&ast, compile::Options::default(), &mut compile::Allocs::new())
+            .expect("a known-good pattern compiles");
+        let mut allocs = Allocs::new(&prog);
+        let mut matches = |subject: &str, want_first_match, slots: &mut [Option<usize>]| {
+            run(&prog, subject.cursor_start(), Options { want_first_match, ..Default::default() }, slots, &mut allocs)
+        };
+
+        assert!(matches("ab", true, &mut [None; 2]), "the first run matches");
+        let mut slots = [None; 2];
+        assert!(!matches("zzz", false, &mut slots), "the second run matched with {slots:?}");
+        let mut slots = [None; 2];
+        assert!(matches("a", false, &mut slots), "the third run matches");
+        assert_eq!(slots, [Some(0), Some(1)], "the third run's capture span");
+    }
+
+    #[test]
+    fn capture_rows_follow_live_threads() {
+        use crate::{ast::Op, Regex};
+
+        const GROUPS: usize = 4096;
+        let mut ast = vec![Op::Char('a')];
+        // Wrap the literal from the innermost capture out to the whole match.
+        ast.extend((0..=GROUPS).rev().map(Op::Cap));
+        let prog = compile::compile(&ast, compile::Options::default(), &mut compile::Allocs::new())
+            .expect("a known-good pattern compiles");
+        let mut cache = Allocs::new(&prog);
+        let full = prog.slot_count;
+        assert_eq!(full, 2 * (GROUPS + 1));
+
+        for (subject, width, start) in [("a", full, 0), ("ab", 0, 0), ("zza", 2, 2), ("ba!", full, 1)] {
+            let options = Options { want_first_match: width == 0, ..Default::default() };
+            let mut actual = vec![None; width];
+            let mut expected = vec![None; width];
+            let mut fresh = Allocs::new(&prog);
+            let matched = run(&prog, subject.cursor_start(), options, &mut actual, &mut cache);
+            let fresh_match = run(&prog, subject.cursor_start(), options, &mut expected, &mut fresh);
+            assert_eq!(matched, fresh_match, "match with {width} slots on {subject:?}");
+            assert!(matched, "expected a match on {subject:?}");
+            assert!(actual == expected, "cached captures differ on {subject:?}");
+            if width > 0 {
+                assert_eq!(actual[width - 2..], [Some(start), Some(start + 1)], "last capture on {subject:?}");
+            }
+
+            for threads in [&cache.current_threads, &cache.next_threads] {
+                let slots = &threads.slots;
+                assert_eq!(slots.rows.len(), slots.count as usize * width, "row width on {subject:?}");
+                let capacity = slots.rows.capacity();
+                assert!(capacity < 8 * full, "{capacity} capture entries for {} live rows", slots.count);
+            }
+        }
+        assert_eq!(Regex::from_test_ast(ast).earliest_match("a"), Some((0, 1)));
     }
 }

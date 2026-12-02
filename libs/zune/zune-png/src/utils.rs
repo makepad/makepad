@@ -356,7 +356,7 @@ pub fn convert_u16_to_u8_slice(slice: &mut [u16]) -> &mut [u8] {
     // the alignment of the target is smaller.
     unsafe {
         core::slice::from_raw_parts_mut(
-            slice.as_ptr() as *mut u8,
+            slice.as_mut_ptr() as *mut u8,
             slice.len().checked_mul(2).unwrap()
         )
     }

@@ -130,6 +130,7 @@ fn bsr32(v: u32) -> u32 {
 /// Load a little-endian u64 from a slice at the given offset (unaligned).
 #[inline(always)]
 fn load_word(buf: &[u8], pos: usize) -> u64 {
+    debug_assert!(pos.checked_add(8).is_some_and(|end| end <= buf.len()), "load_word out of bounds: pos {pos}, len {}", buf.len());
     unsafe {
         let mut v = 0u64;
         std::ptr::copy_nonoverlapping(buf.as_ptr().add(pos), &mut v as *mut u64 as *mut u8, 8);
@@ -140,6 +141,7 @@ fn load_word(buf: &[u8], pos: usize) -> u64 {
 /// Store a little-endian u64 into a mutable slice at the given offset (unaligned).
 #[inline(always)]
 fn store_word(buf: &mut [u8], pos: usize, v: u64) {
+    debug_assert!(pos.checked_add(8).is_some_and(|end| end <= buf.len()), "store_word out of bounds: pos {pos}, len {}", buf.len());
     unsafe {
         let bytes = v.to_le_bytes();
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().add(pos), 8);
@@ -1147,7 +1149,11 @@ fn deflate_decompress_with(
     bitsleft = bitsleft as u8 as u32;
     safety_check!(overread_count <= (bitsleft >> 3) as usize);
 
-    let actual_in_pos = in_pos - (bitsleft >> 3) as usize + overread_count;
+    // the whole bytes still in the bit buffer, less the overread ones (zeros past the input's end):
+    // the input bytes read ahead, which the next reader takes again. Subtracted as one (the safety
+    // check above keeps it whole): in_pos - buffered, then + overread, went below 0 on an input of
+    // under one buffer's bytes
+    let actual_in_pos = in_pos - ((bitsleft >> 3) as usize - overread_count);
     Ok((actual_in_pos, out_pos - start))
 }
 

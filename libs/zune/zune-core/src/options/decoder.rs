@@ -439,7 +439,8 @@ impl DecoderOptions {
     /// false if it's not present
     #[allow(unreachable_code)]
     pub fn use_sse2(&self) -> bool {
-        let opt = self.flags.zune_use_sse2 | self.flags.zune_use_unsafe;
+        // `set_use_unsafe(false)` turns every intrinsic off, as its doc says.
+        let opt = self.flags.zune_use_sse2 & self.flags.zune_use_unsafe;
         // options says no
         if !opt {
             return false;
@@ -472,7 +473,8 @@ impl DecoderOptions {
     /// it's not present
     #[allow(unreachable_code)]
     pub fn use_sse3(&self) -> bool {
-        let opt = self.flags.zune_use_sse3 | self.flags.zune_use_unsafe;
+        // `set_use_unsafe(false)` turns every intrinsic off, as its doc says.
+        let opt = self.flags.zune_use_sse3 & self.flags.zune_use_unsafe;
         // options says no
         if !opt {
             return false;
@@ -504,7 +506,8 @@ impl DecoderOptions {
     /// is not present
     #[allow(unreachable_code)]
     pub fn use_sse41(&self) -> bool {
-        let opt = self.flags.zune_use_sse41 | self.flags.zune_use_unsafe;
+        // `set_use_unsafe(false)` turns every intrinsic off, as its doc says.
+        let opt = self.flags.zune_use_sse41 & self.flags.zune_use_unsafe;
         // options says no
         if !opt {
             return false;
@@ -536,7 +539,8 @@ impl DecoderOptions {
     /// not present
     #[allow(unreachable_code)]
     pub fn use_avx(&self) -> bool {
-        let opt = self.flags.zune_use_avx | self.flags.zune_use_unsafe;
+        // `set_use_unsafe(false)` turns every intrinsic off, as its doc says.
+        let opt = self.flags.zune_use_avx & self.flags.zune_use_unsafe;
         // options says no
         if !opt {
             return false;
@@ -568,7 +572,8 @@ impl DecoderOptions {
     /// present
     #[allow(unreachable_code)]
     pub fn use_avx2(&self) -> bool {
-        let opt = self.flags.zune_use_avx2 | self.flags.zune_use_unsafe;
+        // `set_use_unsafe(false)` turns every intrinsic off, as its doc says.
+        let opt = self.flags.zune_use_avx2 & self.flags.zune_use_unsafe;
         // options says no
         if !opt {
             return false;
@@ -596,7 +601,8 @@ impl DecoderOptions {
 
     #[allow(unreachable_code)]
     pub fn use_neon(&self) -> bool {
-        let opt = self.flags.zune_use_neon | self.flags.zune_use_unsafe;
+        // `set_use_unsafe(false)` turns every intrinsic off, as its doc says.
+        let opt = self.flags.zune_use_neon & self.flags.zune_use_unsafe;
         // options says no
         if !opt {
             return false;
@@ -662,5 +668,24 @@ impl Default for DecoderOptions {
             flags: decoder_error_tolerance_mode(),
             endianness: ByteEndian::BE,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DecoderOptions;
+
+    #[test]
+    fn use_unsafe_false_turns_every_intrinsic_off() {
+        let off = DecoderOptions::default().set_use_unsafe(false);
+        for (isa, on) in [("sse2", off.use_sse2()), ("sse3", off.use_sse3()), ("sse4.1", off.use_sse41()), ("avx", off.use_avx()), ("avx2", off.use_avx2()), ("neon", off.use_neon())] {
+            assert!(!on, "set_use_unsafe(false) leaves {isa} on");
+        }
+        let default = DecoderOptions::default();
+        assert!(default.use_unsafe(), "the default uses the intrinsics");
+        #[cfg(target_arch = "aarch64")]
+        assert!(default.use_neon(), "the default keeps neon on aarch64");
+        #[cfg(target_arch = "x86_64")]
+        assert!(default.use_sse2(), "the default keeps sse2 on x86_64");
     }
 }

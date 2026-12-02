@@ -68,7 +68,7 @@ macro_rules! permute_store {
         _mm_storeu_si128(
             ($out)
                 .get_mut($index..$index + 8)
-                .unwrap()
+                .unwrap_or(&mut tmp)
                 .as_mut_ptr()
                 .cast(),
             _mm256_extractf128_si256::<1>(c),
@@ -133,6 +133,7 @@ pub unsafe fn idct_avx2(
         // Round by adding 0.5 * (1 << 3) and offset by adding (128 << 3) before scaling
         let coeff = ((in_vector[0] + 4 + 1024) >> 3).clamp(0, 255) as i16;
         let idct_value = _mm_set1_epi16(coeff);
+        let mut tmp = [0; 8];
 
         macro_rules! store {
             ($pos:tt,$value:tt) => {
@@ -140,7 +141,7 @@ pub unsafe fn idct_avx2(
                 _mm_storeu_si128(
                     out_vector
                         .get_mut($pos..$pos + 8)
-                        .unwrap()
+                        .unwrap_or(&mut tmp)
                         .as_mut_ptr()
                         .cast(),
                     $value,

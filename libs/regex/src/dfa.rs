@@ -44,6 +44,12 @@ pub struct Cache {
 }
 
 impl Cache {
+    pub(crate) fn program_cache_bytes(&self) -> usize {
+        self.start_state_cache.len() * size_of::<StatePtr>()
+            + self.curr_insts.heap_bytes()
+            + self.next_insts.heap_bytes()
+    }
+
     pub fn new(prog: &Prog) -> Self {
         Self {
             heap_usage: 0,

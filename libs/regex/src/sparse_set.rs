@@ -23,6 +23,10 @@ impl SparseSet {
         }
     }
 
+    pub(crate) fn heap_bytes(&self) -> usize {
+        (self.dense.capacity() + self.sparse.len()) * size_of::<usize>()
+    }
+
     /// Returns `true` if the `SparseSet` is empty.
     pub fn is_empty(&self) -> bool {
         self.dense.is_empty()

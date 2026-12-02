@@ -5,7 +5,7 @@ use {
         char::CharExt,
         char_class,
         char_class::CharClass,
-        error::{Error, Result},
+        error::{Error, ErrorKind, Result},
         prog::Pred,
         range::Range,
         unicode,
@@ -13,7 +13,7 @@ use {
     std::mem,
 };
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Allow '.' to match newline characters.
     pub dot_all: bool,
@@ -26,6 +26,20 @@ pub struct Options {
     /// Off, a word boundary next to a non-ASCII byte hands the whole rest
     /// of the input to the NFA.
     pub ascii_word_boundary: bool,
+    /// Maximum expanded AST nodes and maximum instructions per compiled program.
+    pub max_size: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            dot_all: false,
+            ignore_case: false,
+            multiline: false,
+            ascii_word_boundary: false,
+            max_size: crate::DEFAULT_MAX_SIZE,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -52,6 +66,7 @@ pub fn parse(pattern: &str, options: Options, allocs: &mut Allocs) -> Result<Vec
         dot_all: options.dot_all,
         ignore_case: options.ignore_case,
         multiline: options.multiline,
+        max_size: options.max_size,
         next_cap_index: 1,
         expr_stack: &mut allocs.expr_stack,
         expr: Expr::new(Some(0)),
@@ -68,6 +83,7 @@ struct Parser<'a> {
     dot_all: bool,
     ignore_case: bool,
     multiline: bool,
+    max_size: usize,
     next_cap_index: usize,
     expr_stack: &'a mut Vec<Expr>,
     expr: Expr,
@@ -238,7 +254,9 @@ impl<'a> Parser<'a> {
         if self.ast_builder.stack_depth() == 0 {
             return Err(self.error(format!("missing operand")));
         }
-        self.ast_builder.rep(min, max, greedy);
+        if !self.ast_builder.rep(min, max, greedy, self.max_size) {
+            return Err(Error::too_large(pos, self.max_size));
+        }
         Ok(true)
     }
 
@@ -346,6 +364,9 @@ impl<'a> Parser<'a> {
             (Some('-'), c1) if c1 != Some(']') => {
                 self.skip();
                 let end = self.parse_class_char()?;
+                if start > end {
+                    return Err(self.error("reversed character class range".into()));
+                }
                 return Ok(Range::new(start, end));
             }
             _ => Ok(Range::new(start, start)),
@@ -530,6 +551,7 @@ impl<'a> Parser<'a> {
 
     fn error(&self, message: String) -> Error {
         return Error {
+            kind: ErrorKind::Syntax,
             message,
             pos: self.pos,
         };

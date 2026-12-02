@@ -18,6 +18,47 @@ mod basic;
 mod nullsubexpr;
 mod repetitions;
 
+#[test]
+fn a_pattern_past_the_size_bound_is_a_too_large_error() {
+    use crate::{ErrorKind, ParseOptions, Regex};
+
+    let options = ParseOptions { max_size: 64, ..Default::default() };
+    // 32 literals, 31 concatenations, and the whole-match capture.
+    assert!(Regex::new_with_options("a{32}", options).is_ok(), "64 nodes fit");
+    let over = "a{31,32}"; // One additional optional node.
+    let unicode = r"\w\w\w"; // Few AST nodes, many byte-range instructions.
+    let errors = [over, unicode].map(|pattern| {
+        Regex::new_with_options(pattern, options).err().map(|err| (err.kind, err.pos))
+    });
+    assert_eq!(
+        errors,
+        [Some((ErrorKind::TooLarge, over.len())), Some((ErrorKind::TooLarge, unicode.len()))],
+        "65 AST nodes and an oversized byte program",
+    );
+    assert_eq!(Regex::new("a{3,2}").unwrap_err().kind, ErrorKind::Syntax);
+
+    for pattern in [
+        "0{9000000}", "b{9999992,}", "a{0,9000000}", "(a{2000}){2000}",
+        "((a{100}){100}){100}", "a{4294967295}",
+    ] {
+        let err = Regex::new(pattern).err().expect(pattern);
+        assert_eq!(
+            (err.kind, err.pos),
+            (ErrorKind::TooLarge, pattern.rfind('{').unwrap()),
+            "the repetition that crosses the bound in {pattern}",
+        );
+    }
+    for (pattern, text) in [
+        ("a{3,5}", "a".repeat(5)), ("a{1000}", "a".repeat(1000)),
+        ("[a-z]{1,255}", "z".repeat(255)), (r"\w{64}", "é".repeat(64)),
+    ] {
+        let re = Regex::new(pattern).expect(pattern);
+        let mut slots = [None; 2];
+        assert!(re.run(text.as_str(), &mut slots), "{pattern} matches");
+        assert_eq!(slots, [Some(0), Some(text.len())], "{pattern} match span");
+    }
+}
+
 mod word_boundary {
     use crate::Regex;
 

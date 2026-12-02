@@ -18,6 +18,7 @@ pub type PfnCmdBindIndexBuffer = unsafe extern "system" fn(CommandBuffer, Buffer
 pub type PfnCmdBindPipeline = unsafe extern "system" fn(CommandBuffer, PipelineBindPoint, Pipeline) -> ();
 pub type PfnCmdBindVertexBuffers = unsafe extern "system" fn(CommandBuffer, u32, u32, *const Buffer, *const DeviceSize) -> ();
 pub type PfnCmdBlitImage = unsafe extern "system" fn(CommandBuffer, Image, ImageLayout, Image, ImageLayout, u32, *const ImageBlit, Filter) -> ();
+pub type PfnCmdClearAttachments = unsafe extern "system" fn(CommandBuffer, u32, *const ClearAttachment, u32, *const ClearRect) -> ();
 pub type PfnCmdClearColorImage = unsafe extern "system" fn(CommandBuffer, Image, ImageLayout, *const ClearColorValue, u32, *const ImageSubresourceRange) -> ();
 pub type PfnCmdClearDepthStencilImage = unsafe extern "system" fn(CommandBuffer, Image, ImageLayout, *const ClearDepthStencilValue, u32, *const ImageSubresourceRange) -> ();
 pub type PfnCmdControlVideoCodingKHR = unsafe extern "system" fn(CommandBuffer, *const VideoCodingControlInfoKHR) -> ();
@@ -26,6 +27,7 @@ pub type PfnCmdCopyBufferToImage = unsafe extern "system" fn(CommandBuffer, Buff
 pub type PfnCmdCopyImage = unsafe extern "system" fn(CommandBuffer, Image, ImageLayout, Image, ImageLayout, u32, *const ImageCopy) -> ();
 pub type PfnCmdCopyImageToBuffer = unsafe extern "system" fn(CommandBuffer, Image, ImageLayout, Buffer, u32, *const BufferImageCopy) -> ();
 pub type PfnCmdDispatch = unsafe extern "system" fn(CommandBuffer, u32, u32, u32) -> ();
+pub type PfnCmdDispatchIndirect = unsafe extern "system" fn(CommandBuffer, Buffer, DeviceSize) -> ();
 pub type PfnCmdDraw = unsafe extern "system" fn(CommandBuffer, u32, u32, u32, u32) -> ();
 pub type PfnCmdDrawIndexed = unsafe extern "system" fn(CommandBuffer, u32, u32, u32, i32, u32) -> ();
 pub type PfnCmdEncodeVideoKHR = unsafe extern "system" fn(CommandBuffer, *const VideoEncodeInfoKHR) -> ();
@@ -143,6 +145,7 @@ pub type PfnGetPhysicalDeviceVideoCapabilitiesKHR = unsafe extern "system" fn(Ph
 pub type PfnGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR = unsafe extern "system" fn(PhysicalDevice, *const PhysicalDeviceVideoEncodeQualityLevelInfoKHR, *mut VideoEncodeQualityLevelPropertiesKHR) -> Result;
 pub type PfnGetPhysicalDeviceVideoFormatPropertiesKHR = unsafe extern "system" fn(PhysicalDevice, *const PhysicalDeviceVideoFormatInfoKHR, *mut u32, *mut VideoFormatPropertiesKHR) -> Result;
 pub type PfnGetPhysicalDeviceWaylandPresentationSupportKHR = unsafe extern "system" fn(PhysicalDevice, u32, *mut WlDisplay) -> Bool32;
+pub type PfnGetPipelineCacheData = unsafe extern "system" fn(Device, PipelineCache, *mut usize, *mut core::ffi::c_void) -> Result;
 pub type PfnGetQueryPoolResults = unsafe extern "system" fn(Device, QueryPool, u32, u32, usize, *mut core::ffi::c_void, DeviceSize, QueryResultFlags) -> Result;
 pub type PfnGetSemaphoreCounterValue = unsafe extern "system" fn(Device, Semaphore, *mut u64) -> Result;
 pub type PfnGetSemaphoreFdKHR = unsafe extern "system" fn(Device, *const SemaphoreGetFdInfoKHR, *mut i32) -> Result;
@@ -290,6 +293,7 @@ pub struct DeviceTable {
     pub cmd_bind_pipeline: Option<PfnCmdBindPipeline>,
     pub cmd_bind_vertex_buffers: Option<PfnCmdBindVertexBuffers>,
     pub cmd_blit_image: Option<PfnCmdBlitImage>,
+    pub cmd_clear_attachments: Option<PfnCmdClearAttachments>,
     pub cmd_clear_color_image: Option<PfnCmdClearColorImage>,
     pub cmd_clear_depth_stencil_image: Option<PfnCmdClearDepthStencilImage>,
     pub cmd_control_video_coding_khr: Option<PfnCmdControlVideoCodingKHR>,
@@ -298,6 +302,7 @@ pub struct DeviceTable {
     pub cmd_copy_image: Option<PfnCmdCopyImage>,
     pub cmd_copy_image_to_buffer: Option<PfnCmdCopyImageToBuffer>,
     pub cmd_dispatch: Option<PfnCmdDispatch>,
+    pub cmd_dispatch_indirect: Option<PfnCmdDispatchIndirect>,
     pub cmd_draw: Option<PfnCmdDraw>,
     pub cmd_draw_indexed: Option<PfnCmdDrawIndexed>,
     pub cmd_encode_video_khr: Option<PfnCmdEncodeVideoKHR>,
@@ -371,6 +376,7 @@ pub struct DeviceTable {
     pub get_image_subresource_layout: Option<PfnGetImageSubresourceLayout>,
     pub get_memory_fd_khr: Option<PfnGetMemoryFdKHR>,
     pub get_memory_fd_properties_khr: Option<PfnGetMemoryFdPropertiesKHR>,
+    pub get_pipeline_cache_data: Option<PfnGetPipelineCacheData>,
     pub get_query_pool_results: Option<PfnGetQueryPoolResults>,
     pub get_semaphore_counter_value: Option<PfnGetSemaphoreCounterValue>,
     pub get_semaphore_fd_khr: Option<PfnGetSemaphoreFdKHR>,
@@ -411,6 +417,7 @@ impl DeviceTable { pub unsafe fn load(handle: Device, get: PfnGetDeviceProcAddr)
         cmd_bind_pipeline: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdBindPipeline>>(lookup(c"vkCmdBindPipeline")),
         cmd_bind_vertex_buffers: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdBindVertexBuffers>>(lookup(c"vkCmdBindVertexBuffers")),
         cmd_blit_image: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdBlitImage>>(lookup(c"vkCmdBlitImage")),
+        cmd_clear_attachments: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdClearAttachments>>(lookup(c"vkCmdClearAttachments")),
         cmd_clear_color_image: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdClearColorImage>>(lookup(c"vkCmdClearColorImage")),
         cmd_clear_depth_stencil_image: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdClearDepthStencilImage>>(lookup(c"vkCmdClearDepthStencilImage")),
         cmd_control_video_coding_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdControlVideoCodingKHR>>(lookup(c"vkCmdControlVideoCodingKHR")),
@@ -419,6 +426,7 @@ impl DeviceTable { pub unsafe fn load(handle: Device, get: PfnGetDeviceProcAddr)
         cmd_copy_image: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdCopyImage>>(lookup(c"vkCmdCopyImage")),
         cmd_copy_image_to_buffer: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdCopyImageToBuffer>>(lookup(c"vkCmdCopyImageToBuffer")),
         cmd_dispatch: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdDispatch>>(lookup(c"vkCmdDispatch")),
+        cmd_dispatch_indirect: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdDispatchIndirect>>(lookup(c"vkCmdDispatchIndirect")),
         cmd_draw: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdDraw>>(lookup(c"vkCmdDraw")),
         cmd_draw_indexed: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdDrawIndexed>>(lookup(c"vkCmdDrawIndexed")),
         cmd_encode_video_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnCmdEncodeVideoKHR>>(lookup(c"vkCmdEncodeVideoKHR")),
@@ -492,6 +500,7 @@ impl DeviceTable { pub unsafe fn load(handle: Device, get: PfnGetDeviceProcAddr)
         get_image_subresource_layout: core::mem::transmute::<PfnVoidFunction, Option<PfnGetImageSubresourceLayout>>(lookup(c"vkGetImageSubresourceLayout")),
         get_memory_fd_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnGetMemoryFdKHR>>(lookup(c"vkGetMemoryFdKHR")),
         get_memory_fd_properties_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnGetMemoryFdPropertiesKHR>>(lookup(c"vkGetMemoryFdPropertiesKHR")),
+        get_pipeline_cache_data: core::mem::transmute::<PfnVoidFunction, Option<PfnGetPipelineCacheData>>(lookup(c"vkGetPipelineCacheData")),
         get_query_pool_results: core::mem::transmute::<PfnVoidFunction, Option<PfnGetQueryPoolResults>>(lookup(c"vkGetQueryPoolResults")),
         get_semaphore_counter_value: core::mem::transmute::<PfnVoidFunction, Option<PfnGetSemaphoreCounterValue>>(lookup(c"vkGetSemaphoreCounterValue").or_else(|| lookup(c"vkGetSemaphoreCounterValueKHR"))),
         get_semaphore_fd_khr: core::mem::transmute::<PfnVoidFunction, Option<PfnGetSemaphoreFdKHR>>(lookup(c"vkGetSemaphoreFdKHR")),
@@ -657,6 +666,14 @@ impl crate::Device {
 }
 impl crate::Device {
     #[inline]
+    pub unsafe fn cmd_clear_attachments(&self, command_buffer: CommandBuffer, attachments: &[ClearAttachment], rects: &[ClearRect]) -> () {
+        let call = self.table.cmd_clear_attachments.expect("vkCmdClearAttachments is unavailable");
+        call(command_buffer, attachments.len() as _, attachments.as_ptr(), rects.len() as _, rects.as_ptr());
+        ()
+    }
+}
+impl crate::Device {
+    #[inline]
     pub unsafe fn cmd_clear_color_image(&self, command_buffer: CommandBuffer, image: Image, image_layout: ImageLayout, color: &ClearColorValue, ranges: &[ImageSubresourceRange]) -> () {
         let call = self.table.cmd_clear_color_image.expect("vkCmdClearColorImage is unavailable");
         call(command_buffer, image, image_layout, color, ranges.len() as _, ranges.as_ptr());
@@ -716,6 +733,14 @@ impl crate::Device {
     pub unsafe fn cmd_dispatch(&self, command_buffer: CommandBuffer, group_count_x: u32, group_count_y: u32, group_count_z: u32) -> () {
         let call = self.table.cmd_dispatch.expect("vkCmdDispatch is unavailable");
         call(command_buffer, group_count_x, group_count_y, group_count_z);
+        ()
+    }
+}
+impl crate::Device {
+    #[inline]
+    pub unsafe fn cmd_dispatch_indirect(&self, command_buffer: CommandBuffer, buffer: Buffer, offset: DeviceSize) -> () {
+        let call = self.table.cmd_dispatch_indirect.expect("vkCmdDispatchIndirect is unavailable");
+        call(command_buffer, buffer, offset);
         ()
     }
 }
@@ -1818,6 +1843,23 @@ impl crate::Instance {
     pub unsafe fn get_physical_device_wayland_presentation_support(&self, physical_device: PhysicalDevice, queue_family_index: u32, display: *mut WlDisplay) -> Bool32 {
         let call = self.table.get_physical_device_wayland_presentation_support_khr.expect("vkGetPhysicalDeviceWaylandPresentationSupportKHR is unavailable");
         call(physical_device, queue_family_index, display)
+    }
+}
+impl crate::Device {
+    #[inline]
+    pub unsafe fn get_pipeline_cache_data(&self, pipeline_cache: PipelineCache) -> std::result::Result<Vec<u8>, Result> {
+        let call = self.table.get_pipeline_cache_data.expect("vkGetPipelineCacheData is unavailable");
+        loop {
+            let mut count: usize = 0;
+            call(self.handle, pipeline_cache, &mut count, core::ptr::null_mut()).result()?;
+            let mut values: Vec<u8> = Vec::with_capacity(count as usize);
+            values.resize(count as usize, u8::default());
+            let code = call(self.handle, pipeline_cache, &mut count, values.as_mut_ptr().cast());
+            if code == Result::INCOMPLETE { continue; }
+            code.result()?;
+            values.truncate(count as usize);
+            return Ok(values);
+        }
     }
 }
 impl crate::Device {

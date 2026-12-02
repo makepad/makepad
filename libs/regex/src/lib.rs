@@ -19,8 +19,11 @@ mod str;
 mod unicode;
 mod utf8;
 
+/// Default maximum number of expanded AST nodes and instructions in each program.
+pub const DEFAULT_MAX_SIZE: usize = 1 << 20;
+
 pub use self::{
-    error::{Error, Result},
+    error::{Error, ErrorKind, Result},
     input::{Cursor, Input},
     parse::Options as ParseOptions,
     regex::Regex,

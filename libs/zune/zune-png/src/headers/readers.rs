@@ -552,6 +552,13 @@ impl<T: ZByteReaderTrait> PngDecoder<T> {
         let delay_denom = self.stream.get_u16_be();
         let dispose_op = DisposeOp::from_int(self.stream.read_u8())?;
         let blend_op = BlendOp::from_int(self.stream.read_u8())?;
+        // APNG: a frame is not empty and lies inside the image that IHDR declares. The frame's
+        // buffers are sized from it, so a frame larger than the image is refused here, before any
+        // of them is allocated.
+        let inside = |offset: usize, len: usize, image: usize| len > 0 && offset.checked_add(len).is_some_and(|end| end <= image);
+        if !inside(x_offset, width, self.png_info.width) || !inside(y_offset, height, self.png_info.height) {
+            return Err(PngDecodeErrors::GenericStatic("fcTL frame is empty or outside the image"));
+        }
 
         let fctl_info = FrameInfo {
             seq_number,

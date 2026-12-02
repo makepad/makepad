@@ -1,4 +1,9 @@
 # Explicit platform API roots. Transitive metadata dependencies are automatic.
+# Hand-written / additive modules declared by lib.rs.
+module process
+module session
+module composition
+module system_web_view
 Windows.Win32.Devices.FunctionDiscovery.PKEY_Device_FriendlyName
 Windows.Win32.Devices.HumanInterfaceDevice.DI8DEVCLASS_GAMECTRL
 Windows.Win32.Devices.HumanInterfaceDevice.DI8DEVTYPE_DRIVING
@@ -117,11 +122,13 @@ Windows.Win32.Graphics.Direct3D11.D3D11_CLEAR_DEPTH
 Windows.Win32.Graphics.Direct3D11.D3D11_CLEAR_STENCIL
 Windows.Win32.Graphics.Direct3D11.D3D11_COLOR_WRITE_ENABLE_ALL
 Windows.Win32.Graphics.Direct3D11.D3D11_COMPARISON_ALWAYS
+Windows.Win32.Graphics.Direct3D11.D3D11_COMPARISON_GREATER
 Windows.Win32.Graphics.Direct3D11.D3D11_COMPARISON_LESS_EQUAL
 Windows.Win32.Graphics.Direct3D11.D3D11_CPU_ACCESS_READ
 Windows.Win32.Graphics.Direct3D11.D3D11_CPU_ACCESS_WRITE
 Windows.Win32.Graphics.Direct3D11.D3D11_CREATE_DEVICE_FLAG
 Windows.Win32.Graphics.Direct3D11.D3D11_CULL_BACK
+Windows.Win32.Graphics.Direct3D11.D3D11_CULL_FRONT
 Windows.Win32.Graphics.Direct3D11.D3D11_CULL_NONE
 Windows.Win32.Graphics.Direct3D11.D3D11_DEPTH_STENCILOP_DESC
 Windows.Win32.Graphics.Direct3D11.D3D11_DEPTH_STENCIL_DESC
@@ -510,6 +517,7 @@ Windows.Win32.UI.Input.Ime.ImmGetContext
 Windows.Win32.UI.Input.Ime.ImmReleaseContext
 Windows.Win32.UI.Input.Ime.ImmSetCandidateWindow
 Windows.Win32.UI.Input.Ime.ImmSetCompositionWindow
+Windows.Win32.UI.Input.KeyboardAndMouse.GetDoubleClickTime
 Windows.Win32.UI.Input.KeyboardAndMouse.GetKeyState
 Windows.Win32.UI.Input.KeyboardAndMouse.ReleaseCapture
 Windows.Win32.UI.Input.KeyboardAndMouse.SetCapture
@@ -729,8 +737,10 @@ Windows.Win32.UI.WindowsAndMessaging.PostThreadMessageW
 Windows.Win32.UI.WindowsAndMessaging.QS_ALLINPUT
 Windows.Win32.UI.WindowsAndMessaging.RegisterClassExW
 Windows.Win32.UI.WindowsAndMessaging.SIZE_MINIMIZED
+Windows.Win32.UI.WindowsAndMessaging.SM_CXDOUBLECLK
 Windows.Win32.UI.WindowsAndMessaging.SM_CXICON
 Windows.Win32.UI.WindowsAndMessaging.SM_CXSMICON
+Windows.Win32.UI.WindowsAndMessaging.SM_CYDOUBLECLK
 Windows.Win32.UI.WindowsAndMessaging.SM_CYICON
 Windows.Win32.UI.WindowsAndMessaging.SM_CYSMICON
 Windows.Win32.UI.WindowsAndMessaging.SWP_FRAMECHANGED
@@ -1021,6 +1031,9 @@ Windows.Win32.Storage.FileSystem.FILE_SHARE_READ
 Windows.Win32.Storage.FileSystem.FILE_SHARE_WRITE
 Windows.Win32.Storage.FileSystem.GetDiskFreeSpaceExW
 Windows.Win32.Storage.FileSystem.GetFileInformationByHandle
+Windows.Win32.Storage.FileSystem.GetFileInformationByHandleEx
+Windows.Win32.Storage.FileSystem.FILE_BASIC_INFO
+Windows.Win32.Storage.FileSystem.FileBasicInfo
 Windows.Win32.Storage.FileSystem.GetVolumePathNameW
 Windows.Win32.Storage.FileSystem.LOCKFILE_EXCLUSIVE_LOCK
 Windows.Win32.Storage.FileSystem.LOCKFILE_FAIL_IMMEDIATELY
@@ -1037,6 +1050,13 @@ Windows.Win32.System.Console.ClosePseudoConsole
 Windows.Win32.System.Console.CreatePseudoConsole
 Windows.Win32.System.Console.HPCON
 Windows.Win32.System.Diagnostics.Debug.SetThreadErrorMode
+Windows.Win32.System.Diagnostics.Debug.GetErrorMode
+Windows.Win32.System.Diagnostics.Debug.SetErrorMode
+Windows.Win32.System.Diagnostics.Debug.SEM_FAILCRITICALERRORS
+Windows.Win32.System.Diagnostics.Debug.SEM_NOGPFAULTERRORBOX
+Windows.Win32.System.Diagnostics.Debug.SEM_NOOPENFILEERRORBOX
+Windows.Win32.System.ErrorReporting.WerSetFlags
+Windows.Win32.System.ErrorReporting.WER_FAULT_REPORTING_NO_UI
 Windows.Win32.System.Diagnostics.ToolHelp.CreateToolhelp32Snapshot
 Windows.Win32.System.Diagnostics.ToolHelp.Process32FirstW
 Windows.Win32.System.Diagnostics.ToolHelp.Process32NextW
@@ -1059,6 +1079,7 @@ Windows.Win32.System.Memory.PAGE_READONLY
 Windows.Win32.System.Memory.PAGE_READWRITE
 Windows.Win32.System.Memory.VirtualAlloc
 Windows.Win32.System.Memory.VirtualFree
+Windows.Win32.System.Memory.VirtualUnlock
 Windows.Win32.System.Performance.PDH_FMT_COUNTERVALUE
 Windows.Win32.System.Performance.PDH_FMT_DOUBLE
 Windows.Win32.System.Performance.PDH_MORE_DATA
@@ -1173,6 +1194,7 @@ Windows.Win32.Graphics.Direct3D11.D3D11_COMPARISON_NEVER
 Windows.Win32.Graphics.Dxgi.Common.DXGI_ALPHA_MODE_PREMULTIPLIED
 Windows.Win32.Graphics.Dxgi.DXGI_SCALING_STRETCH
 Windows.Win32.Graphics.Dxgi.DXGI_MEMORY_SEGMENT_GROUP_LOCAL
+Windows.Win32.Graphics.Dxgi.DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL
 Windows.Win32.Graphics.Dxgi.IDXGIDevice2
 # hal-win: the Win32 shell (windows, input, raw mouse, IMM, clipboard, menus, pointer lock)
 Windows.Win32.UI.WindowsAndMessaging.PostQuitMessage
@@ -1181,6 +1203,7 @@ Windows.Win32.UI.WindowsAndMessaging.TrackPopupMenuEx
 Windows.Win32.UI.WindowsAndMessaging.IsZoomed
 Windows.Win32.UI.WindowsAndMessaging.GetCursorPos
 Windows.Win32.Graphics.Gdi.ClientToScreen
+Windows.Win32.UI.WindowsAndMessaging.WM_NCLBUTTONDBLCLK
 Windows.Win32.UI.WindowsAndMessaging.WM_NCLBUTTONDOWN
 Windows.Win32.UI.WindowsAndMessaging.WM_APP
 Windows.Win32.UI.WindowsAndMessaging.WM_MOUSEHWHEEL
@@ -1293,19 +1316,6 @@ Windows.Win32.UI.Shell.SHCreateItemFromParsingName
 Windows.Win32.System.Registry.RegGetValueW
 Windows.Win32.System.Registry.HKEY_CURRENT_USER
 Windows.Win32.System.Registry.RRF_RT_REG_DWORD
-
-# Native composition layers (generated additively with apis-composition.txt).
-Windows.Win32.Graphics.DirectComposition.DCompositionCreateDevice2
-Windows.Win32.Graphics.DirectComposition.DCompositionCreateDevice3
-Windows.Win32.Graphics.DirectComposition.IDCompositionDesktopDevice
-Windows.Win32.Graphics.DirectComposition.IDCompositionDevice2
-Windows.Win32.Graphics.DirectComposition.IDCompositionDevice3
-Windows.Win32.Graphics.DirectComposition.IDCompositionTarget
-Windows.Win32.Graphics.DirectComposition.IDCompositionVisual2
-Windows.Win32.Graphics.DirectComposition.IDCompositionVisual3
-Windows.Win32.Graphics.DirectComposition.IDCompositionRectangleClip
-Windows.Win32.Graphics.DirectComposition.IDCompositionEffectGroup
-Windows.Win32.Graphics.DirectComposition.IDCompositionSurface
 Windows.Win32.UI.Input.MOUSE_MOVE_ABSOLUTE
 Windows.Win32.System.Ole.DROPEFFECT_NONE
 Windows.Win32.System.SystemServices.MK_RBUTTON
@@ -1486,6 +1496,22 @@ Windows.Win32.System.SystemInformation.SYSTEM_INFO
 Windows.Win32.System.SystemInformation.GetTickCount64
 Windows.Win32.System.Power.GetSystemPowerStatus
 Windows.Win32.System.Power.SYSTEM_POWER_STATUS
+# relax inspect: stack capture of another thread and the walk of its frames (threads.rs,
+# pe_unwind.rs), the loaded modules (symbols.rs)
+Windows.Win32.System.Threading.SuspendThread
+Windows.Win32.System.Threading.GetThreadTimes
+Windows.Win32.System.Threading.GetThreadDescription
+Windows.Win32.System.Threading.GetCurrentProcess
+Windows.Win32.System.Threading.THREAD_GET_CONTEXT
+Windows.Win32.System.Threading.THREAD_QUERY_LIMITED_INFORMATION
+Windows.Win32.System.Diagnostics.Debug.GetThreadContext
+Windows.Win32.System.Diagnostics.Debug.CONTEXT
+Windows.Win32.System.Diagnostics.Debug.CONTEXT_CONTROL_AMD64
+Windows.Win32.System.Diagnostics.Debug.CONTEXT_INTEGER_AMD64
+Windows.Win32.System.Diagnostics.Debug.ReadProcessMemory
+Windows.Win32.System.ProcessStatus.K32EnumProcessModules
+Windows.Win32.System.ProcessStatus.K32GetModuleFileNameExW
+Windows.Win32.Foundation.LocalFree
 
 # UI Automation providers are called concurrently, including destruction.
 # Explicit bounds preserve apartment-local implementations of other interfaces.
@@ -1599,20 +1625,3 @@ Windows.Win32.UI.Accessibility.UiaGetReservedNotSupportedValue
 Windows.Win32.UI.Accessibility.UIA_TextPattern2Id
 constants Windows.Win32.UI.Accessibility.UIA_*AttributeId
 Windows.Win32.Foundation.SysStringLen
-# Additive desktop session, computer name and Task Scheduler bindings.
-Windows.Win32.System.RemoteDesktop.ProcessIdToSessionId
-Windows.Win32.System.RemoteDesktop.WTSGetActiveConsoleSessionId
-Windows.Win32.System.RemoteDesktop.WTSQuerySessionInformationW
-Windows.Win32.System.RemoteDesktop.WTSFreeMemory
-Windows.Win32.System.RemoteDesktop.WTSConnectState
-Windows.Win32.System.RemoteDesktop.WTSActive
-Windows.Win32.System.RemoteDesktop.WTSDisconnected
-Windows.Win32.System.SystemInformation.GetComputerNameExW
-Windows.Win32.System.SystemInformation.ComputerNameDnsHostname
-Windows.Win32.System.TaskScheduler.TaskScheduler
-Windows.Win32.System.TaskScheduler.ITaskService
-Windows.Win32.System.Threading.DETACHED_PROCESS
-Windows.Win32.System.Threading.CREATE_BREAKAWAY_FROM_JOB
-Windows.Win32.Foundation.ERROR_FILE_NOT_FOUND
-Windows.Win32.Foundation.ERROR_PATH_NOT_FOUND
-Windows.Win32.Foundation.RPC_E_CHANGED_MODE

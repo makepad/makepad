@@ -10,6 +10,9 @@ description = "Fast DEFLATE/zlib decompression ported from libdeflate"
 [package.metadata.commercial]
 include = ["../../examples/splash/resources/app_icon.png", "../../examples/uizoo/resources/logo_makepad.png", "../../examples/xr/resources/android/res/mipmap-mdpi/ic_launcher.png"]
 
+[package.metadata.makepad.fuzz]
+"test:fuzz" = { targets = ["inflate"], minutes = 30 }
+
 [dependencies]
 
 [[bench]]
@@ -23,3 +26,8 @@ harness = false
 [[bench]]
 name = "compress_bench"
 harness = false
+
+[dev-dependencies]
+# tests/fuzz.rs: the inflate fuzz target and its differential reference. Path only, so publishing drops them.
+makepad-fuzz = { path = "../fuzz" }
+makepad-zune-inflate = { path = "../zune/zune-inflate", default-features = false, features = ["zlib"] }

@@ -1,9 +1,11 @@
-use {super::char::CharExt, std::ops::Range};
+use super::char::CharExt;
 
 pub trait Input<'a> {
     type Cursor: Cursor;
 
-    fn slice(&self, range: Range<usize>) -> Self;
+    /// Position a cursor at a character boundary given its absolute byte index.
+    /// The cursor retains the text on both sides.
+    fn cursor_at(&self, index: usize) -> Self::Cursor;
 
     fn cursor_start(&self) -> Self::Cursor;
 
@@ -42,7 +44,8 @@ pub trait Cursor: Clone {
     }
 
     fn is_word_boundary(&mut self) -> bool {
-        self.prev_char().map(|c| c.is_word()) != self.current_char().map(|c| c.is_word())
+        self.prev_char().is_some_and(CharExt::is_word)
+            != self.current_char().is_some_and(CharExt::is_word)
     }
 
     fn rev(self) -> RevCursor<Self>

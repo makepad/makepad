@@ -86,6 +86,7 @@ const G_COEF_AVX_COEF: i32 = i32::from_ne_bytes([
 pub fn ycbcr_to_rgb_avx2(
     y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
 ) {
+    let out: &mut [u8; 48] = (&mut out[..48]).try_into().unwrap();
     // call this in another function to tell RUST to vectorize this
     // storing
     unsafe {
@@ -96,7 +97,7 @@ pub fn ycbcr_to_rgb_avx2(
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn ycbcr_to_rgb_avx2_1(
-    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8], offset: &mut usize
+    y: &[i16; 16], cb: &[i16; 16], cr: &[i16; 16], out: &mut [u8; 48], offset: &mut usize
 ) {
     let (mut r, mut g, mut b) = ycbcr_to_rgb_baseline_no_clamp(y, cb, cr);
 
