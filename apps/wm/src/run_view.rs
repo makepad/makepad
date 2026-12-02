@@ -39,8 +39,6 @@ script_mod! {
             tex: texture_2d(float)
             tex_scale: instance(vec2(0.0, 0.0))
             tex_size: instance(vec2(1.0, 1.0))
-            host_dpi_factor: instance(1.0)
-            packed_header: instance(1.0)
             // The size the app was last told, in pixels (0: unknown). A frame drawn at
             // another size (an older one, while a resize waits for the app) is shown at
             // its own size from the top-left, not stretched; past its edge the edge
@@ -58,37 +56,13 @@ script_mod! {
             // Premultiplied output, so one multiply fades everything.
             fade: instance(1.0)
             pixel: fn() {
-                let cpos = self.crop_origin + self.pos * self.crop_span
-                let uv = cpos
-                if self.packed_header < 0.5 {
-                    if self.expect_px.x <= 0.0 || self.expect_px.y <= 0.0 {
-                        return self.tex.sample(uv * self.tex_scale) * self.fade
-                    }
-                    let drawn = self.tex_scale * self.tex_size
-                    let px = min(uv * self.expect_px, max(drawn - vec2(0.5), vec2(0.5)))
-                    return self.tex.sample(px / self.tex_size) * self.fade
+                let uv = self.crop_origin + self.pos * self.crop_span
+                if self.expect_px.x <= 0.0 || self.expect_px.y <= 0.0 {
+                    return self.tex.sample(uv * self.tex_scale) * self.fade
                 }
-                let tp1 = self.tex.sample(vec2(0.5 / self.tex_size.x, 0.5 / self.tex_size.y))
-                let tp2 = self.tex.sample(vec2(1.5 / self.tex_size.x, 0.5 / self.tex_size.y))
-                let tp = vec2(tp1.r * 65280.0 + tp1.b * 255.0, tp2.r * 65280.0 + tp2.b * 255.0)
-                if tp.x <= 0.0 || tp.y <= 0.0 {
-                    return #0000
-                }
-                // The mapping uses the ORIGINAL rect size (quad / span),
-                // so texels remain screen-fixed while the quad shrinks.
-                let counter = ((self.rect_size / self.crop_span) * self.host_dpi_factor) / tp
-                let tex_scale = tp / self.tex_size
-                // Row zero carries the child's size tracking pixels. Never
-                // blend that transport metadata (or unused swapchain space)
-                // into the visible window edge.
-                let sample_uv = clamp(uv * tex_scale * counter,
-                    vec2(0.5, 1.5) / self.tex_size,
-                    max(tp - vec2(0.5), vec2(0.5, 1.5)) / self.tex_size)
-                let fb = self.tex.sample(sample_uv)
-                if fb.r == 1.0 && fb.g == 0.0 && fb.b == 1.0 {
-                    return #2 * self.fade
-                }
-                return fb * self.fade
+                let drawn = self.tex_scale * self.tex_size
+                let px = min(uv * self.expect_px, max(drawn - vec2(0.5), vec2(0.5)))
+                return self.tex.sample(px / self.tex_size) * self.fade
             }
         }
         no_fb_view: Splash {
@@ -101,13 +75,13 @@ script_mod! {
 /// The arrival crossfade length: the wash fades out while the first
 /// frames fade in, smoothstepped, long enough to read as a resolve
 /// rather than a zap.
-const ARRIVAL_FADE_SECS: f32 = 0.28;
+pub(crate) const ARRIVAL_FADE_SECS: f32 = 0.28;
 
 #[derive(Clone, Debug, Default)]
 pub enum MpRunViewAction {
     ForwardToApp {
         client: ClientId,
-        msg_bin: Vec<u8>,
+        messages: Vec<makepad_studio_protocol::StudioToApp>,
     },
     /// The user clicked this tile (the WM moves focus to it).
     Clicked {
@@ -158,6 +132,9 @@ pub struct MpRunView {
     /// The protocol state with the child.
     #[rust(HostedApp::new(crate::host::CLOCK))]
     pub hosted: HostedApp,
+    /// The app's own first frame, as reported by the WM.
+    #[rust]
+    app_drawn: bool,
     /// `hosted.present_serial()` as the quad last took it.
     #[rust]
     quad_serial: u64,
@@ -207,9 +184,10 @@ pub struct MpRunView {
     /// it landed.
     #[rust]
     chrome_press: ChromePresses,
-    /// Whether the window is fullscreen, and what the app was last told (`HostedFullscreen`).
+    /// Whether the window is fullscreen.
     #[rust]
     fullscreen: bool,
+    /// What the target has been told since it first drew (`HostedFullscreen`).
     #[rust]
     told_fullscreen: Option<bool>,
 }
@@ -219,9 +197,6 @@ impl ScriptHook for MpRunView {
         vm.with_cx_mut(|cx| {
             self.draw_app.set_texture(0, &cx.null_texture());
             self.hosted.start(cx);
-            self.draw_app
-                .draw_vars
-                .set_dyn_instance(cx, id!(packed_header), &[1.0f32]);
         });
     }
 }
@@ -231,8 +206,8 @@ impl MpRunView {
     /// its socket. Called after every call into `hosted`.
     fn flush(&mut self, cx: &mut Cx) {
         self.hosted.ensure_beat(cx);
-        for (client, msg_bin) in self.hosted.take_outgoing() {
-            cx.widget_action(self.uid, MpRunViewAction::ForwardToApp { client, msg_bin });
+        for (client, messages) in self.hosted.take_outgoing_messages() {
+            cx.widget_action(self.uid, MpRunViewAction::ForwardToApp { client, messages });
         }
     }
 
@@ -317,7 +292,9 @@ impl MpRunView {
     /// What a changed target resets in the tile (the protocol state reset
     /// itself in `HostedApp::set_target`).
     fn target_changed(&mut self, cx: &mut Cx, had_target: bool) {
+        self.app_drawn = false;
         self.sent_focus = None;
+        self.told_fullscreen = None;
         self.remote_cursor = MouseCursor::Default;
         self.is_hovered = false;
         self.ime_pos = None;
@@ -334,6 +311,7 @@ impl MpRunView {
         self.redraw(cx);
     }
 
+    #[track_caller]
     fn redraw(&mut self, cx: &mut Cx) {
         self.draw_bg.redraw(cx);
         self.draw_app.redraw(cx);
@@ -358,13 +336,11 @@ impl MpRunView {
                 self.draw_app.set_texture(0, &presented.texture);
                 self.draw_app.draw_vars.set_dyn_instance(cx, id!(tex_scale), &presented.tex_scale);
                 self.draw_app.draw_vars.set_dyn_instance(cx, id!(tex_size), &presented.tex_size);
-                self.draw_app.draw_vars.set_dyn_instance(cx, id!(packed_header), &[presented.packed_header]);
             }
             None => {
                 self.draw_app.set_texture(0, &cx.null_texture());
                 self.draw_app.draw_vars.set_dyn_instance(cx, id!(tex_scale), &[0.0f32, 0.0f32]);
                 self.draw_app.draw_vars.set_dyn_instance(cx, id!(tex_size), &[1.0f32, 1.0f32]);
-                self.draw_app.draw_vars.set_dyn_instance(cx, id!(packed_header), &[1.0f32]);
             }
         }
     }
@@ -462,6 +438,9 @@ impl MpRunView {
         let focused = self.host_focused && self.takes_key_focus && self.area.is_valid(cx) && cx.has_key_focus(self.area);
         if self.sent_focus != Some(focused) {
             self.sent_focus = Some(focused);
+            let why = if focused { "" } else if !self.host_focused { ": the WM's own window is not focused" } else if !self.takes_key_focus { ": it takes no keyboard" }
+                else if !self.area.is_valid(cx) { ": its tile has not drawn" } else { ": its tile does not hold the keyboard" };
+            log!("wm: client {} window {} told focused={focused}{why}", self.hosted.client().map_or("?".to_string(), |c| c.to_string()), target.window_id);
             self.hosted.send(vec![makepad_studio_protocol::StudioToApp::WindowFocus {
                 window_id: target.window_id, focused,
             }]);
@@ -538,6 +517,14 @@ impl MpRunView {
         self.hosted.has_frame()
     }
 
+    /// The first frame from a new target redraws the tile, so what waits for it (the fullscreen word) goes out.
+    pub fn set_app_drawn(&mut self, cx: &mut Cx, drawn: bool) {
+        if drawn && !self.app_drawn {
+            self.redraw(cx);
+        }
+        self.app_drawn = drawn;
+    }
+
     fn local_from_area(&self, cx: &Cx, abs: Vec2d) -> Option<Vec2d> {
         if !self.area.is_valid(cx) {
             return None;
@@ -577,10 +564,12 @@ impl Widget for MpRunView {
         let target = self.hosted.target();
         // The app draws no caption while its window is fullscreen (`HostedFullscreen`).
         if target.is_some() && self.told_fullscreen != Some(self.fullscreen) {
-            self.told_fullscreen = Some(self.fullscreen);
             self.hosted.send(vec![makepad_studio_protocol::StudioToApp::Custom(
                 makepad_widgets::makepad_platform::ime::HostedFullscreen { window_id: target.map_or(0, |t| t.window_id), on: self.fullscreen }.to_json())]);
             self.flush(cx);
+            if self.app_drawn {
+                self.told_fullscreen = Some(self.fullscreen);
+            }
         }
         if target.is_some() {
             self.hosted.set_geometry(cx, rect, dpi_factor);
@@ -589,12 +578,12 @@ impl Widget for MpRunView {
         }
         self.sync_quad(cx);
 
-        // A cargo build has no protocol target yet. Its launch panel must
-        // still be visible before the application connects.
+        // A cargo build has no protocol target yet: its launch panel shows
+        // until the application presents. The panel is still; it draws again
+        // when its status line changes (`set_status_line`) or the first frame
+        // lands (`presented_frame`), never on every frame while it waits.
         let waiting_for_framebuffer = !self.hosted.has_frame();
-        if waiting_for_framebuffer {
-            self.redraw(cx);
-        } else if self.redraw_countdown > 0 {
+        if !waiting_for_framebuffer && self.redraw_countdown > 0 {
             self.redraw_countdown -= 1;
             self.redraw(cx);
         }
@@ -602,9 +591,6 @@ impl Widget for MpRunView {
         let origin = cx.get_current_window_id().map(|w| cx.windows[w].window_geom.position + rect.pos);
         self.hosted.set_screen_origin(origin);
         self.hosted.painted();
-        self.draw_app
-            .draw_vars
-            .set_dyn_instance(cx, id!(host_dpi_factor), &[dpi_factor as f32]);
         let told = self.hosted.trace_config().0 * dpi_factor;
         // the pixels the app draws for the size it was told: rounded, as the hosted shell sizes its frames
         let told = [told.x.round() as u32, told.y.round() as u32];
@@ -827,6 +813,14 @@ impl crate::tile::TileHost for MpRunView {
 
     fn has_frame(&self) -> bool {
         MpRunView::has_frame(self)
+    }
+
+    fn app_drawn(&self) -> bool {
+        self.app_drawn
+    }
+
+    fn presents(&self) -> u64 {
+        self.present_serial
     }
 
     fn arrival_fade(&self) -> f32 {

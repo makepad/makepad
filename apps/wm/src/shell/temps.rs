@@ -13,7 +13,14 @@
 //! The warning: a temperature at or over its sensor's limit for [`SUSTAIN_S`] turns the badge red
 //! and opens the panel once per episode (until every alarm has cleared, [`HYSTERESIS`] under its
 //! limit). Limits come from the sensor's own critical point when it reports one, else from the
-//! kind of part ([`limit_for`]).
+//! kind of part ([`limit_for`]). The person can turn the warning off for a machine whose parts
+//! run hot by design ([`Temps::quiet`], kept in `~/.makepad/wm/temps-quiet`): the readings, the
+//! limits and the alarms in the panel stay, only the red badge and the panel opening go.
+//!
+//! The bar's thermometer shows a change once it has held, as an alarm does: the badge warms after
+//! [`SUSTAIN_S`] near a limit, and the column moves after [`SUSTAIN_S`] of readings at least
+//! [`LEVEL_STEP`] to one side of it. A busy machine's readings drift a few degrees each second,
+//! and each turn of the badge or the column redrew an idle bar.
 
 // Only Linux reads sensors yet: elsewhere the history and warning are compiled but never fed.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -32,6 +39,9 @@ pub const SUSTAIN_S: f64 = 5.0;
 pub const HYSTERESIS: f32 = 5.0;
 /// The badge warms this close to a limit.
 pub const WARM_MARGIN: f32 = 8.0;
+/// The bar's column moves for a change of at least this much of its range (about 2 °C under a
+/// 95 °C limit) that held for [`SUSTAIN_S`].
+pub const LEVEL_STEP: f32 = 0.03;
 
 /// Which well of the panel a sensor is drawn in, in panel order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -308,10 +318,20 @@ pub struct Temps {
     peak_from: Option<f64>,
     alarms: Vec<Alarm>,
     episode: bool,
+    /// The warning is off: no red or warm badge and no panel opening (the alarms are still kept).
+    pub quiet: bool,
     pub badge: Badge,
     /// the latest reading of each sensor
     pub now: Vec<f32>,
     pub last_at: f64,
+    /// the badge is warm (held: near a limit for SUSTAIN_S), and since when a reading has been
+    /// near one while it is not
+    warm: bool,
+    warm_since: Option<f64>,
+    /// the column the badge shows (None before the first reading), and a move away from it under
+    /// way: since when, and how far every reading since went
+    shown_level: Option<f32>,
+    level_move: Option<(f64, f32)>,
 }
 
 impl Temps {
@@ -325,6 +345,22 @@ impl Temps {
 
     pub fn any_alarm(&self) -> bool {
         self.alarms.iter().any(|a| a.on)
+    }
+
+    /// An alarm the person is warned about: one is on and the warning is not turned off.
+    pub fn warns(&self) -> bool {
+        !self.quiet && self.any_alarm()
+    }
+
+    /// Turns the warning off or on; the badge follows at once and the choice is kept.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+        self.badge = self.compute_badge();
+        let path = quiet_path();
+        let saved = if quiet { std::fs::write(&path, "off\n") } else { std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) };
+        if let Err(e) = saved {
+            makepad_widgets::log!("wm: the temperature warning setting is not kept ({}): {e}", path.display());
+        }
     }
 
     fn set_sensors(&mut self, sensors: Arc<Vec<Sensor>>) {
@@ -374,29 +410,73 @@ impl Temps {
             }
         }
         let any = self.any_alarm();
-        let episode_started = started && !self.episode;
+        let episode_started = started && !self.episode && !self.quiet;
         self.episode = any;
         self.now = values;
         self.last_at = at;
+        self.hold(at);
         let badge = self.compute_badge();
         let badge_changed = badge != self.badge;
         self.badge = badge;
         Pushed { episode_started, badge_changed }
     }
 
-    fn compute_badge(&self) -> Badge {
-        let mut heat = if self.any_alarm() { Heat::Alarm } else { Heat::Normal };
-        let mut level = 0.0f32;
+    /// Moves what the badge shows, the readings at `at` in: its warmth and its column, each once a
+    /// change has held. Readings drifting a few degrees each second on a busy machine warmed the
+    /// badge for a moment, or moved the column a pixel and back, and each turn redrew an idle bar
+    /// (live:wm-rest, 11-18).
+    fn hold(&mut self, at: f64) {
+        // a warm badge cools HYSTERESIS under where it warmed, as an alarm clears: a reading on the
+        // edge turned it warm and back every second (11-17)
+        let warm_margin = if self.warm { WARM_MARGIN + HYSTERESIS } else { WARM_MARGIN };
+        let (mut level, mut edge) = (0.0f32, false);
         for (s, v) in self.sensors.iter().zip(&self.now) {
             let (Some(limit), false) = (s.limit, v.is_nan()) else { continue };
             if s.unit != Unit::Celsius {
                 continue;
             }
             level = level.max(((v - 30.0) / (limit - 30.0).max(1.0)).clamp(0.0, 1.0));
-            if heat == Heat::Normal && *v >= limit - WARM_MARGIN {
-                heat = Heat::Warm;
-            }
+            edge |= *v >= limit - warm_margin;
         }
+        // warm: near a limit for SUSTAIN_S, as an alarm needs over it
+        if !edge {
+            self.warm = false;
+            self.warm_since = None;
+        } else if !self.warm {
+            let since = *self.warm_since.get_or_insert(at);
+            self.warm = at - since >= SUSTAIN_S - 0.25;
+        }
+        // the column: the first reading shows at once; then a move of LEVEL_STEP or more shows
+        // once every reading for SUSTAIN_S kept to its side, as far as all of them went
+        let shown = *self.shown_level.get_or_insert(level);
+        let d = level - shown;
+        self.level_move = if d.abs() < LEVEL_STEP {
+            None
+        } else {
+            match self.level_move {
+                Some((since, went)) if (went > shown) == (d > 0.0) => {
+                    let went = if d > 0.0 { went.min(level) } else { went.max(level) };
+                    if at - since >= SUSTAIN_S - 0.25 {
+                        self.shown_level = Some(went);
+                        None
+                    } else {
+                        Some((since, went))
+                    }
+                }
+                _ => Some((at, level)),
+            }
+        };
+    }
+
+    fn compute_badge(&self) -> Badge {
+        let heat = if self.warns() {
+            Heat::Alarm
+        } else if self.warm && !self.quiet {
+            Heat::Warm
+        } else {
+            Heat::Normal
+        };
+        let level = self.shown_level.unwrap_or(0.0);
         // the tooltip: each group's hottest temperature, alarms named
         let mut parts: Vec<String> = Vec::new();
         for g in [Group::Cpu, Group::Gpu, Group::Storage] {
@@ -407,7 +487,7 @@ impl Temps {
         }
         let mut tooltip = if parts.is_empty() { "Temperatures".to_string() } else { parts.join(" \u{b7} ") };
         let hot: Vec<String> = self.sensors.iter().enumerate().filter(|(i, _)| self.alarmed(*i)).map(|(_, s)| s.name(true)).collect();
-        if !hot.is_empty() {
+        if !hot.is_empty() && !self.quiet {
             tooltip = format!("Too hot: {} \u{2014} {}", hot.join(", "), tooltip);
         }
         Badge { heat, level, tooltip }
@@ -506,6 +586,16 @@ impl Temps {
 // The sampler
 // ======================================================================
 
+/// Where the turned-off warning is kept: the file exists while it is off.
+fn quiet_path() -> std::path::PathBuf {
+    crate::theme::makepad_home().join("wm").join("temps-quiet")
+}
+
+/// Whether the person turned the warning off (read once, when sampling starts).
+pub fn quiet_saved() -> bool {
+    quiet_path().exists()
+}
+
 #[cfg(target_os = "linux")]
 /// Spawn the lifetime sampler worker: one [`Frame`] a second. Dropping the receiver ends it.
 /// Linux only for now: elsewhere no sensor is read and the bar shows no thermometer.
@@ -519,7 +609,7 @@ pub fn start_sampler(
     ),
     makepad_widgets::makepad_platform::thread::SpawnError,
 > {
-    use makepad_widgets::makepad_platform::thread::{CancellationToken, SignalToUI, ThreadOptions};
+    use makepad_widgets::makepad_platform::thread::{CancellationToken, ThreadOptions};
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = spawner.spawn_worker(
         ThreadOptions { name: Some("wm-temps".into()), ..Default::default() },
@@ -539,10 +629,11 @@ pub fn start_sampler(
                 let changed = sent.as_ref().is_none_or(|s| !Arc::ptr_eq(s, &sensors));
                 let frame = Frame { at, sensors: changed.then(|| sensors.clone()), values };
                 sent = Some(sensors);
+                // No UI signal: the WM's second tick takes the frames
+                // (`update_temps`).
                 if tx.send(frame).is_err() {
                     break;
                 }
-                SignalToUI::set_ui_signal();
                 round = round.wrapping_add(1);
                 let _ = wait.wait_until(at + 1.0);
             }
@@ -943,20 +1034,6 @@ mod linux {
             v.unwrap_or(f32::NAN)
         }
     }
-
-    /// What this machine reports, for a look on a node:
-    /// `cargo test --release -p makepad-app-wm temps_here -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn temps_here() {
-        let mut r = Reader::open();
-        let _ = r.read(0.0);
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-        let v = r.read(1.0);
-        for (s, v) in r.sensors().iter().zip(v) {
-            println!("{:?}/{:?} {} [{}] = {} limit {:?} crit {:?} ({})", s.group, s.kind, s.name(true), s.device, s.unit.format(v), s.limit, s.crit, s.key);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1046,9 +1123,82 @@ mod tests {
         let s = Arc::new(vec![sensor("Tctl", Kind::CpuPackage, Some(95.0))]);
         let mut t = Temps::default();
         t.push(frame(0.0, Some(s), &[89.0]));
-        assert_eq!(t.badge.heat, Heat::Warm);
-        assert!(t.badge.level > 0.8 && t.badge.level < 1.0);
+        assert_eq!(t.badge.heat, Heat::Normal, "a moment near the limit is not warm yet");
+        assert!(t.badge.level > 0.8 && t.badge.level < 1.0, "the first reading's column shows at once");
         assert!(t.badge.tooltip.contains("CPU 89"));
+        for k in 1..=4 {
+            t.push(frame(k as f64, None, &[88.0]));
+            assert_eq!(t.badge.heat, Heat::Normal, "{k} s near the limit");
+        }
+        t.push(frame(5.0, None, &[88.0]));
+        assert_eq!(t.badge.heat, Heat::Warm, "five seconds near the limit");
+        // a reading on the edge (warm from 87) keeps it warm: it turned every second (11-17)
+        for (k, v) in [86.0, 87.0, 86.0, 85.0, 86.0, 82.0].into_iter().enumerate() {
+            t.push(frame(6.0 + k as f64, None, &[v]));
+            assert_eq!(t.badge.heat, Heat::Warm, "{v} after warm");
+        }
+        // and cools HYSTERESIS under where it warmed, then warms again only at the margin
+        t.push(frame(12.0, None, &[81.0]));
+        assert_eq!(t.badge.heat, Heat::Normal);
+        t.push(frame(13.0, None, &[86.0]));
+        assert_eq!(t.badge.heat, Heat::Normal, "cool until the margin");
+        // a spike to the margin and back does not warm it: it warmed for a moment at rest (11-18)
+        t.push(frame(14.0, None, &[88.0]));
+        t.push(frame(15.0, None, &[84.0]));
+        assert_eq!(t.badge.heat, Heat::Normal, "a spike");
+        for k in 16..=20 {
+            t.push(frame(k as f64, None, &[87.0]));
+            assert_eq!(t.badge.heat, Heat::Normal, "{k}: under five seconds at the margin");
+        }
+        t.push(frame(21.0, None, &[87.0]));
+        assert_eq!(t.badge.heat, Heat::Warm);
+    }
+
+    #[test]
+    fn the_column_moves_for_a_change_that_holds() {
+        let s = Arc::new(vec![sensor("Tctl", Kind::CpuPackage, Some(95.0))]);
+        let at = |v: f32| (v - 30.0) / 65.0;
+        let mut t = Temps::default();
+        t.push(frame(0.0, Some(s), &[56.0]));
+        assert_eq!(t.badge.level, at(56.0));
+        // a busy machine's drift: a few degrees each second, either way, never five seconds to one
+        // side; the column stepped a pixel and back, and the bar redrew at rest (live:wm-rest)
+        for (k, v) in [60.0, 54.0, 61.0, 62.0, 57.0, 52.0, 59.0, 63.0, 60.0, 61.0, 55.0, 57.0].into_iter().enumerate() {
+            t.push(frame(1.0 + k as f64, None, &[v]));
+            assert_eq!(t.badge.level, at(56.0), "{v} at {} s", 1 + k);
+        }
+        // a rise that holds moves it, as far as every reading of the rise went
+        for (k, v) in [66.0, 70.0, 68.0, 69.0, 67.0].into_iter().enumerate() {
+            t.push(frame(13.0 + k as f64, None, &[v]));
+            assert_eq!(t.badge.level, at(56.0), "{v}: the rise has not held yet");
+        }
+        t.push(frame(18.0, None, &[70.0]));
+        assert_eq!(t.badge.level, at(66.0), "five seconds of the rise");
+        // and so does a fall
+        for k in 19..=24 {
+            t.push(frame(k as f64, None, &[50.0]));
+        }
+        assert_eq!(t.badge.level, at(50.0));
+        assert_eq!(t.badge.heat, Heat::Normal);
+    }
+
+    #[test]
+    fn a_turned_off_warning_keeps_the_alarm_but_neither_reddens_nor_opens() {
+        let s = Arc::new(vec![sensor("Tctl", Kind::CpuPackage, Some(95.0))]);
+        let mut t = Temps { quiet: true, ..Temps::default() };
+        let mut opened = 0;
+        for k in 0..=8 {
+            opened += t.push(frame(k as f64, if k == 0 { Some(s.clone()) } else { None }, &[98.0])).episode_started as u32;
+        }
+        assert!(t.any_alarm() && !t.warns());
+        assert_eq!(opened, 0, "no panel opens while the warning is off");
+        assert_eq!(t.badge.heat, Heat::Normal);
+        assert!(!t.badge.tooltip.contains("Too hot"));
+        // turned back on (as `set_quiet` does, without the saved file): the badge is red at once
+        t.quiet = false;
+        t.badge = t.compute_badge();
+        assert!(t.warns());
+        assert_eq!(t.badge.heat, Heat::Alarm);
     }
 
     #[test]

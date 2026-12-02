@@ -53,7 +53,7 @@ impl Service {
             #[cfg(not(target_arch = "wasm32"))]
             Service::Devhub => {
                 // the app's Off glyph (hollow pupil) at half strength: dim like the AI Hub's
-                use makepad_devhub::tray_glyph::{alpha, Glyph, SIZE};
+                use makepad_devhub_conf::tray_glyph::{alpha, Glyph, SIZE};
                 let dim: Vec<u8> = alpha(Glyph::Off).iter().map(|a| a / 2).collect();
                 makepad_shell_kit::ui::glyph_texture(cx, SIZE, SIZE, &dim)
             }
@@ -105,8 +105,17 @@ impl WmTrays {
 
     /// What the bar shows, in tray order; the services' off slots last.
     pub fn bar(&self) -> Vec<BarTray> {
-        let mut bar: Vec<BarTray> = self.entries.iter().map(|e| BarTray { glyph: e.glyph.clone(), tooltip: e.relay.tooltip.clone() }).collect();
-        bar.extend(self.off.iter().map(|(service, glyph)| BarTray { glyph: glyph.clone(), tooltip: service.tooltip().to_string() }));
+        use crate::shell::bar::TrayId;
+        let mut bar: Vec<BarTray> = self.entries.iter().map(|e| BarTray {
+            id: TrayId::App { client: e.client, tray: e.relay.tray },
+            glyph: e.glyph.clone(),
+            tooltip: e.relay.tooltip.clone(),
+        }).collect();
+        bar.extend(self.off.iter().map(|(service, glyph)| BarTray {
+            id: TrayId::Off(*service as u8),
+            glyph: glyph.clone(),
+            tooltip: service.tooltip().to_string(),
+        }));
         bar
     }
 
@@ -185,5 +194,10 @@ mod tests {
         assert_eq!(t.off_at(1), Some(Service::Devhub));
         assert_eq!(t.off_at(2), None);
         assert_eq!(t.bar()[1].tooltip, "devhub \u{b7} off \u{2014} click to start");
+        use crate::shell::bar::TrayId;
+        t.entries.push(Entry { client: 7, relay: RelayTray { tray: 3, ..Default::default() }, glyph: None });
+        assert_eq!(t.bar().iter().map(|t| t.id).collect::<Vec<_>>(), [
+            TrayId::App { client: 7, tray: 3 }, TrayId::Off(Service::AiHub as u8), TrayId::Off(Service::Devhub as u8),
+        ], "live slots carry the client and tray, off slots carry their service");
     }
 }

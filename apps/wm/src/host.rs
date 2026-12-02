@@ -14,11 +14,11 @@
 
 use makepad_widgets::*;
 
-/// Seconds since the program started, monotonic, on every platform. The
-/// only clock the desk keeps time with: `std::time::Instant` is not
-/// implemented on wasm32 and traps on first use.
+/// The only clock the desk keeps time with. Under `--virtual-clock` it gives
+/// app time advanced by `step`. Otherwise it gives real monotonic seconds.
+/// `std::time::Instant` is not implemented on wasm32 and traps on first use.
 pub fn now() -> f64 {
-    Cx::monotonic_now()
+    makepad_widgets::makepad_platform::remote::app_clock::now().unwrap_or_else(Cx::monotonic_now)
 }
 
 /// Seconds since the Unix epoch, as the platform knows them.

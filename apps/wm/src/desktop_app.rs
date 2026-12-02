@@ -651,15 +651,10 @@ impl App {
             self.minimize_desktop(cx, client);
             return true;
         }
+        // Super+Z is the app's undo (the Mac-style editing keys): the snap
+        // picker opens from the maximise button.
         if style == DesktopStyle::Windows {
             match e.key_code {
-                KeyCode::KeyZ => {
-                    let area=crate::spacewarp::band_of(self.desk_area(cx));
-                    let anchor=self.desk(cx).borrow::<WmDesk>().and_then(|d|d.chrome_button_rect(client,ChromeHit::Maximize));
-                    self.state_mut().snap.picker=Some(crate::snap::Picker::new(client,area,anchor));
-                    self.state_mut().snap.area=Some(area);
-                    self.redraw_all(cx);
-                }
                 KeyCode::ArrowUp => self.maximise_toggle(cx, client),
                 KeyCode::ArrowDown => {
                     if self
@@ -717,7 +712,11 @@ impl App {
                         match control {
                             ChromeHit::Close => self.request_close(cx, client),
                             ChromeHit::Minimize => self.minimize_desktop(cx, client),
-                            ChromeHit::Maximize => self.fullscreen_toggle(cx, client),
+                            // The green button: full screen, as on every window (own_chrome.rs).
+                            ChromeHit::Maximize => {
+                                let state = self.own_chrome_state(client);
+                                self.window_action(cx, client, crate::own_chrome::green_button(state));
+                            }
                             _ => {}
                         }
                     }
@@ -793,12 +792,15 @@ impl App {
                             // A parked window's title: drag moves it, a click
                             // brings it to the centre (never a double click).
                             let parked = self.warp_is_parked(cx, client);
+                            let now = crate::host::now();
                             let double = !parked && self.title_press.is_some_and(|(c, time, pos)| {
-                                c == client && e.time - time < 0.35 && (pos - p).length() < 5.0
+                                c == client && now - time < 0.35 && (pos - p).length() < 5.0
                             });
-                            self.title_press = if parked { None } else { Some((client, e.time, p)) };
+                            self.title_press = if parked { None } else { Some((client, now, p)) };
                             if double {
-                                self.maximise_toggle(cx, client);
+                                // Maximise in place, as on every caption (own_chrome.rs).
+                                let state = self.own_chrome_state(client);
+                                self.window_action(cx, client, crate::own_chrome::caption_double_click(state));
                             } else {
                                 self.begin_drag_on(cx, client, p, false, false);
                             }

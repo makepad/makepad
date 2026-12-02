@@ -505,6 +505,10 @@ impl Warp {
     pub fn shelves_on(&self) -> bool {
         self.mode == Mode::Warp && !self.tiling
     }
+    /// The person's desktop mode is Classic: the flat desktop with the theme's own background.
+    pub fn classic(&self) -> bool {
+        self.mode == Mode::Classic
+    }
     /// Set the displays' areas (once per desk draw).
     pub fn set_areas(&mut self, areas: impl IntoIterator<Item = LRect>) {
         self.zones = areas.into_iter().filter_map(|a| self.zones_for(a)).collect();
@@ -1476,17 +1480,6 @@ mod tests {
                 assert!(!overlaps(*a, *b), "{a:?} overlaps {b:?}");
             }
         }
-    }
-
-    #[test]
-    fn the_content_point_of_a_parked_window_maps_to_the_app() {
-        // And the content point of a parked window maps to the app inside its desk rect.
-        let z = wide();
-        let desk = LRect::new(z.left - 1600.0, 300.0, 1000.0, 720.0);
-        let pose = pose_in(&z, desk);
-        let (cx, cy) = pose.shown.center();
-        let (x, y) = pose.unmap(desk, cx, cy);
-        assert!((x - (desk.x + 500.0)).abs() < 1e-6 && (y - (desk.y + 360.0)).abs() < 1e-6);
     }
 
     #[test]

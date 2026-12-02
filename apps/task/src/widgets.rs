@@ -1553,6 +1553,8 @@ pub struct ProcessTable {
     #[rust]
     rows: Vec<Row>,
     #[rust]
+    row_keys: Vec<ProcKey>,
+    #[rust]
     built_version: Option<u64>,
     /// The frozen order (keys) while Freeze is on.
     #[rust]
@@ -1569,13 +1571,14 @@ pub struct ProcessTable {
 
 impl ProcessTable {
     /// Filter → sort → (freeze) → (tree + fold) → rows, all on the view sample.
-    fn rebuild(&mut self, model: &Model) {
+    fn rebuild(&mut self, model: &Model) -> bool {
         self.sparks.clear();
         let Some(sample) = model.view_sample().cloned() else {
             self.rows.clear();
+            self.row_keys.clear();
             self.sample = None;
             self.figures = None;
-            return;
+            return false;
         };
         let figures = Figures::new(&model.store, &sample);
         let records = &sample.processes;
@@ -1645,8 +1648,12 @@ impl ProcessTable {
         } else {
             kept.into_iter().map(|index| Row { index, depth: 0, children: 0 }).collect()
         };
+        let new: Vec<ProcKey> = self.rows.iter().map(|r| sample.processes[r.index].key()).collect();
+        let moved = rows_moved_between(&self.row_keys, &new);
+        self.row_keys = new;
         self.sample = Some(sample);
         self.figures = Some(figures);
+        moved
     }
 
     fn row_of(&self, key: ProcKey) -> Option<usize> {
@@ -1816,7 +1823,9 @@ impl Widget for ProcessTable {
         let rebuilt = self.built_version != Some(model.version);
         if rebuilt {
             self.built_version = Some(model.version);
-            self.rebuild(model);
+            if self.rebuild(model) {
+                self.view.data_grid(cx, ids!(process_grid)).rows_moved(cx);
+            }
         }
         let selected_row = model.selected.and_then(|key| self.row_of(key));
         let sort = self.fit.sort_indicator(&model.columns);

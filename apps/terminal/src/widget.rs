@@ -247,6 +247,30 @@ script_mod! {
         draw_cell_bg +: {}
         draw_underline +: {}
         draw_cursor +: {}
+        // a host's mark, centred under everything the terminal draws (`watermark_width`)
+        draw_watermark +: {}
+        draw_bell +: {
+            bell: instance(0.0)
+            pixel: fn() {
+                let alpha = 0.12 * self.bell
+                return vec4(alpha, alpha, alpha, alpha)
+            }
+        }
+        animator: Animator{
+            bell: {
+                default: @off
+                on: AnimatorState{
+                    from: {all: Forward {duration: 0.04}}
+                    redraw: true
+                    apply: {draw_bell: {bell: 1.0}}
+                }
+                off: AnimatorState{
+                    from: {all: Forward {duration: 0.11}}
+                    redraw: true
+                    apply: {draw_bell: {bell: 0.0}}
+                }
+            }
+        }
     }
 }
 
@@ -369,7 +393,26 @@ pub struct TerminalPresentationFrame {
     pub border_color: Vec4f,
 }
 
-#[derive(Script, Widget)]
+#[derive(Debug, Default, PartialEq, Eq)]
+enum BellFlash {
+    #[default]
+    None,
+    Rising,
+}
+
+impl BellFlash {
+    /// Every bell starts or restarts the single rise timeout.
+    fn ring(&mut self) -> bool {
+        *self = Self::Rising;
+        true
+    }
+
+    fn settle(&mut self) {
+        *self = Self::None;
+    }
+}
+
+#[derive(Script, Widget, Animator)]
 pub struct MpTerm {
     #[uid]
     uid: WidgetUid,
@@ -379,6 +422,8 @@ pub struct MpTerm {
     walk: Walk,
     #[layout]
     layout: Layout,
+    #[apply_default]
+    animator: Animator,
     #[redraw]
     #[live]
     draw_bg: DrawQuad,
@@ -396,6 +441,17 @@ pub struct MpTerm {
     draw_underline: DrawTermUnderline,
     #[live]
     draw_cursor: DrawTermCursor,
+    #[live]
+    draw_bell: DrawQuad,
+    /// A host's mark (`draw_watermark.svg`), centred in the terminal under the cells, the
+    /// text and the selection, still while the text scrolls, in the text colour at
+    /// `watermark_alpha`; at most half the terminal wide. 0 (the default) draws none.
+    #[live]
+    draw_watermark: DrawSvg,
+    #[live]
+    watermark_width: f64,
+    #[live(0.05)]
+    watermark_alpha: f32,
     #[live(10.0)]
     font_size: f64,
     #[live(6.0)]
@@ -460,7 +516,9 @@ pub struct MpTerm {
     #[rust]
     select_scroll_frame: NextFrame,
     #[rust]
-    bell_frames: u8,
+    bell: BellFlash,
+    #[rust]
+    bell_timer: Timer,
     #[rust]
     last_mouse_cell: Option<(u32, u32, u8)>,
     /// Background alpha (focused, unfocused): Omarchy's window opacity rule
@@ -498,10 +556,14 @@ impl ScriptHook for MpTerm {
     fn on_after_apply(
         &mut self,
         vm: &mut ScriptVm,
-        _apply: &Apply,
+        apply: &Apply,
         _scope: &mut Scope,
         _value: ScriptValue,
     ) {
+        // Bell animation changes only its overlay, not the font or theme.
+        if apply.is_animate() {
+            return;
+        }
         self.glyph_cache.clear();
         let style = desktop_style::current_style(vm);
         let retro = matches!(
@@ -1451,6 +1513,16 @@ impl MpTerm {
         self.draw_bg.draw_abs(cx, self.rect);
     }
 
+    fn draw_watermark(&mut self, cx: &mut Cx2d, fg: Rgb) {
+        let side = self.watermark_width.min(self.rect.size.x * 0.5).min(self.rect.size.y);
+        if side <= 0.0 {
+            return;
+        }
+        self.draw_watermark.color = Self::rgb_to_vec4(fg, self.watermark_alpha);
+        let pos = self.rect.pos + (self.rect.size - dvec2(side, side)) * 0.5;
+        self.draw_watermark.draw_abs(cx, Rect { pos, size: dvec2(side, side) });
+    }
+
     fn draw_terminal(&mut self, cx: &mut Cx2d) {
         // The session moves out of self for the draw so cached-glyph and
         // selection helpers can borrow self freely.
@@ -1492,6 +1564,7 @@ impl MpTerm {
             default_bg
         };
         self.draw_terminal_background(cx, bg_fill, global_inverse);
+        self.draw_watermark(cx, if global_inverse { default_bg } else { default_fg });
 
         let screen = session.terminal.screen();
         let rows = screen.rows;
@@ -1781,13 +1854,12 @@ impl MpTerm {
             }
         }
 
-        // Bell flash.
-        if self.bell_frames > 0 {
-            self.bell_frames -= 1;
-            self.draw_cell_bg.new_draw_call(cx);
-            self.draw_cell_bg.color = vec4(1.0, 1.0, 1.0, 0.06 * self.bell_frames as f32);
-            self.draw_cell_bg.draw_abs(cx, self.rect);
-            self.draw_bg.redraw(cx);
+        // Layer 5: the bell wash has its own shader above the cells and ink.
+        let mut bell = [0.0];
+        self.draw_bell.draw_vars.get_instance(cx, id!(bell), &mut bell);
+        if self.bell != BellFlash::None || bell[0] != 0.0 {
+            self.draw_bell.new_draw_call(cx);
+            self.draw_bell.draw_abs(cx, self.rect);
         }
 
         // Scrollback position indicator.
@@ -1819,6 +1891,7 @@ impl MpTerm {
     fn pump_session(&mut self, cx: &mut Cx) {
         let mut actions: Vec<MpTermAction> = Vec::new();
         let mut needs_redraw = false;
+        let mut ring_bell = false;
         if let Some(session) = self.session.as_mut() {
             if session.drain() {
                 needs_redraw = true;
@@ -1834,7 +1907,7 @@ impl MpTerm {
                         actions.push(MpTermAction::TitleChanged(title))
                     }
                     TermEvent::Bell => {
-                        self.bell_frames = 6;
+                        ring_bell = self.bell.ring();
                         actions.push(MpTermAction::Bell);
                         needs_redraw = true;
                     }
@@ -1862,6 +1935,13 @@ impl MpTerm {
             if session.exited {
                 actions.push(MpTermAction::Exited);
             }
+        }
+        if ring_bell {
+            cx.stop_timer(self.bell_timer);
+            // Playing the current state is a no-op, so reset before restarting.
+            self.animator_cut(cx, ids!(bell.off));
+            self.animator_play(cx, ids!(bell.on));
+            self.bell_timer = cx.start_timeout(0.04);
         }
         for action in actions {
             cx.widget_action(self.uid, action);
@@ -1927,6 +2007,16 @@ impl Widget for MpTerm {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if self.animator_handle_event(cx, event).must_redraw() {
+            self.draw_bg.redraw(cx);
+        }
+        if self.bell_timer.is_event(event).is_some() {
+            self.bell_timer = Timer::empty();
+            self.bell.settle();
+            self.animator_play(cx, ids!(bell.off));
+            self.draw_bg.redraw(cx);
+        }
+
         if matches!(event, Event::Drag(_) | Event::Drop(_)) && !self.read_only {
             match event.drag_hits(cx, self.area) {
                 DragHit::Drag(drag) => {
@@ -2068,6 +2158,7 @@ impl Widget for MpTerm {
                 self.handle_scroll(cx, &e);
             }
             Hit::KeyFocus(_) => {
+                cx.set_key_focus_takes_text(self.area, !self.read_only);
                 if let Some(session) = self.session.as_mut() {
                     if session.terminal.modes.get(Mode::FocusEvent) {
                         session.write(b"\x1b[I");
@@ -2107,7 +2198,7 @@ impl Widget for MpTerm {
                         KeyAction::Press
                     };
                     self.send_key(cx, key, &e.modifiers, action, "", 0);
-                } else if e.modifiers.control && !e.modifiers.logo {
+                } else if e.modifiers.control && !e.modifiers.logo && !clipboard_chord(&e.modifiers, e.key_code) {
                     if let Some(ch) = e.key_code.to_char(e.modifiers.shift) {
                         let key = letter_key(ch).unwrap_or(Key::Unidentified);
                         let action = if e.is_repeat {
@@ -2131,7 +2222,10 @@ impl Widget for MpTerm {
                     return;
                 }
                 if e.was_paste {
-                    self.paste(cx, &e.input);
+                    // Ctrl+V is ^V here (its key goes to the shell); Super+V pastes
+                    if !control_chord(&cx.keyboard.held_modifiers()) {
+                        self.paste(cx, &e.input);
+                    }
                 } else {
                     let filtered: String = e
                         .input
@@ -2149,7 +2243,8 @@ impl Widget for MpTerm {
                     }
                 }
             }
-            Hit::TextCopy(e) => {
+            // Ctrl+C is the interrupt (its key goes to the shell), never a copy; Super+C copies
+            Hit::TextCopy(e) if !control_chord(&cx.keyboard.held_modifiers()) => {
                 if let Some(text) = self.selected_text() {
                     *e.response.borrow_mut() = Some(text);
                 }
@@ -2157,6 +2252,19 @@ impl Widget for MpTerm {
             _ => {}
         }
     }
+}
+
+/// A Control chord as the shell takes it (Control without Logo or Shift: Ctrl-C is the
+/// interrupt, Ctrl-V the literal next): the platform's copy chord and paste text, which come for
+/// Control or Logo, are not the terminal's then. Super-C/V (the Mac-style keys, a Mac's Cmd over
+/// Desk Link) and Ctrl+Shift+C/V (the Linux terminal's) copy and paste.
+fn control_chord(held: &KeyModifiers) -> bool {
+    held.control && !held.logo && !held.shift
+}
+
+/// Ctrl+Shift+C / Ctrl+Shift+V: the terminal's copy and paste, not keys for the shell.
+fn clipboard_chord(modifiers: &KeyModifiers, key: KeyCode) -> bool {
+    modifiers.control && modifiers.shift && !modifiers.logo && matches!(key, KeyCode::KeyC | KeyCode::KeyV)
 }
 
 impl MpTerm {
@@ -2264,4 +2372,57 @@ fn letter_key(ch: char) -> Option<Key> {
         },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clipboard_chord, control_chord, BellFlash};
+    use makepad_widgets::{KeyCode, KeyModifiers};
+
+    /// Ctrl-C and Ctrl-V are the shell's (interrupt, literal next); Super-C/V and
+    /// Ctrl+Shift+C/V are the terminal's copy and paste.
+    #[test]
+    fn control_chords_are_the_shells_and_super_chords_copy() {
+        let m = |control, shift, logo| KeyModifiers { control, shift, logo, alt: false };
+        assert!(control_chord(&m(true, false, false)), "Ctrl-C does not copy, Ctrl-V does not paste");
+        assert!(!control_chord(&m(false, false, true)), "Super-C copies, Super-V pastes");
+        assert!(!control_chord(&m(true, true, false)), "Ctrl+Shift+C copies, Ctrl+Shift+V pastes");
+        assert!(!control_chord(&m(true, false, true)), "Ctrl+Super: the Super chord's");
+        assert!(!control_chord(&m(false, false, false)), "a menu's copy (nothing held) copies");
+        assert!(clipboard_chord(&m(true, true, false), KeyCode::KeyC) && clipboard_chord(&m(true, true, false), KeyCode::KeyV));
+        assert!(!clipboard_chord(&m(true, false, false), KeyCode::KeyC), "Ctrl-C goes to the shell");
+        assert!(!clipboard_chord(&m(true, true, false), KeyCode::KeyD), "Ctrl+Shift+D goes to the shell");
+    }
+
+    #[test]
+    fn bell_ring_starts_rising() {
+        let mut bell = BellFlash::default();
+        assert!(bell.ring());
+        assert_eq!(bell, BellFlash::Rising);
+    }
+
+    #[test]
+    fn bell_ring_while_rising_requests_restart() {
+        let mut bell = BellFlash::default();
+        assert!(bell.ring());
+        assert!(bell.ring());
+        assert_eq!(bell, BellFlash::Rising);
+    }
+
+    #[test]
+    fn bell_settle_clears_rising() {
+        let mut bell = BellFlash::Rising;
+        bell.settle();
+        assert_eq!(bell, BellFlash::None);
+        bell.settle();
+        assert_eq!(bell, BellFlash::None);
+    }
+
+    #[test]
+    fn bell_ring_then_settle_finishes() {
+        let mut bell = BellFlash::default();
+        assert!(bell.ring());
+        bell.settle();
+        assert_eq!(bell, BellFlash::None);
+    }
 }

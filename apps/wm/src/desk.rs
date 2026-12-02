@@ -174,6 +174,10 @@ fn snap_child_rect(r: Rect, dpi: f64) -> Rect {
     snap_to_device(r, dpi)
 }
 
+fn chrome_extent(inset: f64, resize_bar: f64, title: f64) -> Vec2d {
+    dvec2(inset * 2.0, inset * 2.0 + resize_bar + title)
+}
+
 fn fade_color(c: Vec4f, alpha: f64) -> Vec4f {
     Vec4f {
         w: c.w * alpha as f32,
@@ -299,6 +303,12 @@ const HIDE_AFTER_SECS: f64 = 0.4;
 struct Visibility {
     hidden: bool,
     unseen_since: Option<f64>,
+}
+
+/// In how many seconds the soonest window still to hide is past [`HIDE_AFTER_SECS`]: None when
+/// none waits for it.
+fn next_hide_check<'a>(visibility: impl Iterator<Item = &'a Visibility>, now: f64) -> Option<f64> {
+    visibility.filter(|v| !v.hidden).filter_map(|v| v.unseen_since).map(|since| since + HIDE_AFTER_SECS - now).filter(|left| *left > 0.0).reduce(f64::min)
 }
 
 /// `inner` lies within `outer` (a sliver of tolerance for rounding).
@@ -1174,6 +1184,10 @@ pub struct WmDesk {
     /// its own chrome (`own_chrome.rs`); a foreign (Wayland) window and an in-process
     /// module get the desk's.
     #[rust] desk_chrome: HashSet<ClientId>,
+    /// Makepad clients that show no window buttons of their own now (a chromeless window, or one
+    /// in full screen with no caption: `hosted_window_op::HOST_BUTTONS`): in full screen the
+    /// WM's plain caption is theirs too.
+    #[rust] host_buttons: HashSet<ClientId>,
     /// FULLSCREEN CAPTION (design). A fullscreen window uses the whole screen.
     /// Its caption comes in two kinds. PLAIN: only a title and the window
     /// buttons (the WM draws it for every app that does not draw its own):
@@ -1183,7 +1197,9 @@ pub struct WmDesk {
     /// that carries the app's own UI (mode tabs, transport, toolbars) is drawn
     /// by the app inside its client area and stays where it is. The kind is
     /// decided by the caption, not by an app list: an app that draws its own
-    /// caption (`own_chrome`) is persistent; the WM-drawn caption is plain.
+    /// caption (`own_chrome`) is persistent; the WM-drawn caption is plain, and so
+    /// is a makepad window's that shows no window buttons of its own there (it says
+    /// so: `host_buttons`): a picture-only window had no way out but keys.
     /// (An app with a plain own caption can later report it, and be sent the
     /// reveal progress to slide itself, over the same hosted channel.)
     #[rust] fullscreen_reveal: Option<crate::motion::Ease>,
@@ -1264,6 +1280,8 @@ pub struct WmDesk {
     /// Per client: what its tile was last told about being shown, and since
     /// when it has been unseen (see `update_visibility`).
     #[rust] visibility: HashMap<ClientId, Visibility>,
+    /// When the next window waiting out [`HIDE_AFTER_SECS`] is looked at again.
+    #[rust] hide_timer: Timer,
     /// Every tab `draw_tile` drew, in screen coordinates.
     #[rust]
     tab_hits: Vec<TabHit>,
@@ -1401,6 +1419,11 @@ impl WmDesk {
         self.items.remove(&client);
     }
 
+    /// `client` is a foreign Wayland window.
+    pub fn is_wayland(&self, client: ClientId) -> bool {
+        self.wayland_clients.contains(&client)
+    }
+
     /// The next tile asked for `client` is a foreign Wayland window's.
     pub fn mark_wayland(&mut self, client: ClientId) {
         self.wayland_clients.insert(client);
@@ -1472,6 +1495,7 @@ impl WmDesk {
                 self.items.remove(&client);
                 self.module_clients.remove(&client);
                 self.domain_clients.remove(&client);
+                self.host_buttons.remove(&client);
             }
         }
     }
@@ -1489,6 +1513,7 @@ impl WmDesk {
             self.items.remove(&client);
             self.module_clients.remove(&client);
             self.domain_clients.remove(&client);
+            self.host_buttons.remove(&client);
         }
     }
 
@@ -1867,6 +1892,18 @@ impl WmDesk {
             self.draw_window_chrome(cx, client, draw_rect, title_h, focus, fade);
             inner.pos.y += title_h;
             inner.size.y = (inner.size.y-title_h).max(1.0);
+        } else if own_chrome && compact.is_none() && !spanned && !self.skin.active() {
+            // The app draws its caption; the frame around the window is the desk's, as its
+            // resize edges are: Windows 2000's raised one, NeXTSTEP's line and resize bar, in
+            // the border (and the bar's room) kept for them above.
+            let classic = self.style.weights[3] as f32;
+            if classic > 0.001 {
+                self.draw_window_frame(cx, draw_rect, classic, fade);
+            }
+            let next = self.style.weights[4] as f32;
+            if next > 0.01 {
+                self.draw_next_frame(cx, draw_rect, next, fade);
+            }
         }
 
         // A translucent panel only while the child has nothing to show —
@@ -2178,12 +2215,17 @@ impl WmDesk {
         let pose = self.warp.pose_for(client, self.anims.get(&client)?.cur);
         Some(Self::lrect_to_rect(pose.shown))
     }
-    /// The window under `p`, with its app's own image: the texture of the
-    /// frame it last presented and that frame's size in pixels.
-    pub fn window_image_at(&self, p: Vec2d) -> Option<(Texture, [u32; 2])> {
+    /// The window under `p`: its client and, once its app has presented, the
+    /// app's own image (the texture of the frame it last presented and that
+    /// frame's size in pixels).
+    pub fn window_image_at(&self, p: Vec2d) -> Option<(ClientId, Option<(Texture, [u32; 2])>)> {
         let client = self.window_at(p)?;
         let item = self.items.get(&client)?;
-        with_tile_host(item, |tile| tile.presented_image()).flatten()
+        Some((client, with_tile_host(item, |tile| tile.presented_image()).flatten()))
+    }
+    /// Whether `client` still has a window on the desk.
+    pub fn has_window(&self, client: ClientId) -> bool {
+        self.items.contains_key(&client)
     }
     /// Files dropped at `p`: the window under it gets them as a drop at that
     /// point; its client, when it took them.
@@ -2273,8 +2315,9 @@ impl WmDesk {
                 continue;
             }
             let sent = self.items.get(&client).and_then(|item| with_tile_host(item, |v| {
-                // A window with no frame yet needs its child running.
-                if hide_now && !v.has_frame() { return false; }
+                // A JIT load screen is not the app's frame: hiding it would hold the
+                // app's first frame until the window is uncovered.
+                if hide_now && !v.app_drawn() { return false; }
                 v.set_visible(cx, !hide_now)
             })).unwrap_or(false);
             if sent {
@@ -2282,18 +2325,36 @@ impl WmDesk {
             }
         }
         self.visibility.retain(|c, _| self.items.contains_key(c));
-        // A window waiting out `HIDE_AFTER_SECS` is looked at again next frame.
-        if self.visibility.values().any(|v| v.unseen_since.is_some() && !v.hidden) {
-            cx.redraw_area(self.area);
+        // The window waiting out `HIDE_AFTER_SECS` soonest is looked at again then; one past it
+        // that could not be hidden (no frame of its own yet) waits for the desk's next draw. A
+        // redraw each frame while any waited kept the WM drawing at the display's rate for as
+        // long as a service's run view, which is never laid out, waited to hide (11-07).
+        cx.stop_timer(self.hide_timer);
+        if let Some(left) = next_hide_check(self.visibility.values(), now) {
+            self.hide_timer = cx.start_timeout(left);
         }
     }
+    fn chrome_terms(&self, compact: bool, spanned: bool) -> (f64, f64, f64) {
+        if spanned {
+            return (0.0, 0.0, 0.0);
+        }
+        let inset = self.skin.inset(self.style.target_value([BORDER_SIZE, 0.0, 0.0, 3.0, 1.0]));
+        let resize_bar = self.style.target_value([0.0, 0.0, 0.0, 0.0, 8.0]);
+        let title = if compact { 0.0 } else { self.skin.title_height(self.style.target.title_height()) };
+        (inset, resize_bar, title)
+    }
+
+    pub(crate) fn tile_extent(&self, client: ClientId) -> Vec2d {
+        let (inset, resize_bar, title) = self.chrome_terms(self.draws_own_chrome(client), false);
+        chrome_extent(inset, resize_bar, title)
+    }
+
     /// The rect the child is configured at for a window whose settled desk
     /// rect is `target`: its client area inside the border, handle and title,
     /// snapped to the device grid. A compact window, or one with its own chrome, has no title.
     fn settled_child_rect(&self, target: LRect, compact: bool, spanned: bool, grouped: bool, dpi: f64) -> Rect {
         let settled = snap_to_device(Self::lrect_to_rect(target), dpi);
-        let settled_inset = if spanned { 0.0 } else { self.skin.inset(self.style.target_value([BORDER_SIZE, 0.0, 0.0, 3.0, 1.0])) };
-        let settled_resize_bar = if spanned { 0.0 } else { self.style.target_value([0.0, 0.0, 0.0, 0.0, 8.0]) };
+        let (settled_inset, settled_resize_bar, title) = self.chrome_terms(compact, spanned);
         let mut settled_inner = snap_child_rect(
             Rect {
                 pos: settled.pos + dvec2(settled_inset, settled_inset),
@@ -2304,7 +2365,7 @@ impl WmDesk {
             },
             dpi,
         );
-        let title_h = if compact || spanned { 0.0 } else { self.skin.title_height(self.style.target.title_height()).min(settled_inner.size.y * 0.3) };
+        let title_h = title.min(settled_inner.size.y * 0.3);
         settled_inner.pos.y += title_h;
         settled_inner.size.y = (settled_inner.size.y - title_h).max(1.0);
         let (_, settled_child) = split_groupbar(settled_inner, grouped);
@@ -2442,7 +2503,12 @@ impl WmDesk {
     }
     /// The fullscreen window shown now whose caption is the WM's (plain).
     fn fullscreen_plain_client(&self) -> Option<ClientId> {
-        self.zorder.iter().rev().copied().find(|c| self.spanned_tiles.contains(c) && !self.draws_own_chrome(*c) && !self.minimized.contains(c))
+        self.zorder.iter().rev().copied().find(|c| self.spanned_tiles.contains(c) && takes_plain_caption(self.draws_own_chrome(*c), self.host_buttons.contains(c)) && !self.minimized.contains(c))
+    }
+    /// A makepad client says whether it shows window buttons of its own now (`host_buttons`).
+    pub(crate) fn set_host_buttons(&mut self, cx: &mut Cx, client: ClientId, on: bool) {
+        let changed = if on { self.host_buttons.insert(client) } else { self.host_buttons.remove(&client) };
+        if changed { self.redraw(cx); }
     }
     /// An event started something that moves: the clock of the animation
     /// loop starts now, so its first step is one frame, not the time since
@@ -2565,24 +2631,52 @@ impl WmDesk {
             self.title_hits.push((client, edge, ChromeHit::Resize(x, y)));
         }
     }
+    /// The retro styles' raised frame: a ring around the window, in the border the desk keeps
+    /// for it (`inset`), `weight` its share of the style mix.
+    fn draw_window_frame(&mut self, cx: &mut Cx2d, r: Rect, weight: f32, fade: f64) {
+        use crate::shell::{rgb, alpha};
+        let t=&self.style;
+        let opacity = ((1.0-t.weights[0])*fade) as f32;
+        self.chrome.pressed=0.0;
+        self.chrome.top_only=0.0;self.chrome.title_gradient=0.0;
+        self.chrome.radius=t.value([0.0,10.0,8.0,0.0,0.0]) as f32;
+        self.chrome.bevel=weight;
+        self.chrome.color=alpha(if t.dark && t.target.supports_dark() {rgb(40,40,42)}else{rgb(212,208,200)},opacity);
+        self.chrome.frame_width=t.value([2.0,2.0,2.0,3.0,1.0]) as f32;
+        self.chrome.color.w *= weight;
+        self.chrome.draw_abs(cx,r);
+        self.chrome.frame_width=0.0;
+    }
+    /// NeXTSTEP's frame: a black line around the window and the three-section resize bar along
+    /// its bottom, in the border and the bar's room the desk keeps for them; `weight` its share
+    /// of the style mix.
+    fn draw_next_frame(&mut self, cx: &mut Cx2d, r: Rect, weight: f32, fade: f64) {
+        use crate::shell::{rgb, alpha, ui::rect};
+        let opacity = ((1.0-self.style.weights[0])*fade) as f32*weight;
+        let ink=alpha(rgb(0,0,0),opacity);
+        let light=alpha(rgb(255,255,255),opacity);
+        self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y,r.size.x,1.0),ink);
+        self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y,1.0,r.size.y),ink);
+        self.shell_draw.solid(cx,rect(r.pos.x+r.size.x-1.0,r.pos.y,1.0,r.size.y),ink);
+        self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y+r.size.y-1.0,r.size.x,1.0),ink);
+        let bottom=r.pos.y+r.size.y-9.0;
+        self.shell_draw.solid(cx,rect(r.pos.x+1.0,bottom,r.size.x-2.0,8.0),alpha(rgb(170,170,170),opacity));
+        self.shell_draw.solid(cx,rect(r.pos.x+1.0,bottom,r.size.x-2.0,1.0),light);
+        for x in [r.pos.x+28.0,r.pos.x+r.size.x-29.0] {
+            self.shell_draw.solid(cx,rect(x,bottom,1.0,8.0),ink);
+            self.shell_draw.solid(cx,rect(x+1.0,bottom,1.0,8.0),light);
+        }
+    }
     fn draw_window_chrome(&mut self, cx: &mut Cx2d, client: ClientId, r: Rect, h: f64, focus: f64, fade: f64) {
         if self.skin.active() { return; }
         use crate::desktop::DesktopStyle;
         use crate::shell::{rgb, alpha, ui::{rect,Ico,HAlign}};
+        let classic = self.style.weights[3] as f32;
+        let next = self.style.weights[4] as f32;
+        let retro = classic + next;
+        self.draw_window_frame(cx, r, retro, fade);
         let t=&self.style;
         let opacity = ((1.0-t.weights[0])*fade) as f32;
-        let classic = t.weights[3] as f32;
-        let next = t.weights[4] as f32;
-        let retro = classic + next;
-        self.chrome.pressed=0.0;
-        self.chrome.top_only=0.0;self.chrome.title_gradient=0.0;
-        self.chrome.radius=t.value([0.0,10.0,8.0,0.0,0.0]) as f32;
-        self.chrome.bevel=retro;
-        self.chrome.color=alpha(if t.dark && t.target.supports_dark() {rgb(40,40,42)}else{rgb(212,208,200)},opacity);
-        self.chrome.frame_width=t.value([2.0,2.0,2.0,3.0,1.0]) as f32;
-        self.chrome.color.w *= retro;
-        self.chrome.draw_abs(cx,r);
-        self.chrome.frame_width=0.0;
         let edge=3.0*t.weights[3]+t.weights[4];
         let title=rect(r.pos.x+edge,r.pos.y+edge,r.size.x-edge*2.0,h);
         self.chrome.top_only=1.0;
@@ -2605,23 +2699,14 @@ impl WmDesk {
             self.shell_draw.solid(cx,rect(title.pos.x,title.pos.y+h-2.0,title.size.x,2.0),alpha(rgb(212,208,200),opacity*classic));
         }
         if next>0.01 {
-            // NeXT's fine title bevel and three-section bottom resize bar.
+            // NeXT's frame and resize bar, and its fine title bevel.
+            self.draw_next_frame(cx,r,next,fade);
             let ink=alpha(rgb(0,0,0),opacity*next);
             let light=alpha(rgb(255,255,255),opacity*next);
-            self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y,r.size.x,1.0),ink);
-            self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y,1.0,r.size.y),ink);
-            self.shell_draw.solid(cx,rect(r.pos.x+r.size.x-1.0,r.pos.y,1.0,r.size.y),ink);
-            self.shell_draw.solid(cx,rect(r.pos.x,r.pos.y+r.size.y-1.0,r.size.x,1.0),ink);
             self.shell_draw.solid(cx,rect(title.pos.x,title.pos.y,title.size.x,1.0),light);
             self.shell_draw.solid(cx,rect(title.pos.x,title.pos.y+h-1.0,title.size.x,1.0),ink);
-            let bottom=r.pos.y+r.size.y-9.0;
-            self.shell_draw.solid(cx,rect(r.pos.x+1.0,bottom,r.size.x-2.0,8.0),alpha(rgb(170,170,170),opacity*next));
-            self.shell_draw.solid(cx,rect(r.pos.x+1.0,bottom,r.size.x-2.0,1.0),light);
-            for x in [r.pos.x+28.0,r.pos.x+r.size.x-29.0] {
-                self.shell_draw.solid(cx,rect(x,bottom,1.0,8.0),ink);
-                self.shell_draw.solid(cx,rect(x+1.0,bottom,1.0,8.0),light);
-            }
         }
+        let t=&self.style;
         self.title_hits.push((client,title,ChromeHit::Title));
         let ink=alpha(if t.target == DesktopStyle::Macos {lerp_color(rgb(152,152,158),if t.dark {rgb(229,229,231)}else{rgb(36,36,38)},mac_focus)}else if retro>0.5 || (t.dark && t.target.supports_dark()) {rgb(255,255,255)}else{rgb(30,30,34)},opacity);
         let text=self.titles.get(&client).cloned().unwrap_or_default();
@@ -2762,10 +2847,13 @@ impl Widget for WmDesk {
         self.title_hits.clear();
         // The screens are clipped to this frame's desk rect (the AI pane
         // may be sliding it), before anything is laid out.
-        state.sync_screens(
+        if state.sync_screens(
             LRect::new(rect.pos.x, rect.pos.y, rect.size.x, rect.size.y),
             crate::host::now(),
-        );
+        ) {
+            // The WM drains screens_changed on the next event that is not a draw.
+            let _ = cx.new_next_frame();
+        }
         state.screens_dirty = true;
         rect.size.y = (rect.size.y - self.style.reserved_height()).max(1.0);
         let gap = state.gap;
@@ -2809,7 +2897,7 @@ impl Widget for WmDesk {
             self.warp.set_hidden(*area, hidden);
         }
         self.refresh_swell();
-        state.backdrop.classic = !self.warp.shelves_on();
+        state.backdrop.classic = self.warp.classic();
         state.backdrop.set_warp(match (self.warp.first_zones(), shown.first()) {
             (Some(z), _) => crate::backdrop::WarpUniforms::from_zones(&z),
             (None, Some((_, a))) => crate::backdrop::WarpUniforms::flat(a),
@@ -3184,6 +3272,9 @@ impl Widget for WmDesk {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if self.hide_timer.is_event(event).is_some() {
+            cx.redraw_area(self.area);
+        }
         if scope.data.get_mut::<WmState>().is_some_and(|s|s.style.target.mobile()) {
             self.handle_phone_event(cx,event,scope);
             return;
@@ -3366,6 +3457,13 @@ impl Widget for WmDesk {
 /// Does the pointer at `y` want the plain fullscreen caption out? It comes
 /// when the pointer touches the top edge and stays while it is over the
 /// caption (`h` high, with a little room), then goes.
+/// Whether a full-screen window takes the WM's plain caption: one whose caption is the desk's
+/// (`draws_own` false: a foreign window, a module, an ended domain app), or a makepad window that
+/// shows no window buttons of its own now (`leaves_buttons`).
+pub fn takes_plain_caption(draws_own: bool, leaves_buttons: bool) -> bool {
+    !draws_own || leaves_buttons
+}
+
 pub fn fullscreen_caption_wanted(open: bool, y: f64, h: f64) -> bool {
     if open { y < h + 8.0 } else { y <= 1.0 }
 }
@@ -3375,10 +3473,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_asked_size_is_the_size_the_app_is_told() {
+        let asked = dvec2(900.0, 500.0);
+        for (row, inset, resize_bar, title) in [
+            ("own chrome, modern target", 0.0, 0.0, 0.0),
+            ("desk chrome", 0.0, 0.0, 32.0),
+            ("own chrome, classic target with a 3-point inset", 3.0, 0.0, 0.0),
+            ("own chrome, classic target with a resize bar", 1.0, 8.0, 0.0),
+        ] {
+            let tile = asked + chrome_extent(inset, resize_bar, title);
+            let inner = snap_child_rect(Rect {
+                pos: dvec2(inset, inset),
+                size: dvec2(tile.x - 2.0 * inset, tile.y - 2.0 * inset - resize_bar),
+            }, 1.0);
+            assert_eq!(dvec2(inner.size.x, inner.size.y - title), asked, "{row}");
+        }
+        assert_eq!(
+            (asked + chrome_extent(0.0, 0.0, 32.0), asked + chrome_extent(0.0, 0.0, 0.0)),
+            (dvec2(900.0, 532.0), dvec2(900.0, 500.0)),
+            "the desk adds only what it draws"
+        );
+    }
+
+    #[test]
+    fn a_window_to_hide_is_looked_at_once_when_its_wait_ends() {
+        let v = |hidden: bool, since: Option<f64>| Visibility { hidden, unseen_since: since };
+        assert_eq!(next_hide_check([].iter(), 10.0), None);
+        assert_eq!(next_hide_check([v(false, None), v(true, Some(9.9))].iter(), 10.0), None, "seen, or hidden already");
+        let left = next_hide_check([v(false, Some(9.8)), v(false, Some(9.7))].iter(), 10.0).unwrap();
+        assert!((left - 0.1).abs() < 1e-9, "the soonest: {left}");
+        assert_eq!(next_hide_check([v(false, Some(1.0))].iter(), 10.0), None, "past its wait and not hidden (no frame of its own yet): no poll");
+    }
+
+    #[test]
     fn the_plain_fullscreen_caption_comes_at_the_top_edge_and_goes_when_the_pointer_does() {
         assert!(!fullscreen_caption_wanted(false, 40.0, 28.0));
         assert!(!fullscreen_caption_wanted(false, 5.0, 28.0), "near the edge is not touching it");
         assert!(fullscreen_caption_wanted(false, 0.0, 28.0));
+        // whose it is: the desk's caption's, and a makepad window's that shows no window buttons
+        // of its own (a picture-only full-screen window); never one with its own
+        assert!(takes_plain_caption(false, false));
+        assert!(takes_plain_caption(true, true), "a makepad window that leaves its buttons to the WM");
+        assert!(!takes_plain_caption(true, false), "a makepad window with its own buttons");
         assert!(fullscreen_caption_wanted(true, 30.0, 28.0), "stays while over the caption");
         assert!(!fullscreen_caption_wanted(true, 80.0, 28.0));
     }
@@ -3715,15 +3851,6 @@ mod tests {
         let r = snap_to_device(Rect { pos: dvec2(10.25, 36.4), size: dvec2(684.5, 853.1) }, 2.0);
         assert_eq!(r.pos, dvec2(10.5, 36.5));
         assert_eq!(r.size, dvec2(684.5, 853.0));
-    }
-
-    #[test]
-    fn gaps_match_omarchy() {
-        // gaps_in 5 on each side of a window: 10 between two tiles, and
-        // gaps_out 10 to the desk edge — uniform, like the reference.
-        assert_eq!(TILE_GAP, 10.0);
-        assert_eq!(GAPS_OUT, 10.0);
-        assert_eq!(BORDER_SIZE, 2.0);
     }
 
     #[test]

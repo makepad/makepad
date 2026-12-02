@@ -68,6 +68,8 @@ pub struct MpDomainView {
     #[rust(1.0f32)] fade: f32,
     #[rust(true)] takes_key_focus: bool,
     #[rust] serial: u64,
+    /// The child's frames so far (`TileHost::presents`): `serial` also moves on a new window.
+    #[rust] frames: u64,
     /// The app ended: its card has the desk's title bar (`WmDesk::set_own_chrome`).
     #[rust] desk_chrome: bool,
     #[rust] chrome_press: ChromePresses,
@@ -156,6 +158,7 @@ impl MpDomainView {
             self.tell_visible(cx, false);
         }
         self.first_frame.get_or_insert_with(crate::host::now);
+        self.frames += 1;
         self.serial += 1;
         self.redraw(cx);
     }
@@ -233,6 +236,7 @@ impl TileHost for MpDomainView {
     fn set_close_crop(&mut self, crop: Option<(Vec2d, Vec2d)>) { self.crop = crop; }
     fn set_fade(&mut self, fade: f32) { self.fade = fade; }
     fn content_serial(&self) -> Option<u64> { self.has_frame().then_some(self.serial) }
+    fn presents(&self) -> u64 { self.frames }
     /// The same `HostedVisible` a process child gets, as an app message to the domain's window:
     /// a covered domain holds its frames (except for a remote request that needs one).
     fn set_visible(&mut self, cx: &mut Cx, visible: bool) -> bool {
@@ -311,6 +315,7 @@ impl Widget for MpDomainView {
         {
             let Some(client) = self.client else { return };
             let hit = event.hits(cx, self.area);
+            let origin_flags = if cx.injected_by().is_some() { input::MOD_INJECTED } else { 0 };
             let (Some(domain), Some(window)) = (self.domain, self.window) else {
                 if matches!(hit, Hit::FingerDown(_)) {
                     self.focus_keyboard(cx);
@@ -326,35 +331,35 @@ impl Widget for MpDomainView {
                     self.last_pointer = self.local(e.abs, e.rect);
                     cx.widget_action(self.uid, crate::run_view::MpRunViewAction::Clicked { client });
                     cx.hal_forward_mouse_down(domain, window, self.local(e.abs, e.rect),
-                        e.device.mouse_button().unwrap_or(MouseButton::PRIMARY).bits(), modifiers(&e.modifiers));
+                        e.device.mouse_button().unwrap_or(MouseButton::PRIMARY).bits(), modifiers(&e.modifiers) | origin_flags);
                     if !self.desk_chrome && e.device.mouse_button().unwrap_or(MouseButton::PRIMARY) == MouseButton::PRIMARY {
                         let query = self.chrome_press.begin(e.abs, self.last_pointer);
                         cx.hal_query_child_drag(domain, window, query.id, self.last_pointer);
                     }
                 }
-                Hit::FingerMove(e) => cx.hal_forward_mouse_move(domain, window, self.local(e.abs, e.rect), modifiers(&e.modifiers)),
-                Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => cx.hal_forward_mouse_move(domain, window, self.local(e.abs, e.rect), modifiers(&e.modifiers)),
+                Hit::FingerMove(e) => cx.hal_forward_mouse_move(domain, window, self.local(e.abs, e.rect), modifiers(&e.modifiers) | origin_flags),
+                Hit::FingerHoverIn(e) | Hit::FingerHoverOver(e) => cx.hal_forward_mouse_move(domain, window, self.local(e.abs, e.rect), modifiers(&e.modifiers) | origin_flags),
                 Hit::FingerUp(e) => {
                     self.chrome_press.end();
                     let p = self.local(e.abs, e.rect);
                     let button = e.device.mouse_button().unwrap_or(MouseButton::PRIMARY).bits();
                     if e.cancelled {
-                        cx.hal_forward(domain, window, &RawEvent::mouse_cancel(Id::NONE, p.x, p.y, button, modifiers(&e.modifiers)), &[]);
-                    } else { cx.hal_forward_mouse_up(domain, window, p, button, modifiers(&e.modifiers)); }
+                        cx.hal_forward(domain, window, &RawEvent::mouse_cancel(Id::NONE, p.x, p.y, button, modifiers(&e.modifiers) | origin_flags), &[]);
+                    } else { cx.hal_forward_mouse_up(domain, window, p, button, modifiers(&e.modifiers) | origin_flags); }
                 }
                 Hit::FingerHoverOut(e) => {
                     let p = self.local(e.abs, e.rect);
                     cx.hal_forward(domain, window, &RawEvent::mouse_leave(Id::NONE, p.x, p.y), &[]);
                 }
-                Hit::FingerScroll(e) => cx.hal_forward_scroll(domain, window, self.local(e.abs, e.rect), e.scroll, e.phase, modifiers(&e.modifiers)),
-                Hit::KeyDown(e) => cx.hal_forward(domain, window, &RawEvent::key_down(Id::NONE, e.key_code.to_index(), e.is_repeat, modifiers(&e.modifiers)), &[]),
-                Hit::KeyUp(e) => cx.hal_forward(domain, window, &RawEvent::key_up(Id::NONE, e.key_code.to_index(), modifiers(&e.modifiers)), &[]),
+                Hit::FingerScroll(e) => cx.hal_forward_scroll(domain, window, self.local(e.abs, e.rect), e.scroll, e.phase, modifiers(&e.modifiers) | origin_flags),
+                Hit::KeyDown(e) => cx.hal_forward(domain, window, &RawEvent::key_down(Id::NONE, e.key_code.to_index(), e.is_repeat, modifiers(&e.modifiers) | origin_flags), &[]),
+                Hit::KeyUp(e) => cx.hal_forward(domain, window, &RawEvent::key_up(Id::NONE, e.key_code.to_index(), modifiers(&e.modifiers) | origin_flags), &[]),
                 Hit::TextInput(e) => {
                     let data = Range { off: 0, len: e.input.len() as u32 };
                     let raw = if e.replace_last {
                         RawEvent::ime(Id::NONE, input::ime::COMMIT, 0, 1, data)
                     } else {
-                        RawEvent::text(Id::NONE, if e.was_paste { input::text::PASTE } else { input::text::TYPED }, data)
+                        RawEvent::text(Id::NONE, if e.was_paste { input::text::PASTE } else { input::text::TYPED }, data, origin_flags)
                     };
                     cx.hal_forward(domain, window, &raw, e.input.as_bytes());
                 }

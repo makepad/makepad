@@ -11,8 +11,9 @@ use makepad_ai_hub_panel::hub_control::{ComputeMode, FleetHub, HubCommand};
 pub struct HubLink {
     /// Decided at first use: `Some(None)` when this WM runs no hub.
     link: Option<Option<Link>>,
-    /// Whether a game is being played (`local_use`): what the hub was last told.
-    gaming: Option<bool>,
+    ui_reserve_mb: Option<u64>,
+    /// Game state and reserve last reported to the hub.
+    local_use: Option<(bool, Option<u64>)>,
     /// The settings turn the WM's hub off: an app an earlier WM left running is stopped.
     stop_leftover: bool,
     /// No LAN address yet (a boot before the DHCP lease): when it was last looked for. The
@@ -21,7 +22,7 @@ pub struct HubLink {
 }
 
 /// How often a WM that found no LAN address for its hub looks again.
-const LAN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const LAN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What [`HubLink::make`] decided.
 enum Made {
@@ -42,6 +43,14 @@ struct Link {
 }
 
 impl HubLink {
+    pub fn set_ui_reserve_mb(&mut self, mb: Option<u64>) {
+        self.ui_reserve_mb = mb;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(Some(link)) = self.link.as_mut() {
+            link.app.set_ui_reserve_mb(mb);
+        }
+    }
+
     /// `processes`: this build can start child processes (`App::processes`). Decided at first
     /// use.
     fn link(&mut self, processes: bool) -> Option<&mut Link> {
@@ -69,9 +78,9 @@ impl HubLink {
         {
             let (path, conf) = crate::hub_app::load_conf();
             if !(processes && conf.enabled) {
-                makepad_widgets::log!("wm: the WM starts no AI Hub (off in {}, or a hidden or in-process WM)", path.display());
-                // Only the settings' own `enabled = off`: a hidden test WM leaves the real one alone.
-                self.stop_leftover = processes && std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_none();
+                makepad_widgets::log!("wm: the WM starts no AI Hub (off in {}, or a hidden, leased, second or in-process WM)", path.display());
+                // Only the settings' own `enabled = off`: a guest WM leaves the real one alone.
+                self.stop_leftover = processes && !crate::hub_app::guest_wm();
                 return Made::None;
             }
             let Some(base) = conf.base_url() else { return Made::NoLanYet };
@@ -79,7 +88,9 @@ impl HubLink {
             if !conf.model.is_empty() {
                 crate::host::set_child_env("MAKEPAD_AI_MODEL", std::ffi::OsStr::new(&conf.model));
             }
-            Made::Link(Link { hub: FleetHub::start(base), app: crate::hub_app::HubApp::new(&crate::hub_app::AI_HUB, path, conf) })
+            let mut app = crate::hub_app::HubApp::new(&crate::hub_app::AI_HUB, path, conf);
+            app.set_ui_reserve_mb(self.ui_reserve_mb);
+            Made::Link(Link { hub: FleetHub::start(base), app })
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -98,12 +109,18 @@ impl HubLink {
         None
     }
 
+    /// The WM session restart its app's start needs (the user's service manager is down).
+    #[cfg(target_os = "linux")]
+    pub fn session_restart(&self) -> Option<crate::hub_app::SessionRestart> {
+        self.link.as_ref()?.as_ref()?.app.session_restart().cloned()
+    }
+
     /// The hub is off in the node's settings (`enabled = off`, its Quit): the bar keeps a dim
     /// slot whose click starts it. False for a WM that runs none of its own (hidden, in-process).
     pub fn is_off(&self, processes: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !processes || std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some() && std::env::var_os(makepad_ai_hub::node_conf::CONF_ENV).is_none() {
+            if !processes || crate::hub_app::stays_out(makepad_ai_hub::node_conf::CONF_ENV) {
                 return false;
             }
             !makepad_ai_hub::node_conf::NodeConf::load_from(&makepad_ai_hub::node_conf::NodeConf::path()).enabled
@@ -117,12 +134,12 @@ impl HubLink {
 
     /// The person asked for the AI Hub from the launcher: after its Quit (or with the settings
     /// off) it is turned on again (`enabled = on` in `ai-hub.conf`) and starts; with it running
-    /// there is nothing to do. False where this WM runs no hub of its own (a hidden or
+    /// there is nothing to do. False where this WM runs no hub of its own (a guest or
     /// in-process WM), so the launcher falls back to its ordinary start.
     pub fn start_from_launcher(&mut self, processes: bool, now: f64) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !processes || std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some() && std::env::var_os(makepad_ai_hub::node_conf::CONF_ENV).is_none() {
+            if !processes || crate::hub_app::stays_out(makepad_ai_hub::node_conf::CONF_ENV) {
                 return false;
             }
             let path = makepad_ai_hub::node_conf::NodeConf::path();
@@ -157,7 +174,20 @@ impl HubLink {
         let link = self.link(processes);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(link) = link {
+            link.app.set_jobs(link.hub.jobs());
+            if let Some(outcome) = link.hub.take_idle_stop() {
+                link.app.idle_stop(outcome);
+            }
             link.app.tick(now);
+            // its swap's stop runs on the control client's worker, right after a fresh read
+            if let Some(pid) = link.app.take_stop_ask() {
+                link.hub.stop_when_idle(Box::new(move || {
+                    #[cfg(unix)]
+                    makepad_app_host::launch::signal_group(pid, false);
+                    #[cfg(not(unix))]
+                    let _ = pid;
+                }));
+            }
             return;
         }
         #[cfg(target_arch = "wasm32")]
@@ -188,16 +218,17 @@ impl HubLink {
     /// Once a second: whether a game is being played (`local_use`). The hub hears of a change
     /// (and of the state at the start; the control client tells a restarted hub again).
     pub fn set_gaming(&mut self, processes: bool, gaming: bool) {
-        let was = self.gaming;
-        if was == Some(gaming) {
+        let was = self.local_use;
+        let ui_reserve_mb = self.ui_reserve_mb;
+        if was == Some((gaming, ui_reserve_mb)) {
             return;
         }
         let Some(link) = self.link(processes) else { return };
-        if was.is_some() {
+        if was.is_some_and(|(prev, _)| prev != gaming) {
             makepad_widgets::log!("wm: {}: telling the AI hub", if gaming { "a game is being played" } else { "play ended" });
         }
-        link.hub.send(HubCommand::LocalUse { gaming });
-        self.gaming = Some(gaming);
+        link.hub.send(HubCommand::LocalUse { gaming, ui_reserve_mb });
+        self.local_use = Some((gaming, ui_reserve_mb));
     }
 
     /// Give GPU memory back to the UI (`gpu_yield`).

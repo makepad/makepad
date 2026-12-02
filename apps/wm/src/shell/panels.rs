@@ -35,6 +35,14 @@ use super::{alpha, darker, CtrlState, ShellTokens};
 #[cfg(target_os = "linux")]
 #[path = "panels_linux.rs"]
 mod linux;
+
+/// The restart row's words and its confirm step's, by what happens to the apps: a keeping WM's
+/// restart leaves them open and the new WM takes them back (`adopt::leaves_apps`); a WM that keeps
+/// nothing closes them.
+#[cfg(target_os = "linux")]
+pub(crate) fn restart_row_label(keeps_apps: bool) -> (&'static str, &'static str) {
+    if keeps_apps { ("Restart desktop (apps stay open)", "Apps stay open") } else { ("Restart desktop now \u{b7} apps will close", "Apps will close") }
+}
 /// The temperature tray's flyout.
 #[path = "temps_panel.rs"]
 mod temps_view;
@@ -53,7 +61,7 @@ use {std::sync::Arc, super::system_linux::SystemSnapshot};
 #[cfg(target_os = "linux")]
 use makepad_widgets::makepad_platform::linux_display::LinuxDisplaySnapshot;
 #[cfg(target_os = "linux")]
-use {linux::{Chooser, DpiDrag}, super::display_menu::{Change, CustomField, DisplayTrials}, makepad_widgets::makepad_platform::linux_display::DisplayPacing};
+use {linux::{Chooser, DisplayDraft, DisplayDrag, DpiDrag, DropAt}, super::display_menu::{CustomField, DisplayTrials, Place}, makepad_widgets::makepad_platform::linux_display::DisplayPacing};
 #[cfg(target_os = "linux")]
 use super::display_layout::{SavedVirtual, VirtualSize};
 
@@ -196,11 +204,11 @@ impl PanelKind {
         }
     }
 
-    /// `contentWidth` — 560 for the calendar, 520 for the temperature graphs, 300 for a tray
-    /// menu, 380 for the rest.
+    /// `contentWidth` — 560 for the calendar and the Display menu (its arrangement
+    /// diagram), 520 for the temperature graphs, 300 for a tray menu, 380 for the rest.
     pub fn content_width(self) -> f64 {
         match self {
-            PanelKind::Clock => 560.0,
+            PanelKind::Clock | PanelKind::Monitor => 560.0,
             PanelKind::Temps => 520.0,
             PanelKind::Tray(_) => 300.0,
             _ => 380.0,
@@ -371,9 +379,11 @@ enum Hit {
     DeskLinkDisconnect(u32),
     /// An enabled item of the open tray menu (its id).
     TrayItem(u64),
-    /// The temperature panel's range chip (`temps_view::RANGES`), its Live chip, a graph (pan).
+    /// The temperature panel's range chip (`temps_view::RANGES`), its Live chip, a graph (pan),
+    /// and its Warnings chip (the over-limit warning on or off).
     TempsRange(usize),
     TempsLive,
+    TempsWarn,
     TempsPlot(usize),
     #[cfg(target_os = "linux")]
     PairXbox(usize),
@@ -391,24 +401,30 @@ enum Hit {
     /// The scale slider: live while dragged, saved on release.
     #[cfg(target_os = "linux")]
     DpiScaleSlider,
-    /// The arrangement switch: `false` Extended, `true` Mirror.
+    /// The arrangement diagram: a monitor's chip (`display_chips`) and a
+    /// screen's box, pressed to pick or dragged; the optimise-for choice of
+    /// a mirror (`display_optimise`).
     #[cfg(target_os = "linux")]
-    Arrangement(bool),
-    /// In Mirror, the screen (row) the desktop is sized for.
+    DisplayChip(usize),
     #[cfg(target_os = "linux")]
-    OptimiseFor(usize),
-    /// A screen row's move button: the row (left to right) and the
-    /// direction, -1 left or +1 right.
+    DisplayBox(usize),
     #[cfg(target_os = "linux")]
-    ScreenMove(usize, i32),
-    /// A screen row's "Make main".
+    DisplayOptimise(usize),
+    /// The picked monitor's details: Make main, a Move to choice
+    /// (`display_moves`), its resolution and refresh pickers.
     #[cfg(target_os = "linux")]
-    ScreenMain(usize),
-    /// A screen row's resolution and refresh pickers.
+    DisplayMakeMain,
     #[cfg(target_os = "linux")]
-    ScreenResolution(usize),
+    DisplayMoveTo(usize),
     #[cfg(target_os = "linux")]
-    ScreenRate(usize),
+    OutputResolution,
+    #[cfg(target_os = "linux")]
+    OutputRate,
+    /// Send the draft, or drop it.
+    #[cfg(target_os = "linux")]
+    DisplayApply,
+    #[cfg(target_os = "linux")]
+    DisplayDiscard,
     /// A chip of the unfolded picker (`chooser_changes`).
     #[cfg(target_os = "linux")]
     ChooserItem(usize),
@@ -586,25 +602,42 @@ pub struct ShellPanel {
     #[cfg(target_os = "linux")]
     #[rust]
     anchor_screen: Rect,
-    /// The connector names behind the drawn screen rows (left to right,
-    /// then the screens outside the desktop), so a click lands on the
-    /// screen that was shown, never on whatever a fresh inventory put at
-    /// that index.
+    /// The Display menu's changes not applied yet (`linux::DisplayDraft`).
     #[cfg(target_os = "linux")]
     #[rust]
-    screen_targets: Vec<String>,
-    /// How many of `screen_targets` are in the desktop (the movable ones).
+    display_draft: Option<DisplayDraft>,
+    /// The monitor whose details show, by connector (`None`: the main
+    /// screen's).
     #[cfg(target_os = "linux")]
     #[rust]
-    screen_placed: usize,
-    /// The screen whose picker is unfolded, by name, and which picker.
+    display_selected: Option<String>,
+    /// A press on the arrangement diagram: a click, or a drag under way.
+    #[cfg(target_os = "linux")]
+    #[rust]
+    display_drag: Option<DisplayDrag>,
+    /// What each drawn diagram hit stands for, bound at draw time, so a
+    /// press lands on what was shown: the chips' monitors, the drop
+    /// targets, the Move to choices and the optimise-for choices.
+    #[cfg(target_os = "linux")]
+    #[rust]
+    display_chips: Vec<String>,
+    #[cfg(target_os = "linux")]
+    #[rust]
+    display_drops: Vec<(DropAt, Rect)>,
+    #[cfg(target_os = "linux")]
+    #[rust]
+    display_moves: Vec<Place>,
+    #[cfg(target_os = "linux")]
+    #[rust]
+    display_optimise: Vec<String>,
+    /// The monitor whose picker is unfolded, by name, and which picker.
     #[cfg(target_os = "linux")]
     #[rust]
     chooser: Option<(String, Chooser)>,
-    /// The change behind each drawn `Hit::ChooserItem`, bound at draw time.
+    /// The monitor and mode behind each drawn `Hit::ChooserItem`.
     #[cfg(target_os = "linux")]
     #[rust]
-    chooser_changes: Vec<Change>,
+    chooser_changes: Vec<(String, Option<String>)>,
     /// The change being tried and the notes, as the WM last polled them,
     /// and when (`Cx::monotonic_now`), for the revert countdown.
     #[cfg(target_os = "linux")]
@@ -643,6 +676,11 @@ pub struct ShellPanel {
     #[cfg(target_os = "linux")]
     #[rust]
     pub restart_waiting: bool,
+    /// The WM keeps its apps through its restart (`adopt::leaves_apps`): the restart row says
+    /// they stay open, else that they close (`restart_row_label`).
+    #[cfg(target_os = "linux")]
+    #[rust]
+    pub restart_keeps_apps: bool,
     /// The saved render-on GPU (`None` is Auto): the WM's working layout,
     /// so a pick shows at once. The render-on list checks it.
     #[cfg(target_os = "linux")]
@@ -667,12 +705,6 @@ pub struct ShellPanel {
     #[cfg(target_os = "linux")]
     #[rust]
     pointer_settings: bool,
-    /// A source the renderer was asked for and has not yet named as the
-    /// primary, with when it was asked. The WM clears it on observation
-    /// or reports it after a bounded wait.
-    #[cfg(target_os = "linux")]
-    #[rust]
-    pub display_source_pending: Option<(String, f64)>,
     /// Escape cancelled a scale preview: its key-up is taken too, so no
     /// tile sees half a key press.
     #[cfg(target_os = "linux")]
@@ -819,6 +851,10 @@ impl ShellPanel {
             self.device_scroll = 0;
             self.chooser = None;
             self.chooser_changes.clear();
+            // An unapplied draft goes with the menu; it opens on what runs.
+            self.display_draft = None;
+            self.display_selected = None;
+            self.display_drag = None;
             self.pace_open = false;
             self.pace_targets.clear();
             self.virtual_size_open = false;
@@ -969,13 +1005,16 @@ impl ShellPanel {
             PanelKind::Clock => 470.0,
             PanelKind::Audio => self.audio_height(),
             PanelKind::Power => 300.0,
-            PanelKind::Monitor => self.monitor_height(),
+            PanelKind::Monitor => {
+                let body = self.card_rect(screen, kind, 0.0).size.x - (pad + tok.popups.border_width) * 2.0;
+                self.monitor_height(body)
+            }
             PanelKind::Network => self.network_height(),
             PanelKind::Bluetooth => 150.0,
             #[cfg(target_os = "linux")]
             PanelKind::Gamepad if self.headset_view => self.headset_height(),
             PanelKind::Gamepad => 136.0 + 68.0 * (self.data.game_controllers.controllers.len()
-                + self.data.game_controllers.batteries.len() + self.data.game_controllers.receivers.len()
+                + self.data.game_controllers.inputs.len() + self.data.game_controllers.batteries.len() + self.data.game_controllers.receivers.len()
                 + self.headset_list_rows()) as f64,
             PanelKind::Tray(_) => self.tray_menu_height(),
             PanelKind::DeskLink => 52.0 + makepad_desk_link_panel::VIEWER_ROW * self.data.desk_link.len().max(1) as f64,
@@ -1072,9 +1111,10 @@ impl ShellPanel {
         let fg = tok.popups.text;
         let inventory = self.data.game_controllers.clone();
         let (hero, mut rest) = cut_top(body, 52.0);
-        // The headset row comes right after the controllers.
+        // The keyboards and mice come after the controllers, then the headset row.
+        let inputs = inventory.inputs.len();
         let headsets = self.headset_list_rows();
-        let count = inventory.controllers.len() + headsets + inventory.batteries.len();
+        let count = inventory.controllers.len() + inputs + headsets + inventory.batteries.len();
         let status = if count == 0 { "No devices detected".into() } else { format!("{count} devices") };
         self.d.panel_hero(cx, hero, &tok, fg, Ico::Gamepad, "Controllers & devices", &status, 0.0);
         let rows = count + inventory.receivers.len();
@@ -1088,14 +1128,20 @@ impl ShellPanel {
             let detail = controller.battery.as_ref().map_or("Connected".into(), |b| format!("Battery: {b}"));
             self.d.panel_hero(cx, row, &tok, fg, Ico::Gamepad, &controller.name, &detail, 0.0);
         }
+        for (index, device) in inventory.inputs.iter().enumerate() {
+            if !visible.contains(&(inventory.controllers.len() + index)) { continue; }
+            let (row, next) = cut_top(rest, 68.0); rest = next;
+            let icon = if device.kind == super::game_controllers::DeviceKind::Keyboard { Ico::Keyboard } else { Ico::Mouse };
+            self.d.panel_hero(cx, row, &tok, fg, icon, &device.name, &device.detail(), 0.0);
+        }
         #[cfg(target_os = "linux")]
         for index in 0..headsets {
-            if !visible.contains(&(inventory.controllers.len() + index)) { continue; }
+            if !visible.contains(&(inventory.controllers.len() + inputs + index)) { continue; }
             let (row, next) = cut_top(rest, 68.0); rest = next;
             self.draw_headset_row(cx, row);
         }
         for (index, battery) in inventory.batteries.iter().enumerate() {
-            if !visible.contains(&(inventory.controllers.len() + headsets + index)) { continue; }
+            if !visible.contains(&(inventory.controllers.len() + inputs + headsets + index)) { continue; }
             let (row, next) = cut_top(rest, 68.0); rest = next;
             use super::game_controllers::DeviceKind;
             let icon = match battery.kind {
@@ -2361,7 +2407,7 @@ impl ShellPanel {
                 command = Some(WifiCommand::SetPowered(!on));
             }
             WifiHit::Refresh => {
-                self.wifi.scan_requested_at = Some(Cx::monotonic_now());
+                self.wifi.scan_requested_at = Some(crate::host::now());
                 self.wifi.dismiss_notice();
                 command = Some(WifiCommand::Scan);
             }
@@ -2420,6 +2466,7 @@ impl ShellPanel {
             || self.pace_open
             || self.virtual_size_open
             || self.dpi_drag.is_some()
+            || self.display_drag.is_some()
             || self.restart_confirm
             || self.gpu_picker
 
@@ -2451,7 +2498,14 @@ impl ShellPanel {
                 return true;
             }
         }
-        // Escape folds a screen's picker, or drops a restart confirm; the
+        // Escape drops what the diagram carries where it was.
+        if e.key_code == KeyCode::Escape && self.display_drag.is_some() {
+            self.display_drag = None;
+            self.swallow_escape_up = true;
+            self.redraw(cx);
+            return true;
+        }
+        // Escape folds a monitor's picker, or drops a restart confirm; the
         // Display panel stays.
         if e.key_code == KeyCode::Escape && (self.chooser.is_some() || self.pace_open || self.virtual_size_open || self.restart_confirm) {
             self.close_chooser();
@@ -2539,7 +2593,7 @@ impl ShellPanel {
 #[cfg(not(target_os = "linux"))]
 impl ShellPanel {
     fn audio_height(&self) -> f64 { 300.0 }
-    fn monitor_height(&self) -> f64 { 240.0 }
+    fn monitor_height(&self, _width: f64) -> f64 { 240.0 }
     fn network_height(&self) -> f64 {
         150.0
     }
@@ -2575,6 +2629,8 @@ impl Widget for ShellPanel {
             }
         }
         match event {
+            #[cfg(target_os = "linux")]
+            Event::MouseMove(e) if self.display_drag.is_some() => self.display_drag_to(cx, e.abs),
             Event::MouseMove(e) => {
                 if let Some(hit) = self.dragging {
                     let v = self.slider_value(hit, e.abs);
@@ -2642,13 +2698,14 @@ impl Widget for ShellPanel {
                     }
                     #[cfg(target_os = "linux")]
                     Some(hit @ (Hit::DevicePicker(_) | Hit::Device(_, _) | Hit::InputMute
-                        | Hit::Arrangement(_) | Hit::OptimiseFor(_)
-                        | Hit::ScreenMove(..) | Hit::ScreenMain(_) | Hit::ScreenResolution(_) | Hit::ScreenRate(_)
-                        | Hit::ChooserItem(_) | Hit::TrialKeep | Hit::TrialRevert | Hit::PacePicker | Hit::PaceItem(_)
+                        | Hit::DisplayOptimise(_) | Hit::DisplayMakeMain | Hit::DisplayMoveTo(_) | Hit::OutputResolution | Hit::OutputRate
+                        | Hit::DisplayApply | Hit::DisplayDiscard | Hit::ChooserItem(_) | Hit::TrialKeep | Hit::TrialRevert | Hit::PacePicker | Hit::PaceItem(_)
                         | Hit::Desktop(_) | Hit::VirtualSizePicker | Hit::VirtualSizeItem(_) | Hit::VirtualCustom(..) | Hit::VirtualPanels(_)
                         | Hit::RestartDesktop | Hit::RestartConfirm | Hit::RestartCancel
                         | Hit::GpuPicker
                         | Hit::Gpu(_) | Hit::PointerSettings | Hit::NaturalScroll(_))) => self.system_press(cx, hit),
+                    #[cfg(target_os = "linux")]
+                    Some(hit @ (Hit::DisplayChip(_) | Hit::DisplayBox(_))) => self.display_press(hit, e.abs),
                     #[cfg(target_os = "linux")]
                     Some(Hit::DpiScaleSlider) => self.dpi_drag_begin(cx, e.abs),
                     #[cfg(target_os = "linux")]
@@ -2669,7 +2726,7 @@ impl Widget for ShellPanel {
                                 super::system_linux::SystemCommand::PairXbox(receiver.id.clone()))));
                         }
                     }
-                    Some(hit @ (Hit::TempsRange(_) | Hit::TempsLive | Hit::TempsPlot(_))) => self.temps_press(cx, hit, e.abs),
+                    Some(hit @ (Hit::TempsRange(_) | Hit::TempsLive | Hit::TempsWarn | Hit::TempsPlot(_))) => self.temps_press(cx, hit, e.abs),
                     Some(Hit::DeskLinkDisconnect(session)) => {
                         cx.widget_action(self.uid, ShellPanelAction::DeskLinkDisconnect(session));
                     }
@@ -2703,9 +2760,10 @@ impl Widget for ShellPanel {
                     None => {}
                 }
             }
-            Event::MouseUp(_) => {
+            Event::MouseUp(_up) => {
                 #[cfg(target_os = "linux")]
                 {
+                    self.display_release(cx, _up.abs);
                     self.dpi_drag_end(cx);
                     self.headset_release(cx);
                 }
@@ -2748,6 +2806,7 @@ impl Widget for ShellPanel {
                 let inv = &self.data.game_controllers;
                 let mut text = String::from("Controllers & devices");
                 for c in &inv.controllers { text.push_str(&format!("\n{}: {}", c.name, c.battery.as_deref().unwrap_or("Connected"))); }
+                for d in &inv.inputs { text.push_str(&format!("\n{}: {}", d.name, d.detail())); }
                 if self.headset_rows() > 0 { text.push('\n'); text.push_str(&self.headset_text()); }
                 for b in &inv.batteries { text.push_str(&format!("\n{}: {}", b.name, b.detail)); }
                 for r in &inv.receivers { text.push_str(if r.pairing { "\nXbox receiver: Pairing" } else { "\nXbox receiver: Ready" }); }
@@ -2805,5 +2864,6 @@ mod tests {
         assert_eq!(PanelKind::for_module(BarModule::Menu), None);
         assert_eq!(PanelKind::Clock.content_width(), 560.0);
         assert_eq!(PanelKind::Audio.content_width(), 380.0);
+        assert_eq!(PanelKind::Monitor.content_width(), 560.0);
     }
 }

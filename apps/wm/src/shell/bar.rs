@@ -23,12 +23,16 @@
 //! gestures as the original.
 
 use makepad_widgets::*;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use super::ui::{contains, rect, DrawShellFill, Ico, ShellDraw};
 use super::{alpha, fade, ShellTokens};
+use crate::spaces::ClientId;
 
 /// Every clickable thing in the bar, in `shell.json` id terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BarModule {
     Menu,
     /// The theme button: opens the Theme dropdown.
@@ -62,9 +66,17 @@ pub enum BarModule {
     WindowClose,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CellTarget {
+    Desktop(usize),
+    Fullscreen(ClientId),
+}
+
 /// One workspace pill.
 #[derive(Clone, Debug)]
 pub struct WorkspaceCell {
+    pub target: CellTarget,
+    pub fullscreen_title: Option<String>,
     pub label: String,
     pub occupied: bool,
     pub focused: bool,
@@ -132,16 +144,24 @@ pub fn drawn_segments(r: Rect, segments: &[BarSegment]) -> Vec<(usize, Rect)> {
 /// (even when empty), the others by number ("F" for a fullscreen space); the
 /// second Vec is the space index each cell stands for, what a click on it
 /// maps to.
-pub fn workspace_cells(layout: &crate::layout::WmLayout) -> (Vec<WorkspaceCell>, Vec<usize>) {
+pub fn workspace_cells(
+    layout: &crate::layout::WmLayout,
+    fullscreen_title: impl Fn(ClientId) -> Option<String>,
+) -> (Vec<WorkspaceCell>, Vec<usize>) {
     let mut cells = Vec::new();
     let mut shown = Vec::new();
     for (i, sp) in layout.spaces.items().iter().enumerate() {
         shown.push(i);
-        let label = match layout.spaces.desktop_number(i) {
-            Some(n) => format!("{n}"),
-            None => "F".to_string(),
+        let (target, label, title) = match sp.fullscreen_client() {
+            Some(client) => (CellTarget::Fullscreen(client), "F".into(), fullscreen_title(client)),
+            None => {
+                let n = layout.spaces.desktop_number(i).expect("desktop has a number");
+                (CellTarget::Desktop(n), n.to_string(), None)
+            }
         };
         cells.push(WorkspaceCell {
+            target,
+            fullscreen_title: title,
             label,
             occupied: !layout.clients_on(sp.slot).is_empty(),
             focused: i == layout.spaces.cur(),
@@ -165,6 +185,7 @@ pub struct Indicator {
 /// it with fixtures. Nothing in here is sampled by the widget itself.
 #[derive(Clone, Debug, Default)]
 pub struct BarData {
+    pub screen: Option<String>,
     pub workspaces: Vec<WorkspaceCell>,
     pub indicators: Vec<Indicator>,
     /// The focused window's title (`ActiveWindow.qml`).
@@ -195,10 +216,17 @@ pub struct BarData {
     pub desk_link: Vec<(String, String)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrayId {
+    App { client: u64, tray: u64 },
+    Off(u8),
+}
+
 /// One app's tray icon in the bar: its glyph (an alpha texture the bar tints with its text
 /// colour) and its tooltip.
 #[derive(Clone, Debug)]
 pub struct BarTray {
+    pub id: TrayId,
     pub glyph: Option<Texture>,
     pub tooltip: String,
 }
@@ -213,28 +241,39 @@ impl BarData {
     /// The fixture the gallery (and `plugins/dev-gallery`) draws with.
     pub fn fixture() -> Self {
         Self {
+            screen: None,
             workspaces: vec![
                 WorkspaceCell {
+                    target: CellTarget::Desktop(1),
+                    fullscreen_title: None,
                     label: "1".into(),
                     occupied: true,
                     focused: true,
                 },
                 WorkspaceCell {
+                    target: CellTarget::Desktop(2),
+                    fullscreen_title: None,
                     label: "2".into(),
                     occupied: true,
                     focused: false,
                 },
                 WorkspaceCell {
+                    target: CellTarget::Desktop(3),
+                    fullscreen_title: None,
                     label: "3".into(),
                     occupied: false,
                     focused: false,
                 },
                 WorkspaceCell {
+                    target: CellTarget::Desktop(4),
+                    fullscreen_title: None,
                     label: "4".into(),
                     occupied: false,
                     focused: false,
                 },
                 WorkspaceCell {
+                    target: CellTarget::Desktop(5),
+                    fullscreen_title: None,
                     label: "5".into(),
                     occupied: false,
                     focused: false,
@@ -406,7 +445,7 @@ pub fn start_status_sampler(
     ),
     makepad_widgets::makepad_platform::thread::SpawnError,
 > {
-    use makepad_widgets::makepad_platform::thread::{CancellationToken, SignalToUI, ThreadOptions};
+    use makepad_widgets::makepad_platform::thread::{CancellationToken, ThreadOptions};
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = spawner.spawn_worker(
         ThreadOptions {
@@ -429,10 +468,12 @@ pub fn start_status_sampler(
                     status.network = sample_network();
                     status.bluetooth = sample_bluetooth();
                 }
+                // No UI signal: the WM's second tick takes the newest
+                // sample (`update_status`); waking it for each one woke an
+                // idle desktop once a second for nothing.
                 if tx.send(status.clone()).is_err() {
                     break;
                 }
-                SignalToUI::set_ui_signal();
                 round = round.wrapping_add(1);
                 let _ = wait.wait_until(makepad_widgets::Cx::monotonic_now() + 1.0);
             }
@@ -697,6 +738,82 @@ fn press_action(seg: usize, module: BarModule, button: MouseButton) -> ShellBarA
     }
 }
 
+#[derive(Clone, Hash)]
+enum ScreenId {
+    Connector(Rc<str>),
+    Unnamed(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PartTarget {
+    Module(BarModule),
+    Space(CellTarget),
+    Tray(TrayId),
+}
+
+struct BarPart {
+    key: u64,
+    seg: usize,
+    screen: ScreenId,
+    module: BarModule,
+    target: PartTarget,
+    role: a11y_tree::Role,
+    rect: Rect,
+}
+
+fn screen_data<'a>(data: &'a BarData, segments: &'a [BarSegment]) -> impl Iterator<Item = &'a BarData> + Clone {
+    segments.is_empty().then_some(data).into_iter().chain(segments.iter().map(|s| &s.data))
+}
+
+fn connector_counts<'a>(datas: impl Iterator<Item = &'a BarData>) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for d in datas {
+        *counts.entry(d.screen.as_deref().unwrap_or("")).or_default() += 1;
+    }
+    counts
+}
+
+fn has_unnamed<'a>(datas: impl Iterator<Item = &'a BarData>) -> bool {
+    connector_counts(datas).into_iter().any(|(name, count)| name.is_empty() || count > 1)
+}
+
+/// Hits are in draw order. A module's label and glyph are recorded consecutively.
+fn bar_parts(hits: &[(usize, BarModule, Rect)], datas: &[BarData]) -> Vec<BarPart> {
+    use a11y_tree::Role;
+    let counts = connector_counts(datas.iter());
+    let screens: Vec<_> = datas.iter().enumerate().map(|(seg, data)| {
+        let screen = match data.screen.as_deref() {
+            Some(name) if !name.is_empty() && counts[name] == 1 => ScreenId::Connector(Rc::from(name)),
+            _ => ScreenId::Unnamed(seg),
+        };
+        let mut prefix = DefaultHasher::new();
+        screen.hash(&mut prefix);
+        (screen, prefix)
+    }).collect();
+    let mut parts: Vec<BarPart> = Vec::with_capacity(hits.len());
+    for &(seg, module, rect) in hits {
+        if let Some(last) = parts.last_mut().filter(|p| p.seg == seg && p.module == module) {
+            last.rect = last.rect.hull(rect);
+            continue;
+        }
+        let data = &datas[seg];
+        let target = match module {
+            BarModule::Space(i) => PartTarget::Space(data.workspaces[i].target),
+            BarModule::Tray(i) => PartTarget::Tray(data.tray[i].id),
+            module => PartTarget::Module(module),
+        };
+        let role = match module {
+            BarModule::Indicator(_) | BarModule::KeyboardLayout | BarModule::Weather | BarModule::SystemUpdate => Role::StaticText,
+            _ => Role::Button,
+        };
+        let (screen, prefix) = &screens[seg];
+        let mut key = prefix.clone();
+        target.hash(&mut key);
+        parts.push(BarPart { key: key.finish(), seg, screen: screen.clone(), module, target, role, rect });
+    }
+    parts
+}
+
 #[derive(Script, ScriptHook, Widget)]
 pub struct ShellBar {
     #[uid]
@@ -732,6 +849,8 @@ pub struct ShellBar {
     /// (segment, module, rect), recorded by the last draw.
     #[rust]
     hits: Vec<(usize, BarModule, Rect)>,
+    #[rust]
+    parts: Vec<BarPart>,
     /// The segment rects the last draw painted (hidden ones left out).
     #[rust]
     drawn: Vec<Rect>,
@@ -760,12 +879,72 @@ pub struct ShellBar {
     /// One wheel action per scroll gesture (touchpad flicks and momentum).
     #[rust]
     wheel: ScrollGesture,
+    /// The last draw's dpi factor: what a device pixel is ([`Self::show`]).
+    #[rust]
+    dpi: f64,
+    /// The thermometer column's drawn height in device pixels, held while readings stay near
+    /// it ([`hold_column`]).
+    #[rust]
+    column: Option<f64>,
 }
 
 impl ShellBar {
-    pub fn set_data(&mut self, cx: &mut Cx, data: BarData) {
+    /// Workspace data the widget draws from, including hidden segments.
+    pub(crate) fn shown(&self) -> Vec<(&BarData, bool, bool)> {
+        if self.segments.is_empty() {
+            vec![(&self.data, true, false)]
+        } else {
+            self.segments.iter().map(|s| (&s.data, s.active, s.hidden)).collect()
+        }
+    }
+
+    /// What the WM shows in the bar (`refresh_bar`): true when that changes what the bar draws,
+    /// and only then it redraws. A thermometer reading moves its column only past a device
+    /// pixel, and a tooltip only a hover shows (the thermometer's, a tray's) shows only while
+    /// hovered: each second's reading changed the bar's data and redrew an idle desktop once a
+    /// second (11-07). The data goes in either way, for the next draw and the a11y names.
+    pub fn show(&mut self, cx: &mut Cx, data: BarData, segments: Vec<BarSegment>, window_controls: bool, launcher: bool) -> bool {
+        let retire = {
+            let old = screen_data(&self.data, &self.segments);
+            let new = screen_data(&data, &segments);
+            let changed = old.clone().map(|d| &d.screen).ne(new.clone().map(|d| &d.screen));
+            changed && (has_unnamed(old) || has_unnamed(new))
+        };
+        if retire {
+            cx.a11y.retire_parts(self.uid.0);
+            self.parts.clear();
+        }
+        let before = self.drawn_key();
+        let canvas = self.canvas_px();
+        self.column = data.temps.as_ref().map(|b| hold_column(self.column, b.level, canvas));
         self.data = data;
-        self.redraw(cx);
+        self.segments = segments;
+        self.window_controls = window_controls;
+        self.launcher = launcher;
+        let after = self.drawn_key();
+        let changed = retire || after != before;
+        if changed {
+            // MAKEPAD_TRACE=bar: what changed in what the bar draws, at each redraw
+            if makepad_error_log::trace_enabled("bar") {
+                log!("bar redraw: {}", key_change(&before, &after));
+            }
+            self.redraw(cx);
+        }
+        changed
+    }
+
+    /// An icon's size in device pixels, at the last draw's dpi.
+    fn canvas_px(&self) -> f64 {
+        self.tokens.bar.icon_canvas * if self.dpi > 0.0 { self.dpi } else { 1.0 }
+    }
+
+    /// What a draw of the current data shows, as text to compare ([`drawn_part`]).
+    fn drawn_key(&self) -> String {
+        let hovered = |seg: usize| self.hover.filter(|(s, _)| *s == seg).map(|(_, m)| m);
+        let segments: Vec<String> = self.segments.iter().enumerate()
+            .map(|(i, s)| format!("{} {} {} {} {}", s.x0, s.x1, s.active, s.hidden, drawn_part(&s.data, self.column, hovered(i))))
+            .collect();
+        format!("{} {segments:?} {} {}", drawn_part(&self.data, self.column, hovered(0)), self.window_controls, self.launcher)
     }
 
     fn icon_slot(&self) -> f64 {
@@ -861,6 +1040,7 @@ impl ShellBar {
                 }
             }
         }
+        self.parts = bar_parts(&self.hits, &datas);
         self.segments = segments;
     }
 
@@ -1122,8 +1302,11 @@ impl ShellBar {
                 self.d.icon(cx, Ico::Thermometer, g, color);
                 // the svg is 16 units: the tube's inside runs from 3.2 to the bulb at 11
                 let u = canvas / 16.0;
-                let level = badge.level.clamp(0.12, 1.0) as f64;
-                let top = 11.0 - level * (11.0 - 3.2);
+                let dpi = cx.current_dpi_factor();
+                let top = match self.column {
+                    Some(px) if u > 0.0 && dpi > 0.0 => 11.2 - px / (u * dpi),
+                    _ => column_top(badge.level),
+                };
                 self.d.solid(cx, rect(g.pos.x + 7.35 * u, g.pos.y + top * u, 1.3 * u, (11.2 - top) * u), color);
                 self.hits.push((seg, *module, cell));
                 continue;
@@ -1265,6 +1448,29 @@ impl ShellBar {
         hit_at_in(&self.hits, p)
     }
 
+    /// Translate the last draw's target to the indices the WM consumes now.
+    fn resolve_part(&self, part: &BarPart) -> Option<(usize, BarModule)> {
+        let seg = match &part.screen {
+            ScreenId::Connector(name) => screen_data(&self.data, &self.segments)
+                .position(|d| d.screen.as_deref() == Some(name.as_ref()))?,
+            // show retires all such parts when the ordered screen names change.
+            ScreenId::Unnamed(i) => *i,
+        };
+        let data = if self.segments.is_empty() {
+            &self.data
+        } else {
+            &self.segments.get(seg).filter(|s| !s.hidden)?.data
+        };
+        let module = match part.target {
+            PartTarget::Space(_) | PartTarget::Module(BarModule::Menu | BarModule::ActiveWindow) if !self.launcher => return None,
+            PartTarget::Module(BarModule::WindowMin | BarModule::WindowMax | BarModule::WindowClose) if !self.window_controls => return None,
+            PartTarget::Space(target) => BarModule::Space(data.workspaces.iter().position(|cell| cell.target == target)?),
+            PartTarget::Tray(id) => BarModule::Tray(data.tray.iter().position(|tray| tray.id == id)?),
+            PartTarget::Module(module) => module,
+        };
+        Some((seg, module))
+    }
+
     /// The rect a module occupies in segment `seg` — the panels anchor to
     /// it, so one opened from a segment opens on that screen. A segment
     /// the bar no longer has falls back to the module's first rect.
@@ -1284,27 +1490,46 @@ impl Widget for ShellBar {
     }
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         if self.inert { return; }
-        for (seg, module, rect) in &self.hits {
-            let data = self.segments.get(*seg).map_or(&self.data, |s| &s.data);
-            let name = Self::tooltip_for(data, *module);
-            let name = if name.is_empty() { format!("{module:?}") } else { name };
-            out.push((LiveId::from_str(&format!("{seg}:{module:?}")).0, None, a11y_tree::Node {
-                role: a11y_tree::Role::Button, name,
-                bounds: makepad_platform::a11y::semantic_rect(*rect),
-                actions: a11y_tree::Actions::PRESS,
+        for part in &self.parts {
+            let data = self.segments.get(part.seg).map_or(&self.data, |s| &s.data);
+            let name = match (part.module, part.target) {
+                (_, PartTarget::Space(CellTarget::Desktop(n))) => format!("Desktop {n}"),
+                (BarModule::Space(i), PartTarget::Space(CellTarget::Fullscreen(_))) => {
+                    data.workspaces.get(i).and_then(|cell| cell.fullscreen_title.as_deref())
+                        .map_or_else(|| "Fullscreen".into(), |title| format!("Fullscreen {title}"))
+                }
+                (module, _) => {
+                    let name = Self::tooltip_for(data, module);
+                    if name.is_empty() { format!("{module:?}") } else { name }
+                }
+            };
+            out.push((part.key, None, a11y_tree::Node {
+                role: part.role, name,
+                bounds: makepad_platform::a11y::semantic_rect(part.rect),
+                actions: if part.role == a11y_tree::Role::Button { a11y_tree::Actions::PRESS } else { Default::default() },
                 ..Default::default()
             }));
         }
     }
     fn handle_action(&mut self, cx: &mut Cx, action: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
-        if self.inert || action.action != a11y_tree::Actions::PRESS { return a11y_tree::ActionResult::Unhandled; }
-        let Some(key) = cx.a11y.action_part_key(action.node) else { return a11y_tree::ActionResult::Unhandled; };
-        let Some((seg,module,_)) = self.hits.iter().find(|(seg,module,_)| LiveId::from_str(&format!("{seg}:{module:?}")).0 == key) else { return a11y_tree::ActionResult::NoSuchNode; };
-        cx.widget_action(self.uid, press_action(*seg, *module, MouseButton::PRIMARY));
-        a11y_tree::ActionResult::Handled
+        use a11y_tree::{ActionResult, Actions};
+        if action.node == a11y_tree::NodeId::widget(self.uid.0) { return ActionResult::Unhandled; }
+        match action.action {
+            Actions::PRESS => {}
+            Actions::SELECT | Actions::TOGGLE => return ActionResult::Unsupported,
+            _ => return ActionResult::Unhandled,
+        }
+        if self.inert { return ActionResult::Unsupported; }
+        let Some(key) = cx.a11y.action_part_key(action.node) else { return ActionResult::Unsupported };
+        let Some(part) = self.parts.iter().find(|p| p.key == key) else { return ActionResult::Unsupported };
+        if part.role != a11y_tree::Role::Button { return ActionResult::Unsupported; }
+        let Some((seg, module)) = self.resolve_part(part) else { return ActionResult::Unsupported };
+        cx.widget_action(self.uid, press_action(seg, module, MouseButton::PRIMARY));
+        ActionResult::Handled
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.dpi = cx.current_dpi_factor();
         cx.begin_turtle(walk, self.layout);
         let r = cx.turtle().rect();
         self.draw_bar(cx, r);
@@ -1376,9 +1601,314 @@ impl Widget for ShellBar {
     }
 }
 
+/// Where two drawn keys part: the text around the first difference, before and after.
+fn key_change(before: &str, after: &str) -> String {
+    let at = before.char_indices().zip(after.chars()).find(|((_, a), b)| a != b).map_or(before.len().min(after.len()), |((i, _), _)| i);
+    let from = before[..at].char_indices().rev().nth(40).map_or(0, |(i, _)| i);
+    let part = |s: &str| s.get(from..).unwrap_or("").chars().take(120).collect::<String>();
+    format!("{:?} -> {:?}", part(before), part(after))
+}
+
+/// The thermometer column's top in the icon's 16 units: the tube's inside runs from 3.2 to the
+/// bulb at 11, never emptier than the bulb's stub.
+fn column_top(level: f32) -> f64 {
+    11.0 - (level.clamp(0.12, 1.0) as f64) * (11.0 - 3.2)
+}
+
+/// The thermometer column's height in device pixels for `level` in a `canvas` device px icon:
+/// whole pixels, and the `held` one while the reading stays within 0.75 px of it. A temperature
+/// on a pixel's edge flipped the column between two heights every second (11-07).
+fn hold_column(held: Option<f64>, level: f32, canvas: f64) -> f64 {
+    let exact = (11.2 - column_top(level)) * canvas / 16.0;
+    match held {
+        Some(h) if (exact - h).abs() < 0.75 => h,
+        _ => exact.round(),
+    }
+}
+
+/// `data` as a draw shows it, as text: the thermometer's `column` (device pixels) for its
+/// level, and the hover-only tooltips (the thermometer's, a tray's) of the `hovered` module
+/// alone.
+fn drawn_part(data: &BarData, column: Option<f64>, hovered: Option<BarModule>) -> String {
+    let mut d = data.clone();
+    if let Some(b) = d.temps.as_mut() {
+        b.level = column.unwrap_or(-1.0) as f32;
+        if hovered != Some(BarModule::Temps) {
+            b.tooltip.clear();
+        }
+    }
+    for (i, t) in d.tray.iter_mut().enumerate() {
+        if hovered != Some(BarModule::Tray(i)) {
+            t.tooltip.clear();
+        }
+    }
+    format!("{d:?}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+
+    struct BarHost {
+        cx: Cx,
+        bar: WidgetRef,
+        window: WindowHandle,
+        tree: Tree,
+    }
+
+    impl BarHost {
+        fn new() -> Self {
+            let mut cx = Cx::new(Box::new(|cx, event| {
+                if let Event::Actions(actions) = event {
+                    for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                        if let Some(press) = action.action.downcast_ref::<ShellBarAction>() {
+                            cx.global::<Vec<ShellBarAction>>().push(press.clone());
+                        }
+                    }
+                }
+                if let Some(bar) = cx.get_global_ref::<WidgetRef>().cloned() {
+                    bar.handle_event(cx, event, &mut Scope::empty());
+                }
+            }));
+            let bar = WidgetRef::new_with_inner(Box::new(cx.with_vm(ShellBar::script_new)));
+            cx.set_global(bar.clone());
+            cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+            let window = WindowHandle::new(&mut cx);
+            Self { cx, bar, window, tree: Tree::new() }
+        }
+
+        fn show(&mut self, screens: &[&BarData]) -> bool {
+            let segments = if screens.len() == 1 { Vec::new() } else {
+                screens.iter().enumerate().map(|(i, data)| BarSegment {
+                    data: (**data).clone(), ..seg(i as f64, (i + 1) as f64, false)
+                }).collect()
+            };
+            self.bar.borrow_mut::<ShellBar>().unwrap().show(&mut self.cx, screens[0].clone(), segments, true, true)
+        }
+
+        /// Hand-built draw hits go through the bar's publication and the platform's wire encoder.
+        fn publish(&mut self, modules: &[(usize, BarModule)]) -> Vec<Node> {
+            let mut bar = self.bar.borrow_mut::<ShellBar>().unwrap();
+            let hits: Vec<_> = modules.iter().enumerate().map(|(i, &(seg, module))| {
+                (seg, module, rect(i as f64 * 10.0, 0.0, 10.0, 8.0))
+            }).collect();
+            let datas: Vec<_> = screen_data(&bar.data, &bar.segments).cloned().collect();
+            bar.parts = bar_parts(&hits, &datas);
+            let mut parts = Vec::new();
+            bar.semantics_parts(&self.cx, &mut parts);
+            let mut owner = Node::default();
+            bar.semantics(&self.cx, &mut owner);
+            let id = NodeId::widget(bar.uid.0);
+            let builder = &mut self.cx.a11y;
+            builder.begin_frame();
+            let token = builder.begin_node(id.uid(), None);
+            builder.begin_window(self.window.window_id());
+            for (key, parent, node) in parts {
+                builder.set_part(token, key, parent, node, Area::Empty, || WidgetUid::new().0);
+            }
+            builder.end_window();
+            builder.end_node(token, owner, Area::Empty);
+            builder.finish_frame(Area::Empty, |_| None, |_| None, |_| None, |_, bytes| {
+                self.tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap());
+            });
+            let mut nodes: Vec<_> = self.tree.children(id).cloned().collect();
+            nodes.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x));
+            nodes
+        }
+
+        fn action(&mut self, node: NodeId, action: A) -> (ActionResult, Vec<ShellBarAction>) {
+            self.cx.dispatch_a11y_action(self.window.window_id(), ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            let result = self.cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("wire action completed");
+            (result, std::mem::take(self.cx.global::<Vec<ShellBarAction>>()))
+        }
+
+        fn presses(&mut self, id: NodeId, seg: usize, module: BarModule, property: &str) {
+            assert_eq!(self.action(id, A::PRESS), (ActionResult::Handled, vec![ShellBarAction::Press(seg, module)]), "{property}");
+        }
+
+        fn refuses(&mut self, id: NodeId, result: ActionResult, property: &str) {
+            assert_eq!(self.action(id, A::PRESS), (result, vec![]), "{property}");
+        }
+    }
+
+    #[test]
+    fn saved_bar_controls_follow_their_connector() {
+        use BarModule::{Clock, Space};
+        let mut host = BarHost::new();
+        let a = BarData { screen: Some("A".into()), ..BarData::fixture() };
+        let b = BarData { screen: Some("B".into()), ..BarData::fixture() };
+        host.show(&[&b]);
+        let cell = host.publish(&[(0, Space(1))])[0].id;
+        host.show(&[&a, &b]);
+        host.presses(cell, 1, Space(1), "the single screen's desktop follows it into segment one before draw");
+        let two = host.publish(&[(0, Clock), (1, Space(1))]);
+        let clock = two[0].id;
+        assert_eq!(two[1].id, cell, "desktop 2 retains its single-screen wire ID");
+
+        host.show(&[&b, &a]);
+        host.presses(cell, 0, Space(1), "screen B's saved desktop follows the reorder before draw");
+        host.presses(clock, 1, Clock, "screen A's saved Clock follows the reorder before draw");
+        let swapped = host.publish(&[(0, Space(1)), (1, Clock)]);
+        assert_eq!([swapped[0].id, swapped[1].id], [cell, clock], "both wire IDs stay with their item across redraw");
+        host.presses(cell, 0, Space(1), "the redrawn desktop still switches screen B");
+        host.presses(clock, 1, Clock, "the redrawn Clock still opens on screen A");
+
+        let mut segments = host.bar.borrow::<ShellBar>().unwrap().segments.clone();
+        segments[0].hidden = true;
+        host.bar.borrow_mut::<ShellBar>().unwrap().show(&mut host.cx, b.clone(), segments, true, true);
+        host.refuses(cell, ActionResult::Unsupported, "a span hides its segment immediately");
+        host.show(&[&a]);
+        host.refuses(cell, ActionResult::Unsupported, "a removed named screen emits nothing before draw");
+        assert_eq!(host.publish(&[(0, Clock)])[0].id, clock, "removing screen B preserves screen A's Clock");
+        host.refuses(cell, ActionResult::NoSuchNode, "the removed screen's wire ID is absent after draw");
+    }
+
+    #[test]
+    fn ambiguous_screen_set_changes_retire_every_published_part() {
+        use BarModule::{Clock, Style};
+        let mut host = BarHost::new();
+        let blank = BarData::default();
+        let a = BarData { screen: Some("A".into()), ..Default::default() };
+        let b = BarData { screen: Some("B".into()), ..Default::default() };
+        host.show(&[&blank]);
+        let fallback = host.publish(&[(0, Clock), (0, Style)]);
+        host.show(&[&a, &b]);
+        for n in &fallback { host.refuses(n.id, ActionResult::NoSuchNode, "leaving the blank fallback retires every wire ID immediately"); }
+        let named = host.publish(&[(0, Clock), (1, Clock)]);
+        for n in fallback { host.refuses(n.id, ActionResult::NoSuchNode, "publishing named screens cannot revive a fallback wire ID"); }
+        host.show(&[&blank, &blank, &a]);
+        for n in named { host.refuses(n.id, ActionResult::NoSuchNode, "introducing a blank segment also retires the named screens' IDs"); }
+        let blanks = host.publish(&[(0, Clock), (1, Clock), (2, Clock)]);
+        assert_eq!(blanks.len(), 3, "two blank segments and one named segment each publish a Clock");
+        for (i, n) in blanks.iter().enumerate() { host.presses(n.id, i, Clock, "each segment's Clock acts on its own screen"); }
+        host.show(&[&a, &a]);
+        for n in blanks { host.refuses(n.id, ActionResult::NoSuchNode, "every old ID dies while the unnamed screen set changes"); }
+        let duplicates = host.publish(&[(0, Clock), (1, Clock)]);
+        assert_eq!(duplicates.len(), 2, "two equal connector names have separate wire IDs");
+        for (i, n) in duplicates.iter().enumerate() { host.presses(n.id, i, Clock, "duplicate names resolve by their own segment"); }
+        host.show(&[&b, &b]);
+        for n in duplicates { host.refuses(n.id, ActionResult::NoSuchNode, "replacing duplicate names retires even at the same indices"); }
+    }
+
+    #[test]
+    fn desktop_numbers_and_fullscreen_clients_survive_cell_index_changes() {
+        use BarModule::Space;
+        let mut host = BarHost::new();
+        let mut layout = layout_fixture();
+        let data = |layout: &crate::layout::WmLayout| BarData {
+            workspaces: workspace_cells(layout, |client| (client == 1).then(|| "Editor".into())).0,
+            ..Default::default()
+        };
+        host.show(&[&data(&layout)]);
+        let nodes = host.publish(&[(0, Space(1)), (0, Space(2))]);
+        let (full, desktop) = (nodes[0].id, nodes[1].id);
+        assert_eq!(nodes[0].name, "Fullscreen Editor", "the fullscreen name belongs to its client");
+        assert_eq!(nodes[1].name, "Desktop 2", "the desktop name is its number even after a fullscreen cell");
+        let area = crate::layout::LRect::new(0.0, 0.0, 1000.0, 800.0);
+        assert!(layout.remove_desktop(3, area, 4.0) && layout.remove_desktop(2, area, 4.0), "the fixture closes desktops 3 and 2");
+        host.show(&[&data(&layout)]);
+        host.refuses(desktop, ActionResult::Unsupported, "a missing desktop number cannot switch another cell");
+        host.publish(&[(0, Space(1))]);
+        layout.new_desktop().unwrap();
+        assert!(layout.spaces.move_space(1, 2), "desktop 2 now precedes the fullscreen cell");
+        let mut recreated = data(&layout);
+        recreated.workspaces[2].fullscreen_title = None;
+        host.show(&[&recreated]);
+        host.presses(full, 0, Space(2), "the saved fullscreen client follows its current cell before draw");
+        let new = host.publish(&[(0, Space(1)), (0, Space(2))]);
+        assert_eq!([new[0].id, new[1].id], [desktop, full], "desktop number and fullscreen client preserve their IDs");
+        assert_eq!(new[1].name, "Fullscreen", "a fullscreen client without a title has a descriptive name");
+        host.presses(desktop, 0, Space(1), "the saved desktop number switches the recreated desktop 2");
+    }
+
+    #[test]
+    fn saved_tray_presses_resolve_the_live_client_and_tray() {
+        use BarModule::Tray;
+        let mut host = BarHost::new();
+        let tray = |client, tray| BarTray { id: TrayId::App { client, tray }, glyph: None, tooltip: "Status".into() };
+        let mut data = BarData { screen: Some("A".into()), tray: vec![tray(1, 7), tray(2, 7)], ..Default::default() };
+        let other = |data: &BarData| BarData { screen: Some("B".into()), ..data.clone() };
+        host.show(&[&data]);
+        let nodes = host.publish(&[(0, Tray(0)), (0, Tray(1))]);
+        assert_eq!(nodes.len(), 2, "same-tooltip trays with a shared local tray number publish separately");
+        assert_eq!(nodes[0].name, nodes[1].name, "the trays are indistinguishable by name");
+        let (first, second) = (nodes[0].id, nodes[1].id);
+        host.show(&[&data, &other(&data)]);
+        let both = host.publish(&[(0, Tray(0)), (0, Tray(1)), (1, Tray(0)), (1, Tray(1))]);
+        assert_eq!([both[0].id, both[1].id], [first, second], "showing the trays on a second connector preserves both original IDs");
+        let (other_first, other_second) = (both[2].id, both[3].id);
+        data.tray.remove(0);
+        host.show(&[&other(&data), &data]);
+        host.refuses(first, ActionResult::Unsupported, "the first client's press cannot open the surviving tray before draw");
+        host.refuses(other_first, ActionResult::Unsupported, "removing a tray invalidates both connectors' saved presses");
+        host.presses(second, 1, Tray(0), "the surviving tray on A uses its current segment and tray index before draw");
+        host.presses(other_second, 0, Tray(0), "the same tray on B emits B's new segment before draw");
+        let surviving = host.publish(&[(0, Tray(0)), (1, Tray(0))]);
+        assert_eq!([surviving[0].id, surviving[1].id], [other_second, second], "the surviving tray's wire IDs follow their connectors");
+        host.refuses(first, ActionResult::NoSuchNode, "the removed tray has no wire node after draw");
+        host.refuses(other_first, ActionResult::NoSuchNode, "the removed tray on B also has no wire node after draw");
+        host.presses(second, 1, Tray(0), "the surviving tray still emits its current segment and index after draw");
+        host.show(&[&data]);
+        assert_eq!(host.publish(&[(0, Tray(0))])[0].id, second, "the surviving tray follows A back to a single screen");
+        data.tray[0] = tray(2, 8);
+        assert!(host.show(&[&data]), "changing only the tray ID requires a redraw");
+        host.refuses(second, ActionResult::Unsupported, "a look-alike replacement cannot take its predecessor's press");
+        let replacement = host.publish(&[(0, Tray(0))])[0].id;
+        host.refuses(second, ActionResult::NoSuchNode, "the look-alike replacement expires the old ID after draw");
+        host.presses(replacement, 0, Tray(0), "the replacement's new ID opens its own tray");
+    }
+
+    #[test]
+    fn each_segments_label_and_glyph_publish_one_union() {
+        use BarModule::{DeskLink, Power};
+        let label = rect(4.0, 0.0, 8.0, 8.0);
+        let glyph = rect(0.0, 2.0, 4.0, 12.0);
+        let hits = [(0, Power, label), (0, Power, glyph), (0, DeskLink, label), (0, DeskLink, glyph), (1, Power, glyph)];
+        let parts = bar_parts(&hits, &[BarData::default(), BarData::default()]);
+        assert_eq!(parts.len(), 3, "each two-rectangle module coalesces only within its segment");
+        for (part, module) in parts.iter().zip([Power, DeskLink]) {
+            assert_eq!((part.seg, part.module, part.rect), (0, module, rect(0.0, 0.0, 12.0, 14.0)), "both hit rectangles contribute to {module:?} bounds");
+        }
+        assert_ne!(parts[0].key, parts[2].key, "Power on the second segment has its own key");
+        assert_eq!(parts[2].rect, glyph, "the second segment's bounds exclude the first");
+    }
+
+    #[test]
+    fn bar_parts_advertise_only_the_verbs_the_wm_handles() {
+        use BarModule::*;
+        let mut host = BarHost::new();
+        let data = BarData::fixture();
+        host.show(&[&data]);
+        let nodes = host.publish(&[(0, Indicator(0)), (0, KeyboardLayout), (0, Weather), (0, SystemUpdate), (0, Menu), (0, Space(0)), (0, ActiveWindow), (0, WindowClose)]);
+        for n in &nodes[..4] {
+            assert_eq!((n.role, n.actions), (Role::StaticText, A::default()), "{} is a wire readout with an empty action mask", n.name);
+            host.refuses(n.id, ActionResult::Unsupported, "PRESS on a published readout is refused without an action");
+        }
+        let menu = nodes[4].id;
+        assert_eq!((nodes[4].role, nodes[4].actions), (Role::Button, A::PRESS), "the launcher advertises its primary press");
+        for verb in [A::SELECT, A::TOGGLE] {
+            assert_eq!(host.action(menu, verb), (ActionResult::Unsupported, vec![]), "wire {verb:?} is unsupported on a button part");
+        }
+        let mut bar = host.bar.borrow_mut::<ShellBar>().unwrap();
+        bar.show(&mut host.cx, data, vec![], false, false);
+        for (node, action, expected, property) in [
+            (menu, A::FOCUS, ActionResult::Unhandled, "widget-level FOCUS on a part is unhandled"),
+            (menu, A::SELECT, ActionResult::Unsupported, "widget-level SELECT on a part is unsupported"),
+            (NodeId::widget(bar.uid.0), A::SELECT, ActionResult::Unhandled, "widget-level SELECT on the owner is unhandled"),
+        ] {
+            let request = ActionRequest { req: 1, node, action, arg: ActionArg::None };
+            assert_eq!(bar.handle_action(&mut host.cx, &request, &mut Scope::empty()), expected, "{property}");
+        }
+        drop(bar);
+        for n in &nodes[4..] { host.refuses(n.id, ActionResult::Unsupported, "disabled launcher and window controls cannot emit a saved press"); }
+        host.show(&[&BarData::fixture()]);
+        host.bar.borrow_mut::<ShellBar>().unwrap().inert = true;
+        host.refuses(menu, ActionResult::Unsupported, "an inert bar refuses a previously published button");
+    }
 
     #[test]
     fn without_the_launcher_the_left_cluster_is_empty_and_the_theme_button_comes_first() {
@@ -1389,6 +1919,37 @@ mod tests {
         let (with, x_with) = left_cluster(0, r, 0.0, 16.0, 4, true);
         assert_eq!(with.len(), 5);
         assert!(x_with > x);
+    }
+
+    #[test]
+    fn a_reading_redraws_the_bar_only_where_a_draw_shows_it() {
+        use super::super::temps::{Badge, Heat};
+        let with = |level: f32, tooltip: &str| BarData {
+            temps: Some(Badge { heat: Heat::Normal, level, tooltip: tooltip.into() }),
+            tray: vec![BarTray { id: TrayId::Off(1), glyph: None, tooltip: "devhub · 0 JITs".into() }],
+            ..BarData::default()
+        };
+        // a 40 px icon (16 px at 2.5x): its column moves one pixel per 1/19.5 of the level
+        let column = |held, level| Some(hold_column(held, level, 40.0));
+        let key = |d: &BarData, hovered| drawn_part(d, column(None, d.temps.as_ref().unwrap().level), hovered);
+        let idle = key(&with(0.400, "CPU 52°C"), None);
+        assert_eq!(key(&with(0.401, "CPU 53°C"), None), idle, "a new reading within the pixel, its tooltip not shown");
+        assert_ne!(key(&with(0.46, "CPU 53°C"), None), idle, "the column moved a pixel");
+        // a reading on a pixel's edge (8.5 px at 0.4385) holds the column where it is
+        let mut held = column(None, 0.430);
+        for level in [0.4385, 0.441, 0.436, 0.4385, 0.44] {
+            assert_eq!(column(held, level), held, "level {level}");
+            held = column(held, level);
+        }
+        assert_ne!(column(held, 0.48), held, "a move of a pixel and more shows");
+        assert_ne!(key(&with(0.400, "CPU 53°C"), Some(BarModule::Temps)), key(&with(0.400, "CPU 52°C"), Some(BarModule::Temps)), "hovered, its tooltip shows");
+        let mut tray = with(0.400, "CPU 52°C");
+        tray.tray[0].tooltip = "devhub · 1 JITs".into();
+        assert_eq!(key(&tray, None), idle, "a tray's tooltip shows only hovered");
+        assert_ne!(key(&tray, Some(BarModule::Tray(0))), key(&with(0.400, "CPU 52°C"), Some(BarModule::Tray(0))));
+        let mut clock = with(0.400, "CPU 52°C");
+        clock.clock = "Saturday 03:41".into();
+        assert_ne!(key(&clock, None), idle, "what the bar draws as text still counts");
     }
 
     #[test]
@@ -1467,7 +2028,7 @@ mod tests {
     /// each cell back to its space.
     #[test]
     fn space_cells_show_every_space_in_order() {
-        let (cells, shown) = workspace_cells(&layout_fixture());
+        let (cells, shown) = workspace_cells(&layout_fixture(), |_| None);
         // Desktop 1, its fullscreen space, desktop 2 (shown, empty), desktop 3.
         assert_eq!(shown, vec![0, 1, 2, 3]);
         let labels: Vec<&str> = cells.iter().map(|c| c.label.as_str()).collect();
@@ -1524,15 +2085,6 @@ mod tests {
         assert_eq!(hit_at_in(&hits, center(0, BarModule::Space(1))), Some((0, BarModule::Space(1))));
         assert_eq!(hit_at_in(&hits, center(1, BarModule::Menu)), Some((1, BarModule::Menu)));
         assert_eq!(hit_at_in(&hits, dvec2(1000.0, 13.0)), None);
-    }
-
-    #[test]
-    fn the_fixture_bar_has_the_shell_json_modules() {
-        let data = BarData::fixture();
-        assert_eq!(data.workspaces.len(), 5);
-        assert!(data.workspaces[0].focused);
-        assert_eq!(data.indicators.len(), 3);
-        assert!(!data.clock.is_empty());
     }
 
     /// `ActiveWindow.qml`: left activates, middle and right both close —

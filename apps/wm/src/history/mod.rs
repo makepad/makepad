@@ -132,6 +132,10 @@ impl History {
     pub fn scrubbing(&self) -> bool {
         self.scrub.is_some()
     }
+
+    pub fn stored(&self) -> usize { self.ring.snaps.len() }
+
+    pub fn pending(&self) -> usize { self.pending.len() }
 }
 
 impl App {
@@ -306,8 +310,12 @@ impl App {
             }
             self.history_apply_win(w, c);
         }
+        let placed_any = !done.is_empty();
         for k in done.into_iter().rev() {
             self.state_mut().history.pending.remove(k);
+        }
+        if placed_any {
+            self.update_bar(cx);
         }
     }
 
@@ -322,7 +330,9 @@ impl App {
         self.history_place(cx);
         let snap = self.history_capture();
         let h = &mut self.state_mut().history;
-        if h.ring.snaps.last().is_some_and(|l| l.same(&snap)) {
+        // An empty desktop is never stored (`Ring::push`): settling it only
+        // re-armed the timer on every tick of an idle desktop.
+        if snap.wins.is_empty() || h.ring.snaps.last().is_some_and(|l| l.same(&snap)) {
             h.seen = None;
             return;
         }
@@ -438,6 +448,7 @@ impl App {
         let only = self.state_mut().history.scrub.as_ref().map(|s| s.space);
         self.history_apply(&snap, only);
         self.show_osd(cx, OsdShow { icon: Ico::Refresh, value: None, message: label, duration: OSD_SECS });
+        self.update_bar(cx);
         self.redraw_all(cx);
         true
     }
@@ -496,6 +507,7 @@ impl App {
             o.hide(cx);
         }
         self.history_poke(cx);
+        self.update_bar(cx);
         self.redraw_all(cx);
     }
 }

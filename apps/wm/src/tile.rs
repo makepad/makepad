@@ -27,6 +27,10 @@ pub trait TileHost {
     /// The window has drawn at least once: the desk stops painting its
     /// starting wash.
     fn has_frame(&self) -> bool;
+    /// The app has drawn its own frame, beyond any JIT load screen.
+    fn app_drawn(&self) -> bool {
+        self.has_frame()
+    }
     /// 0→1 over the first frames after `has_frame`, for the arrival crossfade.
     fn arrival_fade(&self) -> f32;
     /// The layout's settled size while the rect tweens (resize-sync).
@@ -43,6 +47,11 @@ pub trait TileHost {
     /// cannot be told (not a makepad child, or no live window yet).
     fn set_visible(&mut self, _cx: &mut Cx, _visible: bool) -> bool {
         false
+    }
+    /// Frames the app has presented to this tile so far: a client told it shows again has drawn
+    /// afresh once this moves. 0 for a host that cannot be told (`set_visible` false).
+    fn presents(&self) -> u64 {
+        0
     }
     /// Changes whenever the tile's content does, and None while it cannot
     /// say (always repaint): a parked window is only re-captured when this

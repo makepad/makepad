@@ -256,6 +256,7 @@ impl App {
                     let state = self.state_mut();
                     if state.layout_at_mut(screen).spaces.move_space(d.index, to) {
                         state.spaces.stale = true;
+                        self.update_bar(cx);
                     }
                 } else {
                     self.spaces_goto(cx, d.index);

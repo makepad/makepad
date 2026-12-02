@@ -1,6 +1,7 @@
 workspace.members = [
     # === app ===
     "tools/xr_proton",
+    "libs/wayland_server",
     "libs/xkb_keymap",
     "libs/a11y",
     "libs/dbus_wire",
@@ -65,6 +66,7 @@ workspace.members = [
     # === necessary tools ===
     # === OSM PBF -> tile archive + nav artifact bake passes (CLI + in-app) ===
     "libs/stack",
+    "tools/service_host",
     "tools/agents",
     # === makepad run: the app-VM host (tools/run, package makepad-run, binary makepad)
     # and its host crates; Relax's Rust JIT library crates live in libs/relax ===

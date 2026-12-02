@@ -232,6 +232,8 @@ pub struct Env {
     /// The desktop is Classic: the warp grid hands over to the plain
     /// background once the zones have flattened.
     pub classic: bool,
+    /// `take_flattened` answered for the flattening now on show.
+    flattened_taken: bool,
     /// The focus window's rect, in window coordinates.
     pub focus: Option<Rect>,
     /// How much of the display's left and right shelf is slid away (0..1):
@@ -288,10 +290,13 @@ impl Env {
         self.warp = Some(warp);
     }
 
-    /// True once, when a Classic desktop's zones have flattened out under
-    /// the warp grid: the desk then swaps to the plain background.
+    /// True once per flattening: a Classic desktop's zones have come to rest under the warp
+    /// grid, and the desk then swaps to the plain background. Armed again when that ends.
     pub fn take_flattened(&mut self) -> bool {
-        self.classic && self.kind == Some(Kind::WarpGrid) && self.warp.is_some() && !self.moving() && self.warp_shown == self.warp
+        let flat = self.classic && self.kind == Some(Kind::WarpGrid) && self.warp.is_some() && !self.moving();
+        let first = flat && !self.flattened_taken;
+        self.flattened_taken = flat;
+        first
     }
 
     /// Did anything the background shows change since this was last asked?
@@ -416,6 +421,29 @@ mod tests {
             assert!((ux - want).abs() < 2e-3 || ((cl - x) / zw > 0.99 || (x - cr) / zw > 0.99), "x {x}: {ux} vs {want}");
         }
         assert!((f[3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_flattened_handover_fires_once_per_flattening() {
+        let mut env = Env { kind: Some(Kind::WarpGrid), classic: true, ..Env::default() };
+        let flat = WarpUniforms::flat(&crate::layout::LRect::new(0.0, 0.0, 800.0, 600.0));
+        env.set_warp(flat);
+        while env.step(0.033) {}
+        assert!(env.take_flattened(), "a flattened Classic desktop hands over");
+        assert!(!env.take_flattened(), "the handover is taken once");
+        assert!(!env.take_flattened(), "the handover is taken once");
+
+        env.set_warp(WarpUniforms { center_r: 900.0, ..flat });
+        assert!(!env.take_flattened(), "moving zones are not flat");
+        while env.step(0.033) {}
+        assert!(env.take_flattened(), "a new flattening is a new handover");
+        assert!(!env.take_flattened(), "the handover is taken once");
+
+        env.classic = false;
+        assert!(!env.take_flattened(), "a Warp desktop keeps its grid");
+        env.classic = true;
+        env.kind = None;
+        assert!(!env.take_flattened(), "nothing to hand over without the grid");
     }
 
     #[test]

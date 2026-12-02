@@ -14,8 +14,9 @@
 
 #![allow(dead_code)] // shell surface (icons, OSD, panels) built ahead of the flows that use it
 pub use makepad_widgets;
-use makepad_widgets::makepad_platform::thread::{Lane, SignalToUI, TaskHandle};
+use makepad_widgets::makepad_platform::thread::{Class, SignalToUI, TaskHandle};
 use makepad_widgets::makepad_platform::hosted_relay::HostRelayServer;
+use makepad_widgets::makepad_platform::clipboard_read::ClipboardWrite;
 use makepad_widgets::tween::{ClockPolicy, LagSmoothing, TweenClock};
 use makepad_widgets::*;
 
@@ -112,18 +113,30 @@ use domains::Domains;
 mod shell;
 mod theme;
 mod tile;
+pub mod test_desk;
+
+pub(crate) struct BarWorkspace {
+    screen: Option<String>,
+    cells: Vec<shell::bar::WorkspaceCell>,
+    cell_ws: Vec<usize>,
+    title: Option<String>,
+    rect: LRect,
+    active: bool,
+    hidden: bool,
+}
 
 pub use build::WmBuild;
 pub use desktop::DesktopStyle;
 pub use run_view::MpRunViewAction;
 pub use makepad_app_module;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use binds::{match_bind_armed, WmAction};
 use desk::{WmDesk, WmDeskAction, WmState};
-use clients::{spawn_client, ClientLine, LaunchPolicy, WarmPool, WarmStatus};
+use clients::{closes_at_shutdown, spawn_client, ClientLine, ClientSlot, LaunchPolicy, WarmPool, WarmStatus};
 use makepad_app_registry::{BuildPolicy, LaunchEvent};
+use makepad_app_registry::machine::Launcher;
 use makepad_widgets::makepad_platform::shared_framebuf::HostSwapchain;
 #[cfg(not(target_os = "linux"))]
 use makepad_widgets::makepad_platform::shared_framebuf::shared_swapchain_from_host_swapchain;
@@ -576,6 +589,10 @@ impl App {
 pub struct App {
     #[live]
     ui: WidgetRef,
+    /// The apps this session said it runs under the JIT for want of a compiled build
+    /// (`say_jit_fallbacks`): each is said once.
+    #[rust]
+    jit_noted: HashSet<String>,
     #[rust]
     state: Option<WmState>,
     #[rust]
@@ -601,6 +618,12 @@ pub struct App {
     /// client they came from and their paths, carried until the pointer is let go.
     #[rust]
     file_carry: Option<(ClientId, Vec<String>)>,
+    /// Carries let go while one of their promised files was still being made, oldest first:
+    /// the promise waiter's answer finishes each drop (`Self::file_drops_answered`), so the UI
+    /// thread never waits on a producer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[rust]
+    file_drops: Vec<FileDrop>,
     #[rust]
     shot_thumb_screen: Rect,
     /// This node's AI hub: the AI Hub app the WM starts, and what the WM tells it.
@@ -608,6 +631,18 @@ pub struct App {
     hub_link: HubLink,
     #[rust]
     devhub_link: DevhubLink,
+    /// The WM quits to restart its session for its services (`restart_session_for_services`):
+    /// its exit is 75, which its unit restarts.
+    #[rust]
+    session_restart: bool,
+    /// A termination signal asked this WM to quit (SIGTERM: a deploy's or `devhub wm-restart`'s
+    /// unit restart, a `systemctl stop`): the node's keeping WM then goes away for a next one and
+    /// leaves its apps waiting (`adopt::leaves_apps`).
+    #[rust]
+    quit_by_signal: bool,
+    /// What the session restart waits for, as last told.
+    #[rust]
+    session_restart_said: Option<String>,
     /// The apps' tray icons in the bar's tray area (`trays`).
     #[rust]
     trays: WmTrays,
@@ -643,6 +678,9 @@ pub struct App {
     /// prompts, file pickers): platform hosted_relay.rs.
     #[rust]
     relay: HostRelayServer,
+    /// The richer flavours a client sent ahead of its next copy's text (`SetClipboard`).
+    #[rust]
+    clip_flavours: Option<(ClientId, makepad_hal::window_controls::HostedClipboard)>,
     /// What the shell bar's status modules show, sampled on the tick.
     #[rust]
     bar_sample: BarData,
@@ -727,6 +765,11 @@ pub struct App {
     client_windows: ClientWindows,
     #[rust]
     tick: Timer,
+    /// While a first frame fades in: the scene's cached content follows (`note_arrival_fade`).
+    #[rust]
+    arrival_tick: Timer,
+    #[rust]
+    arrival_until: f64,
     /// Module instances whose root panicked, with when: their tiles show
     /// "crashed" for [`CRASH_HOLD_SECS`] before the WM closes them, so the
     /// person sees what happened instead of an app that just vanished.
@@ -784,14 +827,31 @@ pub struct App {
     /// a tile (see `WarmFrame`).
     #[rust]
     warm_frames: HashMap<ClientId, WarmFrame>,
-    /// Drives the dormant instances (see `pump_warm`).
+    /// Drives the dormant instances (see `pump_warm`): a one-shot timer
+    /// for the earliest Tick a connected warm instance is owed, off while
+    /// none is (`arm_warm_pump`).
     #[rust]
     warm_tick: Timer,
-    /// What the bar last showed (`update_bar`): it redraws only when that
+    /// When `warm_tick` fires.
+    #[rust]
+    warm_tick_due: f64,
+    /// What the bar last showed (`refresh_bar`): it redraws only when that
     /// changes, not on every second's tick — an idle phone repainted once a
     /// second for a clock that shows minutes.
     #[rust]
     bar_shown: String,
+    #[rust]
+    test_desk: bool,
+    #[rust]
+    next_stand_in: ClientId,
+    #[rust]
+    draws: u64,
+    #[rust]
+    bar_shown_draw: u64,
+    #[rust]
+    ticks: u64,
+    #[rust]
+    tick_at: f64,
     /// When each warm client was last ticked. Kept apart from `WarmFrame`
     /// because the FIRST ticks are what make a frame possible at all — see
     /// `pump_warm`.
@@ -1085,6 +1145,24 @@ impl App {
     }
 
     fn launch_app(&mut self, cx: &mut Cx, app_id: &str) {
+        self.open_app(cx, app_id, false, None, &[]);
+    }
+
+    /// `native`: the app's compiled build, whatever runs it otherwise (`devhub show --native`): as
+    /// a process of its own, past any domain, module or warm instance of its usual runner.
+    /// `by`: who asks (the WM socket's devhub `show`); else an agent when the input being handled
+    /// was injected over remote, else the person at the WM. Its process's log and, an agent's,
+    /// its environment say so (`clients::note_launcher`).
+    /// `args`: what the asking app wants the new one started with (`WmRequest::Launch`: Files'
+    /// "Open in Terminal" asks for `--cwd <its folder>`). A `--cwd` among them is the launch's
+    /// folder, which the WM passes as it passes an inherited one ([`launch_request`]); the rest
+    /// follow the app's own arguments. A launch with arguments takes no warm instance: none was
+    /// started with them.
+    fn open_app(&mut self, cx: &mut Cx, app_id: &str, native: bool, by: Option<Launcher>, args: &[String]) {
+        let by = by.unwrap_or_else(|| match cx.injected_by() {
+            Some(who) => Launcher::Agent(who),
+            None => Launcher::Person("at the WM".to_string()),
+        });
         if (app_id == clients::HUB_SERVICE_APP || app_id == clients::DEVHUB_SERVICE_APP) && self.show_running_service(cx, app_id) {
             return;
         }
@@ -1127,15 +1205,15 @@ impl App {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        if self.domains.enabled {
-            self.launch_domain(cx, app);
+        if self.domains.enabled && !native {
+            self.launch_domain(cx, app, args);
             return;
         }
 
         // In-process hosting (aicontrol §3): a linked module the person
         // switched on (or a dev `--module` run) becomes an instance in an
         // isolate of its own — never a process, never the pool.
-        if self.apps.hosting(app_id) == Hosting::Module {
+        if !native && self.apps.hosting(app_id) == Hosting::Module {
             if let Some(module) = self.apps.module(app_id) {
                 self.launch_module(cx, module);
                 return;
@@ -1152,14 +1230,15 @@ impl App {
 
         // THE POOL: a standby instance of this app becomes the window now,
         // already drawn, and the pool tops itself back up behind it.
-        if self.adopt_warm(cx, app_id) {
+        if !native && args.is_empty() && self.adopt_warm(cx, app_id, &by) {
             return;
         }
 
         let id = self.next_id;
         self.next_id += 1;
-        let cwd = self.launch_cwd(app_id, true);
-        let runner = self.apps.runner(app_id);
+        let (asked_cwd, extra) = launch_request(args);
+        let cwd = asked_cwd.or_else(|| self.launch_cwd(app_id, true));
+        let runner = if native { makepad_app_registry::Runner::Native } else { self.apps.runner(app_id) };
         let state = self.state_mut();
         let term_env = state.term_env.clone();
         let lines = self.line_sender();
@@ -1168,14 +1247,15 @@ impl App {
         // Opening an app builds it when it is missing or out of date: its
         // tile shows the build, then the app.
         let policy = if app.is_current() { BuildPolicy::IfMissing } else { BuildPolicy::Rebuild };
+        clients::note_launcher(id, by.clone());
         let spawned = spawn_client(
             &pool, &cx.thread_spawner(), app, id, hub_port, cwd.as_ref(),
-            (app.id == "terminal").then_some(term_env.as_str()), &[], false, policy, runner, lines,
+            (app.id == "terminal").then_some(term_env.as_str()), &extra, false, policy, runner, lines,
         );
         match spawned {
             Ok(slot) => {
                 let verb = if slot.is_building() { "building" } else { "launched" };
-                log!("wm: {} {} as client {}", verb, app.id, id);
+                log!("wm: {} {} as client {}, opened by {}", verb, app.id, id, by.said());
                 state.clients.insert(id, slot);
                 let area = self.desk_area(cx);
                 let state = self.state_mut();
@@ -1243,7 +1323,7 @@ impl App {
     /// The pool's half of a launch. True when a standby instance became
     /// the window (the caller is done); false to launch cold exactly as
     /// before — the pool is an optimization and never the only path.
-    fn adopt_warm(&mut self, cx: &mut Cx, app_id: &str) -> bool {
+    fn adopt_warm(&mut self, cx: &mut Cx, app_id: &str, by: &Launcher) -> bool {
         if !WarmPool::is_warm_app(app_id) {
             return false;
         }
@@ -1273,12 +1353,12 @@ impl App {
         // It is a real window from here: out of the pool, into the layout
         // at the ordinary insertion point, focused like any launch.
         let area = self.desk_area(cx);
-        let window_id = self
+        let (window_id, app_drawn) = self
             .state_mut()
             .clients
             .get(&client)
-            .map(|s| s.window_id)
-            .unwrap_or(0);
+            .map(|s| (s.window_id, s.app_drawn))
+            .unwrap_or((0, false));
         {
             let state = self.state_mut();
             if let Some(slot) = state.clients.get_mut(&client) {
@@ -1290,6 +1370,8 @@ impl App {
             let gap = state.gap;
             state.layout_mut().insert(client, area, gap);
         }
+        log!("wm: warm {} opened as client {} by {}", app_id, client, by.said());
+        clients::note_opened(client, by.clone());
         let hub_port = self.state_mut().hub_port;
         // The tile configures the child to its REAL rect on its next tick
         // (one WindowGeomChange plus the tile's own swapchain) — the same
@@ -1299,6 +1381,7 @@ impl App {
             d.with_run_view(cx, client, |cx, v| {
                 v.set_run_target(cx, client, window_id, hub_port);
                 v.app_ready(cx, client, window_id);
+                v.set_app_drawn(cx, app_drawn);
             })
         });
         self.activate_client(cx, client);
@@ -1355,6 +1438,7 @@ impl App {
         let term_env = self.state_mut().term_env.clone();
         let lines = self.line_sender();
         let pool = cx.task_pool();
+        clients::note_launcher(id, Launcher::Pool);
         match spawn_client(
             &pool,
             &cx.thread_spawner(),
@@ -1433,8 +1517,9 @@ impl App {
             let (w, h) = (rect.w.max(1.0), rect.h.max(1.0));
             // The tile's own allocation rule, so a warm instance warms up
             // at the size a full-desk tile would have asked for.
-            let alloc = |px: f64| ((px * dpi).ceil() as u32).max(64).next_power_of_two();
-            let swapchain = HostSwapchain::new(window_id, alloc(w), alloc(h), cx);
+            let alloc = |px: u32| px.max(64).next_power_of_two();
+            let [pw, ph] = makepad_hal::window_pixels([w, h], dpi);
+            let swapchain = HostSwapchain::new(window_id, alloc(pw), alloc(ph), cx);
             let shared = shared_swapchain_from_host_swapchain(&swapchain, cx);
             let mut msgs = vec![
                 StudioToApp::WindowGeomChange {
@@ -1475,7 +1560,7 @@ impl App {
     /// `StudioToApp::Tick` — it flushes its platform ops there (which is
     /// how a window is ANNOUNCED at all), runs its timers, draws and
     /// repaints — and between ticks it blocks on its socket at no cost
-    /// whatsoever. A tile pumps its child every 8ms; a warm instance has
+    /// whatsoever. A tile ticks its child at the WM's frames; a warm instance has
     /// no tile, so the WM pumps it here instead: at the pump rate until it
     /// has drawn its first frame — without those first ticks it would
     /// never even send `CreateWindow`, and the pool would deadlock waiting
@@ -1484,7 +1569,7 @@ impl App {
     /// own half of the deal: no samplers, no refresh while dormant) that
     /// is what keeps a cached task manager from burning a core in the
     /// background.
-    fn pump_warm(&mut self, _cx: &mut Cx) {
+    fn pump_warm(&mut self, cx: &mut Cx) {
         let now = host::now();
         // A retired framebuffer outlives adoption only long enough for any
         // frame still in flight against it.
@@ -1496,24 +1581,11 @@ impl App {
         });
         let warm = self.warm_pool.clients();
         self.warm_last_tick.retain(|client, _| warm.contains(client));
-        let due: Vec<ClientId> = warm
-            .into_iter()
-            .filter(|client| {
-                // Still coming up (no window yet), or it has a framebuffer
-                // and has not drawn into it: full rate. Anything else —
-                // drawn, or a platform where a warm instance cannot be
-                // handed a framebuffer at all — only needs the heartbeat.
-                let warming = match self.warm_frames.get(client) {
-                    None => true,
-                    Some(frame) => frame.swapchain.is_some() && !frame.presented,
-                };
-                match self.warm_last_tick.get(client) {
-                    Some(t) if !warming => now - *t >= WARM_HEARTBEAT,
-                    _ => true,
-                }
-            })
-            .collect();
-        for client in due {
+        for client in warm {
+            // A timer may fire a little early: within a few ms counts as due.
+            if self.warm_due(client) > now + 0.005 {
+                continue;
+            }
             let Some(sender) = self
                 .state_mut()
                 .clients
@@ -1521,13 +1593,14 @@ impl App {
                 .and_then(|s| s.sender.clone())
             else {
                 // Not connected yet (still building, still starting): the
-                // pump has nothing to send it down.
+                // pump has nothing to send it down. Its connection arms the
+                // pump again (`arm_warm_pump` at the end of `drain_hub`).
                 continue;
             };
             #[cfg(not(target_os = "linux"))]
             if let Some(frame) = self.warm_frames.get(&client).filter(|frame| !frame.presented) {
                 if let Some(swapchain) = frame.swapchain.as_ref() {
-                    if let Some(shared) = shared_swapchain_from_host_swapchain(swapchain, _cx) {
+                    if let Some(shared) = shared_swapchain_from_host_swapchain(swapchain, cx) {
                         send_to_app(&sender, vec![StudioToApp::Swapchain(shared)]);
                     }
                 }
@@ -1535,21 +1608,96 @@ impl App {
             self.warm_last_tick.insert(client, now);
             send_to_app(&sender, vec![StudioToApp::Tick]);
         }
+        self.arm_warm_pump(cx);
+    }
+
+    /// When the warm instance `client` is next owed a Tick: at once if it
+    /// was never ticked; at the pump rate while it is still coming up (no
+    /// window yet), or has a framebuffer it has not drawn into; at the
+    /// heartbeat once it has drawn, or on a platform where a warm instance
+    /// cannot be handed a framebuffer at all.
+    fn warm_due(&self, client: ClientId) -> f64 {
+        let warming = match self.warm_frames.get(&client) {
+            None => true,
+            Some(frame) => frame.swapchain.is_some() && !frame.presented,
+        };
+        match self.warm_last_tick.get(&client) {
+            Some(t) => t + if warming { WARM_PUMP } else { WARM_HEARTBEAT },
+            None => 0.0,
+        }
+    }
+
+    /// Arm the pump for the earliest Tick a connected warm instance is owed,
+    /// and leave it off while none is: no pool, an empty one, or instances
+    /// still building (their connection arms it).
+    fn arm_warm_pump(&mut self, cx: &mut Cx) {
+        let next = match self.state.as_ref() {
+            Some(state) if !self.warm_pool.is_empty() => self
+                .warm_pool
+                .clients()
+                .into_iter()
+                .filter(|client| state.clients.get(client).is_some_and(|slot| slot.sender.is_some()))
+                .map(|client| self.warm_due(client))
+                .reduce(f64::min),
+            _ => None,
+        };
+        let Some(due) = next else {
+            if !self.warm_tick.is_empty() {
+                cx.stop_timer(self.warm_tick);
+                self.warm_tick = Timer::empty();
+            }
+            return;
+        };
+        // Armed for this moment or a sooner one already: that firing re-arms.
+        if !self.warm_tick.is_empty() && self.warm_tick_due <= due + 0.0005 {
+            return;
+        }
+        if !self.warm_tick.is_empty() {
+            cx.stop_timer(self.warm_tick);
+        }
+        self.warm_tick_due = due;
+        self.warm_tick = cx.start_timeout((due - host::now()).max(0.0));
     }
 
     /// The pool's honest measurement: how long from the launch gesture to
     /// this window's first frame ON THE DESK, and by which path.
-    fn note_first_frame(&mut self, client: ClientId) {
+    fn note_arrival_fade(&mut self, cx: &mut Cx, client: ClientId) {
+        let fading = self.desk(cx).borrow_mut::<WmDesk>().and_then(|mut d| d.with_run_view(cx, client, |_, v| v.arrival_fade() < 1.0));
+        if fading == Some(true) {
+            self.arrival_until = host::now() + run_view::ARRIVAL_FADE_SECS as f64 + 0.05;
+            if self.arrival_tick.is_empty() {
+                self.arrival_tick = cx.start_interval(1.0 / 60.0);
+            }
+        }
+    }
+
+    fn note_app_frame(&mut self, cx: &mut Cx, client: ClientId) {
+        let Some(slot) = self.state_mut().clients.get_mut(&client) else { return };
+        if !slot.app_drawn {
+            slot.app_drawn = true;
+            slot.starting = false;
+            log!("wm: {} client {} app first frame", slot.app, client);
+        }
+        let warm = slot.warm;
+        if self.ai_bus.is_pane(client) {
+            self.with_pane_run_view(cx, |cx, v| v.set_app_drawn(cx, true));
+        } else if !warm {
+            self.desk(cx).borrow_mut::<WmDesk>().map(|mut d| {
+                d.with_run_view(cx, client, |cx, v| v.set_app_drawn(cx, true))
+            });
+        }
+    }
+
+    fn note_first_frame(&mut self, cx: &mut Cx, client: ClientId) {
         let Some(slot) = self.state_mut().clients.get_mut(&client) else {
             return;
         };
-        if !slot.launch.as_ref().is_some_and(|l| l.runner() == makepad_app_registry::Runner::Jit) {
-            slot.starting = false;
-        }
-        let Some(at) = slot.open_at.take() else {
+        let app_frame = !slot.app_drawn && !slot.launch.as_ref().is_some_and(|l| l.runner() == makepad_app_registry::Runner::Jit);
+        let arrival = slot.open_at.take().map(|at| (at, slot.app.clone(), slot.opened_warm));
+        if app_frame { self.note_app_frame(cx, client); }
+        let Some((at, app, warm)) = arrival else {
             return;
         };
-        let (app, warm) = (slot.app.clone(), slot.opened_warm);
         log!(
             "wm: {} client {} first frame in {} ms ({})",
             app,
@@ -1575,14 +1723,6 @@ impl App {
         let mut latest: Vec<(ClientId, String, bool)> = Vec::new();
         if let Some(lines) = self.client_lines.as_ref() {
             while let Ok(line) = lines.rx.try_recv() {
-                // The app's own first frame: under the JIT the client's first frames are its
-                // load screen's (`note_first_frame`).
-                if matches!(&line.output, makepad_app_registry::ProcessOutput::Line(text) if text.contains(" first frame at ")) {
-                    if let Some(slot) = self.state.as_mut().and_then(|state| state.clients.get_mut(&line.client)) {
-                        slot.starting = false;
-                        log!("wm: {} client {} app first frame", slot.app, line.client);
-                    }
-                }
                 let Some(launch) = self.state.as_mut()
                     .and_then(|state| state.clients.get_mut(&line.client))
                     .and_then(|slot| slot.launch.as_mut()) else { continue };
@@ -1658,9 +1798,9 @@ impl App {
                     self.hide_active_preview(cx);
                 }
             }
-            WmRequest::Launch { app, .. } => {
-                let app = app.clone();
-                self.launch_app(cx, &app);
+            WmRequest::Launch { app, args } => {
+                let (app, args) = (app.clone(), args.clone());
+                self.open_app(cx, &app, false, None, &args);
             }
             WmRequest::Title { title } => {
                 if let Some(slot) = self.state_mut().clients.get_mut(&client) {
@@ -2026,6 +2166,7 @@ impl App {
         self.desk(cx).borrow_mut::<WmDesk>().map(|mut d| {
             d.with_tile(cx, client, |_cx, v| v.set_takes_key_focus(false))
         });
+        self.update_bar(cx);
         self.redraw_all(cx);
     }
 
@@ -2061,6 +2202,7 @@ impl App {
             self.send_wm_event(active.requester, WmEvent::PreviewHidden);
         }
         self.focus_after_layout(cx);
+        self.update_bar(cx);
         self.redraw_all(cx);
     }
 
@@ -2101,7 +2243,7 @@ impl App {
         // its tile goes when the app says the window is gone.
         if let Some((owner, window_id)) = self.client_windows.owner(client) {
             if let Some(sender) = self.state_mut().clients.get(&owner).and_then(|slot| slot.sender.clone()) {
-                let ask = makepad_platform::ime::HostedWindow::new(window_id, makepad_platform::ime::hosted_window_op::CLOSE_REQUEST);
+                let ask = makepad_hal::window_controls::HostedWindow::new(window_id, makepad_hal::window_controls::hosted_window_op::CLOSE_REQUEST);
                 send_to_app(&sender, vec![StudioToApp::Custom(ask.to_json())]);
             } else {
                 self.remove_client(cx, client);
@@ -2247,6 +2389,7 @@ impl App {
     }
 
     fn remove_client(&mut self, cx: &mut Cx, client: ClientId) {
+        clients::forget_launcher(client);
         self.native_app_owner_gone(client);
         #[cfg(not(target_arch = "wasm32"))]
         a11y::disconnected(client);
@@ -2337,6 +2480,7 @@ impl App {
         // client held it; a client that exits on its own reaches here
         // outside `do_action`, so restore the bar on this path too.
         self.sync_bar_for_fullscreen(cx);
+        self.update_bar(cx);
         self.redraw_all(cx);
     }
 
@@ -2362,6 +2506,13 @@ impl App {
             self.replay_tile_face(cx, client);
         }
         self.focus_client(cx, client);
+    }
+
+    /// No focus stays pending, for `why` (said when one was).
+    fn drop_pending_focus(&mut self, why: &str) {
+        if let Some(client) = self.pending_focus.take() {
+            log!("wm: client {client}'s pending focus dropped: {why}");
+        }
     }
 
     fn focus_client(&mut self, cx: &mut Cx, client: ClientId) {
@@ -2400,6 +2551,7 @@ impl App {
         if state.screens.activate_screen_of(client).is_none() && state.screens.screen_of(client).is_some() {
             // On a screen waiting out its removal: not drawn, so it must
             // not take the keyboard.
+            log!("wm: client {client} not given the keyboard: its screen is waiting out its removal");
             return;
         }
         if let Some(ws) = self.state_mut().layout().workspace_of(client) {
@@ -2415,6 +2567,9 @@ impl App {
             state.layout_mut().workspaces[ws].focus = Some(client);
             state.layout_mut().note_focus(client);
             if state.layout().desktop.enabled {state.layout_mut().raise_float(client);}
+            if let Some(registry) = self.ai_bus.registry() {
+                registry.focus(&AiBus::endpoint_of(client));
+            }
         }
         // The tile widget only exists once the desk has drawn it, and its
         // Area only after its first draw — a focus at launch time lands on
@@ -2425,9 +2580,36 @@ impl App {
             .borrow_mut::<WmDesk>()
             .and_then(|mut d| d.with_tile(cx, client, |cx, v| v.focus_keyboard(cx)))
             .unwrap_or(false);
-        self.pending_focus = if focused { None } else { Some(client) };
+        match (focused, self.pending_focus) {
+            (false, was) => {
+                if was.is_some_and(|w| w != client) { log!("wm: client {}'s pending focus gives way to client {client}'s", was.unwrap_or_default()); }
+                if was != Some(client) { log!("wm: client {client}'s focus is pending: its tile has not drawn"); }
+                self.pending_focus = Some(client);
+            }
+            (true, Some(was)) if was != client => self.drop_pending_focus(&format!("client {client} took the keyboard")),
+            (true, _) => self.pending_focus = None,
+        }
         self.update_bar(cx);
         self.redraw_all(cx);
+    }
+
+    /// An installed WM's app that started under the JIT because no compiled build of it is beside
+    /// the WM (`ClientSlot::jit_note`): logged at each start, and a notification the first time in
+    /// this session, so a gap in the compiled apps shows instead of running the JIT silently.
+    fn say_jit_fallbacks(&mut self, cx: &mut Cx) {
+        let notes: Vec<(String, String)> = self
+            .state_mut()
+            .clients
+            .values_mut()
+            .filter(|slot| !slot.warm && slot.jit_note.is_some())
+            .filter_map(|slot| Some((slot.app.clone(), slot.jit_note.take()?)))
+            .collect();
+        for (app, note) in notes {
+            log!("wm: {note}");
+            if self.jit_noted.insert(app) {
+                self.notify(cx, "Running under the JIT", &note);
+            }
+        }
     }
 
     /// A freshly linked binary stalls on its first exec while macOS scans
@@ -2855,6 +3037,7 @@ impl App {
                 let result = self.answer_os_call(cx, &call);
                 self.send_to_pane(AiBus::os_reply(result));
             }
+            Route::Confirm(to, msg) => self.ai_bus.handle_pane_confirm(cx, to, msg),
             Route::Local(client, msg) => self.on_local_frame(cx, client, msg),
             Route::Drop => {}
         }
@@ -2887,43 +3070,88 @@ impl App {
                         None => ToolResult::refused(&call.call_id, "headset_status: no system controls here".to_string()),
                     }
                 }
-                other => ToolResult::refused(&call.call_id, format!("wm has no tool `{other}`")),
+                other => match self.test_desk_call(cx, other, &call.args) {
+                    Some(Ok(text)) => ToolResult::ok(&call.call_id, text, other),
+                    Some(Err(reason)) => ToolResult::refused(&call.call_id, reason),
+                    None => ToolResult::refused(&call.call_id, format!("wm has no tool `{other}`")),
+                },
             };
             let Some(port) = self.wm_port.as_mut() else { return };
             port.reply(result);
         }
     }
 
+    /// The hosted app's PID, which can differ from its launch wrapper's PID.
+    pub(crate) fn client_pid(id: ClientId, slot: &ClientSlot) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        let adopted = adopt::pid_of(id);
+        #[cfg(not(target_os = "linux"))]
+        let adopted = {
+            let _ = id;
+            None
+        };
+        resolve_client_pid(slot.external, adopted, slot.child.as_ref().map(|child| child.id()))
+    }
+
     /// The bus's traffic with the process registry: the calls it sent
     /// down to clients, the `Registered` answers the bus made, and the pid
     /// of each client that joined (so a caller can reach its own endpoint).
+    /// A client may already have focus when its endpoint joins.
     fn drain_bus_registry(&mut self) {
         let mut frames = self.ai_bus.drain_registry();
         frames.extend(self.ai_bus.take_client_frames());
         for (client, json) in frames {
             self.send_custom(client, json);
         }
-        for client in self.ai_bus.take_joined() {
-            let pid = self.state_mut().clients.get(&client).and_then(|s| s.child.as_ref()).map(|c| c.id());
-            if let (Some(pid), Some(registry)) = (pid, self.ai_bus.registry()) {
-                registry.set_pid(&AiBus::endpoint_of(client), pid);
+        let joined = self.ai_bus.take_joined();
+        if !joined.is_empty() {
+            let focused = self.state_mut().screens.focused_client();
+            for client in joined {
+                let pid = self.state_mut().clients.get(&client).and_then(|slot| Self::client_pid(client, slot));
+                if let Some(registry) = self.ai_bus.registry() {
+                    let endpoint = AiBus::endpoint_of(client);
+                    if let Some(pid) = pid {
+                        registry.set_pid(&endpoint, pid);
+                    }
+                    if focused == Some(client) {
+                        registry.focus(&endpoint);
+                    }
+                }
             }
         }
     }
 
-    /// The WM is going down: the pane's child has no window of its own
-    /// and no tile, so nothing else would reap it.
-    fn kill_pane_child(&mut self, cx: &mut Cx) {
-        let Some(client) = self.ai_bus.pane_client else {
-            return;
-        };
-        let pool = cx.task_pool();
-        if let Some(slot) = self.state_mut().clients.get_mut(&client) {
-            if let Some(child) = slot.child.as_mut() {
-                log!("wm: shutdown kills the AI pane's child {}", client);
-                makepad_app_host::launch::kill_child_group(child, makepad_app_host::launch::GROUP_KILL_GRACE, &pool);
+    /// The WM goes and its apps go with it: each is asked what a closed tile is (`request_close`)
+    /// and has the time to save and leave, then what is left is killed. A kept service stays for
+    /// the next WM, and a client not connected yet has nothing to save (its slot's drop ends it).
+    /// With `leave` (`adopt::leaves_apps`) the apps stay instead, in their scopes, and wait for the
+    /// next WM; only the WM's own (its warm standby instances, the AI pane's child) close. Returns
+    /// the apps it left waiting (each app and its pid) and which of them had the keyboard.
+    fn end_apps_at_shutdown(&mut self, leave: bool) -> (Vec<(String, u32)>, Option<u32>) {
+        let warm = self.warm_pool.clients();
+        let focused = self.state_mut().screens.focused_client();
+        let mut children = Vec::new();
+        let (mut left, mut focus) = (Vec::new(), None);
+        for (id, slot) in self.state_mut().clients.iter_mut() {
+            let Some(sender) = slot.sender.as_ref().filter(|_| slot.parent.is_none() && !slot.service) else {
+                continue;
+            };
+            if !closes_at_shutdown(leave, warm.contains(id), slot.pane) {
+                if let Some(pid) = slot.external.or(slot.child.as_ref().map(|c| c.id())) {
+                    left.push((slot.app.clone(), pid));
+                    if focused == Some(*id) { focus = Some(pid); }
+                }
+                continue;
             }
+            send_to_app(sender, vec![StudioToApp::Custom(WmEvent::CloseRequested.to_json()), StudioToApp::Kill]);
+            children.extend(slot.child.take());
         }
+        makepad_app_host::launch::end_asked_children(&mut children, makepad_app_host::launch::CLOSE_GRACE);
+        #[cfg(target_os = "linux")]
+        if !leave {
+            adopt::stop_app_scopes();
+        }
+        (left, focus)
     }
 
     // ---- in-process instances (module_host.rs) ----
@@ -2996,7 +3224,7 @@ impl App {
             }
             ServiceDown::Unsubscribe { sub_id } => self.module_host.unsubscribe(cx, client, &sub_id),
             // The pane state reaches instances through `broadcast_chat_open`.
-            ServiceDown::ChatOpen { .. } | ServiceDown::Registered { .. } => {}
+            ServiceDown::Confirm { .. } | ServiceDown::ChatOpen { .. } | ServiceDown::Registered { .. } => {}
         }
     }
 
@@ -3044,7 +3272,8 @@ impl App {
     /// What the in-process assistant asked through its links: the `os`
     /// calls are the WM's, the rest go to the instances' executors.
     fn drain_pane_links(&mut self, cx: &mut Cx) {
-        for call in self.pane_links.drain() {
+        for answer in self.ai_bus.pane_confirm_answers(cx) { self.send_to_pane(answer); }
+        for call in self.pane_links.drain(cx) {
             match call {
                 PaneCall::Os(call) => {
                     let result = self.answer_os_call(cx, &call);
@@ -3198,7 +3427,7 @@ impl App {
                         // window takes the layout's focus, not their keys
                         // — including the focus a tile that has not drawn
                         // yet would otherwise claim on its first frame.
-                        self.pending_focus = None;
+                        self.drop_pending_focus("the AI pane keeps the keyboard");
                         self.focus_pane(cx);
                         os_launch_answer(id, &def.label, running)
                     }
@@ -3220,13 +3449,13 @@ impl App {
                     None => ToolResult::failed(id, format!("{app} is not running")),
                     Some(client) if call.tool == "maximize" => {
                         self.apply_snap(cx, client, crate::snap::Zone::Maximize);
-                        self.pending_focus = None;
+                        self.drop_pending_focus("the AI pane keeps the keyboard");
                         self.focus_pane(cx);
                         ToolResult::ok(id, format!("{app} fills the desktop"), "maximized")
                     }
                     Some(client) if call.tool == "focus" => {
                         self.focus_client(cx, client);
-                        self.pending_focus = None;
+                        self.drop_pending_focus("the AI pane keeps the keyboard");
                         self.focus_pane(cx);
                         ToolResult::ok(id, format!("{app} is in front"), "focused")
                     }
@@ -3282,13 +3511,16 @@ impl App {
                     client,
                     socket,
                     sender,
+                    input_peer,
+                    ..
                 } => {
                     let theme_splash = theme::theme_splash_path(&self.state_mut().theme_name)
                         .to_string_lossy()
                         .to_string();
                     if let Some(slot) = self.state_mut().clients.get_mut(&client) {
                         #[cfg(not(target_arch = "wasm32"))]
-                        a11y::connected(client, &slot.app, sender.clone());
+                        a11y::connected(client, &slot.app, sender.clone(), input_peer.clone());
+                        slot.input_peer = Some(input_peer);
                         slot.sender = Some(sender);
                         slot.socket = Some(socket);
                         if let Some(sender) = &slot.sender {
@@ -3357,6 +3589,8 @@ impl App {
                 }
             }
         }
+        // a warm instance connected, announced its window or drew
+        self.arm_warm_pump(cx);
     }
 
     /// The app `client` made another window (`window_id`): a window of its own on the desk,
@@ -3422,13 +3656,44 @@ impl App {
         }
     }
 
+    /// Where `client`'s window stands, for the rules an app cannot see (own_chrome.rs).
+    pub(crate) fn own_chrome_state(&mut self, client: ClientId) -> own_chrome::WindowState {
+        let layout = self.state_mut().layout_of(client);
+        own_chrome::WindowState { maximised: layout.is_maximised(client), fullscreen: layout.is_fullscreen_space(client) }
+    }
+
+    /// Does what a caption button, a double click or an app's window op asked for `client`.
+    pub(crate) fn window_action(&mut self, cx: &mut Cx, client: ClientId, action: own_chrome::WindowAction) {
+        match action {
+            own_chrome::WindowAction::Close => self.request_close(cx, client),
+            own_chrome::WindowAction::Minimize => self.minimize_desktop(cx, client),
+            own_chrome::WindowAction::Show => self.restore_desktop(cx, client),
+            own_chrome::WindowAction::Maximise(_) => self.maximise_toggle(cx, client),
+            own_chrome::WindowAction::LeaveFullscreen => self.fullscreen_request(cx, client, false),
+            own_chrome::WindowAction::EnterFullscreen => self.fullscreen_request(cx, client, true),
+        }
+    }
+
     /// The app `client` closed one of its later windows, or asked something of it.
-    fn later_window_op(&mut self, cx: &mut Cx, client: ClientId, window: makepad_platform::ime::HostedWindow) {
-        use makepad_platform::ime::hosted_window_op as op;
+    fn later_window_op(&mut self, cx: &mut Cx, client: ClientId, window: makepad_hal::window_controls::HostedWindow) {
+        use makepad_hal::window_controls::hosted_window_op as op;
         // Any window's asked size, the app's first window included.
         if window.op == op::SIZE {
             let tile = self.client_windows.route(client, window.window_id);
             self.apply_requested_size(cx, tile, window.x, window.y);
+            return;
+        }
+        // A later window resized by its app while shown (the first asks with `HostedResize`).
+        if window.op == op::RESIZE {
+            let tile = self.client_windows.route(client, window.window_id);
+            self.apply_requested_resize(cx, tile, window.x, window.y);
+            return;
+        }
+        // Any window's word on its window buttons: none of its own shown, the WM gives it its
+        // plain caption in full screen.
+        if window.op == op::HOST_BUTTONS {
+            let tile = self.client_windows.route(client, window.window_id);
+            if let Some(mut desk) = self.desk(cx).borrow_mut::<WmDesk>() { desk.set_host_buttons(cx, tile, window.x != 0.0); }
             return;
         }
         // Any window's keep-on-top request: the app's first window, or a later one with a tile.
@@ -3455,11 +3720,22 @@ impl App {
         if tile == client || !self.state_mut().clients.contains_key(&tile) {
             return;
         }
+        // What the app asks of a later window follows the rules of its first (own_chrome.rs).
+        let asked = match window.op {
+            op::MINIMIZE => Some(makepad_studio_protocol::window_op::MINIMIZE),
+            op::MAXIMIZE => Some(makepad_studio_protocol::window_op::MAXIMIZE),
+            op::FULLSCREEN => Some(makepad_hal::window_controls::WINDOW_OP_FULLSCREEN),
+            op::RESTORE => Some(makepad_studio_protocol::window_op::RESTORE),
+            _ => None,
+        };
+        if let Some(asked) = asked {
+            let state = self.own_chrome_state(tile);
+            if let Some(action) = own_chrome::route_window_op(&makepad_studio_protocol::HostedWindowOp { op: asked }, state) {
+                self.window_action(cx, tile, action);
+            }
+            return;
+        }
         match window.op {
-            op::MINIMIZE => self.minimize_desktop(cx, tile),
-            op::MAXIMIZE => self.maximise_toggle(cx, tile),
-            op::FULLSCREEN => self.fullscreen_request(cx, tile, true),
-            op::RESTORE => self.fullscreen_request(cx, tile, false),
             op::MOVE => self.move_later_window(cx, client, tile, dvec2(window.x, window.y)),
             op::TITLE => {
                 if let Some(slot) = self.state_mut().clients.get_mut(&tile) {
@@ -3473,7 +3749,7 @@ impl App {
     }
 
     /// The inner size an app asked for its window shown by `tile`: on a floating desktop the
-    /// window opens at that size (plus the desk's title bar), within its screen's usable
+    /// window opens at that size (plus what the desk draws around it), within its screen's usable
     /// area (minus bar and dock), centred.
     fn apply_requested_size(&mut self, cx: &mut Cx, tile: ClientId, w: f64, h: f64) {
         if !self.state_mut().style.target.floating() || self.is_warm(tile) {
@@ -3481,12 +3757,32 @@ impl App {
         }
         let Some(screen) = self.state_mut().screens.screen_of(tile) else { return };
         let mut area = self.screen_area(cx, screen);
+        let extra = self.desk(cx).borrow::<WmDesk>().map(|desk| desk.tile_extent(tile)).unwrap_or_default();
         let state = self.state_mut();
         let reserve = state.layout_of(tile).desktop.shelf_reserve;
         area.h = (area.h - reserve).max(1.0);
-        let title = state.style.title_height();
-        if state.layout_of_mut(tile).desktop.request_size(tile, w, h + title, area) {
+        if state.layout_of_mut(tile).desktop.request_size(tile, w + extra.x, h + extra.y, area) {
             log!("wm: client {tile} opens at the {w}x{h} it asked for (within {:.0}x{:.0})", area.w, area.h);
+            self.redraw_all(cx);
+        }
+    }
+
+    /// An app resizing its window while it is shown (`HostedResize`): on a floating desktop the
+    /// window takes the inner size (plus what the desk draws around it) at its top-left corner, kept
+    /// within the usable area; a maximised or snapped window is released for it. Tiled layouts
+    /// own the size, so there it changes nothing.
+    fn apply_requested_resize(&mut self, cx: &mut Cx, tile: ClientId, w: f64, h: f64) {
+        if !self.state_mut().style.target.floating() || self.is_warm(tile) {
+            return;
+        }
+        let Some(screen) = self.state_mut().screens.screen_of(tile) else { return };
+        let mut area = self.screen_area(cx, screen);
+        let extra = self.desk(cx).borrow::<WmDesk>().map(|desk| desk.tile_extent(tile)).unwrap_or_default();
+        let state = self.state_mut();
+        let reserve = state.layout_of(tile).desktop.shelf_reserve;
+        area.h = (area.h - reserve).max(1.0);
+        if state.layout_of_mut(tile).desktop.resize_to(tile, w + extra.x, h + extra.y, area) {
+            log!("wm: client {tile} resized to the {w}x{h} it asked for (within {:.0}x{:.0})", area.w, area.h);
             self.redraw_all(cx);
         }
     }
@@ -3526,6 +3822,10 @@ impl App {
                 // window: the tile stays where it is, its content refreshes.
                 let again = self.state_mut().clients.get(&client).is_some_and(|slot| slot.ready && slot.window_id == window_id && slot.parent.is_none());
                 if again {
+                    if let Some(slot) = self.state_mut().clients.get_mut(&client) {
+                        slot.app_drawn = false;
+                        slot.starting = true;
+                    }
                     log!("wm: client {client} announced its window {window_id} again (restarted in place): the same tile");
                 }
                 let first = again || self
@@ -3606,7 +3906,7 @@ impl App {
                     if let Some(mut scene) = self.ui.widget(cx, ids!(scene)).borrow_mut::<scene::WmScene>() {
                         scene.redraw_content_all(cx);
                     }
-                    self.note_first_frame(client);
+                    self.note_first_frame(cx, client);
                     return;
                 }
                 // Which of the phone's captures this frame may refresh: a
@@ -3620,7 +3920,8 @@ impl App {
                 // The hosted frame is produced in a separate capture pass;
                 // invalidate the outer cached scene explicitly.
                 self.redraw_scene_content(cx);
-                self.note_first_frame(client);
+                self.note_arrival_fade(cx, client);
+                self.note_first_frame(cx, client);
                 // A focus that couldn't land at launch (tile not yet
                 // drawn) lands now that the client has a frame.
                 // (Not when the person has gone to another space since: the
@@ -3631,9 +3932,10 @@ impl App {
                         l.workspace_of(client) == Some(l.active)
                     };
                     if shown {
+                        log!("wm: client {client}'s pending focus lands at its frame");
                         self.focus_client(cx, client);
                     } else {
-                        self.pending_focus = None;
+                        self.drop_pending_focus("its frame came on a workspace not shown");
                     }
                 }
             }
@@ -3700,14 +4002,17 @@ impl App {
                 }
             }
             AppToStudio::SetClipboard(text) => {
-                cx.copy_to_clipboard(&text);
+                // the flavours the client sent just ahead of its text
+                let flavours = self.clip_flavours.take().filter(|(from, _)| *from == client).map(|(_, f)| f);
+                cx.copy_to_clipboard_flavours(ClipboardWrite::with_hosted(text.clone(), flavours));
+                self.desk_link.clipboard_changed(&text);
                 // the Wayland clients (a browser) paste it too
                 wayland_host::send(wayland_host::ViewCmd::Selection { primary: false, text });
             }
             AppToStudio::Relay(relay) => {
                 // Only a client the WM launched and still holds a channel to
                 // is served (the hub listens on 127.0.0.1 with no per-launch
-                // token yet; see local/agent_state/wm-protocol/report.md).
+                // token yet).
                 let known = self.state.as_ref().is_some_and(|state| {
                     state.clients.get(&client).is_some_and(|slot| slot.sender.is_some())
                 });
@@ -3766,6 +4071,14 @@ impl App {
                 self.send_relays(answers);
             }
             AppToStudio::Custom(json) => {
+                if let Some(flavours) = makepad_hal::window_controls::HostedClipboard::parse(&json) {
+                    self.clip_flavours = Some((client, flavours));
+                    return;
+                }
+                if makepad_hal::window_controls::HostedAppFrame::parse(&json).is_some() {
+                    self.note_app_frame(cx, client);
+                    return;
+                }
                 // A tray app's dropdown window: shown under its tray item, or hidden (dropdown.rs).
                 if let Some(dropdown) = makepad_widgets::makepad_platform::studio::HostedDropdown::parse(&json) {
                     self.dropdown_message(cx, client, dropdown);
@@ -3798,29 +4111,22 @@ impl App {
                     }
                     return;
                 }
+                // The app resizes its tile's window.
+                if let Some(ask) = makepad_hal::window_controls::HostedResize::parse(&json) {
+                    self.apply_requested_resize(cx, client, ask.w, ask.h);
+                    return;
+                }
                 // One of the app's later windows: closed by the app, or what it asked of it.
-                if let Some(window) = makepad_platform::ime::HostedWindow::parse(&json) {
+                if let Some(window) = makepad_hal::window_controls::HostedWindow::parse(&json) {
                     self.later_window_op(cx, client, window);
                     return;
                 }
                 // The app's own caption buttons (own_chrome.rs): the desk does
                 // what its own close / minimise / maximise would.
                 if let Some(op) = makepad_studio_protocol::HostedWindowOp::parse(&json) {
-                    let state = {
-                        let layout = self.state_mut().layout_of(client);
-                        own_chrome::WindowState { maximised: layout.is_maximised(client), fullscreen: layout.is_fullscreen_space(client) }
-                    };
-                    match own_chrome::route_window_op(&op, state) {
-                        Some(own_chrome::WindowAction::Close) => self.request_close(cx, client),
-                        Some(own_chrome::WindowAction::Minimize) => self.minimize_desktop(cx, client),
-                        Some(own_chrome::WindowAction::Show) => self.restore_desktop(cx, client),
-                        // The app's maximise button toggles maximise, as a double click on its
-                        // caption does (the window keeps its caption; fullscreen is the app's
-                        // own fullscreen request).
-                        Some(own_chrome::WindowAction::Maximise(_)) => self.maximise_toggle(cx, client),
-                        Some(own_chrome::WindowAction::LeaveFullscreen) => self.fullscreen_request(cx, client, false),
-                        Some(own_chrome::WindowAction::EnterFullscreen) => self.fullscreen_request(cx, client, true),
-                        None => {}
+                    let state = self.own_chrome_state(client);
+                    if let Some(action) = own_chrome::route_window_op(&op, state) {
+                        self.window_action(cx, client, action);
                     }
                     return;
                 }
@@ -3848,17 +4154,10 @@ impl App {
                         });
                         if double {
                             self.title_press = None;
-                            // What the window declared (`double_click` on its `Window`):
-                            // maximise in place, or fullscreen on its screen (an output window).
-                            let state = {
-                                let layout = self.state_mut().layout_of(client);
-                                own_chrome::WindowState { maximised: layout.is_maximised(client), fullscreen: layout.is_fullscreen_space(client) }
-                            };
-                            match own_chrome::caption_double_click(answer.double_click, state) {
-                                own_chrome::WindowAction::EnterFullscreen => self.fullscreen_request(cx, client, true),
-                                own_chrome::WindowAction::LeaveFullscreen => self.fullscreen_request(cx, client, false),
-                                _ => self.maximise_toggle(cx, client),
-                            }
+                            // Maximise in place, as on every caption (out of full screen); a
+                            // picture window that drags by its content keeps its own double click.
+                            let state = self.own_chrome_state(client);
+                            self.window_action(cx, client, own_chrome::drag_double_click(answer.double_click, state));
                         } else {
                             self.title_press = Some((client, now, abs));
                             if let own_chrome::CaptionPress::Drag(abs) = press {
@@ -3980,7 +4279,7 @@ impl App {
         }
         self.backgrounds_pending = true;
         log!("wm: theme '{}' has no wallpapers; fetching them", name);
-        match cx.task_pool().submit(Lane::Heavy, move || {
+        match cx.task_pool().submit(Class::Background, move || {
                 let n = theme::fetch_backgrounds_if_missing(&name);
                 log!("wm: fetched {} wallpaper(s) for '{}'", n, name);
                 n
@@ -4019,18 +4318,24 @@ impl App {
     fn apply_background(&mut self, cx: &mut Cx, index: usize) {
         let name = self.state_mut().theme_name.clone();
         let mut choices = backdrop::choices(theme::theme_backgrounds(&name));
-        let classic = self.state_mut().warp.mode == spacewarp::Mode::Classic;
+        let classic = self.state_mut().warp.classic();
         // A flat desktop has the theme's own background, not the procedural ones.
         if classic {
             choices.retain(|c| !matches!(c, backdrop::Choice::Procedural(_)));
         }
         // MAKEPAD_WM_BACKDROP names the procedural background to start on;
         // the warp desktop's own is the warp grid.
+        // No procedural layer on the phone: its desk paints its own wallpaper over the whole
+        // screen (mobile_surface.rs draw_wallpaper, opaque), so the layer under it is never seen,
+        // and on an Adreno 610 the warp grid alone was 44 ms of GPU a frame (13 fps; 28 without).
+        // MAKEPAD_WM_BACKDROP=plain asks for the same anywhere; a named kind still overrides.
+        let mobile = self.state_mut().style.target.mobile();
+        let plain = mobile || std::env::var("MAKEPAD_WM_BACKDROP").is_ok_and(|n| n == "plain");
         let choice = backdrop::env_kind()
             .filter(|_| index == 0 && !classic)
-            .or_else(|| (index == 0 && !classic).then_some(backdrop::Kind::WarpGrid))
+            .or_else(|| (index == 0 && !classic && !plain).then_some(backdrop::Kind::WarpGrid))
             .map(backdrop::Choice::Procedural)
-            .unwrap_or_else(|| choices[index % choices.len()].clone());
+            .unwrap_or_else(|| if plain && index == 0 { backdrop::Choice::Plain } else { choices[index % choices.len()].clone() });
         let kind = match &choice {
             backdrop::Choice::Procedural(kind) => Some(*kind),
             _ => None,
@@ -4403,13 +4708,46 @@ impl App {
         self.update_bar(cx);
     }
 
+    /// A service of the WM cannot start: the user's service manager is down (`hub_app::Manager`),
+    /// and only a new login session starts it again. The WM restarts its session for it (exit 75,
+    /// which its unit restarts; the new session's scope pulls the manager in) once no app holds
+    /// unsaved work; until then the person at the screen is told what it waits for.
+    #[cfg(target_os = "linux")]
+    fn restart_session_for_services(&mut self, cx: &mut Cx) {
+        if self.session_restart {
+            return;
+        }
+        let Some(want) = self.hub_link.session_restart().or_else(|| self.devhub_link.session_restart()) else { return };
+        let said = match hub_app::session_step(&want, &makepad_app_registry::machine::unsaved_work()) {
+            hub_app::SessionStep::Restart(why) => match hub_app::begin_session_restart(&crate::theme::makepad_home().join("wm"), &want) {
+                Ok(()) => {
+                    log!("wm: restarting the desktop session: {why}");
+                    self.session_restart = true;
+                    cx.quit();
+                    return;
+                }
+                // unrecorded, the next WM could restart again for the same outage
+                Err(e) => format!("{why}, but the WM cannot record the restart ({e}): not restarted"),
+            },
+            hub_app::SessionStep::Waits(text) => text,
+        };
+        if self.session_restart_said.as_deref() != Some(said.as_str()) {
+            log!("wm: desktop session restart: {said}");
+            self.notify(cx, "Desktop session restart", &said);
+            self.session_restart_said = Some(said);
+        }
+    }
+
     /// This node's AI hub: the app's start and restart, the yield report, and whether a game
     /// is being played. Once a second (the status tick).
     fn hub_poll(&mut self, cx: &mut Cx) {
         let processes = self.processes();
         let pool = cx.task_pool();
+        self.hub_link.set_ui_reserve_mb(gpu_yield::ui_reserve_mb());
         self.hub_link.tick(processes, host::now(), &pool);
         self.devhub_link.tick(processes, host::now());
+        #[cfg(target_os = "linux")]
+        self.restart_session_for_services(cx);
         // Off (its Quit): the bar keeps a dim slot to start it again, until its own tray is back.
         let has_tray = |app: &str| self.state.as_ref().is_some_and(|s| s.clients.iter().any(|(id, c)| c.service && c.app == app && self.trays.has_tray(*id as u64)));
         let (hub_tray, devhub_tray) = (has_tray(clients::HUB_SERVICE_APP), has_tray(clients::DEVHUB_SERVICE_APP));
@@ -4419,12 +4757,18 @@ impl App {
             self.trays_changed(cx);
         }
         self.gpu_yield_report(cx);
+        let desk = self.desk(cx);
         let play = self.state.as_ref().and_then(|s| {
-            if s.screens.any_fullscreen() {
-                return Some("a fullscreen space".to_string());
-            }
-            let slot = s.clients.get(&s.screens.focused_client()?)?;
-            local_use::is_game(&slot.app).then(|| format!("{} in focus", slot.app))
+            let fullscreen: Vec<(&str, bool)> = s
+                .screens
+                .fullscreen_clients()
+                .map(|c| {
+                    let foreign = desk.borrow::<WmDesk>().is_some_and(|d| d.is_wayland(c));
+                    (s.clients.get(&c).map_or("", |slot| slot.app.as_str()), foreign)
+                })
+                .collect();
+            let focused = s.screens.focused_client().and_then(|c| s.clients.get(&c)).map(|slot| slot.app.as_str());
+            local_use::play(&fullscreen, focused)
         });
         let gaming = self.local_use.tick(host::now(), play, cx.game_input_states());
         self.hub_link.set_gaming(processes, gaming);
@@ -4605,9 +4949,10 @@ impl App {
     /// and the panel. `changed`: who is connected changed, so the bar is laid out again.
     fn sync_desk_link(&mut self, cx: &mut Cx, changed: bool) {
         let viewers = self.desk_link.viewers();
-        // a viewer attached may be a person watching this node (`activity`, the node's hub)
+        // a viewer showing this node (not paused: its tab selected, its window visible) may be a
+        // person watching it (`activity`, the node's hub); a tab merely connected is not
         #[cfg(not(target_arch = "wasm32"))]
-        makepad_hal::user_input::set_viewers(viewers.len());
+        makepad_hal::user_input::set_viewers(viewers.iter().filter(|v| !v.paused).count());
         if changed {
             self.bar_sample.desk_link = viewers.iter().map(|v| (v.name.clone(), v.peer.clone())).collect();
         }
@@ -4625,46 +4970,68 @@ impl App {
         }
     }
 
+    /// The bar follows a change of the desktop (a window, a workspace, a style): when what it
+    /// shows changed, the desktop records again with it.
     fn update_bar(&mut self, cx: &mut Cx) {
+        if self.refresh_bar(cx) {
+            self.redraw_all(cx);
+        }
+    }
+
+    /// One workspace view per live screen on a segmented bar, otherwise the active screen.
+    fn bar_workspace_view(&self) -> Vec<BarWorkspace> {
+        let segmented = self.bar_segmented();
+        let state = self.state.as_ref().expect("bar workspace view needs a desk");
+        let screens = &state.screens;
+        let active = screens.active;
+        let range = if segmented { 0..screens.live_count() } else { active..active + 1 };
+        let client_title = |c| state.clients.get(&c)
+            .map(|s| s.display_title().to_string())
+            .filter(|t| !t.is_empty());
+        range.map(|i| {
+            let layout = state.layout_at(i);
+            let (cells, cell_ws) = shell::bar::workspace_cells(layout, &client_title);
+            let screen = &screens.screens[i];
+            BarWorkspace {
+                screen: (!screen.name.is_empty()).then(|| screen.name.clone()),
+                cells,
+                cell_ws,
+                title: layout.focused_client().and_then(&client_title),
+                rect: screen.rect,
+                active: i == active,
+                hidden: segmented && (screens.spanned(i).is_some() || screens.is_headset(i)),
+            }
+        }).collect()
+    }
+
+    /// The bar takes the current readings and redraws on its own when what it draws changed
+    /// (true then, `ShellBar::show`): the second's tick, where a new clock minute or meter
+    /// reading changes the bar and nothing else, so the rest of the desktop and the scene's
+    /// cached content stay.
+    fn refresh_bar(&mut self, cx: &mut Cx) -> bool {
         self.sync_bar_placement(cx);
         if let Some(clock)=self.bar_sample.clock.split_whitespace().find(|s|s.contains(':')).map(str::to_string) {
+            // a phone draws its clock on its own surface, not in the bar
+            if self.state_mut().phone.clock != clock && self.state_mut().style.target.mobile() {
+                self.redraw_all(cx);
+            }
             self.state_mut().phone.clock=clock;
         }
-        // One segment per live screen on a multi-screen desktop, else the
-        // one bar for the active screen, as always.
-        let segmented = self.bar_segmented();
-        let (active, screens): (usize, Vec<usize>) = {
-            let screens = &self.state_mut().screens;
-            let list = if segmented { (0..screens.live_count()).collect() } else { vec![screens.active] };
-            (screens.active, list)
-        };
-        let mut shown: Vec<Vec<usize>> = Vec::with_capacity(screens.len());
-        let mut parts: Vec<(Vec<shell::bar::WorkspaceCell>, Option<String>, LRect, bool, bool)> = Vec::new();
-        {
-            let state = self.state_mut();
-            for &i in &screens {
-                let layout = state.layout_at(i);
-                let (cells, cell_ws) = shell::bar::workspace_cells(layout);
-                let title = layout
-                    .focused_client()
-                    .and_then(|c| state.clients.get(&c))
-                    .map(|s| s.display_title().to_string())
-                    .filter(|t| !t.is_empty());
-                shown.push(cell_ws);
-                // A span's window covers this screen's bar segment.
-                // ...as does a stereo headset's (nothing flat is drawn there).
-                let hidden = segmented && (state.screens.spanned(i).is_some() || state.screens.is_headset(i));
-                parts.push((cells, title, state.screens.screens[i].rect, i == active, hidden));
-            }
-        }
-        self.bar_workspaces = shown;
+        let parts = self.bar_workspace_view();
+        let segmented = parts.len() > 1;
+        let mut shown = Vec::with_capacity(parts.len());
         let mut base = self.bar_sample.clone();
-        // The middle window control reads "restore" while maximized.
-        base.maximized = self.ui.window(cx, ids!(main_window)).is_fullscreen(cx);
+        // The middle window control reads "restore" while maximized or fullscreen, as the
+        // stock caption's does.
+        let window = self.ui.window(cx, ids!(main_window));
+        base.maximized = window.is_maximized(cx) || window.is_fullscreen(cx);
         let mut segments: Vec<shell::bar::BarSegment> = Vec::new();
         let mut data = base.clone();
-        for (seg, (cells, title, rect, is_active, hidden)) in parts.into_iter().enumerate() {
+        for (seg, part) in parts.into_iter().enumerate() {
+            let BarWorkspace { screen, cells, cell_ws, title, rect, active: is_active, hidden } = part;
+            shown.push(cell_ws);
             let mut d = base.clone();
+            d.screen = screen;
             d.workspaces = cells;
             d.active_window = title;
             d.open_panel = if !segmented || seg == self.shell_panel_segment { self.shell_panel_open } else { None };
@@ -4675,26 +5042,21 @@ impl App {
                 segments.push(shell::bar::BarSegment { x0: rect.x, x1: rect.x + rect.w, data: d, active: is_active, hidden });
             }
         }
+        self.bar_workspaces = shown;
         let window_controls = shell::bar::window_controls_default()
             && !matches!(cx.os_type(), OsType::LinuxDirect);
         let launcher = self.state.as_ref().is_some_and(|s| s.style.target == desktop::DesktopStyle::Omarchy);
         let shown = format!("{:?} {:?} {} {}", data, segments, window_controls, launcher);
         if shown == self.bar_shown {
-            return;
+            return false;
         }
         self.bar_shown = shown;
+        self.bar_shown_draw = self.draws;
         let bar = self.ui.widget(cx, ids!(shell_bar));
-        {
-            let mut borrowed = bar.borrow_mut::<shell::bar::ShellBar>();
-            if let Some(b) = borrowed.as_mut() {
-                b.data = data;
-                b.segments = segments;
-                // The direct-display session has no outer window to control.
-                b.window_controls = window_controls;
-                b.launcher = launcher;
-            }
-        }
-        self.redraw_all(cx);
+        let mut borrowed = bar.borrow_mut::<shell::bar::ShellBar>();
+        // The direct-display session has no outer window to control.
+        let drawn = borrowed.as_mut().is_some_and(|b| b.show(cx, data, segments, window_controls, launcher));
+        drawn
     }
 
     /// Put the bar where `shell::bar::bar_placement` says: on one screen
@@ -4863,7 +5225,7 @@ impl App {
         if self.ai_pane_is_open(cx) {
             return;
         }
-        self.pending_focus = None;
+        self.drop_pending_focus(&format!("the active screen left screen {old} for one with no window to focus"));
         let client = self
             .state
             .as_ref()
@@ -4884,7 +5246,7 @@ impl App {
         match module {
             BarModule::WindowMin => window.minimize(cx),
             BarModule::WindowMax => {
-                if window.is_fullscreen(cx) {
+                if window.is_maximized(cx) || window.is_fullscreen(cx) {
                     window.restore(cx);
                 } else {
                     window.maximize(cx);
@@ -4937,7 +5299,7 @@ impl App {
         // this thread that starved the hosted tiles' 8ms Ticks (visible
         // ~0.5s hiccups in every child app). A background thread samples
         // and we only copy its cache here.
-        if self.status_rx.is_none() {
+        if self.status_rx.is_none() && !self.test_desk {
             match shell::bar::start_status_sampler(&cx.thread_spawner()) {
                 Ok((rx, worker)) => {
                     self.status_rx = Some(rx);
@@ -4994,7 +5356,9 @@ impl App {
         #[cfg(target_os = "linux")]
         self.poll_linux_controls(cx);
         #[cfg(target_os = "linux")]
-        self.update_temps(cx);
+        if !self.test_desk {
+            self.update_temps(cx);
+        }
     }
 
     /// The temperature frames since the last tick go into the panel's history; the bar's
@@ -5007,6 +5371,9 @@ impl App {
                 Ok((rx, worker)) => {
                     self.temps_rx = Some(rx);
                     self.temps_worker = Some(worker);
+                    if let Some(mut p) = self.ui.widget(cx, ids!(shell_panel)).borrow_mut::<shell::panels::ShellPanel>() {
+                        p.temps.quiet = shell::temps::quiet_saved();
+                    }
                 }
                 Err(error) => {
                     log!("wm: could not start the temperature sampler: {error}");
@@ -5031,7 +5398,7 @@ impl App {
             if open == Some(shell::panels::PanelKind::Temps) {
                 p.redraw(cx);
             }
-            (badge, open, alarm, p.temps.any_alarm())
+            (badge, open, alarm, p.temps.warns())
         };
         self.bar_sample.temps = badge;
         // never over another open flyout (a password being typed, a scale being tried): the
@@ -5053,7 +5420,10 @@ impl App {
         }
     }
 
+    #[track_caller]
     fn redraw_all(&mut self, cx: &mut Cx) {
+        use makepad_platform::frame_sources::{self, Kind};
+        frame_sources::note(Kind::Redraw, std::panic::Location::caller());
         self.ui.redraw(cx);
     }
 
@@ -5108,22 +5478,32 @@ impl App {
             // tick and WindowGeomChange): a DPI change does not bump the
             // generation, and the reconcile key is cheap to compare.
             // Elsewhere they are read once, when the gate changes.
-            // `MAKEPAD_WM_FAKE_SCREENS=name:x,y,w,h;name:x,y,w,h` (tests only): the
+            // `MAKEPAD_WM_FAKE_SCREENS=name:x,y,w,h;*name:x,y,w,h` (tests only): the
             // per-screen desk of the Linux direct backend, under a nested window.
+            // `*` marks the main screen (the dock's); without one it is the first.
             if let Some(spec) = std::env::var("MAKEPAD_WM_FAKE_SCREENS").ok().filter(|s| !s.is_empty()) {
                 let mut names = Vec::new();
                 let mut geoms = Vec::new();
+                let mut main_name = None;
                 for part in spec.split(';') {
                     let Some((name, r)) = part.split_once(':') else { continue };
                     let v: Vec<f64> = r.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                     if v.len() == 4 {
+                        let name = match name.strip_prefix('*') {
+                            Some(main) => {
+                                main_name = Some(main.to_string());
+                                main
+                            }
+                            None => name,
+                        };
                         names.push(name.to_string());
                         geoms.push(LRect::new(v[0], v[1], v[2], v[3]));
                     }
                 }
                 if !names.is_empty() && !self.gallery {
+                    let main_name = main_name.or_else(|| names.first().cloned());
                     let state = self.state_mut();
-                    state.screen_source = desk::ScreenSource { per_screen: true, main_name: names.first().cloned(), geoms, names, generation };
+                    state.screen_source = desk::ScreenSource { per_screen: true, main_name, geoms, names, generation };
                     self.sync_geometry(cx);
                     self.drain_screens_changed(cx);
                     return;
@@ -6130,6 +6510,10 @@ fn bare_key(m: &KeyModifiers) -> bool {
     !m.shift && !m.control && !m.alt && !m.logo
 }
 
+fn resolve_client_pid(external: Option<u32>, adopted: Option<u32>, child: Option<u32>) -> Option<u32> {
+    external.or(adopted).or(child)
+}
+
 /// The `os.launch` answer: an app that was already running is in front
 /// now and its tools are ready this turn; one that is starting connects
 /// in a moment (the engine holds this result until it does).
@@ -6160,9 +6544,9 @@ struct OsAppRow {
 }
 
 /// The WM's test service: the motion recorder's trace, for apps/wm/tools/frametrace.
-fn wm_test_manifest() -> makepad_ai_services::wire::ServiceManifest {
+fn wm_test_manifest(test_desk: bool) -> makepad_ai_services::wire::ServiceManifest {
     use makepad_ai_services::wire::{Risk, ServiceManifest, ToolDef};
-    ServiceManifest::new("wm", "Desk", "The desk's motion recorder, for tests.")
+    let manifest = ServiceManifest::new("wm", "Desk", "Inspect the desktop and its motion recorder.")
         .with_tool(ToolDef::new(
             "motion_trace",
             "Write the motion recorder's last ~10 s of desk frames (every window's drawn and shown rect, source, tween, configured and presented size, slides, shelves) as JSONL; answers the path. For apps/wm/tools/frametrace/analyze.py.",
@@ -6175,6 +6559,17 @@ fn wm_test_manifest() -> makepad_ai_services::wire::ServiceManifest {
             r#"{"type":"object","properties":{}}"#,
             Risk::Read,
         ))
+        .with_tool(ToolDef::new("bar_state", "The shown and current workspace views, frame and tick state.", r#"{"type":"object","properties":{}}"#, Risk::Read))
+        .with_tool(ToolDef::new("desk_state", "The screens, spaces, clients and strip thumbnails.", r#"{"type":"object","properties":{}}"#, Risk::Read));
+    if test_desk {
+        manifest
+            .with_tool(ToolDef::new("action", "Run a desktop action on the test desk.", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#, Risk::Act))
+            .with_tool(ToolDef::new("stand_in_open", "Open a test window and return its client id.", r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#, Risk::Act))
+            .with_tool(ToolDef::new("stand_in_preview", "Show a Quick Look preview for a test window and return the viewer's client id.", r#"{"type":"object","properties":{"requester":{"type":"integer"}},"required":["requester"]}"#, Risk::Act))
+            .with_tool(ToolDef::new("stand_in_drop", "Remove a test window by client id.", r#"{"type":"object","properties":{"client":{"type":"integer"}},"required":["client"]}"#, Risk::Act))
+    } else {
+        manifest
+    }
 }
 
 /// `os.list`'s answer: one line per app, and the same rows as JSON.
@@ -6202,9 +6597,51 @@ fn os_list_result(call_id: &str, rows: &[OsAppRow]) -> ToolResult {
     .with_data(rows.to_vec().serialize_json())
 }
 
+/// A launch request's arguments as the WM starts the app with them: the folder a `--cwd <dir>`
+/// names (the WM passes it as `--cwd` and, to a compiled app, as its working directory, as it
+/// does an inherited one, so the app never gets two), and the other arguments in their order.
+fn launch_request(args: &[String]) -> (Option<std::path::PathBuf>, Vec<String>) {
+    let (mut cwd, mut rest) = (None, Vec::new());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match (arg.as_str(), cwd.is_none()) {
+            ("--cwd", true) => match it.next() {
+                Some(dir) => cwd = Some(std::path::PathBuf::from(dir)),
+                None => rest.push(arg.clone()),
+            },
+            _ => rest.push(arg.clone()),
+        }
+    }
+    (cwd, rest)
+}
+
 #[cfg(test)]
 mod os_service_tests {
     use super::*;
+
+    #[test]
+    fn client_pid_prefers_external_then_adopted_then_child() {
+        assert_eq!(resolve_client_pid(Some(42), Some(77), Some(99)), Some(42));
+        assert_eq!(resolve_client_pid(None, Some(77), Some(99)), Some(77));
+        assert_eq!(resolve_client_pid(None, None, Some(99)), Some(99));
+        assert_eq!(resolve_client_pid(None, None, None), None);
+
+        let id = u64::MAX - 1;
+        let external = ClientSlot::adopted(id, "town", 42);
+        let module = ClientSlot::module(id, "town", "Town");
+        assert_eq!(App::client_pid(id, &external), Some(42));
+        assert_eq!(App::client_pid(id, &module), None);
+
+        #[cfg(target_os = "linux")]
+        {
+            adopt::expect(77, id);
+            let module_pid = App::client_pid(id, &module);
+            let external_pid = App::client_pid(id, &external);
+            adopt::forget(id);
+            assert_eq!(module_pid, Some(77));
+            assert_eq!(external_pid, Some(42));
+        }
+    }
 
     #[test]
     fn os_list_reads_as_text_and_as_data() {
@@ -6226,6 +6663,13 @@ mod os_service_tests {
         assert!(running.text.contains("already running") && running.note == "already running");
         let starting = os_launch_answer("c2", "Photos", false);
         assert!(starting.text.contains("starting") && starting.note == "starting");
+        // an app's launch request: its `--cwd` is the launch's folder, the rest follow in order
+        let words = |s: &str| s.split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(launch_request(&words("--cwd /home/a/src")), (Some("/home/a/src".into()), vec![]), "Files' Open in Terminal opens in its folder");
+        assert_eq!(launch_request(&words("--x --cwd /d --y")), (Some("/d".into()), words("--x --y")), "the other arguments keep their order");
+        assert_eq!(launch_request(&words("--cwd /d --cwd /e")), (Some("/d".into()), words("--cwd /e")), "one folder: a second --cwd stays an argument");
+        assert_eq!(launch_request(&words("--x --cwd")), (None, words("--x --cwd")), "a --cwd with no folder is not one");
+        assert_eq!(launch_request(&[]), (None, vec![]), "a plain launch asks for nothing");
     }
 
     #[test]
@@ -6305,6 +6749,8 @@ fn scan_theme_color(source: &str, key: &str) -> Option<Vec4f> {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        self.test_desk = test_desk::requested();
+        self.next_stand_in = test_desk::FIRST_STAND_IN;
         #[cfg(not(target_arch = "wasm32"))]
         makepad_hal::a11y::register_ui_router(a11y::ui_router);
         #[cfg(not(target_arch = "wasm32"))]
@@ -6315,7 +6761,7 @@ impl MatchEvent for App {
         // served through the process registry (ai_bus.rs).
         self.ai_bus = AiBus::with_registry(ServiceRegistry::process());
         if makepad_widgets::makepad_platform::remote::requested() {
-            self.wm_port = makepad_ai_services::port::AiServicePort::open(cx, wm_test_manifest());
+            self.wm_port = makepad_ai_services::port::AiServicePort::open(cx, wm_test_manifest(self.test_desk));
         }
         self.load_home_order(cx);
         #[cfg(target_arch = "wasm32")]
@@ -6461,16 +6907,11 @@ impl MatchEvent for App {
         // assistant and the process's `app` service both reach it there.
         let manifest = AiBus::os_manifest(&self.registry_apps());
         self.pane_links.open_os(cx, manifest);
+        self.tick_at = cx.seconds_since_app_start();
         self.tick = cx.start_interval(1.0);
-        // The warm pool's pump. Started even when the pool is off: it
-        // costs one no-op wakeup and keeps the timer id stable.
-        self.warm_tick = cx.start_interval(WARM_PUMP);
-        // Nothing to pump (no pool, or a phone, which keeps none): no 20 Hz
-        // wakeup of an idle WM.
-        if !self.warm_pool.enabled() || cfg!(target_os = "android") {
-            cx.stop_timer(self.warm_tick);
-            self.warm_tick = Timer::empty();
-        }
+        // The warm pool's pump runs only while a warm instance is owed a
+        // Tick (`arm_warm_pump`): an idle WM with no standby instances
+        // wakes for none.
         if !self.warm_pool.enabled() {
             if self.processes() {
                 log!("wm: warm pool disabled (MAKEPAD_WM_NO_WARM)");
@@ -6521,9 +6962,7 @@ impl MatchEvent for App {
         } else {
             window.set_title(cx, &title);
         }
-        if style != desktop::DesktopStyle::Omarchy {
-            self.set_desktop_style(cx, style);
-        }
+        self.set_desktop_style(cx, style);
         // The look the person chose last time (a desktop build only).
         if !style.mobile() {
             if let Some(entry) = host::load_desktop_look().and_then(|(id, dark)| {
@@ -6720,12 +7159,10 @@ impl MatchEvent for App {
             }
             }
             match wa.cast::<MpRunViewAction>() {
-                MpRunViewAction::ForwardToApp { client, msg_bin } => {
+                MpRunViewAction::ForwardToApp { client, messages } => {
                     if let Some(state) = self.state.as_ref() {
                         if let Some(slot) = state.clients.get(&client) {
-                            if let Some(sender) = &slot.sender {
-                                let _ = sender.send(msg_bin);
-                            }
+                            slot.send_input_batch(messages);
                         }
                     }
                     // A later window does not pace its app: what it sent is drawn on the
@@ -6920,6 +7357,13 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if matches!(event, Event::Draw(_)) {
+            self.draws += 1;
+        }
+        if matches!(event, Event::A11yAction(_)) { self.update_bar(cx); }
+        if let Event::LiveEdit = event {
+            self.module_host.follow_live_edit(cx);
+        }
         self.native_app_tick(cx, event);
         self.desk_link.handle_event(cx, event);
         // a virtual desktop that follows its viewer takes the window size of the viewer that connected last
@@ -6955,6 +7399,14 @@ impl AppMain for App {
         self.shelf_autohide_event(cx, event);
         if matches!(event, Event::NetworkResponses(_) | Event::PermissionResult(_) | Event::Clipboard(_)) {
             let answers = self.relay.on_event(event);
+            // a clipboard answer's flavours go just ahead of it
+            if let Some(state) = self.state.as_ref() {
+                for (client, flavours) in self.relay.take_clipboard_flavours() {
+                    if let Some(sender) = state.clients.get(&client).and_then(|slot| slot.sender.as_ref()) {
+                        send_to_app(sender, vec![StudioToApp::Custom(flavours.to_json())]);
+                    }
+                }
+            }
             self.send_relays(answers);
         }
         if matches!(cx.os_type(), OsType::LinuxDirect) && matches!(event, Event::MouseMove(_)) {
@@ -7284,31 +7736,67 @@ impl AppMain for App {
                 }
             }
         }
+        if let Event::QuitRequested(e) = event {
+            self.quit_by_signal |= e.reason == QuitReason::Signal;
+        }
         if let Event::Shutdown = event {
             // The node's AI Hub app keeps running for the next WM (hub_app; Windows: it ends).
             let pool = cx.task_pool();
             self.hub_link.shutdown(&pool);
             self.devhub_link.shutdown(&pool);
-            if self.state.is_some() {
+            // A keeping WM restarted (a signal, the person's Restart desktop) goes away for a next
+            // WM: its apps wait for it.
+            #[cfg(target_os = "linux")]
+            let leave = self.adoptions.as_ref().is_some_and(|socket| {
+                let close_flag = adopt::take_close_flag(&socket.path);
+                adopt::leaves_apps(adopt::keeping(), hub_app::host_lane().is_empty(), adopt::goes_for_next(self.quit_by_signal, self.restart_requested()), close_flag)
+            });
+            #[cfg(not(target_os = "linux"))]
+            let leave = false;
+            let (left, focus) = if self.state.is_some() {
                 self.kill_warm_previews(cx);
-                self.kill_pane_child(cx);
+                self.end_apps_at_shutdown(leave)
+            } else {
+                (Vec::new(), None)
+            };
+            if leave {
+                log!("wm: going away for a next WM and leaving {} apps waiting for it (a stop meant to close them writes the final stop's flag first: <socket>.close-apps)", left.len());
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = focus;
             self.wifi_shutdown();
             #[cfg(target_os = "linux")]
             {
+                if let Some(socket) = &self.adoptions {
+                    let kept = if leave { adopt::note_left(&socket.path, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64), &left, focus) } else { adopt::remove_socket_state(&socket.path) };
+                    if let Err(e) = kept {
+                        log!("wm: cannot {} the state of {}: {e}", if leave { "update" } else { "remove" }, socket.path.display());
+                    }
+                }
                 self.shutdown_linux_controls();
                 // "Restart desktop now": exit 75, which the systemd units
                 // restart (`RestartForceExitStatus`/`SuccessExitStatus`).
                 // An ordinary quit is left alone and still exits 0 through
                 // the platform's own shutdown path.
-                let code = linux_controls::exit_code(self.restart_requested());
+                let code = linux_controls::exit_code(self.restart_requested() || self.session_restart);
                 if code != 0 {
                     std::process::exit(code);
                 }
             }
         }
         if let Event::Timer(te) = event {
+            // A tile's own redraw does not reach the scene's cached content: without this, an app
+            // that draws nothing after its first frame (an idle terminal) stays under its starting card.
+            if self.arrival_tick.is_timer(te).is_some() {
+                self.redraw_scene_content(cx);
+                if host::now() >= self.arrival_until {
+                    cx.stop_timer(self.arrival_tick);
+                    self.arrival_tick = Timer::empty();
+                }
+            }
             if self.tick.is_timer(te).is_some() && self.state.is_some() {
+                self.ticks += 1;
+                self.tick_at = cx.seconds_since_app_start();
                 self.wayland_tick(cx);
                 self.hub_poll(cx);
                 for client in crashed_holds_due(&mut self.crashed_holds, host::now()) {
@@ -7331,12 +7819,13 @@ impl AppMain for App {
                 self.poll_backgrounds(cx);
                 self.drain_client_lines(cx);
                 self.explain_first_exec_scan(cx);
+                self.say_jit_fallbacks(cx);
                 self.update_status(cx);
                 self.wifi_tick(cx);
                 // A hotplug published since, or a lost screen's removal
                 // debounce running out.
                 self.sync_screens(cx);
-                self.update_bar(cx);
+                self.refresh_bar(cx);
                 // The pool fills itself here: at startup, after an
                 // adoption, and after any death it healed from. One spawn
                 // per second, so a cold desktop never forks four cargo
@@ -7345,8 +7834,12 @@ impl AppMain for App {
                     self.top_up_warm_pool(cx);
                 }
             }
-            if self.warm_tick.is_timer(te).is_some() && self.state.is_some() {
-                self.pump_warm(cx);
+            if self.warm_tick.is_timer(te).is_some() {
+                // one-shot: spent; the pump arms the next one it needs
+                self.warm_tick = Timer::empty();
+                if self.state.is_some() {
+                    self.pump_warm(cx);
+                }
             }
         }
         if let Event::Signal = event {
@@ -7367,6 +7860,10 @@ impl AppMain for App {
             #[cfg(target_os = "linux")]
             if self.state.is_some() {
                 self.portal_calls(cx);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.state.is_some() {
+                self.file_drops_answered(cx);
             }
         }
 
@@ -7389,6 +7886,7 @@ impl AppMain for App {
         // app's copy arrives as SetClipboard; its tile leaves the response empty).
         if let Event::TextCopy(e) | Event::TextCut(e) = event {
             if let Some(text) = e.response.borrow().clone().filter(|t| !t.is_empty()) {
+                self.desk_link.clipboard_changed(&text);
                 wayland_host::send(wayland_host::ViewCmd::Selection { primary: false, text });
             }
         }
@@ -7416,11 +7914,22 @@ impl AppMain for App {
     }
 }
 
+/// A carry let go before its promised files were made: where it came from, what it carries,
+/// where it was let go, and the promise waiter's answer (made or not).
+#[cfg(not(target_arch = "wasm32"))]
+struct FileDrop {
+    from: ClientId,
+    paths: Vec<String>,
+    abs: Vec2d,
+    answered: makepad_widgets::makepad_platform::thread::ToUIOneshotReceiver<bool>,
+}
+
 impl App {
     /// Files carried out of a hosted app's window: the pointer takes them to another window,
     /// which gets them as a file drop where the pointer is let go (the drop a screenshot
-    /// thumbnail makes). Promised files are waited for first: their producer started with the
-    /// drag, so this is usually no wait at all.
+    /// thumbnail makes). Promised files are dropped once made: their producer started with the
+    /// drag, so this is usually at once; otherwise the promise waiter waits for them, never this
+    /// thread, and its answer finishes the drop.
     fn file_carry_event(&mut self, cx: &mut Cx, event: &Event) -> bool {
         if self.file_carry.is_none() {
             return false;
@@ -7436,19 +7945,17 @@ impl App {
                 let Some((from, paths)) = self.file_carry.take() else { return false };
                 cx.set_cursor(MouseCursor::Default);
                 let items: Vec<(u32, String)> = paths.iter().map(|p| (makepad_hal::input::drag_item::FILE, p.clone())).collect();
-                if !makepad_hal::drag_promise::wait_promised(&items) {
-                    log!("wm: a dragged file could not be made; nothing dropped");
-                    return true;
-                }
-                let target = self.desk(cx).borrow_mut::<WmDesk>().and_then(|mut d| {
-                    if d.window_at(e.abs) == Some(from) {
-                        return None;
-                    }
-                    d.drop_files_at(cx, e.abs, paths)
-                });
-                if let Some(client) = target {
-                    log!("wm: files from client {from} dropped on client {client}");
-                    self.focus_client(cx, client);
+                if makepad_hal::drag_promise::pending(&items) || !self.file_drops.is_empty() {
+                    // (behind an earlier drop still waiting, so the drops land in order)
+                    let (answer, answered) = makepad_widgets::makepad_platform::thread::to_ui_oneshot();
+                    makepad_hal::drag_promise::when_made(items, move |made| {
+                        let _ = answer.send(made);
+                    });
+                    self.file_drops.push(FileDrop { from, paths, abs: e.abs, answered });
+                } else {
+                    // made, failed or its producer gone: no wait
+                    let made = makepad_hal::drag_promise::wait_promised(&items);
+                    self.finish_file_drop(cx, from, paths, e.abs, made);
                 }
                 true
             }
@@ -7459,4 +7966,42 @@ impl App {
             _ => false,
         }
     }
+
+    /// Finishes the waiting drops the promise waiter has answered, oldest first (on every
+    /// signal: one answer is a channel read).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn file_drops_answered(&mut self, cx: &mut Cx) {
+        use std::sync::mpsc::TryRecvError;
+        while let Some(drop) = self.file_drops.first() {
+            let made = match drop.answered.try_recv() {
+                Ok(made) => made,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    log!("wm: the promise waiter went away without an answer");
+                    false
+                }
+            };
+            let FileDrop { from, paths, abs, .. } = self.file_drops.remove(0);
+            self.finish_file_drop(cx, from, paths, abs, made);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_file_drop(&mut self, cx: &mut Cx, from: ClientId, paths: Vec<String>, abs: Vec2d, made: bool) {
+        if !made {
+            log!("wm: a dragged file could not be made; nothing dropped");
+            return;
+        }
+        let target = self.desk(cx).borrow_mut::<WmDesk>().and_then(|mut d| {
+            if d.window_at(abs) == Some(from) {
+                return None;
+            }
+            d.drop_files_at(cx, abs, paths)
+        });
+        if let Some(client) = target {
+            log!("wm: files from client {from} dropped on client {client}");
+            self.focus_client(cx, client);
+        }
+    }
 }
+

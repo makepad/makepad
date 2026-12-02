@@ -48,7 +48,7 @@ path = "src/bin/makepad_wm_build.rs"
 [features]
 default = ["tweaker"]
 # The design overlay (Shift+F10 with the dev overlays on). On for development
-# builds; the Builder's releases build without it (--no-default-features).
+# builds; the Runner's releases build without it (--no-default-features).
 tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
 
 [dependencies]
@@ -81,12 +81,20 @@ makepad-xr-core = { path = "../../libs/xr_core" }
 
 # Foreign Wayland windows (src/wayland_host): the WM serves the protocol itself.
 [target.'cfg(target_os = "linux")'.dependencies]
+# The Wi-Fi panel's join code.
+makepad-qr = { path = "../../libs/qr" }
 makepad-wayland-server = { path = "../../libs/wayland_server" }
 makepad-xkb-keymap = { path = "../../libs/xkb_keymap" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 makepad-remote = { path = "../../libs/remote" }
-makepad-devhub = { path = "../../libs/devhub" }
+# the hub it supervises: its settings file and tray glyph only, never devhub itself (a devhub
+# landing would relink, and so restart, every idle node's WM)
+makepad-devhub-conf = { path = "../../libs/devhub_conf" }
 # Serving Desk Link (listener, TLS, fleet credentials): native desktops only
 makepad-desk-link = { path = "../../libs/desk_link", features = ["server", "tiles"] }
 makepad-hal = { path = "../../platform/hal" }
+
+[dev-dependencies]
+makepad-test = { path = "../../libs/makepad_test" }
+makepad-micro-serde = { path = "../../libs/micro_serde" }

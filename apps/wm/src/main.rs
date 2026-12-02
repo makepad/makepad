@@ -14,5 +14,10 @@ app_main!(
         "makepad_widgets/resources/NotoColorEmoji.ttf",
         INTER_FONT_ASSET,
         ROBOTO_FLEX_FONT_ASSET,
-    ]
+    ],
+    configure: |cx: &mut Cx| {
+        if makepad_app_wm::test_desk::requested() {
+            cx.set_global(makepad_app_wm::test_desk::build());
+        }
+    }
 );

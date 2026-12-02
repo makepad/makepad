@@ -1,9 +1,8 @@
 //! Desk Link XR: remote rendering for a headset. A desktop app renders its XR view with the
 //! headset's predicted eyes and streams the stereo picture back; the headset shows it with the
-//! eyes it was rendered with (its compositor reprojects to the current pose). Same framing, TLS
-//! and fleet identity as the desktop protocol (`type u8 | length u32 | payload`), its own
-//! messages and port: an XR session is not a desktop session (no screens, no desktop input; the
-//! headset's controllers and hands reach the XR app only as pose data).
+//! eyes it was rendered with (its compositor reprojects to the current pose). XR uses the same message
+//! framing as Desk Link (`type u8 | length u32 | payload`) over TLS on its own port. The viewer proves
+//! its device key in the hello. Controllers and hands reach the XR app as pose data.
 //!
 //! The app's game audio goes down as datagrams of its own ([`audio_datagram`]) from the
 //! session's pose socket to the address the poses come from: raw 16-bit stereo PCM at 48 kHz,
@@ -13,8 +12,8 @@
 //! Headset → desktop: `Hello` (eye size, refresh, the decoder's codecs), then one `Pose` per
 //! display frame (the `XrFrame` the app draws with: head, both eyes, controllers, hands; a
 //! sequence number and the headset's sample and display times), `State` (visible / focused),
-//! `Stats` (decode and motion-to-photon per shown picture), `Ping`, `Keyframe`.
-//! Desktop → headset: `Welcome` (the picture size, codec and tiles), then per rendered frame one
+//! `Stats` (decode and motion-to-photon per shown picture), `Ping`, `Keyframe`, `Recenter`.
+//! Desktop → headset: `Welcome` (the picture size, codec and tiles, the server's caps), then per rendered frame one
 //! `Video` per tile (the pose's sequence number, the eyes the picture was rendered with, the
 //! server-side stage durations, one Annex-B access unit), `Pong`, `Bye`, `Note`.
 //!
@@ -27,11 +26,17 @@
 //! warp for the colour and the band; the headset samples it back at the eye's own pixels.
 //! With two tiles each eye's column is a stream of its own (one encoder each, the GPU's two
 //! encode engines); with one tile both columns side by side are one stream.
+//! A client with [`codecs::MONO`] gets one column: its view's.
 
 use crate::{In, Out};
 use std::io;
 
-pub const XR_VERSION: u16 = 8;
+/// The protocol's version, checked for equality in `Hello`. From 9 on, additions are additive:
+/// a new capability or message gets a bit in [`codecs`] (the client's, in `Hello`) or in
+/// [`server_caps`] (the server's, in `Welcome`); a side sends a new message only when the
+/// other's bits name it, and skips a message type it does not know ([`is_unknown_message`]).
+/// The version changes only when the framing or an existing message's layout changes.
+pub const XR_VERSION: u16 = 9;
 /// The band's depth: luma `v` (1..255) is `z = DEPTH_NEAR_M * 255 / v` metres (inverse depth,
 /// finest near the eye); 0 = no depth (nothing drawn there). 10 cm: things held up to the face
 /// keep their depth (at 25 cm everything nearer read as 25 cm, and the room's occlusion hid
@@ -188,15 +193,66 @@ pub mod codecs {
     /// Not a codec: the headset plays `XrServerMsg::Haptic` (a headset without it is never
     /// sent one, so older headsets keep linking).
     pub const HAPTICS: u32 = 1 << 16;
+    /// Not a codec: the headset sends its cameras' pictures when asked
+    /// (`XrServerMsg::Capture`; a headset without it is never asked).
+    pub const CAPTURE: u32 = 1 << 17;
+    /// Not a codec: the headset sends its microphone when asked (`XrServerMsg::Mic`; a
+    /// headset without it is never asked).
+    pub const MIC: u32 = 1 << 18;
+    /// Not a codec: the display has ONE view, not two eyes. Its poses carry that view as both
+    /// eyes; the server renders, packs and sends one column in one tile, each `Video`'s eyes
+    /// both that view. A server that does not leaves [`super::server_caps::MONO`] out of its
+    /// `Welcome`, and the client ends the link ("server too old").
+    pub const MONO: u32 = 1 << 19;
+    /// Not a codec: the display is a held window (a phone or tablet: no lens, touch input, no
+    /// hands or controllers, the camera's frame rate), not a worn headset. The server sends it
+    /// no foveation ([`super::Fovea::OFF`]) and no `Refresh` asks, and tells the app the
+    /// display's kind. Only honoured by a server with [`super::server_caps::HANDHELD`].
+    pub const HANDHELD: u32 = 1 << 20;
+    /// The viewer can keep its link open on standby and start a stream on a later welcome.
+    pub const STANDBY: u32 = 1 << 21;
+    /// Not a codec: a handheld that shows its picture through the eyes the `Video` head
+    /// carries, wherever they lie in its own view. The server may then narrow each pose's view
+    /// to the app's content (an off-axis part of the device's view, the same encode size) and
+    /// the device maps the picture back into its view; outside it, nothing. A client without
+    /// it gets its own view, as before.
+    pub const REFRAME: u32 = 1 << 22;
 }
+
+/// `Welcome::caps` bits: what the server honours beyond version 9's base. A client sends a
+/// message added after version 9 only when its bit is here; a server sets a bit only when it
+/// honours it.
+pub mod server_caps {
+    /// One view for a [`super::codecs::MONO`] client (one column, one tile).
+    pub const MONO: u32 = 1 << 0;
+    /// [`super::codecs::HANDHELD`] honoured (no foveation, no `Refresh` asks, the display's
+    /// kind told to the app).
+    pub const HANDHELD: u32 = 1 << 1;
+    /// The server keeps links to viewers that advertise [`super::codecs::STANDBY`].
+    pub const STANDBY: u32 = 1 << 2;
+}
+
+/// `XrClientMsg::Mic::state`: what the headset's microphone is doing.
+pub mod mic_state {
+    /// Not capturing (the answer to an off, or the link's first word).
+    pub const OFF: u8 = 0;
+    /// Asked; waiting for the wearer's permission or the device.
+    pub const STARTING: u8 = 1;
+    /// Capturing: PCM follows.
+    pub const LISTENING: u8 = 2;
+    /// It cannot capture: the text says why.
+    pub const FAILED: u8 = 3;
+}
+
+/// The sample rate of `XrClientMsg::Mic` audio (mono, signed 16-bit little endian).
+pub const MIC_RATE: u32 = 16_000;
 /// `Video::codec`.
 pub const CODEC_H264: u8 = 0;
 pub const CODEC_HEVC: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum XrClientMsg {
-    /// `instance`: the headset's instance id (`crate::xr_pair`): the server keeps it as paired
-    /// when the PIN typed on the desktop matched this headset.
+    /// The viewer's PIN tag binds its instance ID to its key and this connection's certificate.
     Hello { version: u16, name: String, authorization: String, instance: u64, eye: [u32; 2], refresh_mhz: u32, codecs: u32 },
     /// `frame`: one `XrFrame` (makepad_hal `buffers::Wire`) predicted for `display_ns`.
     Pose { seq: u64, sample_ns: u64, display_ns: u64, frame: Vec<u8> },
@@ -213,6 +269,18 @@ pub enum XrClientMsg {
     /// The headset's numbers of its last second ([`report`] names them), for the server's
     /// stats panel.
     Report { values: Vec<f32> },
+    /// Chunk `part` of `parts` of capture record `seq` (`crate::xr_capture`: what the cameras
+    /// see, while the server asks with `XrServerMsg::Capture`). Sent in the link's gaps, like
+    /// `World`.
+    Capture { seq: u32, part: u32, parts: u32, data: Vec<u8> },
+    /// The headset's microphone, while the server asks (`XrServerMsg::Mic`): its `state`
+    /// ([`mic_state`]) with a `text` that says why when it failed, and the next `pcm` (mono,
+    /// [`MIC_RATE`], 16-bit little endian; empty on a state change). `seq` counts the messages
+    /// of one ask. Sent in the link's gaps, like `Capture`.
+    Mic { seq: u32, state: u8, text: String, pcm: Vec<u8> },
+    /// The wearer recentered: the headset's tracking space moved (its origin, its forward), and
+    /// the poses from here on are in the moved space.
+    Recenter,
 }
 
 /// `XrClientMsg::Report`: what each value is (index) and its label.
@@ -308,10 +376,12 @@ pub struct WorldBrick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum XrServerMsg {
     /// `size`: the whole picture (both eye columns); `tiles`: 1 (one stream) or 2 (a stream per eye).
-    /// `instance`: the server's instance id (the headset keeps the pair by it); `session`: this
+    /// `instance`: the server's instance id (saved with its public point); `session`: this
     /// link's id. `eye`: the eye size the pictures are rendered at, `fovea`: how its columns are
-    /// foveated into `size`.
-    Welcome { version: u16, server: String, instance: u64, session: u64, size: [u32; 2], codec: u8, tiles: u8, encoder: String, eye: [u32; 2], fovea: Fovea },
+    /// foveated into `size`. `caps`: the [`server_caps`] bits. `pin_ok` confirms a PIN used for this hello.
+    /// `app`, `test`: the server's app and its test run's label (empty for none), as in its
+    /// pairing answer (a device linked by address has no answer to name the host by).
+    Welcome { version: u16, server: String, instance: u64, session: u64, size: [u32; 2], codec: u8, tiles: u8, encoder: String, eye: [u32; 2], fovea: Fovea, caps: u32, pin_ok: Vec<u8>, app: String, test: String },
     Refused { reason: String },
     /// Tile `tile` of the picture of pose `seq` (predicted for the headset's `display_ns`),
     /// rendered with `eyes`; `focus_m`: the depth (m) of what the view centres on, for
@@ -338,8 +408,7 @@ pub enum XrServerMsg {
     /// Mixed reality (the room through the picture's empty parts) or VR (the picture opaque,
     /// no passthrough): the server's app's choice. Sent after the welcome and on every change.
     SeeThrough { on: bool },
-    /// The desktop's PIN was changed or cleared: the pair is over (both forget it) and the
-    /// server ends the link.
+    /// The desktop forgot this viewer. The viewer forgets the server and the link ends.
     Unpaired,
     /// The server's settings for the headset's own per-frame mechanisms (the headset executes
     /// them; the policy is the server's): its fixed foveation (0 none .. 3 high), the range its
@@ -351,6 +420,21 @@ pub enum XrServerMsg {
     /// A short buzz on a controller (`hand` 0 left, 1 right; `amplitude` 0..1), the app's
     /// `Cx::xr_haptic`. Only to a headset whose `Hello::codecs` has [`codecs::HAPTICS`].
     Haptic { hand: u8, amplitude: f32, duration_us: u32 },
+    /// Capture the cameras (`crate::xr_capture`) or stop: a keyframe each time the head turned
+    /// `step_deg` or moved `step_m` since the last, and a preview of `preview_hz` pictures a
+    /// second (0: none). Only to a headset whose `Hello::codecs` has [`codecs::CAPTURE`];
+    /// off until asked, and off again when the link ends.
+    Capture { on: bool, step_deg: f32, step_m: f32, preview_hz: u8 },
+    /// The microphone on or off: while on, the headset sends what its wearer says
+    /// (`XrClientMsg::Mic`). Only to a headset whose `Hello::codecs` has [`codecs::MIC`]; off
+    /// until asked, and off again when the link ends.
+    Mic { on: bool },
+    /// Keeps the link open while this device receives no view (only to a client whose hello
+    /// has [`codecs::STANDBY`]). `showing` names the device getting the view, or is empty when
+    /// none does. `server`, `instance` and `pin_ok` are as in `Welcome`: a device paired by PIN
+    /// while another streams confirms its pairing with them. A later `Welcome` and `Uplink`
+    /// start a stream on this link; another `Standby` stops it.
+    Standby { server: String, instance: u64, showing: String, pin_ok: Vec<u8>, app: String, test: String },
 }
 
 /// `Video::stages`: the desktop's durations of a picture (µs).
@@ -374,6 +458,9 @@ mod tag {
     pub const KEYFRAME: u8 = 6;
     pub const WORLD: u8 = 7;
     pub const REPORT: u8 = 8;
+    pub const CAPTURE_C: u8 = 9;
+    pub const MIC_C: u8 = 10;
+    pub const RECENTER: u8 = 11;
     pub const WELCOME: u8 = 100;
     pub const REFUSED: u8 = 101;
     pub const VIDEO: u8 = 102;
@@ -388,13 +475,32 @@ mod tag {
     pub const UNPAIRED: u8 = 111;
     pub const HEADSET: u8 = 112;
     pub const HAPTIC: u8 = 113;
+    pub const CAPTURE_S: u8 = 114;
+    pub const MIC_S: u8 = 115;
+    pub const STANDBY: u8 = 116;
 }
 
 fn bad(ty: u8, side: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("unknown XR {side} message {ty}"))
+    io::Error::new(io::ErrorKind::Unsupported, format!("unknown XR {side} message {ty}"))
+}
+
+/// Whether a decode error is a message type this side does not know (a newer peer's): the
+/// reader skips it and logs the type once.
+pub fn is_unknown_message(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported
 }
 
 impl XrClientMsg {
+    /// Reads only the messages a standby link uses. Skip stream data without unpacking it.
+    pub fn decode_standby(ty: u8, payload: &[u8]) -> io::Result<Option<Self>> {
+        use tag::*;
+        match ty {
+            PING | STATE => Self::decode(ty, payload).map(Some),
+            HELLO | POSE | STATS | KEYFRAME | WORLD | REPORT | CAPTURE_C | MIC_C | RECENTER => Ok(None),
+            _ => Err(bad(ty, "client")),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         use tag::*;
         match self {
@@ -440,6 +546,17 @@ impl XrClientMsg {
                 }
                 o.done()
             }
+            XrClientMsg::Capture { seq, part, parts, data } => {
+                let mut o = Out::new(CAPTURE_C);
+                o.u32(*seq).u32(*part).u32(*parts).bytes(data);
+                o.done()
+            }
+            XrClientMsg::Mic { seq, state, text, pcm } => {
+                let mut o = Out::new(MIC_C);
+                o.u32(*seq).u8(*state).str(text).bytes(pcm);
+                o.done()
+            }
+            XrClientMsg::Recenter => Out::new(RECENTER).done(),
         }
     }
 
@@ -469,6 +586,9 @@ impl XrClientMsg {
                 }
                 XrClientMsg::World { voxel_size, chunk_edge, bricks }
             }
+            CAPTURE_C => XrClientMsg::Capture { seq: r.u32()?, part: r.u32()?, parts: r.u32()?, data: r.bytes()?.to_vec() },
+            MIC_C => XrClientMsg::Mic { seq: r.u32()?, state: r.u8()?, text: r.str()?, pcm: r.bytes()?.to_vec() },
+            RECENTER => XrClientMsg::Recenter,
             _ => return Err(bad(ty, "client")),
         })
     }
@@ -478,17 +598,23 @@ impl XrServerMsg {
     pub fn encode(&self) -> Vec<u8> {
         use tag::*;
         match self {
-            XrServerMsg::Welcome { version, server, instance, session, size, codec, tiles, encoder, eye, fovea } => {
+            XrServerMsg::Welcome { version, server, instance, session, size, codec, tiles, encoder, eye, fovea, caps, pin_ok, app, test } => {
                 let mut o = Out::new(WELCOME);
                 o.u16(*version).str(server).u64(*instance).u64(*session).u32(size[0]).u32(size[1]).u8(*codec).u8(*tiles).str(encoder).u32(eye[0]).u32(eye[1]);
                 for v in fovea.center.iter().chain(fovea.ramp.iter()).chain(fovea.edge.iter()) {
                     o.f32(*v);
                 }
+                o.u32(*caps).bytes(pin_ok).str(app).str(test);
                 o.done()
             }
             XrServerMsg::Refused { reason } => {
                 let mut o = Out::new(REFUSED);
                 o.str(reason);
+                o.done()
+            }
+            XrServerMsg::Standby { server, instance, showing, pin_ok, app, test } => {
+                let mut o = Out::new(STANDBY);
+                o.str(server).u64(*instance).str(showing).bytes(pin_ok).str(app).str(test);
                 o.done()
             }
             XrServerMsg::Video { seq, tile, key, display_ns, eyes, focus_m, stages, size, codec, data } => {
@@ -545,6 +671,16 @@ impl XrServerMsg {
                 o.u8(*hand).f32(*amplitude).u32(*duration_us);
                 o.done()
             }
+            XrServerMsg::Capture { on, step_deg, step_m, preview_hz } => {
+                let mut o = Out::new(CAPTURE_S);
+                o.u8(*on as u8).f32(*step_deg).f32(*step_m).u8(*preview_hz);
+                o.done()
+            }
+            XrServerMsg::Mic { on } => {
+                let mut o = Out::new(MIC_S);
+                o.u8(*on as u8);
+                o.done()
+            }
         }
     }
 
@@ -563,8 +699,13 @@ impl XrServerMsg {
                 encoder: r.str()?,
                 eye: [r.u32()?, r.u32()?],
                 fovea: Fovea { center: [r.f32()?, r.f32()?], ramp: [r.f32()?, r.f32()?], edge: [r.f32()?, r.f32()?] },
+                caps: r.u32()?,
+                pin_ok: r.bytes()?.to_vec(),
+                app: r.str()?,
+                test: r.str()?,
             },
             REFUSED => XrServerMsg::Refused { reason: r.str()? },
+            STANDBY => XrServerMsg::Standby { server: r.str()?, instance: r.u64()?, showing: r.str()?, pin_ok: r.bytes()?.to_vec(), app: r.str()?, test: r.str()? },
             VIDEO => {
                 let (seq, tile, key, display_ns) = (r.u64()?, r.u8()?, r.bool()?, r.u64()?);
                 let mut eyes = [XrRenderEye::default(); 2];
@@ -588,6 +729,8 @@ impl XrServerMsg {
             UNPAIRED => XrServerMsg::Unpaired,
             HEADSET => XrServerMsg::Headset { foveation: r.u8()?, eye_min_pct: r.u8()?, eye_max_pct: r.u8()?, multimodal: r.u8()? != 0, occlusion: r.u8()? != 0, ahead: r.u8()? },
             HAPTIC => XrServerMsg::Haptic { hand: r.u8()?, amplitude: r.f32()?, duration_us: r.u32()? },
+            CAPTURE_S => XrServerMsg::Capture { on: r.bool()?, step_deg: r.f32()?, step_m: r.f32()?, preview_hz: r.u8()? },
+            MIC_S => XrServerMsg::Mic { on: r.bool()? },
             _ => return Err(bad(ty, "server")),
         })
     }
@@ -720,33 +863,78 @@ pub mod pose_datagram {
     }
 }
 
+/// The bytes of low-priority messages queued and not written yet; a sender waits on it for
+/// the link to take them (the link's thread tells each write, and its end).
+#[cfg(any(feature = "server", test))]
+#[derive(Default)]
+pub(crate) struct BulkGauge {
+    /// (bytes, the link ended)
+    state: std::sync::Mutex<(usize, bool)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(any(feature = "server", test))]
+impl BulkGauge {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn add(&self, n: usize) {
+        self.lock().0 += n;
+    }
+    pub(crate) fn written(&self, n: usize) {
+        let mut s = self.lock();
+        s.0 = s.0.saturating_sub(n);
+        self.changed.notify_all();
+    }
+    pub(crate) fn end(&self) {
+        *self.lock() = (0, true);
+        self.changed.notify_all();
+    }
+    pub(crate) fn pending(&self) -> usize {
+        self.lock().0
+    }
+    pub(crate) fn wait_below(&self, max: usize) {
+        let mut s = self.lock();
+        while s.0 > max && !s.1 {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 #[cfg(feature = "server")]
 pub mod link {
     //! The headset's end: a TLS connection to an XR server on its own thread (TLS contexts are not
     //! shared between threads); the caller sends and receives through channels and never waits.
     use super::*;
+    use crate::xr_pair::{ViewerHello, ViewerPairing};
     use crate::{write_all, Inbox};
     use std::io::Read;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     pub struct XrLink {
         tx: Sender<Vec<u8>>,
-        /// Low-priority messages (the room field): written only when nothing else waits.
+        /// Low-priority messages (the room field, the capture): written only when nothing else
+        /// waits, and their bytes not written yet.
         bulk: Sender<Vec<u8>>,
+        bulk_bytes: Arc<BulkGauge>,
         /// Behind a lock so a link can be shared (one reader in practice).
         rx: std::sync::Mutex<Receiver<XrServerMsg>>,
         closed: Arc<AtomicBool>,
         reason: Arc<std::sync::Mutex<String>>,
+        /// Messages the link's thread passed on and the reader has not taken: a link that ended
+        /// is not [`XrLink::closed`] before the reader has them (a `Refresh` and the `Bye`
+        /// behind it come in one read).
+        queued: Arc<AtomicUsize>,
     }
 
     /// What the headset says of itself in its `Hello`.
     #[derive(Clone, Debug)]
     pub struct HeadsetInfo {
         pub name: String,
-        /// The headset's instance id (`crate::xr_pair::HeadsetPairing`).
+        /// The device's instance ID from its pairing file.
         pub instance: u64,
         pub eye: [u32; 2],
         pub refresh_mhz: u32,
@@ -754,11 +942,20 @@ pub mod link {
     }
 
     impl XrLink {
-        /// Connects to `host:port` (the server proves itself with its fleet certificate; the
-        /// hello carries this device's fleet proof). Returns once the TLS handshake and the hello
-        /// are done; the `Welcome` (or `Refused`) arrives on [`XrLink::try_recv`].
-        pub fn connect(host: &str, port: u16, info: HeadsetInfo, wake: Arc<dyn Fn() + Send + Sync>) -> Result<XrLink, String> {
-            let (mut stream, _server, authorization) = makepad_network::fleet::id::connect(host, &port.to_string()).map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        /// Connects with the viewer's own key. Returns once the TLS handshake and the hello are
+        /// done; the `Welcome` (or `Refused`) arrives on [`XrLink::try_recv`], and the caller
+        /// checks it before using the link.
+        pub fn connect_viewer(host: &str, port: u16, mut info: HeadsetInfo, viewer: &ViewerPairing, wake: Arc<dyn Fn() + Send + Sync>) -> Result<(XrLink, ViewerHello), String> {
+            use makepad_network::{fleet::id, tls, SocketStream};
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            let (stream, der) = SocketStream::connect_capture(bare, &port.to_string()).map_err(|e| format!("connect {host}:{port}: {e}"))?;
+            let (point, _) = tls::x509::leaf_point_and_fleet_identity(&der).ok_or("the XR server has no P-256 certificate point")?;
+            let (authorization, hello) = viewer.hello(point, &tls::fingerprint(&der), id::now_secs()).map_err(|e| format!("sign viewer hello: {e}"))?;
+            info.instance = viewer.device.instance;
+            Ok((Self::send_hello(stream, info, authorization, wake)?, hello))
+        }
+
+        fn send_hello(mut stream: makepad_network::SocketStream, info: HeadsetInfo, authorization: String, wake: Arc<dyn Fn() + Send + Sync>) -> Result<XrLink, String> {
             let hello = XrClientMsg::Hello { version: XR_VERSION, name: info.name, authorization, instance: info.instance, eye: info.eye, refresh_mhz: info.refresh_mhz, codecs: info.codecs };
             write_all(&mut stream, &hello.encode()).map_err(|e| format!("hello: {e}"))?;
             stream.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
@@ -769,16 +966,21 @@ pub mod link {
             let closed = Arc::new(AtomicBool::new(false));
             let reason = Arc::new(std::sync::Mutex::new(String::new()));
             let (closed2, reason2) = (closed.clone(), reason.clone());
+            let queued = Arc::new(AtomicUsize::new(0));
+            let queued2 = queued.clone();
+            let bulk_bytes = Arc::new(BulkGauge::default());
+            let bulk_bytes2 = bulk_bytes.clone();
             std::thread::Builder::new()
                 .name("xr-link".into())
                 .spawn(move || {
-                    let why = run(&mut stream, out_rx, bulk_rx, in_tx, &wake);
+                    let why = run(&mut stream, out_rx, bulk_rx, &bulk_bytes2, in_tx, &queued2, &wake);
                     *reason2.lock().unwrap() = why;
                     closed2.store(true, Ordering::Release);
+                    bulk_bytes2.end();
                     wake();
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(XrLink { tx, bulk, rx: std::sync::Mutex::new(rx), closed, reason })
+            Ok(XrLink { tx, bulk, bulk_bytes, rx: std::sync::Mutex::new(rx), closed, reason, queued })
         }
 
         /// Queues a message (never waits; a closed link drops it).
@@ -790,28 +992,64 @@ pub mod link {
         /// link's loop and only when no other message waits (a pose is never behind it). Keep
         /// each one small (tens of KB) so a pose waits at most one such write.
         pub fn send_bulk(&self, msg: &XrClientMsg) {
-            let _ = self.bulk.send(msg.encode());
+            let bytes = msg.encode();
+            self.bulk_bytes.add(bytes.len());
+            if self.bulk.send(bytes).is_err() {
+                // (a closed link: nothing will write it)
+                self.bulk_bytes.end();
+            }
+        }
+
+        /// The bytes of low-priority messages queued and not written yet (a sender of big
+        /// payloads keeps it bounded: the link's gaps are only so wide).
+        pub fn bulk_pending(&self) -> usize {
+            self.bulk_bytes.pending()
+        }
+
+        /// Waits (a sender's thread; never the UI's) until at most `max` bytes of low-priority
+        /// messages are queued, or the link ended.
+        pub fn wait_bulk_below(&self, max: usize) {
+            self.bulk_bytes.wait_below(max);
         }
 
         pub fn try_recv(&self) -> Option<XrServerMsg> {
-            self.rx.lock().unwrap().try_recv().ok()
+            let msg = self.rx.lock().unwrap().try_recv().ok();
+            self.taken(msg)
         }
 
         /// The next message, waiting up to `timeout` (a worker thread's loop; never the UI's).
         pub fn recv_timeout(&self, timeout: Duration) -> Option<XrServerMsg> {
-            self.rx.lock().unwrap().recv_timeout(timeout).ok()
+            let msg = self.rx.lock().unwrap().recv_timeout(timeout).ok();
+            self.taken(msg)
         }
 
-        /// Why the link ended, once it did.
+        fn taken(&self, msg: Option<XrServerMsg>) -> Option<XrServerMsg> {
+            if msg.is_some() {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+            }
+            msg
+        }
+
+        /// Why the link ended, once it did and the reader has every message it passed on (the
+        /// server's last words, a `Refresh` before its `Bye`, are not lost to the end).
         pub fn closed(&self) -> Option<String> {
-            self.closed.load(Ordering::Acquire).then(|| self.reason.lock().unwrap().clone())
+            (self.closed.load(Ordering::Acquire) && self.queued.load(Ordering::Acquire) == 0).then(|| self.reason.lock().unwrap().clone())
+        }
+
+        /// A link over channels the test fills itself (no connection).
+        #[cfg(test)]
+        pub(crate) fn over_channels(rx: Receiver<XrServerMsg>, queued: Arc<AtomicUsize>, why: &str) -> XrLink {
+            let (tx, _) = channel();
+            let (bulk, _) = channel();
+            XrLink { tx, bulk, bulk_bytes: Arc::new(BulkGauge::default()), rx: std::sync::Mutex::new(rx), closed: Arc::new(AtomicBool::new(true)), reason: Arc::new(std::sync::Mutex::new(why.to_string())), queued }
         }
     }
 
-    fn run(stream: &mut makepad_network::SocketStream, out: Receiver<Vec<u8>>, bulk: Receiver<Vec<u8>>, inbox_tx: Sender<XrServerMsg>, wake: &Arc<dyn Fn() + Send + Sync>) -> String {
+    fn run(stream: &mut makepad_network::SocketStream, out: Receiver<Vec<u8>>, bulk: Receiver<Vec<u8>>, bulk_bytes: &BulkGauge, inbox_tx: Sender<XrServerMsg>, queued: &AtomicUsize, wake: &Arc<dyn Fn() + Send + Sync>) -> String {
         let mut inbox = Inbox::default();
         let mut buf = vec![0u8; 1 << 20];
         let mut last_heard = Instant::now();
+        let mut unknown_logged = [false; 256];
         loop {
             loop {
                 match out.try_recv() {
@@ -826,7 +1064,9 @@ pub mod link {
             }
             // one low-priority message in the gap (the next turn writes the poses first)
             if let Ok(bytes) = bulk.try_recv() {
-                if let Err(e) = write_all(stream, &bytes) {
+                let written = write_all(stream, &bytes);
+                bulk_bytes.written(bytes.len());
+                if let Err(e) = written {
                     return format!("write: {e}");
                 }
             }
@@ -851,10 +1091,19 @@ pub mod link {
                                     XrServerMsg::Bye { reason } | XrServerMsg::Refused { reason } => reason.clone(),
                                     _ => String::new(),
                                 };
-                                let _ = inbox_tx.send(msg);
+                                queued.fetch_add(1, Ordering::AcqRel);
+                                if inbox_tx.send(msg).is_err() {
+                                    queued.fetch_sub(1, Ordering::AcqRel);
+                                }
                                 wake();
                                 if end {
                                     return why;
+                                }
+                            }
+                            Err(e) if is_unknown_message(&e) => {
+                                if !unknown_logged[ty as usize] {
+                                    unknown_logged[ty as usize] = true;
+                                    eprintln!("xr link: skipping unknown server message {ty} (a newer server)");
                                 }
                             }
                             Err(e) => return e.to_string(),
@@ -874,6 +1123,42 @@ pub mod link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_link_that_ended_still_hands_over_the_servers_last_words_first() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // the server's Refresh and Bye came in one read, the link's thread ended behind them
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued = std::sync::Arc::new(AtomicUsize::new(0));
+        for m in [XrServerMsg::Refresh { mhz: 72_000 }, XrServerMsg::Bye { reason: "the display rate goes from 90 to 72 Hz".into() }] {
+            queued.fetch_add(1, Ordering::AcqRel);
+            tx.send(m).unwrap();
+        }
+        let link = link::XrLink::over_channels(rx, queued, "the display rate goes from 90 to 72 Hz");
+        assert_eq!(link.closed(), None, "the reader has two messages to take first");
+        assert!(matches!(link.try_recv(), Some(XrServerMsg::Refresh { mhz: 72_000 })));
+        assert_eq!(link.closed(), None);
+        assert!(matches!(link.try_recv(), Some(XrServerMsg::Bye { .. })));
+        assert_eq!(link.closed().as_deref(), Some("the display rate goes from 90 to 72 Hz"));
+    }
+
+    #[test]
+    fn bulk_gauge_wakes_a_waiting_sender() {
+        // a sender waits until the link took enough, or the link ended; never polls
+        let g = std::sync::Arc::new(BulkGauge::default());
+        g.add(100);
+        let waiter = { let g = g.clone(); std::thread::spawn(move || { g.wait_below(50); g.pending() }) };
+        g.written(30);
+        g.written(30);
+        assert_eq!(waiter.join().unwrap(), 40);
+        g.add(100);
+        let waiter = { let g = g.clone(); std::thread::spawn(move || g.wait_below(0)) };
+        g.end();
+        waiter.join().unwrap();
+        assert_eq!(g.pending(), 0);
+        g.wait_below(0);
+    }
     use crate::Inbox;
 
     #[test]
@@ -916,15 +1201,26 @@ mod tests {
     }
 
     #[test]
+    fn unknown_message_types_are_skipped_not_fatal() {
+        assert!(is_unknown_message(&XrClientMsg::decode(250, &[]).unwrap_err()));
+        assert!(is_unknown_message(&XrServerMsg::decode(250, &[1, 2]).unwrap_err()));
+        assert!(!is_unknown_message(&XrClientMsg::decode(tag::HELLO, &[1]).unwrap_err()));
+        assert!(!is_unknown_message(&XrServerMsg::decode(tag::WELCOME, &[1]).unwrap_err()));
+    }
+
+    #[test]
     fn xr_messages_round_trip() {
         let client = [
-            XrClientMsg::Hello { version: XR_VERSION, name: "quest".into(), authorization: "MKID x".into(), instance: 42, eye: [1680, 1760], refresh_mhz: 72_000, codecs: codecs::HEVC },
+            XrClientMsg::Hello { version: XR_VERSION, name: "quest".into(), authorization: format!("MKXV 04{}.1000.{}.{}", "ab".repeat(64), "cd".repeat(64), "ef".repeat(16)), instance: 42, eye: [1680, 1760], refresh_mhz: 72_000, codecs: codecs::HEVC },
             XrClientMsg::Pose { seq: 9, sample_ns: 1, display_ns: 2, frame: vec![1, 2, 3] },
             XrClientMsg::State { visible: true, focused: false },
             XrClientMsg::Stats { seq: 9, decode_us: 4000, m2p_us: 50_000 },
             XrClientMsg::Ping { client_ns: 5 },
             XrClientMsg::Keyframe,
             XrClientMsg::World { voxel_size: 0.02, chunk_edge: 4, bricks: vec![WorldBrick { key: [1, -2, 3], version: 7, payload: vec![1, 2, 3] }, WorldBrick { key: [0, 0, 0], version: 1, payload: Vec::new() }] },
+            XrClientMsg::Capture { seq: 3, part: 1, parts: 2, data: vec![9, 8, 7] },
+            XrClientMsg::Mic { seq: 4, state: mic_state::FAILED, text: "no microphone".into(), pcm: vec![1, 0, 255, 127] },
+            XrClientMsg::Recenter,
         ];
         for m in client {
             let mut inbox = Inbox::default();
@@ -933,8 +1229,9 @@ mod tests {
             assert_eq!(XrClientMsg::decode(ty, &p).unwrap(), m);
         }
         let server = [
-            XrServerMsg::Welcome { version: XR_VERSION, server: "166".into(), instance: 7, session: 9, size: [2560, 1824], codec: CODEC_HEVC, tiles: 2, encoder: "nvidia".into(), eye: [2016, 2112], fovea: Fovea::DEFAULT },
+            XrServerMsg::Welcome { version: XR_VERSION, server: "89".into(), instance: 7, session: 9, size: [2560, 1824], codec: CODEC_HEVC, tiles: 2, encoder: "nvidia".into(), eye: [2016, 2112], fovea: Fovea::DEFAULT, caps: server_caps::MONO | server_caps::HANDHELD, pin_ok: vec![0x5a; 16], app: "Fab".into(), test: "lane 7".into() },
             XrServerMsg::Refused { reason: "busy".into() },
+            XrServerMsg::Standby { server: "89".into(), instance: 7, showing: "headset".into(), pin_ok: vec![0xa5; 16], app: "Fab".into(), test: String::new() },
             XrServerMsg::Video {
                 seq: 9,
                 tile: 1,
@@ -957,6 +1254,8 @@ mod tests {
             XrServerMsg::Unpaired,
             XrServerMsg::Headset { foveation: 2, eye_min_pct: 70, eye_max_pct: 100, multimodal: true, occlusion: true, ahead: 4 },
             XrServerMsg::Haptic { hand: 1, amplitude: 0.85, duration_us: 35_000 },
+            XrServerMsg::Capture { on: true, step_deg: 12.0, step_m: 0.04, preview_hz: 5 },
+            XrServerMsg::Mic { on: true },
         ];
         for m in server {
             let mut inbox = Inbox::default();

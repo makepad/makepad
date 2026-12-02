@@ -258,8 +258,10 @@ fn real_bus_interfaces_actions_events_and_teardown() {
             if let HalEvent::A11yAction {
                 window: target,
                 bytes,
+                flags,
             } = event
             {
+                assert_eq!(flags & makepad_hal::input::MOD_INJECTED, 0, "the AT-SPI client's action is native");
                 let action = makepad_a11y::wire::decode_action(bytes).unwrap();
                 assert_eq!(target, window);
                 let mut notices = vec![];

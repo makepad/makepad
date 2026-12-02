@@ -9,7 +9,7 @@ cp apps/desklink/resources/icon_1024.png target/c10/home/wm/themes/tokyo-night/b
 export XDG_RUNTIME_DIR="$PWD/target/c10/runtime" XDG_CONFIG_HOME="$PWD/target/c10/config"
 export TMPDIR="$PWD/target/c10/tmp"
 export MAKEPAD_HOME="$PWD/target/c10/home" GSETTINGS_BACKEND=memory
-export MAKEPAD_HIDE_WINDOWS=1 SANDBOX_MUTE=1 MAKEPAD_HAL_BACKEND=headless MAKEPAD_REMOTE=1
+export MAKEPAD_HIDE_WINDOWS=1 MAKEPAD_MUTE=1 MAKEPAD_HAL_BACKEND=headless MAKEPAD_REMOTE=1
 export MAKEPAD_WM_NO_WARM=1 MAKEPAD_WM_PORTAL=0 MAKEPAD_WM_TEST_APP=counter
 export CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=8
 unset DISPLAY WAYLAND_DISPLAY AT_SPI_BUS_ADDRESS MAKEPAD_WM_SOCKET STUDIO_HOST STUDIO_BUILD
@@ -242,7 +242,7 @@ target/release/makepad-remote app "$wm_pid" ui app=shell wait q=role=menu
 target/release/makepad-remote app "$wm_pid" ui app=shell find role=menu_item | tee target/c10/menu.log
 grep -q menu_item target/c10/menu.log
 target/release/makepad-remote app "$wm_pid" key k=press c=Escape if_user_seq=0
-target/release/makepad-remote app "$wm_pid" key k=press c=Space cmd=1 alt=1 if_user_seq=0
+target/release/makepad-remote app "$wm_pid" key k=press c=Space logo=1 alt=1 if_user_seq=0
 target/release/makepad-remote app "$wm_pid" ui app=shell wait 'q=role=list_box name=Applications'
 target/release/makepad-remote app "$wm_pid" ui app=shell find role=option | tee target/c10/launcher.log
 grep -q option target/c10/launcher.log
