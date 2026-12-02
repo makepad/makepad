@@ -705,6 +705,9 @@ struct CellIter {
 pub struct DataGrid {
     #[rust]
     semantic_cells: std::collections::HashMap<(usize, usize), String>,
+    /// Retire the old row and cell IDs before the draw publishes the new dimensions.
+    #[rust]
+    parts_shrunk: bool,
     #[uid]
     uid: WidgetUid,
     #[source]
@@ -956,6 +959,10 @@ pub struct DataGrid {
     /// on an area that does not exist yet lands nowhere.
     #[rust]
     edit_focus_pending: bool,
+    /// Whether the grid had the user's key focus when this edit began. Its editor
+    /// takes the focus the same way, and so does the grid when it gets it back.
+    #[rust]
+    is_edit_from_user: bool,
     /// Whether this frame's cell loop drew the editor, so that [`Self::end`]
     /// knows to draw it where the loop did not reach.
     #[rust]
@@ -1073,6 +1080,13 @@ pub fn column_letters(col: usize) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// Whether the host must call [`DataGrid::rows_moved`] for these row identities.
+/// Equal rows and pure appends keep their keys. Truncation retires keys before
+/// a later append can reuse a removed row's position.
+pub fn rows_moved_between<K: PartialEq>(old: &[K], new: &[K]) -> bool {
+    !new.starts_with(old)
+}
+
 impl DataGrid {
     // ---------------------------------------------------------------
     // model access
@@ -1082,6 +1096,7 @@ impl DataGrid {
         if self.rows == rows && self.cols == cols {
             return;
         }
+        self.parts_shrunk |= rows < self.rows || cols < self.cols;
         self.rows = rows;
         self.cols = cols;
         self.remeasure_headers();
@@ -1112,6 +1127,15 @@ impl DataGrid {
             self.compute_viewport();
             self.reset_iter();
         }
+    }
+
+    /// Call when the host removes, replaces, reorders or filters rows.
+    /// Appending rows or changing cell values preserves existing accessible row and cell IDs.
+    /// A host that reorders without this call leaves a pending action targeting the item
+    /// now on that line, as a mouse click would.
+    pub fn rows_moved(&mut self, cx: &mut Cx) {
+        cx.a11y.retire_parts(self.uid.0);
+        self.redraw(cx);
     }
 
     pub fn display_to_data(&self, display_col: usize) -> usize {
@@ -1873,12 +1897,20 @@ impl DataGrid {
         // Only now does the editor have an area to hand the keyboard to.
         if self.edit_focus_pending {
             self.edit_focus_pending = false;
-            item.as_text_input().take_key_focus(cx);
+            if self.is_edit_from_user {
+                item.as_text_input().take_key_focus_from_user(cx);
+            } else {
+                item.as_text_input().take_key_focus(cx);
+            }
         }
     }
 
     fn end(&mut self, cx: &mut Cx2d) {
         self.iter = None;
+        // Hosts can set the grid size in the cell loop, after the draw has begun.
+        if std::mem::take(&mut self.parts_shrunk) {
+            cx.a11y.retire_parts(self.uid.0);
+        }
         // The editor is drawn whether or not its cell was on screen this
         // frame, under the same clip as the cells, so off screen it is cut
         // away as any cell is. That keeps two things current. Its item: the
@@ -2585,6 +2617,7 @@ impl DataGrid {
         );
         self.editing = Some((row, col));
         self.edit_focus_pending = true;
+        self.is_edit_from_user = cx.has_key_focus_from_user(self.area);
         let display_col = self.data_to_display(col);
         if self.selection != GridSelectMode::Off && self.active_cell() != Some((row, col)) {
             self.selected = Some(self.selection_at(row, display_col));
@@ -2620,7 +2653,7 @@ impl DataGrid {
     fn take_keys_back(&mut self, cx: &mut Cx, row: usize, col: usize) {
         if let Some((_, editor)) = self.get_item(row, col) {
             if cx.has_key_focus(editor.area()) {
-                cx.set_key_focus(self.area);
+                cx.restore_key_focus(self.area, self.is_edit_from_user);
             }
         }
     }
@@ -2655,7 +2688,7 @@ impl DataGrid {
             }
             // The keyboard came from the grid and goes back to it, so the
             // arrows work from the cell the selection just landed on.
-            cx.set_key_focus(self.area);
+            cx.restore_key_focus(self.area, self.is_edit_from_user);
         }
         self.area.redraw(cx);
     }
@@ -2685,7 +2718,7 @@ impl DataGrid {
             self.finish_edit(cx, Some(if ke.modifiers.shift { (0, -1) } else { (0, 1) }));
         } else if editor.escaped(actions) {
             self.cancel_edit(cx);
-            cx.set_key_focus(self.area);
+            cx.restore_key_focus(self.area, self.is_edit_from_user);
         } else if editor.key_focus_lost(actions) {
             self.finish_edit(cx, None);
         }
@@ -3290,7 +3323,7 @@ impl DataGrid {
                 _ => Some((col, true)),
             };
             self.sort_indicator = next;
-            self.redraw(cx);
+            self.rows_moved(cx);
             cx.widget_action(
                 uid,
                 DataGridAction::SortChanged {
@@ -3517,6 +3550,38 @@ impl WidgetNode for DataGrid {
 }
 
 impl Widget for DataGrid {
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if request.node == a11y_tree::NodeId::widget(self.uid.0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
+            return ActionResult::Unhandled;
+        }
+        let Some(key) = cx.a11y.action_part_key(request.node) else {
+            log!("DataGrid: no part key for accessible node {:?}", request.node);
+            return ActionResult::Unsupported;
+        };
+        let row = (key >> 32) as usize;
+        // Zero identifies the row itself. Cells encode their data column plus one.
+        let column_key = key as u32 as usize;
+        if row >= self.rows || column_key > self.cols {
+            log!("DataGrid: accessible part {key} is outside the grid");
+            return ActionResult::Unsupported;
+        }
+        if column_key == 0 || request.action != Actions::PRESS {
+            return ActionResult::Unsupported;
+        }
+        let col = column_key - 1;
+        if self.selection != GridSelectMode::Off {
+            self.select_cell(cx, row, self.data_to_display(col), false);
+        }
+        let modifiers = KeyModifiers::default();
+        cx.widget_action(self.uid, DataGridAction::CellClicked { row, col, modifiers });
+        cx.widget_action(self.uid, DataGridAction::CellReleased { row, col, modifiers });
+        self.redraw(cx);
+        ActionResult::Handled
+    }
+
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         let clip = (
             self.vp.data_rect.pos,
@@ -3724,7 +3789,7 @@ impl Widget for DataGrid {
             Hit::FingerHoverOut(_) => self.hover_tip(cx, None),
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
                 if self.grab_key_focus {
-                    cx.set_key_focus(self.area);
+                    cx.set_key_focus_from_user(self.area);
                 }
                 match self.hit_zone(fe.abs) {
                     HitZone::Corner if self.selection != GridSelectMode::Off => {
@@ -3966,6 +4031,13 @@ impl Widget for DataGrid {
 }
 
 impl DataGridRef {
+    /// Notify the grid when existing lines change identity. See [`DataGrid::rows_moved`].
+    pub fn rows_moved(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.rows_moved(cx);
+        }
+    }
+
     pub fn set_grid_size(&self, rows: usize, cols: usize) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_grid_size(rows, cols);
@@ -5246,6 +5318,20 @@ mod tests {
             grid: &mut DataGrid,
             mut host: impl FnMut(&mut Cx2d, &mut DataGrid),
         ) -> Vec<GridCell> {
+            let mut cells = Vec::new();
+            self.draw_in_pass(cx, |cx, walk| {
+                while !grid.draw_walk(cx, &mut Scope::empty(), walk).is_done() {
+                    host(cx, grid);
+                    while let Some(cell) = grid.next_cell(cx) {
+                        grid.cell_text(cx, &cell, "-");
+                        cells.push(cell);
+                    }
+                }
+            });
+            cells
+        }
+
+        fn draw_in_pass(&mut self, cx: &mut Cx, draw_grid: impl FnOnce(&mut Cx2d, Walk)) {
             use crate::makepad_draw::cx_draw::CxDraw;
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
@@ -5253,20 +5339,150 @@ mod tests {
             cx2d.begin_pass(&self.pass, None);
             self.draw_list.begin_always(&mut cx2d);
             cx2d.begin_root_turtle(self.size, Layout::flow_overlay());
-            let mut cells = Vec::new();
-            let walk = Walk::fixed(self.size.x, self.size.y);
-            while !grid.draw_walk(&mut cx2d, &mut Scope::empty(), walk).is_done() {
-                host(&mut cx2d, grid);
-                while let Some(cell) = grid.next_cell(&mut cx2d) {
-                    grid.cell_text(&mut cx2d, &cell, "-");
-                    cells.push(cell);
-                }
-            }
+            draw_grid(&mut cx2d, Walk::fixed(self.size.x, self.size.y));
             cx2d.end_pass_sized_turtle();
             self.draw_list.end(&mut cx2d);
             cx2d.end_pass(&self.pass);
-            cells
         }
+    }
+
+    #[test]
+    fn rows_moved_between_tells_a_move_from_an_append() {
+        let old = [1, 2];
+        let truncated = [1];
+        assert!(!rows_moved_between(&old, &[1, 2]), "equal rows keep their keys");
+        assert!(!rows_moved_between(&old, &[1, 2, 3]), "appending preserves existing keys");
+        assert!(rows_moved_between(&old, &truncated), "truncation retires the removed row's key");
+        assert!(!rows_moved_between(&truncated, &[1, 3]), "appending after truncation preserves the surviving row's new key");
+        assert!(rows_moved_between(&old, &[2, 1]), "reordering retires the old keys");
+        assert!(rows_moved_between(&old, &[1, 3]), "replacing a row retires the old keys");
+    }
+
+    #[test]
+    fn data_grid_stale_cell_press_is_refused() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        type CellEvents = Vec<(&'static str, usize, usize, KeyModifiers)>;
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::Actions(actions) = event {
+                let events = cx.global::<CellEvents>();
+                for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                    match action.action.downcast_ref::<DataGridAction>() {
+                        Some(DataGridAction::CellClicked { row, col, modifiers }) => events.push(("clicked", *row, *col, *modifiers)),
+                        Some(DataGridAction::CellReleased { row, col, modifiers }) => events.push(("released", *row, *col, *modifiers)),
+                        _ => (),
+                    }
+                }
+            }
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = WidgetRef::new_with_inner(Box::new(grid(&mut cx)));
+        let grid = root.as_data_grid();
+        grid.set_grid_size(1, 2);
+        grid.borrow_mut().unwrap().selection = GridSelectMode::Rows;
+        grid.borrow_mut().unwrap().sortable = true;
+        assert!(grid.set_col_order(&mut cx, &[1, 0]), "the first display column holds data column one");
+        cx.set_global(root.clone());
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let window_uid = WidgetUid::new();
+        let mut frame = Frame::new(&mut cx, dvec2(300.0, 120.0));
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx, label: &str| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window_id);
+            frame.draw_in_pass(cx, |cx, walk| {
+                while root.draw_walk(cx, &mut Scope::empty(), walk).is_step() {
+                    let mut inner = grid.borrow_mut().unwrap();
+                    while let Some(cell) = inner.next_cell(cx) {
+                        let text = if (cell.row, cell.col) == (0, 1) { label } else { "" };
+                        inner.cell_text(cx, &cell, text);
+                    }
+                }
+            });
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+            tree.children(owner).enumerate().map(|(i, row)| {
+                let mut cells = tree.children(row.id);
+                let left = cells.next().expect("the left cell is published");
+                let right = cells.next().expect("the right cell is published");
+                if i == 0 {
+                    assert_eq!(left.name, label, "the first cell publishes the current text of data column one");
+                }
+                [row.id, left.id, right.id]
+            }).collect::<Vec<_>>()
+        };
+        let act = |cx: &mut Cx, node, action| {
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the grid request completed");
+            (result, std::mem::take(cx.global::<CellEvents>()))
+        };
+
+        let original = draw(&mut cx, "Old");
+        assert_eq!(original.len(), 1, "one row is published");
+        assert_eq!(draw(&mut cx, "New"), original, "changing cell text preserves every part id");
+        grid.set_grid_size(2, 2);
+        let appended = draw(&mut cx, "New");
+        assert_eq!(appended.len(), 2, "the appended row was published");
+        assert_eq!(appended[..1], original, "appending preserves every existing row and cell id");
+
+        grid.rows_moved(&mut cx);
+        assert_eq!(act(&mut cx, appended[1][1], A::PRESS), (ActionResult::NoSuchNode, vec![]),
+            "rows_moved retires the cell before redraw");
+        let fresh = draw(&mut cx, "New");
+        let [row, cell, _] = fresh[1];
+        for (id, action) in [(row, A::PRESS), (cell, A::SELECT), (cell, A::TOGGLE)] {
+            assert_eq!(act(&mut cx, id, action), (ActionResult::Unsupported, vec![]),
+                "unsupported {action:?} on {id:?} cannot click");
+        }
+        let mods = KeyModifiers::default();
+        assert_eq!(act(&mut cx, cell, A::PRESS),
+            (ActionResult::Handled, vec![("clicked", 1, 1, mods), ("released", 1, 1, mods)]),
+            "a click reports the data column, down then up");
+        assert_eq!(grid.selection(), Some(GridSelection { kind: GridSelectKind::Rows, anchor: (1, 0), head: (1, 0) }),
+            "Rows selects the pressed row at its display column");
+
+        grid.borrow_mut().unwrap().click_header(&mut cx, 0, mods);
+        assert_eq!(grid.sort(), Some((1, true)), "the heading press sorted the moved column");
+        for &id in fresh.iter().flatten() {
+            assert_eq!(act(&mut cx, id, A::PRESS), (ActionResult::NoSuchNode, vec![]), "sorting retires every row and cell immediately");
+        }
+        let sorted = draw(&mut cx, "New");
+        assert_ne!(sorted[1][1], cell, "the same cell has a fresh id after sorting");
+        grid.set_grid_size(1, 2);
+        assert_eq!(act(&mut cx, sorted[1][1], A::PRESS), (ActionResult::Unsupported, vec![]),
+            "a cell past the new last row cannot click before redraw");
+        let shrunk = draw(&mut cx, "New");
+        assert_eq!(shrunk.len(), 1, "the shrink publishes only the surviving row");
+        assert_eq!(act(&mut cx, sorted[1][1], A::PRESS), (ActionResult::NoSuchNode, vec![]),
+            "drawing the smaller grid retires the removed cell");
+        grid.set_grid_size(2, 2);
+        let regrown = draw(&mut cx, "New");
+        assert_eq!(regrown[0], shrunk[0], "growing preserves the surviving row and cell IDs");
+        assert_ne!(regrown[1][1], sorted[1][1], "a new cell at the removed row's position gets a fresh ID");
+
+        grid.set_grid_size(2, 1);
+        assert_eq!(act(&mut cx, regrown[0][1], A::PRESS), (ActionResult::Unsupported, vec![]),
+            "a cell past the new last data column cannot click before redraw");
+        grid.set_grid_size(2, 2);
+        draw(&mut cx, "");
+        assert_eq!(act(&mut cx, regrown[0][1], A::PRESS), (ActionResult::NoSuchNode, vec![]),
+            "restoring the column count before the draw still retires the removed column's cell");
     }
 
     fn mouse_down(abs: DVec2, button: MouseButton, modifiers: KeyModifiers) -> Event {

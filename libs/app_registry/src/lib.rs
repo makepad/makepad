@@ -1,13 +1,12 @@
 //! The shared app registry: one table (`apps.json`) of every Makepad app,
-//! read by the WM (its menu and launch table), Builder and Stage (an app run
+//! read by the WM (its menu and launch table) and Stage (an app run
 //! names its app by registry id).
 //!
 //! The table is embedded (`apps.json`, read at first use by table.rs), so
 //! `apps()` is a static slice and the lookups never allocate. The rest of the crate answers the checkout
 //! questions every reader asks, the one way the WM always answered them:
-//! where the sources are (a developer's clone, or the snapshot a Makepad
-//! Builder downloaded), whether an app's release binary is there, and the
-//! command that builds it (in a Builder installation: the Builder's own).
+//! where the sources are, whether an app's release binary is there, and the
+//! command that builds it.
 //!
 //! Notes the JSON cannot carry:
 //! - code is the local coding agent: a chat window over the AI Hub's model
@@ -22,17 +21,26 @@
 //!   previews never steal each other's window. image and pdf are hidden:
 //!   they open through Files and previews, not the menu.
 //! - aichat is the assistant the WM seats in its pane slot, never a menu
-//!   row or a tile; splash and counter are the WM's pacing/protocol rigs.
+//!   row or a tile: the Runner's list names it a `companion`, which it
+//!   compiles and installs beside the WM (an agent app, out of the Dock), so
+//!   an installed WM seats its compiled build. splash and counter are the
+//!   WM's pacing/protocol rigs.
 //! - scope and stage come from the optional private checkout of
 //!   makepad/commercial at apps/commercial (Scope at scope/, Stage's app at
-//!   stage/app, or a Builder's slice of it holding
+//!   stage/app, or a release's slice of it holding
 //!   only the licensed app): present, they are members of this workspace and
 //!   build into its target/; absent, `is_available` is false and the WM
 //!   drops the row.
 //! - studio (apps/studio) is absent in this checkout today; its row stays
 //!   and is filtered out the same way.
-//! - wm, wm-all and ai-hub are built by Builder but are not
+//! - wm, wm-all and ai-hub are in the Runner's list (`runner_apps.json`) but are not
 //!   windows the WM hosts (`wm_launchable: false`).
+//! - `"android": true` marks the Runner's apps whose sources pass the Android check: the
+//!   Runner's phone APK packs them as source beside the phone WM, which offers the `mobile` ones
+//!   on its home screen and the rest in its drawer. flow and browser are not marked until their
+//!   Android build is fixed; box3d and counter are rigs the phone never shows, so not packed.
+//! - runner is the Runner itself (apps/commercial/runner, `makepad` with no arguments): a
+//!   Mac's dock, never a WM window. Its row lets a node's launches name it like any app.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -50,7 +58,7 @@ pub enum LaunchPolicy {
 /// One app of the registry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppEntry {
-    /// Registry id: what the WM, Builder and Stage name the app by.
+    /// Registry id: what the WM, the Runner and Stage name the app by.
     pub id: &'static str,
     /// The name a human reads in a menu or picker.
     pub label: &'static str,
@@ -69,17 +77,20 @@ pub struct AppEntry {
     /// A row of the WM's app menu; a hidden app (the viewers, the
     /// assistant, test rigs) opens only by id.
     pub menu_visible: bool,
-    /// A window the WM hosts as a client. Builder-only rows (the WM itself,
+    /// A window the WM hosts as a client. Runner-only rows (the WM itself,
     /// the AI hub, Stage) are not runnable windows: an app picker filters
     /// on this.
     pub wm_launchable: bool,
-    /// Builder's release feature set for it (Builder builds with
+    /// The Runner's release feature set for it (it builds with
     /// `--no-default-features --features <these>`; `build_argv` builds
     /// with the package's default features).
     pub features: &'static [&'static str],
     /// Runs on a phone: starts, draws and is usable by touch at phone size (checked on the Pixel).
     /// The phone WM's home, drawer and app lists offer only these; the desktop ignores it.
     pub mobile: bool,
+    /// A row of this machine's own apps (`machine::local_apps_path`), not the shared table:
+    /// every launch of it builds with its `features` (added to the package's defaults).
+    pub local: bool,
 }
 
 mod table;
@@ -87,12 +98,18 @@ mod launch;
 pub mod child_env;
 pub mod machine;
 
-pub use launch::{cargo_progress, launch_argv, read_output, AppLaunch, BuildPolicy, LaunchEvent, LaunchKind, ProcessOutput, Runner};
+pub use launch::{cargo_progress, launch_argv, read_output, AppLaunch, BuildPolicy, ChildMode, LaunchEvent, LaunchKind, ProcessOutput, Runner};
 
 impl AppEntry {
     /// What the checkout helpers need to know about it.
     pub fn target(&self) -> AppTarget<'static> {
         AppTarget { id: self.id, package: self.package, dir: self.dir, bin: self.bin, manifest: self.manifest, profile: "release" }
+    }
+
+    /// The cargo features a build of its own binary adds to the package's defaults: a machine's
+    /// own app's (`local`), none for the shared table's.
+    pub fn build_features(&self) -> String {
+        if self.local { self.features.join(",") } else { String::new() }
     }
 }
 
@@ -106,7 +123,7 @@ pub struct AppTarget<'a> {
     pub bin: &'a str,
     pub manifest: Option<&'a str>,
     /// The cargo profile it is built with: `release` for an app, `host` for the JIT tool (the
-    /// workspace's thin-LTO native profile every launcher of `makepad run` uses).
+    /// workspace's native-CPU profile every launcher of `makepad run` uses).
     pub profile: &'a str,
 }
 
@@ -136,102 +153,35 @@ pub fn find_by_bin(bin: &str) -> Option<&'static AppEntry> {
 // The checkout
 // ----------------------------------------------------------------------
 
-/// The checkout root: `MAKEPAD_WM_ROOT`, else the sources of the Builder
-/// installation this executable belongs to, else the checkout above the
-/// running exe (`target/<profile>/<bin>`), else the checkout at or above the
+/// The checkout root: `MAKEPAD_WM_ROOT`, else (under the JIT) the checkout this
+/// program's sources are in, else the checkout above the running exe (`target/<profile>/<bin>`), else the checkout at or above the
 /// current directory — started from the repo root with its target dir
-/// elsewhere (CARGO_TARGET_DIR) is still running out of a checkout. None:
-/// an installed layout without sources.
+/// elsewhere (CARGO_TARGET_DIR) is still running out of a checkout — else the checkout this
+/// program was compiled from, while it is there: a compiled app started from its installed copy
+/// (a Dock entry: an app bundle elsewhere, the cwd `/`) still lists and starts the apps of the
+/// tree it was built from. None: an installed layout without sources.
 pub fn repo_root() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("MAKEPAD_WM_ROOT") {
         return Some(PathBuf::from(root));
     }
-    // A binary the Makepad Builder published: its sources are in the
-    // Builder's folder, whether the Builder started it (in them) or it was
-    // opened on its own (wm.exe, the Dock, the wm command).
-    if let Some(install) = builder_install() {
-        return install.checkout();
+    // Under the JIT the executable is the loader, whose checkout need not be the one this
+    // program was compiled from (a CI tree run by a box's loader): the program's own sources are.
+    #[cfg(relax)]
+    if let Some(root) = checkout_at_or_above(Path::new(env!("CARGO_MANIFEST_DIR"))) {
+        return Some(root);
     }
     let from_exe = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .and_then(|dir| checkout_at_or_above(&dir));
-    from_exe.or_else(|| std::env::current_dir().ok().and_then(|cwd| checkout_at_or_above(&cwd)))
-}
-
-/// The Makepad Builder installation a published binary runs from: `home` is
-/// the folder people see (makepad-builder.exe or the `makepad` command, and
-/// the apps), `state` the Builder's own `builder/` folder in it (sources,
-/// toolchains, the Unix `<app>.bin`s). Found from the executable: Windows
-/// `home/makepad-app-wm.exe`, Unix `builder/makepad-app-wm.bin`, a macOS bundle's `installation`
-/// link. Apps build through the Builder there (`build_argv`), so they get its
-/// compiler, flags, features and target however the reader was started.
-pub struct BuilderInstall {
-    pub home: PathBuf,
-    pub state: PathBuf,
-}
-
-impl BuilderInstall {
-    /// The Builder's command that builds one app offline.
-    pub fn command(&self) -> Option<PathBuf> {
-        let command = if cfg!(windows) { self.home.join("makepad-builder.exe") } else { self.home.join("makepad-builder.sh") };
-        command.is_file().then_some(command)
-    }
-    /// Where the Builder publishes `bin`.
-    pub fn published(&self, bin: &str) -> PathBuf {
-        if cfg!(windows) {
-            self.home.join(format!("{bin}.exe"))
-        } else {
-            self.state.join(format!("{bin}.bin"))
-        }
-    }
-    /// The Makepad source to build from: the snapshot the working directory
-    /// is in (the Builder starts its apps there), else the newest one with
-    /// the WM in it.
-    pub fn checkout(&self) -> Option<PathBuf> {
-        let sources = self.state.join("sources");
-        if let Some(cwd) = std::env::current_dir().ok().and_then(|cwd| checkout_at_or_above(&cwd)) {
-            if cwd.starts_with(&sources) {
-                return Some(cwd);
-            }
-        }
-        std::fs::read_dir(&sources)
-            .ok()?
-            .flatten()
-            .map(|snapshot| snapshot.path().join("makepad"))
-            .filter(|root| root.join("apps/wm/Cargo.toml").is_file())
-            .max_by_key(|root| std::fs::metadata(root.join("Cargo.toml")).and_then(|m| m.modified()).ok())
-    }
-}
-
-/// The Builder installation the running executable belongs to, if any.
-pub fn builder_install() -> Option<BuilderInstall> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    for state in [dir.join("builder"), dir.to_path_buf(), dir.join("installation")] {
-        // Its downloaded sources and its compiler (the email record is
-        // missing in a folder nobody logged into).
-        if state.join("sources").is_dir() && state.join("toolchain").is_dir() {
-            let state = state.canonicalize().unwrap_or(state);
-            // An installation from before the builder/ folder keeps
-            // everything in the folder itself.
-            let home = if state.file_name().is_some_and(|name| name == "builder") {
-                state.parent()?.to_path_buf()
-            } else {
-                state.clone()
-            };
-            return Some(BuilderInstall { home, state });
-        }
-    }
-    None
+    from_exe
+        .or_else(|| std::env::current_dir().ok().and_then(|cwd| checkout_at_or_above(&cwd)))
+        .or_else(|| checkout_at_or_above(Path::new(env!("CARGO_MANIFEST_DIR"))))
 }
 
 /// The nearest directory at or above `start` that is a makepad checkout: the
 /// workspace `Cargo.toml` with the WM's crate in it. Every ancestor is
-/// checked (crates sit as deep as apps/commercial/story/libs/app_run). A
-/// developer's clone and the source a Makepad Builder downloaded (which
-/// starts its apps in it, with its compiler environment) both are; the
-/// Builder's has no `local/`.
+/// checked (crates sit as deep as apps/apps/story/libs/app_run).
 pub fn checkout_at_or_above(start: &Path) -> Option<PathBuf> {
     start.ancestors().find(|dir| dir.join("Cargo.toml").exists() && dir.join("apps/wm/Cargo.toml").exists()).map(Path::to_path_buf)
 }
@@ -247,8 +197,7 @@ pub fn has_sources(app: &AppTarget, root: &Path) -> bool {
 }
 
 /// The release binary a checkout's cargo builds for `app`: under
-/// `CARGO_TARGET_DIR` when set (the Makepad Builder points it at its one
-/// shared target), else the workspace's own `target/`.
+/// `CARGO_TARGET_DIR` when set, else the workspace's own `target/`.
 pub fn checkout_binary(app: &AppTarget, root: &Path, target_dir: Option<&OsStr>) -> PathBuf {
     let workspace = app
         .manifest
@@ -263,68 +212,175 @@ pub fn checkout_binary(app: &AppTarget, root: &Path, target_dir: Option<&OsStr>)
     path
 }
 
+/// Whether the live process `pid` runs the program `binary` holds now: the same file, or one with
+/// the same bytes (a relink that changed nothing). A service (the AI Hub, the devhub) restarts
+/// only for a program it does not run: a start that built first wrote its state before the
+/// build, and a restart reloads its models. None: no way to tell here (only Linux names a
+/// process's program, `/proc/<pid>/exe`, also once the file was replaced).
+pub fn runs_binary(pid: u32, binary: &Path) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(same_program(Path::new(&format!("/proc/{pid}/exe")), binary))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, binary);
+        None
+    }
+}
+
+/// The same file, or two files with the same bytes.
+pub fn same_program(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (ma.dev(), ma.ino()) == (mb.dev(), mb.ino()) {
+            return true;
+        }
+    }
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    let fill = |f: &mut std::fs::File, buf: &mut [u8]| -> Option<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..]).ok()? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        Some(n)
+    };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let (Some(na), Some(nb)) = (fill(&mut fa, &mut ba), fill(&mut fb, &mut bb)) else { return false };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
 /// `bin` beside the running executable (`.exe` on Windows, where a bare
-/// name never exists): an installed layout's apps.
+/// name never exists), else in an app bundle beside the running one: an installed layout's apps
+/// (a folder of bundles, as the Runner's Applications/Makepad holds its compiled apps).
 pub fn installed_binary(bin: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let mut path = exe.parent()?.join(bin);
+    let dir = exe.parent()?;
+    let mut path = dir.join(bin);
     if cfg!(windows) {
         path.set_extension("exe");
     }
-    path.exists().then_some(path)
+    if path.exists() {
+        return Some(path);
+    }
+    bundle_sibling(dir, bin)
 }
 
-/// The binary that starts `app` without compiling anything: the Builder's
-/// published one in a Builder installation, else a sibling of the running
-/// executable, else the checkout's release build (`root`). None: not built.
+/// `bin` as the executable of an app bundle beside the running one (a Mac's folder of installed
+/// apps, as the Runner's Applications/Makepad holds its compiled builds): None elsewhere.
+pub fn bundled_sibling(bin: &str) -> Option<PathBuf> {
+    bundle_sibling(std::env::current_exe().ok()?.parent()?, bin)
+}
+
+/// The folder of app bundles the running executable's bundle sits in (a Mac's Applications/Makepad
+/// of the Runner's compiled builds): an installed app expects its siblings compiled there. None
+/// when the executable is not a bundle's (a checkout's build, the JIT).
+pub fn installed_folder() -> Option<PathBuf> {
+    bundle_folder(std::env::current_exe().ok()?.parent()?).map(Path::to_path_buf)
+}
+
+/// The folder holding the app bundle whose `Contents/MacOS` is `dir`.
+fn bundle_folder(dir: &Path) -> Option<&Path> {
+    let contents = dir.parent().filter(|_| dir.file_name().is_some_and(|n| n == "MacOS"))?;
+    let bundle = contents.parent().filter(|_| contents.file_name().is_some_and(|n| n == "Contents"))?;
+    bundle.parent().filter(|_| bundle.extension().is_some_and(|e| e == "app"))
+}
+
+/// `bin` as the executable of an app bundle beside the one whose `Contents/MacOS` is `dir`: a
+/// compiled app's own file (a live entry's executable is a link to the JIT loader, never one).
+fn bundle_sibling(dir: &Path, bin: &str) -> Option<PathBuf> {
+    let folder = bundle_folder(dir)?;
+    let mut bundles: Vec<PathBuf> = std::fs::read_dir(folder).ok()?.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "app")).collect();
+    bundles.sort();
+    bundles.into_iter().map(|b| b.join("Contents/MacOS").join(bin)).find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+}
+
+/// The binary that starts `app` without compiling anything: a sibling of the
+/// running executable, else the checkout's release build (`root`) under this process's
+/// `CARGO_TARGET_DIR`, where a launcher whose cargo keeps that variable builds it (Code's runs).
+/// A registry launch's is [`launched_binary`]. None: not built.
 pub fn built_binary(app: &AppTarget, root: Option<&Path>) -> Option<PathBuf> {
-    if let Some(install) = builder_install() {
-        return Some(install.published(app.bin)).filter(|path| path.is_file());
-    }
+    built_under(app, root, std::env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+fn built_under(app: &AppTarget, root: Option<&Path>, target_dir: Option<&OsStr>) -> Option<PathBuf> {
     // Beside the running executable first: whatever target directory this
     // build used, its sibling binaries are right there.
     if let Some(path) = installed_binary(app.bin) {
         return Some(path);
     }
-    let root = root?;
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR");
-    Some(checkout_binary(app, root, target_dir.as_deref())).filter(|path| path.is_file())
+    Some(checkout_binary(app, root?, target_dir)).filter(|path| path.is_file())
 }
 
-/// The cargo to launch with: the one running us, else the rustup default
-/// (a Dock/GUI-launched process has no `~/.cargo/bin` on PATH), else PATH's.
+/// The binary a registry launch of `app` ([`AppLaunch`]) starts with nothing left to compile: an
+/// installed app's compiled sibling, else, from a checkout with its sources, the release build in
+/// the checkout's own `target/`, which the launch's `cargo run` builds and runs (its cargo never
+/// sees the launcher's `CARGO_TARGET_DIR`, [`child_env::scrub_lane`]), else the binary it starts
+/// as it is ([`launch_argv`]: under `target_dir`, the launcher's `CARGO_TARGET_DIR`). A lane's
+/// WM looked in its lane's target dir: it found no app built and warmed none, and its Quick Look
+/// refused every app as not built, while its launches built them in the checkout's `target/`
+/// (11-22). None: not built.
+pub fn launched_binary(app: &AppTarget, root: Option<&Path>, target_dir: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(sibling) = bundled_sibling(app.bin) {
+        return Some(sibling);
+    }
+    match root {
+        Some(root) if has_sources(app, root) => Some(checkout_binary(app, root, None)).filter(|path| path.is_file()),
+        _ => built_under(app, root, target_dir),
+    }
+}
+
+/// The cargo to launch with: the one the environment names. The one running us (`CARGO`),
+/// else the first on PATH (a terminal's, or the toolchain a devhub run puts there: rustup's
+/// proxy refuses on a box with no default toolchain), else rustup's in `~/.cargo/bin` (only
+/// where PATH has none: a Dock/GUI-launched process), else a bare `cargo`.
 pub fn cargo_bin() -> PathBuf {
-    if let Ok(cargo) = std::env::var("CARGO") {
+    cargo_in(std::env::var_os("CARGO"), std::env::var_os("PATH"), std::env::var_os("HOME"))
+}
+
+/// [`cargo_bin`] of the given `CARGO`, `PATH` and `HOME`.
+fn cargo_in(cargo: Option<std::ffi::OsString>, path: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(cargo) = cargo.filter(|c| !c.is_empty()) {
         return PathBuf::from(cargo);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let rustup = PathBuf::from(home).join(".cargo/bin/cargo");
-        if rustup.exists() {
-            return rustup;
-        }
-    }
-    PathBuf::from("cargo")
+    let exe = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    let rustup = home.filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".cargo").join("bin"));
+    let path = path.unwrap_or_default();
+    // (an empty PATH entry is the cwd: never a launcher's cargo)
+    std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .chain(rustup)
+        .map(|dir| dir.join(&exe))
+        .find(|cargo| cargo.is_file())
+        .unwrap_or_else(|| PathBuf::from("cargo"))
 }
 
 /// The build of `app` in the checkout at `root`: `cargo build --release`
 /// of exactly its package and binary, with the package's default features
 /// (children are ALWAYS release builds, never debug). `--manifest-path`
-/// keeps it independent of the cwd. In a Builder installation the Builder
-/// builds it — the same command, flags, features and target as its own
-/// builds, so nothing it compiled compiles again (`makepad-builder build
-/// APP`, Unix `makepad-builder.sh build APP`).
+/// keeps it independent of the cwd.
 pub fn build_argv(app: &AppTarget, root: &Path) -> (PathBuf, Vec<String>) {
     build_argv_features(app, root, "")
 }
 
-/// [`build_argv`] with cargo features (`--features a,b`; empty: the package's defaults). A
-/// Builder installation builds its own feature sets, so a feature list always builds with cargo.
+/// [`build_argv`] with cargo features (`--features a,b`; empty: the package's defaults).
 pub fn build_argv_features(app: &AppTarget, root: &Path, features: &str) -> (PathBuf, Vec<String>) {
-    if features.trim().is_empty() {
-        if let Some(command) = builder_install().and_then(|install| install.command()) {
-            return (command, vec!["build".to_string(), app.id.to_string()]);
-        }
-    }
     cargo_argv(app, root, features)
 }
 
@@ -425,12 +481,9 @@ fn cargo_argv(app: &AppTarget, root: &Path, features: &str) -> (PathBuf, Vec<Str
 // Per entry, against the current checkout
 // ----------------------------------------------------------------------
 
-/// Where its binary is or will be: the Builder's published path, the
-/// checkout's release path, or an installed sibling (None: none there).
+/// Where its binary is or will be: the checkout's release path, or an
+/// installed sibling (None: none there).
 pub fn binary_path(entry: &AppEntry) -> Option<PathBuf> {
-    if let Some(install) = builder_install() {
-        return Some(install.published(entry.bin));
-    }
     match repo_root() {
         Some(root) => Some(checkout_binary(&entry.target(), &root, std::env::var_os("CARGO_TARGET_DIR").as_deref())),
         None => installed_binary(entry.bin),
@@ -453,12 +506,35 @@ pub fn is_available(entry: &AppEntry) -> bool {
 
 /// The command that builds `entry`: `build_argv` in the checkout root with
 /// the launchers' cargo environment (`cargo_command`), so a build from a tool
-/// (Stage's app runs) leaves what the WM, Code and DECK find fresh. None
-/// outside a checkout.
-pub fn build_command(entry: &AppEntry) -> Option<Command> {
-    let root = repo_root()?;
-    let (program, args) = build_argv(&entry.target(), &root);
-    Some(cargo_command(&program, &args, &root))
+/// (Stage's app runs) leaves what the WM, Code and DECK find fresh. Err
+/// outside a checkout, and in one cargo cannot read ([`on_disk`]).
+pub fn build_command(entry: &AppEntry) -> Result<Command, String> {
+    let root = repo_root().ok_or("no Makepad checkout to build in")?;
+    on_disk(&root)?;
+    let (program, args) = build_argv_features(&entry.target(), &root, &entry.build_features());
+    Ok(cargo_command(&program, &args, &root))
+}
+
+/// Err when `root` lies in the JIT's virtual source tree (its mount table, RELAX_VFS: a
+/// devhub overlay run, or a run of a git repository). The JIT process reads its files, but cargo
+/// runs as a process of its own and finds only the disk, where that tree is not: under an overlay
+/// an app run's build failed with "manifest path `<work>/dev/src/Cargo.toml` does not exist"
+/// (11-08).
+pub fn on_disk(root: &Path) -> Result<(), String> {
+    match virtual_mount(root, &std::env::var("RELAX_VFS").unwrap_or_default()) {
+        Some(at) => Err(format!(
+            "{} is in the JIT's virtual source tree (mounted at {at}): only the JIT process reads it, so cargo finds no checkout there. \
+             Build from a checkout on disk: in devhub, the lane's tree (`devhub test <lane> <package> --tree`, \
+             or `[package.metadata.makepad] test-tree = \"<why>\"` in the package's Cargo.toml)",
+            root.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The mount of a mount table (`root\tstore\tcommit..` per line) that `path` lies in.
+fn virtual_mount<'a>(path: &Path, mounts: &'a str) -> Option<&'a str> {
+    mounts.lines().filter_map(|line| line.split('\t').next()).find(|at| !at.is_empty() && path.starts_with(at))
 }
 
 #[cfg(test)]
@@ -466,39 +542,82 @@ mod tests {
     use super::*;
     use makepad_strict_json::Value;
 
-    /// Builder ids that are deliberately not registry apps, with the reason.
-    /// Every other app Builder builds is in the registry (the ones the WM
-    /// does not host are `wm_launchable: false`).
-    const BUILDER_ONLY: &[(&str, &str)] = &[];
+    /// An installed app finds a compiled app in a bundle beside its own, never a live entry's
+    /// link to the loader, and only from inside a bundle.
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_app_finds_its_compiled_siblings() {
+        let dir = std::env::temp_dir().join(format!("app-registry-bundles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let macos = |name: &str| dir.join(format!("{name}.app/Contents/MacOS"));
+        for (bundle, exe) in [("WM", "wm"), ("Terminal", "terminal")] {
+            std::fs::create_dir_all(macos(bundle)).unwrap();
+            std::fs::write(macos(bundle).join(exe), b"").unwrap();
+        }
+        std::fs::create_dir_all(macos("Notes")).unwrap();
+        std::os::unix::fs::symlink(macos("WM").join("wm"), macos("Notes").join("makepad")).unwrap();
+        assert_eq!(bundle_sibling(&macos("WM"), "terminal"), Some(macos("Terminal").join("terminal")), "a compiled sibling");
+        assert_eq!(bundle_sibling(&macos("WM"), "makepad"), None, "a live entry's loader link is no app build");
+        assert_eq!(bundle_sibling(&macos("WM"), "calculator"), None, "an app not beside it");
+        assert_eq!(bundle_sibling(&dir, "terminal"), None, "outside a bundle there are no bundle siblings");
+        assert_eq!(bundle_folder(&macos("WM")), Some(dir.as_path()), "an installed app's folder of bundles");
+        assert_eq!(bundle_folder(&dir), None, "outside a bundle there is no folder of bundles");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_is_the_same_file_or_the_same_bytes() {
+        let dir = std::env::temp_dir().join(format!("app-registry-program-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"program").unwrap();
+        std::fs::write(&b, b"program").unwrap();
+        std::fs::write(&c, b"programs").unwrap();
+        assert!(same_program(&a, &a), "the same file");
+        assert!(same_program(&a, &b), "a relink that changed nothing");
+        assert!(!same_program(&a, &c), "a new build");
+        std::fs::write(&c, b"PROGRAM").unwrap();
+        assert!(!same_program(&a, &c), "a new build of the same size");
+        assert!(!same_program(&a, &dir.join("gone")));
+        #[cfg(target_os = "linux")]
+        assert_eq!(runs_binary(std::process::id(), &std::env::current_exe().unwrap()), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A root in the JIT's virtual source tree is no checkout cargo can build in: an overlay's
+    /// root, a nested repository mounted in it and any folder under them. A folder beside them
+    /// is the disk's.
+    #[test]
+    fn a_root_in_the_jits_virtual_tree_is_no_checkout_for_cargo() {
+        let mounts = "/w/dev/src\t/w/dev/stores/makepad\tab12\n/w/dev/src/apps/x\t/w/dev/stores/x\tcd34\t0+10\n";
+        assert_eq!(virtual_mount(Path::new("/w/dev/src"), mounts), Some("/w/dev/src"));
+        assert_eq!(virtual_mount(Path::new("/w/dev/src/apps/x/libs/y"), mounts), Some("/w/dev/src"));
+        assert_eq!(virtual_mount(Path::new("/w/dev/srcs"), mounts), None, "a folder whose name starts like the root's");
+        assert_eq!(virtual_mount(Path::new("/w/tree"), mounts), None);
+        assert_eq!(virtual_mount(Path::new("/w/dev/src"), ""), None, "no mounts: every folder is the disk's");
+    }
 
     /// The checkout these tests were compiled in.
     fn test_root() -> PathBuf {
         checkout_at_or_above(Path::new(env!("CARGO_MANIFEST_DIR"))).expect("tests run in a checkout")
     }
 
-    fn builder_apps() -> Vec<Value> {
-        let bytes = std::fs::read(test_root().join("tools/makepad_builder/apps.json")).expect("Builder's apps.json");
-        match makepad_strict_json::parse(&bytes).expect("Builder's apps.json parses") {
+    fn runner_apps() -> Vec<Value> {
+        match makepad_strict_json::parse(include_bytes!("../runner_apps.json")).expect("runner_apps.json parses") {
             Value::Arr(rows) => rows,
-            _ => panic!("Builder's apps.json is not an array"),
+            _ => panic!("runner_apps.json is not an array"),
         }
     }
 
     fn field<'a>(row: &'a Value, key: &str) -> &'a str {
-        row.get(key).and_then(Value::as_str).unwrap_or_else(|| panic!("Builder row without {key}: {row:?}"))
+        row.get(key).and_then(Value::as_str).unwrap_or_else(|| panic!("Runner row without {key}: {row:?}"))
     }
 
     #[test]
-    fn every_builder_app_is_in_the_registry_and_agrees_with_it() {
-        for row in builder_apps() {
+    fn every_runner_app_is_in_the_registry_and_agrees_with_it() {
+        for row in runner_apps() {
             let id = field(&row, "id");
-            let Some(entry) = find(id) else {
-                assert!(
-                    BUILDER_ONLY.iter().any(|(only, _)| *only == id),
-                    "Builder's {id} is neither in the registry nor in BUILDER_ONLY"
-                );
-                continue;
-            };
+            let entry = find(id).unwrap_or_else(|| panic!("the Runner's {id} is not in the registry"));
             assert_eq!(entry.package, field(&row, "package"), "{id}: package");
             assert_eq!(entry.bin, field(&row, "binary"), "{id}: binary");
             assert_eq!(field(&row, "workspace"), format!("makepad/{}", entry.dir), "{id}: dir");
@@ -509,12 +628,13 @@ mod tests {
             assert_eq!(
                 entry.features,
                 features.as_slice(),
-                "{id}: features differ from Builder's (order included: a drift alarm)"
+                "{id}: features differ from the Runner's (order included: a drift alarm)"
             );
-        }
-        for (id, reason) in BUILDER_ONLY {
-            assert!(!reason.is_empty(), "{id}: BUILDER_ONLY needs a reason");
-            assert!(find(id).is_none(), "{id} is in the registry, drop it from BUILDER_ONLY");
+            // `android`: its sources pass the Android check, so the Runner's phone APK packs it
+            // and the phone WM offers it, which only a window the WM hosts can be
+            if row.get("android").and_then(Value::as_bool) == Some(true) {
+                assert!(entry.wm_launchable, "{id}: an app the phone APK packs must be launchable by the WM");
+            }
         }
     }
 
@@ -583,9 +703,27 @@ mod tests {
         let amp = find("amp").unwrap();
         assert!(amp.menu_visible && amp.wm_launchable);
         assert_eq!(find_by_bin("makepad-app-amp").unwrap().id, "amp");
-        // The commercial repository's apps sit in its checkout inside Makepad.
-        for id in ["scope", "stage", "story", "sandbox"] {
+        // The commercial repository's apps sit in its checkout inside Makepad, the open apps
+        // repository's in its own.
+        for id in ["scope", "stage", "sandbox"] {
             assert!(find(id).unwrap().target().dir.starts_with("apps/commercial/"), "{id}");
+        }
+        for id in ["synth", "fab", "story"] {
+            assert!(find(id).unwrap().target().dir.starts_with("apps/apps/"), "{id}");
+        }
+        // A row builds its binary with `--no-default-features` and its features: the features its
+        // `[[bin]]` requires are among them, or no launcher can build it (Stage's `stage`).
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for e in apps() {
+            let t = e.target();
+            let Ok(manifest) = std::fs::read_to_string(root.join(t.dir).join("Cargo.toml")) else { continue };
+            for bin in manifest.split("[[bin]]").skip(1).map(|b| b.split("\n[").next().unwrap_or(b)) {
+                if !bin.lines().any(|l| l.replace(' ', "") == format!("name=\"{}\"", t.bin)) { continue; }
+                let required = bin.lines().find_map(|l| l.trim().strip_prefix("required-features")).unwrap_or("");
+                for f in required.split('"').skip(1).step_by(2) {
+                    assert!(e.features.contains(&f), "{}: its binary {} requires the feature {f}", e.id, t.bin);
+                }
+            }
         }
     }
 
@@ -594,6 +732,28 @@ mod tests {
         let root = std::env::temp_dir().join(format!("app-registry-absent-{}", std::process::id()));
         assert!(!has_sources(&find("stage").unwrap().target(), &root));
         assert!(!has_sources(&find("scope").unwrap().target(), &root));
+    }
+
+    /// A launcher builds with the cargo its environment names: a devhub run's toolchain on
+    /// PATH, not rustup's proxy in `~/.cargo/bin`, which refuses on a box with no default
+    /// toolchain (11-13: no hosted app of a WM started on a node ever built).
+    #[test]
+    fn the_cargo_is_cargo_then_path_then_rustups() {
+        let dir = std::env::temp_dir().join(format!("app-registry-cargo-{}", std::process::id()));
+        let exe = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+        let (toolchain, home) = (dir.join("toolchain"), dir.join("home"));
+        let rustup = home.join(".cargo").join("bin");
+        for bin in [&toolchain, &rustup] {
+            std::fs::create_dir_all(bin).unwrap();
+            std::fs::write(bin.join(&exe), b"").unwrap();
+        }
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
+        let path = std::env::join_paths([dir.join("empty"), toolchain.clone()]).unwrap();
+        assert_eq!(cargo_in(None, Some(path.clone()), os(&home)), toolchain.join(&exe), "PATH's cargo goes ahead of ~/.cargo/bin");
+        assert_eq!(cargo_in(os(Path::new("/given/cargo")), Some(path), os(&home)), PathBuf::from("/given/cargo"), "CARGO goes first");
+        assert_eq!(cargo_in(None, os(&dir.join("empty")), os(&home)), rustup.join(&exe), "~/.cargo/bin only where PATH has no cargo");
+        assert_eq!(cargo_in(Some("".into()), None, None), PathBuf::from("cargo"), "nothing named: a bare cargo");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

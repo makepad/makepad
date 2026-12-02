@@ -229,7 +229,7 @@ impl DrawQuad {
         self.draw_vars.append_group_id = cx.draw_call_group_background().0;
         cx.begin_turtle(walk, layout);
         if self.draw_vars.draw_shader_id.is_some() {
-            let new_area = cx.add_aligned_instance(&self.draw_vars);
+            let new_area = cx.add_aligned_instance(&mut self.draw_vars);
             self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, new_area);
         }
     }
@@ -253,7 +253,7 @@ impl DrawQuad {
         if let Some(mi) = &mut self.many_instances {
             mi.instances.extend_from_slice(self.draw_vars.as_slice());
         } else if self.draw_vars.can_instance() {
-            let new_area = cx.add_aligned_instance(&self.draw_vars);
+            let new_area = cx.add_aligned_instance(&mut self.draw_vars);
             self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, new_area);
         }
     }
@@ -279,16 +279,16 @@ impl DrawQuad {
 
     pub fn new_draw_call(&mut self, cx: &mut Cx2d) {
         self.draw_vars.append_group_id = cx.draw_call_group_background().0;
-        cx.new_draw_call(&self.draw_vars);
+        cx.new_draw_call(&mut self.draw_vars);
     }
 
     pub fn append_to_draw_call(&mut self, cx: &mut Cx2d) {
         self.draw_vars.append_group_id = cx.draw_call_group_background().0;
-        cx.append_to_draw_call(&self.draw_vars);
+        cx.append_to_draw_call(&mut self.draw_vars);
     }
 
     pub fn begin_many_instances(&mut self, cx: &mut Cx2d) {
-        let mi = cx.begin_many_aligned_instances(&self.draw_vars);
+        let mi = cx.begin_many_aligned_instances(&mut self.draw_vars);
         self.many_instances = mi;
     }
 
@@ -384,7 +384,7 @@ impl DrawQuad {
     pub fn begin(&mut self, cx: &mut Cx2d, walk: Walk, layout: Layout) {
         cx.begin_turtle(walk, layout);
         if self.draw_vars.draw_shader.is_some() {
-            let new_area = cx.add_aligned_instance(&self.draw_vars);
+            let new_area = cx.add_aligned_instance(&mut self.draw_vars);
             self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, new_area);
         }
     }
@@ -407,7 +407,7 @@ impl DrawQuad {
             mi.instances.extend_from_slice(self.draw_vars.as_slice());
         }
         else if self.draw_vars.can_instance() {
-            let new_area = cx.add_aligned_instance(&self.draw_vars);
+            let new_area = cx.add_aligned_instance(&mut self.draw_vars);
             self.draw_vars.area = cx.update_area_refs(self.draw_vars.area, new_area);
         }
     }
@@ -432,15 +432,15 @@ impl DrawQuad {
     }
 
     pub fn new_draw_call(&self, cx: &mut Cx2d) {
-        cx.new_draw_call(&self.draw_vars);
+        cx.new_draw_call(&mut self.draw_vars);
     }
 
     pub fn append_to_draw_call(&self, cx: &mut Cx2d) {
-        cx.append_to_draw_call(&self.draw_vars);
+        cx.append_to_draw_call(&mut self.draw_vars);
     }
 
     pub fn begin_many_instances(&mut self, cx: &mut Cx2d) {
-        let mi = cx.begin_many_aligned_instances(&self.draw_vars);
+        let mi = cx.begin_many_aligned_instances(&mut self.draw_vars);
         self.many_instances = mi;
     }
 
@@ -452,3 +452,39 @@ impl DrawQuad {
     }
 }
 */
+
+#[cfg(test)]
+mod tests {
+    use super::DrawQuad;
+    use crate::{geometry::geometry_gen::GeometryGen, makepad_platform::*};
+
+    /// Draw objects of the same functions share one compiled shader, and each draws its own
+    /// geometry: a quad over another geometry, made after the stock quad, keeps that geometry
+    /// (the shader caches bound it to the stock quad's).
+    #[test]
+    fn draws_of_one_shader_keep_their_own_geometry() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::makepad_platform::script::script_mod(vm);
+            crate::script_mod(vm);
+            let stock = DrawQuad::script_new_with_default(vm);
+            let geometry = GeometryGen::from_quad_2d(0.0, 0.0, 2.0, 2.0).into_geometry(vm.cx_mut());
+            let own = geometry.geometry_id();
+            let handle = geometry.into_script_handle(vm);
+            let source = script! {
+                use mod.shader.*
+                use mod.draw.*
+                use mod.geom
+                DrawQuad{geom: vertex_buffer(geom.QuadVertex, #(handle))}
+            };
+            let other = vm.eval(source);
+            assert!(stock.draw_vars.draw_shader_id.is_some(), "the stock quad compiles");
+            assert_ne!(stock.draw_vars.geometry_id, Some(own));
+            for round in ["first", "second"] {
+                let quad = DrawQuad::script_from_value(vm, other);
+                assert_eq!(quad.draw_vars.draw_shader_id, stock.draw_vars.draw_shader_id, "{round} quad: one shader for the same functions");
+                assert_eq!(quad.draw_vars.geometry_id, Some(own), "{round} quad: draws its own geometry");
+            }
+        });
+    }
+}

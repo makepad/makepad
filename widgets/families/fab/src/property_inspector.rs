@@ -981,12 +981,10 @@ impl Widget for PropertyInspector {
                                 );
                                 None
                             }
-                            // The roomier field reports once per gesture, so
-                            // for it the change and the commit are the same
-                            // moment.
                             FabValueInputAction::None => match action.cast::<ValueInputAction>() {
-                                ValueInputAction::Changed(v) => Some((number_text(v), true)),
-                                ValueInputAction::None => None,
+                                ValueInputAction::Changed(v) => Some((number_text(v), false)),
+                                ValueInputAction::Ended(v) => Some((number_text(v), true)),
+                                ValueInputAction::Formula { .. } | ValueInputAction::None => None,
                             },
                         },
                         PropKind::Text => match action.cast::<TextInputAction>() {

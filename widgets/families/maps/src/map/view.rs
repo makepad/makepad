@@ -21,8 +21,6 @@ use std::fs;
 use std::path::Path;
 use std::cell::RefCell;
 use std::rc::Rc;
-#[cfg(test)]
-use std::sync::Arc;
 use crate::makepad_draw::text::fonts::{Fonts, FontsMemoryBytes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3753,8 +3751,8 @@ impl DrawMapVector {
         self.draw_super.draw_depth = draw_depth;
         stamp_map_uniforms(&mut self.draw_super.draw_vars, slots, uniforms, env);
         self.draw_super.draw_vars.geometry_id = Some(geometry_id);
-        cx.new_draw_call(&self.draw_super.draw_vars);
-        let Some(mut instances) = cx.begin_many_aligned_instances(&self.draw_super.draw_vars)
+        cx.new_draw_call(&mut self.draw_super.draw_vars);
+        let Some(mut instances) = cx.begin_many_aligned_instances(&mut self.draw_super.draw_vars)
         else {
             return Area::Empty;
         };
@@ -3934,8 +3932,8 @@ impl DrawMapIcon {
         });
         stamp_map_uniforms(&mut self.draw_vars, slots, uniforms, env);
         self.draw_vars.geometry_id = Some(geometry.geometry_id());
-        cx.new_draw_call(&self.draw_vars);
-        let Some(mut instances) = cx.begin_many_aligned_instances(&self.draw_vars) else {
+        cx.new_draw_call(&mut self.draw_vars);
+        let Some(mut instances) = cx.begin_many_aligned_instances(&mut self.draw_vars) else {
             return Area::Empty;
         };
         for record in group.data.chunks_exact(ICON_INSTANCE_FLOATS) {
@@ -3992,8 +3990,8 @@ impl DrawMapProp {
         self.draw_depth = draw_depth;
         stamp_map_uniforms(&mut self.draw_vars, slots, uniforms, env);
         self.draw_vars.geometry_id = Some(geometry_id);
-        cx.new_draw_call(&self.draw_vars);
-        let Some(mut instances) = cx.begin_many_aligned_instances(&self.draw_vars) else {
+        cx.new_draw_call(&mut self.draw_vars);
+        let Some(mut instances) = cx.begin_many_aligned_instances(&mut self.draw_vars) else {
             return Area::Empty;
         };
         for record in records {
@@ -4056,8 +4054,8 @@ impl DrawMapWall {
         }
         self.draw_depth = draw_depth;
         stamp_map_uniforms(&mut self.draw_vars, slots, uniforms, env);
-        cx.new_draw_call(&self.draw_vars);
-        let Some(mut instances) = cx.begin_many_aligned_instances(&self.draw_vars) else {
+        cx.new_draw_call(&mut self.draw_vars);
+        let Some(mut instances) = cx.begin_many_aligned_instances(&mut self.draw_vars) else {
             return Area::Empty;
         };
         for record in records {
@@ -4113,8 +4111,8 @@ impl DrawMapShadow {
         }
         self.draw_depth = draw_depth;
         stamp_map_uniforms(&mut self.draw_vars, slots, uniforms, env);
-        cx.new_draw_call(&self.draw_vars);
-        let Some(mut instances) = cx.begin_many_aligned_instances(&self.draw_vars) else {
+        cx.new_draw_call(&mut self.draw_vars);
+        let Some(mut instances) = cx.begin_many_aligned_instances(&mut self.draw_vars) else {
             return Area::Empty;
         };
         for record in records {
@@ -4157,8 +4155,8 @@ impl DrawMapShadowDisc {
             return Area::Empty;
         }
         stamp_map_uniforms(&mut self.draw_vars, slots, uniforms, env);
-        cx.new_draw_call(&self.draw_vars);
-        let Some(mut instances) = cx.begin_many_aligned_instances(&self.draw_vars) else {
+        cx.new_draw_call(&mut self.draw_vars);
+        let Some(mut instances) = cx.begin_many_aligned_instances(&mut self.draw_vars) else {
             return Area::Empty;
         };
         for record in records.chunks_exact(SHADOW_DISC_INSTANCE_FLOATS) {
@@ -4248,17 +4246,13 @@ fn release_uploaded_staging(cx: &mut Cx2d, state: &TileLoadState) {
         .chain(stalk_template_geometry.iter())
         .chain(stoplight_template_geometry.iter())
     {
-        if !pool.is_open() {
-            break;
-        }
         let Some((indices, vertices)) = geometry.take_cpu_buffers_if_uploaded(cx.cx) else {
             continue;
         };
-        match pool.submit(Lane::Light, move || drop((indices, vertices))) {
+        match pool.submit(Class::Visible, move || drop((indices, vertices))) {
             Ok(handle) => handle.detach(),
             Err(_) => {
-                // The pool is full: keep the staging until a later frame
-                // can hand it over.
+                // Shutdown stops further retirement submissions.
                 break;
             }
         }
@@ -4579,7 +4573,7 @@ pub struct MapView {
     /// Tile parses/bakes staged newest-first in front of the runtime pool's
     /// light lane; a re-request replaces the staged job for its key and a pan
     /// prunes what has not been handed over yet.
-    #[rust(TaskQueue::new(Lane::Light, 1, 1024))]
+    #[rust(TaskQueue::new(Class::Visible, 1, 1024))]
     tile_queue: TaskQueue<TileKey>,
     #[rust]
     local_requested_tiles: HashMap<TileKey, f64>,
@@ -9055,31 +9049,35 @@ impl MapView {
                 });
             }
         };
-        let pool = cx.task_pool();
-        if pool.is_open() {
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            let pool = cx.task_pool();
             let window = self.bake_window(cx, &pool);
             self.tile_queue.set_in_flight_limit(window);
             self.tile_queue
                 .push(&pool, key, true, QueueOrder::Lifo, guarded_job)
-        } else {
+        }
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
             // Pure parsing/tessellation has an explicit serial fallback when
             // wasm was built without atomics.
+            let _ = cx;
             guarded_job();
             Ok(())
         }
     }
 
-    /// Hand staged tile jobs over as workers free up: after every request
-    /// pass and on the UI signal each pool completion raises.
-    /// Bakes in flight at once: the idle workers, capped by the memory
-    /// budget's bake slots so a burst of arrivals cannot park seven bakes'
-    /// working sets in memory at the same time on a small heap.
+    /// Bakes in flight at once: a window of the pool's width, capped by the
+    /// memory budget's bake slots so a burst of arrivals cannot park seven
+    /// bakes' working sets in memory at the same time on a small heap.
     fn bake_window(&self, cx: &Cx, pool: &TaskPool) -> usize {
         pool_window(pool, self.tile_queue.in_flight())
             .min(MapMemoryBudgets::from_cx(cx).bake_slots)
             .max(1)
     }
 
+    /// Hand staged tile jobs over as workers free up: after every request
+    /// pass and on the UI signal each pool completion raises.
     fn pump_tile_queue(&mut self, cx: &mut Cx) {
         if self.tile_queue.staged_len() == 0 {
             return;
@@ -13641,6 +13639,15 @@ mod tests {
         assert!(map.archive_pending_tiles[&key].reuse_base_as_detail);
     }
 
+    /// Tile builds the pool has taken: requested, yet no longer staged.
+    fn taken_tile_builds(map: &MapView) -> HashSet<TileKey> {
+        map.local_requested_tiles
+            .keys()
+            .filter(|key| !map.tile_queue.contains(key))
+            .copied()
+            .collect()
+    }
+
     #[test]
     fn same_zoom_pan_prunes_queued_build_and_loading_placeholder() {
         let path = temp_mbtiles_with_zoom("map-view-same-zoom-prune", "3", "3", 3);
@@ -13656,23 +13663,11 @@ mod tests {
             },
         );
         map.local_source_zoom_range = Some((3, 3));
-        // Park every pool worker so tile builds stay staged in the map's
-        // queue, where a pan can still prune them.
+        // The test parks no pool worker: the app pool is the process's, and a
+        // test that waits for its parked jobs to start can wait forever on
+        // workers another test holds. The pool takes what its window allows,
+        // and may finish it before the pan; what it took is counted by name.
         let pool = cx.task_pool();
-        let thread_count = pool.worker_count();
-        let reached = Arc::new(std::sync::Barrier::new(thread_count + 1));
-        let release = Arc::new(std::sync::Barrier::new(thread_count + 1));
-        for _ in 0..thread_count {
-            let reached = reached.clone();
-            let release = release.clone();
-            pool.submit(Lane::Light, move || {
-                reached.wait();
-                release.wait();
-            })
-            .unwrap()
-            .detach();
-        }
-        reached.wait();
         let rect = Rect {
             pos: dvec2(0.0, 0.0),
             size: dvec2(64.0, 64.0),
@@ -13685,27 +13680,72 @@ mod tests {
             .copied()
             .collect::<HashSet<_>>();
         assert!(!requested_before.is_empty());
+        // Builds the queue still holds, however wide the pool's window: tiles
+        // far from both views.
+        let staged = [TileKey { z: 3, x: 0, y: 0 }, TileKey { z: 3, x: 1, y: 0 }];
+        // A window of none: the far tiles stay staged whatever the pool
+        // finishes meanwhile.
+        map.tile_queue.set_in_flight_limit(0);
+        for key in staged {
+            map.tile_queue.push(&pool, key, true, QueueOrder::Lifo, || {}).unwrap();
+            map.local_requested_tiles.insert(key, 0.0);
+            map.tiles.insert(
+                key,
+                TileEntry {
+                    state: TileLoadState::LoadingLocal,
+                    last_used: 0,
+                    attempts: 0,
+                    retry_after: 0,
+                    bytes: 0,
+                    bucket: 3,
+                    baked_3d: false,
+                    baked_fringe: true,
+                    road_core_cached: false,
+                    road_icon_indices: Vec::new(),
+                    road_icon_vertices: Vec::new(),
+                    fade: None,
+                    draw: TileDrawLists::default(),
+                },
+            );
+        }
+        for key in staged {
+            assert!(map.tile_queue.contains(&key), "{key:?} was pushed with no window free, yet is not staged");
+        }
+
+        // What the pool took before the pan: requested, no longer staged. A
+        // taken build cannot be pulled back, and its key leaves the request
+        // set only when its result is handled, which this test never does,
+        // so it stays requested even once the build has finished.
+        let taken = taken_tile_builds(&map);
 
         map.set_center(&mut cx, 0.0, 0.0);
         map.ensure_visible_tiles(&mut cx, rect);
-        let stale = requested_before
-            .into_iter()
-            .filter(|key| !map.visible_tiles.contains(key))
-            .collect::<Vec<_>>();
-        assert!(!stale.is_empty());
-        // With every worker parked the queue hands over at most one job (its
-        // window never closes below one); everything staged is pruned.
-        let handed_over = map.tile_queue.in_flight();
-        assert!(handed_over <= 1, "saturated pool, yet {handed_over} tile jobs were handed over");
-        let leaked = stale
+        let visible = map.visible_tiles.iter().copied().collect::<HashSet<_>>();
+        assert!(requested_before.iter().any(|key| !visible.contains(key)), "the pan left no tile of the first view off-screen");
+        // Every tile either view, the test or the map asked for. What the pool
+        // took is out of reach; what the queue still holds is the new view's,
+        // whatever the pool's width.
+        let keys = requested_before
             .iter()
-            .filter(|key| map.local_requested_tiles.contains_key(key))
-            .count();
-        assert!(leaked <= handed_over, "{leaked} stale builds survived the pan");
-        for key in &stale {
-            if !map.local_requested_tiles.contains_key(key) {
-                assert!(!map.tiles.contains_key(key));
-            }
+            .chain(&staged)
+            .chain(&visible)
+            .chain(map.local_requested_tiles.keys())
+            .chain(map.tiles.keys())
+            .copied()
+            .collect::<HashSet<_>>();
+        let handed_over = map.tile_queue.in_flight();
+        let window = map.bake_window(&cx, &pool);
+        assert!(handed_over <= window, "a window of {window}, yet {handed_over} tile jobs were handed over");
+        for key in keys.iter().filter(|key| !visible.contains(key)) {
+            assert!(!map.tile_queue.contains(key), "{key:?} is off-screen after the pan, yet still staged");
+            let requested = map.local_requested_tiles.contains_key(key);
+            assert!(!requested || taken.contains(key), "{key:?} is off-screen after the pan and still requested, yet the pool had not taken it");
+            let placeholder = map.tiles.get(key).is_some_and(|entry| matches!(entry.state, TileLoadState::LoadingLocal));
+            assert!(!placeholder || requested, "{key:?} is off-screen after the pan, its build pruned, yet its loading placeholder stays");
+        }
+        // the two far tiles were never handed over: gone entirely
+        for key in staged {
+            assert!(!map.local_requested_tiles.contains_key(&key) && !map.tiles.contains_key(&key), "{key:?} was staged off-screen and survived the pan");
         }
         assert!(map
             .local_requested_tiles
@@ -13713,9 +13753,12 @@ mod tests {
             .any(|key| map.visible_tiles.contains(key)));
 
         map.visible_tiles.clear();
+        let taken = taken_tile_builds(&map);
         map.request_visible_tiles_from_local_source(&mut cx);
-        assert!(map.local_requested_tiles.len() <= handed_over);
-        release.wait();
+        assert_eq!(map.tile_queue.staged_len(), 0, "nothing is visible, yet tile builds stay staged");
+        for key in map.local_requested_tiles.keys() {
+            assert!(taken.contains(key), "{key:?} is requested with nothing visible, yet the pool had not taken it");
+        }
         std::fs::remove_file(path).unwrap();
     }
 

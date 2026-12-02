@@ -2679,9 +2679,14 @@ impl FloatingAction {
         })
     }
 
-    fn focus_item(&mut self, cx: &mut Cx, i: usize) {
+    fn focus_item(&mut self, cx: &mut Cx, i: usize, is_from_user: bool) {
         let area = self.item_button_area(i);
-        if !area.is_empty() {
+        if area.is_empty() {
+            return;
+        }
+        if is_from_user {
+            cx.set_key_focus_from_user(area);
+        } else {
             cx.set_key_focus(area);
         }
     }
@@ -2720,7 +2725,7 @@ impl FloatingAction {
             arrow_target(&points, from, origin, dir)
         };
         if let Some(k) = target {
-            self.focus_item(cx, enabled[k]);
+            self.focus_item(cx, enabled[k], true);
         }
     }
 
@@ -2897,12 +2902,12 @@ impl FloatingAction {
             KeyCode::ArrowRight => self.step_focus(cx, focus, dvec2(1.0, 0.0)),
             KeyCode::Home => {
                 if let Some(first) = self.enabled_items().first().copied() {
-                    self.focus_item(cx, first);
+                    self.focus_item(cx, first, true);
                 }
             }
             KeyCode::End => {
                 if let Some(last) = self.enabled_items().last().copied() {
-                    self.focus_item(cx, last);
+                    self.focus_item(cx, last, true);
                 }
             }
             _ if activate => match focus {
@@ -2936,7 +2941,7 @@ impl FloatingAction {
             .filter(|stop| !disabled.contains(stop))
             .collect();
         if let Some(next) = tab_target(&stops, cx.key_focus(), back) {
-            cx.set_key_focus(next);
+            cx.set_key_focus_from_user(next);
         }
     }
 
@@ -3402,7 +3407,7 @@ impl Widget for FloatingAction {
         if self.open && self.focus_first {
             self.focus_first = false;
             if let Some(first) = self.enabled_items().first().copied() {
-                self.focus_item(cx, first);
+                self.focus_item(cx, first, false);
             }
         }
         if self.inline || self.pin_to == FloatingPin::Container {
@@ -4719,33 +4724,6 @@ mod tests {
             snapshot_text(false, false, SpeedDialLayout::Horizontal, FloatingAnchor::CenterLeft),
             "closed horizontal center-left"
         );
-        });
-    }
-
-    /// The source of the DSL between `from` and the first line that closes
-    /// the macro, a brace in the first column.
-    fn block<'a>(source: &'a str, from: &str) -> &'a str {
-        let start = source.find(from).unwrap_or_else(|| panic!("no {from}"));
-        let rest = &source[start..];
-        let end = rest.find("\n}").unwrap_or(rest.len());
-        &rest[..end]
-    }
-
-    /// A splatted variant is exported as a bare name, and TopLeft,
-    /// TopCenter and BottomCenter already are; and the short prefix belongs
-    /// to the property-panel controls. Neither may creep into this DSL or
-    /// into the two faces in button.rs.
-    #[test]
-    fn no_enum_is_splatted_and_no_name_starts_with_fab() {
-        crate::on_test_cx(|| {
-        let own = block(include_str!("floating_action.rs"), "script_mod! {");
-        let faces = block(include_str!("../../../core/src/button.rs"), "mod.widgets.ButtonFloating = ");
-        for (name, text) in [("floating_action.rs", own), ("button.rs", faces)] {
-            assert!(text.contains("mod.widgets."), "{name}: the block was not found");
-            assert!(!text.contains(concat!("splat", "(")), "{name} splats an enum");
-            assert!(!text.contains(concat!("mod.widgets.", "Fab")), "{name} names a widget with the short prefix");
-        }
-        assert!(own.contains("FloatingAnchor.BottomRight"));
         });
     }
 

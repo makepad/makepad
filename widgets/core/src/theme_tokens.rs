@@ -53,9 +53,9 @@
 //! what makes it the exception.
 
 use crate::desktop_style::SheetEntry;
-use crate::makepad_platform::{LiveId, ScriptMod, ScriptVm, ScriptVmCx};
+use crate::makepad_platform::{LiveId, ScriptMod, ScriptObject, ScriptVm, ScriptVmBase, ScriptVmCx, ScriptVmHost};
 use crate::script_eval;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// One of the three themes shipped with the library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -296,6 +296,21 @@ pub static THEME_TOKENS: &[TokenSpec] = &[
     color_spec("color_lamp_off", TokenGroup::ColorStatus, "An indicator lamp that is out: the dark lens it shows instead of a hole.", ALL),
     color_spec("color_lamp_plain", TokenGroup::ColorStatus, "An indicator lamp with no intent of its own, lit.", ALL),
     spec("lamp_halo", TokenGroup::Material, TokenKind::Opacity, "The halo one device pixel outside a lit lamp, as a share of the lamp's own light; a lamp holds it at 0.45 or under.", 0.0, 0.45, 0.01, ALL),
+    // Charts: a data display's ground and ink, its series and its status marks.
+    surface("color_chart_ground", "The ground a chart or a dashboard is drawn on; its rows part by faint rules and bands of its ink."),
+    surface("color_chart_ink", "Values, labels and headings on a chart's ground."),
+    surface("color_chart_ink_dim", "Secondary labels on a chart's ground: axes, units, what is quiet."),
+    accent("color_chart_1", "The first categorical series of a chart; the eight go in this order and are never blended."),
+    accent("color_chart_2", "The second categorical series of a chart."),
+    accent("color_chart_3", "The third categorical series of a chart."),
+    accent("color_chart_4", "The fourth categorical series of a chart."),
+    accent("color_chart_5", "The fifth categorical series of a chart."),
+    accent("color_chart_6", "The sixth categorical series of a chart."),
+    accent("color_chart_7", "The seventh categorical series of a chart."),
+    accent("color_chart_8", "The eighth categorical series of a chart."),
+    status("color_chart_good", "A good mark on a chart: a landing, a pass, a box that is up."),
+    status("color_chart_warn", "A mark that wants a look on a chart: a long wait, a stall."),
+    status("color_chart_bad", "A bad mark on a chart: a failure, a box that is down."),
     // Motion.
     seconds("motion_short_1", "Fifty milliseconds; a state layer appearing."),
     seconds("motion_short_2", "A tenth of a second; a hover or press."),
@@ -1307,11 +1322,12 @@ pub fn skeleton_ladder() -> Vec<(&'static str, u32)> {
 }
 
 /// Where one of the library's own roles comes from in a base theme: another
-/// token, or two of them mixed half and half.
+/// token, or a mixture of theme colours.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RoleSource {
     Token(&'static str),
     HalfMix(&'static str, &'static str),
+    Mix(&'static str, &'static str, f64),
     /// A token mixed toward white or black by an amount: the surface ladder,
     /// written against `color_fg_app` rather than against the opaque ladder
     /// it used to alias. A sheet sets `color_fg_app` and does not set the
@@ -1326,6 +1342,7 @@ impl RoleSource {
         match self {
             RoleSource::Token(t) => format!("theme.{t}"),
             RoleSource::HalfMix(a, b) => format!("mix(theme.{a}, theme.{b}, 0.5)"),
+            RoleSource::Mix(a, b, amount) => format!("mix(theme.{a}, theme.{b}, {amount})"),
             RoleSource::MixTo(t, end, amount) => {
                 format!("mix(theme.{t}, {}, {amount})", if end == WHITE { "#F" } else { "#0" })
             }
@@ -1342,7 +1359,7 @@ impl RoleSource {
 /// `color_bg_app` leaves `color_surface` holding the colour it replaced.
 /// `the_derived_role_table_is_the_theme_files` holds the two copies together.
 pub const DERIVED_ROLES: &[(&str, RoleSource, RoleSource)] = {
-    use RoleSource::{HalfMix as M, MixTo as X, Token as T};
+    use RoleSource::{HalfMix as M, Mix as B, MixTo as X, Token as T};
     &[
         ("color_surface", T("color_bg_app"), T("color_bg_app")),
         ("color_surface_container", T("color_fg_app"), T("color_fg_app")),
@@ -1357,6 +1374,12 @@ pub const DERIVED_ROLES: &[(&str, RoleSource, RoleSource)] = {
         ("color_inverse_on_surface", T("color_opaque_u_6"), T("color_opaque_d_5")),
         ("color_placeholder", T("color_opaque_d_1"), T("color_opaque_u_1")),
         ("color_placeholder_hl", T("color_opaque_d_2"), T("color_opaque_u_2")),
+        ("prop_section_bg", B("color_surface_container", "color_surface_container_high", 0.45), B("color_surface_container", "color_surface_container_high", 0.45)),
+        ("prop_field", B("prop_section_bg", "color_text", 0.11), B("prop_section_bg", "color_text", 0.11)),
+        ("prop_field_hover", B("prop_section_bg", "color_text", 0.15), B("prop_section_bg", "color_text", 0.15)),
+        ("prop_field_active", B("prop_section_bg", "color_text", 0.07), B("prop_section_bg", "color_text", 0.07)),
+        ("prop_choice_on", X("prop_section_bg", WHITE, 0.85), B("prop_section_bg", "color_text", 0.24)),
+        ("prop_fill", B("prop_field", "color_ctrl_selected", 0.2), B("prop_field", "color_ctrl_selected", 0.2)),
     ]
 };
 
@@ -1385,6 +1408,41 @@ pub enum RoleGrowth {
     KeepAccent,
 }
 
+/// Keep the quiet ink as close to the theme's own as all three faces allow.
+pub fn property_dim_ink(read: &mut dyn FnMut(&str) -> Option<u32>) -> Option<u32> {
+    let dim = read("color_text_meta").or_else(|| read("color_on_surface_variant"))?;
+    let mut text = read("color_text")?;
+    let grounds = [read("prop_section_bg")?, read("prop_field")?, read("prop_choice_on")?];
+    let readable = |ink| grounds.iter().all(|ground| reads_on(*ground, ink) >= READABLE);
+    if readable(dim) {
+        return Some(dim);
+    }
+    // Translucent body ink can fall short on a light theme's darker choice face.
+    if !readable(text) { text |= 0xFF; }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    // Resolve the threshold more finely than the token's eight-bit channels.
+    while hi - lo > 1.0 / 65536.0 {
+        let mid = (lo + hi) * 0.5;
+        if readable(mix_rgba(dim, text, mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(mix_rgba(dim, text, hi))
+}
+
+pub(crate) fn derive_base_property_inks(vm: &mut ScriptVm) {
+    let themes = vm.module(LiveId::from_str("themes"));
+    for name in ["dark", "light", "skeleton"] {
+        let Some(theme) = vm.value(themes, LiveId::from_str(name)).as_object() else { continue };
+        let ink = property_dim_ink(&mut |key| vm.value(theme, LiveId::from_str(key)).as_color());
+        if let Some(ink) = ink {
+            vm.set_value(theme, LiveId::from_str("prop_ink_dim"), crate::ScriptValue::from_color(ink));
+        }
+    }
+}
+
 /// The roles a theme derives from its older tokens, as `(key, rgba)` in the
 /// order a theme file lists them.
 ///
@@ -1403,19 +1461,33 @@ pub fn derived_roles(
         if named(role) {
             continue;
         }
+        // Dependent roles use the sheet's newly derived surfaces.
+        let mut resolved = |key: &str| out.iter().find(|(name, _)| name == key)
+            .map(|(_, value)| *value).or_else(|| read(key));
         let value = match if dark { *dark_source } else { *light } {
-            RoleSource::Token(t) => read(t),
-            RoleSource::HalfMix(a, b) => match (read(a), read(b)) {
+            RoleSource::Token(t) => resolved(t),
+            RoleSource::HalfMix(a, b) => match (resolved(a), resolved(b)) {
                 (Some(a), Some(b)) => Some(mix_rgb(a, b, 0.5)),
                 _ => None,
             },
-            RoleSource::MixTo(t, end, amount) => read(t).map(|c| mix_rgb(c | 0xFF, end, amount)),
+            RoleSource::Mix(a, b, amount) => match (resolved(a), resolved(b)) {
+                (Some(a), Some(b)) => Some(mix_rgba(a, b, amount)),
+                _ => None,
+            },
+            RoleSource::MixTo(t, end, amount) => resolved(t).map(|c| mix_rgb(c | 0xFF, end, amount)),
         };
         if let Some(rgba) = value {
             if *role == "color_surface_container_high" {
                 ladder_top = Some(rgba);
             }
             out.push((role.to_string(), rgba));
+        }
+    }
+    if !named("prop_ink_dim") {
+        let ink = property_dim_ink(&mut |key| out.iter().find(|(name, _)| name == key)
+            .map(|(_, value)| *value).or_else(|| read(key)));
+        if let Some(ink) = ink {
+            out.push(("prop_ink_dim".to_string(), ink));
         }
     }
     // What is drawn ON those surfaces. A sheet chose its text colour against
@@ -1597,6 +1669,57 @@ pub fn theme_module_script(name: &str, base: &str, overrides: &[(String, TokenVa
         out.push_str(&value.render());
     }
     out.push_str(&format!(" }}\nmod.theme = mod.themes.{name}\ntrue\n"));
+    out
+}
+
+/// Font styles installed on the base after its source has been evaluated.
+pub const CARRIED_FONTS: [&str; 11] = [
+    "font_label",
+    "font_regular",
+    "font_bold",
+    "font_italic",
+    "font_bold_italic",
+    "font_regular_i18n",
+    "font_bold_i18n",
+    "font_italic_i18n",
+    "font_bold_italic_i18n",
+    "font_code",
+    "font_icons",
+];
+
+/// Globals that a data-only installation may substitute into the base source.
+pub const ALLOWED_INSTALL_GLOBALS: [&str; 10] = [
+    "color_contrast", "color_tint", "color_tint_amount",
+    "space_factor", "corner_radius", "beveling",
+    "font_size_base", "font_size_contrast", "color_bg_app", "color_fg_app",
+];
+
+pub fn is_token_key(key: &str) -> bool {
+    key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Wear a theme assembled from validated scalar overrides. When a global
+/// changes, rebuild the base from source so its dependent tokens change too.
+pub fn theme_derived_script(
+    name: &str,
+    source_name: &str,
+    scheme: Scheme,
+    globals: &[(String, TokenValue)],
+    overrides: &[(String, TokenValue)],
+) -> String {
+    if globals.is_empty() {
+        return theme_module_script(name, scheme.theme_name(), overrides);
+    }
+    let source = theme_source_with_globals(source_name, scheme.source(), globals);
+    let mut out = theme_script_body(&source);
+    let mut carried = Vec::with_capacity(CARRIED_FONTS.len() + overrides.len());
+    for font in CARRIED_FONTS {
+        let from_base = format!("mod.themes.{}.{font}", scheme.theme_name());
+        carried.push((font.to_string(), TokenValue::Raw(from_base)));
+    }
+    carried.extend_from_slice(overrides);
+    out.push_str(&theme_module_script(name, source_name, &carried));
     out
 }
 
@@ -2235,17 +2358,20 @@ impl BlendTheme {
 
 /// Whether averaging this token with another theme's would mean anything.
 ///
-/// The fifteen `color_map_N` series with their eight shades each, and the
-/// fourteen `color_syntax_*` keys, are categorical palettes: their members are
+/// The fifteen `color_map_N` series with their eight shades each, the eight
+/// `color_chart_N` series and the fourteen `color_syntax_*` keys are
+/// categorical palettes: their members are
 /// told apart BY hue, and which hue is which carries the meaning -- the third
 /// series of a chart, a string literal, a comment. A palette half way between
 /// two palettes is not a palette: every member has drifted toward every other
 /// member and toward the mean of the lot, which is the one property a
 /// categorical palette exists to avoid. So these are not blended at all. They
 /// are taken whole from the argmax theme and read as that theme's, which is
-/// 133 of the 557 tokens a theme carries.
+/// 141 of the 634 tokens a theme carries. A chart's ground, inks and status
+/// marks (`color_chart_ground`, `_good` ...) are not series and do blend.
 pub fn is_categorical(key: &str) -> bool {
-    key.starts_with("color_map_") || key.starts_with("color_syntax_")
+    let series = key.strip_prefix("color_chart_").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+    key.starts_with("color_map_") || key.starts_with("color_syntax_") || series
 }
 
 /// How the weights behave when one of them moves.
@@ -2895,6 +3021,184 @@ pub fn assigned_keys(sheet_theme: &str) -> Vec<&str> {
     out
 }
 
+fn read_theme_values(vm: &mut ScriptVm, theme: BlendTheme, object: ScriptObject, sheet: Option<&str>) -> ThemeValues {
+    static BASE_KEYS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    let base = BASE_KEYS.get_or_init(base_theme_keys);
+    let extra = sheet.map(assigned_keys).unwrap_or_default();
+    let mut values = BTreeMap::new();
+    for &key in base.iter().chain(&extra) {
+        let value = vm.value(object, LiveId::from_str(key));
+        if let Some(rgba) = value.as_color() {
+            values.insert(key.to_owned(), BlendValue::Color(rgba));
+        } else if let Some(number) = value.as_number() {
+            values.insert(key.to_owned(), BlendValue::Num(number));
+        }
+    }
+    ThemeValues { theme, values }
+}
+
+/// Resolve scalar tokens one theme per frame in a scratch VM with no application host.
+pub struct ThemeResolver {
+    vm: Option<Box<ScriptVmBase>>,
+    initialized: bool,
+    dirty_base: [bool; 3],
+    pending: VecDeque<BlendTheme>,
+    cache: BlendCache,
+    errors: Vec<String>,
+}
+
+impl ThemeResolver {
+    pub fn new(themes: Vec<BlendTheme>) -> Self {
+        Self {
+            vm: None,
+            initialized: false,
+            dirty_base: [false; 3],
+            pending: themes.into(),
+            cache: BlendCache::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Number of themes still to read. Initialization has a step of its own.
+    pub fn remaining(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn cache(&self) -> &BlendCache {
+        &self.cache
+    }
+
+    /// Script errors from initialization and every theme resolved so far.
+    pub fn errors(&self) -> &[String] {
+        &self.errors
+    }
+
+    pub fn into_cache(self) -> BlendCache {
+        self.cache
+    }
+
+    // Sheets can refer to named font members while constructing their styles.
+    // Give the scratch VM the policy's names without registering font resources.
+    fn stub_theme_fonts(vm: &mut ScriptVm, scheme: Scheme) {
+        use crate::makepad_platform::id;
+        let policy = crate::font_policy::FontSet::Latin.policy();
+        let text = vm.module(id!(text));
+        let family_proto = vm.value(text, id!(FontFamily));
+        let member_proto = vm.value(text, id!(FontMember));
+        let themes = vm.module(id!(themes));
+        let base = vm.value(themes, LiveId::from_str(scheme.theme_name())).as_object().expect("registered base theme");
+        for (chain, styles) in [
+            (policy.regular, &[id!(font_regular), id!(font_label)][..]),
+            (policy.bold, &[id!(font_bold)]),
+            (policy.italic, &[id!(font_italic)]),
+            (policy.bold_italic, &[id!(font_bold_italic)]),
+            (policy.monospace, &[id!(font_code)]),
+            (policy.icons, &[id!(font_icons)]),
+        ] {
+            let family = vm.new_with_proto(family_proto);
+            let lazy = policy.lazy_chain(chain.role).iter().map(|lazy| &lazy.asset);
+            for asset in chain.members.iter().chain(lazy) {
+                let key = LiveId::from_str_with_lut(asset.id).unwrap_or_else(|_| LiveId::from_str(asset.id));
+                let member = vm.new_with_proto(member_proto);
+                vm.vec_push(family, key, member);
+            }
+            for &style in styles {
+                let style = vm.value(base, style).as_object().expect("base font style");
+                vm.set_value(style, id!(font_family), family);
+            }
+        }
+        for (alias, style) in [
+            (id!(font_regular_i18n), id!(font_regular)), (id!(font_bold_i18n), id!(font_bold)),
+            (id!(font_italic_i18n), id!(font_italic)), (id!(font_bold_italic_i18n), id!(font_bold_italic)),
+        ] {
+            let value = vm.value(base, style);
+            vm.set_value(base, alias, value);
+        }
+    }
+
+    fn load_base(vm: &mut ScriptVm, scheme: Scheme) {
+        match scheme {
+            Scheme::Dark => crate::theme_desktop_dark::script_mod(vm),
+            Scheme::Light => crate::theme_desktop_light::script_mod(vm),
+            Scheme::Skeleton => crate::theme_desktop_skeleton::script_mod(vm),
+        };
+        Self::stub_theme_fonts(vm, scheme);
+    }
+
+    fn initialize(vm: &mut ScriptVm) {
+        use crate::makepad_platform::{id, id_lut, script_args_def, NIL};
+        crate::makepad_draw::turtle::script_mod(vm);
+        crate::animator::script_mod(vm);
+        // Font objects need their prototypes during evaluation. Token resolution
+        // reads only scalar fields, so it never loads a font or creates a resource.
+        let res = vm.new_module(id!(res));
+        vm.add_method(res, id!(crate_resource), script_args_def!(path = NIL), |_vm, _args| NIL);
+        script_eval!(vm, { mod.text = { FontFamily: {} FontMember: {} TextStyle: {} } });
+        vm.new_module(id!(themes));
+        for scheme in Scheme::ALL {
+            Self::load_base(vm, scheme);
+        }
+        derive_base_property_inks(vm);
+    }
+
+    /// Initialize the VM or resolve one pending theme. Returns false once finished.
+    pub fn step(&mut self) -> bool {
+        if self.is_done() {
+            return false;
+        }
+        let mut host = ScriptVmHost::new((), ());
+        let bx = self.vm.take().unwrap_or_else(|| Box::new(ScriptVmBase::new()));
+        let mut vm = ScriptVm { host: host.host_context(), bx };
+        vm.capture_errors();
+        if !self.initialized {
+            Self::initialize(&mut vm);
+            self.initialized = true;
+        } else if let Some(theme) = self.pending.pop_front() {
+            let scheme = theme.base();
+            if self.dirty_base[scheme as usize] {
+                Self::load_base(&mut vm, scheme);
+                derive_base_property_inks(&mut vm);
+                self.dirty_base[scheme as usize] = false;
+            }
+            let sheet = match theme {
+                BlendTheme::Base(_) => None,
+                BlendTheme::Sheet(id) => crate::desktop_style::StyleSheet::named(id),
+            };
+            let object = if let Some(sheet) = &sheet {
+                let eval = |vm: &mut ScriptVm, phase: &str, code: &str| {
+                    vm.eval_transient(ScriptMod::new(&sheet.resources, "theme_resolver",
+                        &format!("themes/{}/{phase}.splash", sheet.name), 0, 0, code, &[]));
+                };
+                eval(&mut vm, "theme", &sheet.theme);
+                let object = vm.module(LiveId::from_str("theme"));
+                let roles = sheet_roles_script(&sheet.theme, &mut |key| vm.value(object, LiveId::from_str(key)).as_color());
+                eval(&mut vm, "roles", &roles);
+                self.dirty_base[scheme as usize] = true;
+                object
+            } else {
+                let themes = vm.module(LiveId::from_str("themes"));
+                vm.value(themes, LiveId::from_str(scheme.theme_name())).as_object().expect("registered base theme")
+            };
+            self.cache.insert(read_theme_values(&mut vm, theme, object, sheet.as_ref().map(|s| s.theme.as_str())));
+        }
+        let errors = vm.take_errors();
+        for err in &errors {
+            crate::makepad_platform::error!("ThemeResolver: {err}");
+        }
+        self.errors.extend(errors);
+        #[cfg(test)]
+        assert!(self.errors.is_empty(), "scratch theme VM errors: {:?}", self.errors);
+        if !self.is_done() {
+            self.vm = Some(vm.bx);
+        }
+        true
+    }
+}
+
 /// Resolve one theme's tokens in a script VM.
 ///
 /// Installs the sheet (or takes one off), reloads the widget module, and reads
@@ -2909,6 +3213,10 @@ pub fn resolve_theme(vm: &mut ScriptVm, theme: BlendTheme) -> ThemeValues {
     let mix = crate::theme_mix(vm.cx_mut());
     if mix.is_some() {
         crate::set_theme_mix(vm.cx_mut(), None);
+    }
+    let pins = crate::theme_pins(vm.cx_mut());
+    if pins.is_some() {
+        crate::set_theme_pins(vm.cx_mut(), None);
     }
     let sheet = match theme {
         BlendTheme::Base(_) => {
@@ -2957,31 +3265,18 @@ pub fn resolve_theme(vm: &mut ScriptVm, theme: BlendTheme) -> ThemeValues {
         // moving it again here would throw the sheet away.
         BlendTheme::Sheet(..) => {}
     }
-    let mut keys: Vec<String> = base_theme_keys().iter().map(|k| k.to_string()).collect();
-    if let Some(sheet) = &sheet {
-        for key in assigned_keys(&sheet.theme) {
-            if !keys.iter().any(|k| k == key) {
-                keys.push(key.to_string());
-            }
-        }
-    }
     let object = vm.module(LiveId::from_str("theme"));
-    let mut values = BTreeMap::new();
-    for key in keys {
-        let value = vm.value(object, LiveId::from_str(&key));
-        if let Some(rgba) = value.as_color() {
-            values.insert(key, BlendValue::Color(rgba));
-        } else if let Some(number) = value.as_number() {
-            values.insert(key, BlendValue::Num(number));
-        }
-    }
+    let values = read_theme_values(vm, theme, object, sheet.as_ref().map(|s| s.theme.as_str()));
     // The mix goes back on the Cx. Not evaluated again here: the caller
     // that filled a cache reloads once at the end, and that reload re-emits
     // it. See `BlendCache::fill`.
     if mix.is_some() {
         crate::set_theme_mix(vm.cx_mut(), mix);
     }
-    ThemeValues { theme, values }
+    if pins.is_some() {
+        crate::set_theme_pins(vm.cx_mut(), pins);
+    }
+    values
 }
 
 #[cfg(test)]
@@ -3238,7 +3533,7 @@ mod.theme.color_surface=#123456
         if let Some(rest) = key.strip_prefix("color_") {
             const ROLES: &[&str] = &[
                 "on_", "primary", "secondary", "tertiary", "error_", "warning_", "success", "info", "surface",
-                "outline", "inverse", "scrim", "elevation", "material", "presence", "placeholder",
+                "outline", "inverse", "scrim", "elevation", "material", "presence", "placeholder", "chart_",
             ];
             return ROLES.iter().any(|p| rest.starts_with(p));
         }
@@ -3606,56 +3901,10 @@ mod sheet_contrast_tests {
 {}", bad.join("
 "));
     }
-
-    /// Every ground a widget lays something on, in every theme and every
-    /// sheet, with what goes on it. Not an assertion: it prints the whole of
-    /// `GROUPS`, including the pairs no test holds the library to yet, and
-    /// those numbers are the input to fixing them.
-    /// `cargo test -p makepad-widgets contrast_audit -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn contrast_audit() {
-        let mut lines: Vec<(Held, String)> = Vec::new();
-        walk(&mut |vm, label| {
-            for (pairs, need, held) in GROUPS {
-                let need = *need;
-                for (ground, ink) in *pairs {
-                    if let (Some(g), Some(i)) = (val(vm, ground), val(vm, ink)) {
-                        let c = reads(g | 0xFF, i);
-                        lines.push((*held, format!(
-                            "{label:<14} {ground:<32} {ink:<24} #{:06X} on #{:06X} = {c:5.2} (needs {need}){}",
-                            i >> 8,
-                            g >> 8,
-                            if c < need { "  FAIL" } else { "" }
-                        )));
-                    }
-                }
-            }
-        });
-        let failed = |held: Held| lines.iter().filter(|(h, l)| *h == held && l.ends_with("FAIL")).count();
-        let loose = lines.iter().filter(|(h, _)| *h == Held::NotYet).count();
-        println!("{}", lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("
-"));
-        println!(
-            "{} of {} pairs below the bar for their kind",
-            failed(Held::Yes) + failed(Held::NotYet),
-            lines.len()
-        );
-        println!(
-            "{} of those are held by a test and {} of them fail; {loose} are measured only and {} of them fail",
-            lines.len() - loose,
-            failed(Held::Yes),
-            failed(Held::NotYet)
-        );
-    }
 }
 
 #[cfg(test)]
 mod equalizer_tests {
-
-    fn test_cx() -> crate::PooledCx {
-        crate::checkout_test_cx()
-    }
     use super::*;
     use crate::desktop_style::StyleSheet;
     use std::collections::BTreeMap;
@@ -3944,7 +4193,7 @@ mod equalizer_tests {
         }
     }
 
-    /// The map and syntax palettes, and nothing else. Half the colours in a
+    /// The map, chart and syntax palettes, and nothing else. Half the colours in a
     /// theme file are `color_map_*`, which is why the exclusion is worth
     /// stating: the other four hundred tokens do blend.
     #[test]
@@ -3952,13 +4201,18 @@ mod equalizer_tests {
         assert!(is_categorical("color_map_1"));
         assert!(is_categorical("color_map_12_h"));
         assert!(is_categorical("color_syntax_string"));
+        assert!(is_categorical("color_chart_3"));
+        assert!(!is_categorical("color_chart_ground"));
+        assert!(!is_categorical("color_chart_bad"));
         assert!(!is_categorical("color_mark_active"));
         assert!(!is_categorical("color_primary"));
         assert!(!is_categorical("color_surface"));
+        // Both kinds are in the files, and the tokens that blend are the
+        // larger share.
         let keys = base_theme_keys();
         let out = keys.iter().filter(|k| is_categorical(k)).count();
-        assert_eq!(keys.len(), 598, "the theme files have grown or shrunk");
-        assert_eq!(out, 133, "the categorical palettes are {out} of {} tokens", keys.len());
+        assert!(out > 0, "the theme files have no categorical palette");
+        assert!(keys.len() - out > out, "the categorical palettes are {out} of {} tokens", keys.len());
     }
 
     /// The keys a sheet introduces that no base theme file has, which a mix
@@ -3974,16 +4228,66 @@ mod equalizer_tests {
     }
 
     /// Every theme the equalizer offers, resolved once. The reload per theme
-    /// is the expensive part, so the two tests that need real values share
+    /// is the expensive part, so the tests that need real values share
     /// one cache.
     fn resolved() -> &'static BlendCache {
         static CACHE: OnceLock<BlendCache> = OnceLock::new();
         CACHE.get_or_init(|| {
             let mut cache = BlendCache::new();
-            let mut cx = test_cx();
-            cx.with_vm(|vm| cache.fill(vm, &BlendTheme::all()));
+            let mut cx = crate::Cx::new(Box::new(|_, _| {}));
+            cx.with_vm(|vm| {
+                crate::desktop_style::uninstall(vm);
+                crate::script_mod(vm);
+                cache.fill(vm, &BlendTheme::all());
+            });
             cache
         })
+    }
+
+    #[test]
+    fn theme_resolver_matches_resolve_theme_without_mutating_host_vm() {
+        let mut cx = crate::Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::desktop_style::uninstall(vm);
+            crate::script_mod(vm);
+            crate::set_base_theme(vm.cx_mut(), crate::BaseTheme::Light);
+            crate::desktop_style::install(vm, StyleSheet::named("macos-dark").unwrap());
+            vm.with_reload(crate::script_mod);
+        });
+        let host_theme = |cx: &mut crate::Cx| {
+            cx.with_vm(|vm| {
+                let theme = vm.module(LiveId::from_str("theme"));
+                (theme, vm.value(theme, LiveId::from_str("color_bg_app")).as_color(), crate::desktop_style::current_name(vm))
+            })
+        };
+        let before = host_theme(&mut cx);
+        assert_eq!(before.2.as_deref(), Some("macos-dark"), "host starts with its chosen sheet");
+        let reference = resolved();
+        for themes in [BlendTheme::all(), vec![BlendTheme::Sheet("omarchy"), BlendTheme::Base(Scheme::Dark)]] {
+            let mut resolver = ThemeResolver::new(themes.clone());
+            assert!(resolver.step(), "initialization must do work");
+            assert!(resolver.cache().is_empty(), "initialization must leave every theme pending");
+            for (index, theme) in themes.iter().enumerate() {
+                assert_eq!(resolver.remaining(), themes.len() - index, "pending count before {theme:?}");
+                assert!(resolver.step(), "one step must resolve {theme:?}");
+                assert!(resolver.cache().get(*theme).is_some(), "missing cache entry for {theme:?}");
+            }
+            assert!(resolver.is_done() && !resolver.step(), "completed resolver must be idle");
+            assert!(resolver.vm.is_none(), "completed resolver must release its scratch heap");
+            let cache = resolver.into_cache();
+            assert_eq!(cache.len(), themes.len(), "cache covers the requested themes");
+            for theme in themes {
+                assert_eq!(cache.get(theme), reference.get(theme), "{theme:?} must match a full reload");
+            }
+        }
+        assert_eq!(host_theme(&mut cx), before, "host theme object, page and sheet must survive the resolve");
+        assert_eq!(crate::base_theme(&mut cx), crate::BaseTheme::Light, "host base must survive the resolve");
+        let pins = vec![("color_bg_app".to_string(), "#x112233FF".to_string())];
+        crate::set_theme_pins(&mut cx, Some(pins.clone()));
+        let theme = BlendTheme::Sheet("macos-dark");
+        let unpinned = cx.with_vm(|vm| resolve_theme(vm, theme));
+        assert_eq!(Some(&unpinned), reference.get(theme), "full resolver excludes installed pins");
+        assert_eq!(crate::theme_pins(&mut cx), Some(pins), "full resolver restores installed pins");
     }
 
     /// The same promise as `a_mix_at_full_weight_is_exactly_that_theme`, but

@@ -26,6 +26,23 @@ script_mod! {
         space_2: 1.0 * theme.space_factor
         space_3: 1.5 * theme.space_factor
 
+        // Property panels: compact rows and a capped label/value/trail grid.
+        prop_row_height: 18.
+        prop_row_gap: 2.
+        prop_join_gap: 1.
+        prop_label_width: 120.
+        prop_label_gap: 6.
+        prop_trail_width: 16.
+        prop_section_height: 22.
+        prop_section_gap: 2.
+        prop_radius: 1.0
+        prop_radius_section: 2.0
+        prop_chevron: 8.
+        prop_icon_size: 16. // icons are drawn on a 16-unit grid: shown at 16, their strokes cover whole pixels
+        prop_arrow_zone: 14.
+        prop_pad: 4.
+        prop_font_size: 8.25 // 11 px: labels, values, choices and section titles alike.
+
         mspace_1: Inset{top: theme.space_1, right: theme.space_1, bottom: theme.space_1, left: theme.space_1}
         mspace_h_1: Inset{top: 0., right: theme.space_1, bottom: 0., left: theme.space_1}
         mspace_v_1: Inset{top: theme.space_1, right: 0., bottom: theme.space_1, left: 0.}
@@ -512,6 +529,24 @@ script_mod! {
         color_lamp_off: #x3A3E45FF
         color_lamp_plain: #x4F94D4FF
         lamp_halo: 0.0
+        // CHARTS
+        // A chart's or a dashboard's ground and ink, its categorical series in a
+        // fixed order (told apart by hue, never blended) and its status marks.
+        // A near-white ground in dark ink, the series stepped down for it.
+        color_chart_ground: #xF6F7F9FF
+        color_chart_ink: #x101317FF
+        color_chart_ink_dim: #x4E5560FF
+        color_chart_1: #x2A78D6FF
+        color_chart_2: #x0F9E7CFF
+        color_chart_3: #x6250D6FF
+        color_chart_4: #xE0A800FF
+        color_chart_5: #xD9481AFF
+        color_chart_6: #x0A9FBFFF
+        color_chart_7: #xD6336CFF
+        color_chart_8: #x5F9A1AFF
+        color_chart_good: #x1E9E44FF
+        color_chart_warn: #xD98C00FF
+        color_chart_bad: #xD63333FF
         // Surface and outline roles on the opaque ladder.
         color_surface: theme.color_bg_app
         color_surface_container: theme.color_fg_app
@@ -527,6 +562,15 @@ script_mod! {
         color_outline_variant: theme.color_d_1
         color_inverse_surface: theme.color_opaque_d_5
         color_inverse_on_surface: theme.color_opaque_u_6
+        // Fields rise toward ink; choice faces sit below the section.
+        prop_section_bg: mix(theme.color_surface_container, theme.color_surface_container_high, 0.45)
+        prop_field: mix(theme.prop_section_bg, theme.color_text, 0.11)
+        prop_field_hover: mix(theme.prop_section_bg, theme.color_text, 0.15)
+        prop_field_active: mix(theme.prop_section_bg, theme.color_text, 0.07)
+        prop_choice_on: mix(theme.prop_section_bg, #F, 0.85)
+        prop_fill: mix(theme.prop_field, theme.color_ctrl_selected, 0.2)
+        prop_ink_dim: theme.color_text_meta // Contrast-fitted at theme load.
+
         // Elevation shadow colours, one per step.
         color_elevation_1: #x00000026
         color_elevation_2: #x00000033

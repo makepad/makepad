@@ -388,7 +388,7 @@ fn assert_mutation_events_refused(document: CodeDocument, explicit_read_only: bo
     cx.handle_actions();
     assert!(cx.has_key_focus(editor.scroll_bars.area()));
     session.set_selection(pos(0, 0), Affinity::After, SelectionMode::All, NewGroup::No);
-    let copy = TextClipboardEvent { response: Default::default() };
+    let copy = TextClipboardEvent::default();
     editor.handle_event(&mut cx, &Event::TextCopy(copy.clone()), &mut Scope::empty(), &mut session);
     assert_eq!(copy.response.borrow().as_deref(), Some("unchanged"));
     editor.blink_timer = cx.start_timeout(0.5);
@@ -429,10 +429,9 @@ fn assert_mutation_events_refused(document: CodeDocument, explicit_read_only: bo
         replaced_text: None,
         fallback_to_insert: true,
     }));
-    events.push(Event::TextCut(TextClipboardEvent {
-        response: Default::default(),
-    }));
+    events.push(Event::TextCut(TextClipboardEvent::default()));
     events.push(Event::Drop(DropEvent {
+        window_id: WindowId(0, 0),
         modifiers: KeyModifiers::default(),
         handled: Arc::new(Mutex::new(false)),
         abs: dvec2(0.0, 0.0),
@@ -468,6 +467,26 @@ fn steady_caret_never_rearms_blink_and_read_only_cancels_pending_timeout() {
     editor.set_read_only(&mut cx, true);
     editor.reset_cursor_blinker(&mut cx);
     assert_eq!(editor.blink_timer.0, 0);
+}
+
+#[test]
+fn key_focus_without_pointer_input_starts_the_blink_and_focus_loss_stops_it() {
+    for read_only in [false, true] {
+        let (mut cx, mut editor) = editor();
+        let mut session = CodeSession::new(doc("text"));
+        record_editor(&mut cx, &mut editor, &mut session);
+        editor.set_read_only(&mut cx, read_only);
+        let area = editor.scroll_bars.area();
+        let focus = |prev, focus| Event::KeyFocus(KeyFocusEvent { prev, focus });
+        editor.handle_event(&mut cx, &focus(Area::Empty, area), &mut Scope::empty(), &mut session);
+        if read_only {
+            assert_eq!(editor.blink_timer.0, 0, "a read-only editor must not blink after key focus");
+        } else {
+            assert_ne!(editor.blink_timer.0, 0, "key focus must start the blink timer without a click");
+            editor.handle_event(&mut cx, &focus(area, Area::Empty), &mut Scope::empty(), &mut session);
+            assert_eq!(editor.blink_timer.0, 0, "losing key focus must stop the blink timer");
+        }
+    }
 }
 
 #[test]
@@ -987,7 +1006,12 @@ fn a_touch_drag_scrolls_instead_of_selecting() {
         (TouchState::Move, end, 0.05),
         (TouchState::Stop, end, 0.1),
     ] {
-        editor.handle_event(&mut cx, &touch(state, abs, time), &mut Scope::empty(), &mut session);
+        let event = touch(state, abs, time);
+        editor.handle_event(&mut cx, &event, &mut Scope::empty(), &mut session);
+        // The platform's bookkeeping after a dispatch: a lifted finger lets go of its drag.
+        if let Event::TouchUpdate(e) = &event {
+            cx.fingers.process_touch_update_end(&e.touches);
+        }
         assert_eq!(session.selections()[0], before);
         assert!(matches!(editor.keep_cursor_in_view, KeepCursorInView::Off));
     }
@@ -1240,4 +1264,189 @@ fn a_wrapped_fit_editor_draws_every_line_on_its_first_frame() {
     assert!(session.layout().height() > line_count as f64, "the lines wrapped");
     assert_eq!(editor.line_end, line_count);
     assert!((editor.area().rect(&cx).size.y - session.layout().height() * editor.cell_size.y).abs() < 0.5);
+}
+
+/// The syntax colours are the theme's, so code reads on either ground: colours made for a
+/// dark editor would all but vanish on a light theme's white.
+#[test]
+fn syntax_colours_are_the_themes_and_read_on_its_ground() {
+    use makepad_widgets_core::{set_base_theme, theme_tokens::contrast, BaseTheme};
+    let rgba = |c: Vec4f| [c.x, c.y, c.z, c.w].iter().fold(0u32, |v, c| v << 8 | (c * 255.0).round() as u32);
+    for base in [BaseTheme::Dark, BaseTheme::Light] {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            set_base_theme(vm.cx_mut(), base);
+            makepad_widgets_core::script_mod(vm);
+            crate::script_mod(vm);
+            vm.capture_errors();
+            let value = script_eval!(vm, { use mod.widgets.* CodeEditor{} });
+            let editor = CodeEditor::script_from_value(vm, value);
+            assert!(vm.take_errors().is_empty());
+            let theme = vm.module(id!(theme));
+            let token = |key: LiveId| vm.value(theme, key).as_color().unwrap();
+            let ground = token(id!(color_syntax_bg));
+            let c = &editor.token_colors;
+            for (what, colour, key) in [
+                ("identifier", c.identifier, id!(color_syntax_ident)),
+                ("function", c.function, id!(color_syntax_fn)),
+                ("type", c.typename, id!(color_syntax_type)),
+                ("keyword", c.other_keyword, id!(color_syntax_keyword)),
+                ("branch keyword", c.branch_keyword, id!(color_syntax_keyword_branch)),
+                ("loop keyword", c.loop_keyword, id!(color_syntax_keyword_loop)),
+                ("number", c.number, id!(color_syntax_literal)),
+                ("string", c.string, id!(color_syntax_string)),
+                ("constant", c.constant, id!(color_syntax_constant)),
+                ("comment", c.comment, id!(color_syntax_comment)),
+                ("macro", c.macro_identifier, id!(color_syntax_macro)),
+                ("attribute", c.attribute, id!(color_syntax_attribute)),
+                ("punctuation", c.punctuator, id!(color_syntax_punctuation)),
+            ] {
+                assert_eq!(rgba(colour) | 0xff, token(key) | 0xff, "{base:?}: {what} is the theme's");
+                let ratio = contrast(rgba(colour), ground);
+                assert!(ratio >= 4.5, "{base:?}: {what} {:08x} on {ground:08x} is {ratio:.1}:1", rgba(colour));
+            }
+        });
+    }
+}
+
+/// The accessibility line boxes and char positions of the visible lines, from
+/// a grid lookup per char: what `semantics` gave before it walked each line once.
+fn per_char_semantics(editor: &CodeEditor, session: &CodeSession) -> (Vec<a11y_tree::LineBox>, Vec<f32>) {
+    let layout = session.layout();
+    let lines = layout.as_text().as_lines();
+    let (mut boxes, mut glyph_x) = (Vec::<a11y_tree::LineBox>::new(), Vec::new());
+    let mut line_offset = 0;
+    for (index, content) in lines.iter().enumerate() {
+        if editor.visible_lines().contains(&index) && layout.view_line_range().contains(&index) {
+            let line = layout.line(index);
+            let bytes = layout.line_byte_range(index);
+            let mut last_row = None;
+            for byte in (bytes.start..=bytes.end).filter(|byte| content.is_char_boundary(*byte)) {
+                let (row, column) = line.logical_to_grid_position(byte, Affinity::After);
+                let rect = editor.grid_rect(line, row, column, 1).translate(editor.unscrolled_rect.pos);
+                if last_row != Some(row) {
+                    if last_row.is_some() {
+                        glyph_x.push(rect.pos.x as f32);
+                    }
+                    boxes.push(a11y_tree::LineBox {
+                        start: (line_offset + byte) as u32,
+                        rect: makepad_platform::a11y::semantic_rect(rect),
+                        baseline: (rect.pos.y + rect.size.y) as f32,
+                    });
+                    last_row = Some(row);
+                }
+                let last = boxes.last_mut().unwrap();
+                last.rect.w = (rect.pos.x + rect.size.x) as f32 - last.rect.x;
+                glyph_x.push(rect.pos.x as f32);
+            }
+            if index + 1 < lines.len() {
+                glyph_x.push(*glyph_x.last().unwrap());
+            }
+        }
+        line_offset += content.len() + 1;
+    }
+    (boxes, glyph_x)
+}
+
+/// The accessibility geometry is the per-char lookups' with tabs, multi-byte
+/// and wide chars, a combining mark, inline inlays, wraps, and a view range
+/// that starts and ends inside lines.
+#[test]
+fn semantics_geometry_matches_per_char_grid_lookups() {
+    use crate::inlays::InlineInlay;
+    use crate::widgets::InlineWidget;
+    let (cx, mut editor) = measured_editor();
+    let text = "a\tb界c d\n\te\u{301}x 😀 y\tq\n日本\tz w\tv\n\nlast";
+    let document = doc(text);
+    document.set_inline_inlays(vec![
+        (1, 2, InlineInlay::Widget(InlineWidget { column_count: 2 })),
+        (2, 6, InlineInlay::Text("ab".into())),
+    ]);
+    let mut session = CodeSession::new(document.clone());
+    session.relayout_inline();
+    session.set_wrap_column(Some(6));
+    let line_count = text.split('\n').count();
+    editor.line_start = 0;
+    editor.line_end = line_count;
+    {
+        let layout = session.layout();
+        assert!((0..line_count).any(|index| layout.line(index).row_count() > 1), "the text wraps");
+        for (index, content) in text.split('\n').enumerate() {
+            let line = layout.line(index);
+            let per_char: Vec<_> = (0..=content.len())
+                .filter(|byte| content.is_char_boundary(*byte))
+                .map(|byte| {
+                    let (row, column) = line.logical_to_grid_position(byte, Affinity::After);
+                    (byte, row, column)
+                })
+                .collect();
+            assert_eq!(line.grid_positions().collect::<Vec<_>>(), per_char, "line {index}");
+        }
+    }
+    let check = |session: &CodeSession, what: &str| {
+        let mut node = a11y_tree::Node::default();
+        editor.semantics(&cx, session, &mut node);
+        let text = node.text.unwrap();
+        let (boxes, glyph_x) = per_char_semantics(&editor, session);
+        assert!(!boxes.is_empty(), "{what}: lines are visible");
+        assert_eq!(&text.lines[..boxes.len()], &boxes[..], "{what}: line boxes");
+        assert_eq!(text.glyph_x, glyph_x, "{what}: char positions");
+    };
+    check(&session, "whole text");
+    session.set_view_range(Some(AnchorRange {
+        start: document.create_anchor(pos(1, 2), Drift::Before),
+        end: document.create_anchor(pos(2, 9), Drift::After),
+    }));
+    check(&session, "view range");
+}
+
+/// One visible line of about 100k chars costs work linear in its length: a
+/// grid lookup per char walked the line from its start each time, seconds a
+/// frame while an accessibility client listened.
+#[test]
+fn semantics_of_a_long_line_is_linear_in_its_length() {
+    use crate::str::GRAPHEME_STEPS;
+    let (cx, mut editor) = measured_editor();
+    let line: String = (0..7400).map(|i| format!("[{i}.5,{i}],")).collect();
+    let char_count = line.chars().count();
+    assert!(char_count > 100_000);
+    let session = CodeSession::new(doc(&line));
+    editor.line_start = 0;
+    editor.line_end = 1;
+    let mut node = a11y_tree::Node::default();
+    let before = GRAPHEME_STEPS.with(|steps| steps.get());
+    editor.semantics(&cx, &session, &mut node);
+    let steps = GRAPHEME_STEPS.with(|steps| steps.get()) - before;
+    assert_eq!(node.text.unwrap().glyph_x.len(), char_count + 1, "every char and the line end have a position");
+    assert!(steps <= 2 * char_count, "{steps} grapheme steps for a {char_count}-char line");
+}
+
+/// An outside change put into the text keeps the cursor with the text around it: a line added
+/// above moves it down, a change after it leaves it, a change on its line before it shifts it.
+#[test]
+fn a_replaced_text_keeps_the_cursor_with_the_text_around_it() {
+    let document = doc("let a = 1\nlet b = 2");
+    let mut session = CodeSession::new(document.clone());
+    session.set_selection(pos(1, 5), Affinity::After, SelectionMode::Simple, NewGroup::Yes);
+    let cursor = |session: &CodeSession| session.selections()[0].cursor.position;
+    for (text, at, what) in [
+        ("// note\nlet a = 1\nlet b = 2", pos(2, 5), "a line added above moves the cursor down a line"),
+        ("// note\nlet a = 1\nlet b = 3", pos(2, 5), "a change after the cursor leaves it"),
+        ("// note\nlet a = 1\nlet  b = 3", pos(2, 6), "a change before it on its line shifts it"),
+        ("// note\nlet a = 1\nlet  b = 3", pos(2, 6), "the same text changes nothing"),
+    ] {
+        document.replace_changed(text);
+        session.handle_changes();
+        assert_eq!((document.as_text().to_string(), cursor(&session)), (text.to_string(), at), "{what}");
+    }
+    // é to è shares its first byte, è to ¨ its last: the replaced part widens to whole characters.
+    for (mark, what) in [("\u{e9}", "a new character"), ("\u{e8}", "a shared first byte"), ("\u{a8}", "a shared last byte")] {
+        let text = format!("// note {mark}\nlet a = 1\nlet  b = 3");
+        document.replace_changed(&text);
+        session.handle_changes();
+        assert_eq!((document.as_text().to_string(), cursor(&session)), (text, pos(2, 6)), "{what}");
+    }
+    assert!(session.undo(), "the replacement is one undo step");
+    session.handle_changes();
+    assert_eq!(document.as_text().to_string(), "// note \u{e8}\nlet a = 1\nlet  b = 3", "undo restores the text before it");
 }

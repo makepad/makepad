@@ -2,12 +2,13 @@
 //! encoder, `makepad_xr_stream`), so an app only renders its XR pass as on any headset.
 //!
 //! An app marks its pass `DrawPass::set_as_xr_pass`; with an offscreen XR display
-//! (`Cx::xr_offscreen`) the pass renders both eyes side by side into its own colour and depth
-//! textures. Right after the app ends that pass ([`Cx2d::end_pass`]) the installed sink gets
+//! (`Cx::xr_offscreen`) the pass renders its views side by side (two eyes on a headset, one on a
+//! handheld) into its own colour and depth textures. At [`Cx2d::end_pass`] the installed sink gets
 //! them ([`XrFrameSink::presented`]) in the same draw, and packs them for its encoder. A frame
 //! the app draws without content says so with [`xr_frame_empty`] (the sink asks for the next
 //! pose instead of streaming a picture of nothing). The sink also hears every `Signal`
-//! ([`XrFrameSink::signal`]): its own wakes (a picture submitted, room again).
+//! ([`XrFrameSink::signal`]): its own wakes (a picture submitted, room again), raised with
+//! `SignalToUI::set_for_hooks` so the app's widgets don't hear them.
 //!
 //! One sink per process ([`set_xr_frame_sink`]); none installed costs one global lookup per XR
 //! pass end.
@@ -17,9 +18,12 @@ use crate::makepad_platform::*;
 
 /// The XR pass's attachments of the frame just drawn.
 pub struct XrPresented<'a> {
-    /// Both eyes side by side (premultiplied colour; the room shows where alpha is 0).
+    /// The display's views side by side (two eyes on a headset, one on a handheld), in
+    /// premultiplied colour. The room shows where alpha is 0.
     pub color: &'a Texture,
     pub depth: &'a Texture,
+    /// The colour holds linear light (`DrawPass::set_linear_light`): whoever shows it encodes it.
+    pub linear_light: bool,
 }
 
 pub trait XrFrameSink: 'static {
@@ -27,7 +31,8 @@ pub trait XrFrameSink: 'static {
     fn presented(&mut self, cx: &mut Cx2d, frame: &XrPresented);
     /// The app drew this XR frame without content (`why`, counted).
     fn empty(&mut self, cx: &mut Cx, why: &'static str);
-    /// An `Event::Signal` (before the app's handler).
+    /// A signal: an `Event::Signal` (before the app's handler), or the sink's own hook signal
+    /// (`SignalToUI::set_for_hooks`) with none.
     fn signal(&mut self, cx: &mut Cx);
 }
 
@@ -83,8 +88,9 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             return;
         }
         let (Some(color), Some(depth)) = (self.passes[id].color_textures.first().map(|c| c.texture.clone()), self.passes[id].depth_texture.clone()) else { return };
+        let linear_light = self.passes[id].holds_linear_light();
         let Some(mut sink) = self.cx.cx.global::<XrSinkSlot>().sink.take() else { return };
-        sink.presented(self, &XrPresented { color: &color, depth: &depth });
+        sink.presented(self, &XrPresented { color: &color, depth: &depth, linear_light });
         let slot = self.cx.cx.global::<XrSinkSlot>();
         if slot.sink.is_none() {
             slot.sink = Some(sink);

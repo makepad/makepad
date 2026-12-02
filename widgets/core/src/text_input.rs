@@ -3,12 +3,13 @@ use {
         animator::{Animate, Animator, AnimatorImpl},
         makepad_derive_widget::*,
         makepad_draw::{
-            event::finger::TouchState,
+            event::finger::{DigitId, ScrollDirection, TouchState},
             event::keyboard::CharOffset,
             ime::{
                 AutoCapitalize, AutoCorrect, InputMode, ReturnKeyType, SoftKeyboardConfig,
                 TextInputConfig, TextInputContentType,
             },
+            shader::draw_text::TextOverflow,
             text::{
                 geom::Point,
                 layouter::{LaidoutText, SelectionRect},
@@ -70,6 +71,10 @@ script_mod! {
                     color = self.color_note
                     dotted = 1.0
                 }
+                // Washed by the widget's match layer, never drawn here.
+                TextMarkKind.Match => {
+                    color = self.color_note
+                }
             }
             let p = self.pos * self.rect_size
             // The quad hangs from the baseline, so the centre line sits a gap
@@ -92,6 +97,21 @@ script_mod! {
                 }
             }
             return stroked
+        }
+    }
+
+    /** Found text (a Match mark): the theme's search-hit colour washed over
+     * the rows the mark covers, full height. Its draw calls form their own
+     * layer, which the widget opens where the wash belongs. */
+    mod.widgets.DrawTextMatch = set_type_default() do #(DrawTextMatch::script_shader(vm)) {
+        ..mod.draw.DrawQuad
+        draw_call_group: @found
+        color: theme.color_search_hit
+        /** how strongly found text is washed 0..1 step 0.01 */
+        wash: 0.32
+        pixel: fn() {
+            let a = self.color.a * self.wash
+            return vec4(self.color.rgb * a, a)
         }
     }
 
@@ -241,16 +261,18 @@ script_mod! {
                     color_stroke_disabled = mix(self.border_color_disabled, self.border_color_2_disabled, dir)
                 }
 
+                // Focus is mixed after hover: a focused field keeps its focus look while the
+                // pointer comes and goes, as the ink's get_color already does.
                 let fill = color_fill
                     .mix(color_fill_empty, self.empty)
-                    .mix(color_fill_focus, self.focus)
                     .mix(color_fill_hover.mix(color_fill_down, self.down), self.hover)
+                    .mix(color_fill_focus, self.focus)
                     .mix(color_fill_disabled, self.disabled)
 
                 let stroke = color_stroke
                     .mix(color_stroke_empty, self.empty)
-                    .mix(color_stroke_focus, self.focus)
                     .mix(color_stroke_hover.mix(color_stroke_down, self.down), self.hover)
+                    .mix(color_stroke_focus, self.focus)
                     .mix(color_stroke_disabled, self.disabled)
 
                 sdf.fill_keep(fill)
@@ -368,10 +390,11 @@ script_mod! {
                     color_fill_disabled = mix(self.color_disabled, self.color_2_disabled, dir)
                 }
 
+                // Focus after hover, as the field's own fill: the focused field's band holds.
                 let fill = color_fill
                     .mix(color_fill_empty, self.empty)
-                    .mix(color_fill_focus, self.focus)
                     .mix(color_fill_hover.mix(color_fill_down, self.down), self.hover)
+                    .mix(color_fill_focus, self.focus)
                     .mix(color_fill_disabled, self.disabled)
 
                 sdf.fill(fill)
@@ -618,6 +641,9 @@ pub enum TextMarkKind {
     Warning = 2,
     /// Noteworthy: a defined term, a tracked change, a hint.
     Note = 3,
+    /// Found: a find's match. Washed, the row's full height, where the
+    /// other kinds draw a line under the words.
+    Match = 4,
 }
 
 /// A stretch of text marked as wrong, doubtful or noteworthy.
@@ -662,6 +688,11 @@ impl TextMark {
     /// A mark saying this text is worth noticing.
     pub fn note(start: usize, end: usize) -> Self {
         Self::new(start, end, TextMarkKind::Note)
+    }
+
+    /// A mark saying a find found this text.
+    pub fn found(start: usize, end: usize) -> Self {
+        Self::new(start, end, TextMarkKind::Match)
     }
 
     /// Whether the mark covers no text at all. An empty mark draws nothing.
@@ -831,6 +862,25 @@ impl DrawTextMark {
     }
 }
 
+/// The wash over found text: a [`TextMarkKind::Match`] mark is a find's
+/// hit, not a judgement on the words, so it washes them instead of drawing a
+/// line under them. A widget opens its layer (`new_draw_call`) where the wash
+/// belongs when it has a match to draw: a text field before its glyphs, so
+/// the wash stays behind them; a text flow after its blocks, whose own
+/// backgrounds would cover it.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawTextMatch {
+    #[deref]
+    draw_super: DrawQuad,
+    /// The colour of found text.
+    #[live]
+    pub color: Vec4f,
+    /// How strongly found text is washed, 0..1.
+    #[live]
+    pub wash: f32,
+}
+
 /// Caret phases (half a blink each) a focused field shows after its last input.
 const CARET_BLINKS: u32 = 20;
 
@@ -843,19 +893,30 @@ pub struct TextInput {
     #[apply_default]
     animator: Animator,
 
+    /// Public so a host can recolour the field from its own draw: an apply
+    /// redraws the input, and in a draw that asks for the next frame.
     #[redraw]
     #[live]
-    draw_bg: DrawColor,
+    pub draw_bg: DrawColor,
+    /// Public for the same reason as `draw_bg`.
     #[live]
-    draw_text: DrawText,
+    pub draw_text: DrawText,
     #[live]
     draw_selection: DrawQuad,
+    /// How far the selection band reaches past its first and last glyph, in
+    /// layout points, so its rounded ends never clip a letter's edge.
+    #[live(2.0)]
+    selection_pad: f64,
+    /// Public so a host can give the caret the ink of the text it edits.
     #[live]
-    draw_cursor: DrawQuad,
+    pub draw_cursor: DrawQuad,
     #[live]
     draw_composition_underline: DrawQuad,
     #[live]
     draw_mark: DrawTextMark,
+    /// The wash under found text (a [`TextMarkKind::Match`] mark).
+    #[live]
+    draw_match: DrawTextMatch,
 
     /// The marked spans this field is showing. Dropped on every edit; the host
     /// re-validates and marks again.
@@ -875,6 +936,11 @@ pub struct TextInput {
 
     #[live]
     is_password: bool,
+    /// What assistive technology calls the field when that changes at run time, as a
+    /// button's `a11y_name` does. Use it instead of a declared `a11y: {label}`, which is
+    /// applied after it and would win. Empty: the declared label, if any, names the field.
+    #[live]
+    a11y_name: crate::makepad_draw::ArcStringMut,
     #[imperative]
     #[live]
     #[apply_state]
@@ -929,6 +995,10 @@ pub struct TextInput {
     scroll_x: f64,
     #[live]
     empty_text: String,
+    /// Lets the empty text wrap onto more lines, as the text does (a single-line field keeps it on
+    /// one line). Otherwise it stays on one line, ending in "…" if it doesn't fit. On by default.
+    #[live(true)]
+    wrap_empty_text: bool,
     #[live]
     text: String,
     #[live(0.5)]
@@ -985,6 +1055,13 @@ pub struct TextInput {
     /// Touch that started outside this input while focused and may blur on release.
     #[rust]
     pending_outside_focus_loss_touch: Option<u64>,
+    /// Our own touch that a scroller took over while we're focused, which blurs us on release wherever it ends,
+    /// unless that scroller keeps the keyboard up.
+    #[rust]
+    pending_scroll_focus_loss_touch: Option<DigitId>,
+    /// A touch on this input that hasn't focused it, and what it has turned out to be so far.
+    #[rust]
+    touch_press: Option<(DigitId, TouchPress)>,
     /// IME composition tracking - byte index where composition starts
     #[rust]
     composition_start: usize,
@@ -1030,13 +1107,10 @@ impl TextInput {
                 return;
             };
             cx.with_script_vm_id(vm_id, |vm| {
-                let str_val = vm.new_string(&text);
-                vm.with_instruction_limit(
-                    crate::widget_async::WIDGET_SCRIPT_INSTRUCTION_LIMIT,
-                    |vm| {
-                        vm.call(ScriptValue::from(handler), &[ScriptValue::from(str_val)]);
-                    },
-                );
+                vm.with_callback_fuel(|vm| {
+                    let value = vm.new_string(&text);
+                    vm.call(handler.into(), &[value])
+                });
             });
         }
     }
@@ -1051,13 +1125,10 @@ impl TextInput {
                 return;
             };
             cx.with_script_vm_id(vm_id, |vm| {
-                let str_val = vm.new_string(&text);
-                vm.with_instruction_limit(
-                    crate::widget_async::WIDGET_SCRIPT_INSTRUCTION_LIMIT,
-                    |vm| {
-                        vm.call(ScriptValue::from(handler), &[ScriptValue::from(str_val)]);
-                    },
-                );
+                vm.with_callback_fuel(|vm| {
+                    let value = vm.new_string(&text);
+                    vm.call(handler.into(), &[value])
+                });
             });
         }
     }
@@ -1167,6 +1238,12 @@ impl TextInput {
         self.draw_bg.redraw(cx);
     }
 
+    /// Like [`Self::take_key_focus`], for focus the user gave, e.g., with a press on the box around this field.
+    pub fn take_key_focus_from_user(&mut self, cx: &mut Cx) {
+        self.take_key_focus(cx);
+        cx.set_key_focus_from_user(self.draw_bg.area());
+    }
+
     /// Overrides the height this field asks its parent for.
     ///
     /// For a composer that folds to one line when it loses focus. Pinning the
@@ -1226,6 +1303,7 @@ impl TextInput {
         if is_read_only && !area.is_empty() && cx.has_key_focus(area) {
             cx.hide_text_ime();
         }
+        cx.set_key_focus_takes_text(area, !is_read_only);
         self.laidout_text = None;
         self.draw_bg.redraw(cx);
     }
@@ -1264,6 +1342,15 @@ impl TextInput {
     }
 
     pub fn set_selection(&mut self, cx: &mut Cx, selection: Selection) {
+        self.place_selection(selection);
+        self.draw_bg.redraw(cx);
+    }
+
+    /// All of setting a selection but the redraw. True when a draw would show
+    /// something else: the selection moved or a composition ended.
+    fn place_selection(&mut self, selection: Selection) -> bool {
+        let before = self.selection;
+        let composing = self.composition_start != 0 || self.composition_end != 0;
         self.selection = Selection {
             anchor: Cursor {
                 index: floor_grapheme_boundary(&self.text, selection.anchor.index),
@@ -1277,7 +1364,7 @@ impl TextInput {
         self.needs_scroll_to_cursor = true;
         self.clear_composition();
         self.history.force_new_edit_group();
-        self.draw_bg.redraw(cx);
+        composing || before.anchor != self.selection.anchor || before.cursor != self.selection.cursor
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -1393,16 +1480,17 @@ impl TextInput {
         }
     }
 
-    fn layout_text(&mut self, cx: &mut Cx2d) {
+    /// The width the text lays out in and whether it wraps. A single-line field's text keeps
+    /// its natural width, so it can overflow and scroll horizontally; a multiline field's
+    /// wraps at the field's inner width.
+    fn text_layout_bounds(&self, cx: &mut Cx2d) -> (Option<f32>, bool) {
         let turtle_rect = cx.turtle().inner_rect();
-        // For single-line mode, don't constrain the max width so the text lays out
-        // at its natural width. This allows us to detect overflow and scroll horizontally.
-        // For multiline mode, constrain to the available width for proper wrapping.
-        let max_width_in_lpxs = if self.is_multiline && !turtle_rect.size.x.is_nan() {
-            Some(turtle_rect.size.x as f32)
-        } else {
-            None
-        };
+        let max_width_in_lpxs = (self.is_multiline && !turtle_rect.size.x.is_nan()).then(|| turtle_rect.size.x as f32);
+        (max_width_in_lpxs, self.is_multiline && cx.turtle().layout().flow == Flow::right_wrap())
+    }
+
+    fn layout_text(&mut self, cx: &mut Cx2d) {
+        let (max_width_in_lpxs, wrap) = self.text_layout_bounds(cx);
         if self.laidout_text.is_some()
             && self.laidout_width == max_width_in_lpxs
             && self.laidout_max_lines == self.draw_text.max_lines
@@ -1421,7 +1509,6 @@ impl TextInput {
             &self.text
         };
 
-        let wrap = self.is_multiline && cx.turtle().layout().flow == Flow::right_wrap();
         self.laidout_width = max_width_in_lpxs;
         self.laidout_max_lines = self.draw_text.max_lines;
         self.laidout_font_size = self.draw_text.text_style.font_size;
@@ -1438,9 +1525,20 @@ impl TextInput {
 
     fn draw_text(&mut self, cx: &mut Cx2d) -> Rect {
         let inner_walk = self.inner_walk();
-        let text_rect = if self.text.is_empty() {
-            self.draw_text
-                .draw_walk(cx, inner_walk, self.label_align, &self.empty_text)
+        let text_rect = if self.text.is_empty() && self.wrap_empty_text {
+            // The placeholder lays out as the text does. Wrapped in a single-line field, its
+            // second line would make the field two lines tall while the centring takes one,
+            // and push the first line out of the box.
+            let (max_width_in_lpxs, wrap) = self.text_layout_bounds(cx);
+            let placeholder = self.draw_text.layout(cx, 0.0, 0.0, max_width_in_lpxs, wrap, self.label_align, &self.empty_text);
+            self.draw_text.draw_walk_laidout(cx, inner_walk, &placeholder)
+        } else if self.text.is_empty() {
+            // Only the empty text gets the ellipsis, so we put the typed text's `text_overflow` back after.
+            let text_overflow = std::mem::replace(&mut self.draw_text.text_overflow, TextOverflow::Ellipsis);
+            let text_rect = self.draw_text
+                .draw_walk_with_wrap(cx, inner_walk, self.label_align, false, &self.empty_text);
+            self.draw_text.text_overflow = text_overflow;
+            text_rect
         } else {
             let laidout_text = self.laidout_text.as_ref().unwrap();
             self.draw_text
@@ -1490,8 +1588,9 @@ impl TextInput {
             (2.0 * self.draw_text.font_scale) as f64,
             ((row.ascender_in_lpxs - row.descender_in_lpxs) * self.draw_text.font_scale) as f64,
         );
-        self.draw_cursor
-            .draw_abs(cx, cursor_rect.translate(text_rect.pos));
+        if cx.has_key_focus(self.draw_bg.area()) {
+            self.draw_cursor.draw_abs(cx, cursor_rect.translate(text_rect.pos));
+        }
         cursor_rect
     }
 
@@ -1563,12 +1662,13 @@ impl TextInput {
         for SelectionRect { rect_in_lpxs, .. } in
             laidout_text.selection_rects(self.selection_to_password_selection(self.selection))
         {
+            let pad = self.selection_pad;
             self.draw_selection.draw_abs(
                 cx,
                 rect(
-                    text_rect.pos.x + (rect_in_lpxs.origin.x * self.draw_text.font_scale) as f64,
+                    text_rect.pos.x + (rect_in_lpxs.origin.x * self.draw_text.font_scale) as f64 - pad,
                     text_rect.pos.y + (rect_in_lpxs.origin.y * self.draw_text.font_scale) as f64,
-                    (rect_in_lpxs.size.width * self.draw_text.font_scale) as f64,
+                    (rect_in_lpxs.size.width * self.draw_text.font_scale) as f64 + 2.0 * pad,
                     (rect_in_lpxs.size.height * self.draw_text.font_scale) as f64,
                 ),
             );
@@ -1631,7 +1731,8 @@ impl TextInput {
         rect(sel_x, sel_y, sel_width.max(10.0), sel_height.max(20.0))
     }
 
-    fn scroll_to_cursor(&mut self, cx: &mut Cx2d, content_clip_index: usize) {
+    /// `text_height` is the drawn text's height, so it's the empty text's while nothing's typed.
+    fn scroll_to_cursor(&mut self, cx: &mut Cx2d, content_clip_index: usize, text_height: f64) {
         // Compute the final size of the turtle, and obtain its inner dimensions.
         // For multiline inputs, also clamp to the tightest ancestor max height,
         // so that scrolling kicks in even when the TextInput's own walk height
@@ -1713,7 +1814,13 @@ impl TextInput {
         if self.is_multiline {
             let max_scroll_y = (laidout_text_height - height).max(0.0);
             self.cached_max_scroll_y = max_scroll_y;
-            self.scroll_y = self.scroll_y.max(0.0).min(max_scroll_y);
+            // Text shorter than the box (e.g., from a `Fit` min height) sits where `align.y` puts it,
+            // through the same offset that single-line inputs center with.
+            self.scroll_y = if text_height < height {
+                (text_height - height) * self.layout.align.y
+            } else {
+                self.scroll_y.max(0.0).min(max_scroll_y)
+            };
         } else {
             // Single-line: nothing scrolls vertically, so the offset centres the
             // line box in the inner rect instead. Pinning to padding.top would
@@ -1721,8 +1828,6 @@ impl TextInput {
             // than its point size suggests, clip descenders in tight ones. Going
             // through scroll_y keeps every downstream coordinate (hit test, IME,
             // selection rects) consistent, since they all compensate for it.
-            let text_height =
-                (laidout_text.size_in_lpxs.height * self.draw_text.font_scale) as f64;
             let centering = (text_height - height) * 0.5;
             self.cached_max_scroll_y = 0.0;
             // Guard NaN (an unresolved turtle size), which the old clamp
@@ -2270,6 +2375,7 @@ impl TextInput {
         self.composition_start = 0;
         self.composition_end = 0;
         self.pending_outside_focus_loss_touch = None;
+        self.pending_scroll_focus_loss_touch = None;
         // Only hide clipboard actions on mobile platforms where they're supported
         match cx.os_type() {
             OsType::Android(_) | OsType::Ios(_) => {
@@ -2425,6 +2531,39 @@ impl TextInput {
         self.draw_composition_underline.end_many_instances(cx);
     }
 
+    /// Wash the text of every Match mark: the rows it covers, full height,
+    /// as the selection is drawn.
+    fn draw_found(&mut self, cx: &mut Cx2d, text_rect: Rect) {
+        let Some(laidout_text) = self.laidout_text.clone() else {
+            return;
+        };
+        let font_scale = self.draw_text.font_scale;
+        let text_len = self.text.len();
+        for mark in self.marks.as_slice() {
+            if mark.kind != TextMarkKind::Match {
+                continue;
+            }
+            let Some(range) = mark.clip_to(0, text_len) else {
+                continue;
+            };
+            let selection = Selection {
+                anchor: Cursor { index: floor_grapheme_boundary(&self.text, range.start), prefer_next_row: false },
+                cursor: Cursor { index: floor_grapheme_boundary(&self.text, range.end), prefer_next_row: false },
+            };
+            for SelectionRect { rect_in_lpxs, .. } in laidout_text.selection_rects(selection) {
+                self.draw_match.draw_abs(
+                    cx,
+                    rect(
+                        text_rect.pos.x + (rect_in_lpxs.origin.x * font_scale) as f64,
+                        text_rect.pos.y + (rect_in_lpxs.origin.y * font_scale) as f64,
+                        (rect_in_lpxs.size.width * font_scale) as f64,
+                        (rect_in_lpxs.size.height * font_scale) as f64,
+                    ),
+                );
+            }
+        }
+    }
+
     /// Draw a mark under the words of every marked range.
     ///
     /// One quad per row a mark touches. The layout's `selection_rects` has
@@ -2447,6 +2586,9 @@ impl TextInput {
 
         self.draw_mark.begin_many_instances(cx);
         for mark in self.marks.as_slice() {
+            if mark.kind == TextMarkKind::Match {
+                continue;
+            }
             let Some(range) = mark.clip_to(0, text_len) else {
                 continue;
             };
@@ -2902,6 +3044,10 @@ impl Widget for TextInput {
         };
         makepad_platform::a11y::set_string(&mut node.value, content);
         makepad_platform::a11y::set_string(&mut node.placeholder, &self.empty_text);
+        let name: &str = self.a11y_name.as_ref();
+        if !name.is_empty() {
+            makepad_platform::a11y::set_string(&mut node.name, name);
+        }
         node.states = a11y_tree::States::FOCUSABLE;
         node.states
             .set(a11y_tree::States::EDITABLE, !self.is_read_only);
@@ -2982,24 +3128,29 @@ impl Widget for TextInput {
 
 
     fn set_text(&mut self, cx: &mut Cx, text: &str) {
-        self.text = self.filter_input(text, true);
-        self.marks.clear_on_edit();
-        self.set_selection(
-            cx,
-            Selection {
-                anchor: Cursor {
-                    index: floor_grapheme_boundary(&self.text, self.selection.anchor.index),
-                    prefer_next_row: self.selection.anchor.prefer_next_row,
-                },
-                cursor: Cursor {
-                    index: floor_grapheme_boundary(&self.text, self.selection.cursor.index),
-                    prefer_next_row: self.selection.cursor.prefer_next_row,
-                },
+        let text = self.filter_input(text, true);
+        let text_changed = text != self.text;
+        self.text = text;
+        let marks_changed = self.marks.clear_on_edit();
+        let selection_changed = self.place_selection(Selection {
+            anchor: Cursor {
+                index: floor_grapheme_boundary(&self.text, self.selection.anchor.index),
+                prefer_next_row: self.selection.anchor.prefer_next_row,
             },
-        );
-        self.history.clear();
-        self.laidout_text = None;
-        self.draw_bg.redraw(cx);
+            cursor: Cursor {
+                index: floor_grapheme_boundary(&self.text, self.selection.cursor.index),
+                prefer_next_row: self.selection.cursor.prefer_next_row,
+            },
+        });
+        let history_changed = self.history.clear();
+        // The same text keeps its layout and asks for no draw: a widget that
+        // writes its fields from its own draw would otherwise draw forever.
+        if text_changed {
+            self.laidout_text = None;
+        }
+        if text_changed || marks_changed || selection_changed || history_changed {
+            self.draw_bg.redraw(cx);
+        }
         self.check_text_is_empty(cx, Animate::Yes);
     }
 
@@ -3011,7 +3162,16 @@ impl Widget for TextInput {
         // The selection band's call goes in now, before the text: the band is
         // drawn after the text and caret (it needs their layout) and lands here
         // through its own draw_call_group, so it stays behind the glyphs.
-        self.draw_selection.new_draw_call(cx);
+        let has_selection = self.selection.anchor.index != self.selection.cursor.index;
+        if has_selection {
+            self.draw_selection.new_draw_call(cx);
+        }
+        // Found text washes the same way, behind the glyphs; a field with no
+        // match opens no call for it.
+        let found = !self.is_password && self.marks.as_slice().iter().any(|mark| mark.kind == TextMarkKind::Match);
+        if found {
+            self.draw_match.new_draw_call(cx);
+        }
         // Push an inner clip rect to prevent scrolled text from bleeding into
         // the padding area. For multiline, this clips vertically-scrolled content.
         // For single-line, this clips horizontally-scrolled content that overflows.
@@ -3024,10 +3184,15 @@ impl Widget for TextInput {
         self.layout_text(cx);
         let text_rect = self.draw_text(cx);
         let cursor_rect = self.draw_cursor(cx, text_rect);
-        self.draw_selection(cx, text_rect);
+        if has_selection {
+            self.draw_selection(cx, text_rect);
+        }
+        if found {
+            self.draw_found(cx, text_rect);
+        }
         self.draw_composition_underline(cx, text_rect);
         self.draw_marks(cx, text_rect);
-        self.scroll_to_cursor(cx, content_clip_index);
+        self.scroll_to_cursor(cx, content_clip_index, text_rect.size.y);
         cx.pop_clip_rect();
         self.draw_scroll_bar(cx);
         self.draw_bg.end(cx);
@@ -3100,13 +3265,16 @@ impl Widget for TextInput {
         let uid = self.widget_uid();
 
         if let Event::FingerCancel(cancel) = event {
-            if cx.fingers.press_taken_away(cancel.digit_id)
-                && self.pending_outside_focus_loss_touch.is_some_and(|uid| {
+            if cx.fingers.press_taken_away(cancel.digit_id) {
+                if self.pending_outside_focus_loss_touch.is_some_and(|uid| {
                     let digit_id: crate::event::DigitId = live_id_num!(touch, uid).into();
                     digit_id == cancel.digit_id
-                })
-            {
-                self.pending_outside_focus_loss_touch = None;
+                }) {
+                    self.pending_outside_focus_loss_touch = None;
+                }
+                if self.pending_scroll_focus_loss_touch == Some(cancel.digit_id) {
+                    self.pending_scroll_focus_loss_touch = None;
+                }
             }
         }
 
@@ -3125,11 +3293,23 @@ impl Widget for TextInput {
             let rect = self.draw_bg.area().rect(cx);
             let should_lose_focus = match event {
                 // Handle desktop mouse clicks
-                Event::MouseUp(mu) => !rect.contains(mu.abs),
+                Event::MouseUp(mu) => {
+                    !rect.contains(mu.abs)
+                        && !cx.fingers.is_press_keeping_key_focus(live_id!(mouse).into())
+                }
                 // Handle mobile touch events
                 Event::TouchUpdate(tu) => {
                     let mut should_lose_focus = false;
                     for touch in &tu.touches {
+                        let digit_id: DigitId = live_id_num!(touch, touch.uid).into();
+                        // We moved with the view our drag scrolled, so it doesn't matter where it ends.
+                        if self.pending_scroll_focus_loss_touch == Some(digit_id)
+                            && !matches!(touch.state, TouchState::Move | TouchState::Stable)
+                        {
+                            self.pending_scroll_focus_loss_touch = None;
+                            should_lose_focus |= touch.state == TouchState::Stop
+                                && !cx.fingers.is_press_keeping_key_focus(digit_id);
+                        }
                         match touch.state {
                             TouchState::Start => {
                                 if rect.contains(touch.abs) {
@@ -3145,7 +3325,8 @@ impl Widget for TextInput {
                             }
                             TouchState::Stop => {
                                 if self.pending_outside_focus_loss_touch == Some(touch.uid) {
-                                    should_lose_focus = !rect.contains(touch.abs);
+                                    should_lose_focus |= !rect.contains(touch.abs)
+                                        && !cx.fingers.is_press_keeping_key_focus(digit_id);
                                     self.pending_outside_focus_loss_touch = None;
                                 }
                             }
@@ -3242,11 +3423,16 @@ impl Widget for TextInput {
                 self.animator_play(cx, ids!(hover.off));
             }
             Hit::KeyFocus(_) => {
+                cx.set_key_focus_takes_text(self.draw_bg.area(), !self.is_read_only);
                 self.animator_play(cx, ids!(focus.on));
                 self.reset_blink_timer(cx);
                 // Only `draw_walk` shows the IME (it knows where the caret is), so we redraw on focus.
                 // Focus set from a `draw_walk` arrives mid-draw, where a plain `redraw` gets dropped.
                 cx.redraw_area_in_draw(self.draw_bg.area());
+                // We'll show the IME again when we're drawn, so a hide still waiting on a press can't happen.
+                if !self.is_read_only && self.effective_input_mode() != InputMode::None {
+                    cx.cancel_text_ime_hide();
+                }
                 // Sync text state to platform IME before keyboard shows
                 let sel_start_chars = self.text[..self.selection.start().index].chars().count();
                 let sel_end_chars = self.text[..self.selection.end().index].chars().count();
@@ -3268,7 +3454,7 @@ impl Widget for TextInput {
                 key_code: KeyCode::KeyA,
                 modifiers,
                 ..
-            }) if modifiers.is_primary() => {
+            }) if modifiers.is_edit_primary() => {
                 self.select_all(cx);
                 // On touch platforms, show clipboard actions after select all
                 // This handles the case where select_all is triggered from the clipboard menu
@@ -3279,6 +3465,20 @@ impl Widget for TextInput {
                     cx.show_clipboard_actions(has_selection, selection_rect, cx.keyboard_shift);
                 }
             }
+            // While we hold a press, we also get every other finger that lands, wherever it lands, so we leave those be.
+            Hit::FingerDown(fe) if cx.fingers.find_digit_for_captured_area(self.draw_bg.area()) != Some(fe.digit_id) => {}
+            // A touch waits to see if it's a tap before focusing us, so a drag can scroll our text or the page instead.
+            // Until then, its press keeps a focused input elsewhere from dropping the focus that we might take.
+            Hit::FingerDown(FingerDownEvent {
+                tap_count: 1,
+                device,
+                digit_id,
+                ..
+            }) if device.is_touch() && device.is_primary_hit() && !scrollbar_captured => {
+                self.touch_press = Some((digit_id, TouchPress::Undecided));
+                cx.fingers.mark_press_as_keeping_key_focus(digit_id);
+                self.animator_play(cx, ids!(hover.down));
+            }
             Hit::FingerDown(FingerDownEvent {
                 abs,
                 tap_count,
@@ -3288,7 +3488,7 @@ impl Widget for TextInput {
             }) if device.is_primary_hit() && !scrollbar_captured => {
                 cx.claim_finger_drag(digit_id);
                 self.reset_blink_timer(cx);
-                self.set_key_focus(cx);
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 let rel = abs - self.text_area.rect(cx).pos;
                 let Ok(cursor) =
                     self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32))
@@ -3346,6 +3546,46 @@ impl Widget for TextInput {
             }
             Hit::FingerUp(fe) => {
                 self.ignore_next_move = false;
+                let touch_press = self.touch_press.take();
+
+                if touch_press == Some((fe.digit_id, TouchPress::Undecided))
+                    && fe.is_over
+                    && ScrollDirection::from_travel(fe.abs - fe.abs_start).is_none()
+                {
+                    self.reset_blink_timer(cx);
+                    cx.set_key_focus_from_user(self.draw_bg.area());
+                    let rel = fe.abs - self.text_area.rect(cx).pos;
+                    if let Ok(cursor) = self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32)) {
+                        self.set_cursor(cx, cursor, false);
+                    }
+                }
+
+                // A scroller around us took our drag over, so like a drag from anywhere else,
+                // it blurs us when it ends if that scroller hides the keyboard on scroll.
+                if fe.is_sweep
+                    && touch_press == Some((fe.digit_id, TouchPress::Dragging))
+                    && cx.has_key_focus(self.draw_bg.area())
+                {
+                    let touch_state = match event {
+                        Event::TouchUpdate(tu) => tu.touches.iter().find(|touch| Some(touch.uid) == fe.device.touch_uid()).map(|touch| touch.state),
+                        // A claim ended our press early with a cancel, so the finger's still down.
+                        Event::FingerCancel(_) if !cx.fingers.press_taken_away(fe.digit_id) => Some(TouchState::Move),
+                        _ => None,
+                    };
+                    match touch_state {
+                        // It ends with this update, which the check at the top skipped while we still held it.
+                        Some(TouchState::Stop) => {
+                            if !cx.fingers.is_press_keeping_key_focus(fe.digit_id) {
+                                cx.set_key_focus(Area::Empty);
+                                self.handle_focus_lost(cx, uid);
+                            }
+                        }
+                        Some(TouchState::Move | TouchState::Stable) => {
+                            self.pending_scroll_focus_loss_touch = Some(fe.digit_id);
+                        }
+                        _ => {}
+                    }
+                }
 
                 if fe.was_tap() {
                     if let Some(cursor) = self.preserved_selection_cursor.take() {
@@ -3365,8 +3605,16 @@ impl Widget for TextInput {
                     self.animator_play(cx, ids!(hover.off));
                 }
             }
+            // A touch that's already scrolling our text is a drag, not a long press.
+            Hit::FingerLongPress(lp)
+                if matches!(self.touch_press, Some((digit_id, TouchPress::ScrollingText(_))) if digit_id == lp.digit_id) => {}
             Hit::FingerLongPress(lp) => {
                 self.preserved_selection_cursor = None;
+                // A long press focuses us right away, and a drag after it adjusts the selection instead of scrolling.
+                self.touch_press = None;
+                cx.claim_finger_drag(lp.digit_id);
+                self.reset_blink_timer(cx);
+                cx.set_key_focus_from_user(self.draw_bg.area());
 
                 // Select word at long press position
                 let rel = lp.abs - self.text_area.rect(cx).pos;
@@ -3393,6 +3641,35 @@ impl Widget for TextInput {
                 // Skip next move to prevent selection change when finger lifts
                 self.ignore_next_move = true;
             }
+            // A drag doesn't select anything. It scrolls our text if there's more of it that way,
+            // or else leaves the drag to whatever scrolls around us.
+            Hit::FingerMove(fe) if self.touch_press.is_some_and(|(digit_id, _)| digit_id == fe.digit_id) => {
+                let travel = fe.abs - fe.abs_start;
+                if let Some((_, press @ TouchPress::Undecided)) = &mut self.touch_press {
+                    let Some(direction) = ScrollDirection::from_travel(travel) else { return };
+                    // It can't focus us now, so whatever it scrolls decides if an input elsewhere keeps its keyboard.
+                    cx.fingers.unmark_press_as_keeping_key_focus(fe.digit_id);
+                    // Like a wheel scroll, it takes our text if that can move its way, or if we contain our scrolls.
+                    let can_take_drag = self.cached_max_scroll_y > 0.0
+                        && (self.contain_scroll || can_scroll_toward(self.scroll_y, self.cached_max_scroll_y, -travel.y));
+                    *press = if self.is_multiline
+                        && direction.allows(Vec2Index::Y)
+                        && can_take_drag
+                        && cx.is_scroll_area_unblocked(self.draw_bg.area())
+                    {
+                        cx.claim_finger_drag(fe.digit_id);
+                        // Scrolling our text keeps the keyboard up, like any other scroll.
+                        cx.fingers.mark_press_as_keeping_key_focus(fe.digit_id);
+                        TouchPress::ScrollingText(self.scroll_y)
+                    } else {
+                        TouchPress::Dragging
+                    };
+                }
+                if let Some((_, TouchPress::ScrollingText(start_scroll_y))) = self.touch_press {
+                    self.scroll_y = (start_scroll_y - travel.y).clamp(0.0, self.cached_max_scroll_y);
+                    self.draw_bg.redraw(cx);
+                }
+            }
             Hit::FingerMove(FingerMoveEvent {
                 abs,
                 tap_count,
@@ -3408,7 +3685,7 @@ impl Widget for TextInput {
                 // Clear preserved cursor - user is dragging to select
                 self.preserved_selection_cursor = None;
                 self.reset_blink_timer(cx);
-                self.set_key_focus(cx);
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 let rel = abs - self.text_area.rect(cx).pos;
                 let Ok(cursor) =
                     self.point_in_lpxs_to_cursor(Point::new(rel.x as f32, rel.y as f32))
@@ -3540,7 +3817,7 @@ impl Widget for TextInput {
                 key_code: KeyCode::KeyZ,
                 modifiers: modifiers @ KeyModifiers { shift: false, .. },
                 ..
-            }) if modifiers.is_primary() && !self.is_read_only => {
+            }) if modifiers.is_edit_primary() && !self.is_read_only => {
                 if !self.undo(cx) {
                     return;
                 }
@@ -3551,7 +3828,7 @@ impl Widget for TextInput {
                 key_code: KeyCode::KeyZ,
                 modifiers: modifiers @ KeyModifiers { shift: true, .. },
                 ..
-            }) if modifiers.is_primary() && !self.is_read_only => {
+            }) if modifiers.is_edit_primary() && !self.is_read_only => {
                 if !self.redo(cx) {
                     return;
                 }
@@ -3559,6 +3836,7 @@ impl Widget for TextInput {
                 self.emit_change(cx, uid);
             }
             Hit::TextInput(event) if !self.is_read_only => {
+                self.reset_blink_timer(cx);
                 // Text changes invalidate any preserved cursor from a pending tap gesture
                 self.preserved_selection_cursor = None;
                 self.pending_outside_focus_loss_touch = None;
@@ -3885,6 +4163,7 @@ impl Widget for TextInput {
                     }
                 }
 
+                self.reset_blink_timer(cx);
                 self.ime_update_frame = cx.redraw_id();
                 self.animator_play(cx, ids!(empty.off));
                 self.draw_bg.redraw(cx);
@@ -3907,6 +4186,7 @@ impl Widget for TextInput {
                             replace_with: String::new(),
                         },
                     );
+                    self.reset_blink_timer(cx);
                     self.draw_bg.redraw(cx);
                     self.emit_change(cx, uid);
                 }
@@ -3979,10 +4259,24 @@ impl TextInputRef {
         }
     }
 
+    /// Same as [`TextInputRef::take_key_focus`]: a field handed key focus by the app always
+    /// shows its caret and selection, also when it already held the focus (the bare
+    /// `WidgetRef::set_key_focus` leaves them parked off then).
+    pub fn set_key_focus(&self, cx: &mut Cx) {
+        self.take_key_focus(cx);
+    }
+
     /// See [`TextInput::take_key_focus`].
     pub fn take_key_focus(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.take_key_focus(cx);
+        }
+    }
+
+    /// See [`TextInput::take_key_focus_from_user`].
+    pub fn take_key_focus_from_user(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.take_key_focus_from_user(cx);
         }
     }
 
@@ -4297,6 +4591,17 @@ pub enum TextInputAction {
     KeyDownUnhandled(KeyEvent),
 }
 
+/// What a touch on a text input has turned out to be so far.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TouchPress {
+    /// It hasn't moved far enough to be a drag, so it might still be a tap (which focuses the input) or a long press.
+    Undecided,
+    /// A drag scrolling the input's text, which was at this scroll offset when the drag began.
+    ScrollingText(f64),
+    /// A drag that the input leaves to whatever scrolls around it.
+    Dragging,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum TextNavigation {
     Left,
@@ -4410,10 +4715,13 @@ impl History {
         }
     }
 
-    fn clear(&mut self) {
+    /// Forgets every edit; true when there were any.
+    fn clear(&mut self) -> bool {
+        let had_edits = !self.undo_stack.edit_groups.is_empty() || !self.redo_stack.edit_groups.is_empty();
         self.current_edit_kind = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        had_edits
     }
 }
 
@@ -4681,6 +4989,24 @@ mod tests {
 
     fn redo(cx: &mut Cx, input: &TextInputRef) -> bool {
         input.borrow_mut().unwrap().redo(cx)
+    }
+
+    /// Writing the text it already has still drops the undo history and keeps
+    /// the caret in the text, and leaves the layout to the draw that made it.
+    #[test]
+    fn repeat_set_text_keeps_its_effects() {
+        let (mut cx, input, _) = field("abc");
+        caret(&mut cx, &input, 3);
+        type_text(&mut cx, &input, "d");
+        input.set_text(&mut cx, "abcd");
+        assert!(!undo(&mut cx, &input));
+        assert_eq!(selection(&input), (4, 4));
+        input.set_text(&mut cx, "ab");
+        assert_eq!(selection(&input), (2, 2));
+        let mut inner = input.borrow_mut().unwrap();
+        let same = inner.selection;
+        assert!(!inner.place_selection(same));
+        assert!(inner.place_selection(Selection { anchor: Cursor { index: 0, prefer_next_row: false }, cursor: Cursor { index: 0, prefer_next_row: false } }));
     }
 
     #[test]
@@ -5057,5 +5383,248 @@ mod mark_tests {
         marks.set([TextMark::note(6, 9)]);
         assert_eq!(marks.len(), 1);
         assert_eq!(marks.as_slice()[0].kind, TextMarkKind::Note);
+    }
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+    use crate::makepad_draw::cx_draw::CxDraw;
+    use crate::makepad_script::script;
+
+    const SIZE: Vec2d = Vec2d { x: 320.0, y: 200.0 };
+
+    fn draw(cx: &mut Cx, pass: &DrawPass, list: &mut DrawList2d, root: &WidgetRef) {
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(pass, None);
+        list.begin_always(&mut cx2d);
+        cx2d.begin_root_turtle(SIZE, Layout::flow_down());
+        root.draw_all(&mut cx2d, &mut Scope::empty());
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(pass);
+    }
+
+    /// A single-line field's placeholder stays on one line, as its text would: wrapped, it made
+    /// the field two lines tall and the line centring pushed its first line out of the box.
+    #[test]
+    fn a_single_line_placeholder_stays_on_one_line_inside_its_field() {
+        crate::on_test_cx(|| {
+            let mut cx_pool = crate::checkout_test_cx();
+            let cx: &mut Cx = &mut cx_pool;
+            let root = cx.with_vm(|vm| {
+                let value = vm.eval(script! {
+                    use mod.prelude.widgets.*
+                    View{
+                        width: Fill height: Fill flow: Down
+                        short := TextInput{width: 120 empty_text: "filter"}
+                        long := TextInput{width: 120 empty_text: "filter the chats by their names and what they say"}
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, SIZE);
+            let mut list = DrawList2d::new(cx);
+            draw(cx, &pass, &mut list, &root);
+            let field = |cx: &Cx, id: LiveId| root.widget(cx, &[id]).area().rect(cx);
+            let (short, long) = (field(cx, id!(short)), field(cx, id!(long)));
+            assert!(short.size.y > 0.0);
+            assert_eq!(long.size.y, short.size.y, "one line tall, however long the placeholder");
+            let input = root.widget(cx, &[id!(long)]);
+            let text = input.borrow::<TextInput>().unwrap().text_area.rect(cx);
+            assert!(
+                text.pos.y >= long.pos.y - 0.5 && text.pos.y + text.size.y <= long.pos.y + long.size.y + 0.5,
+                "the placeholder's line {text:?} sits inside the field {long:?}"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod takes_text_tests {
+    use super::*;
+    use crate::makepad_draw::cx_draw::CxDraw;
+    use crate::makepad_script::script;
+    use crate::nav_control::NavControl;
+
+    const SIZE: Vec2d = Vec2d { x: 320.0, y: 200.0 };
+
+    fn draw(cx: &mut Cx, pass: &DrawPass, list: &mut DrawList2d, root: &WidgetRef) {
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(pass, None);
+        list.begin_always(&mut cx2d);
+        cx2d.begin_root_turtle(SIZE, Layout::flow_down());
+        root.draw_all(&mut cx2d, &mut Scope::empty());
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(pass);
+    }
+
+    /// Lets the focus asked for change hands the way the platform does once actions drain, and
+    /// hands the change to the tree, as the window does.
+    fn settle(cx: &mut Cx, root: &WidgetRef, prev: Area) {
+        cx.action(());
+        cx.handle_actions();
+        let focus = cx.key_focus();
+        if focus != prev {
+            root.handle_event(cx, &Event::KeyFocus(KeyFocusEvent { prev, focus }), &mut Scope::empty());
+        }
+    }
+
+    /// Tab (or Shift+Tab) as the window hands it to its nav control, which knows nothing of what
+    /// it focuses.
+    fn tab(cx: &mut Cx, nav: &mut NavControl, root: &WidgetRef, list: DrawListId, shift: bool) {
+        let prev = cx.key_focus();
+        let key = KeyEvent { key_code: KeyCode::Tab, modifiers: KeyModifiers { shift, ..Default::default() }, ..Default::default() };
+        nav.handle_event(cx, &Event::KeyDown(key), list);
+        settle(cx, root, prev);
+    }
+
+    #[test]
+    fn typing_restarts_caret_blink_from_visible() {
+        crate::on_test_cx(|| {
+            let mut cx_pool = crate::checkout_test_cx();
+            let cx = &mut *cx_pool;
+            let root = cx.with_vm(|vm| {
+                let value = vm.eval(script! { use mod.prelude.widgets.* View{ field := TextInput{} } });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, SIZE);
+            let mut list = DrawList2d::new(cx);
+            draw(cx, &pass, &mut list, &root);
+            let field = root.widget(cx, ids!(field));
+            let prev = cx.key_focus();
+            cx.set_key_focus(field.area());
+            settle(cx, &root, prev);
+            let timer = || field.borrow::<TextInput>().unwrap().blink_timer.0;
+            let tick = |cx: &mut Cx, id| root.handle_event(cx, &Event::Timer(TimerEvent {
+                timer_id: id, time: None,
+            }), &mut Scope::empty());
+            let blink = |cx: &Cx| {
+                let input = field.borrow::<TextInput>().unwrap();
+                let vars = &input.draw_cursor.draw_vars;
+                let blink = vars.dyn_instance_inputs(cx).iter().find(|i| i.id == id!(blink)).unwrap();
+                vars.dyn_instances[vars.dyn_instance_start + blink.offset]
+            };
+            tick(cx, timer());
+            field.borrow_mut::<TextInput>().unwrap().animator_cut(cx, ids!(blink.on));
+            assert_eq!(blink(cx), 1.0, "start with a fully hidden caret");
+            for ch in ["a", "b"] {
+                let old = timer();
+                root.handle_event(cx, &Event::TextInput(TextInputEvent { input: ch.into(), ..Default::default() }), &mut Scope::empty());
+                assert_ne!(timer(), old, "typing restarts the timeout");
+                tick(cx, old);
+                assert_eq!(blink(cx), 0.0, "typing lights the caret and an old timeout cannot hide it");
+            }
+            assert_eq!(field.text(), "ab");
+            tick(cx, timer());
+            assert!(field.borrow::<TextInput>().unwrap().animator_in_state(cx, ids!(blink.on)), "the new timeout resumes blinking");
+        });
+    }
+
+    /// A field reached with Tab reads as taking typed text: the nav control focuses it with the
+    /// plain setter, and the field says so itself from its key focus. Moving on clears it, and a
+    /// field turned read-only while focused stops taking text.
+    #[test]
+    fn a_field_reached_with_tab_takes_typed_text() {
+        crate::on_test_cx(|| {
+            let mut cx_pool = crate::checkout_test_cx();
+            let cx: &mut Cx = &mut cx_pool;
+            let (root, mut nav) = cx.with_vm(|vm| {
+                let root = vm.eval(script! {
+                    use mod.prelude.widgets.*
+                    View{
+                        width: Fill height: Fill flow: Down
+                        save := Button{text: "Save"}
+                        name := TextInput{width: 120}
+                    }
+                });
+                let nav = vm.eval(script! {
+                    use mod.widgets.*
+                    NavControl{}
+                });
+                (WidgetRef::script_from_value(vm, root), NavControl::script_from_value(vm, nav))
+            });
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, SIZE);
+            let mut list = DrawList2d::new(cx);
+            draw(cx, &pass, &mut list, &root);
+            let area = |cx: &Cx, id: LiveId| root.widget(cx, &[id]).area();
+            let (save, name) = (area(cx, id!(save)), area(cx, id!(name)));
+            let list_id = list.id();
+            let field = root.widget(cx, &[id!(name)]);
+            assert!(!field.borrow::<TextInput>().unwrap().draw_cursor.area().is_valid(cx), "a new field has no caret before focus");
+            assert!(!field.borrow::<TextInput>().unwrap().draw_selection.area().is_valid(cx),
+                "a collapsed selection draws no band at the insertion point");
+            tab(cx, &mut nav, &root, list_id, false);
+            assert_eq!(cx.key_focus(), save);
+            assert!(!cx.key_focus_takes_text(), "a button takes no typed text");
+            tab(cx, &mut nav, &root, list_id, false);
+            assert_eq!(cx.key_focus(), name);
+            assert!(cx.key_focus_takes_text(), "Tab into the field: it takes typed text");
+            field.set_text(cx, "Sample");
+            field.borrow_mut::<TextInput>().unwrap().select_all(cx);
+            draw(cx, &pass, &mut list, &root);
+            assert!(field.borrow::<TextInput>().unwrap().draw_cursor.area().is_valid(cx), "the focused field draws its caret");
+            assert!(field.borrow::<TextInput>().unwrap().draw_selection.area().is_valid(cx), "a nonempty selection still draws its band");
+            tab(cx, &mut nav, &root, list_id, false);
+            let (save, name) = (area(cx, id!(save)), area(cx, id!(name)));
+            assert_eq!(cx.key_focus(), save);
+            assert!(!cx.key_focus_takes_text(), "Tab on to the button clears it");
+            tab(cx, &mut nav, &root, list_id, true);
+            assert_eq!(cx.key_focus(), name);
+            assert!(cx.key_focus_takes_text(), "Shift+Tab back into the field: typed text again");
+            field.borrow_mut::<TextInput>().unwrap().set_is_read_only(cx, true);
+            assert!(!cx.key_focus_takes_text(), "the focused field turned read-only takes no text");
+            field.borrow_mut::<TextInput>().unwrap().set_is_read_only(cx, false);
+            assert!(cx.key_focus_takes_text(), "and editable again, it does");
+        });
+    }
+
+    /// Select all, undo and redo take the Logo key (a Mac's Cmd, as it reaches a Linux desktop
+    /// over Desk Link) everywhere, and Control too off Apple.
+    #[test]
+    fn the_editing_keys_take_the_logo_key() {
+        crate::on_test_cx(|| {
+            let mut cx_pool = crate::checkout_test_cx();
+            let cx: &mut Cx = &mut cx_pool;
+            let root = cx.with_vm(|vm| {
+                let root = vm.eval(script! {
+                    use mod.prelude.widgets.*
+                    View{
+                        width: Fill height: Fill flow: Down
+                        name := TextInput{width: 120 text: "hello"}
+                    }
+                });
+                WidgetRef::script_from_value(vm, root)
+            });
+            let pass = DrawPass::new(cx);
+            pass.set_size(cx, SIZE);
+            let mut list = DrawList2d::new(cx);
+            draw(cx, &pass, &mut list, &root);
+            let prev = cx.key_focus();
+            cx.set_key_focus(root.widget(cx, &[id!(name)]).area());
+            settle(cx, &root, prev);
+            let field = |cx: &Cx| root.widget(cx, &[id!(name)]);
+            let key = |cx: &mut Cx, key_code, modifiers| root.handle_event(cx, &Event::KeyDown(KeyEvent { key_code, modifiers, ..Default::default() }), &mut Scope::empty());
+            let logo = KeyModifiers { logo: true, ..Default::default() };
+            key(cx, KeyCode::KeyA, logo);
+            assert_eq!(field(cx).borrow::<TextInput>().unwrap().selected_text(), "hello", "Logo+A selects all");
+            root.handle_event(cx, &Event::TextInput(TextInputEvent { input: "x".into(), ..Default::default() }), &mut Scope::empty());
+            assert_eq!(field(cx).text(), "x", "typing replaces the selection");
+            key(cx, KeyCode::KeyZ, logo);
+            assert_eq!(field(cx).text(), "hello", "Logo+Z undoes");
+            key(cx, KeyCode::KeyZ, KeyModifiers { shift: true, ..logo });
+            assert_eq!(field(cx).text(), "x", "Logo+Shift+Z redoes");
+            let control = KeyModifiers { control: true, ..Default::default() };
+            key(cx, KeyCode::KeyZ, control);
+            assert_eq!(field(cx).text() == "hello", !cfg!(target_vendor = "apple"), "Control+Z undoes off Apple only");
+        });
     }
 }

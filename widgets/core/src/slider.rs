@@ -2269,7 +2269,8 @@ pub enum DragAxis {
 /// value it reports, and back.
 #[derive(Copy, Clone, Debug, PartialEq, Script, ScriptHook)]
 pub enum SliderTaper {
-    /// The value is proportional to the travel; `step` floors it.
+    /// The value is proportional to travel. With a step, hand travel floors
+    /// and a pushed value near or within the range takes its nearest step.
     #[pick]
     Linear,
     /// A gain knob's law: the default sits at half travel, the boost half
@@ -2288,9 +2289,13 @@ pub enum SliderTaper {
     Binary,
 }
 
-/// Travel to value. `Linear` is the map every slider had before there
-/// were tapers, expression for expression, so a slider that names none
-/// reports exactly what it did.
+/// How far under a step boundary still counts as on it, as a fraction of
+/// one step. It covers the rounding of a value's trip through travel and
+/// back; a drag this close to a boundary is on it to any eye or hand.
+const STEP_SLACK: f64 = 1e-9;
+
+/// Travel to value. `Linear` floors with a small slack so a value on a
+/// step boundary survives rounding on its trip through travel.
 pub fn taper_to_value(
     taper: SliderTaper,
     travel: f64,
@@ -2302,7 +2307,7 @@ pub fn taper_to_value(
     let linear = |travel: f64| {
         let val = travel * (max - min);
         if step != 0.0 {
-            (val / step).floor() * step + min
+            ((val / step) + STEP_SLACK).floor() * step + min
         } else {
             val + min
         }
@@ -2345,7 +2350,10 @@ pub fn taper_to_value(
 
 /// Value to travel: the inverse of [`taper_to_value`] on every taper,
 /// so a value pushed in from outside lands the pointer where a hand
-/// would have had to put it.
+/// would have had to put it. The linear map snaps a pushed value within
+/// half a step of the range to its nearest in-range step;
+/// [`taper_to_value`] still floors linear hand travel.
+/// Stepped uses plain travel because its value map already rounds to the nearest step.
 pub fn taper_to_travel(
     taper: SliderTaper,
     value: f64,
@@ -2354,8 +2362,16 @@ pub fn taper_to_travel(
     default: f64,
     step: f64,
 ) -> f64 {
-    let linear = |value: f64| (value - min) / (max - min);
-    let _ = step;
+    let plain = |value: f64| (value - min) / (max - min);
+    let linear = |value: f64| {
+        let snaps = step > 0.0 && max > min && value >= min - step * 0.5 && value <= max + step * 0.5;
+        plain(if snaps {
+            let last = ((max - min) / step + STEP_SLACK).floor();
+            min + ((value - min) / step).round().clamp(0.0, last) * step
+        } else {
+            value
+        })
+    };
     match taper {
         SliderTaper::Linear => linear(value),
         SliderTaper::Audio => {
@@ -2380,9 +2396,9 @@ pub fn taper_to_travel(
         }
         SliderTaper::Stepped => {
             if max <= min {
-                return linear(value);
+                return plain(value);
             }
-            linear(value).clamp(0.0, 1.0)
+            plain(value).clamp(0.0, 1.0)
         }
         SliderTaper::Binary => {
             if value >= (min + max) * 0.5 {
@@ -2824,6 +2840,8 @@ pub struct Slider {
     step: f64,
     #[live]
     default: f64,
+    #[rust]
+    reset_value: Option<f64>,
 
     /// Fraction of the value range one scroll-wheel notch moves while the
     /// pointer hovers this slider. 0.0 (the default) disables wheel input.
@@ -3183,7 +3201,7 @@ impl Slider {
         self.draw_bg.rect_size = rect.size.into();
         self.draw_bg.draw_vars.append_group_id = cx.draw_call_group_background().0;
         if self.draw_bg.draw_vars.can_instance() {
-            let new_area = cx.add_aligned_instance(&self.draw_bg.draw_vars);
+            let new_area = cx.add_aligned_instance(&mut self.draw_bg.draw_vars);
             self.backdrop_area = cx.update_area_refs(self.backdrop_area, new_area);
         }
         if own_list {
@@ -3215,9 +3233,14 @@ impl Slider {
         }
     }
 
-    /// Snap back to the DSL `default:` value, as a title-click reset does.
+    /// Where a reset goes, when it is not the DSL `default:`. None: the default.
+    pub fn set_reset_value(&mut self, value: Option<f64>) {
+        self.reset_value = value;
+    }
+
+    /// Snap back to the owner's reset value, falling back to the DSL `default:`.
     pub fn reset_to_default(&mut self, cx: &mut Cx) {
-        self.set_internal(self.default);
+        self.set_internal(self.reset_value.unwrap_or(self.default));
         self.cap_motion_kick(cx, true);
         self.update_text_input(cx);
         self.draw_bg.redraw(cx);
@@ -3543,7 +3566,7 @@ impl Widget for Slider {
                 self.update_text_input(cx);
 
                 self.text_input.set_is_read_only(cx, true);
-                self.text_input.set_key_focus(cx);
+                cx.set_key_focus_from_user(self.text_input.area());
                 self.text_input.select_all(cx);
                 self.text_input.redraw(cx);
 
@@ -3707,14 +3730,27 @@ impl SliderRef {
         return None;
     }
 
+    /// The top of the range, so a host that sets it from its own draw can
+    /// leave it alone when it already holds: an apply redraws the slider,
+    /// and in a draw that asks for the next frame.
+    pub fn max(&self) -> Option<f64> {
+        self.borrow().map(|inner| inner.max)
+    }
+
     pub fn set_value(&self, cx: &mut Cx, v: f64) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_value(cx, v)
         }
     }
 
-    /// Reset to the DSL default and return the value now in effect, so the
-    /// caller can push it into whatever the slider is bound to.
+    /// Where a reset goes, when it is not the DSL `default:`. None: the default.
+    pub fn set_reset_value(&self, value: Option<f64>) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_reset_value(value);
+        }
+    }
+
+    /// Reset to the owner's reset value or the DSL `default:` and return the value in effect.
     pub fn reset_to_default(&self, cx: &mut Cx) -> Option<f64> {
         let mut inner = self.borrow_mut()?;
         inner.reset_to_default(cx);
@@ -3783,8 +3819,143 @@ impl SliderRef {
 mod taper_tests {
     use super::*;
 
-    /// Linear is the old map, expression for expression: the floor on a
-    /// stepped slider included.
+    #[test]
+    fn reset_goes_to_the_reset_value() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut slider = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, {use mod.widgets.* Slider{
+                min: 40 max: 240 default: 112 taper: Audio
+            }});
+            Slider::script_from_value(vm, value)
+        });
+
+        slider.set_value(&mut cx, 150.0);
+        let travel = slider.relative_value;
+        slider.set_reset_value(Some(96.0));
+        slider.reset_to_default(&mut cx);
+        assert!((slider.value() - 96.0).abs() < 1e-9, "reset must return the owner's value");
+        slider.set_value(&mut cx, 150.0);
+        assert_eq!(slider.relative_value, travel, "the reset value must preserve the audio taper's travel");
+        slider.set_reset_value(None);
+        slider.reset_to_default(&mut cx);
+        assert_eq!(slider.value(), 112.0, "clearing the reset value must restore the DSL default");
+    }
+
+    #[test]
+    fn a_stepped_value_on_its_grid_maps_to_itself() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        let make_slider = |cx: &mut Cx, min: f64, max: f64, step: f64| {
+            cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {use mod.widgets.* Slider{
+                    min: #(min) max: #(max) step: #(step)
+                }});
+                Slider::script_from_value(vm, value)
+            })
+        };
+
+        let mut outside = make_slider(&mut cx, 0.0, 1.0, 0.1);
+        outside.set_value(&mut cx, 2.0);
+        assert_eq!(outside.value(), 2.0, "a push well beyond the last step must keep its out-of-range value");
+
+        for (min, max, step, steps) in [
+            (40.0, 240.0, 0.1, 2000),
+            (0.0, 1.0, 0.01, 100),
+            (-12.0, 12.0, 0.5, 48),
+        ] {
+            let mut slider = make_slider(&mut cx, min, max, step);
+            for i in 0..=steps {
+                let value = min + i as f64 * step;
+                slider.set_value(&mut cx, value);
+                let shown = slider.value();
+                assert!((shown - value).abs() < 1e-9, "on-grid value {value} came back as {shown}");
+                slider.set_value(&mut cx, shown);
+                assert_eq!(slider.value(), shown, "on-grid value {value} moved on its second round trip");
+            }
+
+            let travel = (2.0 - 0.01) * step / (max - min);
+            assert_eq!(
+                taper_to_value(SliderTaper::Linear, travel, min, max, min, step),
+                min + step,
+                "a drag 0.01 of a step below the second boundary must floor to the first"
+            );
+            if min == 40.0 {
+                for i in 0..=steps {
+                    let value = min + i as f64 * step;
+                    slider.set_value(&mut cx, (value as f32) as f64);
+                    let shown = slider.value();
+                    assert!((shown - value).abs() < 1e-9, "f32 grid value {value} came back as {shown}");
+                }
+                slider.set_value(&mut cx, 112.08);
+                let shown = slider.value();
+                assert!((shown - 112.1).abs() < 1e-9, "pushed 112.08 must snap to 112.1, got {shown}");
+            }
+        }
+
+        for (min, max, step, cases) in [
+            (0.0, 1.0, 0.4, &[(1.0, 0.8), (0.9, 0.8), (0.1, 0.0)][..]),
+            (0.7, 1.7, 0.1, &[(0.7_f32 as f64, 0.7), (1.7_f32 as f64, 1.7)][..]),
+        ] {
+            let mut slider = make_slider(&mut cx, min, max, step);
+            for &(value, expected) in cases {
+                slider.set_value(&mut cx, value);
+                let shown = slider.value();
+                assert!((shown - expected).abs() < 1e-9,
+                    "pushed {value} must take the nearest step {expected} inside {min}..={max}, got {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_push_never_panics_on_an_odd_range() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut slider = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, {use mod.widgets.* Slider{
+                min: 0 max: 1 taper: Linear
+            }});
+            Slider::script_from_value(vm, value)
+        });
+
+        slider.step = -0.1;
+        slider.set_value(&mut cx, 0.35);
+        assert_eq!(slider.relative_value, 0.35, "a negative step must keep the plain travel");
+
+        slider.min = 1.0;
+        slider.max = 0.0;
+        slider.step = 0.1;
+        slider.set_value(&mut cx, 0.5);
+        assert_eq!(slider.relative_value, 0.5, "a descending range must keep the plain travel");
+
+        slider.min = 0.0;
+        slider.max = 1.0;
+        slider.set_value(&mut cx, f64::NAN);
+    }
+
+    #[test]
+    fn a_stepped_slider_still_reaches_its_max() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut slider = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, {use mod.widgets.* Slider{
+                min: 0 max: 1 step: 0.4 taper: Stepped
+            }});
+            Slider::script_from_value(vm, value)
+        });
+
+        let end = taper_to_value(SliderTaper::Stepped, 1.0, 0.0, 1.0, 0.0, 0.4);
+        assert_eq!(end, 1.0, "full travel must reach max on a partial last step");
+        slider.set_value(&mut cx, end);
+        assert_eq!(slider.relative_value, 1.0, "pushing max back must preserve full travel");
+        slider.set_value(&mut cx, 0.9);
+        assert_eq!(slider.value(), 0.8, "a push of 0.9 must read as the 0.8 detent");
+        slider.set_value(&mut cx, 0.95);
+        assert_eq!(slider.value(), 0.8, "a push of 0.95 must read 0.8, as a drag to that travel does");
+    }
+
+    /// Linear keeps the original floor between steps. The slack at a step
+    /// boundary covers rounding from the trip through travel.
     #[test]
     fn linear_taper_is_the_old_map() {
         let v = taper_to_value(SliderTaper::Linear, 0.35, 0.0, 2.0, 1.0, 0.0);

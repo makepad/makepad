@@ -189,13 +189,18 @@ impl<'a> PathDataParser<'a> {
         while p < self.data.len() && (self.data[p].is_ascii_whitespace() || self.data[p] == b',') {
             p += 1;
         }
-        if p >= self.data.len() {
-            return false;
+        // A number has a digit after its sign and its dot: a lone `-`, `+` or `.` is not one.
+        let digit_at = |q: usize| self.data.get(q).is_some_and(u8::is_ascii_digit);
+        match self.data.get(p) {
+            Some(c) if c.is_ascii_digit() => true,
+            Some(b'.') => digit_at(p + 1),
+            Some(b'-' | b'+') => digit_at(p + 1) || (self.data.get(p + 1) == Some(&b'.') && digit_at(p + 2)),
+            _ => false,
         }
-        let c = self.data[p];
-        c.is_ascii_digit() || c == b'.' || c == b'-' || c == b'+'
     }
 
+    /// Path data that does not parse ends the path: what came before the error is drawn, the
+    /// rest is not (SVG 1.1 section 8.3.9; SVG 2, path data error handling).
     fn parse(&mut self, path: &mut VectorPath) {
         while self.pos < self.data.len() {
             self.skip_whitespace_and_commas();
@@ -208,8 +213,16 @@ impl<'a> PathDataParser<'a> {
                 self.pos += 1;
                 self.dispatch_command(c, path);
             } else if self.at_number_start() && self.last_cmd != 0 {
-                // Implicit repeat of last command
+                // A number after `z` is an error: a close takes no numbers to repeat with.
+                if self.last_cmd == b'Z' {
+                    break;
+                }
+                // Implicit repeat of last command; one that reads nothing is an error.
+                let start = self.pos;
                 self.dispatch_command(self.last_cmd, path);
+                if self.pos == start {
+                    break;
+                }
             } else {
                 self.pos += 1; // skip unknown
             }
@@ -681,6 +694,19 @@ mod tests {
         assert!((b[0] + 160.0).abs() < 1.0 && (b[2] - 160.0).abs() < 1.0 && (b[3] - 160.0).abs() < 1.0, "{b:?}");
         let b = bounds(&parsed("M 0 -160 A 160 160 0 0 1 -0.01 -160"));
         assert!(b[3] - b[1] < 1.0, "a small arc over a hair stays a hair: {b:?}");
+    }
+
+    #[test]
+    fn path_data_ends_at_its_first_error_and_keeps_what_came_before() {
+        use PathCmd::{Close, LineTo, MoveTo};
+        let kept = vec![MoveTo(0.0, 0.0), LineTo(5.0, 5.0), Close];
+        assert_eq!(parsed("M0 0 L5 5 z1 L9 9").cmds, kept, "a number after z ends the path");
+        assert_eq!(parsed("M0 0 L5 5 z 1 2").cmds, kept, "also after a space");
+        assert_eq!(parsed("M0 0 L5 5 Z M1 1").cmds, [&kept[..], &[MoveTo(1.0, 1.0)]].concat(), "a command after z goes on");
+        assert_eq!(parsed("M0 0 L5 5 -").cmds, kept[..2], "a lone sign is no number");
+        assert_eq!(parsed("M0 0 L5 5 .").cmds, kept[..2], "a lone dot is no number");
+        assert_eq!(parsed("M0 0 L5 5 +").cmds, kept[..2], "a lone plus is no number");
+        assert_eq!(parsed("M0 0 L-.5 +.5 L-5-5").cmds, vec![MoveTo(0.0, 0.0), LineTo(-0.5, 0.5), LineTo(-5.0, -5.0)], "signed numbers, with and without a dot, still parse");
     }
 
     #[test]

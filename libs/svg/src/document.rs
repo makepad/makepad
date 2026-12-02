@@ -597,6 +597,8 @@ pub struct SvgDocument {
     pub height: Option<f32>,
     pub defs: SvgDefs,
     pub root: Vec<SvgNode>,
+    /// What the parse folded away when groups nested past `MAX_GROUP_DEPTH`; `None` otherwise.
+    pub collapse: Option<crate::parse::SvgCollapse>,
 }
 
 impl Default for SvgDocument {
@@ -607,6 +609,23 @@ impl Default for SvgDocument {
             height: None,
             defs: SvgDefs::default(),
             root: Vec::new(),
+            collapse: None,
+        }
+    }
+}
+
+impl SvgNode {
+    pub fn transform_mut(&mut self) -> &mut Transform2d {
+        match self {
+            SvgNode::Group(n) => &mut n.transform,
+            SvgNode::Path(n) => &mut n.transform,
+            SvgNode::Rect(n) => &mut n.transform,
+            SvgNode::Circle(n) => &mut n.transform,
+            SvgNode::Ellipse(n) => &mut n.transform,
+            SvgNode::Line(n) => &mut n.transform,
+            SvgNode::Polyline(n) => &mut n.transform,
+            SvgNode::Polygon(n) => &mut n.transform,
+            SvgNode::Use(n) => &mut n.transform,
         }
     }
 }

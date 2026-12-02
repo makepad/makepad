@@ -55,6 +55,7 @@ impl<'a> DerefMut for CxDraw<'a> {
 
 impl<'a> Drop for CxDraw<'a> {
     fn drop(&mut self) {
+        self.cx.is_in_draw_walk = false;
         if !self.fonts.borrow_mut().prepare_textures(self.cx) {
             self.cx.redraw_all();
         }
@@ -72,11 +73,12 @@ impl<'a> Drop for CxDraw<'a> {
 
 impl<'a> CxDraw<'a> {
     pub fn new(cx: &'a mut Cx, draw_event: &'a DrawEvent) -> Self {
+        cx.is_in_draw_walk = true;
         Self::lazy_construct_fonts(cx);
         Self::lazy_construct_nav_tree(cx);
         cx.begin_draw_context();
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
-        fonts.borrow_mut().prepare_atlases_if_needed(cx);
+        fonts.borrow_mut().prepare_atlases_if_needed(cx, draw_event);
         let nav_tree_rc = cx.get_global::<CxNavTreeRc>().clone();
         let mut scratch = cx.global::<CxDrawScratchPool>().0.pop().unwrap_or_default();
         scratch.pass_stack.reserve(16);
@@ -125,19 +127,36 @@ impl<'a> CxDraw<'a> {
         // a finished glyph upgrade (MSDF worker) raises the UI signal: redraw so the next draw
         // applies it, instead of keeping the stand-in glyphs until unrelated input
         cx.signal_hooks.push(|cx| {
-            // ... and a finished system font lookup (or index build) completes its families
-            let waiting = cx
+            // ... and a finished system font lookup (or the index build its text waited for)
+            // completes its families
+            // (fonts borrowed elsewhere count as waited for: the index's news is not lost)
+            let state = cx
                 .get_global_ref::<Rc<RefCell<Fonts>>>()
-                .and_then(|fonts| fonts.try_borrow().ok().map(|fonts| fonts.msdf_results_waiting()))
-                .unwrap_or(false)
-                | crate::text::system_faces::has_news(cx);
+                .map(|fonts| fonts.try_borrow().map(|fonts| (fonts.msdf_results_waiting(), fonts.system_index_waited())));
+            let (msdf, index_waited) = match state {
+                Some(Ok(state)) => state,
+                Some(Err(_)) => (false, true),
+                None => (false, false),
+            };
+            let waiting = msdf | crate::text::system_faces::has_news(cx, index_waited);
             if waiting {
                 cx.redraw_all();
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        cx.event_hooks.push(Fonts::handle_event);
+        #[cfg(target_arch = "wasm32")]
         cx.register_async_load_probe("glyph", |cx| {
             cx.get_global_ref::<Rc<RefCell<Fonts>>>()
                 .and_then(|fonts| fonts.try_borrow().ok().map(|fonts| fonts.pending_glyph_rasters()))
+                .unwrap_or(0)
+        });
+        // natively the HAL's "glyph" probe counts the requests it sent; this draw's own requests
+        // reach it only at the draw's end, so it asks for those here
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.hal_count_queued_glyph_requests(|cx| {
+            cx.get_global_ref::<Rc<RefCell<Fonts>>>()
+                .and_then(|fonts| fonts.try_borrow().ok().map(|fonts| fonts.queued_glyph_requests()))
                 .unwrap_or(0)
         });
         true
@@ -194,9 +213,28 @@ impl<'a> CxDraw<'a> {
     /// recorded again without it orphans the pass, which then stops painting
     /// (`Cx::pass_attachment_is_stale`).
     pub fn make_child_pass(&mut self, pass: &DrawPass) {
+        self.make_child_pass_id(pass.draw_pass_id());
+    }
+
+    /// Attach a pass by id, with the same per-draw ownership as [`Self::make_child_pass`].
+    pub fn make_child_pass_id(&mut self, id: DrawPassId) {
         let parent = self.pass_stack.last().unwrap().pass_id;
         let attached_by = self.draw_list_stack.last().cloned();
-        self.cx.attach_child_pass(pass.draw_pass_id(), parent, attached_by);
+        self.cx.attach_child_pass(id, parent, attached_by);
+    }
+
+    /// Declare that the pass being drawn samples `pass`'s output, on behalf
+    /// of the draw list being recorded. Call it on every draw that samples
+    /// the output so the read stays current when the list is recorded again.
+    pub fn read_pass(&mut self, pass: &DrawPass) {
+        self.read_pass_id(pass.draw_pass_id());
+    }
+
+    /// Declare a read by pass id, with the same per-draw ownership as [`Self::read_pass`].
+    pub fn read_pass_id(&mut self, id: DrawPassId) {
+        let reader = self.pass_stack.last().unwrap().pass_id;
+        let declared_by = self.draw_list_stack.last().copied();
+        self.cx.add_pass_reader(id, reader, declared_by);
     }
 
     pub fn begin_pass(&mut self, pass: &DrawPass, dpi_override: Option<f64>) {
@@ -270,6 +308,11 @@ impl<'a> CxDraw<'a> {
     /// [`CxDraw::make_child_pass`]).
     pub fn current_pass_id(&self) -> DrawPassId {
         self.pass_stack.last().unwrap().pass_id
+    }
+
+    /// Asks [`Cx::draw_shader_ready_in`] between beginning and ending the current pass.
+    pub fn draw_shader_ready_here(&self, shader: crate::makepad_platform::DrawShaderId) -> bool {
+        self.cx.draw_shader_ready_in(shader, self.current_pass_id())
     }
 
     pub fn current_pass_size(&self) -> Vec2d {

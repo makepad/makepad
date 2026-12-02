@@ -1800,6 +1800,8 @@ impl RichTextEditor {
     fn handle_key(&mut self, cx: &mut Cx, ke: KeyEvent) {
         let shift = ke.modifiers.shift;
         let primary = ke.modifiers.is_primary();
+        // select all, undo and redo: also the Mac-style Logo key off Apple
+        let edit = ke.modifiers.is_edit_primary();
         // Word-wise movement is alt on one platform and control on the
         // others, and neither means anything else on an arrow key.
         let word = ke.modifiers.alt || ke.modifiers.control;
@@ -1833,12 +1835,12 @@ impl RichTextEditor {
             KeyCode::Escape => {
                 cx.set_key_focus(Area::Empty);
             }
-            KeyCode::KeyA if primary => {
+            KeyCode::KeyA if edit => {
                 self.select_all(cx);
                 cx.widget_action(self.widget_uid(), RichTextEditorAction::SelectionChanged);
             }
-            KeyCode::KeyZ if primary && shift => self.redo(cx),
-            KeyCode::KeyZ if primary => self.undo(cx),
+            KeyCode::KeyZ if edit && shift => self.redo(cx),
+            KeyCode::KeyZ if edit => self.undo(cx),
             KeyCode::KeyB if primary => self.toggle_mark(cx, Mark::Bold),
             KeyCode::KeyI if primary => self.toggle_mark(cx, Mark::Italic),
             KeyCode::KeyU if primary => self.toggle_mark(cx, Mark::Underline),
@@ -2174,10 +2176,11 @@ impl Widget for RichTextEditor {
                 });
             }
             Hit::FingerDown(fe) if fe.device.is_primary_hit() => {
-                if self.editable {
+                // A mouse drag always selects text, but a touch drag on a page we can't edit still scrolls.
+                if self.editable || !fe.device.is_touch() {
                     cx.claim_finger_drag(fe.digit_id);
                 }
-                cx.set_key_focus(area);
+                cx.set_key_focus_from_user(area);
                 if let Some(pos) = self.pos_at(cx, fe.abs) {
                     let extend = fe.modifiers.shift;
                     self.move_to(cx, pos, extend);
@@ -2199,6 +2202,7 @@ impl Widget for RichTextEditor {
                 }
             }
             Hit::KeyFocus(_) => {
+                cx.set_key_focus_takes_text(area, self.editable);
                 self.redraw(cx);
             }
             Hit::KeyFocusLost(_) => {

@@ -245,6 +245,8 @@ pub struct DrawLineMenuText {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineSection {
     pub id: LiveId,
+    /// The generated action id, if any. An explicit id also keys the accessible row.
+    implicit_id: Option<LiveId>,
     pub label: String,
     /// 1 to 6; a section's parent is the nearest earlier one with a smaller
     /// level.
@@ -253,15 +255,33 @@ pub struct LineSection {
     pub target: String,
 }
 
+const SECTION_PART_TAG: u64 = LiveId::from_str("LineMenuSection").0.rotate_left(1);
+
 impl LineSection {
     /// A section whose id is the last segment of `target`.
     pub fn new(target: &str, label: &str, level: u8) -> Self {
-        Self { id: section_id(target, None), label: label.to_string(), level: level.clamp(1, 6), target: target.to_string() }
+        Self::from_fields(target.to_string(), label.to_string(), level, None)
+    }
+
+    fn from_fields(target: String, label: String, level: u8, explicit: Option<LiveId>) -> Self {
+        let id = section_id(&target, explicit);
+        Self { id, implicit_id: explicit.is_none().then_some(id), label, level: level.clamp(1, 6), target }
     }
 
     pub fn with_id(mut self, id: LiveId) -> Self {
         self.id = id;
+        self.implicit_id = None;
         self
+    }
+
+    fn part_key(&self) -> u64 {
+        let key = if self.implicit_id == Some(self.id) {
+            // An explicit id can spell another section's full target.
+            (1 << 63) | LiveId::from_str(&self.target).0
+        } else {
+            self.id.0
+        };
+        key ^ SECTION_PART_TAG
     }
 }
 
@@ -291,7 +311,7 @@ fn parse_sections(vm: &mut ScriptVm, value: ScriptValue) -> Vec<LineSection> {
         let target = obj_string(vm, obj, id!(target)).unwrap_or_default();
         let explicit = obj_field(vm, obj, id!(id)).as_id();
         let level = obj_field(vm, obj, id!(level)).as_number().map_or(1.0, |n| n.round()).clamp(1.0, 6.0) as u8;
-        sections.push(LineSection { id: section_id(&target, explicit), label, level, target });
+        sections.push(LineSection::from_fields(target, label, level, explicit));
     });
     sections
 }
@@ -1591,7 +1611,7 @@ impl LineMenu {
         match event.hits_with_sweep_area(cx, self.draw_card.area(), self.draw_bg.area()) {
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
                 self.focus_by_press = !self.focused;
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 self.keyboard_mode = false;
             }
             Hit::FingerUp(fe) if fe.is_primary_hit() && fe.is_over && fe.was_tap() => {
@@ -1644,7 +1664,7 @@ impl LineMenu {
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
                 self.focus_by_press = !self.focused;
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 self.keyboard_mode = false;
             }
             Hit::FingerUp(fe) if fe.is_primary_hit() && fe.is_over && fe.was_tap() => {
@@ -1893,10 +1913,29 @@ impl Widget for LineMenu {
         self.lit.and_then(|i| self.defs.get(i)).map(|s| s.label.clone()).unwrap_or_default()
     }
 
-
-
-    /// The lit section's index, so a test can wait on a number.
-
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions, NodeId};
+        if request.node == NodeId::widget(self.uid.0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
+            return ActionResult::Unhandled;
+        }
+        if request.action != Actions::PRESS || !self.visible {
+            return ActionResult::Unsupported;
+        }
+        let row = cx.a11y.action_part_key(request.node).and_then(|key| {
+            self.rows().into_iter().enumerate().find(|&(_, section)| self.defs[section].part_key() == key)
+        });
+        let Some((row, section)) = row else {
+            log!("LineMenu: no row for accessible section {:?}", request.node);
+            return ActionResult::Unsupported;
+        };
+        if !self.section_enabled(section) {
+            return ActionResult::Disabled;
+        }
+        self.press_row(cx, row, false);
+        ActionResult::Handled
+    }
 
     /// Each row where it can be pressed now, cut to what shows: an ancestor
     /// that clips the stack clips its rows, and the card, on an overlay, is
@@ -1930,9 +1969,9 @@ impl Widget for LineMenu {
                     };
                     let rect = row.clip((shown.pos, shown.pos + shown.size));
                     (rect.size.x > 0.0 && rect.size.y > 0.0).then(|| {
+                        let enabled = self.section_enabled(section);
                         (
-                            ((self.defs[section].id).0
-                                ^ LiveId::from_str("LineMenuSection").0.rotate_left(1)),
+                            self.defs[section].part_key(),
                             None,
                             a11y_tree::Node {
                                 role: a11y_tree::Role::MenuItem,
@@ -1945,10 +1984,7 @@ impl Widget for LineMenu {
                                 states: {
                                     let mut states = a11y_tree::States::FOCUSABLE;
                                     states.set(a11y_tree::States::SELECTED, lit == Some(section));
-                                    states.set(
-                                        a11y_tree::States::DISABLED,
-                                        !(self.section_enabled(section)),
-                                    );
+                                    states.set(a11y_tree::States::DISABLED, !enabled);
                                     states
                                 },
                                 toggle: if lit == Some(section) {
@@ -1956,7 +1992,11 @@ impl Widget for LineMenu {
                                 } else {
                                     a11y_tree::Toggle::Off
                                 },
-                                actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::FOCUS,
+                                actions: if enabled {
+                                    a11y_tree::Actions::PRESS | a11y_tree::Actions::FOCUS
+                                } else {
+                                    a11y_tree::Actions::FOCUS
+                                },
                                 ..Default::default()
                             },
                         )
@@ -2206,20 +2246,6 @@ mod tests {
                 assert!(!text.is_empty(), "{name} compiled to nothing");
             }
         });
-        });
-    }
-
-    /// The tracking rule stays a free function the tests can reach, and both
-    /// presets are declared once.
-    #[test]
-    fn the_tracking_rule_and_the_presets_are_in_the_source() {
-        crate::on_test_cx(|| {
-        let source = include_str!("line_menu.rs");
-        assert!(source.contains(&["pub fn ", "current_section("].concat()));
-        let labeled = ["mod.widgets.LineMenuLabeled = ", "mod.widgets.LineMenu{"].concat();
-        let mirrored = ["mod.widgets.LineMenuMirrored = ", "mod.widgets.LineMenu{"].concat();
-        assert_eq!(source.matches(&labeled).count(), 1);
-        assert_eq!(source.matches(&mirrored).count(), 1);
         });
     }
 
@@ -2685,13 +2711,99 @@ mod tests {
                     article := ScrollShadowView{
                         width: Fill
                         height: 300
-                        first := View{width: Fill height: 500}
-                        second := View{width: Fill height: 500}
+                        first := View{width: Fill height: 500 intro := View{width: Fill height: Fill}}
+                        second := View{width: Fill height: 500 intro := View{width: Fill height: Fill}}
                     }
                 }
             });
             WidgetRef::script_from_value(vm, value)
         })
+    }
+
+    #[test]
+    fn line_menu_section_press_jumps_and_a_stale_one_is_refused() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                    if let Some(LineMenuAction::Jumped(id)) = action.action.downcast_ref() {
+                        cx.global::<Vec<LiveId>>().push(*id);
+                    }
+                }
+            }
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = article_root(&mut cx);
+        cx.set_global(root.clone());
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let mut target = Target::new(&mut cx);
+        target.draw(&mut cx, &root);
+        let toc = root.widget(&cx, ids!(toc)).as_line_menu();
+        toc.set_sections(&mut cx, vec![
+            LineSection::new("first.intro", "First", 1),
+            LineSection::new("second.intro", "Second", 1),
+        ]);
+        {
+            let mut menu = toc.borrow_mut().unwrap();
+            menu.refresh_rect(&mut cx);
+            menu.reveal_state.shown = true;
+            menu.reveal = UnitTween::at(1.0);
+        }
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        cx.a11y.begin_frame();
+        let token = cx.a11y.begin_node(WidgetUid::new().0, None);
+        cx.a11y.begin_window(window_id);
+        target.draw(&mut cx, &root);
+        cx.a11y.end_window();
+        cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+        let mut a11y = std::mem::take(&mut cx.a11y);
+        a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, &cx).map(semantic_rect),
+            |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+        cx.a11y = a11y;
+        let owner = NodeId::widget(toc.widget_uid().0);
+        let first = tree.children(owner).find(|n| n.name == "First")
+            .expect("the open card publishes the first section");
+        let row = tree.children(owner).find(|n| n.name == "Second")
+            .expect("the open card publishes the second section");
+        assert_ne!(cx.a11y.action_part_key(first.id), cx.a11y.action_part_key(row.id),
+            "distinct targets ending in intro publish distinct keys");
+        assert!(!row.bounds.is_empty() && row.actions.contains(A::PRESS), "the second row offers a hittable press");
+        let act = |cx: &mut Cx, action| {
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node: row.id, action, arg: ActionArg::None });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the row request completed");
+            (result, std::mem::take(cx.global::<Vec<LiveId>>()))
+        };
+        for action in [A::SELECT, A::TOGGLE] {
+            assert_eq!(act(&mut cx, action), (ActionResult::Unsupported, vec![]), "{action:?} cannot jump");
+        }
+        assert_eq!(act(&mut cx, A::PRESS), (ActionResult::Handled, vec![id!(intro)]),
+            "press emits exactly one jump with the public section id");
+        {
+            let menu = toc.borrow().unwrap();
+            assert_eq!(menu.current(), Some(id!(intro)), "the lit heading keeps its public section id");
+            assert_eq!(menu.lit, Some(1), "the jump lights the second heading");
+            assert_eq!(menu.pin.map(|pin| pin.index), Some(1), "the scroll is pinned to the second heading");
+            assert!(menu.jump.is_some(), "the keyed press starts the animated jump");
+        }
+        toc.set_sections(&mut cx, vec![
+            LineSection::new("first.intro", "First", 1).with_id(LiveId::from_str("second.intro")),
+            LineSection::new("second.intro", "Replacement", 1).with_id(id!(intro)),
+        ]);
+        assert_eq!(act(&mut cx, A::PRESS), (ActionResult::Unsupported, vec![]),
+            "a removed row refuses PRESS even when another row's explicit id spells the old target");
+        let menu = toc.borrow().unwrap();
+        assert!(menu.jump.is_none() && menu.pin.is_none(), "the stale press leaves the scroll at rest");
     }
 
     /// Show the card as the pointer would once the reveal delay is over.

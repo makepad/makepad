@@ -8,6 +8,21 @@ use crate::{
 use makepad_svg::document::Transform2d;
 use makepad_svg::units::viewbox_transform;
 
+/// Parses a picture's SVG, and logs once when nested groups were folded into the depth bound.
+fn parse_svg_logged(svg_str: &str) -> SvgDocument {
+    let doc = svg::parse_svg(svg_str);
+    if let Some(c) = &doc.collapse {
+        log!(
+            "SVG: {} nested groups, {} folded into level {}; {} animations on folded groups not shown",
+            c.deepest,
+            c.groups,
+            makepad_svg::parse::MAX_GROUP_DEPTH,
+            c.animations_dropped
+        );
+    }
+    doc
+}
+
 script_mod! {
     use mod.pod.*
     use mod.math.*
@@ -223,6 +238,15 @@ pub struct DrawSvg {
     pub opacity: f32,
 }
 
+/// The content offset from `pos` that puts the content's origin on a device pixel. An icon
+/// drawn on its own grid (a 16-unit icon at 16 points) then keeps its edges on device pixels
+/// and its 1-unit strokes on half units crisp at every whole scale, wherever its box lands.
+fn device_anchor(pos: f64, offset: f32, dpi: f32) -> f32 {
+    let dpi = dpi.max(0.0001) as f64;
+    let origin = pos + offset as f64;
+    (offset as f64 + (origin * dpi).round() / dpi - origin) as f32
+}
+
 impl DrawSvg {
     pub fn draw_walk(&mut self, cx: &mut Cx2d, walk: Walk) -> Rect {
         self.load_svg(cx);
@@ -386,8 +410,8 @@ impl DrawSvg {
             };
 
             // Keep geometry local; rect_pos is the final anchor applied in the shader.
-            let offset_x = (tw - bw * sx) * 0.5 - bmin_x * sx;
-            let offset_y = (th - bh * sy) * 0.5 - bmin_y * sy;
+            let offset_x = device_anchor(rect.pos.x, (tw - bw * sx) * 0.5 - bmin_x * sx, dpi);
+            let offset_y = device_anchor(rect.pos.y, (th - bh * sy) * 0.5 - bmin_y * sy, dpi);
 
             // svg_scale at uniform offset 0..1, svg_offset at 2..3, svg_time
             // at 4, svg_rotation at 5
@@ -530,7 +554,7 @@ impl DrawSvg {
             Err(_) => return,
         };
 
-        let doc = svg::parse_svg(svg_str);
+        let doc = parse_svg_logged(svg_str);
         self.set_doc_bounds(&doc);
         self.has_animations = doc.has_animations();
         self.svg_doc = Some(doc);
@@ -538,7 +562,7 @@ impl DrawSvg {
     }
 
     pub fn load_from_str(&mut self, svg_str: &str) {
-        let doc = svg::parse_svg(svg_str);
+        let doc = parse_svg_logged(svg_str);
         self.set_doc_bounds(&doc);
         self.has_animations = doc.has_animations();
         self.svg_doc = Some(doc);
@@ -597,6 +621,71 @@ impl DrawSvg {
         match self.resolve_walk(walk) {
             Walk { width: Size::Fixed(w), height: Size::Fixed(h), .. } => Some(dvec2(w, h)),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cx_draw::CxDraw, draw_list_2d::{DrawList2d, DrawListExt}};
+
+    /// Wherever an icon's box lands, its content origin is on a device pixel, moved by at most
+    /// half of one.
+    #[test]
+    fn an_icon_origin_lands_on_a_device_pixel() {
+        for dpi in [1.0f32, 1.5, 2.0, 3.0] {
+            for (pos, offset) in [(10.25, 3.0f32), (7.7, 0.0), (0.0, 1.33), (101.49, -2.6)] {
+                let snapped = device_anchor(pos, offset, dpi);
+                let origin = (pos + snapped as f64) * dpi as f64;
+                assert!((origin - origin.round()).abs() < 1e-3, "dpi {dpi} pos {pos}: origin at {origin} device px");
+                assert!(((snapped - offset) * dpi).abs() <= 0.5 + 1e-4);
+            }
+        }
+    }
+
+    /// An icon kept outside the reloaded tree (an `AppIcon`'s cache, made from the type's
+    /// default) draws its kept mesh on the first frame after a live reload, and after the reload
+    /// that reverts it: the reload rebinds its shader from the type's new default, and the
+    /// geometry the icon binds stays the one it draws.
+    #[test]
+    fn a_held_icon_draws_its_kept_mesh_after_a_reload_and_a_revert() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let register = |vm: &mut ScriptVm| {
+            crate::makepad_platform::script::script_mod(vm);
+            crate::script_mod(vm);
+        };
+        cx.with_vm(register);
+        let mut icon = cx.with_vm(|vm| DrawSvg::script_new_with_default(vm));
+        icon.load_from_str(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="8" fill="#fff"/></svg>"##);
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut frame = |cx: &mut Cx, icon: &mut DrawSvg| {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(dvec2(64.0, 64.0), Layout::flow_down());
+            icon.draw_abs(&mut cx, Rect { pos: dvec2(8.0, 8.0), size: dvec2(48.0, 48.0) });
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        let reload = |cx: &mut Cx| {
+            cx.draw_shaders.reset_for_design_rerun();
+            cx.reload_generation += 1;
+            cx.with_vm(|vm| vm.with_reload(register));
+        };
+        frame(&mut cx, &mut icon);
+        assert_eq!(icon.meshes.len(), 1, "the first frame keeps one mesh");
+        let kept = icon.meshes[0].geometry.geometry_id();
+        assert_eq!(icon.draw_super.draw_vars.geometry_id, Some(kept), "the first frame draws the kept mesh");
+        for step in ["reload", "revert"] {
+            reload(&mut cx);
+            frame(&mut cx, &mut icon);
+            assert!(icon.draw_super.draw_vars.draw_shader_id.is_some(), "after the {step}: the icon has a shader");
+            assert_eq!(icon.draw_super.draw_vars.geometry_id, Some(kept), "after the {step}: its first frame draws the kept mesh");
         }
     }
 }

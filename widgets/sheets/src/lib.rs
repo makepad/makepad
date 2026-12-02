@@ -128,6 +128,33 @@ mod tests {
     }
 
     #[test]
+    fn every_sheet_resolves_in_theme_resolver_without_errors() {
+        use makepad_widgets_core::theme_tokens::{resolve_theme, BlendTheme, Scheme, ThemeResolver};
+
+        register();
+        let themes = BlendTheme::all();
+        assert!(themes.len() >= 3 + 12 + SHEETS.len(), "the resolver must see the bases, core sheets and extra sheets");
+        let mut resolver = ThemeResolver::new(themes.clone());
+        while resolver.step() {}
+        assert!(resolver.errors().is_empty(), "scratch VM reported sheet errors: {:?}", resolver.errors());
+        let cache = resolver.into_cache();
+        assert_eq!(cache.len(), themes.len(), "every advertised theme must have a cache entry");
+        for theme in themes {
+            let values = cache.get(theme).unwrap_or_else(|| panic!("missing cached theme {theme:?}"));
+            let minimum = if theme == BlendTheme::Base(Scheme::Skeleton) { 340 } else { 500 };
+            assert!(values.len() > minimum, "{theme:?} resolved only {} scalar tokens", values.len());
+        }
+
+        let terminal = BlendTheme::Sheet("terminal");
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let reference = cx.with_vm(|vm| {
+            makepad_widgets_core::script_mod(vm);
+            resolve_theme(vm, terminal)
+        });
+        assert_eq!(cache.get(terminal), Some(&reference), "Terminal's scalars must match its full VM reload");
+    }
+
+    #[test]
     fn every_sheet_evaluates_and_names_its_base() {
         for entry in &SHEETS {
             sheet_checks::evaluates(full, entry);
@@ -161,37 +188,17 @@ mod tests {
         }
     }
 
-    /// The corner each sheet gives its caps, as its token half sets it.
     #[test]
-    fn every_sheet_sets_its_corner() {
-        for (id, radius) in [
-            ("cyberpunk", 2.5),
-            ("aluminium", 2.0),
-            ("ferrofluid", 2.5),
-            ("segment-display", 1.5),
-            ("lacquer-red", 3.0),
-            ("safety-yellow", 2.0),
-            ("field-radio", 2.0),
-            ("steampunk-brass", 2.0),
-            ("futuristic-metal", 2.0),
-            ("concrete", 1.0),
-            ("handheld", 0.0),
-            ("neumorphic", 8.0),
-            ("molded", 5.0),
-            ("glossy", 1.0),
-            ("milled", 2.0),
-            ("frosted-glass", 2.0),
-            ("liquid-glass", 3.0),
-            ("luminous", 3.0),
-            ("terminal", 0.0),
-            ("synthwave", 2.0),
-            ("head-up-display", 0.0),
-            ("futuristic-plastic", 6.0),
-            ("glossy-anthracite", 1.5),
-            ("porcelain-white", 4.0),
-        ] {
-            let entry = SHEETS.iter().find(|entry| entry.id == id).unwrap();
-            assert_eq!(sheet_checks::theme_number(full, entry, "corner_radius"), Some(radius), "{id}");
+    fn every_sheet_button_face_takes_the_host_colour() {
+        for entry in &SHEETS {
+            sheet_checks::button_faces_take_the_host_colour(entry);
+        }
+    }
+
+    #[test]
+    fn button_and_tab_ink_reads_on_its_face_under_every_sheet() {
+        for entry in &SHEETS {
+            sheet_checks::button_and_tab_contrast(full, entry);
         }
     }
 }

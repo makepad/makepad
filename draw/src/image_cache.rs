@@ -1,27 +1,14 @@
 use crate::makepad_platform::*;
-use makepad_gif::{ColorOutput, DecodeOptions, DisposalMethod};
-use makepad_webp::WebPDecoder;
-use makepad_zune_bmp::BmpDecoder;
-use makepad_zune_jpeg::JpegDecoder;
-use makepad_zune_png::makepad_zune_core::bytestream::ZCursor;
-use makepad_zune_png::makepad_zune_core::options::DecoderOptions;
-use makepad_zune_png::{BlendOp, DisposeOp, PngDecoder};
-use makepad_zune_qoi::QoiDecoder;
+// The pictures' decoding is its own crate (no platform), which headless tools read pictures
+// through too; this file makes textures of what it decodes.
+use makepad_image_decode::{self as decode, checked_pixel_count, checked_pixel_count_with_limit, checked_rgba_byte_len, Decoded, MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_FRAMES};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::error::Error;
-use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
-pub use makepad_gif::DecodingError as GifDecodeErrors;
-pub use makepad_webp::DecodingError as WebpDecodeErrors;
-pub use makepad_zune_bmp::BmpDecoderErrors;
-pub use makepad_zune_jpeg::errors::DecodeErrors as JpgDecodeErrors;
-pub use makepad_zune_png::error::PngDecodeErrors;
-pub use makepad_zune_qoi::QoiErrors;
+pub use makepad_image_decode::{image_size_by_data, is_animated_image, BmpDecoderErrors, GifDecodeErrors, ImageError, JpgDecodeErrors, PngDecodeErrors, QoiErrors, WebpDecodeErrors};
 
 #[derive(Debug, Default, Clone)]
 pub struct ImageBuffer {
@@ -31,7 +18,7 @@ pub struct ImageBuffer {
     pub animation: Option<TextureAnimation>,
     /// `Some(n)` when `data` holds the full concatenated mip chain (level 0 first,
     /// highest level `n`) instead of level 0 only. Set by
-    /// [`ImageBuffer::build_cpu_mip_chain_if_uploaded`].
+    /// [`ImageBuffer::prepare_for_texture`].
     max_level: Option<usize>,
     /// The size of the image (or of each animation frame) before it was shrunk, if it was.
     natural_size: Option<(usize, usize)>,
@@ -191,71 +178,7 @@ impl PendingDecode {
     }
 }
 
-/// Hard upper bound on a decoded image's width or height (per side). Matches
-/// zune's default cap; lets us reject decompression-bomb headers before
-/// allocating anything.
-const MAX_IMAGE_DIMENSION: usize = 16384;
-/// Hard upper bound on a decoded image or animation atlas in bytes. Browser
-/// textures have a tighter admission limit; native retains the existing 1 GiB
-/// cap (the RGBA size of a 16384x16384 image). Other 32-bit targets (e.g.,
-/// armv7 Android) get 128 MiB (32 MP): decoding holds a few buffers of up to
-/// this size at once, and several 1 GiB ones don't fit in a 32-bit address
-/// space, so an oversized image would abort the app instead of failing.
-const WEB_MAX_IMAGE_DECODED_BYTES: usize = 64 * 1024 * 1024;
-const NATIVE_32BIT_MAX_IMAGE_DECODED_BYTES: usize = 128 * 1024 * 1024;
-const NATIVE_MAX_IMAGE_DECODED_BYTES: usize = 1024 * 1024 * 1024;
-const MAX_IMAGE_DECODED_BYTES: usize = if cfg!(target_arch = "wasm32") {
-    WEB_MAX_IMAGE_DECODED_BYTES
-} else if cfg!(target_pointer_width = "32") {
-    NATIVE_32BIT_MAX_IMAGE_DECODED_BYTES
-} else {
-    NATIVE_MAX_IMAGE_DECODED_BYTES
-};
-const IMAGE_RGBA_BYTES_PER_PIXEL: usize = std::mem::size_of::<u32>();
-/// Hard upper bound on total pixels in a decoded buffer or animation atlas.
-const MAX_IMAGE_PIXELS: usize = MAX_IMAGE_DECODED_BYTES / IMAGE_RGBA_BYTES_PER_PIXEL;
-/// Hard upper bound on animation frames. Pixel caps alone do not account for
-/// per-frame Vec overhead, which matters for malicious tiny-frame animations.
-const MAX_IMAGE_FRAMES: usize = 4096;
 const MAX_SVG_SNIFF_BYTES: usize = 4096;
-
-fn decoder_options() -> DecoderOptions {
-    DecoderOptions::default()
-        .set_max_width(MAX_IMAGE_DIMENSION)
-        .set_max_height(MAX_IMAGE_DIMENSION)
-}
-
-fn png_decoder_options() -> DecoderOptions {
-    decoder_options().png_set_strip_to_8bit(true)
-}
-
-fn checked_rgba_byte_len(pixel_count: usize, max_decoded_bytes: usize) -> Option<usize> {
-    pixel_count
-        .checked_mul(IMAGE_RGBA_BYTES_PER_PIXEL)
-        .filter(|&bytes| bytes <= max_decoded_bytes)
-}
-
-/// Validates `width`/`height` against the supplied decoded-byte policy and
-/// returns `width * height`, rejecting invalid dimensions before allocation.
-fn checked_pixel_count_with_limit(
-    width: usize,
-    height: usize,
-    max_decoded_bytes: usize,
-) -> Result<usize, ImageError> {
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
-        return Err(ImageError::DimensionsTooLarge { width, height });
-    }
-    let pixels = width
-        .checked_mul(height)
-        .ok_or(ImageError::DimensionsTooLarge { width, height })?;
-    checked_rgba_byte_len(pixels, max_decoded_bytes)
-        .map(|_| pixels)
-        .ok_or(ImageError::DimensionsTooLarge { width, height })
-}
-
-fn checked_pixel_count(width: usize, height: usize) -> Result<usize, ImageError> {
-    checked_pixel_count_with_limit(width, height, MAX_IMAGE_DECODED_BYTES)
-}
 
 /// Computes an animation atlas's `(total_width, total_height)` for `frame_count`
 /// frames of `width`x`height`. Rejects zero-width frames (avoids divide-by-zero)
@@ -402,15 +325,13 @@ impl ImageBuffer {
         })
     }
 
-    /// Expands `data` from level 0 to the full concatenated mip chain when the current
-    /// configuration actually uploads CPU-built mips: a static image, with mipmaps
-    /// enabled, on a backend that reads levels past 0. Idempotent. Called from the
-    /// decode worker so the box-filter cost stays off the UI thread.
-    fn build_cpu_mip_chain_if_uploaded(&mut self) {
+    fn prepare_cpu_mip_chain(&mut self) {
         if self.max_level.is_some()
             || self.animation.is_some()
+            || self.width == 0
+            || self.height == 0
+            || self.data.len() < self.width.saturating_mul(self.height)
             || !backend_uploads_cpu_mip_chain()
-            || !image_cache_use_mipmaps()
         {
             return;
         }
@@ -420,17 +341,27 @@ impl ImageBuffer {
         self.max_level = Some(max_level);
     }
 
+    /// Performs any CPU-side pixel preparation that [`ImageBuffer::into_new_texture`]
+    /// would otherwise run on the UI thread (building the concatenated mip chain when
+    /// the current configuration uploads CPU-built mips). Idempotent, requires no `Cx`,
+    /// and intended for decode workers before handing the buffer to the UI thread.
+    pub fn prepare_for_texture(&mut self) {
+        if image_cache_use_mipmaps() {
+            self.prepare_cpu_mip_chain();
+        }
+    }
+
     pub fn into_new_texture(mut self, cx: &mut Cx) -> Texture {
         // Mipmap static images (not animations — frames must not bleed across mip levels) to avoid aliasing when minified.
         let format = if self.animation.is_none() && image_cache_use_mipmaps() {
-            self.build_cpu_mip_chain_if_uploaded();
+            self.prepare_for_texture();
             let max_level = self
                 .max_level
                 .unwrap_or_else(|| mip_chain_max_level(self.width, self.height));
             TextureFormat::VecMipBGRAu8_32 {
                 width: self.width,
                 height: self.height,
-                data: Some(self.data),
+                data: Some(self.data.into()),
                 max_level: Some(max_level),
                 wrap: TextureWrap::ClampToEdge,
                 updated: TextureUpdated::Full,
@@ -467,12 +398,7 @@ impl ImageBuffer {
         if self.animation.is_some() {
             return self.into_new_texture(cx);
         }
-        if self.max_level.is_none() && backend_uploads_cpu_mip_chain() {
-            let level0 = std::mem::take(&mut self.data);
-            let (data, max_level) = generate_bgra_mip_chain(self.width, self.height, level0);
-            self.data = data;
-            self.max_level = Some(max_level);
-        }
+        self.prepare_cpu_mip_chain();
         let max_level = self
             .max_level
             .unwrap_or_else(|| mip_chain_max_level(self.width, self.height));
@@ -481,7 +407,7 @@ impl ImageBuffer {
             TextureFormat::VecMipBGRAu8_32 {
                 width: self.width,
                 height: self.height,
-                data: Some(self.data),
+                data: Some(self.data.into()),
                 max_level: Some(max_level),
                 wrap,
                 updated: TextureUpdated::Full,
@@ -489,273 +415,42 @@ impl ImageBuffer {
         )
     }
 
-    pub fn from_png(data: &[u8]) -> Result<Self, ImageError> {
-        let cursor = ZCursor::new(data);
-        // 16-bit PNGs (e.g. HDR iPhone screenshots) decode as u16 and fail our u8 path; strip to 8-bit.
-        let mut decoder = PngDecoder::new_with_options(cursor, png_decoder_options());
-        decoder.decode_headers()?;
-        let (width, height) =
-            decoder
-                .dimensions()
-                .ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic(
-                    "Failed to get PNG image dimensions",
-                )))?;
-        checked_pixel_count(width, height)?;
-
-        if decoder.is_animated() {
-            return Self::decode_animated_png(&mut decoder);
+    /// A decoded picture as a texture's pixels: its one picture, or its frames in an atlas.
+    pub fn from_decoded(decoded: Decoded) -> Result<Self, ImageError> {
+        let Decoded { width, height, mut frames, delays } = decoded;
+        if frames.len() >= 2 {
+            return Self::pack_animation_atlas(frames, delays, width, height);
         }
-
-        let image = decoder.decode()?;
-        let decoded_data =
-            image
-                .u8()
-                .ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic(
-                    "Failed to decode PNG image data as a slice of u8 bytes",
-                )))?;
-        let buffer = Self::new(&decoded_data, width, height)?;
-        Ok(orient(buffer, decoder.info().and_then(|i| i.exif.as_deref())))
+        let frame = frames.pop().ok_or(ImageError::EmptyData)?;
+        Self::new(&frame, width, height)
     }
 
-    /// Decodes an animated PNG by drawing each frame onto a canvas the way browsers do
-    /// (blending it, then disposing of it), and packs those into an atlas like GIF/WebP.
-    fn decode_animated_png<T: makepad_zune_png::makepad_zune_core::bytestream::ZByteReaderTrait>(
-        decoder: &mut PngDecoder<T>,
-    ) -> Result<ImageBuffer, ImageError> {
-        let colorspace =
-            decoder
-                .colorspace()
-                .ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic(
-                    "Failed to get animated PNG colorspace",
-                )))?;
-        let (width, height) =
-            decoder
-                .dimensions()
-                .ok_or(ImageError::PngDecode(PngDecodeErrors::GenericStatic(
-                    "Failed to get animated PNG image dimensions",
-                )))?;
-        let num_components = colorspace.num_components();
-        let frame_pixels = checked_pixel_count(width, height)?;
-        let max_frames = (MAX_IMAGE_PIXELS / frame_pixels).max(1).min(MAX_IMAGE_FRAMES);
-        let mut canvas = vec![0u8; frame_pixels * IMAGE_RGBA_BYTES_PER_PIXEL];
-        let mut frames = Vec::new();
-        let mut frame_delays = Vec::new();
-
-        while decoder.more_frames() {
-            decoder.decode_headers()?;
-            let frame = decoder.frame_info().ok_or(ImageError::PngDecode(
-                PngDecodeErrors::GenericStatic("Failed to get animated PNG frame info"),
-            ))?;
-            let pixels = decoder.decode_raw()?;
-            // A default image that isn't part of the animation is only there for viewers without APNG support.
-            if !frame.is_part_of_seq {
-                continue;
-            }
-            if frames.len() >= max_frames {
-                return Err(ImageError::DimensionsTooLarge { width, height });
-            }
-            if frame.width == 0
-                || frame.height == 0
-                || frame.x_offset + frame.width > width
-                || frame.y_offset + frame.height > height
-                || pixels.len() < frame.width * frame.height * num_components
-            {
-                return Err(ImageError::PngDecode(PngDecodeErrors::GenericStatic(
-                    "Animated PNG frame doesn't fit within the image",
-                )));
-            }
-            let frame_rgba = match num_components {
-                4 => pixels,
-                3 => rgb_to_rgba(&pixels),
-                2 => pixels.chunks_exact(2).flat_map(|la| [la[0], la[0], la[0], la[1]]).collect(),
-                1 => pixels.iter().flat_map(|&l| [l, l, l, 0xFF]).collect(),
-                unsupported => return Err(ImageError::InvalidPixelAlignment(unsupported)),
-            };
-            // A first frame that asks to be disposed to the "previous" frame is disposed to the background instead.
-            let previous_canvas = (frame.dispose_op == DisposeOp::Previous && !frames.is_empty())
-                .then(|| canvas.clone());
-            for (y, src_row) in frame_rgba.chunks_exact(frame.width * 4).take(frame.height).enumerate() {
-                let dst_start = ((frame.y_offset + y) * width + frame.x_offset) * 4;
-                let dst_row = &mut canvas[dst_start..dst_start + frame.width * 4];
-                match frame.blend_op {
-                    BlendOp::Source => dst_row.copy_from_slice(src_row),
-                    BlendOp::Over => {
-                        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                            blend_rgba_over(dst, src);
-                        }
-                    }
-                }
-            }
-            frames.push(canvas.clone());
-            // A delay denominator of 0 means hundredths of a second.
-            let delay_denom = if frame.delay_denom == 0 { 100 } else { frame.delay_denom };
-            frame_delays.push(f64::from(frame.delay_num) / f64::from(delay_denom));
-
-            match (frame.dispose_op, previous_canvas) {
-                (DisposeOp::None, _) => {}
-                (DisposeOp::Previous, Some(previous_canvas)) => canvas = previous_canvas,
-                (DisposeOp::Background | DisposeOp::Previous, _) => {
-                    for y in frame.y_offset..frame.y_offset + frame.height {
-                        let row_start = (y * width + frame.x_offset) * 4;
-                        canvas[row_start..row_start + frame.width * 4].fill(0);
-                    }
-                }
-            }
-        }
-
-        match frames.len() {
-            0 => Err(ImageError::PngDecode(PngDecodeErrors::GenericStatic(
-                "Animated PNG had no frames",
-            ))),
-            1 => Self::new(&frames[0], width, height),
-            _ => Self::pack_animation_atlas(frames, frame_delays, width, height),
-        }
+    pub fn from_png(data: &[u8]) -> Result<Self, ImageError> {
+        Self::from_decoded(decode::decode_png(data, &decode::Limits::DEFAULT)?)
     }
 
     pub fn from_webp(data: &[u8]) -> Result<Self, ImageError> {
-        let cursor = std::io::Cursor::new(data);
-        let mut decoder =
-            WebPDecoder::new(std::io::BufReader::new(cursor)).map_err(ImageError::WebpDecode)?;
-        decoder.set_memory_limit(MAX_IMAGE_PIXELS * 4);
-        let (width, height) = decoder.dimensions();
-        let (width, height) = (width as usize, height as usize);
-        let frame_pixels = checked_pixel_count(width, height)?;
-        let buf_size = decoder
-            .output_buffer_size()
-            .filter(|&len| len <= MAX_IMAGE_DECODED_BYTES)
-            .ok_or(ImageError::WebpDecode(WebpDecodeErrors::ImageTooLarge))?;
-
-        if !decoder.is_animated() {
-            let mut buf = vec![0u8; buf_size];
-            decoder.read_image(&mut buf).map_err(ImageError::WebpDecode)?;
-            let buffer = Self::new(&buf, width, height)?;
-            let exif = decoder.exif_metadata().ok().flatten();
-            return Ok(orient(buffer, exif.as_deref()));
-        }
-
-        // Animated WebP: the decoder composites each frame onto its own canvas,
-        // so we just collect each composited frame (as RGBA) and its delay, then
-        // pack them into an animation atlas like GIF/APNG.
-        let has_alpha = decoder.has_alpha();
-        let max_frames = (MAX_IMAGE_PIXELS / frame_pixels).max(1).min(MAX_IMAGE_FRAMES);
-        let num_frames = decoder.num_frames() as usize;
-        if num_frames > max_frames {
-            return Err(ImageError::DimensionsTooLarge { width, height });
-        }
-        // Browsers ignore the file's background color and clear disposed frames to transparent.
-        // Without a background color, the decoder never clears them at all.
-        decoder
-            .set_background_color([0, 0, 0, 0])
-            .map_err(ImageError::WebpDecode)?;
-        decoder.reset_animation();
-        let mut frames: Vec<Vec<u8>> = Vec::new();
-        let mut frame_delays: Vec<f64> = Vec::new();
-        for _ in 0..num_frames {
-            let mut buf = vec![0u8; buf_size];
-            match decoder.read_frame(&mut buf) {
-                Ok(delay_ms) => {
-                    if frames.len() >= max_frames {
-                        return Err(ImageError::DimensionsTooLarge { width, height });
-                    }
-                    frame_delays
-                        .push(if delay_ms == 0 { 0.1 } else { f64::from(delay_ms) * 0.001 });
-                    frames.push(if has_alpha { buf } else { rgb_to_rgba(&buf) });
-                }
-                Err(WebpDecodeErrors::NoMoreFrames) => break,
-                Err(err) => return Err(ImageError::WebpDecode(err)),
-            }
-        }
-
-        if frames.len() >= 2 {
-            Self::pack_animation_atlas(frames, frame_delays, width, height)
-        } else if let Some(frame) = frames.first() {
-            Self::new(frame, width, height)
-        } else {
-            Err(ImageError::WebpDecode(WebpDecodeErrors::NoMoreFrames))
-        }
+        Self::from_decoded(decode::decode_webp(data, &decode::Limits::DEFAULT)?)
     }
 
     pub fn from_gif(data: &[u8]) -> Result<Self, ImageError> {
-        let mut options = DecodeOptions::new();
-        options.set_color_output(ColorOutput::RGBA);
-        let mut decoder = options
-            .read_info(std::io::Cursor::new(data))
-            .map_err(ImageError::GifDecode)?;
-        let width = decoder.width() as usize;
-        let height = decoder.height() as usize;
-        let frame_pixels = checked_pixel_count(width, height)?;
-        let max_frames = (MAX_IMAGE_PIXELS / frame_pixels).max(1).min(MAX_IMAGE_FRAMES);
-        let mut frames = Vec::new();
-        let mut frame_delays = Vec::new();
-        let mut canvas = vec![0u8; frame_pixels * IMAGE_RGBA_BYTES_PER_PIXEL];
+        Self::from_decoded(decode::decode_gif(data, &decode::Limits::DEFAULT)?)
+    }
 
-        while let Some(frame) = decoder.read_next_frame().map_err(ImageError::GifDecode)? {
-            if frames.len() >= max_frames {
-                return Err(ImageError::DimensionsTooLarge { width, height });
-            }
-            let delay = if frame.delay == 0 {
-                0.1
-            } else {
-                f64::from(frame.delay) * 0.01
-            };
-            let restore = (frame.dispose == DisposalMethod::Previous).then(|| canvas.clone());
-            let frame_left = frame.left as usize;
-            let frame_top = frame.top as usize;
-            let frame_width = frame.width as usize;
-            let frame_height = frame.height as usize;
-            for y in 0..frame_height {
-                let dst_y = frame_top + y;
-                if dst_y >= height {
-                    continue;
-                }
-                for x in 0..frame_width {
-                    let dst_x = frame_left + x;
-                    if dst_x >= width {
-                        continue;
-                    }
-                    let src = (y * frame_width + x) * 4;
-                    let dst = (dst_y * width + dst_x) * 4;
-                    let rgba = &frame.buffer[src..src + 4];
-                    if rgba[3] != 0 {
-                        canvas[dst..dst + 4].copy_from_slice(rgba);
-                    }
-                }
-            }
+    pub fn from_jpg(data: &[u8]) -> Result<Self, ImageError> {
+        Self::from_decoded(decode::decode_jpg(data, &decode::Limits::DEFAULT)?)
+    }
 
-            frames.push(canvas.clone());
-            frame_delays.push(delay);
+    pub fn from_bmp(data: &[u8]) -> Result<Self, ImageError> {
+        Self::from_decoded(decode::decode_bmp(data, &decode::Limits::DEFAULT)?)
+    }
 
-            match frame.dispose {
-                DisposalMethod::Background => {
-                    for y in 0..frame_height {
-                        let dst_y = frame_top + y;
-                        if dst_y >= height {
-                            continue;
-                        }
-                        for x in 0..frame_width {
-                            let dst_x = frame_left + x;
-                            if dst_x >= width {
-                                continue;
-                            }
-                            let dst = (dst_y * width + dst_x) * 4;
-                            canvas[dst..dst + 4].fill(0);
-                        }
-                    }
-                }
-                DisposalMethod::Previous => {
-                    if let Some(restore) = restore {
-                        canvas = restore;
-                    }
-                }
-                _ => {}
-            }
-        }
+    pub fn from_qoi(data: &[u8]) -> Result<Self, ImageError> {
+        Self::from_decoded(decode::decode_qoi(data, &decode::Limits::DEFAULT)?)
+    }
 
-        if frames.len() <= 1 {
-            let rgba = frames.first().map(Vec::as_slice).unwrap_or(&canvas);
-            return Self::new(rgba, width, height);
-        }
-        Self::pack_animation_atlas(frames, frame_delays, width, height)
+    pub fn from_ico(data: &[u8]) -> Result<Self, ImageError> {
+        Self::from_decoded(decode::decode_ico(data, &decode::Limits::DEFAULT)?)
     }
 
     /// Packs multi-frame animation `frames` (each a full-canvas RGBA buffer of
@@ -859,60 +554,6 @@ impl ImageBuffer {
             natural_size: Some(frame_size),
         })
     }
-
-    pub fn from_jpg(data: &[u8]) -> Result<Self, ImageError> {
-        let cursor = ZCursor::new(data);
-        let mut decoder = JpegDecoder::new_with_options(cursor, decoder_options());
-        decoder.decode_headers().map_err(ImageError::JpgDecode)?;
-        let (width, height) = decoder.dimensions().ok_or(ImageError::JpgDecode(
-            JpgDecodeErrors::FormatStatic("Failed to decode JPG image dimensions"),
-        ))?;
-        checked_pixel_count(width, height)?;
-        let pixels = decoder.decode().map_err(ImageError::JpgDecode)?;
-        let buffer = ImageBuffer::new(&pixels, width, height)?;
-        Ok(orient(buffer, decoder.exif().map(Vec::as_slice)))
-    }
-
-    pub fn from_bmp(data: &[u8]) -> Result<Self, ImageError> {
-        let cursor = ZCursor::new(data);
-        let mut decoder = BmpDecoder::new_with_options(cursor, decoder_options());
-        decoder.decode_headers().map_err(ImageError::BmpDecode)?;
-        let (width, height) =
-            decoder
-                .dimensions()
-                .ok_or(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic(
-                    "Failed to get BMP image dimensions",
-                )))?;
-        checked_pixel_count(width, height)?;
-        let pixels = decoder.decode().map_err(ImageError::BmpDecode)?;
-        Self::new(&pixels, width, height)
-    }
-
-    pub fn from_qoi(data: &[u8]) -> Result<Self, ImageError> {
-        let cursor = ZCursor::new(data);
-        let mut decoder = QoiDecoder::new_with_options(cursor, decoder_options());
-        decoder.decode_headers().map_err(ImageError::QoiDecode)?;
-        let (width, height) =
-            decoder
-                .get_dimensions()
-                .ok_or(ImageError::QoiDecode(QoiErrors::GenericStatic(
-                    "Failed to get QOI image dimensions",
-                )))?;
-        checked_pixel_count(width, height)?;
-        let pixels = decoder.decode().map_err(ImageError::QoiDecode)?;
-        Self::new(&pixels, width, height)
-    }
-
-    pub fn from_ico(data: &[u8]) -> Result<Self, ImageError> {
-        let (offset, len, _width, height) =
-            ico_best_entry(data).ok_or(ImageError::UnsupportedFormat)?;
-        let payload = &data[offset..offset + len];
-        if detect_image_format(payload) == Some("png") {
-            ImageBuffer::from_png(payload)
-        } else {
-            ImageBuffer::from_bmp(&ico_dib_to_bmp(payload, height)?)
-        }
-    }
 }
 
 pub enum ImageCacheEntry {
@@ -926,11 +567,31 @@ pub struct AsyncImageLoad {
     pub result: RefCell<Option<Result<ImageBuffer, ImageError>>>,
 }
 
+/// Maximum encoded size of an SVG document.
+pub const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
+
+/// An SVG file's bytes as the cache holds them.
+#[derive(Clone, Debug)]
+pub enum SvgFile {
+    Reading,
+    Ready(Arc<Vec<u8>>),
+    Failed,
+}
+
+/// A cached SVG read has finished.
+#[derive(Debug)]
+pub struct AsyncSvgLoad {
+    pub path: PathBuf,
+}
+
 pub struct ImageCache {
     pub map: HashMap<PathBuf, ImageCacheEntry>,
     /// Decodes staged newest-first in front of the runtime pool's light
     /// lane; a re-request of the same path replaces the staged decode.
     pub decode_queue: TaskQueue<PathBuf>,
+    svg_files: Arc<Mutex<HashMap<PathBuf, SvgFile>>>,
+    // Eviction invalidates the worker's weak ticket before another read of the same path.
+    svg_read_tickets: HashMap<PathBuf, Arc<()>>,
     pub pending_http_requests: HashMap<LiveId, PathBuf>,
     /// Paths inserted during event `fresh_event`. Eviction spares them: the
     /// widget waiting on a decode picks its texture up from the cache later
@@ -975,7 +636,9 @@ impl ImageCache {
     pub fn new() -> Self {
         Self {
             map: HashMap::new(),
-            decode_queue: TaskQueue::new(Lane::Light, MAX_POOL_WORKERS, 1024),
+            decode_queue: TaskQueue::new(Class::Visible, available_parallelism().get().saturating_sub(1).max(1), 1024),
+            svg_files: Default::default(),
+            svg_read_tickets: HashMap::new(),
             pending_http_requests: HashMap::new(),
             fresh: Vec::new(),
             fresh_event: 0,
@@ -1071,41 +734,9 @@ fn evict_image_cache_if_oversized(cx: &mut Cx, inserted: &Path) {
         .evict_loaded_if_oversized(loaded);
 }
 
-#[derive(Debug)]
-pub enum ImageError {
-    EmptyData,
-    InvalidPixelAlignment(usize),
-    JpgDecode(JpgDecodeErrors),
-    PathNotFound(PathBuf),
-    PngDecode(PngDecodeErrors),
-    GifDecode(GifDecodeErrors),
-    WebpDecode(WebpDecodeErrors),
-    BmpDecode(BmpDecoderErrors),
-    QoiDecode(QoiErrors),
-    DimensionsTooLarge { width: usize, height: usize },
-    DataTooLarge { bytes: usize, limit: usize },
-    UnsupportedFormat,
-    Http(String),
-    Worker(String),
-}
-
 pub enum AsyncLoadResult {
     Loading(usize, usize),
     Loaded,
-}
-
-impl Error for ImageError {}
-
-impl From<PngDecodeErrors> for ImageError {
-    fn from(value: PngDecodeErrors) -> Self {
-        Self::PngDecode(value)
-    }
-}
-
-impl std::fmt::Display for ImageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
 }
 
 fn image_decode_debug_enabled() -> bool {
@@ -1142,166 +773,6 @@ fn headless_mode_enabled() -> bool {
     })
 }
 
-// Pick the largest image entry from an ICO directory, returning its payload's
-// (offset, length, height). Height comes from the directory entry since the
-// embedded DIB doubles its own height to cover a trailing AND mask.
-fn ico_best_entry(data: &[u8]) -> Option<(usize, usize, u32, u32)> {
-    if data.len() < 6 {
-        return None;
-    }
-    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
-    let mut best: Option<(usize, usize, u32, u32, u32)> = None; // offset, len, width, height, score
-    for i in 0..count {
-        let e = 6 + i * 16;
-        if e + 16 > data.len() {
-            break;
-        }
-        let width = if data[e] == 0 { 256 } else { data[e] as u32 };
-        let height = if data[e + 1] == 0 { 256 } else { data[e + 1] as u32 };
-        let bit_count = u16::from_le_bytes([data[e + 6], data[e + 7]]) as u32;
-        let len =
-            u32::from_le_bytes([data[e + 8], data[e + 9], data[e + 10], data[e + 11]]) as usize;
-        let offset =
-            u32::from_le_bytes([data[e + 12], data[e + 13], data[e + 14], data[e + 15]]) as usize;
-        if len == 0 || offset.saturating_add(len) > data.len() {
-            continue;
-        }
-        let score = width * height * 64 + bit_count;
-        if best.is_none_or(|(.., s)| score > s) {
-            best = Some((offset, len, width, height, score));
-        }
-    }
-    best.map(|(offset, len, width, height, _)| (offset, len, width, height))
-}
-
-// Wrap an ICO's bare DIB (a BITMAPINFOHEADER and pixels with no BMP file header)
-// into a standalone BMP the BMP decoder can read. The DIB doubles its height for
-// a trailing 1bpp AND mask we skip, so restore the real height from the directory.
-fn ico_dib_to_bmp(dib: &[u8], real_height: u32) -> Result<Vec<u8>, ImageError> {
-    if dib.len() < 40 {
-        return Err(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic(
-            "ICO DIB header too small",
-        )));
-    }
-    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
-    if header_size < 40 || header_size > dib.len() {
-        return Err(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic(
-            "ICO DIB header has invalid size",
-        )));
-    }
-    let bit_count = u16::from_le_bytes([dib[14], dib[15]]) as u32;
-    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
-    let mut clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
-    if bit_count <= 8 && clr_used == 0 {
-        clr_used = 1usize << bit_count;
-    }
-    if bit_count <= 8 && clr_used > (1usize << bit_count) {
-        return Err(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic(
-            "ICO DIB palette is too large",
-        )));
-    }
-    let palette_bytes = if bit_count <= 8 {
-        clr_used
-            .checked_mul(4)
-            .ok_or(ImageError::DimensionsTooLarge {
-                width: dib.len(),
-                height: 1,
-            })?
-    } else {
-        0
-    };
-    // A plain BITMAPINFOHEADER stores its bitfield masks between the header and pixels.
-    let mask_bytes = if header_size == 40 {
-        match compression {
-            3 => 12,
-            6 => 16,
-            _ => 0,
-        }
-    } else {
-        0
-    };
-    let data_offset = 14usize
-        .checked_add(header_size)
-        .and_then(|offset| offset.checked_add(mask_bytes))
-        .and_then(|offset| offset.checked_add(palette_bytes))
-        .ok_or(ImageError::DimensionsTooLarge {
-            width: dib.len(),
-            height: 1,
-        })?;
-    let file_size = 14usize
-        .checked_add(dib.len())
-        .filter(|&size| size <= u32::MAX as usize)
-        .ok_or(ImageError::DimensionsTooLarge {
-            width: dib.len(),
-            height: 1,
-        })?;
-    if data_offset > file_size {
-        return Err(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic(
-            "ICO DIB pixel data offset exceeds payload",
-        )));
-    }
-
-    let mut out = Vec::with_capacity(file_size);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(file_size as u32).to_le_bytes());
-    out.extend_from_slice(&[0u8; 4]);
-    out.extend_from_slice(&(data_offset as u32).to_le_bytes());
-    out.extend_from_slice(dib);
-    out[14 + 8..14 + 12].copy_from_slice(&(real_height as i32).to_le_bytes());
-    Ok(out)
-}
-
-fn detect_image_format(data: &[u8]) -> Option<&'static str> {
-    if data.len() >= 8 && &data[0..8] == b"\x89PNG\r\n\x1a\n" {
-        Some("png")
-    } else if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
-        Some("jpg")
-    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        Some("webp")
-    } else if data.len() >= 6
-        && data[0] == 0x47
-        && data[1] == 0x49
-        && data[2] == 0x46
-        && data[3] == 0x38
-        && (data[4] == 0x37 || data[4] == 0x39)
-        && data[5] == 0x61
-    {
-        Some("gif")
-    } else if data.len() >= 2 && data[0] == 0x42 && data[1] == 0x4D {
-        Some("bmp")
-    } else if data.len() >= 4 && &data[0..4] == b"qoif" {
-        Some("qoi")
-    } else if data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 && data[3] == 0 {
-        Some("ico")
-    } else {
-        None
-    }
-}
-
-fn detect_image_format_from_path_and_data(image_path: &Path, data: &[u8]) -> Option<&'static str> {
-    // Prefer magic-byte detection over file extensions so in-memory/binary
-    // resources decode correctly even when their synthetic path has no extension.
-    if let Some(format) = detect_image_format(data) {
-        return Some(format);
-    }
-
-    // Keep extension fallback for edge cases where headers are unavailable.
-    let ext = image_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_lowercase());
-    match ext.as_deref() {
-        Some("jpg") | Some("jpeg") => Some("jpg"),
-        Some("png") => Some("png"),
-        Some("webp") => Some("webp"),
-        Some("gif") => Some("gif"),
-        Some("bmp") => Some("bmp"),
-        Some("qoi") => Some("qoi"),
-        Some("ico") => Some("ico"),
-        _ => None,
-    }
-}
-
 /// Decodes an image of any format makepad supports into an [`ImageBuffer`],
 /// auto-detecting the format from the encoded `data`'s magic bytes.
 pub fn decode_image_from_data(data: &[u8]) -> Result<ImageBuffer, ImageError> {
@@ -1326,93 +797,6 @@ pub fn looks_like_svg(data: &[u8]) -> bool {
             && text.contains("<svg"))
 }
 
-/// Expands tightly-packed RGB pixels to RGBA with full opacity.
-fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
-    for px in rgb.chunks_exact(3) {
-        out.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
-    }
-    out
-}
-
-/// Draws the RGBA pixel `src` over the RGBA pixel `dst`, neither of them premultiplied.
-fn blend_rgba_over(dst: &mut [u8], src: &[u8]) {
-    let src_alpha = u32::from(src[3]);
-    if src_alpha == 0xFF {
-        dst.copy_from_slice(src);
-        return;
-    }
-    if src_alpha == 0 {
-        return;
-    }
-    let dst_alpha = u32::from(dst[3]) * (0xFF - src_alpha) / 0xFF;
-    let out_alpha = src_alpha + dst_alpha;
-    for (dst_channel, &src_channel) in dst.iter_mut().zip(src).take(3) {
-        let blended = u32::from(src_channel) * src_alpha + u32::from(*dst_channel) * dst_alpha;
-        *dst_channel = ((blended + out_alpha / 2) / out_alpha) as u8;
-    }
-    dst[3] = out_alpha as u8;
-}
-
-/// Returns true if `data` is an animated GIF, WebP or PNG, by looking at its headers only.
-pub fn is_animated_image(data: &[u8]) -> bool {
-    match detect_image_format(data) {
-        Some("gif") => gif_has_multiple_frames(data).unwrap_or(false),
-        // An animated WebP starts with a VP8X chunk whose flags have the animation bit set.
-        Some("webp") => data.get(12..16) == Some(&b"VP8X"[..]) && data.get(20).is_some_and(|flags| flags & 0x02 != 0),
-        Some("png") => png_has_multiple_frames(data).unwrap_or(false),
-        _ => false,
-    }
-}
-
-/// Returns whether a GIF has at least two frames, skipping over all the blocks before its second one.
-fn gif_has_multiple_frames(data: &[u8]) -> Option<bool> {
-    let color_table_len = |flags: u8| if flags & 0x80 != 0 { 3 << ((flags & 0x07) + 1) } else { 0 };
-    let skip_sub_blocks = |mut pos: usize| -> Option<usize> {
-        loop {
-            let len = *data.get(pos)? as usize;
-            pos += 1 + len;
-            if len == 0 {
-                return Some(pos);
-            }
-        }
-    };
-    // The header and logical screen descriptor are 13 bytes, followed by an optional global color table.
-    let mut pos = 13 + color_table_len(*data.get(10)?);
-    let mut num_frames = 0;
-    loop {
-        match *data.get(pos)? {
-            // An extension: its introducer, its label, then its data sub-blocks.
-            0x21 => pos = skip_sub_blocks(pos + 2)?,
-            // An image descriptor, an optional local color table, the LZW code size, then sub-blocks.
-            0x2C => {
-                num_frames += 1;
-                if num_frames > 1 {
-                    return Some(true);
-                }
-                pos = skip_sub_blocks(pos + 10 + color_table_len(*data.get(pos + 9)?) + 1)?;
-            }
-            _ => return Some(false),
-        }
-    }
-}
-
-/// Returns whether a PNG has an `acTL` chunk for more than one frame before its image data.
-fn png_has_multiple_frames(data: &[u8]) -> Option<bool> {
-    let mut pos = 8;
-    loop {
-        let len = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
-        match data.get(pos + 4..pos + 8)? {
-            b"acTL" => {
-                let num_frames = u32::from_be_bytes(data.get(pos + 8..pos + 12)?.try_into().ok()?);
-                return Some(num_frames > 1);
-            }
-            b"IDAT" | b"IEND" => return Some(false),
-            _ => pos = pos.checked_add(12)?.checked_add(len)?,
-        }
-    }
-}
-
 /// Decodes `data` with just enough pixels to be drawn `drawn_size` pixels big,
 /// or with all of them if that's `None`.
 fn decode_image_buffer(
@@ -1420,201 +804,10 @@ fn decode_image_buffer(
     data: &[u8],
     drawn_size: Option<(usize, usize)>,
 ) -> Result<ImageBuffer, ImageError> {
-    if data.len() > MAX_IMAGE_DECODED_BYTES {
-        return Err(ImageError::DataTooLarge {
-            bytes: data.len(),
-            limit: MAX_IMAGE_DECODED_BYTES,
-        });
-    }
-    let format = detect_image_format_from_path_and_data(image_path, data)
-        .ok_or(ImageError::UnsupportedFormat)?;
-    let buffer = match format {
-        "jpg" => ImageBuffer::from_jpg(data),
-        "png" => ImageBuffer::from_png(data),
-        "webp" => ImageBuffer::from_webp(data),
-        "gif" => ImageBuffer::from_gif(data),
-        "bmp" => ImageBuffer::from_bmp(data),
-        "qoi" => ImageBuffer::from_qoi(data),
-        "ico" => ImageBuffer::from_ico(data),
-        _ => Err(ImageError::UnsupportedFormat),
-    }?;
+    let buffer = ImageBuffer::from_decoded(decode::decode(image_path, data)?)?;
     match drawn_size {
         Some(drawn_size) => buffer.shrink_to_drawn_size(drawn_size),
         None => Ok(buffer),
-    }
-}
-
-/// Applies the EXIF orientation found in an already-decoded image's raw `exif`
-/// TIFF block (as handed back by the format decoders) so the pixels display
-/// upright. Returns the buffer unchanged when there's no usable orientation tag.
-fn orient(buffer: ImageBuffer, exif: Option<&[u8]>) -> ImageBuffer {
-    apply_exif_orientation(buffer, exif.and_then(tiff_orientation).unwrap_or(1))
-}
-
-/// Returns the size of an image that's `width` x `height` once its EXIF orientation is applied.
-fn get_oriented_size((width, height): (usize, usize), exif: Option<&[u8]>) -> (usize, usize) {
-    match exif.and_then(tiff_orientation) {
-        Some(5..=8) => (height, width),
-        _ => (width, height),
-    }
-}
-
-/// Reads the Orientation tag (0x0112) from a TIFF/EXIF block that begins at the
-/// byte-order marker ("II" little-endian or "MM" big-endian). Returns the value
-/// only when it's a valid 1-8.
-fn tiff_orientation(tiff: &[u8]) -> Option<u16> {
-    // Some sources (e.g. WebP EXIF chunks) keep the JPEG-style "Exif\0\0" prefix.
-    let tiff = tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff);
-    let little_endian = match tiff.get(0..2)? {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
-    };
-    // checked_add so an attacker-controlled near-usize::MAX offset can't overflow
-    // (and panic on 32-bit builds) before the bounds check runs.
-    let u16_at = |off: usize| -> Option<u16> {
-        let b = tiff.get(off..off.checked_add(2)?)?;
-        Some(if little_endian {
-            u16::from_le_bytes([b[0], b[1]])
-        } else {
-            u16::from_be_bytes([b[0], b[1]])
-        })
-    };
-    let u32_at = |off: usize| -> Option<u32> {
-        let b = tiff.get(off..off.checked_add(4)?)?;
-        Some(if little_endian {
-            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-        } else {
-            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-        })
-    };
-    if u16_at(2)? != 0x002A {
-        return None;
-    }
-    let ifd0 = u32_at(4)? as usize;
-    let count = u16_at(ifd0)? as usize;
-    for n in 0..count {
-        let entry = ifd0 + 2 + n * 12;
-        if u16_at(entry)? == 0x0112 {
-            // Orientation is a SHORT: its value sits in the first 2 bytes of the
-            // entry's value field (offset 8 within the 12-byte entry).
-            let v = u16_at(entry + 8)?;
-            return (1..=8).contains(&v).then_some(v);
-        }
-    }
-    None
-}
-
-/// Rotates/flips a decoded buffer per its EXIF `orientation` (1-8) so it displays
-/// upright. Orientation 1 (or anything out of range, or an animation atlas) is
-/// returned unchanged.
-fn apply_exif_orientation(buf: ImageBuffer, orientation: u16) -> ImageBuffer {
-    if orientation <= 1 || orientation > 8 || buf.animation.is_some() {
-        return buf;
-    }
-    let (w, h) = (buf.width, buf.height);
-    if buf.data.len() < w * h {
-        return buf;
-    }
-    // Orientations 5-8 are 90°/diagonal turns, which swap width and height.
-    let swap = matches!(orientation, 5..=8);
-    let (dw, dh) = if swap { (h, w) } else { (w, h) };
-    let mut dst = vec![0u32; dw * dh];
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = match orientation {
-                2 => (w - 1 - x, y),         // mirror horizontal
-                3 => (w - 1 - x, h - 1 - y), // rotate 180°
-                4 => (x, h - 1 - y),         // mirror vertical
-                5 => (y, x),                 // transpose
-                6 => (h - 1 - y, x),         // rotate 90° CW
-                7 => (h - 1 - y, w - 1 - x), // transverse
-                8 => (y, w - 1 - x),         // rotate 90° CCW
-                _ => (x, y),
-            };
-            dst[dy * dw + dx] = buf.data[y * w + x];
-        }
-    }
-    ImageBuffer { width: dw, height: dh, data: dst, animation: buf.animation, max_level: None, natural_size: None }
-}
-
-/// Returns the `(width, height)` in pixels of an encoded image as it's shown (after its EXIF orientation),
-/// auto-detecting the format from the data's magic bytes (falling back to the path's extension).
-/// Reads only headers for most formats; does not fully decode.
-pub fn image_size_by_data(data: &[u8], image_path: &Path) -> Result<(usize, usize), ImageError> {
-    let format = detect_image_format_from_path_and_data(image_path, data)
-        .ok_or(ImageError::UnsupportedFormat)?;
-    match format {
-        "jpg" => {
-            let cursor = ZCursor::new(data);
-            let mut decoder = JpegDecoder::new_with_options(cursor, decoder_options());
-            decoder.decode_headers().map_err(ImageError::JpgDecode)?;
-            let (width, height) = decoder.dimensions().ok_or({
-                ImageError::JpgDecode(JpgDecodeErrors::FormatStatic(
-                    "Failed to get JPG image dimensions after decoding headers",
-                ))
-            })?;
-            checked_pixel_count(width, height)?;
-            Ok(get_oriented_size((width, height), decoder.exif().map(Vec::as_slice)))
-        }
-        "png" => {
-            let cursor = ZCursor::new(data);
-            let mut decoder = PngDecoder::new_with_options(cursor, png_decoder_options());
-            decoder.decode_headers()?;
-            let (width, height) = decoder.dimensions().ok_or(ImageError::PngDecode(
-                PngDecodeErrors::GenericStatic("Failed to get PNG image dimensions"),
-            ))?;
-            checked_pixel_count(width, height)?;
-            // Animations are never rotated, see `apply_exif_orientation`.
-            let exif = if decoder.is_animated() { None } else { decoder.info().and_then(|i| i.exif.as_deref()) };
-            Ok(get_oriented_size((width, height), exif))
-        }
-        "webp" => {
-            let cursor = std::io::Cursor::new(data);
-            let mut decoder = WebPDecoder::new(std::io::BufReader::new(cursor))
-                .map_err(ImageError::WebpDecode)?;
-            let (width, height) = decoder.dimensions();
-            let (width, height) = (width as usize, height as usize);
-            checked_pixel_count(width, height)?;
-            let exif = if decoder.is_animated() { None } else { decoder.exif_metadata().ok().flatten() };
-            Ok(get_oriented_size((width, height), exif.as_deref()))
-        }
-        "gif" => {
-            let decoder = DecodeOptions::new()
-                .read_info(std::io::Cursor::new(data))
-                .map_err(ImageError::GifDecode)?;
-            let width = decoder.width() as usize;
-            let height = decoder.height() as usize;
-            checked_pixel_count(width, height)?;
-            Ok((width, height))
-        }
-        "bmp" => {
-            let cursor = ZCursor::new(data);
-            let mut decoder = BmpDecoder::new_with_options(cursor, decoder_options());
-            decoder.decode_headers().map_err(ImageError::BmpDecode)?;
-            let (width, height) = decoder.dimensions().ok_or(ImageError::BmpDecode(
-                BmpDecoderErrors::GenericStatic("Failed to get BMP image dimensions"),
-            ))?;
-            checked_pixel_count(width, height)?;
-            Ok((width, height))
-        }
-        "qoi" => {
-            let cursor = ZCursor::new(data);
-            let mut decoder = QoiDecoder::new_with_options(cursor, decoder_options());
-            decoder.decode_headers().map_err(ImageError::QoiDecode)?;
-            let (width, height) = decoder.get_dimensions().ok_or(ImageError::QoiDecode(
-                QoiErrors::GenericStatic("Failed to get QOI image dimensions"),
-            ))?;
-            checked_pixel_count(width, height)?;
-            Ok((width, height))
-        }
-        "ico" => {
-            let (_, _, width, height) = ico_best_entry(data).ok_or(ImageError::UnsupportedFormat)?;
-            let (width, height) = (width as usize, height as usize);
-            checked_pixel_count(width, height)?;
-            Ok((width, height))
-        }
-        _ => Err(ImageError::UnsupportedFormat),
     }
 }
 
@@ -1642,6 +835,7 @@ fn pending_image_loads(cx: &Cx) -> usize {
 mod tests {
     use super::*;
     use makepad_gif::{Encoder, Frame};
+    use makepad_image_decode::{detect_image_format, detect_image_format_from_path_and_data, get_oriented_size, NATIVE_32BIT_MAX_IMAGE_DECODED_BYTES, NATIVE_MAX_IMAGE_DECODED_BYTES, WEB_MAX_IMAGE_DECODED_BYTES};
     use std::borrow::Cow;
 
     #[test]
@@ -1871,6 +1065,67 @@ mod tests {
     }
 
     #[test]
+    fn prepare_for_texture_builds_mips_once_and_installs_without_rebuilding() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+
+        let mut image = ImageBuffer::new(&[0x80u8; 4 * 4 * 4], 4, 4).unwrap();
+        image.prepare_for_texture();
+        let prepared_len = image.data.len();
+        let prepared_ptr = image.data.as_ptr();
+        let prepared_max_level = image.max_level;
+        image.prepare_for_texture();
+        assert_eq!(
+            (image.data.len(), image.data.as_ptr(), image.max_level),
+            (prepared_len, prepared_ptr, prepared_max_level),
+            "prepare_for_texture must be idempotent"
+        );
+        if image_cache_use_mipmaps() && backend_uploads_cpu_mip_chain() {
+            assert_eq!((prepared_len, prepared_max_level), (21, Some(2)));
+        } else {
+            assert_eq!((prepared_len, prepared_max_level), (16, None));
+        }
+        let texture = image.into_new_texture(&mut cx);
+        match texture.get_format(&mut cx) {
+            TextureFormat::VecMipBGRAu8_32 { data: Some(buf), max_level: Some(2), .. }
+                if image_cache_use_mipmaps() =>
+            {
+                assert_eq!((buf.len(), buf.as_slice().as_ptr()), (prepared_len, prepared_ptr));
+            }
+            TextureFormat::VecBGRAu8_32 { data: Some(buf), .. }
+                if !image_cache_use_mipmaps() =>
+            {
+                assert_eq!((buf.len(), buf.as_ptr()), (prepared_len, prepared_ptr));
+            }
+            other => panic!("unexpected texture format after prepare_for_texture: {other:?}"),
+        }
+
+        // Exercise the CPU mip-chain path unconditionally on every host OS.
+        let mut mip_image = ImageBuffer::new(&[0x80u8; 4 * 4 * 4], 4, 4).unwrap();
+        mip_image.prepare_cpu_mip_chain();
+        if backend_uploads_cpu_mip_chain() {
+            assert_eq!((mip_image.data.len(), mip_image.max_level), (21, Some(2)));
+        }
+        let mip_len = mip_image.data.len();
+        let mip_ptr = mip_image.data.as_ptr();
+        mip_image.prepare_cpu_mip_chain();
+        assert_eq!((mip_image.data.len(), mip_image.data.as_ptr()), (mip_len, mip_ptr));
+        let mip_texture = mip_image.into_new_mip_texture(&mut cx);
+        match mip_texture.get_format(&mut cx) {
+            TextureFormat::VecMipBGRAu8_32 { data: Some(buf), max_level: Some(2), .. } => {
+                assert_eq!((buf.len(), buf.as_slice().as_ptr()), (mip_len, mip_ptr));
+            }
+            other => panic!("unexpected mip texture format: {other:?}"),
+        }
+
+        // Animated atlases never build mip chains across frame boundaries.
+        let mut anim = ImageBuffer::from_gif(&animated_gif()).unwrap();
+        let anim_len = anim.data.len();
+        anim.prepare_cpu_mip_chain();
+        anim.prepare_for_texture();
+        assert_eq!((anim.data.len(), anim.max_level), (anim_len, None));
+    }
+
+    #[test]
     fn test_mip_chain_max_level_matches_generated_chain() {
         for (w, h) in [(1, 1), (2, 1), (3, 2), (5, 9), (16, 16), (300, 200)] {
             let (_, max_level) = generate_bgra_mip_chain(w, h, vec![0u32; w * h]);
@@ -1976,12 +1231,6 @@ mod tests {
     }
 
     #[test]
-    fn test_from_gif_single_frame_has_no_frame_delays() {
-        let image = ImageBuffer::from_gif(&single_frame_gif()).unwrap();
-        assert!(image.animation.is_none());
-    }
-
-    #[test]
     fn test_from_gif_zero_delay_normalised_to_100ms() {
         let image = ImageBuffer::from_gif(&zero_delay_gif()).unwrap();
         let animation = image.animation.as_ref().unwrap();
@@ -2028,26 +1277,6 @@ mod tests {
             decode_image_buffer(Path::new("sticker"), &[0; 16], None),
             Err(ImageError::UnsupportedFormat)
         ));
-    }
-
-    #[test]
-    fn test_makepad_gif_is_only_a_dependency_of_makepad_draw() {
-        let lock_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("Cargo.lock");
-        let lock = std::fs::read_to_string(lock_path).unwrap();
-        let consumers: Vec<&str> = lock
-            .split("[[package]]")
-            .filter(|block| block.contains("\"makepad-gif\""))
-            .filter_map(|block| {
-                block
-                    .lines()
-                    .find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"'))
-            })
-            .filter(|name| *name != "makepad-gif")
-            .collect();
-        assert_eq!(consumers, ["makepad-draw"]);
     }
 
     fn static_png_2x2(color: [u8; 4]) -> Vec<u8> {
@@ -2292,6 +1521,113 @@ mod tests {
     }
 
     #[test]
+    fn a_decoder_that_panics_refuses_its_picture() {
+        let refused = read_and_decode::<[u8]>(Path::new("peer.png"), || panic!("a decoder that panics"), None);
+        assert!(matches!(refused, Err(ImageError::Worker(ref why)) if why == "decoder panicked"),
+            "a panic while decoding answers the picture with an error: {:?}", refused.as_ref().err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_within_a_root_follows_links_only_inside_it() {
+        use std::os::unix::fs::symlink;
+        let top = std::env::temp_dir().join(format!("image-within-{}", std::process::id()));
+        let (root, outside) = (top.join("root"), top.join("outside"));
+        std::fs::create_dir_all(root.join("pics")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x.png"), b"out").unwrap();
+        std::fs::write(root.join("a.png"), b"abc").unwrap();
+        std::fs::write(root.join("pics/a.png"), b"abc").unwrap();
+        symlink("pics/a.png", root.join("in.png")).unwrap();
+        symlink(root.join("pics/a.png"), root.join("abs.png")).unwrap();
+        symlink("in.png", root.join("chain.png")).unwrap();
+        symlink("../outside/x.png", root.join("out.png")).unwrap();
+        symlink(outside.join("x.png"), root.join("out-abs.png")).unwrap();
+        symlink(&outside, root.join("dir")).unwrap();
+        symlink("../../outside/x.png", root.join("pics/up.png")).unwrap();
+        symlink("loop-b", root.join("loop-a")).unwrap();
+        symlink("loop-a", root.join("loop-b")).unwrap();
+
+        for readable in ["a.png", "in.png", "abs.png", "chain.png"] {
+            assert_eq!(read_image_file_within(&root, &root.join(readable)).ok().as_deref(), Some(&b"abc"[..]),
+                "{readable} stays inside the root and reads");
+        }
+        for (refused, why) in [
+            ("out.png", "a relative link out of the root"),
+            ("out-abs.png", "an absolute link out of the root"),
+            ("dir/x.png", "a folder link out of the root"),
+            ("pics/up.png", "a link that climbs out below the root"),
+            ("loop-a", "a link loop"),
+            ("missing.png", "a missing file"),
+        ] {
+            let path = root.join(refused);
+            assert!(matches!(read_image_file_within(&root, &path), Err(ImageError::PathNotFound(ref p)) if *p == path),
+                "{why} is refused as not found");
+        }
+        for (path, why) in [(root.clone(), "the root itself"), (outside.join("x.png"), "a path not under the root")] {
+            assert!(matches!(read_image_file_within(&root, &path), Err(ImageError::PathNotFound(_))),
+                "{why} is refused as not found");
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn background_file_loads_read_only_regular_files() {
+        let dir = std::env::temp_dir().join(format!("background-images-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("picture.png");
+        for invalid in [&dir, &path] {
+            assert!(matches!(read_image_file(invalid), Err(ImageError::PathNotFound(ref p)) if p == invalid),
+                "a directory or missing file is refused before reading");
+        }
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(read_image_file(&path).unwrap(), b"abc", "a regular file is read");
+        std::fs::write(&path, static_png_2x2([1, 2, 3, 255])).unwrap();
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        ensure_image_cache(&mut cx);
+        let mut thumbnail = ImageBuffer::new(&[0; 4], 1, 1).unwrap();
+        thumbnail.natural_size = Some((2, 2));
+        let texture = thumbnail.into_new_texture(&mut cx);
+        cx.get_global::<ImageCache>().insert_loaded(path.clone(), texture);
+        assert!(matches!(load_image_file_in_background(&mut cx, &path), Ok(AsyncLoadResult::Loading(1, 1))),
+            "a background read starts with unknown dimensions");
+        let cached = load_image_from_cache(&mut cx, &path).expect("the smaller texture stays visible");
+        assert_eq!(cached.get_format(&mut cx).vec_width_height(), Some((1, 1)), "the thumbnail survives the request");
+        assert!(is_decoding_image(&mut cx, &path, None), "the full-size request is pending");
+        assert!(evict_image_from_cache(&mut cx, &path), "the pending image can be evicted");
+        let decoded = || ImageBuffer::new(&[0; 16], 2, 2).unwrap();
+        process_async_image_load(&mut cx, &path, Ok(decoded()));
+        assert!(load_image_from_cache(&mut cx, &path).is_some(), "waiters can take the completed image");
+        process_async_image_load(&mut cx, &dir.join("next.png"), Ok(decoded()));
+        assert!(load_image_from_cache(&mut cx, &path).is_none(), "the pending eviction takes effect");
+
+        // Capture the first read so the second request always precedes its completion.
+        let svg = dir.join("missing.svg");
+        for _ in 0..2 {
+            assert!(svg_file_from_cache(&mut cx, &svg).is_none(), "an SVG never requested has no cached state");
+        }
+        let mut read = None;
+        assert!(matches!(request_svg_file(&mut cx, &svg, None, |job| read = Some(job)), SvgFile::Reading),
+            "the first SVG request schedules its read: the lookups started none");
+        assert!(matches!(svg_file_from_cache(&mut cx, &svg), Some(SvgFile::Reading)), "the lookup sees the read in flight");
+        assert!(matches!(load_svg_file_in_background(&mut cx, &svg), SvgFile::Reading),
+            "another caller shares the outstanding SVG read");
+        read.expect("one SVG read was scheduled")();
+        assert!(matches!(svg_file_from_cache(&mut cx, &svg), Some(SvgFile::Failed)), "a missing file's read is cached as failed");
+        std::fs::write(&svg, b"<svg/>").unwrap();
+        assert!(matches!(load_svg_file_in_background(&mut cx, &svg), SvgFile::Failed),
+            "the failed read remains cached even after the file appears");
+        evict_image_from_cache(&mut cx, &svg);
+        assert!(svg_file_from_cache(&mut cx, &svg).is_none(), "an evicted SVG has no cached state");
+        assert!(matches!(request_svg_file(&mut cx, &svg, None, |job| job()), SvgFile::Ready(bytes) if **bytes == *b"<svg/>"),
+            "evicting a failed SVG permits a fresh read");
+        assert!(matches!(svg_file_from_cache(&mut cx, &svg), Some(SvgFile::Ready(bytes)) if **bytes == *b"<svg/>"),
+            "a read file is cached ready with its bytes");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_image_evicted_while_decoding_goes_once_its_decode_lands() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         ensure_image_cache(&mut cx);
@@ -2349,60 +1685,75 @@ mod tests {
     }
 }
 
+/// A decode job's work, off the UI thread: read the file, decode it, build its mip chain.
+///
+/// A decoder that panics (a bug a malformed file reaches) refuses the picture like any other
+/// malformed file: the job still answers, so the image leaves its loading state instead of waiting
+/// for an answer that never comes. The pool that runs the job would catch the panic too, but
+/// after it, nothing would be posted.
+fn read_and_decode<D>(
+    image_path: &Path,
+    read: impl FnOnce() -> Result<Arc<D>, ImageError>,
+    drawn_size: Option<(usize, usize)>,
+) -> Result<ImageBuffer, ImageError>
+where
+    D: AsRef<[u8]> + ?Sized,
+{
+    let decode = || {
+        read().and_then(|data| {
+            let bytes = (*data).as_ref();
+            if image_decode_debug_enabled() {
+                log!("ImageCache: decode_start key={} bytes={}", image_path.display(), bytes.len());
+            }
+            let mut buffer = decode_image_buffer(image_path, bytes, drawn_size)?;
+            // Build the mip chain before the UI thread commits the texture.
+            buffer.prepare_for_texture();
+            Ok(buffer)
+        })
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_else(|_| {
+        error!("ImageCache: the decoder panicked on {}; the picture is refused", image_path.display());
+        Err(ImageError::Worker("decoder panicked".into()))
+    })
+}
+
 fn spawn_decode_job<D>(
     cx: &mut Cx,
     image_path: PathBuf,
-    data: Arc<D>,
+    read: impl FnOnce() -> Result<Arc<D>, ImageError> + Send + 'static,
     drawn_size: Option<(usize, usize)>,
 )
 where
     D: AsRef<[u8]> + Send + Sync + ?Sized + 'static,
 {
     ensure_image_cache_inner(cx);
-    let image_size_bytes = (*data).as_ref().len();
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     let task_key = image_path.clone();
     let job = move || {
-            let start = decode_timing_start();
-            if image_decode_debug_enabled() {
+        let start = decode_timing_start();
+        let result = read_and_decode(&image_path, read, drawn_size);
+        if image_decode_debug_enabled() {
+            let status = match &result {
+                Ok(buffer) => format!("ok {}x{}", buffer.width, buffer.height),
+                Err(err) => format!("err {err}"),
+            };
+            if let Some(start) = start {
                 log!(
-                    "ImageCache: decode_start key={} bytes={}",
-                    image_path.display(),
-                    image_size_bytes
+                    "ImageCache: decode_done key={} elapsed_ms={:.1} {}",
+                    image_path.display(), (Cx::monotonic_now() - start) * 1000.0, status
                 );
+            } else {
+                log!("ImageCache: decode_done key={} {}", image_path.display(), status);
             }
-            let result = decode_image_buffer(&image_path, (*data).as_ref(), drawn_size).map(|mut buffer| {
-                // Mip-chain generation belongs with the decode: doing it here keeps the
-                // box-filter cost off the UI thread when the texture is committed.
-                buffer.build_cpu_mip_chain_if_uploaded();
-                buffer
-            });
-            if image_decode_debug_enabled() {
-                let status = match &result {
-                    Ok(buffer) => format!("ok {}x{}", buffer.width, buffer.height),
-                    Err(err) => format!("err {err}"),
-                };
-                if let Some(start) = start {
-                    log!(
-                        "ImageCache: decode_done key={} elapsed_ms={:.1} {}",
-                        image_path.display(),
-                        (Cx::monotonic_now() - start) * 1000.0,
-                        status
-                    );
-                } else {
-                    log!(
-                        "ImageCache: decode_done key={} {}",
-                        image_path.display(),
-                        status
-                    );
-                }
-            }
-            Cx::post_action(AsyncImageLoad {
-                image_path,
-                result: RefCell::new(Some(result)),
-            });
-        };
-    let pool = cx.task_pool();
-    if pool.is_open() {
+        }
+        Cx::post_action(AsyncImageLoad {
+            image_path,
+            result: RefCell::new(Some(result)),
+        });
+    };
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    {
+        let pool = cx.task_pool();
         let queue = &mut cx.get_global::<ImageCache>().decode_queue;
         queue.set_in_flight_limit(pool.worker_count());
         if let Err(error) = queue.push(&pool, task_key.clone(), true, QueueOrder::Lifo, job) {
@@ -2411,7 +1762,9 @@ where
                 result: RefCell::new(Some(Err(ImageError::Worker(error.to_string())))),
             });
         }
-    } else {
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
         // A non-threaded wasm build has an explicit serial path for this pure
         // CPU decode.
         job();
@@ -2525,8 +1878,11 @@ pub fn evict_image_from_cache(cx: &mut Cx, image_path: &Path) -> bool {
     if !cx.has_global::<ImageCache>() {
         return false;
     }
-    let Some(entry) = cx.get_global::<ImageCache>().evict(image_path) else {
-        return false;
+    let cache = cx.get_global::<ImageCache>();
+    cache.svg_read_tickets.remove(image_path);
+    let had_svg = cache.svg_files.lock().unwrap().remove(image_path).is_some();
+    let Some(entry) = cache.evict(image_path) else {
+        return had_svg;
     };
     if let ImageCacheEntry::Loaded(texture) = entry {
         let is_last_handle = texture.readers() == 1;
@@ -2534,7 +1890,11 @@ pub fn evict_image_from_cache(cx: &mut Cx, image_path: &Path) -> bool {
         match texture.get_format(cx) {
             // Pixels that something showing them still has to upload are kept.
             TextureFormat::VecBGRAu8_32 { data, updated, .. }
-            | TextureFormat::VecMipBGRAu8_32 { data, updated, .. }
+                if is_last_handle || updated.is_empty() =>
+            {
+                *data = None;
+            }
+            TextureFormat::VecMipBGRAu8_32 { data, updated, .. }
                 if is_last_handle || updated.is_empty() =>
             {
                 *data = None;
@@ -2556,28 +1916,115 @@ pub fn load_image_from_cache(cx: &mut Cx, image_path: &Path) -> Option<Texture> 
     }
 }
 
-fn read_image_file_limited(image_path: &Path) -> Result<Vec<u8>, ImageError> {
-    if let Ok(metadata) = std::fs::metadata(image_path) {
-        if metadata.len() > MAX_IMAGE_DECODED_BYTES as u64 {
-            return Err(ImageError::DataTooLarge {
-                bytes: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
-                limit: MAX_IMAGE_DECODED_BYTES,
-            });
+/// The cached state of an SVG file's read, if one was ever requested for `path`. Starts no
+/// read and changes nothing: `None` for a path that was never requested or was evicted.
+pub fn svg_file_from_cache(cx: &mut Cx, path: &Path) -> Option<SvgFile> {
+    ensure_image_cache_inner(cx);
+    cx.get_global::<ImageCache>().svg_files.lock().unwrap().get(path).cloned()
+}
+
+/// Reads a regular image file up to the encoded image byte limit.
+pub fn read_image_file(image_path: &Path) -> Result<Vec<u8>, ImageError> {
+    read_image_file_with_limit(image_path, MAX_IMAGE_DECODED_BYTES, None)
+}
+
+/// Like [`read_image_file`], but only if `path` stays inside `root` with every link below the
+/// root followed. A link that leaves the root is never read; the refusal is `PathNotFound`, the
+/// same as a missing file. The root is taken as given and not resolved.
+pub fn read_image_file_within(root: &Path, path: &Path) -> Result<Vec<u8>, ImageError> {
+    read_image_file_with_limit(path, MAX_IMAGE_DECODED_BYTES, Some(root))
+}
+
+/// `path` with every link below `root` followed, when each step stays inside `root`; the root
+/// itself gives `None`. Reads only entries inside `root`, never a link's target outside it.
+/// A relative link target holding a `Prefix` or `RootDir` component gives `None`: on Windows
+/// `\x` and `C:x` are relative but leave the folder.
+fn path_within(root: &Path, path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::Component;
+    fn push_rest(todo: &mut Vec<OsString>, rest: &Path) -> Option<()> {
+        let names: Vec<OsString> = rest.components().map(|c| match c {
+            Component::CurDir => Some(OsString::from(".")),
+            Component::ParentDir => Some(OsString::from("..")),
+            Component::Normal(name) => Some(name.to_os_string()),
+            Component::Prefix(_) | Component::RootDir => None,
+        }).collect::<Option<_>>()?;
+        todo.extend(names.into_iter().rev());
+        Some(())
+    }
+    let mut done = root.to_path_buf();
+    let mut todo = Vec::new();
+    push_rest(&mut todo, path.strip_prefix(root).ok()?)?;
+    let mut hops = 0;
+    while let Some(name) = todo.pop() {
+        if name == "." {
+            continue;
+        }
+        if name == ".." {
+            done.pop();
+            if !done.starts_with(root) {
+                return None;
+            }
+            continue;
+        }
+        let next = done.join(&name);
+        if !std::fs::symlink_metadata(&next).ok()?.file_type().is_symlink() {
+            done = next;
+            continue;
+        }
+        hops += 1;
+        if hops > 40 {
+            return None;
+        }
+        let target = std::fs::read_link(&next).ok()?;
+        if target.is_absolute() {
+            let rest = target.strip_prefix(root).ok()?;
+            done = root.to_path_buf();
+            push_rest(&mut todo, rest)?;
+        } else {
+            push_rest(&mut todo, &target)?;
         }
     }
-    let file =
-        std::fs::File::open(image_path).map_err(|_| ImageError::PathNotFound(image_path.into()))?;
-    let mut data = Vec::new();
-    file.take((MAX_IMAGE_DECODED_BYTES as u64) + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| ImageError::PathNotFound(image_path.into()))?;
-    if data.len() > MAX_IMAGE_DECODED_BYTES {
+    (done != root).then_some(done)
+}
+
+fn read_image_file_with_limit(image_path: &Path, limit: usize, root: Option<&Path>) -> Result<Vec<u8>, ImageError> {
+    let missing = || ImageError::PathNotFound(image_path.into());
+    let resolved;
+    let image_path = match root {
+        Some(root) => {
+            resolved = path_within(root, image_path).ok_or_else(missing)?;
+            resolved.as_path()
+        }
+        None => image_path,
+    };
+    if !std::fs::metadata(image_path).map_err(|_| missing())?.is_file() {
+        return Err(missing());
+    }
+    let file = std::fs::File::open(image_path).map_err(|_| missing())?;
+    let metadata = file.metadata().map_err(|_| missing())?;
+    if !metadata.is_file() {
+        return Err(missing());
+    }
+    if metadata.len() > limit as u64 {
         return Err(ImageError::DataTooLarge {
-            bytes: data.len(),
-            limit: MAX_IMAGE_DECODED_BYTES,
+            bytes: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+            limit,
         });
     }
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|_| missing())?;
+    if data.len() > limit {
+        return Err(ImageError::DataTooLarge { bytes: data.len(), limit });
+    }
     Ok(data)
+}
+
+fn read_images_in_place() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    { true }
+    #[cfg(not(target_arch = "wasm32"))]
+    { headless_mode_enabled() }
 }
 
 pub fn load_image_from_data_async<D>(
@@ -2631,12 +2078,7 @@ where
     // On wasm, decode synchronously on the UI thread since thread pools
     // are not reliably available. Also decode synchronously for HAL headless
     // logic runs so image state is ready in their first bounded turn.
-    #[cfg(target_arch = "wasm32")]
-    let force_sync = true;
-    #[cfg(not(target_arch = "wasm32"))]
-    let force_sync = headless_mode_enabled();
-
-    if force_sync {
+    if read_images_in_place() {
         let image = decode_image_buffer(image_path, bytes, drawn_size)?;
         let texture = image.into_new_texture(cx);
         cx.get_global::<ImageCache>()
@@ -2659,7 +2101,7 @@ where
     cache.pending_decodes.insert(image_path.into(), PendingDecode { natural_size: (w, h), drawn_size });
     // An image that's cached with fewer pixels stays cached until this decode lands.
     cache.map.entry(image_path.into()).or_insert(ImageCacheEntry::Loading(w, h));
-    spawn_decode_job(cx, image_path.to_path_buf(), data, drawn_size);
+    spawn_decode_job(cx, image_path.to_path_buf(), move || Ok(data), drawn_size);
     Ok(AsyncLoadResult::Loading(w, h))
 }
 
@@ -2694,6 +2136,103 @@ pub fn is_decoding_image(cx: &mut Cx, image_path: &Path, drawn_size: Option<(usi
             .is_some_and(|pending_decode| pending_decode.is_big_enough_for(drawn_size))
 }
 
+/// Reads and decodes a file on a worker. Its pending size is unknown until the
+/// decode lands. Headless and wasm read and decode in place.
+pub fn load_image_file_in_background(cx: &mut Cx, image_path: &Path) -> Result<AsyncLoadResult, ImageError> {
+    load_image_file_in_background_root(cx, image_path, None)
+}
+
+/// Like [`load_image_file_in_background`], but the worker reads the file only if it stays inside
+/// `root` with links followed ([`read_image_file_within`]). The cache key is the path as given.
+pub fn load_image_file_in_background_within(cx: &mut Cx, image_path: &Path, root: &Path) -> Result<AsyncLoadResult, ImageError> {
+    load_image_file_in_background_root(cx, image_path, Some(root))
+}
+
+fn load_image_file_in_background_root(cx: &mut Cx, image_path: &Path, root: Option<&Path>) -> Result<AsyncLoadResult, ImageError> {
+    ensure_image_cache_inner(cx);
+    cx.get_global::<ImageCache>().evicted_while_decoding.remove(image_path);
+    if let Some(result) = get_cached_load_result(cx, image_path, None) {
+        return Ok(result);
+    }
+    if read_images_in_place() {
+        return load_image_from_data_async(
+            cx, image_path, Arc::new(read_image_file_with_limit(image_path, MAX_IMAGE_DECODED_BYTES, root)?));
+    }
+    let cache = cx.get_global::<ImageCache>();
+    cache.pending_decodes.insert(image_path.into(), PendingDecode { natural_size: (1, 1), drawn_size: None });
+    cache.map.entry(image_path.into()).or_insert(ImageCacheEntry::Loading(1, 1));
+    let path = image_path.to_owned();
+    let root = root.map(Path::to_owned);
+    spawn_decode_job(cx, image_path.into(), move || {
+        read_image_file_with_limit(&path, MAX_IMAGE_DECODED_BYTES, root.as_deref()).map(Arc::new)
+    }, None);
+    Ok(AsyncLoadResult::Loading(1, 1))
+}
+
+/// Shares a single SVG read per path. Its bytes or failure stay cached until eviction.
+/// Headless and wasm read in place.
+pub fn load_svg_file_in_background(cx: &mut Cx, path: &Path) -> SvgFile {
+    load_svg_file_in_background_root(cx, path, None)
+}
+
+/// Like [`load_svg_file_in_background`], but the worker reads the file only if it stays inside
+/// `root` with links followed ([`read_image_file_within`]).
+pub fn load_svg_file_in_background_within(cx: &mut Cx, path: &Path, root: &Path) -> SvgFile {
+    load_svg_file_in_background_root(cx, path, Some(root))
+}
+
+fn load_svg_file_in_background_root(cx: &mut Cx, path: &Path, root: Option<&Path>) -> SvgFile {
+    if read_images_in_place() {
+        return request_svg_file(cx, path, root, |read| read());
+    }
+    let pool = cx.task_pool();
+    let mut closed = false;
+    let state = request_svg_file(cx, path, root, |read| match pool.submit(Class::Visible, read) {
+        Ok(task) => task.detach(),
+        Err(_) => closed = true,
+    });
+    if closed {
+        cx.get_global::<ImageCache>().svg_files.lock().unwrap().insert(path.into(), SvgFile::Failed);
+        return SvgFile::Failed;
+    }
+    state
+}
+
+fn request_svg_file(cx: &mut Cx, path: &Path, root: Option<&Path>, schedule: impl FnOnce(Box<dyn FnOnce() + Send>)) -> SvgFile {
+    ensure_image_cache_inner(cx);
+    let cache = cx.get_global::<ImageCache>();
+    let files = cache.svg_files.clone();
+    {
+        let mut files = files.lock().unwrap();
+        if let Some(state) = files.get(path) {
+            return state.clone();
+        }
+        files.insert(path.into(), SvgFile::Reading);
+    }
+    let ticket = Arc::new(());
+    let current = Arc::downgrade(&ticket);
+    cache.svg_read_tickets.insert(path.into(), ticket);
+    let worker_files = files.clone();
+    let worker_path = path.to_owned();
+    let worker_root = root.map(Path::to_owned);
+    schedule(Box::new(move || {
+        let state = match read_image_file_with_limit(&worker_path, MAX_SVG_BYTES, worker_root.as_deref()) {
+            Ok(bytes) => SvgFile::Ready(Arc::new(bytes)),
+            Err(_) => SvgFile::Failed,
+        };
+        {
+            let mut files = worker_files.lock().unwrap();
+            if current.upgrade().is_none() {
+                return;
+            }
+            files.insert(worker_path.clone(), state);
+        }
+        Cx::post_action(AsyncSvgLoad { path: worker_path });
+    }));
+    let state = files.lock().unwrap()[path].clone();
+    state
+}
+
 pub fn load_image_file_by_path_async(
     cx: &mut Cx,
     image_path: &Path,
@@ -2704,7 +2243,7 @@ pub fn load_image_file_by_path_async(
     if let Some(result) = get_cached_load_result(cx, image_path, None) {
         return Ok(result);
     }
-    let data = read_image_file_limited(image_path)?;
+    let data = read_image_file(image_path)?;
     load_image_from_data_async(cx, image_path, Arc::new(data))
 }
 
@@ -2944,6 +2483,34 @@ pub trait ImageCacheImpl {
         Ok(result)
     }
 
+    fn load_image_file_in_background_impl(
+        &mut self,
+        cx: &mut Cx,
+        image_path: &Path,
+        id: usize,
+    ) -> Result<AsyncLoadResult, ImageError> {
+        let result = load_image_file_in_background(cx, image_path)?;
+        if matches!(result, AsyncLoadResult::Loaded) {
+            let _ = self.load_image_from_cache(cx, image_path, id);
+        }
+        Ok(result)
+    }
+
+    /// Like `load_image_file_in_background_impl`, but the file is read only inside `root`.
+    fn load_image_file_in_background_within_impl(
+        &mut self,
+        cx: &mut Cx,
+        image_path: &Path,
+        root: &Path,
+        id: usize,
+    ) -> Result<AsyncLoadResult, ImageError> {
+        let result = load_image_file_in_background_within(cx, image_path, root)?;
+        if matches!(result, AsyncLoadResult::Loaded) {
+            let _ = self.load_image_from_cache(cx, image_path, id);
+        }
+        Ok(result)
+    }
+
     fn load_image_http_by_url_async_impl(
         &mut self,
         cx: &mut Cx,
@@ -2985,7 +2552,7 @@ pub trait ImageCacheImpl {
             self.set_texture(Some(texture), id);
             return Ok(());
         }
-        let data = read_image_file_limited(image_path)?;
+        let data = read_image_file(image_path)?;
         self.load_image_file_by_path_and_data(cx, &data, id, image_path)
     }
 

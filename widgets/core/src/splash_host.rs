@@ -3,10 +3,13 @@
 //! Mini-apps are sandboxed: no filesystem beyond their jail, no processes,
 //! and no network unless granted. Real apps still need the things a phone
 //! offers its apps — location, clipboard, notifications, pickers, messaging.
-//! This module is the ONE doorway for all of that: an isolate's script asks,
-//! the embedding host (the launcher) decides and answers. No policy lives
-//! here; an undrained or unrecognized request simply never resolves, and a
-//! host that says no answers `{ok: false}`.
+//! The embedder must register an isolate as a host client with
+//! [`Splash::set_host_tag`](crate::splash::Splash::set_host_tag) before its script
+//! can request a service (before `set_text`, so that boot-time requests can be
+//! made). In an untagged isolate, `host.request` returns the script error
+//! `host.request: this script is not a host client` and nothing is queued or
+//! kept; `host.has` and `host.capabilities` stay readable. The host decides
+//! each request it drains and answers it. An undrained request stays pending.
 //!
 //! Registered in isolates as `mod.host` (bound as `host` by the Splash
 //! prefix, like `fs`):
@@ -36,15 +39,14 @@ use std::collections::HashMap;
 
 use crate::makepad_draw::makepad_platform::makepad_script;
 use crate::makepad_draw::makepad_platform::SignalToUI;
-use crate::widget_async::{CxSplashVmExt, WIDGET_SCRIPT_INSTRUCTION_LIMIT};
+use crate::widget_async::CxSplashVmExt;
 use crate::makepad_draw::makepad_platform::Cx;
 use makepad_script::*;
 
 /// One script-originated service request, as drained by the host.
 #[derive(Clone, Debug)]
 pub struct SplashHostRequest {
-    /// Host-assigned identity of the requesting isolate (empty for isolates
-    /// the host never tagged, e.g. previews and validation runs).
+    /// The tag the embedder assigned to the requesting isolate.
     pub app_tag: String,
     /// The requesting isolate's heap key; pass back to [`splash_host_respond`].
     pub heap_key: usize,
@@ -116,10 +118,23 @@ pub(crate) fn set_prompts_for_heap(heap_key: usize, may_prompt: bool) {
     });
 }
 
-/// Forgets the callbacks of every request this isolate is still waiting on,
-/// so their answers go nowhere, as a dead isolate's do.
-pub(crate) fn forget_callbacks(heap_key: usize) {
-    BRIDGE.with(|b| b.borrow_mut().callbacks.retain(|(heap, _), _| *heap != heap_key));
+/// Drops this heap's queued requests and callbacks, including callbacks for
+/// requests the host has already taken.
+pub(crate) fn forget_requests(heap_key: usize) {
+    BRIDGE.with_borrow_mut(|bridge| {
+        bridge.queue.retain(|request| request.heap_key != heap_key);
+        bridge.callbacks.retain(|(heap, _), _| *heap != heap_key);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn callbacks_are_empty() -> bool {
+    BRIDGE.with(|b| b.borrow().callbacks.is_empty())
+}
+
+#[cfg(test)]
+pub(crate) fn has_callbacks_for_heap(heap_key: usize) -> bool {
+    BRIDGE.with(|b| b.borrow().callbacks.keys().any(|&(heap, _)| heap == heap_key))
 }
 
 /// Drops all bridge state for reclaimed isolates (called from the isolate GC).
@@ -171,21 +186,21 @@ pub fn splash_host_respond(
             delivered = false;
             return;
         }
-        let (ok, data, error) = match result {
-            Ok(json) => {
-                let mut parser = makepad_script::json::JsonParserThread::default();
-                let data = parser.read_json(json, vm.heap_mut());
-                (true, data, NIL)
-            }
-            Err(msg) => (false, NIL, vm.new_string_with(|_vm, s| s.push_str(msg))),
-        };
-        let obj = vm.new_object();
-        // `is_ok`, never `ok`: `ok` is a script keyword and unusable as a field.
-        vm.set_value_trap(obj, id!(is_ok), ok);
-        vm.set_value_trap(obj, id!(data), data);
-        vm.set_value_trap(obj, id!(error), error);
-        vm.with_instruction_limit(WIDGET_SCRIPT_INSTRUCTION_LIMIT, |vm| {
-            vm.call(callback.as_object().into(), &[obj.into()]);
+        vm.with_callback_fuel(|vm| {
+            let (ok, data, error) = match result {
+                Ok(json) => {
+                    let mut parser = makepad_script::json::JsonParserThread::default();
+                    let data = parser.read_json(json, vm.heap_mut());
+                    (true, data, NIL)
+                }
+                Err(msg) => (false, NIL, vm.new_string(msg)),
+            };
+            let obj = vm.new_object();
+            // `is_ok`, never `ok`: `ok` is a script keyword and unusable as a field.
+            vm.set_value_trap(obj, id!(is_ok), ok);
+            vm.set_value_trap(obj, id!(data), data);
+            vm.set_value_trap(obj, id!(error), error);
+            vm.call(callback.as_object().into(), &[obj.into()])
         });
         // A callback that errors (or pauses and errors later on its own
         // thread) leaves its errors queued on the trap; nothing else drains
@@ -224,11 +239,17 @@ pub enum SplashRespondOutcome {
 pub fn script_mod(vm: &mut ScriptVm) {
     let host = vm.new_module(id!(host));
 
+    // `host.request` refuses a heap no embedder tagged, before it reads the
+    // args, roots a callback or touches the queue: only a host client asks.
     vm.add_method(
         host,
         id_lut!(request),
         script_args_def!(service = NIL, args = NIL, on_result = NIL),
         |vm, args| {
+            let heap_key = vm.heap_key();
+            let Some(app_tag) = BRIDGE.with(|b| b.borrow().tags.get(&heap_key).cloned()) else {
+                return script_err_not_allowed!(vm.trap(), "host.request: this script is not a host client");
+            };
             let service_val = script_value!(vm, args.service);
             let request_args = script_value!(vm, args.args);
             let on_result = script_value!(vm, args.on_result);
@@ -250,7 +271,6 @@ pub fn script_mod(vm: &mut ScriptVm) {
                 return script_err_invalid_args!(vm.trap(), "on_result must be a fn or nil");
             };
 
-            let heap_key = vm.heap_key();
             let req_id = BRIDGE.with(|b| {
                 let mut b = b.borrow_mut();
                 b.next_req_id += 1;
@@ -258,7 +278,6 @@ pub fn script_mod(vm: &mut ScriptVm) {
                 if let Some(callback) = callback {
                     b.callbacks.insert((heap_key, req_id), callback);
                 }
-                let app_tag = b.tags.get(&heap_key).cloned().unwrap_or_default();
                 let may_prompt = !b.no_prompt.contains(&heap_key);
                 b.queue.push(SplashHostRequest {
                     app_tag,
@@ -330,18 +349,20 @@ mod tests {
     fn take_drains_and_gc_drops_dead_state() {
         queue_raw(11, 1, "a");
         queue_raw(22, 2, "b");
+        queue_raw(33, 3, "c");
         set_tag_for_heap(11, Some("app_a".into()));
         set_caps_for_heap(11, vec!["network".into()]);
 
+        forget_requests(33);
         gc_bridge(&[11]);
         let reqs = take_splash_host_requests();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].heap_key, 22);
-        assert!(take_splash_host_requests().is_empty());
+        assert_eq!(reqs.len(), 1, "forget and GC must each remove their heap's queued request");
+        assert_eq!(reqs[0].heap_key, 22, "the other heap's request must survive both cleanups");
+        assert!(take_splash_host_requests().is_empty(), "taking the surviving request must drain the queue");
         BRIDGE.with(|b| {
             let b = b.borrow();
-            assert!(!b.tags.contains_key(&11));
-            assert!(!b.caps.contains_key(&11));
+            assert!(!b.tags.contains_key(&11), "GC must release the dead heap's host tag");
+            assert!(!b.caps.contains_key(&11), "GC must release the dead heap's capabilities");
         });
     }
 

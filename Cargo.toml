@@ -7,6 +7,7 @@ workspace.members = [
     "tools/dbus_codegen",
     "libs/xr_core",
     "libs/civil_time",
+    "libs/app_registry",
     "libs/lz4",
     "libs/zstd_decode",
     # === Flow: the generation studio and graph workbench's libraries ===
@@ -33,6 +34,7 @@ workspace.members = [
     # === own SQLite-format database engine (P0 reader, sqlq CLI) ===
     # === headless music score engine ===
     # === Synth: live-coded scores, their player and the tweak UI kit ===
+    "libs/edit_values",
     # === host a macOS Audio Unit instrument (offline renders and live) ===
     # === own MP3 / Ogg Vorbis decoders ===
     # === own Ogg Vorbis encoder (stem side-channels) ===

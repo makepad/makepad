@@ -7,6 +7,7 @@ use crate::{
     widget_async::{CxWidgetToScriptCallExt, ScriptAsyncResult},
 };
 
+use crate::makepad_draw::event::DigitId;
 use crate::makepad_draw::DrawSvg;
 use crate::pointer_field::{FieldArbiter, PointerField};
 
@@ -450,11 +451,13 @@ script_mod! {
                     self.rect_size.y / sz_inner_px.y
                 )
 
-                let mut color_fill = self.color
-                let mut color_fill_hover = self.color_hover
-                let mut color_fill_down = self.color_down
-                let mut color_fill_focus = self.color_focus
-                let mut color_fill_disabled = self.color_disabled
+                // We premultiply every color before mixing, so a fade to or from a transparent color
+                // doesn't pass through a darker, half-transparent version of the other one.
+                let mut color_fill = Pal.premul(self.color)
+                let mut color_fill_hover = Pal.premul(self.color_hover)
+                let mut color_fill_down = Pal.premul(self.color_down)
+                let mut color_fill_focus = Pal.premul(self.color_focus)
+                let mut color_fill_disabled = Pal.premul(self.color_disabled)
 
                 if self.color_2.x > -0.5 {
                     let dither = Math.random_2d(self.pos.xy) * /** dither grain 0..0.5 step 0.01 */ 0.04 * self.color_dither
@@ -463,11 +466,11 @@ script_mod! {
                         self.pos.y * scale_factor_fill.y - border_sz_uv.y * 2. + dither
                     )
                     let dir = if self.gradient_fill_horizontal > 0.5 gradient_fill.x else gradient_fill.y
-                    color_fill = mix(self.color, self.color_2, dir)
-                    color_fill_hover = mix(self.color_hover, self.color_2_hover, dir)
-                    color_fill_down = mix(self.color_down, self.color_2_down, dir)
-                    color_fill_focus = mix(self.color_focus, self.color_2_focus, dir)
-                    color_fill_disabled = mix(self.color_disabled, self.color_2_disabled, dir)
+                    color_fill = mix(Pal.premul(self.color), Pal.premul(self.color_2), dir)
+                    color_fill_hover = mix(Pal.premul(self.color_hover), Pal.premul(self.color_2_hover), dir)
+                    color_fill_down = mix(Pal.premul(self.color_down), Pal.premul(self.color_2_down), dir)
+                    color_fill_focus = mix(Pal.premul(self.color_focus), Pal.premul(self.color_2_focus), dir)
+                    color_fill_disabled = mix(Pal.premul(self.color_disabled), Pal.premul(self.color_2_disabled), dir)
                 }
 
                 let mut fill = color_fill
@@ -475,6 +478,10 @@ script_mod! {
                     .mix(color_fill_hover, self.hover)
                     .mix(color_fill_down, self.down)
                     .mix(color_fill_disabled, self.disabled)
+
+                // The state layer below and every caller want straight alpha, so we convert back here.
+                // Dither can push a gradient's alpha below zero, which they'd multiply into bright specks.
+                fill = vec4(fill.rgb / max(fill.a, 0.0001), max(fill.a, 0.0))
 
                 if self.layer_color.x > -0.5 && self.material < 0.5 {
                     // The state layer composites over the fill with straight
@@ -489,11 +496,11 @@ script_mod! {
 
             /** the bevel stroke for the current state, dashed when border_dash is set */
             face_stroke: fn() -> vec4 {
-                let mut color_stroke = self.border_color
-                let mut color_stroke_hover = self.border_color_hover
-                let mut color_stroke_down = self.border_color_down
-                let mut color_stroke_focus = self.border_color_focus
-                let mut color_stroke_disabled = self.border_color_disabled
+                let mut color_stroke = Pal.premul(self.border_color)
+                let mut color_stroke_hover = Pal.premul(self.border_color_hover)
+                let mut color_stroke_down = Pal.premul(self.border_color_down)
+                let mut color_stroke_focus = Pal.premul(self.border_color_focus)
+                let mut color_stroke_disabled = Pal.premul(self.border_color_disabled)
 
                 if self.border_color_2.x > -0.5 {
                     let dither = Math.random_2d(self.pos.xy) * /** dither grain 0..0.5 step 0.01 */ 0.04 * self.color_dither
@@ -502,11 +509,11 @@ script_mod! {
                         self.pos.y + dither
                     )
                     let dir = if self.gradient_border_horizontal > 0.5 gradient_border.x else gradient_border.y
-                    color_stroke = mix(self.border_color, self.border_color_2, dir)
-                    color_stroke_hover = mix(self.border_color_hover, self.border_color_2_hover, dir)
-                    color_stroke_down = mix(self.border_color_down, self.border_color_2_down, dir)
-                    color_stroke_focus = mix(self.border_color_focus, self.border_color_2_focus, dir)
-                    color_stroke_disabled = mix(self.border_color_disabled, self.border_color_2_disabled, dir)
+                    color_stroke = mix(Pal.premul(self.border_color), Pal.premul(self.border_color_2), dir)
+                    color_stroke_hover = mix(Pal.premul(self.border_color_hover), Pal.premul(self.border_color_2_hover), dir)
+                    color_stroke_down = mix(Pal.premul(self.border_color_down), Pal.premul(self.border_color_2_down), dir)
+                    color_stroke_focus = mix(Pal.premul(self.border_color_focus), Pal.premul(self.border_color_2_focus), dir)
+                    color_stroke_disabled = mix(Pal.premul(self.border_color_disabled), Pal.premul(self.border_color_2_disabled), dir)
                 }
 
                 let mut stroke = color_stroke
@@ -514,6 +521,7 @@ script_mod! {
                     .mix(color_stroke_hover, self.hover)
                     .mix(color_stroke_down, self.down)
                     .mix(color_stroke_disabled, self.disabled)
+                stroke = vec4(stroke.rgb / max(stroke.a, 0.0001), max(stroke.a, 0.0))
 
                 if self.border_dash > 0.0 {
                     // Dashes along x + y: regular on every straight edge.
@@ -603,23 +611,29 @@ script_mod! {
 
         /** the state machine driving the face and label mixes */
         animator: Animator{
-            /** enabled/disabled track: drives the disabled mix on face and label */
+            /** enabled/disabled track: drives the disabled mix on face and label, and the
+             * theme's disabled content opacity on the icons */
             disabled: {
                 default: @off
-                /** enabled: face and label at full strength, cut instantly */
+                /** enabled: face, label and icons at full strength, cut instantly */
                 off: AnimatorState{
                     from: {all: Forward {duration: 0.}}
                     apply: {
                         draw_bg: {disabled: 0.0}
                         draw_text: {disabled: 0.0}
+                        draw_icon: {opacity: 1.0}
+                        draw_icon_end: {opacity: 1.0}
                     }
                 }
-                /** disabled: 0.2s fade of face and label to the disabled colors */
+                /** disabled: 0.2s fade of face and label to the disabled colors, and of the
+                 * icons to the disabled content opacity (an icon-only button has no label) */
                 on: AnimatorState{
                     from: {all: Forward {duration: 0.2}}
                     apply: {
                         draw_bg: {disabled: 1.0}
                         draw_text: {disabled: 1.0}
+                        draw_icon: {opacity: theme.state_disabled_content_opacity}
+                        draw_icon_end: {opacity: theme.state_disabled_content_opacity}
                     }
                 }
             }
@@ -1398,6 +1412,10 @@ pub enum CopyButtonAction {
 /// 3. Then, either one of the following, but not both:
 ///    * `ButtonAction::Clicked` when the mouse/finger is lifted up while over the button area.
 ///    * `ButtonAction::Released` when the mouse/finger is lifted up while *not* over the button area.
+///
+/// Action data is snapshotted at press (`FingerDown` / `KeyDown`), so `LongPressed`,
+/// `Clicked`, and `Released` for that press carry what was bound when it started even if
+/// `set_action_data` rebinds the button before release.
 #[derive(Clone, Debug, Default)]
 pub enum ButtonAction {
     #[default]
@@ -1423,11 +1441,14 @@ pub struct Button {
     #[apply_default]
     animator: Animator,
 
+    /// Public so a host can recolour the face from its own draw: an apply
+    /// redraws the button, and in a draw that asks for the next frame.
     #[redraw]
     #[live]
-    draw_bg: DrawQuad,
+    pub draw_bg: DrawQuad,
+    /// Public for the same reason as `draw_bg`.
     #[live]
-    draw_text: DrawText,
+    pub draw_text: DrawText,
     #[live]
     /// Public so a host can recolour the mark directly. Going through a
     /// script apply instead re-applies the whole object and drops the loaded
@@ -1500,6 +1521,14 @@ pub struct Button {
 
     #[live(true)]
     grab_key_focus: bool,
+    /// A pointer requested the next key-focus notification.
+    #[rust]
+    pointer_focus_pending: bool,
+
+    /// Whether a tap on this button hides the soft keyboard (the focused text input loses its focus),
+    /// even while it's disabled. Turn it off for, e.g., a chat's send button.
+    #[live(true)]
+    hide_keyboard_on_tap: bool,
 
     #[live(true)]
     enabled: bool,
@@ -1553,6 +1582,12 @@ pub struct Button {
     #[action_data]
     #[rust]
     action_data: WidgetActionData,
+    /// Action data snapshotted when a pointer digit captures this button, held until its release.
+    #[rust]
+    pressed_pointer: Option<(DigitId, WidgetActionData)>,
+    /// Action data snapshotted on keyboard activation press (`Space` / `Enter`), held until `KeyUp` or focus loss.
+    #[rust]
+    pressed_key: Option<(KeyCode, WidgetActionData)>,
 }
 
 impl ScriptHook for Button {
@@ -1574,11 +1609,16 @@ impl ScriptHook for Button {
         vm.with_cx_mut(|cx| {
             self.sync_loading(cx, animate);
             self.sync_open(cx, animate);
+            self.sync_enabled(cx, animate);
         });
     }
 }
 
 impl Widget for Button {
+    fn lets_secondary_press_through(&self) -> bool {
+        true
+    }
+
     fn handle_action(
         &mut self,
         cx: &mut Cx,
@@ -1586,15 +1626,19 @@ impl Widget for Button {
         _scope: &mut Scope,
     ) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionResult, Actions as A};
+        if action.action == A::FOCUS {
+            self.show_key_focus(cx);
+        }
         if action.action != A::PRESS {
             return ActionResult::Unhandled;
         }
-        if !self.enabled || self.disabled(cx) || self.loading {
+        if !self.enabled || self.loading {
             return ActionResult::Disabled;
         }
         let uid = self.widget_uid();
-        if self.grab_key_focus {
-            cx.set_key_focus(self.draw_bg.area());
+        if self.grab_key_focus && self.hide_keyboard_on_tap {
+            self.show_key_focus(cx);
+            cx.set_key_focus_from_user(self.draw_bg.area());
         }
         cx.widget_to_script_call(uid, NIL, self.source.clone(), self.on_press.clone(), &[]);
         if self.trigger_on_press {
@@ -1609,13 +1653,14 @@ impl Widget for Button {
             cx.widget_to_script_call(uid, NIL, self.source.clone(), self.on_click.clone(), &[]);
         }
         if !self.text_to_copy.is_empty() {
-            self.copy_now(cx);
+            let action_data = self.snapshot_action_data();
+            self.copy_now(cx, &action_data);
         }
         self.animator_play(cx, ids!(hover.off));
         ActionResult::Handled
     }
 
-    fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
+    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
         node.role = a11y_tree::Role::Button;
         let name: &str = self.a11y_name.as_ref();
         makepad_platform::a11y::set_string(&mut node.name, if name.is_empty() { self.shown_label() } else { name });
@@ -1623,7 +1668,7 @@ impl Widget for Button {
         node.states = a11y_tree::States::FOCUSABLE;
         node.states.set(
             a11y_tree::States::DISABLED,
-            !self.enabled || self.disabled(cx) || self.loading,
+            !self.enabled || self.loading,
         );
         node.states.set(a11y_tree::States::BUSY, self.loading);
     }
@@ -1767,18 +1812,17 @@ impl Widget for Button {
         ScriptAsyncResult::MethodNotFound
     }
 
+    /// A button has one on/off state, `enabled`: this sets it, so a generic disable also refuses
+    /// input, as `set_enabled(false)` does.
     fn set_disabled(&mut self, cx: &mut Cx, disabled: bool) {
-        self.animator_toggle(
-            cx,
-            disabled,
-            Animate::Yes,
-            ids!(disabled.on),
-            ids!(disabled.off),
-        );
+        if self.enabled == disabled {
+            self.set_enabled_with(cx, !disabled, Animate::Yes);
+            self.redraw(cx);
+        }
     }
 
-    fn disabled(&self, cx: &Cx) -> bool {
-        self.animator_in_state(cx, ids!(disabled.on))
+    fn disabled(&self, _cx: &Cx) -> bool {
+        !self.enabled
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
@@ -1801,27 +1845,49 @@ impl Widget for Button {
             self.draw_bg.redraw(cx);
         }
 
+        let hit = event.hits(cx, self.draw_bg.area());
+        if let Hit::FingerDown(fe) = &hit {
+            // We also get every other finger that lands while we hold one, so only one that lands on us is a tap on us.
+            if !self.hide_keyboard_on_tap && fe.device.is_touch() && fe.rect.contains(fe.abs) {
+                cx.fingers.mark_press_as_keeping_key_focus(fe.digit_id);
+            }
+        }
+
         // The button only handles hits when it's visible and enabled.
         // If it's not enabled, we still show the button, but we set
         // the NotAllowed mouse cursor upon hover instead of the Hand cursor.
         // While loading it takes no presses either, and shows the wait cursor.
         let takes_input = self.enabled && !self.loading;
-        match event.hits(cx, self.draw_bg.area()) {
+        match hit {
             Hit::KeyFocus(_) => {
-                self.animator_play(cx, ids!(focus.on));
+                if !std::mem::take(&mut self.pointer_focus_pending) {
+                    self.animator_play(cx, ids!(focus.on));
+                }
             }
             Hit::KeyFocusLost(_) => {
+                self.pointer_focus_pending = false;
+                if self.pressed_key.take().is_some() && self.pressed_pointer.is_none() {
+                    self.animator_play(cx, ids!(hover.off));
+                }
                 self.animator_play(cx, ids!(focus.off));
                 self.draw_bg.redraw(cx);
             }
             // A focused button activates from the keyboard, with the keys the web and the
             // desktop toolkits use. Holding the key repeats the press, so repeats are ignored.
-            Hit::KeyDown(ke) if takes_input && is_activation_key(ke.key_code) && !ke.is_repeat => {
+            // One keyboard press runs at a time; a second activation key pressed while one is
+            // held is ignored so overlapping keys cannot overwrite the snapshot or double-click.
+            Hit::KeyDown(ke) if takes_input => {
+                self.show_key_focus(cx);
+                if !is_activation_key(ke.key_code) || ke.is_repeat || self.pressed_key.is_some() {
+                    return;
+                }
+                let data = self.snapshot_action_data();
                 cx.widget_action_with_data(
-                    &self.action_data,
+                    &data,
                     uid,
                     ButtonAction::Pressed(ke.modifiers),
                 );
+                self.pressed_key = Some((ke.key_code, data));
                 cx.widget_to_script_call(uid, NIL, self.source.clone(), self.on_press.clone(), &[]);
                 if self.trigger_on_press {
                     cx.widget_to_script_call(
@@ -1834,10 +1900,19 @@ impl Widget for Button {
                 }
                 self.animator_play(cx, ids!(hover.down));
             }
-            Hit::KeyUp(ke) if takes_input && is_activation_key(ke.key_code) => {
+            Hit::KeyUp(ke) if is_activation_key(ke.key_code) => {
+                let Some(action_data) = self.take_key_action_data(ke.key_code) else {
+                    return;
+                };
+                if !takes_input {
+                    if self.pressed_pointer.is_none() {
+                        self.animator_play(cx, ids!(hover.off));
+                    }
+                    return;
+                }
                 crate::makepad_platform::makepad_error_log::flight_mark!("ui.click", uid.0, 0, "button `{}` (key)", self.text.as_ref());
                 cx.widget_action_with_data(
-                    &self.action_data,
+                    &action_data,
                     uid,
                     ButtonAction::Clicked(ke.modifiers),
                 );
@@ -1850,14 +1925,24 @@ impl Widget for Button {
                         &[],
                     );
                 }
-                self.animator_play(cx, ids!(hover.off));
+                if self.pressed_pointer.is_none() {
+                    self.animator_play(cx, ids!(hover.off));
+                }
             }
             Hit::FingerDown(fe) if takes_input && fe.is_primary_hit() => {
-                if self.grab_key_focus {
-                    cx.set_key_focus(self.draw_bg.area());
+                // A touch waits until it clicks us, so a drag that scrolls from here keeps the keyboard up.
+                if self.grab_key_focus && !fe.device.is_touch() {
+                    self.take_pointer_focus(cx);
+                } else if cx.has_key_focus(self.draw_bg.area()) {
+                    self.animator_cut(cx, ids!(focus.off));
+                }
+                // Only the digit that actually captured this button snapshots action_data; a
+                // second finger landing elsewhere while we hold one must not clobber it.
+                if cx.fingers.find_digit_for_captured_area(self.draw_bg.area()) == Some(fe.digit_id) {
+                    self.pressed_pointer = Some((fe.digit_id, self.snapshot_action_data()));
                 }
                 cx.widget_action_with_data(
-                    &self.action_data,
+                    self.pointer_action_data(fe.digit_id),
                     uid,
                     ButtonAction::Pressed(fe.modifiers),
                 );
@@ -1886,10 +1971,19 @@ impl Widget for Button {
             Hit::FingerHoverOut(_) => {
                 self.animator_play(cx, ids!(hover.off));
             }
-            Hit::FingerLongPress(_lp) if takes_input && self.enable_long_press => {
-                cx.widget_action_with_data(&self.action_data, uid, ButtonAction::LongPressed);
+            Hit::FingerLongPress(lp) if takes_input && self.enable_long_press => {
+                cx.widget_action_with_data(
+                    self.pointer_action_data(lp.digit_id),
+                    uid,
+                    ButtonAction::LongPressed,
+                );
             }
-            Hit::FingerUp(fe) if takes_input && fe.is_primary_hit() => {
+            Hit::FingerUp(fe) if fe.is_primary_hit() => {
+                let press_data = self.take_pointer_action_data(fe.digit_id);
+                if !takes_input {
+                    return;
+                }
+                let action_data = press_data.unwrap_or_else(|| self.snapshot_action_data());
                 let was_clicked = fe.is_over
                     && if self.enable_long_press {
                         fe.was_tap()
@@ -1897,9 +1991,12 @@ impl Widget for Button {
                         true
                     };
                 if was_clicked {
+                    if self.grab_key_focus && self.hide_keyboard_on_tap && fe.device.is_touch() {
+                        self.take_pointer_focus(cx);
+                    }
                     crate::makepad_platform::makepad_error_log::flight_mark!("ui.click", uid.0, 0, "button `{}`", self.text.as_ref());
                     cx.widget_action_with_data(
-                        &self.action_data,
+                        &action_data,
                         uid,
                         ButtonAction::Clicked(fe.modifiers),
                     );
@@ -1913,7 +2010,7 @@ impl Widget for Button {
                         );
                     }
                     if !self.text_to_copy.is_empty() {
-                        self.copy_now(cx);
+                        self.copy_now(cx, &action_data);
                     }
                     if self.reset_hover_on_click {
                         self.animator_cut(cx, ids!(hover.off));
@@ -1924,7 +2021,7 @@ impl Widget for Button {
                     }
                 } else {
                     cx.widget_action_with_data(
-                        &self.action_data,
+                        &action_data,
                         uid,
                         ButtonAction::Released(fe.modifiers),
                     );
@@ -1973,6 +2070,22 @@ fn is_activation_key(key_code: KeyCode) -> bool {
 }
 
 impl Button {
+    fn take_pointer_focus(&mut self, cx: &mut Cx) {
+        let area = self.draw_bg.area();
+        self.pointer_focus_pending = !cx.has_key_focus(area);
+        self.animator_cut(cx, ids!(focus.off));
+        cx.set_key_focus_from_user(area);
+    }
+
+    fn show_key_focus(&mut self, cx: &mut Cx) {
+        self.pointer_focus_pending = false;
+        // Focusing the current owner again sends no KeyFocus notification.
+        let area = self.draw_bg.area();
+        if !area.is_empty() && cx.has_key_focus(area) {
+            self.animator_play(cx, ids!(focus.on));
+        }
+    }
+
     /// The pointer's field: its frame steps, the pointer read against the
     /// face (points from the face's centre; the distance to the face's
     /// edge goes to the arbiter, so faces of every size compete alike),
@@ -2006,6 +2119,38 @@ impl Button {
         }
     }
 
+    fn snapshot_action_data(&self) -> WidgetActionData {
+        let mut data = WidgetActionData::default();
+        if let Some(boxed) = self.action_data.clone_data() {
+            data.set_box(boxed);
+        }
+        data
+    }
+
+    fn pointer_action_data(&self, digit_id: DigitId) -> &WidgetActionData {
+        self.pressed_pointer
+            .as_ref()
+            .filter(|(digit, _)| *digit == digit_id)
+            .map(|(_, data)| data)
+            .unwrap_or(&self.action_data)
+    }
+
+    fn take_pointer_action_data(&mut self, digit_id: DigitId) -> Option<WidgetActionData> {
+        if self.pressed_pointer.as_ref().is_some_and(|(digit, _)| *digit == digit_id) {
+            self.pressed_pointer.take().map(|(_, data)| data)
+        } else {
+            None
+        }
+    }
+
+    fn take_key_action_data(&mut self, key_code: KeyCode) -> Option<WidgetActionData> {
+        if self.pressed_key.as_ref().is_some_and(|(code, _)| *code == key_code) {
+            self.pressed_key.take().map(|(_, data)| data)
+        } else {
+            None
+        }
+    }
+
     /// The label the face shows right now.
     fn shown_label(&self) -> &str {
         if self.copied && !self.copied_text.is_empty() {
@@ -2016,14 +2161,14 @@ impl Button {
     }
 
     /// Puts `text_to_copy` on the clipboard and starts the copied moment.
-    fn copy_now(&mut self, cx: &mut Cx) {
+    fn copy_now(&mut self, cx: &mut Cx, action_data: &WidgetActionData) {
         let uid = self.widget_uid();
         cx.copy_to_clipboard(&self.text_to_copy);
         self.copied = true;
         cx.stop_timer(self.copied_timer);
         self.copied_timer = cx.start_timeout(self.copied_secs.max(0.1));
         self.animator_play(cx, ids!(copied.on));
-        cx.widget_action_with_data(&self.action_data, uid, CopyButtonAction::Copied);
+        cx.widget_action_with_data(action_data, uid, CopyButtonAction::Copied);
         self.draw_bg.redraw(cx);
     }
 
@@ -2128,6 +2273,20 @@ impl Button {
     /// Brings the loading and clock tracks in line with the `loading` prop.
     /// A button whose animator already agrees is left alone, so the common
     /// case costs nothing.
+    /// Turns the button on or off: off refuses input and shows the theme's disabled look (the
+    /// same track `set_disabled` plays), on brings the face back.
+    pub fn set_enabled_with(&mut self, cx: &mut Cx, enabled: bool, animate: Animate) {
+        self.enabled = enabled;
+        self.sync_enabled(cx, animate);
+    }
+
+    fn sync_enabled(&mut self, cx: &mut Cx, animate: Animate) {
+        if !self.enabled == self.animator_in_state(cx, ids!(disabled.on)) {
+            return;
+        }
+        self.animator_toggle(cx, !self.enabled, animate, ids!(disabled.on), ids!(disabled.off));
+    }
+
     fn sync_loading(&mut self, cx: &mut Cx, animate: Animate) {
         let loading = self.loading;
         if loading == self.animator_in_state(cx, ids!(loading.on)) {
@@ -2267,7 +2426,7 @@ impl ButtonRef {
     pub fn set_enabled(&self, cx: &mut Cx, enabled: bool) {
         if let Some(mut inner) = self.borrow_mut() {
             if inner.enabled != enabled {
-                inner.enabled = enabled;
+                inner.set_enabled_with(cx, enabled, Animate::Yes);
                 inner.redraw(cx);
             }
         }
@@ -2362,6 +2521,34 @@ impl ButtonSet {
 mod open_tests {
     use super::*;
 
+    /// `enabled: false` shows the disabled look as well as refusing input, from the script and
+    /// from `set_enabled`; turning it back on brings the face back.
+    #[test]
+    fn enabled_drives_the_disabled_look() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, {use mod.widgets.* ButtonFlat{enabled: false}});
+            let mut off = Button::script_from_value(vm, value);
+            let value = crate::script_eval!(vm, {use mod.widgets.* Button{}});
+            let mut on = Button::script_from_value(vm, value);
+            vm.with_cx_mut(|cx| {
+                assert!(off.animator_in_state(cx, ids!(disabled.on)), "a button made with enabled: false looks disabled");
+                assert!(off.draw_icon.opacity < 1.0, "its icon dims too: an icon-only button has no label to grey");
+                assert_eq!(on.draw_icon.opacity, 1.0, "an enabled button's icon is at full strength");
+                assert!(on.animator_in_state(cx, ids!(disabled.off)), "an enabled button keeps its face");
+                off.set_enabled_with(cx, true, Animate::No);
+                assert!(off.enabled() && off.animator_in_state(cx, ids!(disabled.off)), "enabling brings the face back");
+                on.set_enabled_with(cx, false, Animate::No);
+                assert!(!on.enabled() && on.animator_in_state(cx, ids!(disabled.on)), "set_enabled(false) shows the disabled look");
+                on.set_disabled(cx, false);
+                assert!(on.enabled() && !on.disabled(cx), "a generic enable sets the one state");
+                on.set_disabled(cx, true);
+                assert!(!on.enabled() && on.animator_in_state(cx, ids!(disabled.on)), "a generic disable refuses input too");
+            });
+        });
+    }
+
     /// The floating face carries the burger's open track. Without motion the
     /// turn is cut to its end state, so nothing is left animating; with it,
     /// the track plays.
@@ -2447,5 +2634,282 @@ mod open_tests {
                 assert!(text.contains(&format!("_{name}(")), "{name} is not in the face: {text}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod icon_layout_tests {
+    use super::*;
+    use crate::ui_checks::UiCheckTarget;
+
+    fn icon_button(cx: &mut Cx, name: &'static str, align_x: f64) -> WidgetRef {
+        cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets_internal.*
+                let Face = mod.widgets[#(name)]
+                Face{
+                    width: 100. height: 40.
+                    align: Align{x: #(align_x) y: 0.5}
+                    text: ""
+                    icon_walk: Walk{width: 16. height: 16.}
+                    draw_icon +: {
+                        svg: crate_resource("makepad_widgets:resources/icons/icon_lock_open.svg")
+                    }
+                }
+            });
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{name} with align.x={align_x} failed to build: {errors:?}");
+            WidgetRef::script_from_value(vm, value)
+        })
+    }
+
+    /// A lone icon follows the face's alignment on both axes.
+    /// Walking an empty label used to add spacing and push the icon off centre.
+    #[test]
+    fn icon_only_buttons_follow_the_face_alignment() {
+        let mut cx = crate::checkout_test_cx();
+        let mut target = UiCheckTarget::new(&mut cx);
+        for (name, align_x) in [
+            ("Button", 0.5),
+            ("ButtonIcon", 0.5),
+            ("ButtonFlatIcon", 0.5),
+            ("Button", 0.0),
+        ] {
+            let widget = icon_button(&mut cx, name, align_x);
+            target.draw(&mut cx, &widget, Vec2d { x: 120.0, y: 60.0 });
+
+            let case = format!("{name} with align.x={align_x}");
+            let face = widget.area().rect(&cx);
+            let button = widget.borrow::<Button>().unwrap_or_else(|| panic!("{case} has no Button"));
+            let icon = button.draw_icon.area().rect(&cx);
+            assert!(face.size.x > 0.0 && face.size.y > 0.0, "{case} drew an empty face: {face:?}");
+            assert!(icon.size.x > 0.0 && icon.size.y > 0.0, "{case} drew an empty icon: {icon:?}");
+            assert!(
+                (icon.center().y - face.center().y).abs() <= 0.5,
+                "{case} icon is off centre vertically: {icon:?} in {face:?}"
+            );
+            if align_x == 0.0 {
+                let left = face.pos.x + button.layout.padding.left;
+                assert!(
+                    (icon.pos.x - left).abs() <= 0.5,
+                    "{case} icon starts at {}, expected the padded edge {left}",
+                    icon.pos.x
+                );
+            } else {
+                assert!(
+                    (icon.center().x - face.center().x).abs() <= 0.5,
+                    "{case} icon is off centre horizontally: {icon:?} in {face:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod action_data_tests {
+    use super::*;
+    use crate::event::{LongPressEvent, TouchPoint, TouchState, TouchUpdateEvent};
+    use crate::makepad_platform::studio::{RemoteMouseDown, RemoteMouseUp, StudioToApp};
+    use crate::ui_checks::UiCheckTarget;
+
+    const WINDOW: WindowId = WindowId(1, 1);
+
+    fn draw_button(cx: &mut Cx, target: &mut UiCheckTarget) -> WidgetRef {
+        let button = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.widgets.*
+                Button{width: 100. height: 40. enable_long_press: true}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        target.draw(cx, &button, dvec2(120.0, 60.0));
+        button
+    }
+
+    fn send(cx: &mut Cx, button: &WidgetRef, event: &Event) -> ActionsBuf {
+        cx.capture_actions(|cx| button.handle_event(cx, event, &mut Scope::empty()))
+    }
+
+    // The pooled Cx has an empty event handler. Studio dispatch manages the mouse
+    // capture around the event we deliver to the button.
+    fn mouse_down(cx: &mut Cx, button: &WidgetRef, at: DVec2, time: f64) -> ActionsBuf {
+        let primary = MouseButton::PRIMARY;
+        cx.dispatch_studio_msg(StudioToApp::MouseDown(RemoteMouseDown {
+            x: at.x, y: at.y, time, button_raw_bits: primary.bits(), ..Default::default()
+        }), WINDOW, DVec2::default());
+        send(cx, button, &Event::MouseDown(MouseDownEvent {
+            abs: at, button: primary, window_id: WINDOW, time,
+            modifiers: Default::default(), handled: Default::default(),
+        }))
+    }
+
+    fn mouse_up(cx: &mut Cx, button: &WidgetRef, at: DVec2, time: f64) -> ActionsBuf {
+        let primary = MouseButton::PRIMARY;
+        let actions = send(cx, button, &Event::MouseUp(MouseUpEvent {
+            abs: at, button: primary, window_id: WINDOW, time, modifiers: Default::default(),
+        }));
+        cx.dispatch_studio_msg(StudioToApp::MouseUp(RemoteMouseUp {
+            x: at.x, y: at.y, time, button_raw_bits: primary.bits(), ..Default::default()
+        }), WINDOW, DVec2::default());
+        actions
+    }
+
+    fn touch(cx: &mut Cx, button: &WidgetRef, uid: u64, state: TouchState, abs: DVec2, time: f64) -> ActionsBuf {
+        let event = Event::TouchUpdate(TouchUpdateEvent {
+            window_id: WINDOW, time, modifiers: Default::default(),
+            touches: vec![TouchPoint {
+                uid, state, abs, time, rotation_angle: 0.0, force: 1.0, radius: dvec2(1.0, 1.0),
+                handled: Default::default(), sweep_lock: Default::default(),
+            }],
+        });
+        let actions = send(cx, button, &event);
+        if let Event::TouchUpdate(update) = event {
+            cx.fingers.process_touch_update_end(&update.touches);
+        }
+        actions
+    }
+
+    // The pooled Cx settles focus changes with an empty handler. Forward the
+    // resulting notification to the widget as an app's handler would.
+    fn settle_focus(cx: &mut Cx, button: &WidgetRef) {
+        let prev = cx.keyboard.key_focus();
+        cx.action(());
+        cx.handle_actions();
+        let focus = cx.keyboard.key_focus();
+        if prev != focus {
+            send(cx, button, &Event::KeyFocus(KeyFocusEvent { prev, focus }));
+        }
+    }
+
+    #[test]
+    fn button_press_snapshots_action_data_until_release() {
+        use ButtonAction::{Clicked, LongPressed, Pressed, Released};
+        use KeyCode::{NumpadEnter, ReturnKey, Space};
+
+        macro_rules! expect_action {
+            ($actions:expr, $kind:pat, $data:expr) => {{
+                let actions = $actions;
+                let mut widgets = actions.iter().filter_map(|action| action.as_widget_action());
+                let action = widgets.next().expect("button emitted no action");
+                assert!(widgets.next().is_none(), "button emitted extra actions: {actions:?}");
+                assert!(matches!(action.cast::<ButtonAction>(), $kind), "unexpected action: {action:?}");
+                let data = action.data.as_ref().map(|data| *data.downcast_ref::<u32>().expect("u32 payload"));
+                assert_eq!(data, $data, "wrong data on {:?}", action.action);
+            }};
+        }
+
+        let mut cx = crate::checkout_test_cx();
+        let mut target = UiCheckTarget::new(&mut cx);
+        let button = draw_button(&mut cx, &mut target);
+        let center = button.area().rect(&cx).center();
+        let outside = dvec2(115.0, 55.0);
+
+        button.set_action_data(1u32);
+        expect_action!(mouse_down(&mut cx, &button, center, 1.0), Pressed(_), Some(1));
+        settle_focus(&mut cx, &button);
+        button.set_action_data(2u32);
+        expect_action!(mouse_up(&mut cx, &button, center, 1.1), Clicked(_), Some(1));
+        send(&mut cx, &button, &Event::MouseMove(MouseMoveEvent {
+            abs: outside, window_id: WINDOW, time: 1.2, lock_delta: Default::default(),
+            modifiers: Default::default(), handled: Default::default(),
+        }));
+        assert!(cx.has_key_focus(button.area()), "the clicked button keeps keyboard focus");
+        let in_state = |cx: &Cx, state| button.borrow::<Button>().unwrap().animator_in_state(cx, state);
+        assert!(in_state(&cx, ids!(hover.off)), "leaving the clicked button clears hover");
+        assert!(in_state(&cx, ids!(focus.off)), "a mouse click leaves the focus ring off");
+
+        cx.set_key_focus(Area::Empty);
+        settle_focus(&mut cx, &button);
+        cx.set_key_focus_from_user(button.area());
+        settle_focus(&mut cx, &button);
+        assert!(in_state(&cx, ids!(focus.on)), "returning by keyboard shows the focus ring");
+        expect_action!(mouse_down(&mut cx, &button, center, 2.0), Pressed(_), Some(2));
+        assert!(in_state(&cx, ids!(focus.off)), "pressing a keyboard-focused button hides its ring");
+        expect_action!(mouse_up(&mut cx, &button, center, 2.1), Clicked(_), Some(2));
+        let focus_request = Event::A11yAction(a11y_tree::ActionRequest {
+            req: 0, node: a11y_tree::NodeId::widget(button.widget_uid().0),
+            action: a11y_tree::Actions::FOCUS, arg: a11y_tree::ActionArg::None,
+        });
+        send(&mut cx, &button, &focus_request);
+        assert!(in_state(&cx, ids!(focus.on)), "accessibility focus on the same button shows its ring");
+
+        button.set_action_data(3u32);
+        expect_action!(mouse_down(&mut cx, &button, center, 3.0), Pressed(_), Some(3));
+        button.set_action_data(4u32);
+        expect_action!(mouse_up(&mut cx, &button, outside, 3.1), Released(_), Some(3));
+
+        // Press with no binding, then bind before release. Use this fresh button from here on.
+        let button = draw_button(&mut cx, &mut target);
+        let center = button.area().rect(&cx).center();
+        expect_action!(mouse_down(&mut cx, &button, center, 4.0), Pressed(_), None);
+        button.set_action_data(5u32);
+        expect_action!(mouse_up(&mut cx, &button, center, 4.1), Clicked(_), None);
+        expect_action!(mouse_down(&mut cx, &button, center, 5.0), Pressed(_), Some(5));
+        expect_action!(mouse_up(&mut cx, &button, center, 5.1), Clicked(_), Some(5));
+
+        // A second finger landing elsewhere cannot replace the first finger's snapshot.
+        button.set_action_data(6u32);
+        expect_action!(touch(&mut cx, &button, 1, TouchState::Start, center, 6.0), Pressed(_), Some(6));
+        button.set_action_data(7u32);
+        touch(&mut cx, &button, 2, TouchState::Start, outside, 6.1);
+        let long = Event::LongPress(LongPressEvent { window_id: WINDOW, abs: center, uid: 1, time: 6.5 });
+        expect_action!(send(&mut cx, &button, &long), LongPressed, Some(6));
+        expect_action!(touch(&mut cx, &button, 1, TouchState::Stop, center, 6.6), Released(_), Some(6));
+        touch(&mut cx, &button, 2, TouchState::Stop, outside, 6.7);
+
+        let key_down = |cx: &mut Cx, key_code| {
+            send(cx, &button, &Event::KeyDown(KeyEvent { key_code, ..Default::default() }))
+        };
+        let key_up = |cx: &mut Cx, key_code| {
+            send(cx, &button, &Event::KeyUp(KeyEvent { key_code, ..Default::default() }))
+        };
+        assert!(cx.has_key_focus(button.area()), "the mouse-focused button accepts activation keys");
+        button.set_action_data(8u32);
+        expect_action!(key_down(&mut cx, Space), Pressed(_), Some(8));
+        button.set_action_data(9u32);
+        expect_action!(key_up(&mut cx, Space), Clicked(_), Some(8));
+        expect_action!(key_down(&mut cx, Space), Pressed(_), Some(9));
+        cx.set_key_focus(Area::Empty);
+        settle_focus(&mut cx, &button);
+        cx.set_key_focus(button.area());
+        settle_focus(&mut cx, &button);
+        button.set_action_data(10u32);
+        assert!(key_up(&mut cx, Space).is_empty(), "focus loss cancels the held key");
+        expect_action!(key_down(&mut cx, Space), Pressed(_), Some(10));
+        expect_action!(key_up(&mut cx, Space), Clicked(_), Some(10));
+
+        // Accessibility activation has no preceding down event.
+        button.set_action_data(11u32);
+        let request = a11y_tree::ActionRequest {
+            req: 1, node: a11y_tree::NodeId::widget(button.widget_uid().0),
+            action: a11y_tree::Actions::PRESS, arg: a11y_tree::ActionArg::None,
+        };
+        let actions = cx.capture_actions(|cx| {
+            button.borrow_mut::<Button>().unwrap().handle_action(cx, &request, &mut Scope::empty());
+        });
+        expect_action!(actions, Clicked(_), Some(11));
+
+        // Release the owning key first, then repeat with the other release order.
+        button.set_action_data(12u32);
+        expect_action!(key_down(&mut cx, Space), Pressed(_), Some(12));
+        button.set_action_data(13u32);
+        assert!(key_down(&mut cx, ReturnKey).is_empty(), "Return interrupted Space");
+        expect_action!(key_up(&mut cx, Space), Clicked(_), Some(12));
+        assert!(key_up(&mut cx, ReturnKey).is_empty(), "the ignored Return clicked");
+
+        button.set_action_data(14u32);
+        expect_action!(key_down(&mut cx, Space), Pressed(_), Some(14));
+        button.set_action_data(15u32);
+        assert!(key_down(&mut cx, NumpadEnter).is_empty(), "numpad Enter interrupted Space");
+        assert!(key_up(&mut cx, NumpadEnter).is_empty(), "the ignored numpad Enter clicked");
+        expect_action!(key_up(&mut cx, Space), Clicked(_), Some(14));
+        expect_action!(key_down(&mut cx, ReturnKey), Pressed(_), Some(15));
+        expect_action!(key_up(&mut cx, ReturnKey), Clicked(_), Some(15));
+
+        expect_action!(touch(&mut cx, &button, 1, TouchState::Start, center, 7.0), Pressed(_), Some(15));
+        assert!(button.borrow::<Button>().unwrap().animator_in_state(&cx, ids!(focus.off)),
+            "touching a keyboard-focused button hides its ring immediately");
+        expect_action!(touch(&mut cx, &button, 1, TouchState::Stop, center, 7.1), Clicked(_), Some(15));
+        assert!(cx.has_key_focus(button.area()), "a tap keeps the button's key focus");
     }
 }

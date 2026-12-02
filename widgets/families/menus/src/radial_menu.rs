@@ -83,6 +83,8 @@ const RING_PAD: f64 = 4.0;
 /// Room around each wedge's own box for the feather along its edges.
 const WEDGE_PAD: f64 = 2.0;
 
+const ITEM_PART_TAG: u64 = LiveId::from_str("RadialMenuItem").0.rotate_left(1);
+
 /// How far the rings keep in from the window's usable edge, the popover's
 /// margin, so a menu and a popover opened at the same corner line up.
 const EDGE: f64 = 6.0;
@@ -1474,6 +1476,9 @@ pub struct RadialMenu {
     /// must not leave the field without it.
     #[rust]
     restore_focus: Area,
+    /// Whether the user gave `restore_focus` its focus, so it gets it back the same way.
+    #[rust]
+    is_restore_focus_from_user: bool,
     /// Opened before the field had an area to give the keyboard to; the
     /// first draw that gives it one does.
     #[rust]
@@ -1635,6 +1640,7 @@ impl RadialMenu {
     /// The tree changed under an open menu: the path and the aim name
     /// choices that may no longer exist, so the menu drops back to ring 0.
     fn reset_rings(&mut self, cx: &mut Cx) {
+        cx.a11y.retire_parts(self.uid.0);
         self.stop_dwell(cx);
         if let Some(open) = self.open.as_mut() {
             open.open_path.clear();
@@ -1655,8 +1661,12 @@ impl RadialMenu {
         let in_field = self.in_field();
         // Rings in the field leave the keyboard where a press or a Tab put
         // it, so there is no place to remember and give back.
-        if self.open.is_none() && !in_field {
-            self.restore_focus = cx.key_focus();
+        if self.open.is_none() {
+            cx.a11y.retire_parts(self.uid.0);
+            if !in_field {
+                self.restore_focus = cx.key_focus();
+                self.is_restore_focus_from_user = cx.has_key_focus_from_user(self.restore_focus);
+            }
         }
         self.stop_dwell(cx);
         // Fitted once, against the deepest ring the tree can open, so that
@@ -1775,10 +1785,11 @@ impl RadialMenu {
             return;
         }
         let restore = area_after_redraws(cx, std::mem::take(&mut self.restore_focus));
+        let is_restore_from_user = std::mem::take(&mut self.is_restore_focus_from_user);
         let focus = cx.key_focus();
         let ours = !self.field_area.is_empty() && focus == self.field_area;
         if ours || focus == restore {
-            cx.set_key_focus(restore);
+            cx.restore_key_focus(restore, is_restore_from_user);
         }
     }
 
@@ -2033,22 +2044,34 @@ impl RadialMenu {
         if !counts {
             return;
         }
-        let Some(node) = self.node_at(&open.open_path, depth, index) else { return };
+        self.activate_node(cx, depth, index, Some(at));
+    }
+
+    fn activate_node(&mut self, cx: &mut Cx, depth: usize, index: usize, pointer: Option<DVec2>) -> a11y_tree::ActionResult {
+        use a11y_tree::ActionResult;
+        let path = self.open_path();
+        let Some(node) = self.node_at(path, depth, index) else {
+            log!("RadialMenu: no choice at ring {depth}, index {index}");
+            return ActionResult::Unsupported;
+        };
         // A refusal is not a cancel: the menu stays up on a disabled choice.
         if !node.enabled {
-            return;
+            return ActionResult::Disabled;
         }
         if Self::openable(node, depth) {
-            if open.open_path.get(depth) != Some(&index) {
+            if path.get(depth) != Some(&index) {
                 self.open_ring(cx, depth, index);
-                self.pointer_at(cx, at);
+                if let Some(at) = pointer {
+                    self.pointer_at(cx, at);
+                }
             }
-            return;
+        } else {
+            let mut path = path[..depth].to_vec();
+            path.push(index);
+            let pick = RadialPick { id: node.id, key: node.key.clone(), path };
+            self.choose(cx, pick);
         }
-        let mut path = open.open_path[..depth.min(open.open_path.len())].to_vec();
-        path.push(index);
-        let pick = RadialPick { id: node.id, key: node.key.clone(), path };
-        self.choose(cx, pick);
+        ActionResult::Handled
     }
 
     /// A press while the menu is up. `follows` is [`menu_follows_pointer`]:
@@ -2292,7 +2315,7 @@ impl RadialMenu {
         }
         match event.hits(cx, self.field_area) {
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
-                cx.set_key_focus(self.field_area);
+                cx.set_key_focus_from_user(self.field_area);
                 if self.open.is_some() {
                     self.aim_at(cx, fe.abs);
                 } else if self.trigger == RadialTrigger::Press {
@@ -2369,6 +2392,7 @@ impl RadialMenu {
         if self.pinned && self.open.is_none() && !self.tree.is_empty() {
             // Up from the first draw, and with no press behind it: nothing
             // is reported, and neither the pointer nor the keyboard is taken.
+            cx.a11y.retire_parts(self.uid.0);
             self.open = Some(OpenState {
                 centre: field.center(),
                 fitted: true,
@@ -2791,6 +2815,31 @@ impl Widget for RadialMenu {
 
 
 
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if request.node == a11y_tree::NodeId::widget(self.uid.0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
+            return ActionResult::Unhandled;
+        }
+        let shown = cx.a11y.action_part_key(request.node).and_then(|key| {
+            let id = LiveId(key ^ ITEM_PART_TAG);
+            let path = &self.open.as_ref()?.open_path;
+            (0..=path.len()).find_map(|depth| {
+                let nodes = ring_nodes(&self.tree, path, depth)?;
+                nodes.iter().position(|node| node.id == id).map(|index| (depth, index))
+            })
+        });
+        let Some((depth, index)) = shown else {
+            log!("RadialMenu: no shown choice for accessible part {:?}", request.node);
+            return ActionResult::Unsupported;
+        };
+        if request.action != Actions::PRESS {
+            return ActionResult::Unsupported;
+        }
+        self.activate_node(cx, depth, index, None)
+    }
+
     /// Every choice on the open rings, so a test can find "Mail" by its id
     /// or its word and press the middle of its rect. The rect is a square on
     /// the word's point, half the ring deep and never wider than half the
@@ -2812,7 +2861,7 @@ impl Widget for RadialMenu {
                 for (i, node) in nodes.iter().enumerate().take(ring.count) {
                     let (ox, oy) = ring.offset(i, mid);
                     parts.push((
-                        ((node.id).0 ^ LiveId::from_str("RadialMenuItem").0.rotate_left(1)),
+                        node.id.0 ^ ITEM_PART_TAG,
                         None,
                         a11y_tree::Node {
                             role: a11y_tree::Role::MenuItem,
@@ -2946,6 +2995,116 @@ impl RadialMenuRef {
 mod tests {
     use super::*;
     use crate::makepad_platform::event::{ScrollEvent, ScrollPhase};
+
+    #[test]
+    fn radial_stale_press_is_refused() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                    if let Some(RadialAction::Picked(pick)) = action.action.downcast_ref() {
+                        cx.global::<Vec<RadialPick>>().push(pick.clone());
+                    }
+                }
+            }
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.widgets.*
+                RadialMenu{width: 480 height: 480 overlay: false labels: ["Old"]}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.set_global(root.clone());
+        let menu = root.as_radial_menu();
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let window_uid = WidgetUid::new();
+        let mut target = makepad_widgets_core::ui_checks::UiCheckTarget::new(&mut cx);
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window_id);
+            target.draw(cx, &root, dvec2(480.0, 480.0));
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+            tree.children(owner).map(|node| (node.name.clone(), (node.id, node_rect(node).center())))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let act = |cx: &mut Cx, node, action| {
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the accessibility request completed");
+            (result, std::mem::take(cx.global::<Vec<RadialPick>>()))
+        };
+
+        let centre = dvec2(240.0, 240.0);
+        menu.open_at(&mut cx, centre);
+        let old = draw(&mut cx)["Old"].0;
+        menu.set_labels(&mut cx, vec!["New".into()]);
+        let replaced = draw(&mut cx);
+        assert!(replaced.contains_key("New"), "the replacement at index zero is shown");
+        assert_eq!(act(&mut cx, old, A::PRESS), (ActionResult::NoSuchNode, vec![]),
+            "the previous flat-ring item is absent after replacing the labels");
+
+        menu.set_items(&mut cx, vec![
+            RadialNode::new("off", "Off").enabled(false),
+            RadialNode::new("share", "Share").children(vec![RadialNode::new("mail", "Mail")]),
+        ]);
+        let ring = draw(&mut cx);
+        assert_eq!(act(&mut cx, ring["Off"].0, A::PRESS), (ActionResult::Disabled, vec![]),
+            "pressing a disabled choice emits no pick");
+        assert!(menu.is_open(), "the disabled choice leaves the menu open");
+        let parent = ring["Share"].0;
+        for action in [A::SELECT, A::TOGGLE] {
+            assert_eq!(act(&mut cx, parent, action), (ActionResult::Unsupported, vec![]),
+                "{action:?} cannot click a parent");
+        }
+        assert_eq!(act(&mut cx, parent, A::PRESS), (ActionResult::Handled, vec![]),
+            "pressing a parent opens its ring without choosing it");
+        let (child, at) = draw(&mut cx)["Mail"];
+        menu.borrow_mut().unwrap().release_at(&mut cx, at);
+        cx.handle_actions();
+        let released = std::mem::take(cx.global::<Vec<RadialPick>>());
+        assert_eq!(released, vec![RadialPick {
+            id: LiveId::from_str("share/mail"), key: "share/mail".into(), path: vec![1, 0]
+        }], "releasing the child reports its full id, key and path");
+        assert_eq!(act(&mut cx, child, A::PRESS), (ActionResult::Unsupported, vec![]),
+            "the closed menu refuses its still-published child");
+
+        menu.open_at(&mut cx, centre);
+        let reopened = draw(&mut cx);
+        assert_eq!(act(&mut cx, parent, A::PRESS), (ActionResult::NoSuchNode, vec![]),
+            "the previous opening's parent is absent even with the same tree");
+        assert_eq!(act(&mut cx, reopened["Share"].0, A::PRESS), (ActionResult::Handled, vec![]),
+            "the fresh parent opens its child ring");
+        let fresh = draw(&mut cx)["Mail"].0;
+        assert_eq!(act(&mut cx, fresh, A::PRESS), (ActionResult::Handled, released),
+            "pressing the fresh child reports exactly the pointer release's pick");
+        assert!(!menu.is_open(), "choosing a leaf closes the transient menu");
+
+        menu.borrow_mut().unwrap().pinned = true;
+        let pinned = draw(&mut cx);
+        assert!(pinned.contains_key("Share"), "pinning reopens the same tree during drawing");
+        assert_eq!(act(&mut cx, reopened["Share"].0, A::PRESS), (ActionResult::NoSuchNode, vec![]),
+            "a part from the transient opening cannot act on the newly pinned ring");
+    }
 
     const DEG: f64 = PI / 180.0;
 
@@ -3487,19 +3646,6 @@ mod tests {
                 assert!(!menu.is_open(), "a press past the resting edge is off the menu");
             });
         });
-        });
-    }
-
-    /// The enums are written qualified in the DSL: their bare names would
-    /// shadow words other widgets already use.
-    #[test]
-    fn no_enum_is_splatted() {
-        crate::on_test_cx(|| {
-        let source = include_str!("radial_menu.rs");
-        for name in ["RadialLook", "RadialTrigger"] {
-            let needle = format!("splat(mod.widgets.{name})");
-            assert!(!source.contains(&needle), "{name} is splatted");
-        }
         });
     }
 

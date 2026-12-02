@@ -26,11 +26,24 @@ pub struct WindowInfo {
     pub width: f64,
     pub height: f64,
     pub dpi: f64,
+    /// The scale its main pass last rasterised at; 0 before it first drew.
+    pub pass_dpi: f64,
+}
+
+/// One window readback in row-major RGBA8, top row first.
+#[derive(Debug)]
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogTail {
     pub last_seq: u64,
+    /// Lines after the asked cursor that the app's log ring no longer keeps (the app's remote
+    /// `log` answer's `d`): the read has a gap of this many lines. They are on the app's stderr.
+    pub dropped: u64,
     pub lines: Vec<String>,
 }
 
@@ -40,6 +53,7 @@ pub enum MouseKind {
     Down,
     Up,
     Click,
+    DoubleClick,
     Scroll,
     /// One finger on a touch screen; `MouseInput::phase` is `start`, `move`, `stop` or `cancel`.
     Touch,
@@ -52,6 +66,7 @@ impl MouseKind {
             Self::Down => "down",
             Self::Up => "up",
             Self::Click => "click",
+            Self::DoubleClick => "dblclick",
             Self::Scroll => "scroll",
             Self::Touch => "touch",
         }
@@ -89,6 +104,9 @@ pub struct MouseInput {
     /// A scroll's trackpad gesture phase (`began`, `changed`, `ended`, `momentum`,
     /// `momentum_ended`, `touched`; `None` is a mouse wheel), or a touch's phase.
     pub phase: Option<&'static str>,
+    /// The event's own time in seconds, for a gesture that goes by its speed; `None` is when it
+    /// arrives.
+    pub time: Option<f64>,
 }
 
 impl MouseInput {
@@ -104,6 +122,7 @@ impl MouseInput {
             modifiers: KeyModifiers::default(),
             wait: true,
             phase: None,
+            time: None,
         }
     }
 }
@@ -112,11 +131,74 @@ impl MouseInput {
 pub struct RemoteClient {
     socket: PathBuf,
     client: Client,
+    pub(crate) jit: bool,
 }
 
 impl std::fmt::Debug for RemoteClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteClient").field("socket", &self.socket).finish()
+    }
+}
+
+/// CPU time an app ran: a thread that waits (for a core on a loaded box, for the JIT to compile
+/// code it runs for the first time, for an event) spends none. And at a look, what its threads
+/// waited for a core.
+pub(crate) struct AppCpu {
+    /// Its main (UI) thread's but what that ran answering remote peers (`uicounts`'
+    /// `answered_ns`: a test's snapshots and lookups, the frames drawn only to build their tree):
+    /// the app's own work there, which observing it does not add to.
+    pub(crate) main: Duration,
+    /// The whole process's but what its threads serving remote peers ran (answering a test's
+    /// snapshots and log reads among it) and what the runtime's own threads ran (under the JIT,
+    /// its background checks, tier-ups and monitor): the app's own work. A wait adds what the
+    /// processes it started ran (`Started`).
+    pub(crate) own: Duration,
+    /// The process's major page faults so far: pages it waited on from disk (swap, or a mapped
+    /// file's), what an app that runs no CPU while it waits on memory shows.
+    pub(crate) faults: u64,
+    /// What its threads that run now have spent runnable, waiting for a core (`waited`; zero when
+    /// not asked): CPU they wanted and a loaded box did not give them. Not its UI thread's (its CPU
+    /// says its work), nor its serving threads' or the runtime's (under the JIT, its compiles).
+    pub(crate) waited: Duration,
+    /// At a look (`waited`), how many of its threads (not its serving ones) wait in the kernel
+    /// uninterruptibly: on the disk (a file's sync, a read) or on a page it reads in. Zero when not
+    /// asked, and on Windows.
+    pub(crate) io_threads: u32,
+}
+
+/// Why the app would still change if time moved on (`settled`), as the idle rule reads it.
+pub(crate) struct AppSettled {
+    /// Nothing is pending.
+    pub(crate) settled: bool,
+    /// Only the app pool's queued jobs are (a starved pool runs nothing, and its app no CPU).
+    pub(crate) only_pool: bool,
+    /// The app pool's jobs queued per class (interactive, visible, background), on its workers,
+    /// and taken by its workers so far; None before the pool started.
+    pub(crate) pool: Option<([u64; 3], u64, u64)>,
+    /// While pool jobs wait: who holds the process's CPU budget slots (`slots`), the longest first.
+    pub(crate) slots: Vec<BudgetSlot>,
+    /// What is pending, in the app's words: its reasons, the loads with their kinds.
+    pub(crate) pending: Vec<String>,
+}
+
+/// Holders of the CPU budget's slots alike in class, client (app, jit, hal), label and lent (its
+/// thread sleeps, its token back in the budget): how many, and the longest any has held its slot.
+pub(crate) struct BudgetSlot {
+    pub(crate) class: String,
+    pub(crate) client: String,
+    pub(crate) label: String,
+    pub(crate) lent: bool,
+    pub(crate) n: u64,
+    pub(crate) held: Duration,
+}
+
+impl std::fmt::Display for BudgetSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x {} {} \"{}\" held {:.1} s", self.n, self.class, self.client, self.label, self.held.as_secs_f64())?;
+        if self.lent {
+            write!(f, " (lent: its thread sleeps)")?;
+        }
+        Ok(())
     }
 }
 
@@ -130,7 +212,106 @@ impl RemoteClient {
                 socket.display()
             ))
         })?;
-        Ok(Self { socket, client })
+        Ok(Self { socket, client, jit: false })
+    }
+
+    /// App startup waits for its queued requests and its whole-crate check. Background work (the queues ahead of the
+    /// program, tier-ups, the cache's writes) goes on beside a test and is not a reason to wait.
+    pub(crate) fn jit_foreground(&self) -> TestResult<bool> {
+        let queue = owner_queue(&self.get_text("owner", &[])?)?;
+        Ok(queue.queued || queue.check)
+    }
+
+    /// Under the JIT, the app's state captured before teardown (the host's `capture`: stacks
+    /// with tiers, compile queue, waits, flight recording): its likely cause and the report's
+    /// path. None for a native app or without an answer.
+    pub(crate) fn jit_capture(&self, why: &str) -> Option<String> {
+        if !self.jit {
+            return None;
+        }
+        let line = makepad_remote::app::request_line(&["capture".to_string()], &[("why".to_string(), why.to_string())]);
+        for line in self.client.cmd(&line).ok()? {
+            let Ok(json) = JsonValue::deserialize_json(line.ok()?.trim()) else { continue };
+            if let (Some(cause), Some(path)) = (json.key("cause").and_then(JsonValue::string), json.key("path").and_then(JsonValue::string)) {
+                return Some(format!("{cause} [report {path}]"));
+            }
+        }
+        None
+    }
+
+    /// The app's CPU so far (`uicounts`): its main thread's but what answering remote peers ran
+    /// on it, and its whole process's but what
+    /// serving remote peers ran (its serving threads, and its UI thread answering their asks) and
+    /// what the runtime's own threads ran; and its process's major page faults. With `waited`,
+    /// what its other threads waited for a core too, and how many wait on the disk now: a file or
+    /// two a thread, for a look only.
+    pub(crate) fn cpu(&self, waited: bool) -> TestResult<AppCpu> {
+        let params: &[(&str, &str)] = if waited { &[("waited", "1")] } else { &[] };
+        let json = self.get_json("uicounts", params)?;
+        let ns = |key: &str| {
+            json_f64(json.key(key))
+                .map(|ns| Duration::from_nanos(ns as u64))
+                .ok_or_else(|| TestError::new(format!("app remote uicounts: no {key}: {json:?}")))
+        };
+        let faults = json_f64(json.key("faults")).ok_or_else(|| TestError::new(format!("app remote uicounts: no faults: {json:?}")))? as u64;
+        let (waited, io_threads) = match waited {
+            true => (ns("waited_ns")?, json_f64(json.key("io_threads")).ok_or_else(|| TestError::new(format!("app remote uicounts: no io_threads: {json:?}")))? as u32),
+            false => (Duration::ZERO, 0),
+        };
+        Ok(AppCpu { main: ns("cpu_ns")?.saturating_sub(ns("answered_ns")?), own: ns("process_cpu_ns")?.saturating_sub(ns("served_cpu_ns")?).saturating_sub(ns("runtime_cpu_ns")?), faults, waited, io_threads })
+    }
+
+    /// Under the JIT, the program waits for code it is about to run: a request of it queued on the
+    /// owner or a thread inside a demand compile. A pending app check also keeps the run unsettled.
+    /// Natively never.
+    pub(crate) fn waits_on_jit(&self) -> TestResult<bool> {
+        if !self.jit {
+            return Ok(false);
+        }
+        Ok(owner_queue(&self.get_text("owner", &[])?)?.waits())
+    }
+
+    /// Whether anything would change the app if time moved on (`settled`): a frame, redraw,
+    /// load, or a pool job queued or running, pending.
+    pub(crate) fn settled(&self) -> TestResult<AppSettled> {
+        let json = self.get_json("settled", &[])?;
+        let bad = || TestError::new(format!("app remote settled: no answer: {json:?}"));
+        let settled = match json.key("settled") {
+            Some(JsonValue::Bool(settled)) => *settled,
+            _ => return Err(bad()),
+        };
+        let reasons = json_array(json.key("reasons")).ok_or_else(bad)?;
+        let only_pool = !reasons.is_empty() && reasons.iter().all(|r| r.string().is_some_and(|r| r == "pool"));
+        let pool = match json.key("pool") {
+            None => None,
+            Some(pool) => {
+                let n = |v: Option<&JsonValue>| json_f64(v).map(|n| n as u64).ok_or_else(bad);
+                let queued = json_array(pool.key("queued")).filter(|q| q.len() == 3).ok_or_else(bad)?;
+                Some(([n(queued.first())?, n(queued.get(1))?, n(queued.get(2))?], n(pool.key("running"))?, n(pool.key("taken"))?))
+            }
+        };
+        let slots = json_array(json.key("slots")).map_or_else(Vec::new, |slots| {
+            slots
+                .iter()
+                .map(|slot| BudgetSlot {
+                    class: json_str(slot.key("class")).unwrap_or_default(),
+                    client: json_str(slot.key("client")).unwrap_or_default(),
+                    label: json_str(slot.key("label")).unwrap_or_default(),
+                    lent: matches!(slot.key("lent"), Some(JsonValue::Bool(true))),
+                    n: json_f64(slot.key("n")).unwrap_or(0.0) as u64,
+                    held: Duration::from_millis(json_f64(slot.key("held_ms")).unwrap_or(0.0) as u64),
+                })
+                .collect()
+        });
+        let pending = reasons.iter().filter_map(|r| r.string()).map(|reason| match (reason.as_str(), json.key("loads")) {
+            ("loads", Some(JsonValue::Object(kinds))) => {
+                let mut kinds: Vec<String> = kinds.iter().map(|(kind, n)| format!("{kind}: {}", json_f64(Some(n)).unwrap_or(0.0))).collect();
+                kinds.sort();
+                format!("loads ({})", kinds.join(", "))
+            }
+            _ => reason.clone(),
+        }).collect();
+        Ok(AppSettled { settled, only_pool, pool, slots, pending })
     }
 
     /// The socket path this client dials, for diagnostics.
@@ -152,15 +333,38 @@ impl RemoteClient {
         let json = self.get_json("ui", &[("json", "1")])?;
         parse_snapshot(&json)
     }
-    pub fn find(&self, selector: &crate::Selector, extra: &str) -> TestResult<Vec<NodeMatch>> {
+    pub fn find_with_timeout(&self, selector: &crate::Selector, extra: &str, timeout: Duration) -> TestResult<Vec<NodeMatch>> {
         let q = format!("{} {extra}", selector.as_query());
         makepad_a11y::query::Query::parse(&q).map_err(TestError::new)?;
-        let mut params = vec![("q",q.as_str()), ("json","1")];
+        let timeout_ms = timeout.as_millis().min(u64::MAX as u128).to_string();
+        let mut params = vec![("q",q.as_str()), ("json","1"), ("timeout_ms",timeout_ms.as_str())];
         if let Some(w) = selector.window_arg() { params.push(("w",w)); }
         let json = self.get_json("ui find", &params)?;
         parse_nodes(&json)
     }
     pub fn dump(&self) -> TestResult<String> { self.get_text("ui", &[]) }
+
+    /// Fetch one window as unencoded RGBA8 pixels.
+    pub fn grab_rgba(&self, window: usize, scale: f64) -> Result<RawFrame, String> {
+        use makepad_remote::frames::{fetch, Request};
+        let request = Request { window: Some(window), scale: Some(scale), raw: true, n: Some(1), ..Default::default() };
+        let mut frame = None;
+        fetch(&self.client, &request, &mut |record| {
+            let dimension = |key| record.num(key)
+                .filter(|v| v.fract() == 0.0 && *v > 0.0 && *v <= u32::MAX as f64)
+                .map(|v| v as u32).ok_or_else(|| format!("invalid raw frame {key}"));
+            let width = dimension("w")?;
+            let height = dimension("h")?;
+            let bytes = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+            if record.text("codec").as_deref() != Some("raw") || bytes != Some(record.bytes.len()) {
+                return Err(format!("expected {width}x{height} RGBA8, received {} bytes: {}", record.bytes.len(), record.json));
+            }
+            if frame.is_some() { return Err("received multiple frames for one grab".into()); }
+            frame = Some(RawFrame { width, height, rgba: record.bytes });
+            Ok(())
+        })?;
+        frame.ok_or_else(|| "raw grab returned no frame".into())
+    }
 
     /// Grab one window to a PNG on disk (written by this client) and return
     /// its absolute path.
@@ -215,6 +419,10 @@ impl RemoteClient {
         }
         if let Some(phase) = input.phase {
             params.push(("phase", phase));
+        }
+        let time = input.time.map(format_num);
+        if let Some(time) = &time {
+            params.push(("time", time.as_str()));
         }
         push_modifier_params(&mut params, &input.modifiers);
         if let Some(window) = &window {
@@ -288,9 +496,8 @@ impl RemoteClient {
         Ok(text)
     }
 
-    /// The answer lines of one `cmd` request, with the response timeout. The
-    /// answer must end with its `end` line; an `{"err":..}` line is an error.
-    fn command_lines(&self, command: &str, params: &[(&str, &str)]) -> TestResult<Vec<String>> {
+    /// Sends a request on the cmd channel. Its answer ends at the protocol's end line.
+    pub(crate) fn start_command(&self, command: &str, params: &[(&str, &str)]) -> TestResult<PendingAnswer> {
         let fail = |what: String| TestError::new(format!("app remote {command}: {what}"));
         let words = [command.to_string()];
         let kv: Vec<(String, String)> = params
@@ -302,42 +509,53 @@ impl RemoteClient {
         channel
             .send(line.into_bytes())
             .map_err(|err| fail(format!("link lost: {err}")))?;
-        let mut pending = String::new();
-        let mut lines = Vec::new();
+        Ok(PendingAnswer { command: command.to_string(), channel, lines: Vec::new(), partial: Some(Vec::new()) })
+    }
+
+    /// The answer lines of one `cmd` request, with the response timeout. The
+    /// answer must end with its `end` line; an `{"err":..}` line is an error.
+    fn command_lines(&self, command: &str, params: &[(&str, &str)]) -> TestResult<Vec<String>> {
+        let fail = |what: String| TestError::new(format!("app remote {command}: {what}"));
+        let mut call = self.start_command(command, params)?;
+        let mut jit_wait = makepad_remote::jit::Wait::default();
         loop {
-            match channel.recv_timeout(RESPONSE_TIMEOUT) {
-                Ok(Event::Data(data)) => {
-                    pending.push_str(&String::from_utf8_lossy(&data));
-                    let mut ended = false;
-                    while let Some(newline) = pending.find('\n') {
-                        let answer: String = pending.drain(..=newline).collect();
-                        let answer = answer.trim_end();
-                        if answer.starts_with("{\"end\":") {
-                            ended = true;
-                            break;
-                        }
-                        if !answer.is_empty() {
-                            lines.push(answer.to_string());
-                        }
-                    }
-                    if ended {
-                        break;
+            let event = match call.channel.recv_timeout(RESPONSE_TIMEOUT) {
+                Err(true) if self.jit => {
+                    let wait = jit_wait.keep_waiting(&self.client).map_err(|err| fail(err.to_string()))?;
+                    // The app may have answered while inspect sampled the JIT.
+                    match call.channel.try_recv() {
+                        Err(true) if wait => continue,
+                        event => event,
                     }
                 }
-                Ok(Event::Closed(code, why)) => {
-                    return Err(fail(format!("connection closed without an answer ({code}: {why})")));
-                }
-                Ok(Event::Opened(_)) => {}
-                Err(true) => {
-                    return Err(fail(format!(
-                        "no answer within {} s (app busy or not running its event loop)",
-                        RESPONSE_TIMEOUT.as_secs()
-                    )));
-                }
-                Err(false) => return Err(fail("link lost: channel closed".to_string())),
+                event => event,
+            };
+            if matches!(event, Err(true)) {
+                return Err(fail(format!(
+                    "no answer within {} s (app busy or not running its event loop)",
+                    RESPONSE_TIMEOUT.as_secs()
+                )));
+            }
+            if let Some(answer) = call.read(event) {
+                return answer;
             }
         }
-        check_answer(command, lines)
+    }
+
+    /// Starts one AI tool call of the app's `app` service (`call <tool> <json args>`, as
+    /// `makepad-remote app <pid> call` sends it); [`PendingAnswer::poll`] asks for its answer.
+    pub(crate) fn start_tool_call(&self, tool: &str, args: &str) -> TestResult<PendingAnswer> {
+        let command = format!("call {tool}");
+        let request = match makepad_remote::app::app_request_of(&format!("{command} {args}")) {
+            Some(Ok(request)) => request,
+            Some(Err(usage)) => return Err(TestError::new(format!("app remote {command}: {usage}"))),
+            None => return Err(TestError::new(format!("app remote {command}: not a tool call"))),
+        };
+        let channel = self
+            .client
+            .open("app", &request)
+            .map_err(|err| TestError::new(format!("app remote {command}: {err}")))?;
+        Ok(PendingAnswer { command, channel, lines: Vec::new(), partial: None })
     }
 
     /// A command answered client side (`grab`, `gq`): `makepad_remote::app`
@@ -354,6 +572,62 @@ impl RemoteClient {
         })
         .map_err(|err| TestError::new(format!("app remote {command}: {err}")))?;
         check_answer(command, lines)
+    }
+}
+
+/// An in-flight request. Dropping it closes its channel.
+pub(crate) struct PendingAnswer {
+    pub(crate) command: String,
+    channel: makepad_remote::Channel,
+    lines: Vec<String>,
+    /// `cmd` streams bytes through its end line. The tool service sends whole lines and closes.
+    partial: Option<Vec<u8>>,
+}
+
+impl PendingAnswer {
+    pub(crate) fn poll(&mut self) -> Option<TestResult<Vec<String>>> {
+        loop {
+            let event = self.channel.try_recv();
+            if matches!(event, Err(true)) {
+                return None;
+            }
+            if let Some(answer) = self.read(event) {
+                return Some(answer);
+            }
+        }
+    }
+
+    fn read(&mut self, event: Result<Event, bool>) -> Option<TestResult<Vec<String>>> {
+        match event {
+            Ok(Event::Data(data)) => match &mut self.partial {
+                Some(partial) => {
+                    for chunk in data.split_inclusive(|&b| b == b'\n') {
+                        partial.extend_from_slice(chunk);
+                        if chunk.ends_with(b"\n") {
+                            let text = String::from_utf8_lossy(partial);
+                            let line = text.trim_end();
+                            if line.starts_with("{\"end\":") {
+                                return Some(check_answer(&self.command, std::mem::take(&mut self.lines)));
+                            }
+                            if !line.is_empty() {
+                                self.lines.push(line.to_string());
+                            }
+                            partial.clear();
+                        }
+                    }
+                }
+                None => self.lines.extend(
+                    String::from_utf8_lossy(&data).lines().filter(|line| !line.is_empty()).map(str::to_string),
+                ),
+            },
+            Ok(Event::Closed(makepad_remote::conn::CLOSE_NORMAL, _)) if self.partial.is_none() => {
+                return Some(check_answer(&self.command, std::mem::take(&mut self.lines)));
+            }
+            Ok(Event::Closed(code, why)) => return Some(Err(TestError::new(format!("app remote {}: closed without an answer ({code}: {why})", self.command)))),
+            Err(false) => return Some(Err(TestError::new(format!("app remote {}: link lost: channel closed", self.command)))),
+            Ok(Event::Opened(_)) | Err(true) => {}
+        }
+        None
     }
 }
 
@@ -379,6 +653,38 @@ fn response_error(line: &str) -> Option<String> {
 pub fn parse_json(body: &str) -> TestResult<JsonValue> {
     JsonValue::deserialize_json(body.trim())
         .map_err(|err| TestError::new(format!("bad JSON from app remote: {err:?}\n{body}")))
+}
+
+/// The JIT owner's queue state, from its `owner` reply.
+#[derive(Debug, PartialEq)]
+struct OwnerQueue {
+    /// a request of the program (its main thread's or another of its threads') is queued
+    queued: bool,
+    /// a thread of the program is inside a demand compile: its first call of a fn, from its first
+    /// request until it runs the code
+    demand: bool,
+    /// the JIT is still checking the app's own crates
+    check: bool,
+}
+
+impl OwnerQueue {
+    /// The program waits on the JIT: a queued request is only part of a demand compile's wait.
+    /// Once the owner served it, the thread still waits until it runs again, and on a
+    /// loaded box that is most of it. (A load's worker spent 9 s in lazy compiles at 0.1-1 s a
+    /// round trip, the owner idle 91% of it with nothing queued at the looks: read as "sat idle
+    /// 10.6 s", 11-11.)
+    fn waits(&self) -> bool {
+        self.queued || self.demand || self.check
+    }
+}
+
+fn owner_queue(reply: &str) -> TestResult<OwnerQueue> {
+    let fail = |what: &str| TestError::new(format!("app remote JIT state: {what}"));
+    let json = reply.lines().find(|line| line.contains("\"queued\"")).ok_or_else(|| fail("the owner's reply carries no queue state"))?;
+    let json = parse_json(json)?;
+    let queued = json.key("queued");
+    let count = |key: &str| json_f64(queued.and_then(|queued| queued.key(key))).ok_or_else(|| fail(&format!("the owner's queue state has no count `{key}`")));
+    Ok(OwnerQueue { queued: count("foreground")? + count("main")? > 0.0, demand: count("demand")? > 0.0, check: count("check")? > 0.0 })
 }
 
 fn json_f64(value: Option<&JsonValue>) -> Option<f64> {
@@ -419,6 +725,7 @@ pub fn parse_windows(json: &JsonValue) -> TestResult<Vec<WindowInfo>> {
             width: json_f64(size.first()).unwrap_or(0.0),
             height: json_f64(size.get(1)).unwrap_or(0.0),
             dpi: json_f64(item.key("dpi")).unwrap_or(1.0),
+            pass_dpi: json_f64(item.key("pass_dpi")).unwrap_or(0.0),
         });
     }
     Ok(windows)
@@ -479,8 +786,12 @@ pub fn parse_snapshot(json: &JsonValue) -> TestResult<UiSnapshot> {
 pub fn parse_log(json: &JsonValue) -> TestResult<LogTail> {
     let lines = json_array(json.key("l"))
         .ok_or_else(|| TestError::new(format!("log reply carries no lines: {json:?}")))?;
+    // A reply without the count could hide a gap, so it is refused like one without lines.
+    let dropped = json_f64(json.key("d"))
+        .ok_or_else(|| TestError::new(format!("log reply carries no dropped count: {json:?}")))?;
     Ok(LogTail {
         last_seq: json_f64(json.key("n")).unwrap_or(0.0) as u64,
+        dropped: dropped as u64,
         lines: lines
             .iter()
             .filter_map(|line| line.string().cloned())
@@ -522,6 +833,22 @@ fn format_num(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A demand compile or an app check can keep the run unsettled with nothing queued.
+    #[test]
+    fn owner_queue_counts_the_programs_waits_on_the_jit() {
+        let reply = |queue: &str| format!("{{\"seq\":3,\"serving\":\"idle\",\"queued\":{queue}}}\n{{\"holds\":\"...\"}}");
+        let served = owner_queue(&reply(r#"{"total":0,"foreground":0,"main":0,"demand":1,"check":0}"#)).unwrap();
+        assert_eq!(served, OwnerQueue { queued: false, demand: true, check: false });
+        assert!(served.waits(), "a demand compile whose request was served still waits on the JIT");
+        let check = owner_queue(&reply(r#"{"total":0,"foreground":0,"main":0,"demand":0,"check":1}"#)).unwrap();
+        assert!(check.waits(), "the run is unsettled until its app check ends");
+        let quiet = owner_queue(&reply(r#"{"total":2,"foreground":0,"main":0,"demand":0,"check":0}"#)).unwrap();
+        assert!(!quiet.waits(), "background requests alone are no wait of the program");
+        assert!(owner_queue(&reply(r#"{"total":1,"foreground":1,"main":0,"demand":0,"check":0}"#)).unwrap().waits(), "a queued program request waits");
+        assert!(owner_queue(&reply(r#"{"total":0,"foreground":0,"main":0,"check":0}"#)).is_err(), "a reply without the demand count is an error, not a quiet app");
+        assert!(owner_queue(&reply(r#"{"total":0,"foreground":0,"main":0,"demand":0}"#)).is_err(), "a reply must include the check count");
+    }
 
     #[test]
     fn key_names_match_the_remote_spelling() {
@@ -580,13 +907,16 @@ mod tests {
                 title: "Counter [remote]".to_string(),
                 width: 800.0,
                 height: 600.0,
-                dpi: 2.0
+                dpi: 2.0,
+                pass_dpi: 0.0,
             }]
         );
-        let json = parse_json(r#"{"n":7,"pool":"","l":["a","b"]}"#).unwrap();
+        let json = parse_json(r#"{"n":7,"d":5,"pool":"","l":["a","b"]}"#).unwrap();
         let tail = parse_log(&json).unwrap();
         assert_eq!(tail.last_seq, 7);
+        assert_eq!(tail.dropped, 5, "the gap before the lines");
         assert_eq!(tail.lines, vec!["a".to_string(), "b".to_string()]);
+        assert!(parse_log(&parse_json(r#"{"n":7,"l":["a"]}"#).unwrap()).is_err(), "a reply that cannot say whether it has a gap is refused");
     }
 
     #[test]
@@ -602,19 +932,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn find_with_timeout_sends_timeout_ms_and_surfaces_no_tree_yet() {
+        use makepad_hal::a11y::remote::NO_TREE_YET;
+
+        let server = crate::fixture::FixtureServer::start();
+        let client = RemoteClient::connect(server.socket()).unwrap();
+        let selector = crate::Selector::raw("role=button").window("7:0");
+        let find = || client.find_with_timeout(&selector, "state=visible", Duration::from_secs(1));
+        server.route("ui", &format!("{{\"err\":{}}}", makepad_remote::json_str(NO_TREE_YET)));
+        assert!(find().unwrap_err().message().contains(NO_TREE_YET));
+
+        server.route("ui", &semantic_reply());
+        let nodes = find().unwrap();
+        assert_eq!(nodes.len(), 5);
+        assert_eq!(nodes[1].name, "Count: 1");
+        let request = "ui find q=role=button state=visible json=1 timeout_ms=1000 w=7:0";
+        server.route("mouse", r#"{"ok":1}"#);
+        client.mouse(&MouseInput::at(MouseKind::DoubleClick, Some(0), 50.0, 60.0)).unwrap();
+        assert_eq!(server.requests(), [request, request, "mouse k=dblclick x=50 y=60 b=0 w=0 wait=1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_grab_returns_the_frame_dimensions_and_rgba_bytes() {
+        let server = crate::fixture::FixtureServer::start();
+        let client = RemoteClient::connect(server.socket()).unwrap();
+        let frame = client.grab_rgba(1, 0.5).unwrap();
+        assert_eq!((frame.width, frame.height), (4, 3));
+        assert_eq!(frame.rgba, [1, 0, 2, 255].repeat(12));
+        assert_eq!(server.requests(), ["frames window=1 scale=0.5 codec=raw once=1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn client_drives_the_remote_commands_over_the_socket() {
         let server = crate::fixture::FixtureServer::start();
         server.route("help", "makepad-remote  app=fake pid=1\nstatus  this sheet");
         server.route(
             "status",
-            r#"{"app":"fake","pid":1,"w":[{"i":0,"t":"Fake [remote]","sz":[640,480],"px":[1280,960],"dpi":2,"pos":[0,0]}]}"#,
+            r#"{"app":"fake","pid":1,"w":[{"i":0,"t":"Fake [remote]","sz":[640,480],"px":[1280,960],"dpi":2,"pass_dpi":2,"pos":[0,0]}]}"#,
         );
         server.route("ui", &semantic_reply());
         server.route("click", r#"{"ok":1,"f":12}"#);
         server.route("key", r#"{"ok":1,"f":13}"#);
         server.route("text", r#"{"ok":1,"f":14}"#);
         server.route("mouse", r#"{"ok":1}"#);
-        server.route("log", r#"{"n":3,"pool":"","l":["a","Count: 1"]}"#);
+        server.route("log", r#"{"n":3,"d":0,"pool":"","l":["a","Count: 1"]}"#);
         server.route("quit", r#"{"ok":1}"#);
 
         let client = RemoteClient::connect(server.socket()).unwrap();

@@ -13,28 +13,47 @@ use crate::style::parse_style_from_element;
 use crate::transform::parse_transform;
 use crate::units::{parse_length, parse_number, parse_points, parse_viewbox};
 
+/// Groups nest at most this deep in the tree; deeper groups fold into the group at this depth.
+pub const MAX_GROUP_DEPTH: usize = 128;
+
+/// What the parse folded away, for the caller's one log line. `None` on the document when
+/// nothing was.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SvgCollapse {
+    /// The deepest group nesting the input had.
+    pub deepest: usize,
+    /// How many groups were folded into the level-`MAX_GROUP_DEPTH` group.
+    pub groups: usize,
+    /// How many `animate` / `animateTransform` elements on folded groups were dropped.
+    pub animations_dropped: usize,
+}
+
 pub fn parse_svg(svg_str: &str) -> SvgDocument {
     let mut errors = None;
     let doc = parse_html(svg_str, &mut errors, InternLiveId::No);
     let mut walker = doc.new_walker();
     let mut svg_doc = SvgDocument::default();
+    let mut notes = SvgCollapse::default();
 
     // Find the <svg> root element
     while !walker.done() {
         if let Some(tag) = walker.open_tag_lc() {
             if tag == live_id!(svg) {
-                parse_svg_root(&mut walker, &mut svg_doc);
+                parse_svg_root(&mut walker, &mut svg_doc, &mut notes);
                 break;
             }
         }
         walker.walk();
     }
 
+    if notes.groups > 0 {
+        svg_doc.collapse = Some(notes);
+    }
     svg_doc.resolve_gradient_hrefs();
     svg_doc
 }
 
-fn parse_svg_root(walker: &mut HtmlWalker, doc: &mut SvgDocument) {
+fn parse_svg_root(walker: &mut HtmlWalker, doc: &mut SvgDocument, notes: &mut SvgCollapse) {
     // Extract viewBox, width, height
     if let Some(vb) = walker.find_attr_lc(live_id!(viewbox)) {
         doc.viewbox = parse_viewbox(vb);
@@ -58,10 +77,10 @@ fn parse_svg_root(walker: &mut HtmlWalker, doc: &mut SvgDocument) {
         if let Some(tag) = walker.open_tag_lc() {
             match tag {
                 t if t == live_id!(defs) => {
-                    parse_defs(walker, &mut doc.defs);
+                    parse_defs(walker, &mut doc.defs, notes);
                 }
                 _ => {
-                    if let Some(node) = parse_node(walker, &default_style) {
+                    if let Some(node) = parse_node(walker, &default_style, 0, notes) {
                         doc.root.push(node);
                         continue; // parse_node already advanced walker
                     }
@@ -72,7 +91,7 @@ fn parse_svg_root(walker: &mut HtmlWalker, doc: &mut SvgDocument) {
     }
 }
 
-fn parse_defs(walker: &mut HtmlWalker, defs: &mut SvgDefs) {
+fn parse_defs(walker: &mut HtmlWalker, defs: &mut SvgDefs, notes: &mut SvgCollapse) {
     walker.walk();
     while !walker.done() {
         if walker.close_tag_lc() == Some(live_id!(defs)) {
@@ -97,7 +116,7 @@ fn parse_defs(walker: &mut HtmlWalker, defs: &mut SvgDefs) {
                     continue;
                 }
                 t if t == live_id!(symbol) => {
-                    parse_symbol(walker, defs);
+                    parse_symbol(walker, defs, notes);
                     continue;
                 }
                 t if t == live_id!(filter) => {
@@ -211,7 +230,7 @@ fn parse_filter(walker: &mut HtmlWalker) -> Option<SvgFilter> {
     Some(SvgFilter { id, effects })
 }
 
-fn parse_symbol(walker: &mut HtmlWalker, defs: &mut SvgDefs) {
+fn parse_symbol(walker: &mut HtmlWalker, defs: &mut SvgDefs, notes: &mut SvgCollapse) {
     let id = walker.find_attr_lc(live_id!(id)).map(|s| s.to_string());
     let viewbox = walker
         .find_attr_lc(live_id!(viewbox))
@@ -236,7 +255,7 @@ fn parse_symbol(walker: &mut HtmlWalker, defs: &mut SvgDefs) {
             return;
         }
         if walker.open_tag_lc().is_some() {
-            if let Some(node) = parse_node(walker, &default_style) {
+            if let Some(node) = parse_node(walker, &default_style, 0, notes) {
                 children.push(node);
                 continue;
             }
@@ -273,10 +292,23 @@ fn parse_gradient_stops(walker: &mut HtmlWalker, grad: &mut SvgGradient, close_t
     }
 }
 
-fn parse_node(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> Option<SvgNode> {
+/// `depth` is the number of groups open around this node.
+fn parse_node(
+    walker: &mut HtmlWalker,
+    parent_style: &SvgStyle,
+    depth: usize,
+    notes: &mut SvgCollapse,
+) -> Option<SvgNode> {
     let tag = walker.open_tag_lc()?;
+    if tag == live_id!(g) {
+        return Some(parse_group(walker, parent_style, depth + 1, notes));
+    }
+    parse_leaf(walker, tag, parent_style)
+}
+
+/// The elements that never contain other nodes, so never recurse.
+fn parse_leaf(walker: &mut HtmlWalker, tag: LiveId, parent_style: &SvgStyle) -> Option<SvgNode> {
     match tag {
-        t if t == live_id!(g) => Some(parse_group(walker, parent_style)),
         t if t == live_id!(path) => Some(parse_path(walker, parent_style)),
         t if t == live_id!(rect) => Some(parse_rect(walker, parent_style)),
         t if t == live_id!(circle) => Some(parse_circle(walker, parent_style)),
@@ -331,7 +363,13 @@ fn parse_child_animations(
     }
 }
 
-fn parse_group(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
+fn parse_group(
+    walker: &mut HtmlWalker,
+    parent_style: &SvgStyle,
+    depth: usize,
+    notes: &mut SvgCollapse,
+) -> SvgNode {
+    notes.deepest = notes.deepest.max(depth);
     let style = parse_style_from_element(walker, parent_style);
     let (id, transform) = parse_common_attrs(walker);
     let mut group = SvgGroup {
@@ -362,7 +400,11 @@ fn parse_group(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
                 walker.walk();
                 continue;
             }
-            if let Some(node) = parse_node(walker, &group.style) {
+            if depth == MAX_GROUP_DEPTH && tag == live_id!(g) {
+                parse_collapsed(walker, &group.style, &mut group.children, depth + 1, notes);
+                continue;
+            }
+            if let Some(node) = parse_node(walker, &group.style, depth, notes) {
                 group.children.push(node);
                 continue;
             }
@@ -370,6 +412,64 @@ fn parse_group(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
         walker.walk();
     }
     SvgNode::Group(group)
+}
+
+/// At an open `<g>` past the bound: reads through its matching close, pushing every leaf below it
+/// into `into`, each with the folded groups' transforms composed into its own and the style the
+/// nested tree would have given it. A loop with its own stack; it never recurses. `depth` is the
+/// nesting depth of the first folded group.
+fn parse_collapsed(
+    walker: &mut HtmlWalker,
+    parent_style: &SvgStyle,
+    into: &mut Vec<SvgNode>,
+    depth: usize,
+    notes: &mut SvgCollapse,
+) {
+    // One entry per open folded group: its computed style and its transform composed with the
+    // folded groups around it.
+    let mut open: Vec<(SvgStyle, Transform2d)> = Vec::new();
+    while !walker.done() {
+        if walker.close_tag_lc() == Some(live_id!(g)) {
+            open.pop();
+            walker.walk();
+            if open.is_empty() {
+                return;
+            }
+            continue;
+        }
+        if let Some(tag) = walker.open_tag_lc() {
+            if tag == live_id!(g) {
+                let style = parse_style_from_element(
+                    walker,
+                    open.last().map_or(parent_style, |(style, _)| style),
+                );
+                let (_, own) = parse_common_attrs(walker);
+                let xf = match open.last() {
+                    Some((_, outer)) => own.then(outer),
+                    None => own,
+                };
+                open.push((style, xf));
+                notes.groups += 1;
+                notes.deepest = notes.deepest.max(depth + open.len() - 1);
+                walker.walk();
+                continue;
+            }
+            if tag == live_id!(animate) || tag == live_id!(animatetransform) {
+                notes.animations_dropped += 1;
+                walker.jump_to_close();
+                walker.walk();
+                continue;
+            }
+            let (style, xf) = open.last().unwrap();
+            if let Some(mut node) = parse_leaf(walker, tag, style) {
+                let own = node.transform_mut();
+                *own = own.then(xf);
+                into.push(node);
+            }
+            continue;
+        }
+        walker.walk();
+    }
 }
 
 fn parse_path(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
@@ -670,4 +770,107 @@ fn parse_use(walker: &mut HtmlWalker, parent_style: &SvgStyle) -> SvgNode {
     );
     walker.walk();
     SvgNode::Use(svg_use)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECT: &str = r#"<rect x="0" y="0" width="1" height="1"/>"#;
+
+    fn nested(depth: usize, open: &str, leaf: &str) -> String {
+        format!("<svg>{}{}{}</svg>", open.repeat(depth), leaf, "</g>".repeat(depth))
+    }
+
+    /// The deepest group nesting on any path from the root, walked with an explicit stack.
+    fn group_depth(doc: &SvgDocument) -> usize {
+        let mut deepest = 0;
+        let mut stack: Vec<(&SvgNode, usize)> = doc.root.iter().map(|n| (n, 0)).collect();
+        while let Some((node, depth)) = stack.pop() {
+            if let SvgNode::Group(g) = node {
+                deepest = deepest.max(depth + 1);
+                stack.extend(g.children.iter().map(|n| (n, depth + 1)));
+            }
+        }
+        deepest
+    }
+
+    /// Every rect with its fill and its origin, composing transforms as `render_group` does
+    /// (the child's own transform first, then the group's), in document order.
+    fn rects(doc: &SvgDocument) -> Vec<(Option<SvgPaint>, (f32, f32))> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(&SvgNode, Transform2d)> =
+            doc.root.iter().rev().map(|n| (n, Transform2d::identity())).collect();
+        while let Some((node, parent)) = stack.pop() {
+            match node {
+                SvgNode::Group(g) => {
+                    let xf = g.transform.then(&parent);
+                    stack.extend(g.children.iter().rev().map(|n| (n, xf.clone())));
+                }
+                SvgNode::Rect(r) => {
+                    let xf = r.transform.then(&parent);
+                    out.push((r.style.fill.clone(), (xf.a * r.x + xf.c * r.y + xf.e, xf.b * r.x + xf.d * r.y + xf.f)));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn deep_groups_fold_into_the_bound() {
+        let open = r#"<g transform="translate(1,0)">"#;
+        let doc = parse_svg(&nested(200, open, RECT));
+        assert_eq!(group_depth(&doc), 128, "200 nested groups fold to the bound");
+        let found = rects(&doc);
+        assert_eq!(found.len(), 1, "no leaf is lost");
+        assert_eq!(found[0].1, (200.0, 0.0), "folded transforms compose into the leaf");
+        assert_eq!(
+            doc.collapse,
+            Some(SvgCollapse { deepest: 200, groups: 72, animations_dropped: 0 }),
+            "the fold is counted"
+        );
+
+        let doc = parse_svg(&nested(128, open, RECT));
+        assert_eq!(group_depth(&doc), 128);
+        assert_eq!(rects(&doc)[0].1, (128.0, 0.0), "128 levels are not folded");
+        assert_eq!(doc.collapse, None, "nothing folded at the bound");
+
+        // A folded group's style reaches its leaves; leaves keep document order.
+        let svg = format!(
+            "<svg>{}<g fill=\"red\"><rect x=\"1\" width=\"1\" height=\"1\"/></g><g transform=\"translate(0,5)\"><rect x=\"2\" width=\"1\" height=\"1\"/></g>{}</svg>",
+            "<g>".repeat(128),
+            "</g>".repeat(128)
+        );
+        let doc = parse_svg(&svg);
+        let found = rects(&doc);
+        assert_eq!(group_depth(&doc), 128);
+        assert!(matches!(found[0].0, Some(SvgPaint::Color(r, _, _, _)) if r == 1.0), "folded fill is inherited: {:?}", found[0].0);
+        assert_eq!((found[0].1, found[1].1), ((1.0, 0.0), (2.0, 5.0)), "document order and transforms");
+
+        // An animation on a folded group is dropped and counted; the leaf stays put.
+        let svg = format!(
+            "<svg>{}<g transform=\"translate(3,0)\"><animateTransform attributeName=\"transform\" type=\"rotate\" from=\"0\" to=\"90\" dur=\"1s\"/>{}</g>{}</svg>",
+            "<g>".repeat(128),
+            RECT,
+            "</g>".repeat(128)
+        );
+        let doc = parse_svg(&svg);
+        assert_eq!(doc.collapse.as_ref().map(|c| c.animations_dropped), Some(1));
+        assert_eq!(rects(&doc)[0].1, (3.0, 0.0), "the leaf is at the static position");
+        assert!(!doc.has_animations(), "the dropped animation is gone");
+
+        // The stack: a 4000-level input parses, is walked by the readers and dropped on 1 MiB.
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let doc = parse_svg(&nested(4000, "<g>", RECT));
+                assert_eq!(group_depth(&doc), 128);
+                let _ = doc.compute_bounds();
+                let _ = doc.has_animations();
+            })
+            .unwrap()
+            .join()
+            .expect("4000 nested groups parse, read and drop on a 1 MiB stack");
+    }
 }

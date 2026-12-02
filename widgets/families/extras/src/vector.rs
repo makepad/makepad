@@ -1528,13 +1528,7 @@ impl ScriptHook for Vector {
         _value: ScriptValue,
     ) {
         if !apply.is_eval() {
-            self.doc = SvgDocument {
-                viewbox: None,
-                width: None,
-                height: None,
-                defs: SvgDefs::default(),
-                root: Vec::new(),
-            };
+            self.doc = SvgDocument::default();
             self.draw_svg.cache_valid = false;
             self.has_animations = false;
         }

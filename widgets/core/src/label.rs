@@ -9,7 +9,7 @@ use crate::{
     widget::*,
     widget_async::ScriptAsyncResult,
 };
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -287,6 +287,8 @@ script_mod! {
 pub enum LabelAction {
     HoverIn(Rect),
     HoverOut,
+    /// An accessibility press activated this span's current index.
+    LinkPressed(usize),
     #[default]
     None,
 }
@@ -363,9 +365,21 @@ pub struct Label {
     /// that also does the hit-testing (`selection_point_to_char_index`).
     #[rust]
     links: Vec<(usize, usize)>,
+    /// Caller identities parallel to `links`; empty for anonymous links.
+    #[rust]
+    link_ids: Vec<u64>,
+    /// Later occurrences of a repeated part key, in index order.
+    #[rust]
+    duplicate_links: Vec<usize>,
+    /// The anonymous ranges and text hash at the last draw.
+    #[rust]
+    published_anonymous: Option<(Vec<(usize, usize)>, u64)>,
     /// The link span under the pointer: underlined.
     #[rust]
     link_hover: Option<usize>,
+    /// Byte ranges of `text` drawn in their own colour, set by a host: (start, end, colour).
+    #[rust]
+    inks: Vec<(usize, usize, Vec4f)>,
 }
 
 impl WidgetNode for Label {
@@ -464,6 +478,49 @@ impl Widget for Label {
         }
     }
 
+    fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        if !self.visible || self.links.is_empty() {
+            return;
+        }
+        let shift = self.shift(cx);
+        for i in 0..self.links.len() {
+            let Some((slice, mut bounds)) = self.link_span(i) else { continue };
+            bounds.pos += shift;
+            let key = self.link_ids.get(i).map_or(i as u64 + 1, |&id| keyed_part_key(id));
+            out.push((key, None, a11y_tree::Node {
+                role: a11y_tree::Role::Link,
+                name: slice.to_owned(),
+                actions: a11y_tree::Actions::PRESS,
+                bounds: makepad_platform::a11y::semantic_rect(bounds),
+                ..Default::default()
+            }));
+        }
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, action: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if action.node == a11y_tree::NodeId::widget(self.uid.0) {
+            return ActionResult::Unhandled;
+        }
+        match action.action {
+            Actions::PRESS => {}
+            Actions::SELECT | Actions::TOGGLE => return ActionResult::Unsupported,
+            _ => return ActionResult::Unhandled,
+        }
+        if self.link_ids.is_empty() && self.anonymous_pair() != self.last_anonymous_pair() {
+            return ActionResult::Unsupported;
+        }
+        let Some(key) = cx.a11y.action_part_key(action.node) else { return ActionResult::Unsupported };
+        let index = if self.link_ids.is_empty() {
+            key.checked_sub(1).and_then(|i| usize::try_from(i).ok())
+        } else {
+            self.keyed_link_index(key)
+        };
+        let Some(index) = index.filter(|&i| self.link_span(i).is_some()) else { return ActionResult::Unsupported };
+        cx.widget_action(self.uid, LabelAction::LinkPressed(index));
+        ActionResult::Handled
+    }
+
     /// A label reports the pointer at most (hover actions); it never takes
     /// a press, so a host's gestures (selecting, scrolling) pass over it.
     fn is_interactive(&self) -> bool {
@@ -553,6 +610,13 @@ impl Widget for Label {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        let now = self.anonymous_pair();
+        if now != self.last_anonymous_pair() {
+            if self.published_anonymous.is_some() {
+                cx.a11y.retire_parts(self.uid.0);
+            }
+            self.published_anonymous = now.map(|(ranges, hash)| (ranges.to_vec(), hash));
+        }
         if !self.visible {
             return DrawStep::done();
         }
@@ -581,18 +645,33 @@ impl Widget for Label {
         if self.selection.is_some() {
             self.draw_selection.new_draw_call(cx);
         }
-        let (rect, laid) = if self.links.is_empty() {
-            self.draw_text.draw_walk_keep(cx, walk, self.align, shown)
-        } else {
-            // Every glyph gets its colour (a glyph's own colour sticks for the
-            // ones after it), the links' in the link ink.
-            let base = self.draw_text.color;
-            let (links, ink) = (&self.links, self.link_color);
-            let restyle = move |laid: &LaidoutText| Some(recolor_links(laid, links, base, ink));
-            let out = self.draw_text.draw_walk_restyled(cx, walk, self.align, shown, Some(&restyle));
-            self.draw_text.color = base;
-            out
+        let base = self.draw_text.color;
+        let (links, ink, inks) = (&self.links, self.link_color, &self.inks);
+        let restyle = move |laid: &LaidoutText| {
+            // Row alignment is computed before ellipsis truncation, so an
+            // overflowing row can retain a negative origin even after it fits.
+            // Keep the start visible by left-aligning those rows. Use the same
+            // corrected layout for drawing, selection and link hit-testing.
+            let clips_start = laid.rows.iter().any(|row| row.origin_in_lpxs.x < 0.0);
+            let mut out = if !links.is_empty() || !inks.is_empty() {
+                // Every glyph gets its colour (a glyph's own colour sticks for
+                // the ones after it), the links' in the link ink.
+                recolor_links(laid, links, inks, base, ink)
+            } else if clips_start {
+                laid.clone()
+            } else {
+                return None;
+            };
+            if clips_start {
+                for row in &mut out.rows {
+                    row.origin_in_lpxs.x = row.origin_in_lpxs.x.max(0.0);
+                }
+            }
+            Some(out)
         };
+        let (rect, laid) =
+            self.draw_text.draw_walk_restyled(cx, walk, self.align, shown, Some(&restyle));
+        self.draw_text.color = base;
         if let Some((a, b)) = self.selection {
             self.draw_selection_rects(cx, rect, &laid, a, b);
         }
@@ -656,14 +735,14 @@ impl Widget for Label {
 }
 
 /// A copy of `laid` with every glyph coloured: `ink` inside the `links`
-/// byte ranges, `base` elsewhere.
-fn recolor_links(laid: &LaidoutText, links: &[(usize, usize)], base: Vec4f, ink: Vec4f) -> LaidoutText {
+/// byte ranges, an ink range's own colour inside it, `base` elsewhere.
+fn recolor_links(laid: &LaidoutText, links: &[(usize, usize)], inks: &[(usize, usize, Vec4f)], base: Vec4f, ink: Vec4f) -> LaidoutText {
     use makepad_draw::text::color::Color;
     let color = |c: Vec4f| {
         let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         Color::new(b(c.x), b(c.y), b(c.z), b(c.w))
     };
-    let (base, ink) = (color(base), color(ink));
+    let (base_color, ink) = (color(base), color(ink));
     let mut out = laid.clone();
     let text_start = laid.text.start_in_parent();
     for row in out.rows.iter_mut() {
@@ -671,13 +750,71 @@ fn recolor_links(laid: &LaidoutText, links: &[(usize, usize)], base: Vec4f, ink:
         for glyph in row.glyphs.iter_mut() {
             let at = row_start + glyph.cluster;
             let linked = links.iter().any(|&(a, b)| at >= a && at < b);
-            glyph.color = Some(if linked { ink } else { base });
+            let inked = inks.iter().find(|&&(a, b, _)| at >= a && at < b);
+            glyph.color = Some(match inked {
+                _ if linked => ink,
+                Some(&(_, _, c)) => color(c),
+                None => base_color,
+            });
         }
     }
     out
 }
 
+fn keyed_part_key(id: u64) -> u64 {
+    id | (1 << 63)
+}
+
 impl Label {
+    fn keyed_link_index(&self, key: u64) -> Option<usize> {
+        self.link_ids.iter().position(|&id| keyed_part_key(id) == key)
+    }
+
+    fn anonymous_pair(&self) -> Option<(&[(usize, usize)], u64)> {
+        (self.link_ids.is_empty() && !self.links.is_empty())
+            .then(|| (self.links.as_slice(), LiveId::from_str(self.text.as_ref()).0))
+    }
+
+    fn last_anonymous_pair(&self) -> Option<(&[(usize, usize)], u64)> {
+        self.published_anonymous.as_ref().map(|(ranges, hash)| (ranges.as_slice(), *hash))
+    }
+
+    /// The visible text and drawn bounds shared by publication and PRESS.
+    fn link_span(&self, index: usize) -> Option<(&str, Rect)> {
+        if !self.visible || self.duplicate_links.binary_search(&index).is_ok() {
+            return None;
+        }
+        let &(a, b) = self.links.get(index)?;
+        let slice = self.text.as_ref().get(a..b).filter(|s| !s.is_empty())?;
+        let (rect, laid) = self.laid.as_ref()?;
+        if laid.rows.is_empty() {
+            return None;
+        }
+        let selection = Selection {
+            anchor: Cursor { index: a, prefer_next_row: false },
+            cursor: Cursor { index: b, prefer_next_row: false },
+        };
+        let scale = self.draw_text.font_scale as f64;
+        let mut bounds = laid.selection_rects(selection).into_iter().map(|span| {
+            let r = span.rect_in_lpxs;
+            Rect {
+                pos: dvec2(r.origin.x as f64, r.origin.y as f64) * scale,
+                size: dvec2(r.size.width as f64, r.size.height as f64) * scale,
+            }
+        }).filter(|r| r.size.x > 0.0 && r.size.y > 0.0).reduce(|a, b| a.hull(b))?;
+        bounds.pos += rect.pos;
+        if self.draw_text.ink_centered {
+            bounds.pos.y += laid.ink_center_offset_in_lpxs() as f64 * scale;
+        }
+        Some((slice, bounds))
+    }
+
+    /// The part of this label's text its host has selected, if any.
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selection?;
+        self.text.as_ref().get(start..end)
+    }
+
     /// The label's whole laid-out box (its `area()` is the text's draw area, which can be one
     /// glyph's instance): what the window keeps a caption title off.
     pub(crate) fn box_rect(&self, cx: &Cx) -> Rect {
@@ -749,6 +886,11 @@ impl Label {
 }
 
 impl LabelRef {
+    /// See [`Label::selected_text`].
+    pub fn selected_text(&self) -> Option<String> {
+        self.borrow()?.selected_text().map(str::to_owned)
+    }
+
     pub fn text(&self) -> String {
         if let Some(inner) = self.borrow() {
             inner.text()
@@ -792,14 +934,87 @@ impl LabelRef {
         }
     }
 
+    /// Returns the link span index activated by an accessibility press on this label.
+    pub fn link_pressed(&self, actions: &Actions) -> Option<usize> {
+        actions.filter_widget_actions(self.widget_uid()).find_map(|item| {
+            match item.cast::<LabelAction>() {
+                LabelAction::LinkPressed(index) => Some(index),
+                _ => None,
+            }
+        })
+    }
+
     /// Draw these byte ranges of the text as links (in `link_color`), the
     /// `hover` one underlined. The host hit-tests them itself (through
-    /// `selection_point_to_char_index`); the label takes no presses.
+    /// `selection_point_to_char_index`); the label takes no pointer presses.
     pub fn set_links(&self, cx: &mut Cx, links: &[(usize, usize)], hover: Option<usize>) {
         if let Some(mut inner) = self.borrow_mut() {
-            if inner.links != links || inner.link_hover != hover {
-                inner.links = links.to_vec();
+            let was_keyed = !inner.link_ids.is_empty();
+            if was_keyed {
+                cx.a11y.retire_parts(inner.uid.0);
+                inner.link_ids.clear();
+                inner.duplicate_links.clear();
+            }
+            let changed = inner.links != links;
+            if changed {
+                inner.links.clear();
+                inner.links.extend_from_slice(links);
+            }
+            if was_keyed || changed || inner.link_hover != hover {
                 inner.link_hover = hover;
+                inner.redraw(cx);
+            }
+        }
+    }
+
+    /// Draw links with stable caller identities. An id's top bit is not significant
+    /// for accessibility. Only the first occurrence of a part key is accessible.
+    /// Surviving links keep their accessible node ids across reorders. Replacing
+    /// the whole set retires its nodes immediately. `hover` is an index in this slice.
+    pub fn set_keyed_links(&self, cx: &mut Cx, links: &[(Range<usize>, u64)], hover: Option<usize>) {
+        let Some(mut inner) = self.borrow_mut() else { return };
+        let changed = links.len() != inner.links.len() || links.len() != inner.link_ids.len()
+            || links.iter().enumerate().any(|(i, (range, id))| {
+                inner.links[i] != (range.start, range.end) || inner.link_ids[i] != *id
+            });
+        let was_anonymous = inner.published_anonymous.is_some();
+        let disjoint = changed && !inner.link_ids.is_empty()
+            && links.iter().all(|(_, id)| inner.keyed_link_index(keyed_part_key(*id)).is_none());
+        if was_anonymous || disjoint {
+            cx.a11y.retire_parts(inner.uid.0);
+            inner.published_anonymous = None;
+        }
+        if changed {
+            inner.links.clear();
+            inner.link_ids.clear();
+            inner.duplicate_links.clear();
+            for (i, (range, id)) in links.iter().enumerate() {
+                if inner.keyed_link_index(keyed_part_key(*id)).is_some() {
+                    inner.duplicate_links.push(i);
+                }
+                inner.links.push((range.start, range.end));
+                inner.link_ids.push(*id);
+            }
+            if !inner.duplicate_links.is_empty() {
+                log!("Label: duplicate link part key; only its first occurrence is accessible");
+            }
+        }
+        if changed || was_anonymous || inner.link_hover != hover {
+            inner.link_hover = hover;
+            inner.redraw(cx);
+        }
+    }
+
+    /// The caller's identity for the link at this index, if it is keyed.
+    pub fn link_id(&self, index: usize) -> Option<u64> {
+        self.borrow()?.link_ids.get(index).copied()
+    }
+
+    /// Draw these byte ranges of the text each in its own colour: (start, end, colour).
+    pub fn set_inks(&self, cx: &mut Cx, inks: &[(usize, usize, Vec4f)]) {
+        if let Some(mut inner) = self.borrow_mut() {
+            if inner.inks != inks {
+                inner.inks = inks.to_vec();
                 inner.redraw(cx);
             }
         }
@@ -832,11 +1047,18 @@ mod pointer_capture_tests {
     struct Target {
         pass: DrawPass,
         draw_list: DrawList2d,
+        window_uid: WidgetUid,
+        tree: a11y_tree::mirror::Tree,
     }
 
     impl Target {
         fn new(cx: &mut Cx) -> Self {
-            Target { pass: DrawPass::new(cx), draw_list: DrawList2d::new(cx) }
+            Target {
+                pass: DrawPass::new(cx),
+                draw_list: DrawList2d::new(cx),
+                window_uid: WidgetUid::new(),
+                tree: a11y_tree::mirror::Tree::default(),
+            }
         }
 
         fn draw(&mut self, cx: &mut Cx, root: &WidgetRef) {
@@ -927,6 +1149,241 @@ mod pointer_capture_tests {
             })
     }
 
+    fn link_scene(cx: &mut Cx) -> (WidgetRef, LabelRef) {
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: Fill
+                    height: Fill
+                    flow: Down
+                    align: Align{y: 1.0}
+                    note := Label{text: "See #12 and #34"}
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let note = root.label(cx, ids!(note));
+        note.set_links(cx, &[(4, 7), (12, 15)], None);
+        (root, note)
+    }
+
+    fn draw_link_tree<'a>(cx: &mut Cx, target: &'a mut Target, root: &WidgetRef) -> &'a a11y_tree::mirror::Tree {
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+        cx.a11y.on = true;
+        cx.a11y.begin_frame();
+        let window = cx.a11y.begin_node(target.window_uid.0, None);
+        cx.a11y.begin_window(WINDOW);
+        target.draw(cx, root);
+        cx.a11y.end_window();
+        cx.a11y.end_node(window, a11y_tree::Node { role: a11y_tree::Role::Window, ..Default::default() }, Area::Empty);
+        let mut a11y = std::mem::take(&mut cx.a11y);
+        a11y.finish_frame(
+            Area::Empty,
+            |_| None,
+            |area| snapshot_rect(&area, cx).map(semantic_rect),
+            |area| area.is_valid(cx).then(|| {
+                let p = area.rect(cx).pos;
+                [p.x as f32, p.y as f32]
+            }),
+            |_, bytes| { target.tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); },
+        );
+        cx.a11y = a11y;
+        &target.tree
+    }
+
+    fn link_press_fixture() -> (Cx, WidgetRef, LabelRef, Target) {
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::A11yAction(_) = event {
+                let root = cx.get_global::<WidgetRef>().clone();
+                let actions = send(cx, &root, event);
+                *cx.global::<Option<usize>>() = root.label(cx, ids!(note)).link_pressed(&actions);
+            }
+        }));
+        let (root, note) = link_scene(&mut cx);
+        cx.set_global(root.clone());
+        let target = Target::new(&mut cx);
+        (cx, root, note, target)
+    }
+
+    fn press_link(cx: &mut Cx, node: a11y_tree::NodeId) -> (a11y_tree::ActionResult, Option<usize>) {
+        cx.dispatch_a11y_action(WINDOW, a11y_tree::ActionRequest {
+            req: 1, node, action: a11y_tree::Actions::PRESS, arg: a11y_tree::ActionArg::None,
+        });
+        let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+            CxOsOp::A11yActionDone { req: 1, result, refused: None } => Some(a11y_tree::ActionResult::from_u8(result)),
+            _ => None,
+        }).expect("the dispatched link press completed");
+        (result, cx.global::<Option<usize>>().take())
+    }
+
+    #[test]
+    fn label_links_expose_a11y_link_parts_and_press_emits_index() {
+        use a11y_tree::ActionResult::{Handled, NoSuchNode, Unsupported};
+        let (mut cx, root, note, mut target) = link_press_fixture();
+        let tree = draw_link_tree(&mut cx, &mut target, &root);
+        let owner = tree.node(a11y_tree::NodeId::widget(note.widget_uid().0)).expect("the label is in the tree");
+        let parts: Vec<_> = tree.children(owner.id).collect();
+        assert_eq!(parts.len(), 2, "the label exposes both links as children");
+        for (part, name) in parts.iter().zip(["#12", "#34"]) {
+            assert_eq!(part.role, a11y_tree::Role::Link, "the span is a link");
+            assert_eq!(part.name, name, "the link is named by its text");
+            assert!(part.actions.contains(a11y_tree::Actions::PRESS), "the link offers a press");
+            let b = part.bounds;
+            let label = owner.bounds;
+            assert!(!b.is_empty(), "{name} has a non-empty hit target");
+            assert!(b.x >= label.x && b.y >= label.y && b.x + b.w <= label.x + label.w && b.y + b.h <= label.y + label.h,
+                "{name} bounds {b:?} must be inside the label {label:?}");
+        }
+        assert_ne!(parts[0].bounds, parts[1].bounds, "the links have distinct hit targets");
+        let original = [parts[0].id, parts[1].id];
+        let owner = owner.id;
+        let mut draw_ids = |cx: &mut Cx| draw_link_tree(cx, &mut target, &root)
+            .children(owner).map(|n| n.id).collect::<Vec<_>>();
+        assert_eq!(press_link(&mut cx, original[1]), (Handled, Some(1)), "the second anonymous link emits index 1");
+        assert_eq!(note.link_id(0), None, "anonymous links have no caller id");
+        note.set_links(&mut cx, &[(4, 7), (12, 15)], Some(1));
+        assert_eq!(draw_ids(&mut cx), original, "hover preserves anonymous wire ids");
+        for (i, id) in original.into_iter().enumerate() {
+            assert_eq!(press_link(&mut cx, id), (Handled, Some(i)), "both anonymous links still press after hover");
+        }
+
+        note.set_links(&mut cx, &[(12, 15), (4, 7)], None);
+        for id in original {
+            assert_eq!(press_link(&mut cx, id), (Unsupported, None), "changed anonymous ranges refuse before draw");
+        }
+        let reordered = draw_ids(&mut cx);
+        assert_eq!(reordered.len(), 2, "both reordered anonymous links are published");
+        for id in original {
+            assert_eq!(press_link(&mut cx, id), (NoSuchNode, None), "the range change retires every original id at draw");
+        }
+        note.set_text_with(|text| text.replace_range(4..7, "#56"));
+        for &id in &reordered {
+            assert_eq!(press_link(&mut cx, id), (Unsupported, None), "a text-only edit refuses before draw");
+        }
+        let anonymous = draw_ids(&mut cx);
+        assert_eq!(anonymous.len(), 2, "the edited text still exposes both ranges");
+        for id in reordered {
+            assert_eq!(press_link(&mut cx, id), (NoSuchNode, None), "the text edit retires every saved id at draw");
+        }
+
+        note.set_keyed_links(&mut cx, &[(12..15, 1), (4..7, 2)], None);
+        for &id in &anonymous {
+            assert_eq!(press_link(&mut cx, id), (NoSuchNode, None), "switching to keyed retires anonymous ids immediately");
+        }
+        let keyed = draw_ids(&mut cx);
+        assert_eq!(keyed.len(), 2, "the new keyed spans are published");
+        note.set_links(&mut cx, &[(4, 6), (12, 14)], None);
+        for id in keyed {
+            assert_eq!(press_link(&mut cx, id), (NoSuchNode, None), "switching to anonymous retires keyed ids immediately");
+        }
+        let fresh = draw_ids(&mut cx);
+        assert_eq!(fresh.len(), 2, "both new anonymous links are published");
+        for id in anonymous {
+            assert!(!fresh.contains(&id), "a mode round trip never reuses a saved anonymous id");
+            assert_eq!(press_link(&mut cx, id), (NoSuchNode, None), "the first mode's ids stay dead");
+        }
+    }
+
+    #[test]
+    fn label_keyed_links_follow_occurrences_and_retire_replaced_parts() {
+        use a11y_tree::{ActionArg, ActionRequest, Actions as A, ActionResult::{Handled, NoSuchNode, Unhandled, Unsupported}};
+        let (mut cx, root, note, mut target) = link_press_fixture();
+        let owner = a11y_tree::NodeId::widget(note.widget_uid().0);
+        let mut draw_ids = |cx: &mut Cx| draw_link_tree(cx, &mut target, &root)
+            .children(owner).map(|n| n.id).collect::<Vec<_>>();
+        let a = 4..7;
+        let b = 12..15;
+        note.set_text(&mut cx, "See #12 and #12");
+        let first = [(a.clone(), 1), (b.clone(), 2)];
+        note.set_keyed_links(&mut cx, &first, None);
+        let [one, two] = draw_ids(&mut cx)[..] else { panic!("two equal link texts with different ids must publish two parts") };
+        assert_ne!(one, two, "equal link texts with different identities have distinct wire ids");
+        note.set_keyed_links(&mut cx, &first, Some(0));
+        assert_eq!(draw_ids(&mut cx), [one, two], "hover preserves both keyed ids");
+        for (i, id) in [one, two].into_iter().enumerate() {
+            assert_eq!(press_link(&mut cx, id), (Handled, Some(i)), "each same-text occurrence still emits its own index");
+        }
+        let widget_answer = |cx: &mut Cx, node, action| note.borrow_mut().unwrap().handle_action(cx,
+            &ActionRequest { req: 2, node, action, arg: ActionArg::None }, &mut Scope::empty());
+        assert_eq!(widget_answer(&mut cx, owner, A::PRESS), Unhandled, "the label itself leaves PRESS unhandled");
+        assert_eq!(widget_answer(&mut cx, one, A::FOCUS), Unhandled, "widget-level FOCUS leaves the dispatcher its fallback");
+        for action in [A::SELECT, A::TOGGLE] {
+            assert_eq!(widget_answer(&mut cx, one, action), Unsupported, "widget-level {action:?} refuses a link part");
+        }
+        note.set_visible(&mut cx, false);
+        assert_eq!(widget_answer(&mut cx, one, A::PRESS), Unsupported, "a hidden label refuses its published link");
+        note.set_visible(&mut cx, true);
+
+        note.set_keyed_links(&mut cx, &[(b.clone(), 2), (a.clone(), 1)], None);
+        assert_eq!(note.link_id(1), Some(1), "the index API exposes the reordered caller id");
+        assert_eq!(press_link(&mut cx, one), (Handled, Some(1)), "a saved id follows its link before the reorder draws");
+        assert_eq!(draw_ids(&mut cx), [two, one], "both wire ids follow their items across a reorder");
+        assert_eq!(press_link(&mut cx, one), (Handled, Some(1)), "a saved id follows its link after the reorder draws");
+
+        note.set_keyed_links(&mut cx, &[(b.clone(), 2)], None);
+        assert_eq!(press_link(&mut cx, one), (Unsupported, None), "a removed key refuses before draw");
+        assert_eq!(draw_ids(&mut cx), [two], "only the survivor remains after removal");
+        assert_eq!(press_link(&mut cx, one), (NoSuchNode, None), "a removed key disappears at draw");
+        assert_eq!(press_link(&mut cx, two), (Handled, Some(0)), "the survivor keeps its id and emits its current index");
+
+        note.set_keyed_links(&mut cx, &[(a.clone(), 3), (b.clone(), 2)], None);
+        let old = draw_ids(&mut cx);
+        assert_eq!(old.len(), 2, "both targets exist before the same-range rebind");
+        note.set_keyed_links(&mut cx, &[(a.clone(), 7), (b.clone(), 8)], None);
+        for &id in &old {
+            assert_eq!(press_link(&mut cx, id), (NoSuchNode, None), "disjoint targets retire every id before draw");
+        }
+        let [seven, eight] = draw_ids(&mut cx)[..] else { panic!("both fresh targets must be published") };
+        for id in old {
+            assert_eq!(press_link(&mut cx, id), (NoSuchNode, None), "same-range retargeting keeps every old id dead");
+        }
+        note.set_keyed_links(&mut cx, &[(a.clone(), 7), (12..16, 8)], None);
+        assert_eq!(press_link(&mut cx, eight), (Unsupported, None), "a range past the text cannot press before draw");
+        assert_eq!(draw_ids(&mut cx), [seven], "a range past the text is omitted from publication");
+        assert_eq!(press_link(&mut cx, eight), (NoSuchNode, None), "the invalid range's saved id disappears at draw");
+
+        for repeated in [7, 7 | (1 << 63)] {
+            note.set_keyed_links(&mut cx, &[(a.clone(), 7), (b.clone(), repeated)], None);
+            assert_eq!(draw_ids(&mut cx), [seven], "a duplicate part key publishes only its first occurrence");
+            assert_eq!(press_link(&mut cx, seven), (Handled, Some(0)), "a duplicate part key presses only its first occurrence");
+        }
+    }
+
+    #[test]
+    fn label_link_part_bounds_follow_parent_turtle_shift() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (root, note) = link_scene(&mut cx);
+        note.borrow_mut().unwrap().padding = Inset::default();
+        let mut target = Target::new(&mut cx);
+        let tree = draw_link_tree(&mut cx, &mut target, &root);
+        let label = tree.node(a11y_tree::NodeId::widget(note.widget_uid().0)).expect("the shifted label is in the tree");
+        let drawn_y = note.borrow().unwrap().drawn_pos.y as f32;
+        assert!(label.bounds.y > drawn_y + 2.0, "the parent moved the label down after its draw");
+        let part = tree.children(label.id).next().expect("the shifted label has a link part");
+        assert!((part.bounds.y - label.bounds.y).abs() < 2.0,
+            "the link at {} must follow its label from {drawn_y} to {}", part.bounds.y, label.bounds.y);
+    }
+
+    #[test]
+    fn label_with_links_still_never_captures_pointer() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (root, note) = link_scene(&mut cx);
+        let mut target = Target::new(&mut cx);
+        let tree = draw_link_tree(&mut cx, &mut target, &root);
+        let owner = a11y_tree::NodeId::widget(note.widget_uid().0);
+        let part = tree.children(owner).next().expect("the label has a link to press");
+        let (x, y) = part.bounds.center();
+        assert!(!note.borrow().unwrap().is_interactive(), "links alone do not make a label pointer-interactive");
+        cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
+        let event = press(dvec2(x as f64, y as f64));
+        send(&mut cx, &root, &event);
+        assert!(!cx.fingers.any_areas_captured(), "a primary press on a linked label leaves the digit free");
+    }
+
     /// The control. Without this the test below would pass on a label that
     /// had stopped reporting hovers altogether.
     #[test]
@@ -936,6 +1393,27 @@ mod pointer_capture_tests {
         let at = middle(&cx, &note);
         let actions = send(&mut cx, &root, &mouse_move(at));
         assert!(hovered(&actions, &note), "the pointer arriving is reported");
+    }
+
+    #[test]
+    fn a_label_reports_its_selected_text() {
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let row = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{flow: Right name := Label{text: "Ana"} body := Label{text: "One more thing."}}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let name = row.label(&cx, ids!(name));
+        let body = row.label(&cx, ids!(body));
+        row.selection_set(1, 8);
+        assert_eq!(name.selected_text().as_deref(), Some("na"));
+        assert_eq!(body.selected_text().as_deref(), Some("One "));
+        row.selection_clear();
+        assert_eq!(name.selected_text(), None);
+        assert_eq!(body.selected_text(), None);
     }
 
     /// The bug: reporting a hover used to cost a co-capture of every press,

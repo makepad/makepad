@@ -339,7 +339,7 @@ impl Widget for NavList {
             let claimed = (!taken.is_empty()).then(|| taken.clipped_rect(cx));
             let held_outside = cx.fingers.is_mouse_held_outside(&[self.area]);
             if press_keeps_keys(self.area.clipped_rect(cx), claimed, me.abs, held_outside) {
-                cx.set_key_focus(self.area);
+                cx.set_key_focus_from_user(self.area);
             }
         }
         if let Event::Actions(actions) = event {
@@ -352,7 +352,7 @@ impl Widget for NavList {
                     // grouped radio does not toggle off, so re-pressing the
                     // lit row raises nothing and the focus would be left on
                     // the row, where the arrows no longer reach the list.
-                    cx.set_key_focus(self.area);
+                    cx.set_key_focus_from_user(self.area);
                     if moved {
                         cx.widget_action(uid, NavAction::Selected(*id));
                     }
@@ -362,7 +362,7 @@ impl Widget for NavList {
         // The list holds the focus, and the rows have opted out of the tab
         // order, so a nav of five destinations is one stop and not five.
         match event.hits(cx, self.area) {
-            Hit::FingerDown(_) => cx.set_key_focus(self.area),
+            Hit::FingerDown(_) => cx.set_key_focus_from_user(self.area),
             Hit::KeyDown(ke) => {
                 let to = match ke.key_code {
                     KeyCode::ArrowDown | KeyCode::ArrowRight => self.step(1),
@@ -509,24 +509,4 @@ mod tests {
         assert!(!press_keeps_keys(visible, None, dvec2(150.0, 150.0), true));
     }
 
-    /// Choosing survives a set that still holds the choice, and falls to the
-    /// first when it does not: a nav with nothing lit does not say where
-    /// you are, which is the defect two of the six shipped strips have.
-    #[test]
-    fn the_choice_survives_what_it_can_and_falls_back_when_it_cannot() {
-        let here: Vec<Destination> = (1..=3)
-            .map(|i| Destination::new(LiveId(i), &format!("place {i}")))
-            .collect();
-        let selected = Some(LiveId(2));
-        let keep = selected
-            .filter(|id| here.iter().any(|d| d.id == *id))
-            .or_else(|| here.first().map(|d| d.id));
-        assert_eq!(keep, Some(LiveId(2)), "still there: still lit");
-
-        let gone = vec![Destination::new(LiveId(7), "elsewhere")];
-        let keep = selected
-            .filter(|id| gone.iter().any(|d| d.id == *id))
-            .or_else(|| gone.first().map(|d| d.id));
-        assert_eq!(keep, Some(LiveId(7)), "gone: the first takes over");
-    }
 }

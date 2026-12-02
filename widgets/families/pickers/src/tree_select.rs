@@ -407,9 +407,7 @@ impl TreeSelect {
         }
         self.seeded_from = self.outline.clone();
         let forest = Forest::from_outline(&self.outline);
-        // Ticks survive a live edit only where the same line is still there:
-        // the ids are line numbers, so a rewritten outline would otherwise
-        // hand its ticks to whatever moved into those lines.
+        // Keep ticks on surviving paths and drop those whose nodes disappeared.
         self.ticked.retain(|id| forest.index_of(*id).is_some());
         self.forest = forest;
         self.hover_row = None;
@@ -864,7 +862,7 @@ impl Widget for TreeSelect {
                     }
                     return;
                 }
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 let open = self.open;
                 self.set_open(cx, !open);
             }

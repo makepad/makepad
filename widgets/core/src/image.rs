@@ -10,8 +10,6 @@ use crate::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
-
 script_mod! {
     use mod.prelude.widgets_internal.*
 
@@ -623,6 +621,12 @@ impl Image {
 }
 
 impl Widget for Image {
+    /// A picture takes no pointer input of its own: a press on it belongs to whatever holds it,
+    /// such as a list's click or a reorder drag.
+    fn is_interactive(&self) -> bool {
+        false
+    }
+
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         let _ = cx;
         node.role = a11y_tree::Role::Image;
@@ -1213,6 +1217,13 @@ impl Image {
         } else {
             rect.size.y.min(height_cap)
         };
+        // A Fit width peeks as NaN too, so it's bounded by its max the same way.
+        let width_cap = cx.walk_max_width(walk).unwrap_or(f64::INFINITY);
+        let avail_width = if rect.size.x.is_nan() {
+            width_cap
+        } else {
+            rect.size.x.min(width_cap)
+        };
         self.draw_bg.fit_scale = vec2(1.0, 1.0);
         self.draw_bg.fit_pan = vec2(0.0, 0.0);
         match self.fit {
@@ -1249,11 +1260,14 @@ impl Image {
                 walk.height = Size::Fixed(avail_height);
             }
             ImageFit::Smallest => {
-                let walk_height = rect.size.x / aspect;
+                let walk_height = avail_width / aspect;
                 if walk_height > avail_height {
                     walk.width = Size::Fixed(avail_height * aspect);
                     walk.height = Size::Fixed(avail_height);
                 } else {
+                    if rect.size.x.is_nan() {
+                        walk.width = Size::Fixed(avail_width);
+                    }
                     walk.height = Size::Fixed(walk_height);
                 }
             }
@@ -1378,6 +1392,58 @@ impl Image {
             }
             Err(_) => {
                 self.cancel_async_load(cx);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads and decodes the file on a worker.
+    pub fn load_image_file_in_background(
+        &mut self,
+        cx: &mut Cx,
+        image_path: &Path,
+    ) -> Result<(), ImageError> {
+        if self.is_loading_or_showing(image_path) {
+            return Ok(());
+        }
+        self.lazy_create_image_cache(cx);
+        match self.load_image_file_in_background_impl(cx, image_path, 0) {
+            Ok(AsyncLoadResult::Loading(w, h)) => {
+                self.begin_async_load(cx, image_path, (w, h));
+            }
+            Ok(AsyncLoadResult::Loaded) => {
+                self.finish_async_load(cx, image_path);
+            }
+            Err(error) => {
+                self.cancel_async_load(cx);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Like `load_image_file_in_background`, but the file is read only if it stays inside `root`
+    /// with links followed. The cache key is `image_path` as given.
+    pub fn load_image_file_in_background_within(
+        &mut self,
+        cx: &mut Cx,
+        image_path: &Path,
+        root: &Path,
+    ) -> Result<(), ImageError> {
+        if self.is_loading_or_showing(image_path) {
+            return Ok(());
+        }
+        self.lazy_create_image_cache(cx);
+        match self.load_image_file_in_background_within_impl(cx, image_path, root, 0) {
+            Ok(AsyncLoadResult::Loading(w, h)) => {
+                self.begin_async_load(cx, image_path, (w, h));
+            }
+            Ok(AsyncLoadResult::Loaded) => {
+                self.finish_async_load(cx, image_path);
+            }
+            Err(error) => {
+                self.cancel_async_load(cx);
+                return Err(error);
             }
         }
         Ok(())
@@ -1691,6 +1757,31 @@ impl ImageRef {
         Ok(())
     }
 
+    /// Reads and decodes the file on a worker.
+    pub fn load_image_file_in_background(
+        &self,
+        cx: &mut Cx,
+        image_path: &Path,
+    ) -> Result<(), ImageError> {
+        if let Some(mut inner) = self.borrow_mut() {
+            return inner.load_image_file_in_background(cx, image_path);
+        }
+        Ok(())
+    }
+
+    /// Like `load_image_file_in_background`, but the file is read only inside `root`.
+    pub fn load_image_file_in_background_within(
+        &self,
+        cx: &mut Cx,
+        image_path: &Path,
+        root: &Path,
+    ) -> Result<(), ImageError> {
+        if let Some(mut inner) = self.borrow_mut() {
+            return inner.load_image_file_in_background_within(cx, image_path, root);
+        }
+        Ok(())
+    }
+
     /// Loads the image at the given `image_path` on disk into this `ImageRef`.
     pub fn load_image_from_data_async<D>(
         &self,
@@ -1825,8 +1916,14 @@ impl ImageRef {
         if let Some(mut inner) = self.borrow_mut() {
             // Route through the trait impl so the content invariants (draw_svg,
             // async-load state, texture provenance) live in one place.
+            let changed = inner.texture != texture
+                || inner.draw_svg.is_some()
+                || inner.svg_source.is_some()
+                || inner.async_image_path.is_some()
+                || inner.async_image_size.is_some();
             ImageCacheImpl::set_texture(&mut *inner, texture, 0);
-            if cx.in_draw_event() {
+            // Asked again from a draw, the same picture would draw forever.
+            if changed && cx.in_draw_event() {
                 inner.redraw(cx);
             }
         }

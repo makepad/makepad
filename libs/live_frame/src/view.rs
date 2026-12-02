@@ -125,8 +125,9 @@ struct ShownFrames(Vec<Weak<RefCell<Shown>>>);
 /// draws, so a host whose producers animate redraws only its `FrameStage`
 /// each frame, not the views (or the UI) that show the pictures. A view
 /// whose status changed (pending, ready, an error) draws again next frame.
-/// A view whose list is no longer reached from its pass (a hidden page)
-/// leaves the list until it draws again.
+/// A view detached from its pass's main list releases its recorded picture
+/// and leaves the list until its next draw. A view in a stale pass keeps its
+/// picture and stays listed, since the pass may still paint its recording.
 pub fn refresh_shown_frames(cx: &mut Cx) {
     let views = std::mem::take(&mut cx.global::<ShownFrames>().0);
     if views.is_empty() {
@@ -137,22 +138,27 @@ pub fn refresh_shown_frames(cx: &mut Cx) {
     for view in views {
         let Some(shown) = view.upgrade() else { continue };
         let mut shown = shown.borrow_mut();
-        if refresh_shown(cx, &mut shown, &mut attached) {
-            kept.push(view);
-        } else {
-            shown.listed = false;
-            shown.vars = None;
+        match refresh_shown(cx, &mut shown, &mut attached) {
+            Placed::OnScreen | Placed::StalePass => {
+                kept.push(view);
+                continue;
+            }
+            Placed::Detached => release_hidden(cx, &mut shown),
+            Placed::Gone => (),
         }
+        shown.listed = false;
+        shown.vars = None;
     }
     cx.global::<ShownFrames>().0.append(&mut kept);
 }
 
-fn refresh_shown(cx: &mut Cx, shown: &mut Shown, attached: &mut Vec<(DrawPassId, HashSet<DrawListId>)>) -> bool {
+fn refresh_shown(cx: &mut Cx, shown: &mut Shown, attached: &mut Vec<(DrawPassId, HashSet<DrawListId>)>) -> Placed {
     let Shown { frame, vars, status, texture, .. } = shown;
-    let (Some((source, binding)), Some(vars)) = (frame.as_ref(), vars.as_mut()) else { return false };
+    let (Some((source, binding)), Some(vars)) = (frame.as_ref(), vars.as_mut()) else { return Placed::Gone };
     let area = vars.area;
-    if !on_screen(cx, area, attached) {
-        return false;
+    let placed = on_screen(cx, area, attached);
+    if !matches!(placed, Placed::OnScreen) {
+        return placed;
     }
     let (now, picture) = match source.read(binding) {
         FrameRead::Ready(picture) => (FrameViewStatus::Ready, Some(picture)),
@@ -161,7 +167,7 @@ fn refresh_shown(cx: &mut Cx, shown: &mut Shown, attached: &mut Vec<(DrawPassId,
     };
     if now != *status {
         cx.redraw_area_in_draw(area);
-        return true;
+        return Placed::OnScreen;
     }
     if let Some(picture) = picture {
         if *texture != Some(picture.texture_id()) {
@@ -171,30 +177,57 @@ fn refresh_shown(cx: &mut Cx, shown: &mut Shown, attached: &mut Vec<(DrawPassId,
             } else {
                 cx.redraw_area_in_draw(area);
             }
+            vars.empty_texture(0);
         }
     }
-    true
+    Placed::OnScreen
 }
 
-/// The area's draw list is reached from its pass's main list (and the pass
-/// is still sampled): what is on screen, not a page a container stopped
-/// drawing. One walk per pass per refresh.
-fn on_screen(cx: &Cx, area: Area, attached: &mut Vec<(DrawPassId, HashSet<DrawListId>)>) -> bool {
+/// Release the detached call's picture. Even a view still waiting for a
+/// picture must read its source and list itself when its list returns.
+fn release_hidden(cx: &mut Cx, shown: &mut Shown) {
+    let Some(vars) = &shown.vars else { return };
+    cx.record_area_when_reached(vars.area);
+    if shown.texture.is_some() {
+        vars.update_uniforms_on_area(cx, vars.area);
+        shown.texture = None;
+    }
+}
+
+enum Placed {
+    /// Reached from the main list of an attached pass.
+    OnScreen,
+    /// The attached pass no longer reaches the list.
+    Detached,
+    /// The pass may still paint an earlier recording.
+    StalePass,
+    /// The area, its list, or its pass is gone.
+    Gone,
+}
+
+/// Walk each attached pass's lists once per refresh.
+fn on_screen(cx: &Cx, area: Area, attached: &mut Vec<(DrawPassId, HashSet<DrawListId>)>) -> Placed {
     if !area.is_valid(cx) {
-        return false;
+        return Placed::Gone;
     }
-    let Some(list) = area.draw_list_id() else { return false };
-    let Some(pass) = cx.draw_lists[list].draw_pass_id else { return false };
+    let Some(list) = area.draw_list_id() else { return Placed::Gone };
+    if cx.draw_lists.is_id_freed(list) {
+        return Placed::Gone;
+    }
+    let Some(pass) = cx.draw_lists[list].draw_pass_id else { return Placed::Gone };
     if cx.pass_attachment_is_stale(pass) {
-        return false;
+        return Placed::StalePass;
     }
-    if let Some((_, lists)) = attached.iter().find(|(id, _)| *id == pass) {
-        return lists.contains(&list);
-    }
-    let lists = cx.attached_draw_lists(pass);
-    let on = lists.contains(&list);
-    attached.push((pass, lists));
-    on
+    let reached = match attached.iter().find(|(id, _)| *id == pass) {
+        Some((_, lists)) => lists.contains(&list),
+        None => {
+            let lists = cx.attached_draw_lists(pass);
+            let reached = lists.contains(&list);
+            attached.push((pass, lists));
+            reached
+        }
+    };
+    if reached { Placed::OnScreen } else { Placed::Detached }
 }
 
 impl WidgetNode for LiveFrameView {
@@ -321,7 +354,8 @@ impl LiveFrameView {
         shown.frame = self.frame.clone();
         shown.status = self.status.clone();
         shown.texture = self.draw_frame.draw_vars.texture_slots[0].as_ref().map(Texture::texture_id);
-        // The snapshot holds no texture of its own: the recorded call does.
+        // The staging and snapshot slots are temporary. Only the recorded
+        // call keeps the view's texture between draws and refreshes.
         let mut vars = self.draw_frame.draw_vars.clone();
         vars.empty_texture(0);
         shown.vars = Some(vars);
@@ -329,6 +363,7 @@ impl LiveFrameView {
             shown.listed = true;
             cx.global::<ShownFrames>().0.push(Rc::downgrade(&self.shown));
         }
+        self.draw_frame.draw_vars.empty_texture(0);
     }
 
     /// Drop this view's own references to the frame texture now: the
@@ -406,5 +441,96 @@ impl LiveFrameViewRef {
         self.borrow()
             .map(|inner| inner.show.clone())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FrameBindError, FrameDemand, FrameProviderId};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_view_off_screen_lets_its_picture_go() {
+        struct Picture {
+            texture: RefCell<Texture>,
+            reads: Cell<usize>,
+        }
+        impl FrameSource for Picture {
+            fn bind(&self, _: &str, _: &str, _: &str) -> Result<FrameBinding, FrameBindError> {
+                Ok(FrameBinding::new(&FrameProviderId::default(), ()))
+            }
+            fn read(&self, _: &FrameBinding) -> FrameRead {
+                self.reads.set(self.reads.get() + 1);
+                FrameRead::Ready(self.texture.borrow().clone())
+            }
+            fn hold(&self, _: &FrameBinding) -> Result<FrameDemand, FrameBindError> {
+                Ok(FrameDemand::new(()))
+            }
+        }
+
+        let mut cx = test_cx::checkout_test_cx(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let new_picture = |cx: &mut Cx| Texture::new_with_format(cx, TextureFormat::RenderBGRAu8 {
+            size: TextureSize::Fixed { width: 1, height: 1 },
+            initial: true,
+        });
+        let source = Rc::new(Picture { texture: RefCell::new(new_picture(&mut cx)), reads: Cell::new(0) });
+        let mut view = cx.with_vm(LiveFrameView::script_new_with_default);
+        view.frame = Some((source.clone(), source.bind("", "", "").unwrap()));
+        let shown = view.shown.clone();
+        let pass = DrawPass::new(&mut cx);
+        let size = dvec2(32.0, 32.0);
+        pass.set_size(&mut cx, size);
+        let mut root = DrawList2d::new(&mut cx);
+        let mut page = DrawList2d::new(&mut cx);
+        let page_id = page.id();
+        let mut draw_page = |cx: &mut Cx, visible: bool| {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, Some(1.0));
+            root.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::default());
+            let walk = Walk::fixed(size.x, size.y);
+            if visible && page.begin(&mut cx, walk).is_redrawing() {
+                view.draw_walk_all(&mut cx, &mut Scope::empty(), walk);
+                page.end(&mut cx);
+            }
+            cx.end_pass_sized_turtle();
+            root.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        draw_page(&mut cx, true);
+        assert_eq!(source.texture.borrow().readers(), 2, "only the source and the recorded call hold the picture");
+        let old = source.texture.replace(new_picture(&mut cx));
+        refresh_shown_frames(&mut cx);
+        assert_eq!(old.readers(), 1, "refresh releases the previous picture");
+        assert_eq!(source.texture.borrow().readers(), 2, "the snapshot releases the refreshed picture");
+
+        let host = DrawPass::new(&mut cx);
+        let owner = DrawList::new(&mut cx);
+        cx.attach_child_pass(pass.draw_pass_id(), host.draw_pass_id(), Some(owner.id()));
+        drop(owner);
+        let reads = source.reads.get();
+        for _ in 0..2 {
+            refresh_shown_frames(&mut cx);
+            assert_eq!(source.texture.borrow().readers(), 2, "a stale pass keeps its recorded picture");
+            assert!(shown.borrow().listed, "the stale view stays listed");
+            assert!(!cx.draw_lists[page_id].record_when_reached(), "the stale list stays unmarked");
+        }
+        assert_eq!(source.reads.get(), reads, "a stale pass does not request pictures");
+
+        cx.attach_child_pass(pass.draw_pass_id(), host.draw_pass_id(), None);
+        draw_page(&mut cx, false);
+        refresh_shown_frames(&mut cx);
+        assert_eq!(source.texture.borrow().readers(), 1, "the detached list releases its picture");
+        assert!(!shown.borrow().listed, "the detached view leaves the refresh list");
+        draw_page(&mut cx, true);
+        assert_eq!(source.reads.get(), reads + 1, "reattachment alone makes draw_walk read the source");
+        assert_eq!(source.texture.borrow().readers(), 2, "the new recording holds the picture");
+        assert!(shown.borrow().listed, "the new recording lists the view again");
     }
 }

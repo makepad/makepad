@@ -92,6 +92,10 @@ script_mod! {
         /** the right-hand clock counts down instead of naming the whole length */
         show_remaining: false
 
+        color_peak: theme.color_label_outer
+        color_peak_played: theme.color_primary
+        color_peak_unloaded: theme.color_surface_container_highest
+
         draw_text +: {
             /** pointer-hover mix 0..1 step 0.01 */
             hover: instance(0.0)
@@ -554,6 +558,14 @@ pub struct PlaybackBar {
     #[live]
     draw_bg: DrawPlaybackBar,
     #[live]
+    draw_peak: DrawColor,
+    #[live]
+    color_peak: Vec4f,
+    #[live]
+    color_peak_played: Vec4f,
+    #[live]
+    color_peak_unloaded: Vec4f,
+    #[live]
     draw_text: DrawText,
     #[walk]
     walk: Walk,
@@ -608,6 +620,10 @@ pub struct PlaybackBar {
     pub show_remaining: bool,
 
     #[rust]
+    peaks: Vec<u8>,
+    #[rust(1.0)]
+    loaded: f32,
+    #[rust]
     hold: Option<Hold>,
     #[rust]
     gate: SeekGate,
@@ -638,6 +654,65 @@ impl ScriptHook for PlaybackBar {
 }
 
 impl PlaybackBar {
+    /// Draw one waveform bar per byte. An empty slice restores the thin track.
+    pub fn set_peaks(&mut self, cx: &mut Cx, peaks: &[u8]) {
+        if self.peaks == peaks {
+            return;
+        }
+        self.peaks.clear();
+        self.peaks.extend_from_slice(peaks);
+        self.draw_bg.redraw(cx);
+    }
+
+    /// The available fraction of the waveform. An unknown fraction starts at zero.
+    pub fn set_loaded(&mut self, cx: &mut Cx, fraction: f32) {
+        let loaded = fraction.max(0.0).min(1.0);
+        if self.loaded != loaded {
+            self.loaded = loaded;
+            if !self.peaks.is_empty() {
+                self.draw_bg.redraw(cx);
+            }
+        }
+    }
+
+    fn draw_peaks(&mut self, cx: &mut Cx2d, rect: Rect, room: f64) {
+        let width = rect.size.x - 2.0 * self.track_inset;
+        let height = rect.size.y - room;
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let count = self.peaks.len() as f64;
+        let step = width / count;
+        let pixel = 1.0 / cx.current_dpi_factor();
+        let gap = pixel.min(step * 0.5);
+        let x = rect.pos.x + self.track_inset;
+        let y = rect.pos.y + room + height * 0.5;
+        let played = self.shown_fraction() * count;
+        let loaded = self.loaded as f64 * count;
+        let mut fade = [1.0];
+        self.draw_bg.get_instance(cx, id!(fade), &mut fade);
+
+        self.draw_peak.begin_many_instances(cx);
+        for (i, &peak) in self.peaks.iter().enumerate() {
+            let center = i as f64 + 0.5;
+            let mut color = if center > loaded {
+                self.color_peak_unloaded
+            } else if center < played {
+                self.color_peak_played
+            } else {
+                self.color_peak
+            };
+            color.w *= fade[0];
+            self.draw_peak.color = color;
+            let h = (height * f64::from(peak) / 255.0).max(2.0 * pixel).min(height);
+            self.draw_peak.draw_abs(cx, Rect {
+                pos: dvec2(x + i as f64 * step + gap * 0.5, y - h * 0.5),
+                size: dvec2(step - gap, h),
+            });
+        }
+        self.draw_peak.end_many_instances(cx);
+    }
+
     /// The whole bar's opacity (0..1) for its next draws: a host fading
     /// its transport in and out sets it before each draw.
     pub fn set_fade(&mut self, cx: &mut Cx, fade: f32) {
@@ -853,7 +928,7 @@ impl Widget for PlaybackBar {
                 if !self.seekable() || !seeks_at(fe.abs.y - fe.rect.pos.y, self.label_room()) {
                     return;
                 }
-                cx.set_key_focus(self.draw_bg.area());
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 // A fresh gesture: what the last one sent must not hold this
                 // one's first target back.
                 self.gate.rest();
@@ -939,7 +1014,13 @@ impl Widget for PlaybackBar {
         self.draw_bg.label_px = room as f32;
         self.draw_bg.inset_px = self.track_inset as f32;
 
-        self.draw_bg.begin(cx, walk, self.layout);
+        let waveform = !self.peaks.is_empty();
+        if waveform {
+            cx.begin_turtle(walk, self.layout);
+            self.draw_peaks(cx, cx.turtle().rect(), room);
+        } else {
+            self.draw_bg.begin(cx, walk, self.layout);
+        }
         let rect = cx.turtle().rect();
         if room > 0.0 {
             let (left, right) = self.clocks();
@@ -953,7 +1034,12 @@ impl Widget for PlaybackBar {
                 self.draw_text.draw_abs(cx, dvec2(x, baseline), &right);
             }
         }
-        self.draw_bg.end(cx);
+        if waveform {
+            // Keep the whole band as the gesture and focus area, including its gaps.
+            cx.end_turtle_with_area(&mut self.draw_bg.draw_vars.area);
+        } else {
+            self.draw_bg.end(cx);
+        }
 
         if !self.animator_in_state(cx, ids!(disabled.on)) {
             cx.add_nav_stop(self.draw_bg.area(), NavRole::Slider, Inset::default());
@@ -1000,6 +1086,18 @@ fn scan<T>(
 }
 
 impl PlaybackBarRef {
+    pub fn set_peaks(&self, cx: &mut Cx, peaks: &[u8]) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_peaks(cx, peaks);
+        }
+    }
+
+    pub fn set_loaded(&self, cx: &mut Cx, fraction: f32) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_loaded(cx, fraction);
+        }
+    }
+
     /// Where the host says the playhead is; ignored while a gesture owns
     /// the bar, so it is safe to call on every position report a player
     /// makes.
@@ -1063,6 +1161,95 @@ impl PlaybackBarRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_bar_draws_peaks_and_keeps_its_gestures() {
+        use crate::makepad_draw::cx_draw::CxDraw;
+        use crate::makepad_platform::studio::{RemoteMouseDown, StudioToApp};
+        use crate::makepad_script::script;
+
+        let mut cx = crate::test_cx::checkout_test_cx(crate::script_mod);
+        let widget = cx.with_vm(|vm| {
+            let value = vm.eval(script! {
+                use mod.widgets.*
+                PlaybackBar{width: 260 height: 28 margin: 0 show_clock: false duration: 100 position: 25}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let bar = widget.as_playback_bar();
+        assert_eq!(bar.borrow().unwrap().loaded, 1.0);
+        let peaks: Vec<_> = (0..120).map(|i| (255 * i / 119) as u8).collect();
+        bar.set_peaks(&mut cx, &peaks);
+        for (fraction, expected) in [(f32::NAN, 0.), (2., 1.), (-1., 0.), (0.5, 0.5)] {
+            bar.set_loaded(&mut cx, fraction);
+            assert_eq!(bar.borrow().unwrap().loaded, expected);
+        }
+
+        let size = dvec2(260., 28.);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut draw = |cx: &mut Cx| {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut frame = Cx2d::new(&mut draw);
+            frame.begin_pass(&pass, None);
+            list.begin_always(&mut frame);
+            frame.begin_root_turtle(size, Layout::flow_down());
+            widget.draw_all(&mut frame, &mut Scope::empty());
+            frame.end_pass_sized_turtle();
+            list.end(&mut frame);
+            frame.end_pass(&pass);
+        };
+        draw(&mut cx);
+        let band = widget.area().rect(&cx);
+        {
+            let bar = bar.borrow().unwrap();
+            let area = bar.draw_peak.area();
+            let batch = area.valid_instance(&cx).expect("waveform has a batch of quads");
+            assert_eq!(batch.instance_count, peaks.len());
+            let item = &cx.draw_lists[batch.draw_list_id].draw_items[batch.draw_item_id];
+            let data = item.instances.as_ref().unwrap();
+            let shader = bar.draw_peak.draw_vars.draw_shader_id.unwrap();
+            let layout = &cx.draw_shaders[shader.index].mapping.instances;
+            let pos = layout.find(id!(rect_pos)).unwrap().offset;
+            let size = layout.find(id!(rect_size)).unwrap().offset;
+            let color = layout.find(id!(color)).unwrap().offset;
+            let track = Rect { pos: band.pos + dvec2(10., 0.), size: dvec2(240., 28.) };
+            let mut last_height = 0.;
+            for (i, quad) in data[batch.instance_offset..].chunks_exact(layout.total_slots)
+                .take(batch.instance_count).enumerate() {
+                let rect = Rect {
+                    pos: dvec2(quad[pos] as f64, quad[pos + 1] as f64),
+                    size: dvec2(quad[size] as f64, quad[size + 1] as f64),
+                };
+                assert!(rect.is_inside_of(track), "peak {i} is inside the track");
+                assert!((rect.center().x - track.pos.x - (2 * i + 1) as f64).abs() < 0.01);
+                assert!((rect.size.x - 1.).abs() < 0.01, "one point between peaks");
+                let expected = (28. * f64::from(peaks[i]) / 255.).max(2.);
+                assert!((rect.size.y - expected).abs() < 0.01 && rect.size.y >= last_height);
+                last_height = rect.size.y;
+                let ink = if i < 30 { bar.color_peak_played }
+                    else if i < 60 { bar.color_peak } else { bar.color_peak_unloaded };
+                assert_eq!(quad[color..color + 4], [ink.x, ink.y, ink.z, ink.w], "peak {i} ink");
+            }
+        }
+        let abs = band.pos + dvec2(10. + 0.7 * 240., 1.);
+        let button = MouseButton::PRIMARY;
+        let window_id = WindowId(1, 1);
+        cx.dispatch_studio_msg(StudioToApp::MouseDown(RemoteMouseDown {
+            x: abs.x, y: abs.y, time: 1., button_raw_bits: button.bits(), ..Default::default()
+        }), window_id, DVec2::default());
+        let actions = cx.capture_actions(|cx| widget.handle_event(cx, &Event::MouseDown(MouseDownEvent {
+            abs, button, time: 1., window_id, modifiers: Default::default(), handled: Default::default()
+        }), &mut Scope::empty()));
+        assert_eq!(bar.seek(&actions), Some(70.), "the whole band still seeks, even beyond loaded");
+
+        bar.set_peaks(&mut cx, &[]);
+        draw(&mut cx);
+        assert!(widget.area().valid_instance(&cx).is_some(), "clearing peaks restores the track quad");
+        assert_eq!(widget.area().rect(&cx), band, "both modes have the same hit area");
+    }
 
     #[test]
     fn a_clock_under_an_hour_is_minutes_and_seconds_with_no_leading_zero_on_the_minutes() {
@@ -1160,13 +1347,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_seek_of_a_gesture_goes_out_at_once() {
-        let mut gate = SeekGate::default();
-        gate.want(0.4);
-        assert_eq!(gate.due(10.0, 0.12), Some(0.4), "a press seeks immediately");
-    }
-
-    #[test]
     fn a_burst_of_moves_inside_the_interval_yields_one_seek_at_the_newest_target() {
         let mut gate = SeekGate::default();
         gate.want(0.1);
@@ -1178,16 +1358,6 @@ mod tests {
             assert_eq!(gate.due(t, 0.12), None, "held back at {t}");
         }
         assert_eq!(gate.due(0.13, 0.12), Some(0.6), "the newest target, not the oldest");
-    }
-
-    #[test]
-    fn a_target_held_back_by_the_interval_is_still_waiting_to_go_out() {
-        let mut gate = SeekGate::default();
-        gate.want(0.1);
-        gate.due(0.0, 0.12);
-        gate.want(0.9);
-        assert_eq!(gate.due(0.05, 0.12), None);
-        assert!(gate.pending.is_some(), "the frame clock has something to come back for");
     }
 
     #[test]

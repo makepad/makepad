@@ -21,6 +21,23 @@ script_mod! {
         space_2: 6.
         space_3: 9.
 
+        // Property panels: compact rows and a capped label/value/trail grid.
+        prop_row_height: 18.
+        prop_row_gap: 2.
+        prop_join_gap: 1.
+        prop_label_width: 120.
+        prop_label_gap: 6.
+        prop_trail_width: 16.
+        prop_section_height: 22.
+        prop_section_gap: 2.
+        prop_radius: 1.0
+        prop_radius_section: 2.0
+        prop_chevron: 8.
+        prop_icon_size: 16. // icons are drawn on a 16-unit grid: shown at 16, their strokes cover whole pixels
+        prop_arrow_zone: 14.
+        prop_pad: 4.
+        prop_font_size: 8.25 // 11 px: labels, values, choices and section titles alike.
+
         mspace_1: Inset{top: 3., right: 3., bottom: 3., left: 3.}
         mspace_h_1: Inset{top: 0., right: 3., bottom: 0., left: 3.}
         mspace_v_1: Inset{top: 3., right: 0., bottom: 3., left: 0.}
@@ -467,6 +484,24 @@ script_mod! {
         color_lamp_off: #x3C3C3CFF
         color_lamp_plain: #x8C8C8CFF
         lamp_halo: 0.0
+        // CHARTS
+        // A chart's or a dashboard's ground and ink, its categorical series in a
+        // fixed order (told apart by hue, never blended) and its status marks.
+        // The light steps on the skeleton's grey page: a chart keeps its hues.
+        color_chart_ground: #xEEEEEEFF
+        color_chart_ink: #x1A1A1AFF
+        color_chart_ink_dim: #x555555FF
+        color_chart_1: #x2A78D6FF
+        color_chart_2: #x0F9E7CFF
+        color_chart_3: #x6250D6FF
+        color_chart_4: #xE0A800FF
+        color_chart_5: #xD9481AFF
+        color_chart_6: #x0A9FBFFF
+        color_chart_7: #xD6336CFF
+        color_chart_8: #x5F9A1AFF
+        color_chart_good: #x389457FF
+        color_chart_warn: #xC98A00FF
+        color_chart_bad: #xCC0000FF
         // Surface and outline roles, the light mapping over the ladder above.
         color_surface: #xDDDDDDFF
         color_surface_container: #xEEEEEEFF
@@ -482,6 +517,15 @@ script_mod! {
         color_outline_variant: #x00000020
         color_inverse_surface: #x3C3C3CFF
         color_inverse_on_surface: #xFCFCFCFF
+        // Fields rise toward ink; choice faces sit below the section.
+        prop_section_bg: mix(theme.color_surface_container, theme.color_surface_container_high, 0.45)
+        prop_field: mix(theme.prop_section_bg, theme.color_text, 0.11)
+        prop_field_hover: mix(theme.prop_section_bg, theme.color_text, 0.15)
+        prop_field_active: mix(theme.prop_section_bg, theme.color_text, 0.07)
+        prop_choice_on: mix(theme.prop_section_bg, #F, 0.85)
+        prop_fill: mix(theme.prop_field, theme.color_ctrl_selected, 0.2)
+        prop_ink_dim: theme.color_text_meta // Contrast-fitted at theme load.
+
         // Elevation shadow colours, one per step.
         color_elevation_1: #x00000020
         color_elevation_2: #x0000002A
@@ -496,6 +540,21 @@ script_mod! {
         color_placeholder: #xCACACAFF
         color_placeholder_hl: #xB3B3B3FF
         // END DESIGN TOKENS
+
+        color_syntax_keyword: #x3d688a
+        color_syntax_ident: #x242426
+        color_syntax_type: #x36615a
+        color_syntax_fn: #x504326
+        color_syntax_literal: #x425f3e
+        color_syntax_string: #x6e483b
+        color_syntax_comment: #x4b5c47
+        color_syntax_macro: #x674b6d
+        color_syntax_attribute: #x755635
+        color_syntax_punctuation: #x242426
+        color_syntax_keyword_branch: #x674b6d
+        color_syntax_keyword_loop: #x755635
+        color_syntax_constant: #x6e483b
+        color_syntax_bg: #xffffff
 
         // TYPOGRAPHY
         font_size_code: 9.0

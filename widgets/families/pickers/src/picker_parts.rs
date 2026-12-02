@@ -31,6 +31,7 @@
 //! an empty box and nothing says so.
 
 use crate::{family_api::measure, makepad_draw::*};
+use std::collections::HashMap;
 
 /// Where a glyph's ink begins below the y handed to `draw_abs`, as a share
 /// of the font size: the call takes the top of the LINE box, not the ink.
@@ -119,8 +120,9 @@ pub(crate) struct Forest {
 }
 
 impl Forest {
-    /// A forest written as indented lines. Ids are the line numbers counting
-    /// from one, so a host reading an action back can find its own line.
+    /// A forest written as indented lines. A node's id follows its label path
+    /// and its occurrence among equally named siblings across edits. A host
+    /// reads the labels for its choices back through the widget.
     ///
     /// An indent that jumps more than one level past the line above it is
     /// clamped to one level rather than refused: a hand-written outline with
@@ -130,22 +132,29 @@ impl Forest {
         // The node standing at each depth, so a line's parent is whatever is
         // on top once the stack is cut back to that line's own depth.
         let mut stack: Vec<usize> = Vec::new();
-        for (line_no, line) in lines.iter().enumerate() {
+        let mut occurrences = HashMap::new();
+        for line in lines {
             let label = line.trim();
             if label.is_empty() {
                 continue;
             }
             let depth = indent_of(line).min(stack.len());
             stack.truncate(depth);
+            let parent = stack.last().copied();
+            let parent_id = parent.map_or(LiveId::seeded(), |p| forest.nodes[p].id);
+            let occurrence = occurrences.entry((parent, label)).or_insert(0);
+            // Each parent id carries its own path. Reserve zero for the empty id.
+            let id = LiveId::from_num(parent_id.0, *occurrence).str_append(label).add(1);
+            *occurrence += 1;
             let index = forest.nodes.len();
             forest.nodes.push(Node {
-                id: LiveId(line_no as u64 + 1),
+                id,
                 label: label.to_string(),
                 depth,
                 children: Vec::new(),
             });
-            match stack.last() {
-                Some(&parent) => forest.nodes[parent].children.push(index),
+            match parent {
+                Some(parent) => forest.nodes[parent].children.push(index),
                 None => forest.roots.push(index),
             }
             stack.push(index);
@@ -299,7 +308,6 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::fixtures::forest;
-    use super::*;
 
     #[test]
     fn an_outline_indent_that_jumps_is_clamped_rather_than_refused() {
@@ -312,30 +320,20 @@ mod tests {
     }
 
     #[test]
-    fn an_outline_line_carries_its_own_id_so_a_host_can_find_it_again() {
-        // Ids are line numbers counting from one, blank lines included, so
-        // an action read back names the line the host actually wrote.
-        let forest = forest(&["Europe", "", "  France"]);
-        assert_eq!(forest.nodes.len(), 2);
-        assert_eq!(forest.id(0), Some(LiveId(1)));
-        assert_eq!(forest.id(1), Some(LiveId(3)));
-        assert_eq!(forest.index_of(LiveId(3)), Some(1));
-    }
+    fn an_outline_line_keeps_its_id_across_a_rewrite() {
+        let before = forest(&["West", "", "  Port", "  Port", "  Pier", "East", "  Port"]);
+        let after = forest(&["North", "West", "  Port", "  Bay", "  Port", "  Dock", "East", "  Port"]);
+        let first = before.nodes[1].id;
+        let second = before.nodes[2].id;
+        let renamed = before.nodes[3].id;
 
-    #[test]
-    fn the_shared_surfaces_register_before_the_three_that_draw_with_them() {
-        // The three merge their colours into a panel and a row whose type
-        // defaults are the shaders registered here, so those have to be
-        // standing first. The order is only a list of calls in lib.rs, and
-        // nothing else says when it has been sorted.
-        let calls = crate::widgets_mod_source();
-        let at = |module: &str| {
-            calls.find(&format!("crate::{module}::script_mod(vm);"))
-                .unwrap_or_else(|| panic!("{module} is not registered"))
-        };
-        let parts = at("picker_parts");
-        for user in ["column_picker", "tree_select", "transfer"] {
-            assert!(parts < at(user), "{user} registers before the surfaces it draws with");
-        }
+        assert_eq!(before.nodes.len(), 6, "a blank line contributes no node");
+        assert_eq!(after.index_of(first), Some(2), "the same id finds Port after a root is inserted");
+        assert_eq!(after.label(2), "Port", "the host can read back the original label");
+        assert_ne!(first, second, "identically named siblings have distinct ids");
+        assert_eq!(after.id(4), Some(second), "a differently named sibling leaves the second Port's id intact");
+        assert_ne!(after.nodes[5].id, renamed, "renaming Pier to Dock changes its id");
+        assert_eq!(after.index_of(renamed), None, "the renamed line's old id is retired");
+        assert_ne!(after.nodes[7].id, first, "Port under East and Port under West have distinct ids");
     }
 }

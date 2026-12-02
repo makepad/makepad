@@ -45,6 +45,9 @@ fn strip_func<'a>(s: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn parse_hex(hex: &str) -> Option<(f32, f32, f32, f32)> {
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8_from_hex_char(hex.as_bytes()[0])?;
@@ -390,4 +393,19 @@ pub fn named_color(name: &str) -> Option<(f32, f32, f32, f32)> {
     let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
     let b = (hex & 0xFF) as f32 / 255.0;
     Some((r, g, b, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_color;
+
+    #[test]
+    fn hex_colours_accept_ascii_digits_only() {
+        let rgb = (170.0 / 255.0, 187.0 / 255.0, 204.0 / 255.0);
+        assert_eq!(parse_color("#abc"), Some((rgb.0, rgb.1, rgb.2, 1.0)));
+        assert_eq!(parse_color("#aabbccdd"), Some((rgb.0, rgb.1, rgb.2, 221.0 / 255.0)));
+        for invalid in ["#é", "#ééé", "#00\u{fffd}\u{fffd}"] {
+            assert_eq!(parse_color(invalid), None, "{invalid:?}");
+        }
+    }
 }

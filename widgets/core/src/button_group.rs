@@ -379,6 +379,20 @@ pub struct DrawSegmentedBg {
     border_size: f32,
     #[live]
     radius: f32,
+    #[live]
+    active: f32,
+    #[live]
+    hover: f32,
+    #[live]
+    marked: f32,
+    #[live]
+    first: f32,
+    #[live]
+    last: f32,
+    #[live]
+    vertical: f32,
+    #[live]
+    separator: f32,
 }
 
 /// The chevron on a split button's trailing half. Drawn rather than typed:
@@ -458,6 +472,10 @@ script_mod! {
         selection: Single
         /** every segment as wide as the widest, so the row does not shuffle */
         equal_width: false
+        /** Connected fills each segment; Spaced keeps a sliding pill. */
+        join: Spaced
+        /** space between the face and its segments */
+        inset: 2.0
         /** the row runs down instead of across */
         vertical: false
         /** height of a segment 0..64 step 1 */
@@ -495,14 +513,21 @@ script_mod! {
             border_color: theme.color_outline_variant
             border_size: 0.0
             radius: 6.0
+            active: 1.0
+            first: 1.0
+            last: 1.0
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius * 0.5)
+                if self.vertical > 0.5 {
+                    sdf.box_y(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius * 0.5 * self.first, self.radius * 0.5 * self.last)
+                } else {
+                    sdf.box_x(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius * 0.5 * self.first, self.radius * 0.5 * self.last)
+                }
                 sdf.fill_keep(self.color)
                 if self.border_size > 0.0 {
                     sdf.stroke_keep(self.border_color, self.border_size)
                 }
-                return sdf.result
+                return sdf.result * max(self.active, self.hover * 0.15)
             }
         }
         draw_text +: {
@@ -695,6 +720,16 @@ pub struct SegmentedControl {
     /// The answers, in order.
     #[live]
     pub options: Vec<String>,
+    /// The options behind the last draw's accessible segment keys.
+    #[rust]
+    drawn_options: Vec<String>,
+    /// Optional accessible names parallel to the visible options.
+    #[live]
+    pub option_names: Vec<String>,
+    #[live]
+    pub radio: bool,
+    #[live]
+    pub mixed: bool,
     /// Which answer is current, as an index into `options`.
     #[live]
     pub selected: usize,
@@ -705,6 +740,12 @@ pub struct SegmentedControl {
     /// when the words change.
     #[live]
     pub equal_width: bool,
+    #[live(GroupJoin::Spaced)]
+    pub join: GroupJoin,
+    #[live(2.0)]
+    pub inset: f64,
+    #[live]
+    pub marked: bool,
     /// The row runs down instead of across.
     #[live]
     pub vertical: bool,
@@ -744,11 +785,14 @@ pub struct SegmentedControl {
     #[rust]
     focused: usize,
     #[rust]
+    hovered: Option<usize>,
+    #[rust]
     last_time: f64,
 }
 
 impl SegmentedControl {
     fn is_on(&self, index: usize) -> bool {
+        if self.mixed { return false; }
         match self.selection {
             ChipSelection::Multi => self.multi.get(index).copied().unwrap_or(false),
             _ => index == self.selected,
@@ -768,22 +812,29 @@ impl SegmentedControl {
         }
     }
 
-    /// The width every segment needs for its word.
-    fn segment_widths(&mut self, cx: &mut Cx2d) -> Vec<f64> {
+    /// The width each segment needs for its own word.
+    fn natural_widths(&mut self, cx: &mut Cx2d) -> Vec<f64> {
         let pad = self.segment_padding * 2.0;
-        let mut widths: Vec<f64> = self
-            .options
+        self.options
             .iter()
-            .map(|option| {
-                let text = option.clone();
-                measure(&self.draw_text_selected, cx, &text) + pad
-            })
-            .collect();
+            .map(|option| measure(&self.draw_text_selected, cx, option) + pad)
+            .collect()
+    }
+
+    /// The width each segment takes when the row sizes itself: every one as wide as the
+    /// widest with `equal_width`.
+    fn segment_widths(&mut self, cx: &mut Cx2d) -> Vec<f64> {
+        let mut widths = self.natural_widths(cx);
         if self.equal_width {
             let widest = widths.iter().cloned().fold(0.0f64, f64::max);
             widths.iter_mut().for_each(|w| *w = widest);
         }
         widths
+    }
+
+    /// The narrowest row that shows every word whole: each segment at its own word's width.
+    pub fn required_width(&mut self, cx: &mut Cx2d) -> f64 {
+        self.natural_widths(cx).iter().sum::<f64>() + self.inset * 2.0
     }
 
     pub fn set_selected(&mut self, cx: &mut Cx, index: usize) {
@@ -799,6 +850,7 @@ impl SegmentedControl {
 
     /// The word that is current, or the words that are, joined by commas.
     pub fn selected_text(&self) -> String {
+        if self.mixed { return "—".into(); }
         if self.selection == ChipSelection::Multi {
             return self
                 .options
@@ -823,10 +875,11 @@ impl SegmentedControl {
                 self.set_on(index, on);
             }
             _ => {
-                if self.selected == index {
+                if self.selected == index && !self.mixed {
                     return;
                 }
                 self.selected = index;
+                self.mixed = false;
             }
         }
         cx.widget_action(self.uid, SegmentedControlAction::Selected(index));
@@ -835,10 +888,60 @@ impl SegmentedControl {
 }
 
 impl Widget for SegmentedControl {
+    fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
+        let shift = self.draw_bg.area().rect(cx).pos - self.drawn_at;
+        for (i, rect) in self.segments.iter().enumerate() {
+            let mut node = a11y_tree::Node {
+                role: if self.radio { a11y_tree::Role::Radio } else { a11y_tree::Role::Tab },
+                bounds: makepad_platform::a11y::semantic_rect(Rect {pos: rect.pos + shift, ..*rect}),
+                name: self.option_names.get(i).or_else(|| self.options.get(i)).cloned().unwrap_or_default(),
+                actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::SELECT,
+                pos_in_set: i as u32 + 1,
+                set_size: self.options.len() as u32,
+                toggle: if self.is_on(i) { a11y_tree::Toggle::On } else { a11y_tree::Toggle::Off },
+                ..Default::default()
+            };
+            node.states.set(a11y_tree::States::DISABLED, self.disabled);
+            node.states.set(a11y_tree::States::SELECTED, self.is_on(i));
+            out.push((i as u64 + 1, None, node));
+        }
+    }
+
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if self.disabled { return ActionResult::Disabled; }
+        if request.node == a11y_tree::NodeId::widget(self.uid.0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
+            return ActionResult::Unhandled;
+        }
+        if self.options != self.drawn_options {
+            log!("SegmentedControl: accessible segment options changed since the last draw");
+            return ActionResult::Unsupported;
+        }
+        let index = cx.a11y.action_part_key(request.node)
+            .and_then(|key| usize::try_from(key.checked_sub(1)?).ok())
+            .filter(|&i| i < self.options.len());
+        let Some(index) = index else {
+            log!("SegmentedControl: no option for accessible segment {:?}", request.node);
+            return ActionResult::Unsupported;
+        };
+        if request.action == Actions::TOGGLE { return ActionResult::Unsupported; }
+        if request.action == Actions::SELECT && self.selection == ChipSelection::Multi {
+            if !self.is_on(index) {
+                self.press(cx, index);
+                self.mixed = false;
+            }
+        } else {
+            self.press(cx, index);
+        }
+        ActionResult::Handled
+    }
+
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         let _ = cx;
         node.states.set(a11y_tree::States::DISABLED, self.disabled);
-        node.role = a11y_tree::Role::TabList;
+        node.role = if self.radio { a11y_tree::Role::RadioGroup } else { a11y_tree::Role::TabList };
         makepad_platform::a11y::set_string(&mut node.name, &self.text());
         node.value =
             (|| -> Option<String> { Some(self.selected.to_string()) })().unwrap_or_default();
@@ -856,8 +959,12 @@ impl Widget for SegmentedControl {
         if !self.visible {
             return DrawStep::done();
         }
-        let widths = self.segment_widths(cx);
-        let gap = 2.0;
+        if self.options != self.drawn_options {
+            cx.a11y.retire_parts(self.uid.0);
+            self.drawn_options.clone_from(&self.options);
+        }
+        let mut widths = self.segment_widths(cx);
+        let gap = self.inset;
         let (w, h) = if self.vertical {
             let widest = widths.iter().cloned().fold(0.0f64, f64::max);
             (widest + gap * 2.0, self.segment_height * widths.len() as f64 + gap * 2.0)
@@ -875,8 +982,28 @@ impl Widget for SegmentedControl {
             },
             ..walk
         };
+        self.draw_bg.marked = self.marked as u8 as f32;
         let rect = self.draw_bg.draw_walk(cx, walk);
         self.drawn_at = rect.pos;
+
+        if self.equal_width && !self.vertical && !widths.is_empty() {
+            // Equal shares when the widest word fits in one; else each word's own width and the
+            // room left over shared out evenly, so no word is cut while the row can hold them all.
+            let room = (rect.size.x - gap * 2.0).max(0.0);
+            let share = room / widths.len() as f64;
+            if widths[0] > share {
+                let natural = self.natural_widths(cx);
+                let spare = (room - natural.iter().sum::<f64>()) / natural.len() as f64;
+                widths = natural.iter().map(|w| (w + spare).max(0.0)).collect();
+            } else {
+                widths.fill(share);
+            }
+        }
+        let segment_height = if self.vertical {
+            self.segment_height
+        } else {
+            (rect.size.y - gap * 2.0).max(0.0)
+        };
 
         // Where each answer sits, and where the pill should be.
         self.segments.clear();
@@ -889,7 +1016,7 @@ impl Widget for SegmentedControl {
                     size: dvec2(rect.size.x - gap * 2.0, self.segment_height),
                 }
             } else {
-                Rect { pos: dvec2(x, rect.pos.y + gap), size: dvec2(*width, self.segment_height) }
+                Rect { pos: dvec2(x, rect.pos.y + gap), size: dvec2(*width, segment_height) }
             };
             self.segments.push(seg);
             let _ = i;
@@ -902,7 +1029,25 @@ impl Widget for SegmentedControl {
 
         // The pill glides to the current answer; every other answer that is
         // on gets a still pill, since only one thing can be gliding.
-        if self.selection == ChipSelection::Multi {
+        self.draw_pill.marked = self.marked as u8 as f32;
+        self.draw_pill.active = 1.0;
+        self.draw_pill.hover = 0.0;
+        self.draw_pill.first = 1.0;
+        self.draw_pill.last = 1.0;
+        self.draw_pill.vertical = self.vertical as u8 as f32;
+        self.draw_pill.separator = 0.0;
+        if self.join == GroupJoin::Connected {
+            for i in 0..self.segments.len() {
+                let on = self.is_on(i);
+                self.draw_pill.active = on as u8 as f32;
+                self.draw_pill.hover = (self.hovered == Some(i) && !self.disabled) as u8 as f32;
+                self.draw_pill.first = (i == 0) as u8 as f32;
+                self.draw_pill.last = (i + 1 == self.segments.len()) as u8 as f32;
+                self.draw_pill.vertical = self.vertical as u8 as f32;
+                self.draw_pill.separator = (i > 0 && !on && !self.is_on(i - 1)) as u8 as f32;
+                self.draw_pill.draw_abs(cx, self.segments[i]);
+            }
+        } else if self.selection == ChipSelection::Multi {
             for (i, seg) in self.segments.clone().iter().enumerate() {
                 if self.is_on(i) {
                     self.draw_pill.draw_abs(cx, *seg);
@@ -932,8 +1077,28 @@ impl Widget for SegmentedControl {
             let rest = draw.color;
             draw.color = Vec4f {
                 w: rest.w * alpha,
-                ..if on { family.on_container } else { rest }
+                ..if on && self.join != GroupJoin::Connected { family.on_container } else { rest }
             };
+            if self.join == GroupJoin::Connected {
+                cx.begin_turtle(
+                    Walk::abs_rect(*seg),
+                    Layout { align: Align { x: 0.5, y: 0.5 }, ..Layout::default() },
+                );
+                draw.draw_walk(
+                    cx,
+                    Walk {
+                        width: Size::fill(),
+                        height: Size::fit(),
+                        margin: Inset { left: self.segment_padding, right: self.segment_padding, ..Inset::default() },
+                        ..Walk::default()
+                    },
+                    Align { x: 0.5, y: 0.5 },
+                    &option,
+                );
+                cx.end_turtle();
+                draw.color = rest;
+                continue;
+            }
             let text_w = measure(draw, cx, &option);
             // Centred by the laid-out line (ascender to descender), which is
             // what `draw_abs` places at `pos`: the point size is shorter
@@ -964,13 +1129,29 @@ impl Widget for SegmentedControl {
         if self.disabled {
             return;
         }
+        if matches!(event, Event::ClearHover) && self.hovered.take().is_some() {
+            self.draw_bg.redraw(cx);
+        }
         match event.hits(cx, self.draw_bg.area()) {
-            Hit::FingerHoverIn(_) => cx.set_cursor(MouseCursor::Hand),
-            Hit::FingerHoverOut(_) => cx.set_cursor(MouseCursor::Default),
-            Hit::FingerDown(_) => {
-                cx.set_key_focus(self.draw_bg.area());
+            Hit::FingerHoverIn(fe) | Hit::FingerHoverOver(fe) => {
+                cx.set_cursor(MouseCursor::Hand);
+                if self.join == GroupJoin::Connected {
+                    let at = fe.abs - fe.rect.pos + self.drawn_at;
+                    let hovered = self.segments.iter().position(|seg| seg.contains(at));
+                    if self.hovered != hovered {
+                        self.hovered = hovered;
+                        self.draw_bg.redraw(cx);
+                    }
+                }
             }
-            Hit::FingerUp(fe) if fe.is_primary_hit() && fe.is_over && fe.was_tap() => {
+            Hit::FingerHoverOut(_) => {
+                cx.set_cursor(MouseCursor::Default);
+                if self.hovered.take().is_some() {
+                    self.draw_bg.redraw(cx);
+                }
+            }
+            Hit::FingerDown(fe) if fe.is_primary_hit() => {
+                cx.set_key_focus_from_user(self.draw_bg.area());
                 // The segments were placed where the row was first laid
                 // out; a parent that aligns its children (centred, or after
                 // a Fill sibling) moves the row afterwards. Place the press
@@ -1301,6 +1482,103 @@ impl MenuButtonRef {
 mod tests {
     use super::*;
 
+    #[test]
+    fn button_group_stale_option_press_is_refused() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                    if let Some(SegmentedControlAction::Selected(i)) = action.action.downcast_ref() {
+                        cx.global::<Vec<usize>>().push(*i);
+                    }
+                }
+            }
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.widgets.*
+                SegmentedControl{options: ["First" "Old"]}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.set_global(root.clone());
+        let group = root.as_segmented_control();
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let window_uid = WidgetUid::new();
+        let mut target = crate::ui_checks::UiCheckTarget::new(&mut cx);
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx, malformed_key: bool| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window_id);
+            if malformed_key {
+                // Publish a hittable segment whose key cannot name an option.
+                let group_token = cx.a11y.begin_node(owner.uid(), None);
+                let bounds = semantic_rect(root.area().rect(cx));
+                assert!(!bounds.is_empty(), "a pointer fallback would have a target");
+                let part = Node { role: Role::Tab, bounds, ..Default::default() };
+                cx.a11y.set_part(group_token, 0, None, part, Area::Empty, || WidgetUid::new().0);
+                cx.a11y.end_node(group_token, Node { role: Role::TabList, ..Default::default() }, root.area());
+            } else {
+                target.draw(cx, &root, dvec2(160.0, 40.0));
+            }
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+            tree.children(owner).map(|node| node.id).collect::<Vec<_>>()
+        };
+        let act = |cx: &mut Cx, node, action| {
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the segment request completed");
+            (result, std::mem::take(cx.global::<Vec<usize>>()))
+        };
+
+        let old = draw(&mut cx, false);
+        assert_eq!(old.len(), 2, "both original options are published");
+        group.borrow_mut().unwrap().options = vec!["First".into(), "New".into()];
+        for action in [A::PRESS, A::SELECT, A::TOGGLE] {
+            assert_eq!(act(&mut cx, old[1], action), (ActionResult::Unsupported, vec![]),
+                "a direct options assignment refuses {action:?} before drawing");
+        }
+        let fresh = draw(&mut cx, false);
+        for id in old {
+            assert_eq!(act(&mut cx, id, A::PRESS), (ActionResult::NoSuchNode, vec![]), "every old segment was retired");
+        }
+        assert_eq!(act(&mut cx, fresh[1], A::PRESS), (ActionResult::Handled, vec![1]), "PRESS chooses the new option");
+        assert_eq!(group.selected_text(), "New", "the new label is selected");
+        assert_eq!(draw(&mut cx, false), fresh, "selection alone preserves every segment id");
+        assert_eq!(act(&mut cx, fresh[0], A::SELECT), (ActionResult::Handled, vec![0]), "single SELECT chooses");
+        assert_eq!(act(&mut cx, fresh[0], A::SELECT), (ActionResult::Handled, vec![]), "single SELECT is idempotent");
+        assert_eq!(act(&mut cx, fresh[1], A::TOGGLE), (ActionResult::Unsupported, vec![]), "TOGGLE cannot click a segment");
+
+        group.borrow_mut().unwrap().selection = ChipSelection::Multi;
+        assert_eq!(act(&mut cx, fresh[1], A::SELECT), (ActionResult::Handled, vec![1]), "multi SELECT turns an option on once");
+        assert_eq!(act(&mut cx, fresh[1], A::SELECT), (ActionResult::Handled, vec![]), "repeated multi SELECT emits nothing");
+        assert!(group.borrow().unwrap().is_on(1), "multi SELECT leaves the option on");
+        assert_eq!(act(&mut cx, fresh[1], A::PRESS), (ActionResult::Handled, vec![1]), "multi PRESS reports the toggle");
+        assert!(!group.borrow().unwrap().is_on(1), "multi PRESS turns the selected option off");
+
+        let malformed = draw(&mut cx, true);
+        assert_eq!(malformed.len(), 1, "the malformed part is published for dispatch");
+        assert_eq!(act(&mut cx, malformed[0], A::PRESS), (ActionResult::Unsupported, vec![]), "an unresolved key cannot click");
+    }
+
     /// The indicator takes its first target instantly — there is nowhere to
     /// slide from — and glides to every later one.
     #[test]
@@ -1502,9 +1780,4 @@ mod tests {
         assert!(!ladder.measured(200.0), "and settled again");
     }
 
-    /// Multi keeps its own answers; single keeps one.
-    #[test]
-    fn multi_and_single_keep_different_answers() {
-        assert_ne!(ChipSelection::Multi, ChipSelection::Single);
-    }
 }

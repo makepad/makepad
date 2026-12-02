@@ -24,6 +24,7 @@
 //! * A double tap on the left or right side skips back or forward
 //!   `skip_secs` and leaves the shown/hidden state as it was before the
 //!   first tap of the pair.
+//! * With `picture_gestures: false`, clicks show the controls and touches toggle them while playing.
 //! * Space toggles play when the keyboard is not taken by something else.
 //!
 //! # Cost
@@ -188,12 +189,16 @@ script_mod! {
         width: Fill
         height: Fill
         flow: Overlay
+        /** points between the panels and the player's edges 0..48 step 1 */
+        edge: 16.0
         /** seconds the controls stay up after the last interaction while playing 1..10 step 0.5 */
         hide_after: 3.0
         /** seconds a skip button or a double tap moves 1..60 step 1 */
         skip_secs: 10.0
         /** below this width (points) the bar drops its skip-back button 200..1000 step 10 */
         wide_from: 520.0
+        /** whether picture taps can play, pause or skip */
+        picture_gestures: true
 
         // The double-tap answer: a glass chip on the side that was tapped.
         hint_row := View{
@@ -265,6 +270,59 @@ script_mod! {
             }
         }
     }
+    /** The thin transport for a player a few lines tall: one bar with play/pause, elapsed, scrubber, total and mute. No volume slider or skip buttons; a double tap still skips. */
+    mod.widgets.PlayerControlsCompact = mod.widgets.PlayerControlsBase{
+        width: Fill height: Fill flow: Overlay
+        edge: 6.0 hide_after: 3.0 skip_secs: 10.0
+        picture_gestures: true
+        hint_row := View{
+            visible: false width: Fill height: Fill flow: Right align: Align{y: 0.5}
+            padding: Inset{left: 6 right: 6}
+            hint_back := mod.widgets.PlayerGlass{
+                width: 56 height: 36 align: Align{x: 0.5 y: 0.5}
+                draw_bg +: {corner_radius: 18.0}
+                mod.widgets.PlayerGlyphFace{width: 22 height: 22 draw_bg +: {glyph: 3.0}}
+                mod.widgets.PlayerClock{text: "10" draw_text.text_style.font_size: 11}
+            }
+            View{width: Fill height: 1}
+            hint_forward := mod.widgets.PlayerGlass{
+                width: 56 height: 36 align: Align{x: 0.5 y: 0.5}
+                draw_bg +: {corner_radius: 18.0}
+                mod.widgets.PlayerClock{text: "10" draw_text.text_style.font_size: 11}
+                mod.widgets.PlayerGlyphFace{width: 22 height: 22 draw_bg +: {glyph: 2.0}}
+            }
+        }
+        top_row := View{
+            width: Fill height: Fit align: Align{x: 1.0}
+            leading := View{width: Fill height: Fit flow: Right spacing: 4 align: Align{y: 0.5}}
+        }
+        bottom_row := View{
+            width: Fill height: Fill align: Align{y: 1.0}
+            bar := mod.widgets.PlayerGlass{
+                width: Fill height: 32 padding: Inset{left: 4 right: 8} spacing: 4
+                draw_bg +: {corner_radius: 16.0}
+                play_button := mod.widgets.PlayerToggle{
+                    width: 28 height: 28
+                    off_face +: {width: 28 height: 28 draw_bg +: {glyph: 0.0}}
+                    on_face +: {width: 28 height: 28 draw_bg +: {glyph: 1.0}}
+                }
+                elapsed := mod.widgets.PlayerClock{text: "0:00" draw_text.text_style.font_size: 11}
+                scrub := mod.widgets.PlayerTrack{
+                    height: 24 track_inset: 7.
+                    draw_bg +: {
+                        thickness: uniform(3.0) thickness_hover: uniform(4.0)
+                        knob_size: uniform(12.0) knob_size_hover: uniform(14.0)
+                    }
+                }
+                total := mod.widgets.PlayerClock{text: "0:00" draw_text.text_style.font_size: 11}
+                mute_button := mod.widgets.PlayerToggle{
+                    width: 28 height: 28
+                    off_face +: {width: 28 height: 28 draw_bg +: {glyph: 4.0}}
+                    on_face +: {width: 28 height: 28 draw_bg +: {glyph: 5.0}}
+                }
+            }
+        }
+    }
 }
 
 /// What the person asked a [`PlayerControls`] for. The host acts on these;
@@ -296,12 +354,20 @@ pub struct PlayerControls {
     #[deref]
     view: View,
 
+    #[live(16.0)]
+    edge: f64,
     #[live(3.0)]
     hide_after: f64,
     #[live(10.0)]
     skip_secs: f64,
     #[live(520.0)]
     wide_from: f64,
+    /// Whether taps on the picture are transport gestures (click to play or pause, a
+    /// double tap on a side to skip). Off, a tap or click on the picture is attention
+    /// only: it shows the controls (a touch shows or hides them). For a host that gives
+    /// the picture's presses another meaning: a window handle, a canvas, a link.
+    #[live(true)]
+    picture_gestures: bool,
 
     #[rust(true)]
     shown: bool,
@@ -347,6 +413,49 @@ const DOUBLE_TAP_SLOP: f64 = 48.0;
 /// How long the controls take to fade in or out.
 const FADE_SECS: f64 = 0.15;
 
+/// What a tap on the picture does (`picture_tap`); `on_tap` carries it out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PictureTap {
+    /// A double tap on a side: -1.0 or 1.0, which the caller multiplies by `skip_secs`.
+    Skip(f64),
+    /// A click in the middle: play or pause at once.
+    PlayNow,
+    /// A click on a side: play or pause once no second click makes it a skip.
+    PlayAfterWait,
+    /// A touch in the middle while paused: play, controls up.
+    PlayAndShow,
+    /// A touch while paused, or with gestures off: controls up.
+    Show,
+    /// A touch while playing: show or hide the controls.
+    ToggleShown,
+    /// Attention only: the controls show and their hide timer restarts.
+    Poke,
+}
+
+/// `side` is -1.0 for the left third, 0.0 for the middle and 1.0 for the right.
+/// With `gestures` off, a tap never plays, pauses or skips.
+fn picture_tap(gestures: bool, mouse: bool, playing: bool, double: bool, side: f64) -> PictureTap {
+    if gestures && double && side != 0.0 {
+        return PictureTap::Skip(side);
+    }
+    if mouse {
+        return if !gestures {
+            PictureTap::Poke
+        } else if side == 0.0 {
+            PictureTap::PlayNow
+        } else {
+            PictureTap::PlayAfterWait
+        };
+    }
+    if playing {
+        PictureTap::ToggleShown
+    } else if gestures && side == 0.0 {
+        PictureTap::PlayAndShow
+    } else {
+        PictureTap::Show
+    }
+}
+
 impl Widget for PlayerControls {
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         let _ = cx;
@@ -371,9 +480,9 @@ impl Widget for PlayerControls {
         };
         if let Some(mut top) = self.view.view(cx, ids!(top_row)).borrow_mut() {
             top.layout.padding = Inset {
-                top: 16.0 + insets.top,
-                right: 16.0 + insets.right,
-                left: 16.0 + insets.left,
+                top: self.edge + insets.top,
+                right: self.edge + insets.right,
+                left: self.edge + insets.left,
                 bottom: 0.0,
             };
             top.visible = self.fade > 0.0;
@@ -381,9 +490,9 @@ impl Widget for PlayerControls {
         if let Some(mut bottom) = self.view.view(cx, ids!(bottom_row)).borrow_mut() {
             bottom.layout.padding = Inset {
                 top: 0.0,
-                right: 16.0 + insets.right,
-                left: 16.0 + insets.left,
-                bottom: 16.0 + insets.bottom,
+                right: self.edge + insets.right,
+                left: self.edge + insets.left,
+                bottom: self.edge + insets.bottom,
             };
             bottom.visible = self.fade > 0.0;
         }
@@ -450,9 +559,15 @@ impl Widget for PlayerControls {
                 self.poke(cx);
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
-                cx.set_key_focus(area);
+                // A touch waits until it's a tap, so a drag that scrolls from here keeps the keyboard up.
+                if !fe.device.is_touch() {
+                    cx.set_key_focus_from_user(area);
+                }
             }
             Hit::FingerUp(fe) if fe.is_primary_hit() && fe.was_tap() => {
+                if fe.device.is_touch() && fe.is_over {
+                    cx.set_key_focus_from_user(area);
+                }
                 self.on_tap(cx, fe.abs, fe.time, fe.rect, fe.device.is_mouse());
             }
             _ => {}
@@ -528,7 +643,9 @@ impl PlayerControls {
         // on the picture.
         if self.shown {
             for panel in [ids!(bar), ids!(volume_pill)] {
-                if self.view.widget(cx, panel).area().rect(cx).contains(abs) {
+                // A panel this template lacks, or one not drawn this frame, is never hit.
+                let area = self.view.widget(cx, panel).area();
+                if area.is_valid(cx) && area.rect(cx).contains(abs) {
                     self.poke(cx);
                     return;
                 }
@@ -545,50 +662,52 @@ impl PlayerControls {
         } else {
             0.0
         };
-        if double && side != 0.0 {
-            self.last_tap = None;
-            // The first click of the pair was holding its play/pause back
-            // for exactly this; it never happens.
-            cx.stop_timer(self.click_timer);
-            self.emit(cx, PlayerControlsAction::SkipBy(side * self.skip_secs));
-            self.show_hint(cx, side > 0.0);
-            // The pair is a skip, not two show/hide taps.
-            let before = self.shown_before_tap;
-            self.set_shown(cx, before);
-            if before {
-                self.arm_hide(cx);
-            }
-            return;
+        let tap = picture_tap(self.picture_gestures, mouse, self.playing, double, side);
+        if !matches!(tap, PictureTap::Skip(_)) {
+            self.last_tap = Some((time, abs));
+            self.shown_before_tap = self.shown;
         }
-        self.last_tap = Some((time, abs));
-        self.shown_before_tap = self.shown;
-        if mouse {
+        match tap {
+            PictureTap::Skip(side) => {
+                self.last_tap = None;
+                // The first click of the pair was holding its play/pause back
+                // for exactly this; it never happens.
+                cx.stop_timer(self.click_timer);
+                self.emit(cx, PlayerControlsAction::SkipBy(side * self.skip_secs));
+                self.show_hint(cx, side > 0.0);
+                // The pair is a skip, not two show/hide taps.
+                let before = self.shown_before_tap;
+                self.set_shown(cx, before);
+                if before {
+                    self.arm_hide(cx);
+                }
+            }
             // A pointer shows the controls by hovering, so a click is free
             // to do what a click on a desktop player does: play or pause.
             // In the middle at once; on a side only once it is clear no
             // second click (a skip) follows, so a double click skips and
             // nothing else.
-            if side == 0.0 {
+            PictureTap::PlayNow => {
                 self.emit(cx, PlayerControlsAction::TogglePlay);
                 self.poke(cx);
-            } else {
+            }
+            PictureTap::PlayAfterWait => {
                 cx.stop_timer(self.click_timer);
                 self.click_timer = cx.start_timeout(DOUBLE_TAP_SECS);
             }
-            return;
-        }
-        if !self.playing {
-            // Paused, the controls stay; a tap in the middle plays.
-            if side == 0.0 {
+            PictureTap::PlayAndShow => {
                 self.emit(cx, PlayerControlsAction::TogglePlay);
+                self.set_shown(cx, true);
             }
-            self.set_shown(cx, true);
-            return;
-        }
-        let show = !self.shown;
-        self.set_shown(cx, show);
-        if show {
-            self.arm_hide(cx);
+            PictureTap::Show => self.set_shown(cx, true),
+            PictureTap::ToggleShown => {
+                let show = !self.shown;
+                self.set_shown(cx, show);
+                if show {
+                    self.arm_hide(cx);
+                }
+            }
+            PictureTap::Poke => self.poke(cx),
         }
     }
 
@@ -753,5 +872,33 @@ impl PlayerControlsRef {
         actions
             .filter_widget_actions_cast::<PlayerControlsAction>(self.widget_uid())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{picture_tap, PictureTap::*};
+
+    #[test]
+    fn picture_taps_resolve_by_device_and_option() {
+        // Case, gestures, mouse, playing, double, side, expected decision.
+        let cases = [
+            ("mouse clicks middle", true, true, true, false, 0.0, PlayNow),
+            ("mouse clicks right", true, true, true, false, 1.0, PlayAfterWait),
+            ("mouse double-clicks left", true, true, true, true, -1.0, Skip(-1.0)),
+            ("touch taps paused middle", true, false, false, false, 0.0, PlayAndShow),
+            ("touch taps paused side", true, false, false, false, 1.0, Show),
+            ("touch taps playing middle", true, false, true, false, 0.0, ToggleShown),
+            ("touch double-taps middle", true, false, true, true, 0.0, ToggleShown),
+            ("touch double-taps right", true, false, false, true, 1.0, Skip(1.0)),
+            ("off, mouse double-clicks playing right", false, true, true, true, 1.0, Poke),
+            ("off, mouse double-clicks paused right", false, true, false, true, 1.0, Poke),
+            ("off, mouse clicks middle", false, true, true, false, 0.0, Poke),
+            ("off, touch double-taps playing side", false, false, true, true, -1.0, ToggleShown),
+            ("off, touch taps paused middle", false, false, false, false, 0.0, Show),
+        ];
+        for (case, gestures, mouse, playing, double, side, expected) in cases {
+            assert_eq!(picture_tap(gestures, mouse, playing, double, side), expected, "{case}");
+        }
     }
 }

@@ -42,7 +42,7 @@
 //! both. This is the flat-box version, for anything that draws its content in
 //! one turtle instead of virtualising rows.
 
-use crate::{event::TouchState, makepad_draw::*, scroll_bar::*};
+use crate::{event::{TouchPoint, TouchState}, makepad_draw::*, scroll_bar::*};
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -72,6 +72,10 @@ pub struct ScrollBars {
     show_scroll_y: bool,
     #[live(false)]
     ignore_scroll_input: bool,
+    /// Whether to draw the bars just outside of the view's right and bottom edges, instead of on top
+    /// of its content. They take up no layout space, so the view needs empty space around it for them.
+    #[live(false)]
+    bars_outside_view: bool,
     /// Follow the bottom while content arrives, and let go when the reader
     /// scrolls up. Off by default, so a box that was never asked to follow
     /// behaves exactly as it did before. See the module doc for the rule.
@@ -96,6 +100,9 @@ pub struct ScrollBars {
     scroll: Vec2d,
     #[rust]
     area: Area,
+    /// The size of the content, for bars that are waiting for the view's turtle to end.
+    #[rust]
+    pending_outside_view_total: Option<Vec2d>,
 }
 
 pub enum ScrollBarsAction {
@@ -459,6 +466,9 @@ impl ScrollBars {
     /// is the one exception (see the body): that press is not the reader reaching for the
     /// brake, it belongs to whatever the pointer is locked to.
     pub fn catch_fling_on_press(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        if !matches!(event, Event::MouseDown(_) | Event::TouchUpdate(_)) {
+            return false;
+        }
         // The pointer-capture rule's other half. Catching a fling CONSUMES the
         // press, so while another control holds the mouse this must stand
         // down: a press that arrives with the pointer already locked to a
@@ -481,26 +491,20 @@ impl ScrollBars {
             return false;
         }
         let area_rect = self.area.rect(cx);
+        let is_press = |t: &TouchPoint| t.state == TouchState::Start && area_rect.contains(t.abs);
         // The press time also gates the coast check below, so a momentum stream that
         // silently stopped reaching this view can't leave it eating presses.
         let press_time = match event {
             Event::MouseDown(e) if area_rect.contains(e.abs) => e.time,
-            Event::TouchUpdate(e)
-                if e.touches
-                    .iter()
-                    .any(|t| matches!(t.state, TouchState::Start) && area_rect.contains(t.abs)) =>
-            {
-                e.time
-            }
+            Event::TouchUpdate(e) if e.touches.iter().any(is_press) => e.time,
             _ => return false,
         };
         // Use `|` so both bars' catch markers are consumed by this one press.
-        let press_catch = (self.show_scroll_x && self.scroll_bar_x.take_press_catch(press_time))
-            | (self.show_scroll_y && self.scroll_bar_y.take_press_catch(press_time));
-        let flinging = press_catch
-            || (self.show_scroll_x && self.scroll_bar_x.is_motion_live(press_time))
-            || (self.show_scroll_y && self.scroll_bar_y.is_motion_live(press_time));
-        if !flinging {
+        let is_x_caught = self.show_scroll_x
+            && (self.scroll_bar_x.take_press_catch(press_time) | self.scroll_bar_x.is_motion_live(press_time));
+        let is_y_caught = self.show_scroll_y
+            && (self.scroll_bar_y.take_press_catch(press_time) | self.scroll_bar_y.is_motion_live(press_time));
+        if !is_x_caught && !is_y_caught {
             return false;
         }
         // Stop both axes: a single press catches a 2D fling on both bars. The press
@@ -511,6 +515,20 @@ impl ScrollBars {
         }
         if self.show_scroll_y {
             self.scroll_bar_y.stop_fling(press_time);
+        }
+        // Stopping a scroll is part of scrolling, so it keeps the keyboard up like a drag of ours would.
+        if (is_x_caught && !self.scroll_bar_x.hide_keyboard_on_scroll)
+            || (is_y_caught && !self.scroll_bar_y.hide_keyboard_on_scroll)
+        {
+            match event {
+                Event::MouseDown(_) => cx.fingers.mark_press_as_keeping_key_focus(live_id!(mouse).into()),
+                Event::TouchUpdate(e) => {
+                    for touch in e.touches.iter().filter(|t| is_press(t)) {
+                        cx.fingers.mark_press_as_keeping_key_focus(live_id_num!(touch, touch.uid).into());
+                    }
+                }
+                _ => {}
+            }
         }
         true
     }
@@ -643,13 +661,17 @@ impl ScrollBars {
 
     pub fn scroll_into_view_abs(&mut self, cx: &mut Cx, rect: Rect) {
         let self_rect = self.area.rect(cx);
+        if self_rect.size.x <= 0.0 && self_rect.size.y <= 0.0 {
+            return;
+        }
+        let content_pos = rect.pos - self_rect.pos + self.scroll;
         if self.show_scroll_x {
             self.scroll_bar_x
-                .scroll_into_view(cx, rect.pos.x - self_rect.pos.x, rect.size.x, true);
+                .scroll_into_view(cx, content_pos.x, rect.size.x, true);
         }
         if self.show_scroll_y {
             self.scroll_bar_y
-                .scroll_into_view(cx, rect.pos.y - self_rect.pos.y, rect.size.y, true);
+                .scroll_into_view(cx, content_pos.y, rect.size.y, true);
         }
         self.arm_tail();
     }
@@ -660,6 +682,17 @@ impl ScrollBars {
         }
         if self.show_scroll_y {
             self.scroll_bar_y.set_scroll_target(cx, pos.y);
+        }
+        self.arm_tail();
+    }
+
+    /// See [`ScrollBar::smooth_scroll_to`].
+    pub fn smooth_scroll_to(&mut self, cx: &mut Cx, pos: Vec2d) {
+        if self.show_scroll_x {
+            self.scroll_bar_x.smooth_scroll_to(cx, pos.x);
+        }
+        if self.show_scroll_y {
+            self.scroll_bar_y.smooth_scroll_to(cx, pos.y);
         }
         self.arm_tail();
     }
@@ -675,6 +708,7 @@ impl ScrollBars {
         self.draw_scroll_bars(cx);
         // this needs to be a rect_area
         cx.end_turtle_with_area(&mut self.area);
+        self.draw_scroll_bars_outside_view(cx);
         self.end_nav_area(cx);
     }
 
@@ -682,6 +716,7 @@ impl ScrollBars {
         self.draw_scroll_bars(cx);
         // this needs to be a rect_area
         cx.end_turtle_with_area(&mut self.area);
+        self.draw_scroll_bars_outside_view(cx);
         self.end_nav_area(cx);
     }
     // separate API
@@ -700,7 +735,11 @@ impl ScrollBars {
 
     pub fn draw_scroll_bars(&mut self, cx: &mut Cx2d) {
         // lets ask the turtle our actual bounds
-        let view_total = cx.turtle().used();
+        let view_total = cx.turtle().used_padded();
+        if self.bars_outside_view {
+            self.pending_outside_view_total = Some(view_total);
+            return;
+        }
         let mut rect_now = cx.turtle().rect();
 
         // The turtle's rect might be `NaN` if either size dimension is `Fit`,
@@ -716,20 +755,42 @@ impl ScrollBars {
                 .map_or(view_total.x, |max| view_total.x.min(max));
         }
 
+        let track = Rect { pos: Vec2d::default(), size: rect_now.size };
+        self.draw_scroll_bars_along(cx, track, rect_now.size, view_total);
+    }
+
+    /// Draws the bars of a `bars_outside_view` view, once its turtle has ended and its area is set.
+    /// This has to wait until then, since the view's clip would cut off anything drawn outside of it.
+    pub fn draw_scroll_bars_outside_view(&mut self, cx: &mut Cx2d) {
+        let Some(view_total) = self.pending_outside_view_total.take() else { return };
+        let view_rect = self.area.rect(cx);
+        let track = Rect {
+            // A bar is positioned relative to the unscrolled origin of the turtle it's drawn in, now our parent.
+            pos: view_rect.pos - cx.turtle().origin() - cx.turtle().scroll(),
+            size: view_rect.size + dvec2(self.scroll_bar_y.bar_size, self.scroll_bar_x.bar_size),
+        };
+        self.draw_scroll_bars_along(cx, track, view_rect.size, view_total);
+    }
+
+    fn draw_scroll_bars_along(&mut self, cx: &mut Cx2d, track: Rect, view_visible: Vec2d, view_total: Vec2d) {
+        let laid_out_at = dvec2(self.scroll_bar_x.get_scroll_pos(), self.scroll_bar_y.get_scroll_pos());
         if self.show_scroll_x {
-            let scroll_pos =
-                self.scroll_bar_x
-                    .draw_scroll_bar(cx, ScrollAxis::Horizontal, rect_now, view_total);
+            let scroll_pos = self.scroll_bar_x
+                .draw_scroll_bar_along(cx, ScrollAxis::Horizontal, track, view_visible, view_total);
             self.set_scroll_x(cx, scroll_pos);
         }
         if self.show_scroll_y {
-            let scroll_pos =
-                self.scroll_bar_y
-                    .draw_scroll_bar(cx, ScrollAxis::Vertical, rect_now, view_total);
+            let scroll_pos = self.scroll_bar_y
+                .draw_scroll_bar_along(cx, ScrollAxis::Vertical, track, view_visible, view_total);
             self.set_scroll_y(cx, scroll_pos);
             // The bar has just been handed this frame's real total and visible
             // size, so from here the end is a number rather than a guess.
             self.follow_tail(cx);
+        }
+        // Content that got shorter (or a view that got bigger) can leave us scrolled past the end. The bars just
+        // pulled us back, but only after the content was laid out at the old offset, so we lay it out once more.
+        if dvec2(self.scroll_bar_x.get_scroll_pos(), self.scroll_bar_y.get_scroll_pos()) != laid_out_at {
+            cx.redraw_area_in_draw(self.area);
         }
     }
 
@@ -791,6 +852,101 @@ mod style_reapply_tests {
 #[cfg(test)]
 mod extent_tests {
     use super::*;
+
+    #[test]
+    fn scroll_into_view_abs_ignores_empty_area_and_scrolls_down_from_nonzero_offset() {
+        use crate::makepad_draw::cx_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut bars = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, {use mod.widgets.* ScrollBars{show_scroll_x: false show_scroll_y: true}});
+            ScrollBars::script_from_value(vm, value)
+        });
+        bars.scroll_bar_y.set_scroll_view_total(&mut cx, 300.0);
+        bars.scroll_into_view_abs(&mut cx, Rect { pos: dvec2(0.0, 500.0), size: dvec2(100.0, 28.0) });
+        assert_eq!(bars.get_scroll_pos().y, 0.0);
+        assert_eq!(bars.scroll_bar_y.get_scroll_pos(), 0.0);
+        assert_eq!(bars.scroll_bar_y.get_scroll_target(), 0.0);
+        assert_eq!(bars.scroll_bar_y.get_scroll_view_total(), 300.0);
+
+        let size = dvec2(100.0, 120.0);
+        let pass = DrawPass::new(&mut cx);
+        pass.set_size(&mut cx, size);
+        let mut list = DrawList2d::new(&mut cx);
+        let mut draw_frame = |cx: &mut Cx, bars: &mut ScrollBars| {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(size, Layout::flow_down());
+            cx.walk_turtle(Walk::fixed(100.0, 20.0));
+            bars.begin(&mut cx, Walk::fixed(100.0, 80.0), Layout::flow_down());
+            cx.walk_turtle(Walk::fixed(100.0, 300.0));
+            bars.end(&mut cx);
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        };
+        draw_frame(&mut cx, &mut bars);
+        assert_eq!(bars.area().rect(&cx), Rect { pos: dvec2(0.0, 20.0), size: dvec2(100.0, 80.0) });
+        assert!(bars.set_scroll_pos(&mut cx, dvec2(0.0, 100.0)));
+        draw_frame(&mut cx, &mut bars);
+        assert_eq!(bars.get_scroll_pos().y, 100.0);
+
+        bars.scroll_into_view_abs(&mut cx, Rect { pos: dvec2(0.0, 110.0), size: dvec2(100.0, 20.0) });
+        assert_eq!(bars.scroll_bar_y.get_scroll_pos(), 130.0);
+        draw_frame(&mut cx, &mut bars);
+        assert_eq!(bars.get_scroll_pos().y, 130.0);
+
+        bars.scroll_into_view_abs(&mut cx, Rect { pos: dvec2(0.0, -10.0), size: dvec2(100.0, 20.0) });
+        assert_eq!(bars.scroll_bar_y.get_scroll_pos(), 100.0);
+        draw_frame(&mut cx, &mut bars);
+        assert_eq!(bars.get_scroll_pos().y, 100.0);
+    }
+
+    #[test]
+    fn padded_scroll_extent_reaches_the_end_and_fill_fits() {
+        use crate::makepad_draw::cx_draw::CxDraw;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut bars = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, {use mod.widgets.* ScrollBars{}});
+            ScrollBars::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let size = dvec2(100.0, 80.0);
+        pass.set_size(&mut cx, size);
+        let layout = Layout::flow_overlay().with_padding(Inset { left: 3.0, top: 5.0, right: 28.0, bottom: 12.0 });
+        for outside in [false, true] {
+            bars.bars_outside_view = outside;
+            for (child, overflow) in [(Walk::fixed(140.0, 100.0), true), (Walk::fill(), false)] {
+                let event = DrawEvent::default();
+                let mut draw = CxDraw::new(&mut cx, &event);
+                let mut cx = Cx2d::new(&mut draw);
+                cx.begin_pass(&pass, None);
+                list.begin_always(&mut cx);
+                cx.begin_root_turtle(size, Layout::flow_overlay());
+                bars.begin(&mut cx, Walk::fill(), layout);
+                let rect = cx.walk_turtle(child);
+                bars.end(&mut cx);
+                let extent = bars.extent();
+                if overflow {
+                    let end_gap = extent.visible - (rect.pos + rect.size - extent.max());
+                    assert_eq!(end_gap, dvec2(28.0, 12.0), "last child clears both trailing paddings, outside={outside}");
+                } else {
+                    assert_eq!(extent.total, size, "Fill plus padding equals the viewport, outside={outside}");
+                    assert_eq!(extent.max(), Vec2d::default(), "Fill has zero scroll range, outside={outside}");
+                }
+                cx.end_pass_sized_turtle();
+                list.end(&mut cx);
+                cx.end_pass(&pass);
+            }
+        }
+    }
 
     /// The extent is what the bars hold, and an axis the box was built
     /// without reads zero rather than whatever its idle bar last kept.

@@ -5,18 +5,25 @@ authors = ["Makepad <info@makepad.nl>"]
 edition = "2021"
 description = "Makepad widgets: the core library behind makepad-widgets"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/makepad/makepad/"
 repository = "https://github.com/makepad/makepad/"
 
 [dependencies]
 makepad-draw = { path = "../../draw", version = "2.0.0" }
+makepad-stack-budget = { path = "../../libs/stack_budget", version = "0.1.0" }
 
 makepad-derive-widget = {path = "../derive_widget", version="2.0.0"}
 unicode-segmentation = { version = "1.12.0", path = "../../libs/unicode/unicode-segmentation" }
 ttf-parser = { path = "../../libs/ttf-parser" }
 makepad-tween = { path = "../../libs/tween" }
+# The process's list of long operations the job strip shows.
+makepad-jobs = { path = "../../libs/jobs", version = "1.0.0" }
 # The app identity artwork of each desktop style (shared with Motion).
 makepad-app-icons = { path = "../../libs/app_icons" }
+
+# The registry and the blocking client: Alt+F10 hands an issue report to the taker an app finds
+# there (src/screen_cap.rs). The web has no remote.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+makepad-remote = { path = "../../libs/remote", version = "0.1.0" }
 
 
 [features]
@@ -28,3 +35,7 @@ makepad-app-icons = { path = "../../libs/app_icons" }
 ## The checks every catalogue sheet is held to (`sheet_checks`), for the
 ## tests of an app that registers sheets of its own.
 sheet-checks = []
+
+[lints.rust]
+# Under the JIT (`cfg(relax)`) a test checks how a live compiler patch runs the designs again.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)"] }

@@ -26,25 +26,27 @@ script_mod! {
     mod.widgets.TokenColorsBase = #(TokenColors::script_component(vm))
     mod.widgets.TokenColors = set_type_default() do mod.widgets.TokenColorsBase {
         whitespace: #6E6E6E
-        delimiter: #a
-        delimiter_highlight: #f
+        delimiter: theme.color_syntax_punctuation
+        delimiter_highlight: theme.color_text
         error_decoration: #f00
         warning_decoration: #0f0
 
-        unknown: #C0C0C0
-        branch_keyword: #C485BE
-        constant: #CC917B
-        identifier: #D4D4D4
-        macro_identifier: #C485BE
-        attribute: #C485BE
-        loop_keyword: #FF8C00
-        number: #B6CEAA
-        other_keyword: #5B9BD3
-        punctuator: #D4D4D4
-        string: #CC917B
-        function: #fffcc9
-        typename: #56C9B1
-        comment: #638D54
+        // The theme's syntax colours, set for its ground: a light theme's are dark enough to read
+        // on white, a dark theme's light enough on its editor.
+        unknown: theme.color_syntax_ident
+        branch_keyword: theme.color_syntax_keyword_branch
+        constant: theme.color_syntax_constant
+        identifier: theme.color_syntax_ident
+        macro_identifier: theme.color_syntax_macro
+        attribute: theme.color_syntax_attribute
+        loop_keyword: theme.color_syntax_keyword_loop
+        number: theme.color_syntax_literal
+        other_keyword: theme.color_syntax_keyword
+        punctuator: theme.color_syntax_punctuation
+        string: theme.color_syntax_string
+        function: theme.color_syntax_fn
+        typename: theme.color_syntax_type
+        comment: theme.color_syntax_comment
     }
 
     set_type_default() do #(DrawIndentGuide::script_shader(vm)) {
@@ -117,6 +119,8 @@ script_mod! {
         draw_find_current +: {color: theme.color_focus}
         // Lines a host lights for a moment (an outside edit), under the text.
         draw_line_wash +: {color: theme.color_warning}
+        // Spans a host washes, each in the colour it gives.
+        draw_span_wash +: {}
         draw_decoration +: {
         }
         draw_selection +: {
@@ -264,9 +268,36 @@ pub struct CodeEditor {
     /// opacity 0..1); a host fades them by lowering the opacity and redrawing.
     #[rust]
     pub line_washes: Vec<(Range<usize>, f32)>,
+    /// Lines outlined in `draw_line_wash`'s colour, each a 0-based line range boxed as one: a
+    /// host marking lines without filling them (a wash fills).
+    #[rust]
+    pub line_outlines: Vec<Range<usize>>,
+    #[live]
+    draw_span_wash: DrawColor,
+    /// Spans washed under the text, each (start, end, colour) within one line, sorted by start: a
+    /// host colouring parts of lines by what it knows of them.
+    #[rust]
+    pub span_washes: Vec<(Position, Position, Vec4f)>,
+    /// Lines whose text draws at `line_dim_opacity` of its colour: 0-based line ranges, ascending
+    /// and apart. A host fading what matters less (code that did not run, say).
+    #[rust]
+    pub line_dims: Vec<Range<usize>>,
+    #[live(0.4)]
+    line_dim_opacity: f32,
+    /// Text inlays (`InlineInlay::Text`) draw in this colour when set, otherwise in the identifier colour.
+    #[rust]
+    pub inlay_color: Option<Vec4f>,
+    /// Lines whose text inlays draw lifted toward the identifier colour: (0-based line, amount
+    /// 0..1), ascending by line. A host flashing a value that just changed, then fading it.
+    #[rust]
+    pub inlay_lifts: Vec<(usize, f32)>,
     /// A line to scroll to the middle of the view (caret untouched).
     #[rust]
     center_line: Option<usize>,
+    /// A line to scroll to a height in the view: its top that far below the
+    /// view's top (caret untouched).
+    #[rust]
+    place_line: Option<(usize, f64)>,
     /// Find matches, sorted, each within one line; drawn behind the text.
     #[rust]
     pub find_matches: Vec<(Position, Position)>,
@@ -455,8 +486,17 @@ impl CodeEditor {
 
     fn is_read_only(&self) -> bool { self.read_only || self.document_read_only }
 
+    /// Follows the document's read-only state: the key focus takes text only while it can be edited.
+    fn sync_document_read_only(&mut self, cx: &mut Cx, read_only: bool) {
+        if read_only != self.document_read_only {
+            self.document_read_only = read_only;
+            cx.set_key_focus_takes_text(self.scroll_bars.area(), !self.is_read_only());
+        }
+    }
+
     pub fn set_read_only(&mut self, cx: &mut Cx, read_only: bool) {
         self.read_only = read_only;
+        cx.set_key_focus_takes_text(self.scroll_bars.area(), !self.is_read_only());
         if read_only {
             self.stop_input_timers(cx);
             cx.hide_text_ime();
@@ -692,7 +732,7 @@ impl CodeEditor {
     }
 
     pub fn draw_walk_editor(&mut self, cx: &mut Cx2d, session: &mut CodeSession, walk: Walk) {
-        self.document_read_only = session.document().is_read_only();
+        self.sync_document_read_only(cx, session.document().is_read_only());
         // This needs to be called first to ensure the session is up to date.
         session.handle_changes();
         // A fold animation steps before this frame is laid out, so what is
@@ -833,6 +873,19 @@ impl CodeEditor {
             }
             KeepCursorInView::Off => {}
         }
+        if let Some((line, view_y)) = self.place_line {
+            if self.viewport_rect.size.y > 0.0 {
+                let line = line.min(session.document().as_text().as_lines().len().saturating_sub(1));
+                let (_, y) = session.layout().logical_to_normalized_position(
+                    Position { line_index: line, byte_index: 0 },
+                    Affinity::Before,
+                );
+                let y = (y * self.cell_size.y - view_y).max(0.0);
+                let x = self.scroll_bars.get_scroll_pos().x;
+                self.scroll_bars.set_scroll_pos_no_clip(cx, dvec2(x, y));
+                self.place_line = None;
+            }
+        }
         if let Some(line) = self.center_line {
             if self.viewport_rect.size.y > 0.0 {
                 let line = line.min(session.document().as_text().as_lines().len().saturating_sub(1));
@@ -938,6 +991,8 @@ impl CodeEditor {
         self.draw_bg.draw_abs(cx, bg_rect);
         self.draw_diff_backgrounds(cx, session);
         self.draw_line_washes(cx, session);
+        self.draw_line_outlines(cx, session);
+        self.draw_span_washes(cx, session);
         self.draw_find_layer(cx, session);
         for vars in [&mut self.draw_cursor.draw_vars, &mut self.draw_cursor_bg.draw_vars, &mut self.draw_selection.draw_vars] {
             vars.set_dyn_instance(cx, live_id!(content_opacity), &[self.content_opacity]);
@@ -1044,6 +1099,34 @@ impl CodeEditor {
         self.redraw(cx);
     }
 
+    /// Scroll `line` (0-based) so its top is `view_y` below the view's top,
+    /// leaving the caret: a host keeping a line where another view showed it.
+    pub fn place_line(&mut self, cx: &mut Cx, line: usize, view_y: f64) {
+        self.place_line = Some((line, view_y));
+        self.redraw(cx);
+    }
+
+    /// How far below the view's top `line`'s top is, as last scrolled
+    /// (negative above the view). None before the first draw.
+    pub fn line_view_y(&self, session: &CodeSession, line: usize) -> Option<f64> {
+        if self.viewport_rect.size.y <= 0.0 {
+            return None;
+        }
+        let line = line.min(session.document().as_text().as_lines().len().saturating_sub(1));
+        let (_, y) = session.layout().logical_to_normalized_position(
+            Position { line_index: line, byte_index: 0 },
+            Affinity::Before,
+        );
+        Some(y * self.cell_size.y - self.scroll_bars.get_scroll_pos().y)
+    }
+
+    /// Whether `line` (0-based) lies wholly inside the view as last scrolled; false before the
+    /// first draw. `visible_lines` is what was drawn, which reaches past the view's edges.
+    pub fn shows_line(&self, session: &CodeSession, line: usize) -> bool {
+        self.line_view_y(session, line)
+            .is_some_and(|y| y >= 0.0 && y + self.cell_size.y <= self.viewport_rect.size.y)
+    }
+
     /// The lines drawn last frame (0-based, half-open); empty before the
     /// first draw.
     pub fn semantics(&self, cx: &Cx, session: &CodeSession, node: &mut a11y_tree::Node) {
@@ -1084,12 +1167,12 @@ impl CodeEditor {
                 let line = layout.line(index);
                 let bytes = layout.line_byte_range(index);
                 let mut last_row = None;
-                for (byte, _) in content[bytes.clone()]
-                    .char_indices()
-                    .map(|(b, c)| (bytes.start + b, c))
-                    .chain(std::iter::once((bytes.end, '\0')))
+                // One pass over the line gives every char's grid position.
+                for (byte, row, col) in line
+                    .grid_positions()
+                    .skip_while(|&(byte, _, _)| byte < bytes.start)
+                    .take_while(|&(byte, _, _)| byte <= bytes.end)
                 {
-                    let (row, col) = line.logical_to_grid_position(byte, Affinity::After);
                     let rect = self
                         .grid_rect(line, row, col, 1)
                         .translate(self.unscrolled_rect.pos);
@@ -1271,7 +1354,7 @@ impl CodeEditor {
         session: &mut CodeSession,
     ) -> Vec<CodeEditorAction> {
         let mut actions = Vec::new();
-        self.document_read_only = session.document().is_read_only();
+        self.sync_document_read_only(cx, session.document().is_read_only());
 
         if self.is_read_only() || self.caret_policy == CaretPolicy::Steady {
             self.stop_blink_timers(cx);
@@ -1315,7 +1398,13 @@ impl CodeEditor {
                 }
             }
             Hit::KeyFocus(_) => {
+                cx.set_key_focus_takes_text(self.scroll_bars.area(), !self.is_read_only());
                 self.animator_play(cx, ids!(focus.on));
+                // Keyboard and assistive-tech focus arrive without pointer input, so the
+                // blink timer must start here too (a no-op when read-only or steady).
+                if !self.is_read_only() {
+                    self.reset_cursor_blinker(cx);
+                }
             }
             Hit::KeyDown(KeyEvent {
                 key_code: KeyCode::Escape,
@@ -1648,7 +1737,7 @@ impl CodeEditor {
                 ..
             }) => {
                 self.animator_play(cx, ids!(focus.on));
-                cx.set_key_focus(self.scroll_bars.area());
+                cx.set_key_focus_from_user(self.scroll_bars.area());
                 let ((cursor, affinity), is_in_gutter) = self.pick(session, abs);
                 session.add_selection(
                     cursor,
@@ -1718,7 +1807,7 @@ impl CodeEditor {
     /// Puts the cursor at `abs`, or selects the word or line there on a double or triple press.
     fn select_at(&mut self, cx: &mut Cx, session: &CodeSession, abs: Vec2d, tap_count: u32) {
         self.animator_play(cx, ids!(focus.on));
-        cx.set_key_focus(self.scroll_bars.area());
+        cx.set_key_focus_from_user(self.scroll_bars.area());
         let ((cursor, affinity), is_in_gutter) = self.pick(session, abs);
         session.set_selection(
             cursor,
@@ -1796,6 +1885,39 @@ impl CodeEditor {
         self.line_washes = washes;
     }
 
+    fn draw_line_outlines(&mut self, cx: &mut Cx2d, session: &CodeSession) {
+        if self.line_outlines.is_empty() {
+            return;
+        }
+        let line_count = session.document().as_text().as_lines().len();
+        let outlines = mem::take(&mut self.line_outlines);
+        let color = self.draw_line_wash.color;
+        self.draw_line_wash.color.w = color.w * self.content_opacity;
+        let edge = (self.cell_size.y * 0.08).max(1.0);
+        for range in &outlines {
+            let start = range.start.max(self.line_start);
+            let end = range.end.min(self.line_end).min(line_count);
+            if start >= end {
+                continue;
+            }
+            let (Some(first), Some(last)) = (self.diff_row_rect(session, start), self.diff_row_rect(session, end - 1)) else {
+                continue;
+            };
+            let (left, top) = (first.pos.x, first.pos.y);
+            let (width, height) = (first.size.x, last.pos.y + last.size.y - top);
+            for rect in [
+                Rect { pos: dvec2(left, top), size: dvec2(width, edge) },
+                Rect { pos: dvec2(left, top + height - edge), size: dvec2(width, edge) },
+                Rect { pos: dvec2(left, top), size: dvec2(edge, height) },
+                Rect { pos: dvec2(left + width - edge, top), size: dvec2(edge, height) },
+            ] {
+                self.draw_line_wash.draw_abs(cx, rect);
+            }
+        }
+        self.draw_line_wash.color = color;
+        self.line_outlines = outlines;
+    }
+
     fn draw_diff_backgrounds(&mut self, cx: &mut Cx2d, session: &CodeSession) {
         let decorations = session.document().decorations();
         let start = decorations.partition_point(|decoration| decoration.end().line_index < self.line_start);
@@ -1818,36 +1940,62 @@ impl CodeEditor {
         if self.find_matches.is_empty() || self.cell_size.x <= 0.0 {
             return rects;
         }
-        let layout = session.layout();
-        let view = layout.view_line_range();
-        let lines = layout.as_text().as_lines();
         let first = self.find_matches.partition_point(|m| m.0.line_index < self.line_start);
         for (index, &(start, end)) in self.find_matches.iter().enumerate().skip(first) {
             if start.line_index >= self.line_end {
                 break;
             }
-            if !view.contains(&start.line_index) || start.line_index >= lines.len() {
-                continue;
-            }
-            let range = layout.line_byte_range(start.line_index);
-            if start.byte_index < range.start || end.byte_index > range.end || end.byte_index <= start.byte_index {
-                continue;
-            }
-            let line = layout.line(start.line_index);
-            let (first_row, first_column) = line.logical_to_grid_position(start.byte_index, Affinity::After);
-            let (last_row, last_column) = line.logical_to_grid_position(end.byte_index, Affinity::Before);
-            for row in first_row..=last_row {
-                let from = if row == first_row { first_column } else { line.wrap_indent_column_count() };
-                let to = if row == last_row { last_column } else { line.column_count() };
-                if to <= from {
-                    continue;
-                }
-                let mut rect = self.grid_rect(line, row, from, to - from);
-                rect.pos += self.unscrolled_rect.pos;
-                rects.push((rect, Some(index) == self.find_current));
-            }
+            self.span_rects(session, start, end, |rect| rects.push((rect, Some(index) == self.find_current)));
         }
         rects
+    }
+
+    /// The rects in draw space of a span within one visible line, one per row a wrap splits it
+    /// into; nothing for a span off the view or not within one line.
+    fn span_rects(&self, session: &CodeSession, start: Position, end: Position, mut rect: impl FnMut(Rect)) {
+        let layout = session.layout();
+        let lines = layout.as_text().as_lines();
+        if !layout.view_line_range().contains(&start.line_index) || start.line_index >= lines.len() || end.line_index != start.line_index {
+            return;
+        }
+        let range = layout.line_byte_range(start.line_index);
+        if start.byte_index < range.start || end.byte_index > range.end || end.byte_index <= start.byte_index {
+            return;
+        }
+        let line = layout.line(start.line_index);
+        let (first_row, first_column) = line.logical_to_grid_position(start.byte_index, Affinity::After);
+        let (last_row, last_column) = line.logical_to_grid_position(end.byte_index, Affinity::Before);
+        for row in first_row..=last_row {
+            let from = if row == first_row { first_column } else { line.wrap_indent_column_count() };
+            let to = if row == last_row { last_column } else { line.column_count() };
+            if to <= from {
+                continue;
+            }
+            let mut r = self.grid_rect(line, row, from, to - from);
+            r.pos += self.unscrolled_rect.pos;
+            rect(r);
+        }
+    }
+
+    fn draw_span_washes(&mut self, cx: &mut Cx2d, session: &CodeSession) {
+        if self.span_washes.is_empty() || self.cell_size.x <= 0.0 {
+            return;
+        }
+        let washes = mem::take(&mut self.span_washes);
+        let first = washes.partition_point(|w| w.0.line_index < self.line_start);
+        for &(start, end, color) in &washes[first..] {
+            if start.line_index >= self.line_end {
+                break;
+            }
+            self.draw_span_wash.color = color;
+            self.draw_span_wash.color.w *= self.content_opacity;
+            let mut rects = Vec::new();
+            self.span_rects(session, start, end, |rect| rects.push(rect));
+            for rect in rects {
+                self.draw_span_wash.draw_abs(cx, rect);
+            }
+        }
+        self.span_washes = washes;
     }
 
     fn draw_find_layer(&mut self, cx: &mut Cx2d, session: &CodeSession) {
@@ -1971,6 +2119,12 @@ impl CodeEditor {
                 }
                 BlockElement::Line { line, .. } => {
                     self.draw_text.font_scale = self.base_font_scale * line.scale() as f32;
+                    let dims = self.line_dims.partition_point(|r| r.end <= line_index);
+                    let opacity = if self.line_dims.get(dims).is_some_and(|r| r.start <= line_index) {
+                        self.content_opacity * self.line_dim_opacity
+                    } else {
+                        self.content_opacity
+                    };
                     let mut token_iter = line.tokens().iter().copied();
                     let mut token_slot = token_iter.next();
                     let mut row_index = 0;
@@ -2006,26 +2160,7 @@ impl CodeEditor {
                                     };
                                     let (text_0, text_1) = text.split_at(token.len);
                                     text = text_1;
-                                    self.draw_text.color = match token.kind {
-                                        TokenKind::Unknown => self.token_colors.unknown,
-                                        TokenKind::BranchKeyword => {
-                                            self.token_colors.branch_keyword
-                                        }
-                                        TokenKind::Comment => self.token_colors.comment,
-                                        TokenKind::Constant => self.token_colors.constant,
-                                        TokenKind::Delimiter => self.token_colors.delimiter,
-                                        TokenKind::Identifier => self.token_colors.identifier,
-                                        TokenKind::Macro => self.token_colors.macro_identifier,
-                                        TokenKind::Attribute => self.token_colors.attribute,
-                                        TokenKind::LoopKeyword => self.token_colors.loop_keyword,
-                                        TokenKind::Number => self.token_colors.number,
-                                        TokenKind::OtherKeyword => self.token_colors.other_keyword,
-                                        TokenKind::Punctuator => self.token_colors.punctuator,
-                                        TokenKind::String => self.token_colors.string,
-                                        TokenKind::Function => self.token_colors.function,
-                                        TokenKind::Typename => self.token_colors.typename,
-                                        TokenKind::Whitespace => self.token_colors.whitespace,
-                                    };
+                                    self.draw_text.color = self.token_colors.color(token.kind);
                                     self.draw_text.outline = 0.0;
                                     if let TokenKind::Delimiter = token.kind {
                                         if highlighted_delimiter_positions.contains(&Position {
@@ -2037,7 +2172,7 @@ impl CodeEditor {
                                                 self.token_colors.delimiter_highlight
                                         }
                                     }
-                                    self.draw_text.color.w *= self.content_opacity;
+                                    self.draw_text.color.w *= opacity;
                                     let visible_bytes = session.layout().line_byte_range(line_index);
                                     for grapheme in text_0.graphemes() {
                                         if byte_index < visible_bytes.start || byte_index + grapheme.len() > visible_bytes.end {
@@ -2078,8 +2213,16 @@ impl CodeEditor {
                                 let shown = session.layout().line_byte_range(line_index);
                                 let line_len = session.layout().as_text().as_lines()[line_index].len();
                                 if shown.contains(&byte_index) || (byte_index == shown.end && byte_index == line_len) {
-                                    self.draw_text.color = self.token_colors.identifier;
-                                    self.draw_text.color.w *= self.content_opacity;
+                                    let base = self.inlay_color.unwrap_or(self.token_colors.identifier);
+                                    let lift = self.inlay_lifts.binary_search_by_key(&line_index, |l| l.0).map_or(0.0, |k| self.inlay_lifts[k].1.clamp(0.0, 1.0));
+                                    let lit = self.token_colors.identifier;
+                                    self.draw_text.color = vec4(
+                                        base.x + (lit.x - base.x) * lift,
+                                        base.y + (lit.y - base.y) * lift,
+                                        base.z + (lit.z - base.z) * lift,
+                                        base.w + (lit.w - base.w) * lift,
+                                    );
+                                    self.draw_text.color.w *= opacity;
                                     self.draw_text.draw_abs(cx, Vec2d { x, y: origin_y + y } * self.cell_size + self.viewport_rect.pos, text);
                                 }
                                 column_index += text.column_count_at(column_index, line.tab_column_count);
@@ -2928,8 +3071,10 @@ struct ActiveSelection {
     start_x: f64,
 }
 
+/// The colour of each kind of token, as the editor draws them; a view that
+/// shows code outside an editor colours it the same way.
 #[derive(Script, ScriptHook)]
-struct TokenColors {
+pub struct TokenColors {
     #[live]
     unknown: Vec4f,
     #[live]
@@ -2968,6 +3113,30 @@ struct TokenColors {
     error_decoration: Vec4f,
     #[live]
     warning_decoration: Vec4f,
+}
+
+impl TokenColors {
+    /// The colour a token of `kind` draws in.
+    pub fn color(&self, kind: TokenKind) -> Vec4f {
+        match kind {
+            TokenKind::Unknown => self.unknown,
+            TokenKind::BranchKeyword => self.branch_keyword,
+            TokenKind::Comment => self.comment,
+            TokenKind::Constant => self.constant,
+            TokenKind::Delimiter => self.delimiter,
+            TokenKind::Identifier => self.identifier,
+            TokenKind::Macro => self.macro_identifier,
+            TokenKind::Attribute => self.attribute,
+            TokenKind::LoopKeyword => self.loop_keyword,
+            TokenKind::Number => self.number,
+            TokenKind::OtherKeyword => self.other_keyword,
+            TokenKind::Punctuator => self.punctuator,
+            TokenKind::String => self.string,
+            TokenKind::Function => self.function,
+            TokenKind::Typename => self.typename,
+            TokenKind::Whitespace => self.whitespace,
+        }
+    }
 }
 
 #[derive(Script, ScriptHook)]

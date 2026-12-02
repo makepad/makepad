@@ -98,16 +98,22 @@ impl TreeModel {
     }
 
     /// A tree written as indented lines: a tab, or every two leading spaces,
-    /// is one level. Ids are the line numbers, counting from one.
+    /// is one level. A node's id follows its label path and its occurrence
+    /// among equally named siblings across edits.
     ///
     /// An indent that jumps more than one level past the line above it is
     /// clamped to one level rather than rejected — a hand-written outline
     /// with a stray space should still draw the tree its author meant.
     pub fn from_outline(lines: &[String]) -> Self {
+        Self::from_outline_with_icons(lines, &[])
+    }
+
+    fn from_outline_with_icons(lines: &[String], icons: &[String]) -> Self {
         let mut model = Self::default();
         // The node standing at each depth, so a line's parent is whatever is
         // on top after truncating to its own depth.
         let mut stack: Vec<usize> = Vec::new();
+        let mut occurrences = HashMap::new();
         for (line_no, line) in lines.iter().enumerate() {
             let label = line.trim();
             if label.is_empty() {
@@ -116,7 +122,13 @@ impl TreeModel {
             let depth = outline_depth(line).min(stack.len());
             stack.truncate(depth);
             let parent = stack.last().copied();
-            let index = model.push(LiveId(line_no as u64 + 1), label, None, parent);
+            let parent_id = parent.map_or(LiveId::seeded(), |p| model.nodes[p].id);
+            let occurrence = occurrences.entry((parent, label)).or_insert(0);
+            // Each parent id carries its own path. Reserve zero for the empty id.
+            let id = LiveId::from_num(parent_id.0, *occurrence).str_append(label).add(1);
+            *occurrence += 1;
+            let icon = icons.get(line_no).filter(|icon| !icon.is_empty()).cloned();
+            let index = model.push(id, label, icon, parent);
             stack.push(index);
         }
         model
@@ -829,20 +841,13 @@ impl TreeView {
     /// outline. A host that has called `set_items` owns the model from then
     /// on, and the outline stops being read.
     fn seed(&mut self) {
-        if self.host_set || self.outline.is_empty() || self.seeded_from == self.outline {
+        if self.host_set || self.seeded_from == self.outline {
             return;
         }
-        let mut model = TreeModel::from_outline(&self.outline);
-        for (line_no, icon) in self.icons.iter().enumerate() {
-            if icon.is_empty() {
-                continue;
-            }
-            if let Some(index) = model.index_of(LiveId(line_no as u64 + 1)) {
-                model.nodes[index].icon = Some(icon.clone());
-            }
-        }
+        let first = self.seeded_from.is_empty();
+        let model = TreeModel::from_outline_with_icons(&self.outline, &self.icons);
         self.seeded_from = self.outline.clone();
-        self.adopt(model, true);
+        self.adopt(model, first);
     }
 
     pub fn selected_ids(&self) -> Vec<LiveId> {
@@ -1081,6 +1086,27 @@ impl TreeView {
 }
 
 impl Widget for TreeView {
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions};
+        if request.node == a11y_tree::NodeId::widget(self.uid.0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
+            return ActionResult::Unhandled;
+        }
+        let row = cx.a11y.action_part_key(request.node)
+            .and_then(|key| self.model.index_of(LiveId(key)))
+            .and_then(|node| self.rows.iter().position(|row| row.node == node));
+        let Some(index) = row else {
+            log!("TreeView: no current row for accessible part {:?}", request.node);
+            return ActionResult::Unsupported;
+        };
+        if request.action != Actions::PRESS {
+            return ActionResult::Unsupported;
+        }
+        self.click_row(cx, index, TreeGesture::Replace);
+        ActionResult::Handled
+    }
+
     fn semantics_parts(&self, _cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         for (index, (row, drawn)) in self.rows.iter().zip(&self.drawn).enumerate() {
             let item = &self.model.nodes()[row.node];
@@ -1287,7 +1313,7 @@ impl Widget for TreeView {
                 }
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
-                cx.set_key_focus(self.area);
+                cx.set_key_focus_from_user(self.area);
                 let Some((index, zone)) = self.zone_at(fe.abs) else {
                     self.redraw(cx);
                     return;
@@ -1443,16 +1469,88 @@ impl TreeViewRef {
 mod tests {
     use super::*;
 
-    /// A small tree, written the way a caller would:
-    ///
-    /// ```text
-    /// src            1
-    ///   ui           2
-    ///     row.rs     3
-    ///     panel.rs   4
-    ///   main.rs      5
-    /// docs           6
-    /// ```
+    #[test]
+    fn tree_stale_press_is_refused() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                    if let Some(event) = action.action.downcast_ref::<TreeAction>() {
+                        cx.global::<Vec<TreeAction>>().push(event.clone());
+                    }
+                }
+            }
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.widgets.*
+                TreeView{checkable: true start_open: false}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.set_global(root.clone());
+        let view = root.as_tree_view();
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let window_uid = WidgetUid::new();
+        let mut target = makepad_widgets_core::ui_checks::UiCheckTarget::new(&mut cx);
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window_id);
+            target.draw(cx, &root, dvec2(240.0, 160.0));
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+            let mut rows = tree.children(owner);
+            let row = rows.next().expect("the root row was published");
+            assert!(!row.bounds.is_empty(), "the dispatcher can detect a fallback click on the row");
+            assert!(rows.next().is_none(), "only the root row is visible");
+            row.id
+        };
+        let act = |cx: &mut Cx, node, action| {
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the accessibility request completed");
+            (result, std::mem::take(cx.global::<Vec<TreeAction>>()))
+        };
+
+        let old_id = id!(old);
+        let new_id = id!(new);
+        view.set_items(&mut cx, &[TreeItem::new(old_id, "Old")]);
+        let old = draw(&mut cx);
+        view.set_items(&mut cx, &[TreeItem::new(new_id, "New")
+            .with_children(vec![TreeItem::new(id!(child), "Child")])]);
+        assert_eq!(act(&mut cx, old, A::PRESS), (ActionResult::Unsupported, vec![]),
+            "the removed id cannot select the new branch occupying its row before redraw");
+        let fresh = draw(&mut cx);
+        for action in [A::SELECT, A::TOGGLE] {
+            assert_eq!(act(&mut cx, fresh, action), (ActionResult::Unsupported, vec![]),
+                "{action:?} on the branch cannot select, tick or fold it");
+        }
+        assert_eq!(act(&mut cx, fresh, A::PRESS),
+            (ActionResult::Handled, vec![TreeAction::Selected(new_id)]),
+            "a fresh press emits only Selected for the branch body");
+        assert_eq!(view.selected(), vec![new_id], "the fresh branch is selected");
+        assert!(view.ticked().is_empty(), "pressing the branch body leaves its checkbox clear");
+        assert_eq!(draw(&mut cx), fresh, "body selection preserves the folded branch and its id");
+    }
+
     fn sample() -> TreeModel {
         TreeModel::from_outline(&[
             "src".to_string(),
@@ -1464,14 +1562,73 @@ mod tests {
         ])
     }
 
-    /// The rows as their line numbers, which is what `from_outline` uses for
-    /// ids and so the shortest way to write down an expected tree.
-    fn lines(model: &TreeModel, rows: &[TreeRow]) -> Vec<u64> {
-        rows.iter().map(|row| model.nodes()[row.node].id.0).collect()
+    fn labels<'a>(model: &'a TreeModel, rows: &[TreeRow]) -> Vec<&'a str> {
+        rows.iter().map(|row| model.nodes()[row.node].label.as_str()).collect()
     }
 
-    fn open(lines: &[u64]) -> HashSet<LiveId> {
-        lines.iter().map(|line| LiveId(*line)).collect()
+    fn node(model: &TreeModel, label: &str) -> usize {
+        model.nodes().iter().position(|item| item.label == label)
+            .unwrap_or_else(|| panic!("missing test node {label}"))
+    }
+
+    fn ids<const N: usize>(model: &TreeModel, labels: [&str; N]) -> [LiveId; N] {
+        labels.map(|label| model.nodes()[node(model, label)].id)
+    }
+
+    #[test]
+    fn an_outline_rewrite_keeps_unchanged_lines() {
+        fn part_key(tree: &TreeView, cx: &Cx, label: &str) -> u64 {
+            let mut parts = Vec::new();
+            tree.semantics_parts(cx, &mut parts);
+            parts.into_iter().find(|(_, _, part)| part.name == label)
+                .unwrap_or_else(|| panic!("missing accessible row {label}")).0
+        }
+
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let root = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.widgets.*
+                    TreeView{checkable: true multi_select: true start_open: true
+                        outline: ["Keep" "  Page" "Remove" "  Old page" "Shut" "  Child"]
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let mut target = makepad_widgets_core::ui_checks::UiCheckTarget::new(&mut cx);
+            target.draw(&mut cx, &root, dvec2(240.0, 180.0));
+            let view = root.as_tree_view();
+            let mut tree = view.borrow_mut().unwrap();
+            let [keep, remove, old_page, shut] = ids(&tree.model, ["Keep", "Remove", "Old page", "Shut"]);
+            tree.click_row(&mut cx, 0, TreeGesture::Replace);
+            tree.click_row(&mut cx, 2, TreeGesture::Toggle);
+            tree.toggle_tick(&mut cx, 0);
+            tree.toggle_tick(&mut cx, 2);
+            tree.set_open(&mut cx, shut, false);
+            assert!(tree.selected.contains(&remove), "the removed branch starts selected");
+            assert!(tree.ticked.contains(&old_page), "the removed branch starts ticked through its leaf");
+            assert!(tree.open.contains(&remove), "the removed branch starts open");
+            let old_key = part_key(&tree, &cx, "Keep");
+            assert_eq!(old_key, keep.0, "the row publishes its branch id as its part key");
+
+            tree.outline = ["New", "", "Keep", "  Page", "Shut", "  Child"].map(String::from).to_vec();
+            tree.icons = ["", "blank", "*"].map(String::from).to_vec();
+            drop(tree);
+            target.draw(&mut cx, &root, dvec2(240.0, 180.0));
+            let mut tree = view.borrow_mut().unwrap();
+            assert_eq!(tree.selected, HashSet::from([keep]), "only the surviving branch keeps its selection");
+            assert_eq!(tree.tick_of_id(keep), TreeTick::On, "the surviving branch keeps its tick through its leaf");
+            assert!(!tree.ticked.contains(&old_page), "the removed leaf's tick is discarded");
+            assert_eq!(tree.open, HashSet::from([keep]), "Keep stays open, Shut stays folded and Remove is discarded");
+            assert_eq!(tree.model.index_of(remove), None, "the removed branch's id no longer resolves");
+            assert_eq!(part_key(&tree, &cx, "Keep"), old_key, "the surviving row publishes the same part key");
+            assert_eq!(tree.model.nodes()[node(&tree.model, "Keep")].icon.as_deref(), Some("*"),
+                "a blank line still occupies its own icon slot");
+
+            tree.outline.clear();
+            tree.seed();
+            assert!(tree.model.is_empty(), "clearing the outline removes the last nodes");
+        });
     }
 
     /// Nothing open is the roots and only the roots, whatever depth the rest
@@ -1480,10 +1637,10 @@ mod tests {
     fn a_shut_tree_is_its_roots() {
         let model = sample();
         let rows = visible_rows(&model, &HashSet::new());
-        assert_eq!(lines(&model, &rows), vec![1, 6]);
+        assert_eq!(labels(&model, &rows), ["src", "docs"], "only the roots are visible");
         assert!(rows[0].has_children, "src has children whether or not it is open");
-        assert!(!rows[0].expanded);
-        assert!(!rows[1].has_children);
+        assert!(!rows[0].expanded, "src starts folded");
+        assert!(!rows[1].has_children, "docs is a leaf");
     }
 
     /// Opening a branch shows its children and stops there: a grandchild
@@ -1491,15 +1648,17 @@ mod tests {
     #[test]
     fn opening_a_branch_shows_one_level_not_the_subtree() {
         let model = sample();
-        let rows = visible_rows(&model, &open(&[1]));
-        assert_eq!(lines(&model, &rows), vec![1, 2, 5, 6]);
-        assert_eq!(rows.iter().map(|row| row.depth).collect::<Vec<_>>(), vec![0, 1, 1, 0]);
+        let rows = visible_rows(&model, &HashSet::from(ids(&model, ["src"])));
+        assert_eq!(labels(&model, &rows), ["src", "ui", "main.rs", "docs"], "only direct children appear");
+        assert_eq!(rows.iter().map(|row| row.depth).collect::<Vec<_>>(), vec![0, 1, 1, 0],
+            "both children stand one level below src");
 
-        let rows = visible_rows(&model, &open(&[1, 2]));
-        assert_eq!(lines(&model, &rows), vec![1, 2, 3, 4, 5, 6]);
+        let rows = visible_rows(&model, &HashSet::from(ids(&model, ["src", "ui"])));
+        assert_eq!(labels(&model, &rows), ["src", "ui", "row.rs", "panel.rs", "main.rs", "docs"],
+            "opening ui reveals its children in document order");
         assert_eq!(
             rows.iter().map(|row| row.depth).collect::<Vec<_>>(),
-            vec![0, 1, 2, 2, 1, 0]
+            vec![0, 1, 2, 2, 1, 0], "the grandchildren stand two levels below src"
         );
     }
 
@@ -1509,14 +1668,16 @@ mod tests {
     #[test]
     fn folding_a_branch_hides_its_whole_subtree_and_gives_it_back() {
         let model = sample();
-        let all = open(&[1, 2]);
-        let full = lines(&model, &visible_rows(&model, &all));
+        let [src, ui] = ids(&model, ["src", "ui"]);
+        let all = HashSet::from([src, ui]);
+        let full = labels(&model, &visible_rows(&model, &all));
 
         let mut shut = all.clone();
-        shut.remove(&LiveId(1));
-        assert_eq!(lines(&model, &visible_rows(&model, &shut)), vec![1, 6]);
+        shut.remove(&src);
+        assert_eq!(labels(&model, &visible_rows(&model, &shut)), ["src", "docs"], "folding src hides its whole subtree");
 
-        assert_eq!(lines(&model, &visible_rows(&model, &all)), full);
+        shut.insert(src);
+        assert_eq!(labels(&model, &visible_rows(&model, &shut)), full, "reopening src restores its open subtree");
     }
 
     /// An id in the open set that names a leaf, or nothing at all, changes
@@ -1525,7 +1686,10 @@ mod tests {
     #[test]
     fn opening_a_leaf_or_a_stranger_does_nothing() {
         let model = sample();
-        assert_eq!(lines(&model, &visible_rows(&model, &open(&[6, 99]))), vec![1, 6]);
+        let [docs] = ids(&model, ["docs"]);
+        let open = HashSet::from([docs, LiveId(99)]);
+        assert_eq!(labels(&model, &visible_rows(&model, &open)), ["src", "docs"],
+            "a leaf and an absent id reveal no extra rows");
     }
 
     /// Two leading spaces are one level, a tab is one level, and an indent
@@ -1551,14 +1715,15 @@ mod tests {
     #[test]
     fn checking_a_parent_checks_every_leaf_under_it() {
         let model = sample();
-        let src = model.index_of(LiveId(1)).unwrap();
+        let src = node(&model, "src");
         let mut ticked = HashSet::new();
         cascade_tick(&model, &mut ticked, src, true);
 
-        assert_eq!(ticked_ids(&model, &ticked), vec![LiveId(3), LiveId(4), LiveId(5)]);
-        assert_eq!(tick_of(&model, &ticked, src), TreeTick::On);
+        assert_eq!(ticked_ids(&model, &ticked), ids(&model, ["row.rs", "panel.rs", "main.rs"]),
+            "every leaf under src is ticked in document order");
+        assert_eq!(tick_of(&model, &ticked, src), TreeTick::On, "src reflects its ticked leaves");
         assert_eq!(
-            tick_of(&model, &ticked, model.index_of(LiveId(6)).unwrap()),
+            tick_of(&model, &ticked, node(&model, "docs")),
             TreeTick::Off,
             "the other root was not under it"
         );
@@ -1569,20 +1734,22 @@ mod tests {
     fn a_parent_whose_children_disagree_is_mixed() {
         let model = sample();
         let mut ticked = HashSet::new();
-        cascade_tick(&model, &mut ticked, model.index_of(LiveId(3)).unwrap(), true);
+        cascade_tick(&model, &mut ticked, node(&model, "row.rs"), true);
 
-        assert_eq!(tick_of(&model, &ticked, model.index_of(LiveId(2)).unwrap()), TreeTick::Mixed);
+        assert_eq!(tick_of(&model, &ticked, node(&model, "ui")), TreeTick::Mixed,
+            "one ticked child makes ui mixed");
         assert_eq!(
-            tick_of(&model, &ticked, model.index_of(LiveId(1)).unwrap()),
+            tick_of(&model, &ticked, node(&model, "src")),
             TreeTick::Mixed,
             "mixed travels all the way up, not one level"
         );
 
         // Complete the set and the whole spine turns on.
-        cascade_tick(&model, &mut ticked, model.index_of(LiveId(4)).unwrap(), true);
-        assert_eq!(tick_of(&model, &ticked, model.index_of(LiveId(2)).unwrap()), TreeTick::On);
+        cascade_tick(&model, &mut ticked, node(&model, "panel.rs"), true);
+        assert_eq!(tick_of(&model, &ticked, node(&model, "ui")), TreeTick::On,
+            "ticking the last child turns ui on");
         assert_eq!(
-            tick_of(&model, &ticked, model.index_of(LiveId(1)).unwrap()),
+            tick_of(&model, &ticked, node(&model, "src")),
             TreeTick::Mixed,
             "main.rs is still off, so src is still mixed"
         );
@@ -1593,11 +1760,12 @@ mod tests {
     fn unchecking_a_parent_clears_only_its_own_subtree() {
         let model = sample();
         let mut ticked = HashSet::new();
-        cascade_tick(&model, &mut ticked, model.index_of(LiveId(1)).unwrap(), true);
-        cascade_tick(&model, &mut ticked, model.index_of(LiveId(6)).unwrap(), true);
-        cascade_tick(&model, &mut ticked, model.index_of(LiveId(2)).unwrap(), false);
+        cascade_tick(&model, &mut ticked, node(&model, "src"), true);
+        cascade_tick(&model, &mut ticked, node(&model, "docs"), true);
+        cascade_tick(&model, &mut ticked, node(&model, "ui"), false);
 
-        assert_eq!(ticked_ids(&model, &ticked), vec![LiveId(5), LiveId(6)]);
+        assert_eq!(ticked_ids(&model, &ticked), ids(&model, ["main.rs", "docs"]),
+            "clearing ui preserves the ticked leaves outside it");
     }
 
     /// A branch is derived, so a set that claims a branch is ticked while
@@ -1605,8 +1773,9 @@ mod tests {
     #[test]
     fn a_branch_can_never_disagree_with_its_children() {
         let model = sample();
-        let ticked: HashSet<LiveId> = [LiveId(1), LiveId(2)].into_iter().collect();
-        assert_eq!(tick_of(&model, &ticked, model.index_of(LiveId(1)).unwrap()), TreeTick::Off);
+        let ticked = HashSet::from(ids(&model, ["src", "ui"]));
+        assert_eq!(tick_of(&model, &ticked, node(&model, "src")), TreeTick::Off,
+            "ticks stored on branches cannot override their unticked leaves");
         assert!(ticked_ids(&model, &ticked).is_empty(), "branches are not leaves");
     }
 
@@ -1615,22 +1784,22 @@ mod tests {
     #[test]
     fn a_click_replaces_a_range_extends_and_a_toggle_flips_one() {
         let model = sample();
-        let rows = visible_rows(&model, &open(&[1, 2]));
+        let rows = visible_rows(&model, &HashSet::from(ids(&model, ["src", "ui"])));
         let none = HashSet::new();
 
         assert_eq!(
             selection_for_click(&model, &rows, 2, None, &none, TreeGesture::Replace),
-            vec![LiveId(3)]
+            ids(&model, ["row.rs"]), "replace selects just the clicked row"
         );
         assert_eq!(
             selection_for_click(&model, &rows, 4, Some(1), &none, TreeGesture::Range),
-            vec![LiveId(2), LiveId(3), LiveId(4), LiveId(5)]
+            ids(&model, ["ui", "row.rs", "panel.rs", "main.rs"]), "the range includes both endpoints"
         );
 
-        let one: HashSet<LiveId> = [LiveId(3)].into_iter().collect();
+        let one = HashSet::from(ids(&model, ["row.rs"]));
         assert_eq!(
             selection_for_click(&model, &rows, 5, None, &one, TreeGesture::Toggle),
-            vec![LiveId(3), LiveId(6)]
+            ids(&model, ["row.rs", "docs"]), "toggling on a row keeps the earlier selection"
         );
         assert_eq!(
             selection_for_click(&model, &rows, 2, None, &one, TreeGesture::Toggle),
@@ -1644,11 +1813,11 @@ mod tests {
     #[test]
     fn a_selection_survives_being_folded_out_of_sight() {
         let model = sample();
-        let rows = visible_rows(&model, &open(&[1]));
-        let hidden: HashSet<LiveId> = [LiveId(3)].into_iter().collect();
+        let rows = visible_rows(&model, &HashSet::from(ids(&model, ["src"])));
+        let hidden = HashSet::from(ids(&model, ["row.rs"]));
         assert_eq!(
             selection_for_click(&model, &rows, 3, None, &hidden, TreeGesture::Toggle),
-            vec![LiveId(3), LiveId(6)]
+            ids(&model, ["row.rs", "docs"]), "selecting a visible row preserves the hidden selection"
         );
     }
 }

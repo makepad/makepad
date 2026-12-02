@@ -5,9 +5,15 @@ authors = ["Makepad <info@makepad.nl>"]
 edition = "2021"
 description = "SVG parsing, vector path/paint types, and tessellation for Makepad"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/makepad/makepad/"
 repository = "https://github.com/makepad/makepad/"
+
+[package.metadata.makepad.fuzz]
+"test:fuzz" = { targets = ["svg"], minutes = 30, arches = ["aarch64", "x86_64"] }
 
 [dependencies]
 makepad-html = { path = "../html", version = "1.0.0" }
 makepad-live-id = { path = "../live_id", version = "1.0.0" }
+
+[dev-dependencies]
+# tests/fuzz.rs: the SVG fuzz target. Path only, so publishing drops it.
+makepad-fuzz = { path = "../fuzz" }

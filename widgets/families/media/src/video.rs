@@ -6,8 +6,8 @@ use crate::{
     makepad_platform::event::video_playback::*,
     makepad_platform::video::{VideoFormatId, VideoInputId},
     makepad_platform::{
-        register_video_frame_session, unregister_video_frame_session, VideoFrameSession,
-        VideoFrameSessionId,
+        register_video_frame_session, unregister_media_playback_session,
+        unregister_video_frame_session, MediaPlaybackSessionId, VideoFrameSession, VideoFrameSessionId,
     },
     widget::*,
 };
@@ -282,7 +282,7 @@ pub struct Video {
     #[rust]
     in_memory_source: Option<Rc<Vec<u8>>>,
     #[rust]
-    session_source_id: Option<VideoFrameSessionId>,
+    session_source_id: Option<SessionSourceId>,
     #[rust]
     has_session_source: bool,
     #[rust]
@@ -343,8 +343,13 @@ pub struct Video {
     playback_state: PlaybackState,
     #[rust]
     should_prepare_playback: bool,
+    /// Send the requested pause once the player is ready.
     #[rust]
-    audio_state: AudioState,
+    pause_at_prepare: bool,
+    #[rust(1.0)]
+    volume: f64,
+    #[rust]
+    muted: bool,
     /// Whether to show the provided thumbnail when the video has not yet started playing.
     #[live(false)]
     show_idle_thumbnail: bool,
@@ -433,28 +438,28 @@ impl VideoRef {
         }
     }
 
-    /// Pauses the video playback. Ignores if the video is not currently playing.
+    /// Pauses playback. During preparation, the pause is sent immediately and again when ready.
     pub fn pause_playback(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.pause_playback(cx);
         }
     }
 
-    /// Pauses the video playback. Ignores if the video is already playing.
+    /// Resumes paused or completed playback, or cancels a pause requested during preparation.
     pub fn resume_playback(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.resume_playback(cx);
         }
     }
 
-    /// Mutes the video playback. Ignores if the video is not currently playing or already muted.
+    /// Mutes the current player and subsequent players prepared by this video.
     pub fn mute_playback(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.mute_playback(cx);
         }
     }
 
-    /// Unmutes the video playback. Ignores if the video is not currently muted or not playing.
+    /// Clears the playback mute and unmutes the current player, if present.
     pub fn unmute_playback(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.unmute_playback(cx);
@@ -480,10 +485,12 @@ impl VideoRef {
         }
     }
 
-    /// Seeks playback to the given position in milliseconds. Has no effect if the
-    /// underlying player has not yet been prepared.
+    /// Seeks a prepared player to `position_ms`, leaving completed playback paused at the seek point.
     pub fn seek_to(&self, cx: &mut Cx, position_ms: u64) {
-        if let Some(inner) = self.borrow() {
+        if let Some(mut inner) = self.borrow_mut() {
+            if inner.playback_state == PlaybackState::Completed {
+                inner.playback_state = PlaybackState::Paused;
+            }
             cx.seek_video_playback(inner.id, position_ms);
         }
     }
@@ -499,17 +506,10 @@ impl VideoRef {
     }
 
     /// Sets the playback volume, where `volume` is clamped to the `0.0..=1.0` range.
-    /// A volume of `0.0` mutes the audio; any value above `0.0` unmutes it. The audio
-    /// state is kept in sync so [`is_muted`] reflects the change.
+    /// The volume applies to the current player and each player this video prepares.
     pub fn set_volume(&self, cx: &mut Cx, volume: f64) {
         if let Some(mut inner) = self.borrow_mut() {
-            let volume = volume.clamp(0.0, 1.0);
-            cx.set_video_volume(inner.id, volume);
-            inner.audio_state = if volume <= 0.0 {
-                AudioState::Muted
-            } else {
-                AudioState::Playing
-            };
+            inner.set_volume(cx, volume);
         }
     }
 
@@ -615,6 +615,17 @@ impl VideoRef {
         }
     }
 
+    /// Sets a session registered with `register_media_playback_session` on an unprepared video.
+    /// The widget takes over the registration until playback preparation consumes it.
+    /// Replacing the source or dropping the widget unregisters it, and so does an empty ref.
+    pub fn set_source_playback_session(&self, id: MediaPlaybackSessionId) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_source_playback_session(id);
+        } else {
+            unregister_media_playback_session(id);
+        }
+    }
+
     /// Determines if this video instance should dispatch [`VideoAction::TextureUpdated`] actions on each texture update.
     /// This is disbaled by default because it can be quite nosiy when debugging actions.
     pub fn should_dispatch_texture_updates(&self, should_dispatch: bool) {
@@ -681,7 +692,7 @@ impl VideoRef {
 
     pub fn is_muted(&self) -> bool {
         if let Some(inner) = self.borrow() {
-            return inner.audio_state == AudioState::Muted;
+            return inner.muted || inner.volume <= 0.0;
         }
         false
     }
@@ -703,6 +714,12 @@ pub enum VideoCameraPreviewMode {
     Auto,
     Texture,
     Native,
+}
+
+#[derive(PartialEq)]
+enum SessionSourceId {
+    Frames(VideoFrameSessionId),
+    Playback(MediaPlaybackSessionId),
 }
 
 #[derive(Default, PartialEq, Debug)]
@@ -727,13 +744,6 @@ enum PlaybackState {
     ///
     /// Once cleanup has completed, the video will go into `Unprepared` state.
     CleaningUp,
-}
-
-#[derive(Default, PartialEq, Debug)]
-enum AudioState {
-    #[default]
-    Playing,
-    Muted,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -847,15 +857,7 @@ impl Widget for Video {
             }
             Event::VideoTextureUpdated(event) => {
                 if event.video_id == self.id {
-                    // Don't overwrite local position while dragging or right after a seek —
-                    // the platform may still report stale positions before the seek takes effect.
-                    // Also skip 0 when we have a meaningful position — handles platforms that
-                    // don't track position (Android always reports 0).
-                    // Skip 0 when we have a meaningful position (a
-                    // platform that does not track position reports 0).
-                    if event.current_position_ms > 0 {
-                        self.current_position_ms = event.current_position_ms;
-                    }
+                    self.current_position_ms = event.current_position_ms;
                     // Update YUV shader uniforms from platform event
                     self.draw_bg
                         .set_uniform(cx, id!(yuv_enabled), &[event.yuv.shader_enabled()]);
@@ -1062,8 +1064,14 @@ impl Video {
     }
 
     fn clear_session_source_registration(&mut self) {
-        if let Some(session_id) = self.session_source_id.take() {
-            let _ = unregister_video_frame_session(session_id);
+        match self.session_source_id.take() {
+            Some(SessionSourceId::Frames(id)) => {
+                unregister_video_frame_session(id);
+            }
+            Some(SessionSourceId::Playback(id)) => {
+                unregister_media_playback_session(id);
+            }
+            None => {}
         }
         self.has_session_source = false;
     }
@@ -1135,7 +1143,8 @@ impl Video {
         if self.playback_state == PlaybackState::Unprepared && self.should_prepare_playback {
             let source = if self.has_session_source {
                 match self.session_source_id.take() {
-                    Some(session_id) => VideoSource::Session(session_id),
+                    Some(SessionSourceId::Frames(id)) => VideoSource::Session(id),
+                    Some(SessionSourceId::Playback(id)) => VideoSource::PlaybackSession(id),
                     None => {
                         error!("Attempted to prepare playback: session source already consumed");
                         return;
@@ -1189,8 +1198,18 @@ impl Video {
                 self.autoplay,
                 self.is_looping,
             );
+            // Apply volume before mute because some players mute by changing volume.
+            // A camera prepare waits for permission, so these ops are dropped for it.
+            // A camera preview has no sound.
+            if self.volume != 1.0 {
+                cx.set_video_volume(self.id, self.volume);
+            }
+            if self.muted || self.mute {
+                cx.mute_video_playback(self.id);
+            }
 
             self.playback_state = PlaybackState::Preparing;
+            self.pause_at_prepare = false;
             self.last_error = None;
             self.should_prepare_playback = false;
         }
@@ -1205,15 +1224,17 @@ impl Video {
         self.video_tracks = event.video_tracks.clone();
         self.audio_tracks = event.audio_tracks.clone();
 
-
-        if self.mute && self.audio_state != AudioState::Muted {
-            cx.mute_video_playback(self.id);
-        }
-
-        if self.autoplay {
+        if std::mem::take(&mut self.pause_at_prepare) {
+            cx.pause_video_playback(self.id);
+            self.playback_state = PlaybackState::Paused;
+            self.draw_bg.set_uniform(cx, id!(show_thumbnail), &[0.0]);
+        } else if self.autoplay {
             cx.begin_video_playback(self.id);
             self.playback_state = PlaybackState::Playing;
             self.draw_bg.set_uniform(cx, id!(show_thumbnail), &[0.0]);
+            // Playing from here, so the texture-update arm (which sends it for a clip
+            // prepared first and played later) never sends it a second time.
+            cx.widget_action(self.widget_uid(), VideoAction::PlaybackBegan);
         }
     }
 
@@ -1273,6 +1294,7 @@ impl Video {
                 );
                 // Recover from a failed prepare/playback attempt so callers can retry.
                 self.playback_state = PlaybackState::Unprepared;
+                self.pause_at_prepare = false;
                 self.should_prepare_playback = false;
                 self.last_error = Some(event.error.clone());
                 self.close_native_camera_preview(cx);
@@ -1293,6 +1315,11 @@ impl Video {
             self.should_prepare_playback = true;
             self.autoplay = true;
             self.maybe_prepare_playback(cx);
+        } else if self.playback_state == PlaybackState::Preparing {
+            if std::mem::take(&mut self.pause_at_prepare) {
+                cx.resume_video_playback(self.id);
+            }
+            self.autoplay = true;
         } else if self.playback_state == PlaybackState::Prepared {
             cx.begin_video_playback(self.id);
         }
@@ -1312,37 +1339,52 @@ impl Video {
     }
 
     fn pause_playback(&mut self, cx: &mut Cx) {
-        if self.playback_state != PlaybackState::Paused {
-            cx.pause_video_playback(self.id);
-            self.playback_state = PlaybackState::Paused;
+        match self.playback_state {
+            PlaybackState::Preparing => {
+                self.pause_at_prepare = true;
+                cx.pause_video_playback(self.id);
+            }
+            PlaybackState::Unprepared | PlaybackState::CleaningUp | PlaybackState::Paused => {}
+            _ => {
+                cx.pause_video_playback(self.id);
+                self.playback_state = PlaybackState::Paused;
+            }
         }
     }
 
     fn resume_playback(&mut self, cx: &mut Cx) {
-        if self.playback_state == PlaybackState::Paused {
+        if self.playback_state == PlaybackState::Preparing {
+            if std::mem::take(&mut self.pause_at_prepare) {
+                cx.resume_video_playback(self.id);
+            }
+        } else if matches!(self.playback_state, PlaybackState::Paused | PlaybackState::Completed) {
             cx.resume_video_playback(self.id);
             self.playback_state = PlaybackState::Playing;
         }
     }
 
+    fn has_player(&self) -> bool {
+        !matches!(self.playback_state, PlaybackState::Unprepared | PlaybackState::CleaningUp)
+    }
+
+    fn set_volume(&mut self, cx: &mut Cx, volume: f64) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if self.has_player() {
+            cx.set_video_volume(self.id, self.volume);
+        }
+    }
+
     fn mute_playback(&mut self, cx: &mut Cx) {
-        if self.playback_state == PlaybackState::Playing
-            || self.playback_state == PlaybackState::Paused
-            || self.playback_state == PlaybackState::Prepared
-        {
+        self.muted = true;
+        if self.has_player() {
             cx.mute_video_playback(self.id);
-            self.audio_state = AudioState::Muted;
         }
     }
 
     fn unmute_playback(&mut self, cx: &mut Cx) {
-        if self.playback_state == PlaybackState::Playing
-            || self.playback_state == PlaybackState::Paused
-            || self.playback_state == PlaybackState::Prepared
-                && self.audio_state == AudioState::Muted
-        {
+        self.muted = false;
+        if self.has_player() {
             cx.unmute_video_playback(self.id);
-            self.audio_state = AudioState::Playing;
         }
     }
 
@@ -1354,6 +1396,7 @@ impl Video {
             self.close_native_camera_preview(cx);
 
             self.playback_state = PlaybackState::CleaningUp;
+            self.pause_at_prepare = false;
             self.autoplay = false;
             self.should_prepare_playback = false;
         }
@@ -1404,7 +1447,25 @@ impl Video {
         if self.playback_state == PlaybackState::Unprepared {
             self.clear_session_source_registration();
             self.in_memory_source = None;
-            self.session_source_id = Some(register_video_frame_session(session));
+            self.session_source_id = Some(SessionSourceId::Frames(register_video_frame_session(session)));
+            self.has_session_source = true;
+            self.source_mode = VideoSourceMode::YuvPlanes;
+        } else {
+            error!(
+                "Attempted to set source while player {} state is: {:?}",
+                self.id.0, self.playback_state
+            );
+        }
+    }
+
+    fn set_source_playback_session(&mut self, id: MediaPlaybackSessionId) {
+        if self.playback_state == PlaybackState::Unprepared {
+            if self.session_source_id == Some(SessionSourceId::Playback(id)) {
+                return;
+            }
+            self.clear_session_source_registration();
+            self.in_memory_source = None;
+            self.session_source_id = Some(SessionSourceId::Playback(id));
             self.has_session_source = true;
             self.source_mode = VideoSourceMode::YuvPlanes;
         } else {
@@ -1511,4 +1572,267 @@ pub enum VideoDataSource {
     Filesystem { path: String },
     #[live {input_id: LiveId::empty(), format_id: LiveId::empty()}]
     Camera { input_id: LiveId, format_id: LiveId },
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn register_test_playback_session() -> MediaPlaybackSessionId {
+        use makepad_platform::{register_media_playback_session, MediaPlaybackSession, PlaybackPrepared};
+        use makepad_platform::video_decode::yuv::YuvPlaneData;
+
+        // Widget tests transfer registrations. Only the platform should call the decoder.
+        struct Session;
+        impl MediaPlaybackSession for Session {
+            fn check_prepared(&mut self) -> Option<Result<PlaybackPrepared, String>> { unreachable!() }
+            fn poll_frame(&mut self) -> bool { unreachable!() }
+            fn take_yuv_frame(&mut self) -> Option<YuvPlaneData> { unreachable!() }
+            fn check_eos(&mut self) -> bool { unreachable!() }
+            fn play(&mut self) { unreachable!() }
+            fn pause(&mut self) { unreachable!() }
+            fn resume(&mut self) { unreachable!() }
+            fn is_playing(&self) -> bool { unreachable!() }
+            fn seek_to(&mut self, _: u64) { unreachable!() }
+            fn set_volume(&self, _: f64) { unreachable!() }
+            fn current_position_ms(&self) -> u128 { unreachable!() }
+            fn mute(&self) { unreachable!() }
+            fn unmute(&self) { unreachable!() }
+            fn set_playback_rate(&self, _: f64) { unreachable!() }
+            fn seekable_ranges(&self) -> Vec<(f64, f64)> { unreachable!() }
+            fn buffered_ranges(&self) -> Vec<(f64, f64)> { unreachable!() }
+            fn is_active(&self) -> bool { unreachable!() }
+            fn cleanup(&mut self) { unreachable!() }
+        }
+        register_media_playback_session(Box::new(Session))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn replacing_a_session_source_unregisters_it() {
+        use makepad_platform::{
+            take_registered_media_playback_session, take_registered_video_frame_session,
+            MseDecodedFrame, VideoSessionState,
+        };
+        struct Frames;
+        impl VideoFrameSession for Frames {
+            fn take_frames(&mut self) -> Vec<MseDecodedFrame> { unreachable!() }
+            fn dimensions(&self) -> Option<(u32, u32)> { unreachable!() }
+            fn state(&self) -> VideoSessionState { unreachable!() }
+        }
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let widget = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, { use mod.widgets.* Video{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let video = widget.as_video();
+        let id = register_test_playback_session();
+        video.set_source_playback_session(id);
+        video.set_source_session(Frames);
+        assert!(take_registered_media_playback_session(id).is_none(), "replaced playback session");
+        let Some(SessionSourceId::Frames(frames)) = video.borrow().unwrap().session_source_id else {
+            panic!("expected the replacement frame session");
+        };
+        video.set_source_in_memory(Rc::new(vec![1]));
+        assert!(take_registered_video_frame_session(frames).is_none(), "replaced frame session");
+
+        let id = register_test_playback_session();
+        video.set_source_playback_session(id);
+        drop(video);
+        drop(widget);
+        assert!(take_registered_media_playback_session(id).is_none(), "dropped video");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_at_zero_moves_the_position_to_zero() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let widget = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, { use mod.widgets.* Video{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let video = widget.as_video();
+        video.set_source_playback_session(register_test_playback_session());
+        let video_id = video.borrow().unwrap().id;
+
+        for current_position_ms in [2320, 0, 560] {
+            let picture = Event::VideoTextureUpdated(VideoTextureUpdatedEvent {
+                video_id,
+                current_position_ms,
+                yuv: Default::default(),
+                rgba_gl_2d: false,
+            });
+            widget.handle_event(&mut cx, &picture, &mut Scope::empty());
+            assert_eq!(video.current_position_ms(), current_position_ms,
+                "position after the picture at {current_position_ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_pause_while_preparing_holds_at_prepare() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let widget = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, { use mod.widgets.* Video{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let video = widget.as_video();
+        let id = video.borrow().unwrap().id;
+        video.set_source_in_memory(Rc::new(vec![1]));
+        cx.take_platform_ops();
+
+        let begin = |cx: &mut Cx| {
+            video.begin_playback(cx);
+            assert!(matches!(cx.take_platform_ops().as_slice(),
+                [CxOsOp::PrepareVideoPlayback(player, .., true, _)] if *player == id),
+                "begin must prepare the player with autoplay");
+        };
+        let prepared = |cx: &mut Cx| {
+            let actions = cx.capture_actions(|cx| {
+                widget.handle_event(cx, &prepared_event(id), &mut Scope::empty());
+            });
+            actions.filter_widget_actions_cast::<VideoAction>(video.widget_uid())
+                .filter(|action| matches!(action, VideoAction::PlaybackBegan)).count()
+        };
+        let release = |cx: &mut Cx| {
+            video.stop_and_cleanup_resources(cx);
+            widget.handle_event(cx, &Event::VideoPlaybackResourcesReleased(
+                VideoPlaybackResourcesReleasedEvent { video_id: id },
+            ), &mut Scope::empty());
+            cx.take_platform_ops();
+        };
+
+        begin(&mut cx);
+        video.pause_playback(&mut cx);
+        assert_eq!(cx.take_platform_ops(), [CxOsOp::PauseVideoPlayback(id)],
+            "pause must reach the preparing player immediately");
+        assert!(video.is_preparing());
+        assert_eq!(prepared(&mut cx), 0, "a paused start must emit no PlaybackBegan");
+        assert_eq!(cx.take_platform_ops(), [CxOsOp::PauseVideoPlayback(id)]);
+        assert!(video.is_paused());
+        video.resume_playback(&mut cx);
+        assert_eq!(cx.take_platform_ops(), [CxOsOp::ResumeVideoPlayback(id)]);
+        assert!(video.is_playing());
+
+        for drain_after_pause in [true, false] {
+            release(&mut cx);
+            begin(&mut cx);
+            video.pause_playback(&mut cx);
+            if drain_after_pause {
+                assert_eq!(cx.take_platform_ops(), [CxOsOp::PauseVideoPlayback(id)]);
+            }
+            video.begin_playback(&mut cx);
+            assert_eq!(cx.take_platform_ops(), [CxOsOp::ResumeVideoPlayback(id)],
+                "only resume should reach the player after begin (drain_after_pause={drain_after_pause})");
+            assert_eq!(prepared(&mut cx), 1, "play after pause must emit PlaybackBegan once");
+            assert_eq!(cx.take_platform_ops(), [CxOsOp::BeginVideoPlayback(id)]);
+            assert!(video.is_playing());
+        }
+
+        release(&mut cx);
+        begin(&mut cx);
+        assert_eq!(prepared(&mut cx), 1, "an ordinary start must emit PlaybackBegan once");
+        assert_eq!(cx.take_platform_ops(), [CxOsOp::BeginVideoPlayback(id)]);
+        assert!(video.is_playing());
+
+        let completed = Event::VideoPlaybackCompleted(VideoPlaybackCompletedEvent { video_id: id });
+        widget.handle_event(&mut cx, &completed, &mut Scope::empty());
+        assert!(video.has_completed());
+        video.resume_playback(&mut cx);
+        assert_eq!(cx.take_platform_ops(), [CxOsOp::ResumeVideoPlayback(id)],
+            "a play after the end must resume the player");
+        assert!(video.is_playing());
+
+        widget.handle_event(&mut cx, &completed, &mut Scope::empty());
+        video.seek_to(&mut cx, 2000);
+        assert_eq!(cx.take_platform_ops(), [CxOsOp::SeekVideoPlayback(id, 2000)]);
+        assert!(video.is_paused() && !video.has_completed(),
+            "a seek after the end must leave the widget paused at the seek point");
+        video.resume_playback(&mut cx);
+        assert_eq!(cx.take_platform_ops(), [CxOsOp::ResumeVideoPlayback(id)]);
+        assert!(video.is_playing());
+    }
+
+    pub(crate) fn prepared_event(video_id: LiveId) -> Event {
+        Event::VideoPlaybackPrepared(VideoPlaybackPreparedEvent {
+            video_id,
+            video_width: 16,
+            video_height: 9,
+            duration: 1000,
+            is_seekable: true,
+            video_tracks: Vec::new(),
+            audio_tracks: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn volume_and_mute_follow_each_player_prepare() {
+        #[derive(Debug, PartialEq)]
+        enum Op {
+            Prepare,
+            SetVideoVolume(f64),
+            Mute,
+            Unmute,
+        }
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let widget = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = crate::script_eval!(vm, { use mod.widgets.* Video{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let video = widget.as_video();
+        video.set_source_in_memory(Rc::new(vec![1]));
+        cx.take_platform_ops();
+        video.begin_playback(&mut cx);
+        let ops = cx.take_platform_ops();
+        let video_id = ops.iter().find_map(|op| match op {
+            CxOsOp::PrepareVideoPlayback(id, ..) => Some(*id),
+            _ => None,
+        }).expect("begin_playback must queue a prepare for the in-memory source");
+        let player_ops = |ops: Vec<CxOsOp>| -> Vec<Op> {
+            ops.into_iter().filter_map(|op| match op {
+                CxOsOp::PrepareVideoPlayback(id, ..) if id == video_id => Some(Op::Prepare),
+                CxOsOp::SetVideoVolume(id, volume) if id == video_id => Some(Op::SetVideoVolume(volume)),
+                CxOsOp::MuteVideoPlayback(id) if id == video_id => Some(Op::Mute),
+                CxOsOp::UnmuteVideoPlayback(id) if id == video_id => Some(Op::Unmute),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(player_ops(ops), [Op::Prepare], "the default state must add no op");
+
+        let release = |cx: &mut Cx| {
+            video.stop_and_cleanup_resources(cx);
+            widget.handle_event(
+                cx,
+                &Event::VideoPlaybackResourcesReleased(VideoPlaybackResourcesReleasedEvent { video_id }),
+                &mut Scope::empty(),
+            );
+            cx.take_platform_ops();
+        };
+        release(&mut cx);
+        video.set_volume(&mut cx, 0.25);
+        assert_eq!(player_ops(cx.take_platform_ops()), [],
+            "a volume set with no player must wait for the prepare");
+
+        video.begin_playback(&mut cx);
+        assert_eq!(player_ops(cx.take_platform_ops()), [Op::Prepare, Op::SetVideoVolume(0.25)],
+            "a volume set before the player existed must follow its prepare");
+        assert!(!video.is_muted(), "a positive volume alone must leave the video unmuted");
+
+        video.mute_playback(&mut cx);
+        assert_eq!(player_ops(cx.take_platform_ops()), [Op::Mute],
+            "a mute with a player must be sent at once");
+        assert!(video.is_muted(), "the video must remember the explicit mute");
+
+        release(&mut cx);
+        video.set_source_in_memory(Rc::new(vec![2]));
+        video.begin_playback(&mut cx);
+        assert_eq!(player_ops(cx.take_platform_ops()), [Op::Prepare, Op::SetVideoVolume(0.25), Op::Mute],
+            "a new clip's player must start with the video's volume, then its mute");
+    }
 }

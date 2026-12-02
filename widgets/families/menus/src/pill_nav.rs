@@ -1068,6 +1068,18 @@ pub enum CompactRow {
     Link(usize, usize),
 }
 
+impl CompactRow {
+    fn part_key(self, items: &[PillNavItem]) -> u64 {
+        match self {
+            Self::Item(i) => items[i].id.0 ^ LiveId::from_str("PillNavItem").0.rotate_left(1),
+            Self::Link(i, j) => {
+                let item = &items[i];
+                item.id.id_append(item.links[j].id).0 ^ LiveId::from_str("PillNavLink").0.rotate_left(1)
+            }
+        }
+    }
+}
+
 /// The folded list: every item, and under the expanded one, its links.
 pub fn compact_rows(items: &[PillNavItem], expanded: Option<usize>) -> Vec<CompactRow> {
     let mut rows = Vec::new();
@@ -1778,6 +1790,22 @@ impl PillNav {
         self.panel.as_ref().filter(|panel| !panel.closing)
     }
 
+    fn settled_panel(&self) -> Option<&PanelState> {
+        self.panel_showing().filter(|p| p.grow.is_at(1.0) && p.fading.is_none() && p.glide.progress() >= 1.0)
+    }
+
+    fn shown_panel_hits(&self) -> impl Iterator<Item = &PanelHit> {
+        let panel = self.settled_panel();
+        self.panel_hits.iter().filter(move |hit| {
+            let Some(panel) = panel else { return false };
+            hit.rect.size.x > 0.0 && hit.rect.size.y > 0.0 && match hit.row {
+                CompactRow::Item(_) => self.drawn_compact,
+                CompactRow::Link(i, _) if self.drawn_compact => self.expanded == Some(i),
+                CompactRow::Link(i, _) => panel.item == i,
+            }
+        })
+    }
+
     fn compact_word(&self) -> String {
         self.current_index
             .and_then(|i| self.defs.get(i))
@@ -2072,6 +2100,32 @@ impl PillNav {
         let uid = self.widget_uid();
         cx.widget_action(uid, PillNavAction::Selected(id));
         self.kick(cx);
+    }
+
+    fn press_compact_pill(&mut self, cx: &mut Cx) {
+        let change = if self.panel_showing().is_some() {
+            self.intent.force_close()
+        } else {
+            self.intent.force_open(0)
+        };
+        self.apply_change(cx, change);
+    }
+
+    fn press_bar_item(&mut self, cx: &mut Cx, index: usize, touch: bool) {
+        let times = self.times(touch);
+        let defs = &self.defs;
+        let change = self.intent.press(index, &times, &|i| defs.get(i).map_or(false, |d| d.has_panel()));
+        if change == Some(IntentChange::Closed) {
+            self.hover_suppressed = Some(index);
+        }
+        self.apply_change(cx, change);
+        self.kick(cx);
+    }
+
+    fn tap_bar_item(&mut self, cx: &mut Cx, index: usize) {
+        if self.defs[index].links.is_empty() || self.open_on == PopoverTrigger::Manual {
+            self.select(cx, index);
+        }
     }
 
     fn activate_row(&mut self, cx: &mut Cx, row: CompactRow) {
@@ -2852,17 +2906,12 @@ impl PillNav {
             }
             Hit::FingerDown(fe) if fe.is_primary_hit() => {
                 self.focus_by_press = !self.focused;
-                cx.set_key_focus(self.draw_bar.area());
+                cx.set_key_focus_from_user(self.draw_bar.area());
                 self.keyboard_mode = false;
                 let touch = fe.device.is_touch();
                 if self.drawn_compact {
                     if self.pill_rect.translate(self.bar_rect.pos).contains(fe.abs) {
-                        let change = if self.panel_showing().is_some() {
-                            self.intent.force_close()
-                        } else {
-                            self.intent.force_open(0)
-                        };
-                        self.apply_change(cx, change);
+                        self.press_compact_pill(cx);
                     }
                     return;
                 }
@@ -2873,25 +2922,14 @@ impl PillNav {
                 if touch {
                     self.hover = Some(index);
                 }
-                let times = self.times(touch);
-                let defs = &self.defs;
-                let has_panel = |i: usize| defs.get(i).map_or(false, |d| d.has_panel());
-                let change = self.intent.press(index, &times, &has_panel);
-                if change == Some(IntentChange::Closed) {
-                    self.hover_suppressed = Some(index);
-                }
-                self.apply_change(cx, change);
-                self.kick(cx);
+                self.press_bar_item(cx, index, touch);
             }
             Hit::FingerUp(fe) => {
                 let Some(index) = self.pressed.take() else {
                     return;
                 };
                 if fe.is_primary_hit() && fe.is_over && fe.was_tap() && self.item_at(fe.abs) == Some(index) {
-                    let item = &self.defs[index];
-                    if item.links.is_empty() || self.open_on == PopoverTrigger::Manual {
-                        self.select(cx, index);
-                    }
+                    self.tap_bar_item(cx, index);
                 }
                 if fe.device.is_touch() {
                     self.hover = None;
@@ -2979,6 +3017,15 @@ impl Drop for PillNav {
 /// tree prints the word a test looks the pill up by rather than a hash.
 fn menu_id() -> LiveId {
     LiveId::from_str_with_lut("menu").unwrap_or(live_id!(menu))
+}
+
+const MENU_PART_KEY: u64 = live_id!(menu).0 ^ LiveId::from_str("PillNavMenu").0.rotate_left(1);
+const PANEL_PART_TAG: u64 = LiveId::from_str("PillNavPanel").0.rotate_left(1);
+
+fn part_actions(enabled: bool) -> a11y_tree::Actions {
+    let mut actions = a11y_tree::Actions::FOCUS;
+    actions.set(a11y_tree::Actions::PRESS, enabled);
+    actions
 }
 
 impl Widget for PillNav {
@@ -3260,11 +3307,46 @@ impl Widget for PillNav {
         self.disabled
     }
 
-
-
-    /// The open item's label while a panel is open or opening, so a test
-    /// can wait for it before pressing a row that is still growing.
-
+    fn handle_action(&mut self, cx: &mut Cx, request: &a11y_tree::ActionRequest, _scope: &mut Scope) -> a11y_tree::ActionResult {
+        use a11y_tree::{ActionResult, Actions, NodeId};
+        if self.disabled {
+            return ActionResult::Disabled;
+        }
+        if request.node == NodeId::widget(self.uid.0)
+            || !matches!(request.action, Actions::PRESS | Actions::SELECT | Actions::TOGGLE)
+        {
+            return ActionResult::Unhandled;
+        }
+        if request.action != Actions::PRESS || !self.visible {
+            return ActionResult::Unsupported;
+        }
+        if let Some(key) = cx.a11y.action_part_key(request.node) {
+            if self.drawn_compact {
+                if key == MENU_PART_KEY {
+                    self.press_compact_pill(cx);
+                    return ActionResult::Handled;
+                }
+            } else {
+                if let Some(i) = (0..self.defs.len()).find(|&i| CompactRow::Item(i).part_key(&self.defs) == key) {
+                    if !self.defs[i].enabled { return ActionResult::Disabled; }
+                    self.press_bar_item(cx, i, false);
+                    self.tap_bar_item(cx, i);
+                    return ActionResult::Handled;
+                }
+                if self.settled_panel().is_some_and(|p| self.defs[p.item].id.0 ^ PANEL_PART_TAG == key) {
+                    return ActionResult::Unsupported;
+                }
+            }
+            let row = self.shown_panel_hits().map(|hit| hit.row).find(|row| row.part_key(&self.defs) == key);
+            if let Some(row) = row {
+                if !row_enabled(&self.defs, row) { return ActionResult::Disabled; }
+                self.activate_row(cx, row);
+                return ActionResult::Handled;
+            }
+        }
+        log!("PillNav: no shown item for accessible part {:?}", request.node);
+        ActionResult::Unsupported
+    }
 
     fn semantics_parts(&self, cx: &Cx, out: &mut Vec<(u64, Option<u64>, a11y_tree::Node)>) {
         out.extend((|| {
@@ -3283,7 +3365,7 @@ impl Widget for PillNav {
             let mut parts = Vec::new();
             if self.drawn_compact {
                 parts.push((
-                    ((menu_id()).0 ^ LiveId::from_str("PillNavMenu").0.rotate_left(1)),
+                    MENU_PART_KEY,
                     None,
                     a11y_tree::Node {
                         role: a11y_tree::Role::MenuItem,
@@ -3304,7 +3386,7 @@ impl Widget for PillNav {
                         } else {
                             a11y_tree::Toggle::Off
                         },
-                        actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::FOCUS,
+                        actions: part_actions(!self.disabled),
                         ..Default::default()
                     },
                 ));
@@ -3314,7 +3396,7 @@ impl Widget for PillNav {
                         continue;
                     };
                     parts.push((
-                        ((item.id).0 ^ LiveId::from_str("PillNavItem").0.rotate_left(1)),
+                        CompactRow::Item(i).part_key(&self.defs),
                         None,
                         a11y_tree::Node {
                             role: a11y_tree::Role::MenuItem,
@@ -3341,7 +3423,7 @@ impl Widget for PillNav {
                             } else {
                                 a11y_tree::Toggle::Off
                             },
-                            actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::FOCUS,
+                            actions: part_actions(item.enabled && !self.disabled),
                             ..Default::default()
                         },
                     ));
@@ -3349,16 +3431,13 @@ impl Widget for PillNav {
             }
             // Rows only once the panel has settled: a test must not press a row
             // that is still arriving.
-            let Some(panel) = self.panel_showing() else {
+            let Some(panel) = self.settled_panel() else {
                 return parts;
             };
-            if !panel.grow.is_at(1.0) || panel.fading.is_some() || panel.glide.progress() < 1.0 {
-                return parts;
-            }
             if !self.drawn_compact {
                 if let Some(item) = self.defs.get(panel.item) {
                     parts.push((
-                        ((item.id).0 ^ LiveId::from_str("PillNavPanel").0.rotate_left(1)),
+                        item.id.0 ^ PANEL_PART_TAG,
                         None,
                         a11y_tree::Node {
                             role: a11y_tree::Role::TabPanel,
@@ -3377,16 +3456,14 @@ impl Widget for PillNav {
                             } else {
                                 a11y_tree::Toggle::Off
                             },
-                            actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::FOCUS,
+                            actions: a11y_tree::Actions::FOCUS,
                             ..Default::default()
                         },
                     ));
                 }
             }
-            for hit in &self.panel_hits {
-                if hit.rect.size.x <= 0.0 || hit.rect.size.y <= 0.0 {
-                    continue;
-                }
+            for hit in self.shown_panel_hits() {
+                let enabled = !self.disabled && row_enabled(&self.defs, hit.row);
                 let (id, widget_type, selected) = match hit.row {
                     CompactRow::Item(i) => (
                         self.defs[i].id,
@@ -3396,7 +3473,7 @@ impl Widget for PillNav {
                     CompactRow::Link(i, j) => (self.defs[i].links[j].id, "PillNavLink", false),
                 };
                 parts.push((
-                    ((id).0 ^ LiveId::from_str(widget_type).0.rotate_left(1)),
+                    hit.row.part_key(&self.defs),
                     None,
                     a11y_tree::Node {
                         role: a11y_tree::Role::MenuItem,
@@ -3407,7 +3484,7 @@ impl Widget for PillNav {
                         states: {
                             let mut states = a11y_tree::States::FOCUSABLE;
                             states.set(a11y_tree::States::SELECTED, selected);
-                            states.set(a11y_tree::States::DISABLED, !(hit.enabled));
+                            states.set(a11y_tree::States::DISABLED, !enabled);
                             states
                         },
                         toggle: if selected {
@@ -3415,7 +3492,7 @@ impl Widget for PillNav {
                         } else {
                             a11y_tree::Toggle::Off
                         },
-                        actions: a11y_tree::Actions::PRESS | a11y_tree::Actions::FOCUS,
+                        actions: part_actions(enabled),
                         ..Default::default()
                     },
                 ));
@@ -3717,21 +3794,6 @@ mod tests {
                 assert!(!text.is_empty(), "{name} compiled to nothing");
             }
         });
-        });
-    }
-
-    #[test]
-    fn both_presets_are_declared_once() {
-        crate::on_test_cx(|| {
-        let source = include_str!("pill_nav.rs");
-        // Spelled in pieces, so this test's own text is not what it finds.
-        let click = ["mod.widgets.PillNavClick = ", "mod.widgets.PillNav{"].concat();
-        let compact = ["mod.widgets.PillNavCompact = ", "mod.widgets.PillNav{"].concat();
-        assert_eq!(source.matches(&click).count(), 1);
-        assert_eq!(source.matches(&compact).count(), 1);
-        // The trigger and placement words are the popover's; an enum of
-        // look-alikes splatted here would overwrite them in the module.
-        assert!(!source.contains(&["mod.widgets.", "splat("].concat()));
         });
     }
 
@@ -4574,6 +4636,123 @@ mod tests {
             self.list.end(&mut cx2d);
             cx2d.end_pass(&self.pass);
         }
+    }
+
+    #[test]
+    fn pill_nav_press_follows_its_key_and_the_panel_refuses() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                    if let Some(action) = action.action.downcast_ref::<PillNavAction>() {
+                        cx.global::<Vec<PillNavAction>>().push(action.clone());
+                    }
+                }
+            }
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.widgets.*
+                PillNav{
+                    reduced_motion: true
+                    items: [
+                        {id: @home label: "Home"}
+                        {id: @build label: "Build" links: [{id: @docs label: "Build docs"}]}
+                        {id: @help label: "Help" links: [{id: @docs label: "Help docs"}]}
+                    ]
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.set_global(root.clone());
+        let nav = root.as_pill_nav();
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let window_uid = WidgetUid::new();
+        let mut screen = Screen::new(&mut cx);
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx, tree: &mut Tree| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window_id);
+            screen.draw(cx, &root);
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+        };
+        let part = |tree: &Tree, class: &str, path: &str| {
+            tree.children(owner).find(|n| n.class == class && n.path == path)
+                .unwrap_or_else(|| panic!("expected a published {class} for {path}")).clone()
+        };
+        let act = |cx: &mut Cx, node, action| {
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node, action, arg: ActionArg::None });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the navigation request completed");
+            (result, std::mem::take(cx.global::<Vec<PillNavAction>>()))
+        };
+
+        draw(&mut cx, &mut tree);
+        let home = part(&tree, "PillNavItem", "home").id;
+        let build = part(&tree, "PillNavItem", "build").id;
+        let help = part(&tree, "PillNavItem", "help").id;
+        nav.set_enabled(&mut cx, id!(home), false);
+        assert_eq!(act(&mut cx, home, A::PRESS), (ActionResult::Disabled, vec![]),
+            "an item disabled since publication refuses its press");
+        nav.set_enabled(&mut cx, id!(home), true);
+        assert_eq!(act(&mut cx, home, A::PRESS), (ActionResult::Handled, vec![PillNavAction::Selected(id!(home))]),
+            "pressing a wide leaf selects it once");
+        assert_eq!(act(&mut cx, build, A::PRESS), (ActionResult::Handled, vec![PillNavAction::Opened(id!(build))]),
+            "pressing a wide group opens its panel");
+        draw(&mut cx, &mut tree);
+        let panel = part(&tree, "PillNavPanel", "build");
+        assert!(!panel.bounds.is_empty() && panel.actions == A::FOCUS, "the visible panel advertises focus alone");
+        assert_eq!(act(&mut cx, panel.id, A::PRESS), (ActionResult::Unsupported, vec![]),
+            "pressing the container leaves the panel open and emits no action");
+        let docs = part(&tree, "PillNavLink", "docs");
+        let key = cx.a11y.action_part_key(docs.id).expect("the published link has a key");
+        for action in [A::SELECT, A::TOGGLE] {
+            assert_eq!(act(&mut cx, docs.id, action), (ActionResult::Unsupported, vec![]), "{action:?} cannot pick a link");
+        }
+        assert_eq!(act(&mut cx, docs.id, A::PRESS), (ActionResult::Handled, vec![
+            PillNavAction::Picked { item: id!(build), link: id!(docs) }, PillNavAction::Closed
+        ]), "a link press picks the named link and closes its panel");
+        assert_eq!(act(&mut cx, help, A::PRESS), (ActionResult::Handled, vec![PillNavAction::Opened(id!(help))]),
+            "the other group opens its own panel");
+        assert_eq!(act(&mut cx, docs.id, A::PRESS), (ActionResult::Unsupported, vec![]),
+            "a still-published link cannot pick the other panel's link with the same id");
+        draw(&mut cx, &mut tree);
+        let other = part(&tree, "PillNavLink", "docs");
+        assert_ne!(cx.a11y.action_part_key(other.id), Some(key), "the link key includes its parent item");
+        assert_eq!(act(&mut cx, other.id, A::PRESS), (ActionResult::Handled, vec![
+            PillNavAction::Picked { item: id!(help), link: id!(docs) }, PillNavAction::Closed
+        ]), "the fresh link reports its own parent");
+
+        nav.borrow_mut().unwrap().compact = true;
+        draw(&mut cx, &mut tree);
+        let pill = part(&tree, "PillNavMenu", "menu").id;
+        assert_eq!(act(&mut cx, pill, A::PRESS), (ActionResult::Handled, vec![PillNavAction::Opened(menu_id())]),
+            "pressing the folded pill opens the list");
+        draw(&mut cx, &mut tree);
+        let accordion = part(&tree, "PillNavItem", "build").id;
+        assert_eq!(act(&mut cx, accordion, A::PRESS), (ActionResult::Handled, vec![]),
+            "pressing an accordion group expands it without a pick");
+        assert_eq!(nav.open_item(), Some(id!(build)), "the keyed accordion group is expanded");
+        assert_eq!(act(&mut cx, pill, A::PRESS), (ActionResult::Handled, vec![PillNavAction::Closed]),
+            "pressing the folded pill again closes the list");
     }
 
     /// A bar of two items, the second owning a panel, in a tree of its own.

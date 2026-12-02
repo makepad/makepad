@@ -486,7 +486,11 @@ pub struct DropDown2 {
     visible: bool,
     #[live]
     labels: Vec<String>,
+    #[rust]
+    drawn_labels: Vec<String>,
+    #[imperative]
     #[live]
+    #[apply_state]
     selected_item: usize,
     #[live(22.0)]
     item_height: f64,
@@ -934,6 +938,10 @@ impl DropDown2 {
     }
 
     fn draw_popup(&mut self, cx: &mut Cx2d, trigger: Rect) {
+        if self.drawn_labels != self.labels {
+            cx.a11y.retire_parts(self.uid.0);
+            self.drawn_labels.clone_from(&self.labels);
+        }
         let pass = cx.current_pass_size();
         let first_draw = self.geom.is_none();
         let mut content_w = 0.0_f64;
@@ -1177,11 +1185,41 @@ impl Widget for DropDown2 {
         _scope: &mut Scope,
     ) -> a11y_tree::ActionResult {
         use a11y_tree::{ActionArg, ActionResult, Actions as A};
+        if action.node != a11y_tree::NodeId::widget(self.uid.0)
+            && matches!(action.action, A::PRESS | A::SELECT | A::TOGGLE)
+        {
+            let key = cx.a11y.action_part_key(action.node);
+            if key == Some(0) {
+                return ActionResult::Unsupported;
+            }
+            let index = key.and_then(|key| usize::try_from(key.checked_sub(1)?).ok())
+                .filter(|&i| i < self.labels.len() && self.drawn_labels == self.labels);
+            let Some(index) = index else {
+                log!("DropDown2: no current row for accessible part {:?}", action.node);
+                return ActionResult::Unsupported;
+            };
+            if action.action == A::PRESS && self.disabled(cx) {
+                return ActionResult::Disabled;
+            }
+            if !self.is_open() {
+                log!("DropDown2: accessible row {index} belongs to a closed list");
+                return ActionResult::Unsupported;
+            }
+            if action.action != A::PRESS {
+                return ActionResult::Unsupported;
+            }
+            self.emit_select(cx, index);
+            self.set_closed(cx);
+            return ActionResult::Handled;
+        }
         if self.disabled(cx) {
             return ActionResult::Disabled;
         }
         if action.action == A::EXPAND {
             self.set_active(cx);
+            if self.is_active {
+                cx.set_key_focus_from_user(self.draw_bg.area());
+            }
         } else if action.action == A::COLLAPSE {
             self.set_closed(cx);
         } else if action.action == A::SELECT {
@@ -1457,6 +1495,7 @@ impl Widget for DropDown2 {
                 self.animator_play(cx, ids!(hover.down));
                 self.set_active(cx);
                 if self.is_active {
+                    cx.set_key_focus_from_user(self.draw_bg.area());
                     let pointer = match fe.device {
                         DigitDevice::Touch { uid } => PopupPointer::Touch(uid),
                         _ => PopupPointer::Mouse,
@@ -1568,6 +1607,96 @@ impl DropDown2Ref {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_down2_stale_row_press_is_refused() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions as A, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::Actions(actions) = event {
+                for action in actions.iter().filter_map(|a| a.as_widget_action()) {
+                    if let Some(DropDown2Action::Select(index)) = action.action.downcast_ref() {
+                        cx.global::<Vec<usize>>().push(*index);
+                    }
+                }
+            }
+            if let Some(root) = cx.get_global_ref::<WidgetRef>().cloned() {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.widgets.*
+                DropDown2{labels: ["First" "Old"]}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.set_global(root.clone());
+        let pick = root.as_drop_down2();
+        let owner = NodeId::widget(root.widget_uid().0);
+        let window = WindowHandle::new(&mut cx);
+        let window_id = window.window_id();
+        let window_uid = WidgetUid::new();
+        let mut target = makepad_widgets_core::ui_checks::UiCheckTarget::new(&mut cx);
+        let mut tree = Tree::new();
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let mut draw = |cx: &mut Cx| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window_id);
+            target.draw(cx, &root, dvec2(240.0, 160.0));
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+            tree.children(owner).find(|node| node.role == Role::ListBox)
+                .map(|list| (list.id, tree.children(list.id).map(|row| row.id).collect::<Vec<_>>()))
+        };
+        let act = |cx: &mut Cx, node, action| {
+            let arg = if action == A::SELECT { ActionArg::Text("New".into()) } else { ActionArg::None };
+            cx.dispatch_a11y_action(window_id, ActionRequest { req: 1, node, action, arg });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, .. } => Some(ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the accessibility request completed");
+            (result, std::mem::take(cx.global::<Vec<usize>>()))
+        };
+
+        draw(&mut cx);
+        pick.borrow_mut().unwrap().set_active(&mut cx);
+        let (old_list, old) = draw(&mut cx).expect("the open dropdown publishes its list");
+        assert_eq!(old.len(), 2, "both original rows are visible");
+        pick.set_labels(&mut cx, vec!["First".into(), "New".into()]);
+        assert_eq!(act(&mut cx, old[1], A::PRESS), (ActionResult::Unsupported, vec![]),
+            "a press before redraw cannot select the replacement at the same index");
+
+        let (list, fresh) = draw(&mut cx).expect("the replacement list is published");
+        assert_eq!(fresh.len(), 2, "both replacement rows are visible");
+        for id in [old_list, old[0], old[1]] {
+            assert_eq!(act(&mut cx, id, A::PRESS), (ActionResult::NoSuchNode, vec![]),
+                "an old list or row id is absent after redraw");
+        }
+        pick.set_labels(&mut cx, vec!["First".into(), "New".into()]);
+        assert_eq!(draw(&mut cx), Some((list, fresh.clone())), "identical labels keep every part id");
+        for (id, action) in [(fresh[1], A::SELECT), (fresh[1], A::TOGGLE), (list, A::PRESS)] {
+            assert_eq!(act(&mut cx, id, action), (ActionResult::Unsupported, vec![]),
+                "{action:?} on {id:?} cannot click the row underneath");
+        }
+        assert_eq!(act(&mut cx, fresh[1], A::PRESS), (ActionResult::Handled, vec![1]),
+            "a fresh press emits Select for the replacement row");
+        assert_eq!(pick.selected_label(), "New", "the replacement is selected");
+        assert!(!pick.is_open(), "selecting a row closes the dropdown");
+        assert_eq!(act(&mut cx, fresh[0], A::PRESS), (ActionResult::Unsupported, vec![]),
+            "a still-published row cannot be selected after close");
+        pick.borrow_mut().unwrap().set_disabled(&mut cx, true);
+        assert_eq!(act(&mut cx, fresh[0], A::PRESS), (ActionResult::Disabled, vec![]),
+            "a disabled dropdown refuses presses on its still-published rows");
+    }
 
     fn trigger(x: f64, y: f64, w: f64, h: f64) -> Rect {
         Rect {

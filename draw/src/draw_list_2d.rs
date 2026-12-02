@@ -126,6 +126,7 @@ impl DrawListExt for DrawList {
         // check redraw status: a list that recorded something keeps it unless
         // it will redraw; an empty one only when its owner opted in.
         let list = &cx.cx.draw_lists[self.id()];
+        let will_redraw = will_redraw || list.record_when_reached();
         if (list.draw_items.len() != 0 || (list.retain_empty && list.recorded)) && !will_redraw {
             return Redrawing::no();
         }
@@ -317,6 +318,17 @@ pub fn popup_z_lift(nesting: usize) -> f32 {
 pub const LAST_Z_BASE: f32 = 92.0;
 
 impl DrawList2d {
+    /// Clip this list and its descendants in hardware, in the list's logical coordinates.
+    pub fn set_hard_clip(&self, cx: &mut Cx, rect: Option<Rect>) {
+        let list = &mut cx.draw_lists[self.draw_list.id()];
+        if list.hard_clip != rect {
+            list.hard_clip = rect;
+            if let Some(pass) = list.draw_pass_id {
+                cx.repaint_pass(pass);
+            }
+        }
+    }
+
     pub fn new(cx: &mut Cx) -> Self {
         let draw_list = DrawList::new(cx);
         Self {
@@ -479,11 +491,11 @@ impl DrawList2d {
 }
 
 impl<'a> CxDraw<'a> {
-    pub fn new_draw_call(&mut self, draw_vars: &DrawVars) -> Option<&mut CxDrawItem> {
+    pub fn new_draw_call(&mut self, draw_vars: &mut DrawVars) -> Option<&mut CxDrawItem> {
         self.get_draw_call(false, draw_vars)
     }
 
-    pub fn append_to_draw_call(&mut self, draw_vars: &DrawVars) -> Option<&mut CxDrawItem> {
+    pub fn append_to_draw_call(&mut self, draw_vars: &mut DrawVars) -> Option<&mut CxDrawItem> {
         self.get_draw_call(true, draw_vars)
     }
 
@@ -491,7 +503,15 @@ impl<'a> CxDraw<'a> {
         self.draw_list_stack.last().cloned()
     }
 
-    pub fn get_draw_call(&mut self, append: bool, draw_vars: &DrawVars) -> Option<&mut CxDrawItem> {
+    /// The draw call `draw_vars` adds to: the current one when `append` and it takes these
+    /// vars, else a new one. A draw object kept outside the reloaded tree takes its type's new
+    /// shader here first (`DrawVars::refresh_after_reload`).
+    pub fn get_draw_call(&mut self, append: bool, draw_vars: &mut DrawVars) -> Option<&mut CxDrawItem> {
+        draw_vars.refresh_after_reload(self.cx);
+        self.draw_call_for(append, draw_vars)
+    }
+
+    fn draw_call_for(&mut self, append: bool, draw_vars: &DrawVars) -> Option<&mut CxDrawItem> {
         draw_vars.draw_shader_id?;
         let draw_shader = draw_vars.draw_shader_id.unwrap();
 
@@ -538,7 +558,7 @@ impl<'a> CxDraw<'a> {
         Some(&mut self.cx.draw_lists[current_draw_list_id].draw_items[item_id])
     }
 
-    pub fn begin_many_instances(&mut self, draw_vars: &DrawVars) -> Option<ManyInstances> {
+    pub fn begin_many_instances(&mut self, draw_vars: &mut DrawVars) -> Option<ManyInstances> {
         let draw_list_id = self.get_current_draw_list_id().unwrap();
         let draw_item = self.append_to_draw_call(draw_vars);
         draw_item.as_ref()?;
@@ -564,7 +584,7 @@ impl<'a> CxDraw<'a> {
     /// Re-recording the same resource changes uniforms but does not upload it.
     pub fn add_retained_instances(
         &mut self,
-        draw_vars: &DrawVars,
+        draw_vars: &mut DrawVars,
         resource: &makepad_platform::retained_instances::RetainedInstances,
     ) -> Area {
         self.add_retained_instances_count(draw_vars, resource, resource.count())
@@ -574,7 +594,7 @@ impl<'a> CxDraw<'a> {
     /// Reactivation never copies or reallocates the publication's GPU prefix.
     pub fn add_retained_instances_count(
         &mut self,
-        draw_vars: &DrawVars,
+        draw_vars: &mut DrawVars,
         resource: &makepad_platform::retained_instances::RetainedInstances,
         count: usize,
     ) -> Area {
@@ -615,10 +635,12 @@ impl<'a> CxDraw<'a> {
         ia.into()
     }
 
-    pub fn add_instance(&mut self, draw_vars: &DrawVars) -> Area {
+    pub fn add_instance(&mut self, draw_vars: &mut DrawVars) -> Area {
+        draw_vars.refresh_after_reload(self.cx);
+        let draw_vars: &DrawVars = draw_vars;
         let data = draw_vars.as_slice();
         let draw_list_id = self.get_current_draw_list_id().unwrap();
-        let draw_item = self.append_to_draw_call(draw_vars);
+        let draw_item = self.draw_call_for(true, draw_vars);
         if draw_item.is_none() {
             return Area::Empty;
         }
@@ -653,7 +675,7 @@ impl<'a> CxDraw<'a> {
 }
 
 impl<'a, 'b> Cx2d<'a, 'b> {
-    pub fn begin_many_aligned_instances(&mut self, draw_vars: &DrawVars) -> Option<ManyInstances> {
+    pub fn begin_many_aligned_instances(&mut self, draw_vars: &mut DrawVars) -> Option<ManyInstances> {
         let mut li = self.begin_many_instances(draw_vars);
         li.as_ref()?;
         li.as_mut().unwrap().aligned = Some(self.align_list.len());
@@ -682,10 +704,12 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         area
     }
 
-    pub fn add_aligned_instance(&mut self, draw_vars: &DrawVars) -> Area {
+    pub fn add_aligned_instance(&mut self, draw_vars: &mut DrawVars) -> Area {
+        draw_vars.refresh_after_reload(self.cx);
+        let draw_vars: &DrawVars = draw_vars;
         let data = draw_vars.as_slice();
         let draw_list_id = self.get_current_draw_list_id().unwrap();
-        let draw_item = self.append_to_draw_call(draw_vars);
+        let draw_item = self.draw_call_for(true, draw_vars);
         if draw_item.is_none() {
             return Area::Empty;
         }
@@ -723,12 +747,9 @@ impl<'a, 'b> Cx2d<'a, 'b> {
 
     pub fn add_aligned_rect_area(&mut self, area: &mut Area, rect: Rect) {
         let draw_list_id = *self.draw_list_stack.last().unwrap();
+        let draw_clip = self.open_clip();
         let draw_list = &mut self.cx.draw_lists[draw_list_id];
-        // ok so we have to add
-        let rect_id = draw_list.push_rect_area(CxRectArea {
-            rect,
-            draw_clip: Default::default(),
-        });
+        let rect_id = draw_list.push_rect_area(CxRectArea { rect, draw_clip });
 
         let new_area = Area::Rect(RectArea {
             draw_list_id,

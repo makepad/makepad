@@ -48,6 +48,8 @@ script_mod! {
         bar_reopens: false
         /** the pane a hand may fold: dragged shut (past half its floor) or a double click on the bar folds it, and a double click or a drag brings it back: SplitterCollapse.None A B */
         fold: mod.widgets.SplitterCollapse.None
+        /** seconds the pointer rests on the bar before its hover look comes in, 0 for at once 0..1 step 0.05 */
+        hover_dwell: 0.0
 
         draw_bg +: {
             /** dragging mix 0..1 step 0.01 */
@@ -190,6 +192,72 @@ script_mod! {
         }
     }
 
+    /** A pane edge drawn as a hairline: the line at rest, the bar in the hover
+     * colour across the whole strip once the pointer has rested on it (so a
+     * pointer crossing it does not flash it), and at once while it is
+     * dragged or has the keyboard. Nothing moves on hover. */
+    mod.widgets.Sash = mod.widgets.Splitter{
+        hover_dwell: 0.3
+        draw_bg +: {
+            /** the line's width at rest, in pixels 0..4 step 0.5 */
+            line_width: uniform(1.0)
+
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.clear(self.color_bg)
+                let w = self.rect_size.x
+                let h = self.rect_size.y
+                // The line runs the bar's whole length, centred across it.
+                if self.is_vertical > 0.5 {
+                    sdf.rect(0.5 * (w - self.line_width), 0.0, self.line_width, h)
+                }
+                else {
+                    sdf.rect(0.0, 0.5 * (h - self.line_width), w, self.line_width)
+                }
+                sdf.fill(self.color)
+                let bar = self.color_hover
+                    .mix(self.color_drag, self.drag)
+                    .mix(self.color_focus, self.focus)
+                sdf.rect(0.0, 0.0, w, h)
+                sdf.fill(vec4(bar.rgb, bar.a * max(self.hover, self.focus)))
+                return sdf.result
+            }
+        }
+
+        animator: Animator{
+            hover: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Forward {duration: 0.12}}
+                    apply: {draw_bg: {drag: 0.0, hover: 0.0}}
+                }
+                // The dwell has passed (or a drag ended over the bar): the bar fades in.
+                on: AnimatorState{
+                    from: {
+                        all: Forward {duration: 0.12}
+                        drag: Forward {duration: 0.01}
+                    }
+                    apply: {draw_bg: {drag: 0.0, hover: 1.0}}
+                }
+                drag: AnimatorState{
+                    from: {all: Snap}
+                    apply: {draw_bg: {drag: 1.0, hover: 1.0}}
+                }
+            }
+            focus: {
+                default: @off
+                off: AnimatorState{
+                    from: {all: Forward {duration: 0.12}}
+                    apply: {draw_bg: {focus: 0.0}}
+                }
+                on: AnimatorState{
+                    from: {all: Snap}
+                    apply: {draw_bg: {focus: 1.0}}
+                }
+            }
+        }
+    }
+
     // Splitter and the enums are written out in full: this block's
     // `use mod.widgets.*` is a snapshot taken before any of them was
     // registered, so the bare names are not in scope here.
@@ -225,6 +293,13 @@ pub enum SplitterAxis {
     #[default]
     Horizontal,
     Vertical,
+}
+
+/// A child of a standalone splitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitterSide {
+    A,
+    B,
 }
 
 #[derive(Clone, Copy, Debug, Script, ScriptHook, SerRon, DeRon)]
@@ -454,6 +529,7 @@ enum DrawState {
     DrawA,
     DrawSplit,
     DrawB,
+    Solo(SplitterSide),
 }
 
 #[derive(Script, ScriptHook, Widget, Animator)]
@@ -481,6 +557,8 @@ pub struct Splitter {
     /// unfolding restores the bar the user left, with nobody remembering it.
     #[live(SplitterCollapse::None)]
     pub collapse: SplitterCollapse,
+    #[rust]
+    solo: Option<SplitterSide>,
 
     /// Hold the align to the floors as a law, not as the rule of thumb the
     /// dock was built on.
@@ -526,6 +604,15 @@ pub struct Splitter {
     /// This drag folded the pane: it stays folded until the finger lifts.
     #[rust]
     folded_by_drag: bool,
+    /// Seconds the pointer rests on the bar before the hover look comes in,
+    /// so a pointer crossing the bar does not flash it. Nothing, the
+    /// default, shows it at once. A drag and the keyboard's focus show their
+    /// looks at once either way.
+    #[live(0.0)]
+    pub hover_dwell: f64,
+    /// The dwell running for the pointer resting on the bar.
+    #[rust]
+    dwell: Timer,
 
     #[rust]
     rect: Rect,
@@ -559,10 +646,16 @@ pub struct Splitter {
     // framecomponent mode
     #[rust]
     draw_state: DrawStateWrap<DrawState>,
+    // A redraw of the splitter is a redraw of both panes: without them a
+    // `redraw` from above stops at the bar, and anything behind a retained
+    // draw list in a pane (dock tabs, cached views) keeps stale pixels until
+    // something else redraws it.
     #[find]
+    #[redraw]
     #[live]
     a: WidgetRef,
     #[find]
+    #[redraw]
     #[live]
     b: WidgetRef,
 
@@ -592,8 +685,31 @@ pub enum SplitterAction {
 }
 
 impl Widget for Splitter {
+    fn set_key_focus(&self, cx: &mut Cx) {
+        if self.solo.is_none() {
+            cx.set_key_focus(self.area());
+        }
+    }
+
+    fn key_focus(&self, cx: &Cx) -> bool {
+        self.solo.is_none() && cx.has_key_focus(self.area())
+    }
+
+    fn visit_cancel(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
+        match self.solo {
+            Some(SplitterSide::A) => visit(id!(a), self.a.clone()),
+            Some(SplitterSide::B) => visit(id!(b), self.b.clone()),
+            None => return self.cancel_children_impl(visit),
+        }
+        true
+    }
+
     fn semantics(&self, cx: &Cx, node: &mut a11y_tree::Node) {
         let _ = cx;
+        if self.solo.is_some() {
+            node.role = a11y_tree::Role::Generic;
+            return;
+        }
         node.role = a11y_tree::Role::Splitter;
         makepad_platform::a11y::set_string(&mut node.name, &self.text());
         node.range = Some(a11y_tree::RangeValue {
@@ -610,10 +726,20 @@ impl Widget for Splitter {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if let Some(side) = self.solo {
+            self.pane(side).handle_event(cx, event, scope);
+            return;
+        }
         let uid = self.widget_uid();
 
         if self.animator_handle_event(cx, event).must_redraw() {
             self.draw_bg.redraw(cx);
+        }
+        if self.dwell.is_event(event).is_some() {
+            self.dwell = Timer::empty();
+            if self.drag_start_align.is_none() {
+                self.animator_play(cx, ids!(hover.on));
+            }
         }
 
         match event.hits_with_options(
@@ -628,9 +754,15 @@ impl Widget for Splitter {
                     SplitterAxis::Horizontal => cx.set_cursor(MouseCursor::ColResize),
                     SplitterAxis::Vertical => cx.set_cursor(MouseCursor::RowResize),
                 }
-                self.animator_play(cx, ids!(hover.on));
+                if self.hover_dwell > 0.0 {
+                    cx.stop_timer(self.dwell);
+                    self.dwell = cx.start_timeout(self.hover_dwell);
+                } else {
+                    self.animator_play(cx, ids!(hover.on));
+                }
             }
             Hit::FingerHoverOut(_) => {
+                cx.stop_timer(std::mem::replace(&mut self.dwell, Timer::empty()));
                 self.animator_play(cx, ids!(hover.off));
             }
             // A folded splitter's bar is dead unless it was told to bring
@@ -649,12 +781,13 @@ impl Widget for Splitter {
                 if self.collapse != SplitterCollapse::None && !self.bar_reopens && self.fold == SplitterCollapse::None => {}
             Hit::FingerDown(fe) if self.drag_start_align.is_none() && fe.is_primary_hit() => {
                 if self.key_step > 0.0 {
-                    cx.set_key_focus(self.draw_bg.area());
+                    cx.set_key_focus_from_user(self.draw_bg.area());
                 }
                 match self.axis {
                     SplitterAxis::Horizontal => cx.set_cursor(MouseCursor::ColResize),
                     SplitterAxis::Vertical => cx.set_cursor(MouseCursor::RowResize),
                 }
+                cx.stop_timer(std::mem::replace(&mut self.dwell, Timer::empty()));
                 self.animator_play(cx, ids!(hover.drag));
                 // Under the law, and out of a fold, the hand takes the bar
                 // from where it STANDS, so the bar tracks the hand rather
@@ -792,7 +925,22 @@ impl Widget for Splitter {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         if self.draw_state.begin(cx, DrawState::DrawA) {
-            self.begin(cx, walk);
+            if let Some(side) = self.solo {
+                cx.begin_turtle(walk, Layout::flow_down());
+                self.rect = cx.turtle().inner_rect();
+                self.draw_state.set(DrawState::Solo(side));
+            } else {
+                self.begin(cx, walk);
+            }
+        }
+        if let Some(DrawState::Solo(side)) = self.draw_state.get() {
+            self.pane(side).draw(cx, scope)?;
+            cx.end_turtle_with_area(match side {
+                SplitterSide::A => &mut self.area_a,
+                SplitterSide::B => &mut self.area_b,
+            });
+            self.draw_state.end();
+            return DrawStep::done();
         }
         if let Some(DrawState::DrawA) = self.draw_state.get() {
             self.a.draw(cx, scope)?;
@@ -812,6 +960,48 @@ impl Widget for Splitter {
 }
 
 impl Splitter {
+    fn pane(&mut self, side: SplitterSide) -> &mut WidgetRef {
+        match side {
+            SplitterSide::A => &mut self.a,
+            SplitterSide::B => &mut self.b,
+        }
+    }
+
+    fn set_solo(&mut self, cx: &mut Cx, side: Option<SplitterSide>) {
+        if self.solo == side {
+            return;
+        }
+        self.redraw(cx);
+        cx.redraw_area_and_children(self.area_a);
+        cx.redraw_area_and_children(self.area_b);
+        self.solo = side;
+        if side.is_some() {
+            let bar = self.draw_bg.area();
+            if !bar.is_empty() {
+                if cx.fingers.is_area_hovered(bar) || self.drag_start_align.is_some() {
+                    cx.set_cursor(MouseCursor::Default);
+                }
+                if let Some(digit) = cx.fingers.find_digit_for_captured_area(bar) {
+                    cx.fingers.cancel_digit_except(digit, Area::Empty);
+                    if cx.has_key_focus(bar) || self.key_step > 0.0 && self.drag_start_align.is_some() {
+                        cx.set_key_focus(Area::Empty);
+                    }
+                } else {
+                    cx.update_area_refs(bar, Area::Empty);
+                }
+                self.draw_bg.draw_vars.area = Area::Empty;
+            }
+            cx.stop_timer(std::mem::replace(&mut self.dwell, Timer::empty()));
+            self.animator_cut(cx, ids!(hover.off));
+            self.animator_cut(cx, ids!(focus.off));
+            self.drag_start_align = None;
+            self.drag_moved = false;
+            self.folded_by_drag = false;
+        }
+        self.area_a = Area::Empty;
+        self.area_b = Area::Empty;
+    }
+
     pub fn begin(&mut self, cx: &mut Cx2d, walk: Walk) {
         // we should start a fill turtle in the layout direction of choice
         match self.axis {
@@ -1147,6 +1337,14 @@ impl Splitter {
 }
 
 impl SplitterRef {
+    /// Give one child the whole splitter, omitting the bar. Passing `None`
+    /// restores the split with its existing align and collapse state.
+    pub fn set_solo(&self, cx: &mut Cx, side: Option<SplitterSide>) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_solo(cx, side);
+        }
+    }
+
     pub fn changed(&self, actions: &Actions) -> Option<(SplitterAxis, SplitterAlign)> {
         self.borrow().and_then(|inner| inner.changed(actions))
     }
@@ -1546,7 +1744,7 @@ mod preset_tests {
     #[test]
     fn split_pane_is_the_splitter_with_the_law_switched_on() {
         let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.with_vm(|vm| {
+        let mut pane = cx.with_vm(|vm| {
             crate::script_mod(vm);
             let mut pane = built(vm, "SplitPane");
             assert!(pane.exact_floors);
@@ -1559,7 +1757,17 @@ mod preset_tests {
             // pairs, because which pair is read follows the axis.
             pane.set_axis(SplitterAxis::Vertical);
             assert_eq!(pane.axis_min_max(), (80.0, 80.0));
+            pane
         });
+        pane.set_collapse(&mut cx, SplitterCollapse::A);
+        for side in [Some(SplitterSide::A), Some(SplitterSide::B), None] {
+            pane.set_solo(&mut cx, side);
+            if side.is_some() {
+                assert!(!pane.key_focus(&cx), "a hidden bar cannot own keyboard focus");
+            }
+            assert_eq!(pane.collapse(), SplitterCollapse::A, "showing a single pane preserves a fold");
+            assert!(matches!(pane.align(), SplitterAlign::FromA(240.0)), "showing a single pane preserves its align");
+        }
     }
 
     /// The same ask on the two of them, in the same room. The plain one

@@ -38,6 +38,7 @@
 //! is the difference between a menu bar that walks and one that stutters.
 
 use crate::{
+    held_events::in_hidden_subtree,
     makepad_derive_widget::*,
     makepad_draw::*,
     overlay_place::{claim_escape, place_overlay, PlaceAlign, PlaceRequest, Placement, Side},
@@ -81,6 +82,9 @@ pub struct MenuRow {
     /// A small colour chip before the label (a theme, a colour, a tag):
     /// its fill and a dot of a second colour on it.
     pub swatch: Option<(Vec4f, Vec4f)>,
+    /// A quiet explanation under the label, one line per `\n`, for a row
+    /// whose effect should be known before it is chosen.
+    pub hint: String,
 }
 
 impl MenuRow {
@@ -96,7 +100,13 @@ impl MenuRow {
             danger: false,
             submenu: Vec::new(),
             swatch: None,
+            hint: String::new(),
         }
+    }
+
+    pub fn hint(mut self, hint: &str) -> Self {
+        self.hint = hint.to_string();
+        self
     }
 
     /// A rule between groups of rows.
@@ -115,7 +125,7 @@ impl MenuRow {
     }
 
     pub fn key(mut self, shortcut: &str) -> Self {
-        self.shortcut = shortcut.to_string();
+        self.shortcut = crate::kbd::shortcut_label(shortcut);
         self
     }
 
@@ -297,6 +307,8 @@ const SEP_H: f64 = 5.0;
 const SECTION_H: f64 = 18.0;
 const MENU_PAD: f64 = 4.0;
 const MENU_MIN_W: f64 = 150.0;
+/// Each line of a row's hint adds this much under its label.
+const HINT_LINE_H: f64 = 15.0;
 /// The leading column that carries the check or radio mark.
 const MARK_COL: f64 = 24.0;
 /// The swatch column after the mark, when a row has one.
@@ -324,7 +336,7 @@ fn row_height(row: &MenuRow) -> f64 {
     } else if row.section {
         SECTION_H
     } else {
-        ROW_H
+        ROW_H + HINT_LINE_H * row.hint.lines().count() as f64
     }
 }
 
@@ -348,12 +360,17 @@ pub fn measure_rows(rows: &[MenuRow]) -> Vec2d {
         };
         let arrow = if row.submenu.is_empty() { 0.0 } else { ARROW_COL };
         w = w.max(lead_col(row) + label + short + arrow + RIGHT_PAD);
+        for line in row.hint.lines() {
+            w = w.max(lead_col(row) + line.chars().count() as f64 * SHORT_CHAR_W + RIGHT_PAD);
+        }
     }
     dvec2(w.ceil(), h)
 }
 
 /// One open menu. Level 0 is the root; every further level is a flyout.
 struct Level {
+    /// Identifies this open level in its rows' accessibility keys.
+    stamp: u8,
     owner: LiveId,
     rows: Vec<MenuRow>,
     rect: Rect,
@@ -368,6 +385,15 @@ struct Level {
     /// Points scrolled down, when the rows are taller than the room the
     /// window gives the bubble.
     scroll: f64,
+}
+
+// The owner retains every distinct key, so stamps deliberately wrap after 256 raises.
+fn row_key(stamp: u8, depth: usize, index: usize) -> u64 {
+    ((stamp as u64) << 48) | ((depth as u64) << 32) | (index as u64 + 1)
+}
+
+fn key_parts(key: u64) -> (u8, usize, usize) {
+    ((key >> 48) as u8, (key >> 32) as u16 as usize, (key as u32).wrapping_sub(1) as usize)
 }
 
 /// Each open flyout shows its parent row's submenu again, after the root's
@@ -753,6 +779,9 @@ pub struct MenuLayer {
     area: Area,
     #[rust]
     levels: Vec<Level>,
+    /// Stamps each root or flyout as it opens.
+    #[rust]
+    level_stamp: u8,
     /// The room a menu has to fit in, from the last draw: the whole pass,
     /// NOT this layer's own rect. A layer declared as the last child of a
     /// page gets whatever space is left at the bottom of it, and clamping
@@ -838,7 +867,7 @@ impl MenuLayer {
 
     /// Drop every level. Every close path funnels through here, so the
     /// broadcast can never miss one. Answers the owner that was up.
-    pub fn close(&mut self, cx: &mut Cx) -> Option<LiveId> {
+    fn close_levels(&mut self, cx: &mut Cx) -> Option<LiveId> {
         if self.levels.is_empty() {
             return None;
         }
@@ -846,6 +875,14 @@ impl MenuLayer {
         self.levels.clear();
         self.redraw_menus(cx);
         self.set_open(cx, None);
+        Some(owner)
+    }
+
+    /// Close the open menu and release its input grab.
+    pub fn close(&mut self, cx: &mut Cx) -> Option<LiveId> {
+        let owner = self.close_levels(cx)?;
+        self.swallow_up = false;
+        self.unlock_input(cx);
         Some(owner)
     }
 
@@ -947,7 +984,9 @@ impl MenuLayer {
         });
         self.levels.clear();
         let n = rows.len();
+        self.level_stamp = self.level_stamp.wrapping_add(1);
         self.levels.push(Level {
+            stamp: self.level_stamp,
             owner,
             rows,
             rect: placed.rect,
@@ -1002,7 +1041,9 @@ impl MenuLayer {
         });
         self.levels.truncate(level + 1);
         let n = rows.len();
+        self.level_stamp = self.level_stamp.wrapping_add(1);
         self.levels.push(Level {
+            stamp: self.level_stamp,
             owner,
             rows,
             rect: placed.rect,
@@ -1066,10 +1107,7 @@ impl MenuLayer {
             cx.action(MenuAction::Picked { owner, id: it.id });
             return true;
         }
-        self.levels.clear();
-        self.unlock_input(cx);
-        self.redraw_menus(cx);
-        self.set_open(cx, None);
+        self.close(cx);
         cx.action(MenuAction::Picked { owner, id: it.id });
         true
     }
@@ -1124,9 +1162,7 @@ impl MenuLayer {
                 if !claim_escape(cx) {
                     return true;
                 }
-                if self.close(cx).is_some() {
-                    self.unlock_input(cx);
-                }
+                self.close(cx);
                 true
             }
             KeyCode::ArrowDown | KeyCode::ArrowUp => {
@@ -1209,13 +1245,12 @@ impl Widget for MenuLayer {
         let Some(key) = cx.a11y.action_part_key(request.node) else {
             return ActionResult::Unhandled;
         };
-        let level = (key >> 32) as usize;
-        let index = (key as u32).wrapping_sub(1) as usize;
-        let Some(row) = self
-            .levels
-            .get(level)
-            .and_then(|level| level.rows.get(index))
-        else {
+        let (stamp, depth, index) = key_parts(key);
+        let Some(level) = self.levels.get(depth).filter(|level| level.stamp == stamp) else {
+            log!("menu: ignored an accessible action for a menu that is no longer open");
+            return ActionResult::Unsupported;
+        };
+        let Some(row) = level.rows.get(index) else {
             return ActionResult::Unsupported;
         };
         if !row.enabled {
@@ -1225,13 +1260,14 @@ impl Widget for MenuLayer {
             return ActionResult::Unsupported;
         }
         match request.action {
-            Actions::PRESS | Actions::SELECT | Actions::EXPAND => {
-                self.activate(cx, level, index);
+            Actions::EXPAND if row.submenu.is_empty() => return ActionResult::Unsupported,
+            Actions::PRESS | Actions::EXPAND => {
+                self.activate(cx, depth, index);
             }
-            Actions::FOCUS | Actions::SCROLL_INTO_VIEW => {
-                self.levels[level].hi = Some(index);
-                self.levels[level].scroll_to(index);
-                cx.set_key_focus(self.area);
+            Actions::SELECT | Actions::FOCUS | Actions::SCROLL_INTO_VIEW => {
+                self.levels[depth].hi = Some(index);
+                self.levels[depth].scroll_to(index);
+                cx.set_key_focus_from_user(self.area);
                 self.redraw_menus(cx);
             }
             _ => return ActionResult::Unhandled,
@@ -1245,7 +1281,7 @@ impl Widget for MenuLayer {
             let parent = if depth > 0 {
                 level
                     .from_row
-                    .map(|index| (((depth - 1) as u64) << 32) | (index as u64 + 1))
+                    .map(|index| row_key(self.levels[depth - 1].stamp, depth - 1, index))
             } else {
                 None
             };
@@ -1266,6 +1302,7 @@ impl Widget for MenuLayer {
                         Role::MenuItem
                     },
                     name: row.label.clone(),
+                    description: row.hint.clone(),
                     bounds,
                     pos_in_set: index as u32 + 1,
                     set_size: level.rows.len() as u32,
@@ -1296,7 +1333,7 @@ impl Widget for MenuLayer {
                         .set(States::COLLAPSED, !node.states.contains(States::EXPANDED));
                     node.actions.insert(Actions::EXPAND);
                 }
-                out.push((((depth as u64) << 32) | (index as u64 + 1), parent, node));
+                out.push((row_key(level.stamp, depth, index), parent, node));
             }
         }
     }
@@ -1339,6 +1376,9 @@ impl Widget for MenuLayer {
                 };
                 let arrow_w = if row.submenu.is_empty() { 0.0 } else { ARROW_COL };
                 need = need.max(lead_col(&row) + label_w + short_w + arrow_w + RIGHT_PAD);
+                for line in row.hint.lines() {
+                    need = need.max(lead_col(&row) + self.text_width(cx, true, line) + RIGHT_PAD);
+                }
             }
             let need = need.ceil();
             if (need - self.levels[li].rect.size.x).abs() > 0.5 {
@@ -1433,7 +1473,7 @@ impl Widget for MenuLayer {
                     cx,
                     Walk::abs_rect(Rect {
                         pos: dvec2(r.pos.x + lead, r.pos.y),
-                        size: dvec2(text_w, r.size.y),
+                        size: dvec2(text_w, ROW_H),
                     }),
                     Align { x: 0.0, y: 0.5 },
                     &row.label,
@@ -1444,10 +1484,22 @@ impl Widget for MenuLayer {
                         cx,
                         Walk::abs_rect(Rect {
                             pos: dvec2(r.pos.x + r.size.x - RIGHT_PAD - arrow_w - short_w, r.pos.y),
-                            size: dvec2(short_w, r.size.y),
+                            size: dvec2(short_w, ROW_H),
                         }),
                         Align { x: 1.0, y: 0.5 },
                         &row.shortcut,
+                    );
+                }
+                // The hint sits under the label in the quiet shortcut style.
+                for (k, line) in row.hint.lines().enumerate() {
+                    self.draw_shortcut.draw_walk(
+                        cx,
+                        Walk::abs_rect(Rect {
+                            pos: dvec2(r.pos.x + lead, r.pos.y + ROW_H - 4.0 + k as f64 * HINT_LINE_H),
+                            size: dvec2((r.size.x - lead - RIGHT_PAD).max(8.0), HINT_LINE_H),
+                        }),
+                        Align { x: 0.0, y: 0.5 },
+                        line,
                     );
                 }
             }
@@ -1471,7 +1523,21 @@ impl Widget for MenuLayer {
         DrawStep::done()
     }
 
-    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // The layer reads its rows and click-away from mouse events. A touch tap on
+        // its locked area is the same choice, so it is replayed as a press and a release.
+        if self.locked {
+            if let Hit::FingerUp(tap) = event.hits_with_sweep_area(cx, self.area, self.area) {
+                if tap.is_touch() && tap.was_tap() && tap.is_over {
+                    let (abs, window_id, time, modifiers) = (tap.abs, tap.window_id, tap.time, tap.modifiers);
+                    let button = MouseButton::PRIMARY;
+                    self.handle_event(cx, &Event::MouseDown(MouseDownEvent { abs, button, window_id, time, modifiers,
+                        handled: Default::default() }), scope);
+                    self.handle_event(cx, &Event::MouseUp(MouseUpEvent { abs, button, window_id, time, modifiers }), scope);
+                    return
+                }
+            }
+        }
         // Worked out before this event moves the pointer state on: the
         // release that ends a press-drag is still part of that gesture, and
         // the capture it belongs to is only let go of after the whole tree
@@ -1496,15 +1562,17 @@ impl Widget for MenuLayer {
             self.tick_hover(cx);
         }
         if let Event::Actions(actions) = event {
+            // A layer out of sight can't show a menu, so it leaves the ones raised on the bus to a shown layer.
+            let is_hidden = in_hidden_subtree(cx);
             let mut request = None;
             let mut set_request = None;
             let mut update = None;
             for a in actions.iter() {
                 match a.downcast_ref::<MenuAction>() {
-                    Some(MenuAction::Open { owner, rows, anchor, place }) => {
+                    Some(MenuAction::Open { owner, rows, anchor, place }) if !is_hidden => {
                         request = Some((*owner, rows.clone(), *anchor, *place));
                     }
-                    Some(MenuAction::OpenSet { owner, rows, anchor, place }) => {
+                    Some(MenuAction::OpenSet { owner, rows, anchor, place }) if !is_hidden => {
                         set_request = Some((*owner, rows.clone(), *anchor, *place));
                     }
                     Some(MenuAction::Close { owner }) if self.open.owner() == Some(*owner) => { self.close(cx); }
@@ -1593,7 +1661,7 @@ impl Widget for MenuLayer {
                     // Click-away. The grab is held until the release rather
                     // than dropped here, so the control under the press can
                     // claim it from `ClickAway` in the next pass.
-                    if self.close(cx).is_some() {
+                    if self.close_levels(cx).is_some() {
                         self.swallow_up = true;
                         cx.action(MenuAction::ClickAway { at: e.abs });
                     }
@@ -1712,6 +1780,7 @@ mod tests {
         let list = rows();
         let n = list.len();
         Level {
+            stamp: 0,
             owner: live_id!(owner),
             rect: Rect { pos: dvec2(0.0, 0.0), size: measure_rows(&list) },
             rows: list,
@@ -1723,6 +1792,101 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stale_accessible_action_never_reaches_a_replacement_menu() {
+        use a11y_tree::{mirror::Tree, ActionArg, ActionRequest, ActionResult, Actions, NodeId};
+
+        // Publish exactly the widget's parts. Between publications, an old node still
+        // resolves to its key, just as it does when input arrives ahead of a redraw.
+        fn publish(cx: &mut Cx, menu: &MenuLayer, tree: &mut Tree) {
+            let mut parts = Vec::new();
+            menu.semantics_parts(cx, &mut parts);
+            let mut node = a11y_tree::Node::default();
+            menu.semantics(cx, &mut node);
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(menu.widget_uid().0, None);
+            cx.a11y.begin_window(WindowId(1, 1));
+            for (key, parent, part) in parts {
+                cx.a11y.set_part(token, key, parent, part, Area::Empty, || WidgetUid::new().0);
+            }
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, node, Area::Empty);
+            cx.a11y.finish_frame(Area::Empty, |_| None, |_| None, |_| None, |_, bytes| {
+                tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap());
+            });
+        }
+
+        fn act(cx: &mut Cx, menu: &mut MenuLayer, node: NodeId, action: Actions)
+            -> (ActionResult, Vec<(LiveId, LiveId)>)
+        {
+            let request = ActionRequest { req: 1, node, action, arg: ActionArg::None };
+            let mut result = ActionResult::Unhandled;
+            let actions = cx.capture_actions(|cx| {
+                result = menu.handle_action(cx, &request, &mut Scope::empty());
+            });
+            let picks = menu_actions(&actions).filter_map(|action| match action {
+                MenuAction::Picked { owner, id } => Some((*owner, *id)),
+                _ => None,
+            }).collect();
+            (result, picks)
+        }
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.a11y.on = true;
+        let mut menu = cx.with_vm(MenuLayer::script_new);
+        menu.window.size = dvec2(800.0, 600.0);
+        menu.level_stamp = u8::MAX - 1; // The replacement root also exercises wraparound.
+        let mut tree = Tree::default();
+        let a = live_id!(a);
+        let b = live_id!(b);
+        let rows_a = vec![MenuRow::new(live_id!(open), "Open"), MenuRow::new(live_id!(delete), "Delete")];
+        let rows_b = vec![MenuRow::new(live_id!(rename), "Rename"), MenuRow::new(live_id!(remove), "Remove")];
+        menu.open_root(&mut cx, a, rows_a, Rect::default(), MenuPlace::At);
+        publish(&mut cx, &menu, &mut tree);
+        let delete = tree.node(tree.root).unwrap().children[1];
+        menu.close(&mut cx);
+        menu.open_root(&mut cx, b, rows_b, Rect::default(), MenuPlace::At);
+        assert_eq!(act(&mut cx, &mut menu, delete, Actions::PRESS), (ActionResult::Unsupported, vec![]),
+            "a press for the closed root is refused without a pick");
+        assert_eq!(menu.open.owner(), Some(b), "the replacement stays open");
+
+        publish(&mut cx, &menu, &mut tree);
+        let remove = tree.node(tree.root).unwrap().children[1];
+        assert_eq!(act(&mut cx, &mut menu, remove, Actions::SELECT), (ActionResult::Handled, vec![]),
+            "selecting a leaf emits no pick");
+        assert_eq!(menu.levels[0].hi, Some(1), "SELECT leaves the menu open with that leaf highlighted");
+        assert_eq!(act(&mut cx, &mut menu, remove, Actions::EXPAND), (ActionResult::Unsupported, vec![]),
+            "expanding a leaf is refused without a pick");
+        assert_eq!(act(&mut cx, &mut menu, remove, Actions::PRESS), (ActionResult::Handled, vec![(b, live_id!(remove))]),
+            "the replacement's own press picks its row for its owner");
+
+        let mut groups = vec![
+            MenuRow::new(live_id!(x), "X").submenu(vec![MenuRow::new(live_id!(one), "One")]),
+            MenuRow::new(live_id!(y), "Y").submenu(vec![MenuRow::new(live_id!(two), "Two")]),
+        ];
+        menu.open_root(&mut cx, a, groups.clone(), Rect::default(), MenuPlace::At);
+        publish(&mut cx, &menu, &mut tree);
+        let roots = tree.node(tree.root).unwrap().children.clone();
+        assert_eq!(act(&mut cx, &mut menu, roots[0], Actions::EXPAND), (ActionResult::Handled, vec![]),
+            "expanding a submenu opens it without a pick");
+        publish(&mut cx, &menu, &mut tree);
+        assert_eq!(tree.node(tree.root).unwrap().children, roots, "opening X preserves the root row identities");
+        let one = tree.node(roots[0]).unwrap().children[0];
+        menu.open_flyout(&mut cx, 0, 1);
+        assert_eq!(act(&mut cx, &mut menu, one, Actions::PRESS), (ActionResult::Unsupported, vec![]),
+            "a press for X is refused while Y occupies the same depth");
+
+        publish(&mut cx, &menu, &mut tree);
+        let two = tree.node(roots[1]).unwrap().children[0];
+        groups[1].submenu[0].mark = MenuMark::Check;
+        menu.update_rows(&mut cx, a, groups);
+        publish(&mut cx, &menu, &mut tree);
+        assert_eq!(tree.node(tree.root).unwrap().children, roots, "updating rows preserves root identities");
+        assert_eq!(tree.node(roots[1]).unwrap().children, [two], "refreshing Y preserves its row identity");
+        assert_eq!(tree.node(two).unwrap().toggle, a11y_tree::Toggle::On, "Y published its refreshed row");
+    }
+
     /// A list taller than its bubble scrolls: rows move up by the scroll,
     /// only rows inside the bubble are hit, and a row the keyboard reaches
     /// is scrolled into view.
@@ -1731,6 +1895,7 @@ mod tests {
         let list: Vec<MenuRow> = (0..40).map(|i| MenuRow::new(LiveId(i as u64 + 1), &format!("row {i}"))).collect();
         let full = measure_rows(&list);
         let mut l = Level {
+            stamp: 0,
             owner: live_id!(owner),
             rect: Rect { pos: dvec2(0.0, 0.0), size: dvec2(full.x, 200.0) },
             rows: list,
@@ -1824,6 +1989,8 @@ mod tests {
         assert_eq!(l.row_rect(0).size.y, SECTION_H);
         assert_eq!(l.row_rect(3).size.y, SEP_H);
         assert_eq!(l.row_rect(1).size.y, ROW_H);
+        let hinted = [MenuRow::new(LiveId(1), "Delete").hint("Gone for everyone.\nKept in history.")];
+        assert_eq!(measure_rows(&hinted).y, MENU_PAD * 2.0 + ROW_H + HINT_LINE_H * 2.0, "each hint line adds to its row");
         });
     }
 
@@ -1999,6 +2166,59 @@ mod pointer_tests {
         let layer = root.widget(cx, ids!(menus));
         let inner = layer.borrow::<MenuLayer>().expect("a menu layer");
         inner.is_open()
+    }
+
+    #[test]
+    fn menu_action_close_on_open_set_releases_sweep_lock() {
+        use crate::button::ButtonWidgetRefExt;
+        use crate::makepad_platform::studio::{RemoteMouseDown, RemoteMouseUp, StudioToApp};
+
+        fn click(cx: &mut Cx, root: &WidgetRef, at: DVec2) -> ActionsBuf {
+            let window = WindowId(1, 1);
+            let button_raw_bits = MouseButton::PRIMARY.bits();
+            // The pooled context has an empty app handler. Dispatch manages
+            // platform capture around the events we deliver to the widget tree.
+            cx.dispatch_studio_msg(StudioToApp::MouseDown(RemoteMouseDown {
+                x: at.x, y: at.y, button_raw_bits, ..Default::default()
+            }), window, DVec2::default());
+            root.handle_event(cx, &press(at), &mut Scope::empty());
+            let actions = cx.capture_actions(|cx| {
+                root.handle_event(cx, &release(at), &mut Scope::empty());
+            });
+            cx.dispatch_studio_msg(StudioToApp::MouseUp(RemoteMouseUp {
+                x: at.x, y: at.y, button_raw_bits, ..Default::default()
+            }), window, DVec2::default());
+            actions
+        }
+
+        crate::on_test_cx(|| {
+            let mut cx = cx();
+            let root = page(&mut cx);
+            let mut target = Target::new(&mut cx);
+            target.draw(&mut cx, &root);
+            let grab = root.widget(&cx, ids!(grab));
+            let anchor = grab.area().rect(&cx);
+            let owner = live_id!(owner);
+            let open = MenuAction::OpenSet { owner, rows: rows(), anchor, place: MenuPlace::Below };
+            root.handle_event(&mut cx, &Event::Actions(vec![Box::new(open)]), &mut Scope::empty());
+            assert!(cx.sweep_lock_area().is_some(), "opening the set takes the grab");
+
+            let row = row_point(&cx, &root, 1);
+            let actions = click(&mut cx, &root, row);
+            assert!(menu_actions(&actions).any(|action| matches!(action,
+                MenuAction::Picked { owner: picked_owner, id } if *picked_owner == owner && *id == live_id!(save)
+            )), "the set reports the chosen row");
+            assert!(is_open(&cx, &root), "picking a row leaves the set open");
+            assert!(cx.sweep_lock_area().is_some(), "the open set keeps the grab");
+
+            let close = Event::Actions(vec![Box::new(MenuAction::Close { owner })]);
+            root.handle_event(&mut cx, &close, &mut Scope::empty());
+            assert!(!is_open(&cx, &root), "the owner's close dismisses the set");
+            assert!(cx.sweep_lock_area().is_none(), "closing releases the grab");
+
+            let actions = click(&mut cx, &root, anchor.center());
+            assert!(grab.as_button().clicked(&actions), "the sibling button receives the next click");
+        });
     }
 
     /// A control that is dragged continuously holds the pointer until the

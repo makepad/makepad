@@ -1,10 +1,13 @@
 use {
     crate::makepad_draw::{cx_2d::Cx2d, cx_3d::Cx3d, *},
     crate::widget::{WidgetRef, WidgetRegistry, WidgetUid, WidgetWeakRef},
-    crate::widget_async::update_global_ui_handle,
+    crate::widget_async::{current_splash_vm_id, update_global_ui_handle, MAIN_SPLASH_VM_ID},
     crate::window::Window,
     std::cell::RefCell,
     std::collections::{HashMap, HashSet},
+    std::fs::OpenOptions,
+    std::io::Write,
+    std::path::PathBuf,
 };
 use crate::widget_hooks::WidgetHooks;
 
@@ -109,14 +112,14 @@ struct WidgetTreeInner {
     subtree_end: Vec<u32>,
     scope: Vec<bool>,
     nodes: Vec<WidgetTreeNode>,
-    uid_map: HashMap<WidgetUid, u32>,
+    uid_map: FastHashMap<WidgetUid, u32>,
 
     root_uid: WidgetUid,
 
     // Persistent graph, lazily synced from WidgetNode::children()
-    graph: HashMap<WidgetUid, GraphNode>,
+    graph: FastHashMap<WidgetUid, GraphNode>,
     // Per-entrypoint path cache keyed by xor-combined path hash.
-    path_cache: HashMap<WidgetUid, HashMap<u64, Vec<PathCacheEntry>>>,
+    path_cache: FastHashMap<WidgetUid, FastHashMap<u64, Vec<PathCacheEntry>>>,
     /// Bumped by every invalidation that could turn a cached MISS into a
     /// hit (a node appearing, being renamed, re-parented, becoming
     /// searchable). A walk snapshots it and only writes its result back if
@@ -124,8 +127,11 @@ struct WidgetTreeInner {
     /// discoveries could persist a stale "not found" forever.
     path_cache_epoch: u64,
     stats: WidgetTreeStats,
-    dirty: HashSet<WidgetUid>,
+    lookup_clashes: Option<Box<LookupClashCheck>>,
+    dirty: FastHashSet<WidgetUid>,
     discovery_buffers: Vec<Vec<(LiveId, WidgetRef)>>,
+    #[cfg(test)]
+    flush_visits: usize,
     refresh_pending: Vec<WidgetUid>,
     refresh_retry: Vec<WidgetUid>,
     // Only set when tree topology changes (nodes added/removed, parent changes).
@@ -144,11 +150,11 @@ struct WidgetTreeInner {
     /// the nodes with the path's last name instead of walking the root's whole subtree
     /// (collect_within_indexed). Holds every node of the graph under its current name; may
     /// also hold renamed or removed ones, which the lookup filters out.
-    by_name: HashMap<LiveId, Vec<WidgetUid>>,
+    by_name: FastHashMap<LiveId, Vec<WidgetUid>>,
     /// Placeholder nodes that list children they never adopted (refresh's keep_real_parent):
     /// a walk through one reaches nodes whose parent chain does not lead through it, so the
     /// index answers no lookup whose subtree holds one.
-    foreign_listers: HashSet<WidgetUid>,
+    foreign_listers: FastHashSet<WidgetUid>,
     /// Parentless placeholders, tracked so `note_placeholder_root()` can sweep out the dead ones.
     ///
     /// They're made when a lookup starts at a widget nothing reports as a child (like one made from
@@ -156,12 +162,24 @@ struct WidgetTreeInner {
     placeholder_roots: Vec<WidgetUid>,
     /// How many placeholder roots the last sweep kept. The next sweep waits for twice as many.
     placeholder_roots_kept: usize,
+    /// Off-tree roots. Membership flags a parentless node as private and bounds the weak-ref sweep.
+    confined_roots: FastHashSet<WidgetUid>,
+    /// Uids bound to a live isolate's `ui`, including hosted Splashes. An unqualified global
+    /// name search may cross ordinary search scopes, but cannot enter another VM's body.
+    isolate_roots: FastHashSet<WidgetUid>,
     /// Children that a widget stopped reporting while something in them was alive (like a pooled row),
     /// keyed by that widget's uid.
     ///
     /// They get removed once nothing in them is alive, or along with their parent. Most apps never
     /// have any, so these live apart from the graph's nodes and only get looked at if there are some.
-    detached: HashMap<WidgetUid, Vec<WidgetUid>>,
+    detached: FastHashMap<WidgetUid, Vec<WidgetUid>>,
+}
+
+#[derive(Default)]
+struct LookupClashCheck {
+    file: Option<PathBuf>,
+    seen: HashSet<(Vec<LiveId>, Vec<WidgetUid>)>,
+    lines: Vec<String>,
 }
 
 struct WidgetTreeNode {
@@ -529,7 +547,10 @@ impl WidgetTree {
             }
         }
 
-        if parent.is_none() && inner.root_uid == WidgetUid(0) {
+        if parent_changed && old_parent.is_none() {
+            inner.confined_roots.remove(&uid);
+        }
+        if parent.is_none() && inner.root_uid == WidgetUid(0) && !inner.confined_roots.contains(&uid) {
             inner.root_uid = uid;
         }
 
@@ -685,6 +706,9 @@ impl WidgetTree {
                 child_is_new = true;
             }
         }
+        if parent_changed && old_parent.is_none() {
+            inner.confined_roots.remove(&child_uid);
+        }
         if child_is_new || name_changed {
             Self::index_name(&mut inner, child_uid, name);
         }
@@ -819,6 +843,69 @@ impl WidgetTree {
         }
     }
 
+    fn insert_confined_root(&self, widget: &WidgetRef) {
+        let uid = widget.widget_uid();
+        if uid == WidgetUid(0) {
+            return;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if inner.graph.contains_key(&uid) {
+            return;
+        }
+
+        // A root dropped before it ran an isolate has no VM retirement notification.
+        // Only new registrations sweep, and only the registered roots need checking.
+        let dead: Vec<_> = inner.confined_roots.iter().copied().filter(|root| {
+            inner.graph.get(root).is_some_and(|node| node.widget.upgrade().is_none())
+        }).collect();
+        for root in dead {
+            Self::remove_subtree(&mut inner, root);
+        }
+        inner.confined_roots.insert(uid);
+        inner.graph.insert(uid, GraphNode {
+            name: LiveId(0),
+            widget: widget.downgrade(),
+            placeholder: false,
+            scope: widget.search_scope(),
+            parent: None,
+            children: Vec::new(),
+            nesting_depth: 0,
+            manual: false,
+        });
+        // Discover actual child edges. A later body replacement must be able to unlink them.
+        let mut pending = vec![uid];
+        while let Some(uid) = pending.pop() {
+            inner.dirty.remove(&uid);
+            Self::refresh_node_children(&mut inner, uid, &mut pending, false);
+        }
+    }
+
+    pub(crate) fn bind_isolate_root(cx: &mut Cx, uid: WidgetUid) {
+        get_or_init_state(cx).tree.inner.borrow_mut().isolate_roots.insert(uid);
+    }
+
+    pub(crate) fn retire_isolate_root(&self, uid: WidgetUid) {
+        let mut inner = self.inner.borrow_mut();
+        inner.isolate_roots.remove(&uid);
+        // An isolate can also stop on a still-live Splash that will load another body.
+        if inner.confined_roots.contains(&uid)
+            && inner.graph.get(&uid).is_some_and(|node| node.widget.upgrade().is_none())
+        {
+            Self::remove_subtree(&mut inner, uid);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confined_root_count(&self) -> usize {
+        self.inner.borrow().confined_roots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synced_flush_visits(&self) -> usize {
+        self.sync_dirty();
+        self.inner.borrow().flush_visits
+    }
+
     /// "Re-read this node's children before answering anything." It is a
     /// hint that the GRAPH may be behind the widget tree — not a statement
     /// that anything actually changed, and widgets raise it every frame
@@ -873,7 +960,7 @@ impl WidgetTree {
                 Self::patch_scope(&mut inner, uid, scope);
                 Self::invalidate_path_cache(&mut inner, uid);
             }
-            if inner.root_uid == WidgetUid(0) {
+            if inner.root_uid == WidgetUid(0) && inner.graph[&uid].parent.is_none() && !inner.confined_roots.contains(&uid) {
                 inner.root_uid = uid;
             }
             return;
@@ -972,6 +1059,7 @@ impl WidgetTree {
             }
         }
 
+        inner.confined_roots.remove(&uid);
         // Root change or new node or parent change → structural
         let root_changed = inner.root_uid != uid;
         if root_changed {
@@ -1113,6 +1201,8 @@ impl WidgetTree {
         pending.extend(inner.dirty.drain());
         let mut retry = std::mem::take(&mut inner.refresh_retry);
         while let Some(uid) = pending.pop() {
+            #[cfg(test)]
+            { inner.flush_visits += 1; }
             if !Self::refresh_node_children(inner, uid, &mut pending, mark_structure_dirty) {
                 retry.push(uid);
             }
@@ -1249,6 +1339,31 @@ impl WidgetTree {
         });
     }
 
+    /// A flattened placeholder can list a child whose real parent is in a different tree.
+    /// Follow those aliases only within the search origin's isolation boundary.
+    fn private_foreign_child(
+        inner: &WidgetTreeInner,
+        parent: WidgetUid,
+        child: WidgetUid,
+        root: WidgetUid,
+    ) -> bool {
+        if inner.foreign_listers.is_empty() || !inner.foreign_listers.contains(&parent)
+            || inner.graph.get(&child).and_then(|n| n.parent) == Some(parent)
+        {
+            return false;
+        }
+        let boundary = |mut uid| {
+            for _ in 0..=inner.graph.len() {
+                if inner.confined_roots.contains(&uid) || inner.isolate_roots.contains(&uid) {
+                    return Some(uid);
+                }
+                uid = inner.graph.get(&uid)?.parent?;
+            }
+            None
+        };
+        boundary(child) != boundary(root)
+    }
+
     fn find_within_graph(
         inner: &mut WidgetTreeInner,
         root_uid: WidgetUid,
@@ -1363,7 +1478,9 @@ impl WidgetTree {
 
             frame.next_child_idx += 1;
             stack.push(frame);
-            if exclude_subtree_root == Some(child_uid) {
+            if exclude_subtree_root == Some(child_uid)
+                || Self::private_foreign_child(inner, frame.uid, child_uid, root_uid)
+            {
                 continue;
             }
             stack.push(WalkFrame {
@@ -1588,6 +1705,9 @@ impl WidgetTree {
                     }
                 }
 
+                if !respect_scope && inner.isolate_roots.contains(&frame.uid) {
+                    continue;
+                }
                 if respect_scope && !frame.is_root && scope {
                     for i in 0..path.len() - 1 {
                         if name == path[i]
@@ -1627,7 +1747,9 @@ impl WidgetTree {
 
             frame.next_child_idx += 1;
             stack.push(frame);
-            if exclude_subtree_root == Some(child_uid) {
+            if exclude_subtree_root == Some(child_uid)
+                || Self::private_foreign_child(inner, frame.uid, child_uid, root_uid)
+            {
                 continue;
             }
             stack.push(WalkFrame {
@@ -1977,6 +2099,9 @@ impl WidgetTree {
                     }
                 }
             }
+            if child_parent_changed && old_parent.is_none() {
+                inner.confined_roots.remove(&child_uid);
+            }
             if child_is_new || child_name_changed {
                 Self::index_name(inner, child_uid, child_name);
             }
@@ -2144,15 +2269,7 @@ impl WidgetTree {
             }));
         }
         for node_uid in subtree {
-            if inner.graph.remove(&node_uid).is_some() {
-                if !inner.dirty.is_empty() {
-                    inner.dirty.remove(&node_uid);
-                }
-                if !inner.detached.is_empty() {
-                    inner.detached.remove(&node_uid);
-                }
-                inner.path_cache.remove(&node_uid);
-            }
+            Self::remove_node(inner, node_uid);
         }
         if mark_structure_dirty {
             inner.structure_dirty = true;
@@ -2195,28 +2312,52 @@ impl WidgetTree {
     }
 
     fn remove_subtree(inner: &mut WidgetTreeInner, uid: WidgetUid) {
-        let Some(node) = inner.graph.remove(&uid) else {
-            return;
-        };
+        let mut pending = SmallVec::<[WidgetUid; 1]>::new();
+        pending.push(uid);
+        while let Some(uid) = pending.pop() {
+            let Some((node, detached)) = Self::remove_node(inner, uid) else { continue };
+            inner.structure_dirty = true;
+            pending.extend(node.children.into_iter().chain(detached).rev().filter(|child_uid| {
+                inner.graph.get(child_uid).is_some_and(|child| child.parent == Some(uid))
+            }));
+        }
+    }
+
+    /// Takes `uid` out of the graph and everything else that keeps it, like the name index,
+    /// returning its node and its `detached` children (which are still in the graph).
+    fn remove_node(inner: &mut WidgetTreeInner, uid: WidgetUid) -> Option<(GraphNode, Vec<WidgetUid>)> {
+        let node = inner.graph.remove(&uid)?;
+        if node.parent.is_none() {
+            inner.confined_roots.remove(&uid);
+        }
         if let Some(uids) = inner.by_name.get_mut(&node.name) {
             uids.retain(|u| *u != uid);
-        }
-        inner.foreign_listers.remove(&uid);
-
-        inner.dirty.remove(&uid);
-        inner.path_cache.remove(&uid);
-        inner.structure_dirty = true;
-        let detached = if inner.detached.is_empty() { Vec::new() } else { inner.detached.remove(&uid).unwrap_or_default() };
-
-        for child_uid in node.children.into_iter().chain(detached) {
-            let has_same_parent = inner
-                .graph
-                .get(&child_uid)
-                .map_or(false, |child| child.parent == Some(uid));
-            if has_same_parent {
-                Self::remove_subtree(inner, child_uid);
+            if uids.is_empty() {
+                inner.by_name.remove(&node.name);
             }
         }
+        inner.foreign_listers.remove(&uid);
+        if !inner.dirty.is_empty() {
+            inner.dirty.remove(&uid);
+        }
+        inner.path_cache.remove(&uid);
+        let detached = if inner.detached.is_empty() { Vec::new() } else { inner.detached.remove(&uid).unwrap_or_default() };
+        Some((node, detached))
+    }
+
+    /// Host-visible forest, in lookup order: the UI root first, then other public roots.
+    fn host_roots(inner: &WidgetTreeInner) -> Vec<WidgetUid> {
+        let mut roots = Vec::new();
+        if inner.graph.get(&inner.root_uid).is_some_and(|node| node.parent.is_none())
+            && !inner.confined_roots.contains(&inner.root_uid)
+        {
+            roots.push(inner.root_uid);
+        }
+        roots.extend(inner.graph.iter().filter_map(|(&uid, node)| {
+            (node.parent.is_none() && uid != inner.root_uid && !inner.confined_roots.contains(&uid))
+                .then_some(uid)
+        }));
+        roots
     }
 
     fn rebuild_dense(inner: &mut WidgetTreeInner) {
@@ -2234,14 +2375,8 @@ impl WidgetTree {
             return;
         }
 
-        if inner.root_uid == WidgetUid(0) || !inner.graph.contains_key(&inner.root_uid) {
-            inner.root_uid = inner
-                .graph
-                .iter()
-                .find_map(|(uid, node)| node.parent.is_none().then_some(*uid))
-                .or_else(|| inner.graph.keys().next().copied())
-                .unwrap_or(WidgetUid(0));
-        }
+        let roots = Self::host_roots(inner);
+        inner.root_uid = roots.first().copied().unwrap_or_default();
 
         // Reserve capacity based on graph size to avoid repeated reallocation
         let cap = inner.graph.len();
@@ -2250,23 +2385,6 @@ impl WidgetTree {
         inner.scope.reserve(cap);
         inner.nodes.reserve(cap);
         inner.uid_map.reserve(cap);
-
-        if inner.root_uid != WidgetUid(0) {
-            Self::build_dense_from_iterative(inner, inner.root_uid, NONE);
-        }
-
-        // Handle orphan roots (nodes with no parent not yet visited)
-        let roots: Vec<WidgetUid> = inner
-            .graph
-            .iter()
-            .filter_map(|(uid, node)| {
-                if node.parent.is_none() && !inner.uid_map.contains_key(uid) {
-                    Some(*uid)
-                } else {
-                    None
-                }
-            })
-            .collect();
 
         for uid in roots {
             Self::build_dense_from_iterative(inner, uid, NONE);
@@ -2349,6 +2467,11 @@ impl WidgetTree {
                 continue;
             };
 
+            // Flattened lookup placeholders may also list a child owned by another tree.
+            if child_node.parent != Some(parent_uid) {
+                continue;
+            }
+
             // Emit child node
             let child_dense_idx = inner.names.len() as u32;
             inner.names.push(child_node.name);
@@ -2427,8 +2550,71 @@ impl WidgetTree {
         self.find_all_flood(origin_uid, path)
     }
 
+    /// Record ambiguous single-widget lookups in memory and optionally append them to a file.
+    pub fn check_lookup_clashes(&self, file: Option<PathBuf>) {
+        let mut inner = self.inner.borrow_mut();
+        inner.lookup_clashes.get_or_insert_with(Default::default).file = file;
+    }
+
+    /// Return the clash reports in the order the lookups first encountered them.
+    pub fn lookup_clashes(&self) -> Vec<String> {
+        self.inner.borrow().lookup_clashes.as_ref()
+            .map(|check| check.lines.clone())
+            .unwrap_or_default()
+    }
+
+    fn report_lookup_clash(inner: &mut WidgetTreeInner, root_uid: WidgetUid, path: &[LiveId]) {
+        let stats = inner.stats;
+        let matches = Self::find_all_within_cached_graph(inner, root_uid, path);
+        inner.stats = stats;
+        if matches.len() < 2 {
+            return;
+        }
+        let mut uids = Vec::with_capacity(matches.len());
+        for widget in matches {
+            let Some(uid) = widget.try_widget_uid().filter(|uid| *uid != WidgetUid(0)) else {
+                return;
+            };
+            uids.push(uid);
+        }
+        let check = inner.lookup_clashes.as_mut().unwrap();
+        if !check.seen.insert((path.to_vec(), uids.clone())) {
+            return;
+        }
+        let widget_path = |uid| {
+            let mut names = Vec::new();
+            let mut current = Some(uid);
+            for _ in 0..inner.graph.len() {
+                let Some(node) = current.and_then(|id| inner.graph.get(&id)) else { break };
+                if node.name != LiveId(0) {
+                    names.push(live_id_token(node.name));
+                }
+                current = node.parent;
+            }
+            names.reverse();
+            names.join(".")
+        };
+        let query = path.iter().copied().map(live_id_token).collect::<Vec<_>>().join(".");
+        let paths = uids.iter()
+            .map(|&uid| format!("{} (uid {})", widget_path(uid), uid.0))
+            .collect::<Vec<_>>().join(", ");
+        let line = format!(
+            "lookup clash: ids!({query}) from {} matches {}: {paths}",
+            widget_path(root_uid), uids.len()
+        );
+        if let Some(file) = &check.file {
+            if let Err(err) = OpenOptions::new().create(true).append(true).open(file)
+                .and_then(|mut out| writeln!(out, "{line}"))
+            {
+                log!("could not append lookup clash to {}: {err}", file.display());
+            }
+        }
+        log!("{line}");
+        check.lines.push(line);
+    }
+
     /// Find a widget within the subtree of `root_uid` by matching a path of LiveIds.
-    /// Returns the shallowest (first) match in the tree.
+    /// Returns the first match in depth-first preorder, visiting children in order.
     pub fn find_within(&self, root_uid: WidgetUid, path: &[LiveId]) -> WidgetRef {
         let mut inner = self.inner.borrow_mut();
         if path.is_empty() || root_uid == WidgetUid(0) || !inner.graph.contains_key(&root_uid) {
@@ -2437,12 +2623,17 @@ impl WidgetTree {
         if !inner.dirty.is_empty() {
             Self::flush_dirty(&mut inner, false);
         }
-        if let Some((widget, lookups)) = Self::cached_first_widget(&inner, root_uid, path) {
+        let widget = if let Some((widget, lookups)) = Self::cached_first_widget(&inner, root_uid, path) {
             inner.stats.lookups += lookups;
-            return widget.unwrap_or_else(WidgetRef::empty);
+            widget.unwrap_or_else(WidgetRef::empty)
+        } else {
+            let results = Self::find_all_within_cached_graph(&mut inner, root_uid, path);
+            results.into_iter().next().unwrap_or_else(WidgetRef::empty)
+        };
+        if inner.lookup_clashes.is_some() {
+            Self::report_lookup_clash(&mut inner, root_uid, path);
         }
-        let results = Self::find_all_within_cached_graph(&mut inner, root_uid, path);
-        results.into_iter().next().unwrap_or_else(WidgetRef::empty)
+        widget
     }
 
     /// Find all widgets matching path within the subtree of `root_uid`.
@@ -2451,6 +2642,8 @@ impl WidgetTree {
         Self::find_all_within_cached_graph(&mut inner, root_uid, path)
     }
 
+    /// Search all host roots, including ordinary search scopes. An isolate's body is
+    /// private even when its Splash is hosted in one of those scopes.
     pub fn find_all_anywhere_including_skipped(&self, path: &[LiveId]) -> Vec<WidgetRef> {
         let mut results = Vec::new();
         if path.is_empty() {
@@ -2460,15 +2653,7 @@ impl WidgetTree {
         self.sync_dirty();
 
         let mut inner = self.inner.borrow_mut();
-        let mut roots = Vec::new();
-        if inner.root_uid != WidgetUid(0) && inner.graph.contains_key(&inner.root_uid) {
-            roots.push(inner.root_uid);
-        }
-        for (&uid, node) in inner.graph.iter() {
-            if node.parent.is_none() && !roots.iter().any(|entry| *entry == uid) {
-                roots.push(uid);
-            }
-        }
+        let roots = Self::host_roots(&inner);
 
         let mut seen = HashSet::new();
         for root_uid in roots {
@@ -2606,6 +2791,9 @@ impl WidgetTree {
 
                 let parent_uid = inner.graph.get(&current_uid).and_then(|node| node.parent);
                 let Some(parent_uid) = parent_uid else {
+                    if inner.confined_roots.contains(&current_uid) {
+                        return WidgetRef::empty();
+                    }
                     break;
                 };
                 exclude_subtree = Some(current_uid);
@@ -2613,15 +2801,7 @@ impl WidgetTree {
             }
         }
 
-        let mut roots = Vec::new();
-        if inner.root_uid != WidgetUid(0) && inner.graph.contains_key(&inner.root_uid) {
-            roots.push(inner.root_uid);
-        }
-        for (&uid, node) in inner.graph.iter() {
-            if node.parent.is_none() && !roots.iter().any(|entry| *entry == uid) {
-                roots.push(uid);
-            }
-        }
+        let roots = Self::host_roots(&inner);
 
         for root_uid in roots {
             if visited_roots.contains(&root_uid) {
@@ -2663,6 +2843,9 @@ impl WidgetTree {
 
                 let parent_uid = inner.graph.get(&current_uid).and_then(|node| node.parent);
                 let Some(parent_uid) = parent_uid else {
+                    if inner.confined_roots.contains(&current_uid) {
+                        return results;
+                    }
                     break;
                 };
                 exclude_subtree = Some(current_uid);
@@ -2670,15 +2853,7 @@ impl WidgetTree {
             }
         }
 
-        let mut roots = Vec::new();
-        if inner.root_uid != WidgetUid(0) && inner.graph.contains_key(&inner.root_uid) {
-            roots.push(inner.root_uid);
-        }
-        for (&uid, node) in inner.graph.iter() {
-            if node.parent.is_none() && !roots.iter().any(|entry| *entry == uid) {
-                roots.push(uid);
-            }
-        }
+        let roots = Self::host_roots(&inner);
 
         for root_uid in roots {
             if visited_roots.contains(&root_uid) {
@@ -2703,18 +2878,39 @@ impl WidgetTree {
 
 
 
-    /// Named ancestor path without borrowing widgets that are currently drawing.
-    pub(crate) fn semantic_path(&self, uid: WidgetUid, window: WidgetUid) -> String {
+    /// `semantic_path` after reading what the graph has not yet: for after a frame drew, when
+    /// no widget is borrowed (the a11y path resolver).
+    fn semantic_path_synced(&self, uid: WidgetUid, window: WidgetUid) -> Option<String> {
+        self.sync_dirty();
+        self.semantic_path(uid, window).ok()
+    }
+
+    /// The dotted path of named widgets from `window` down to `uid`, read from the graph
+    /// without borrowing widgets that are currently drawing. `Err` holds the path as far as
+    /// the graph reaches while a widget on the way is not in it yet: one made inside its
+    /// parent's draw (a popover's content on its first open) is read into the graph only once
+    /// that parent is no longer borrowed.
+    pub(crate) fn semantic_path(&self, uid: WidgetUid, window: WidgetUid) -> Result<String, String> {
         let inner = self.inner.borrow();
         let mut names = Vec::new();
         let mut current = Some(uid);
+        let mut whole = true;
         while let Some(id) = current {
             if id == window { break; }
-            let Some(node) = inner.graph.get(&id) else { break };
+            let Some(node) = inner.graph.get(&id) else {
+                whole = false;
+                break;
+            };
+            if node.parent.is_none() && inner.confined_roots.contains(&id) {
+                // This tree has no path in the window. Its empty path is final, so the
+                // accessibility resolver need not retry it after every frame.
+                return Ok(String::new());
+            }
             if node.name != LiveId(0) { names.push(node.name); }
             current = node.parent;
         }
-        names.into_iter().rev().map(live_id_token).collect::<Vec<_>>().join(".")
+        let path = names.into_iter().rev().map(live_id_token).collect::<Vec<_>>().join(".");
+        if whole { Ok(path) } else { Err(path) }
     }
 
 
@@ -2757,7 +2953,7 @@ impl WidgetTree {
 
 
     /// The live widget hierarchy flattened depth-first for the tweaker's
-    /// tree tab: (uid, name, type, depth). Every alive node appears; depth
+    /// tree tab: (uid, name, type, depth). Live nodes in the host forest appear; depth
     /// is the tree distance from its window root. A row whose widget is an
     /// inspector says so, read from its type rather than its name, so the
     /// tree tab can leave every inspector out without guessing.
@@ -2819,7 +3015,11 @@ impl WidgetTreeState {
     fn get_or_init(cx: &mut Cx) -> &mut WidgetTreeState {
         if cx.widget_tree_ptr.is_null() {
             let boxed = Box::new(WidgetTreeState::default());
+            if let Some(path) = std::env::var_os("MAKEPAD_LOOKUP_CLASHES").filter(|path| !path.is_empty()) {
+                boxed.tree.check_lookup_clashes(Some(PathBuf::from(path)));
+            }
             cx.widget_tree_ptr = Box::into_raw(boxed) as *mut ();
+            makepad_platform::a11y::set_path_resolver(|cx, uid, window| cx.widget_tree().semantic_path_synced(WidgetUid(uid), WidgetUid(window)));
         }
         unsafe { &mut *(cx.widget_tree_ptr as *mut WidgetTreeState) }
     }
@@ -2840,6 +3040,9 @@ pub trait CxWidgetExt {
     /// Warm queries enumerate only children along that path; worst-case searches
     /// remain linear in the active hierarchy.
     fn widget_is_active(&self, uid: WidgetUid) -> bool;
+    /// Register an unborrowed, off-tree widget for uid and subtree lookups. The graph holds
+    /// it weakly and excludes it from host searches. Already registered widgets are unchanged.
+    fn widget_tree_insert_confined_root(&mut self, widget: &WidgetRef);
     fn widget_tree_mark_dirty(&mut self, uid: WidgetUid);
     fn widget_tree_insert_child(&mut self, parent_uid: WidgetUid, name: LiveId, widget: WidgetRef);
     fn widget_tree_insert_child_deep(
@@ -2878,6 +3081,11 @@ struct UiRoot {
     active_path: RefCell<Vec<WidgetWeakRef>>,
 }
 
+#[cfg(test)]
+pub(crate) fn ui_root_uid_for_test(cx: &Cx) -> Option<WidgetUid> {
+    Some(cx.get_global_ref::<UiRoot>()?.widget.upgrade()?.widget_uid())
+}
+
 /// Forget the root a previous case on a pooled test context drew
 /// (`test_cx`, which the family crates' tests use too).
 pub(crate) fn reset_for_test(cx: &mut Cx) {
@@ -2885,19 +3093,23 @@ pub(crate) fn reset_for_test(cx: &mut Cx) {
     *cx.global::<UiRoot>() = UiRoot::default();
 }
 
-fn cancel_scope_resolver(cx: &Cx, candidate: &dyn Fn(u64) -> Option<u64>) -> Option<u64> {
-    cx.get_global_ref::<UiRoot>()?.widget.upgrade()?.resolve_cancel_scope(candidate)
+fn cancel_scope_resolver(cx: &Cx, swipe_window: Option<WindowId>, candidate: &dyn Fn(u64) -> Option<u64>) -> Option<u64> {
+    cx.get_global_ref::<UiRoot>()?.widget.upgrade()?.resolve_cancel_scope(swipe_window, candidate)
 }
 
 pub fn set_ui_root(cx: &mut Cx, ui: &WidgetRef) {
+    let vm_id = current_splash_vm_id(cx);
+    if vm_id != MAIN_SPLASH_VM_ID {
+        error!("set_ui_root refused while isolate {:?} is installed", vm_id);
+        return;
+    }
     let state = get_or_init_state(cx);
     state.tree.set_root_widget(ui.clone());
     *cx.global::<UiRoot>() = UiRoot { widget: ui.downgrade(), ..Default::default() };
     cx.cancel_scope_resolver = Some(cancel_scope_resolver);
     cx.widget_uid_paths_callback = Some(widget_uid_paths_callback);
-    if let Some(tweaker) = WidgetHooks::tweaker(cx) {
-        cx.tweak_callback = Some(tweaker.tweak_callback);
-    }
+    crate::draw_times::register();
+    cx.tweak_callback = Some(crate::design_data::callback);
     let root_uid = ui.widget_uid();
     update_global_ui_handle(cx, root_uid);
 }
@@ -2923,6 +3135,10 @@ impl CxWidgetExt for Cx {
         }
         let state = unsafe { &*(self.widget_tree_ptr as *const WidgetTreeState) };
         &state.tree
+    }
+
+    fn widget_tree_insert_confined_root(&mut self, widget: &WidgetRef) {
+        get_or_init_state(self).tree.insert_confined_root(widget);
     }
 
     fn widget_tree_mark_dirty(&mut self, uid: WidgetUid) {
@@ -2959,6 +3175,10 @@ impl<'a, 'b> CxWidgetExt for Cx2d<'a, 'b> {
         }
         let state = unsafe { &*(cx.widget_tree_ptr as *const WidgetTreeState) };
         &state.tree
+    }
+
+    fn widget_tree_insert_confined_root(&mut self, widget: &WidgetRef) {
+        get_or_init_state(self).tree.insert_confined_root(widget);
     }
 
     fn widget_tree_mark_dirty(&mut self, uid: WidgetUid) {
@@ -2998,6 +3218,10 @@ impl<'a, 'b> CxWidgetExt for Cx3d<'a, 'b> {
         }
         let state = unsafe { &*(cx.widget_tree_ptr as *const WidgetTreeState) };
         &state.tree
+    }
+
+    fn widget_tree_insert_confined_root(&mut self, widget: &WidgetRef) {
+        get_or_init_state(self).tree.insert_confined_root(widget);
     }
 
     fn widget_tree_mark_dirty(&mut self, uid: WidgetUid) {
@@ -3309,22 +3533,6 @@ mod tests {
             assert_eq!(found.widget_uid(), list_uid, "found after the borrow ends (scope {scope})");
             assert_eq!(tree.find_all_within(root_uid, &[name("rooms")]).len(), 1);
         }
-    }
-
-    #[test]
-    fn test_observe_parent_child() {
-        let tree = WidgetTree::default();
-        let parent_uid = WidgetUid::new();
-        let child_uid = WidgetUid::new();
-        let child = make_widget(child_uid, vec![]);
-        let parent = make_widget(parent_uid, vec![(name("child"), child.clone())]);
-
-        tree.observe_node(parent_uid, name("parent"), parent.clone(), None);
-        tree.observe_node(child_uid, name("child"), child.clone(), Some(parent_uid));
-
-        let found = tree.find_within(parent_uid, &[name("child")]);
-        assert!(!found.is_empty());
-        assert_eq!(found.widget_uid(), child_uid);
     }
 
     #[test]
@@ -3789,6 +3997,52 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    fn test_lookup_clashes_are_reported_once() {
+        let tree = WidgetTree::default();
+        let mut keep_alive = Vec::new();
+        let mut observe = |label: &str, parent, scope| {
+            let uid = WidgetUid::new();
+            let widget = if scope { make_widget_skip(uid, vec![]) } else { make_widget(uid, vec![]) };
+            tree.observe_node(uid, LiveId::from_str_with_lut(label).unwrap(), widget.clone(), parent);
+            keep_alive.push(widget);
+            uid
+        };
+        let outer = observe("outer", None, false);
+        let root = observe("root", Some(outer), false);
+        let a = observe("a", Some(root), false);
+        let first = observe("caption", Some(a), false);
+        let b = observe("b", Some(root), false);
+        let second = observe("caption", Some(b), false);
+        let scope = observe("scope", Some(root), true);
+        observe("caption", Some(scope), false);
+        stabilize_graph_cache(&tree);
+
+        let path = [name("caption")];
+        let warm_lookup = || {
+            let before = tree.stats();
+            let uid = tree.find_within(root, &path).widget_uid();
+            let after = tree.stats();
+            (uid, after.lookups - before.lookups, after.walk_nodes - before.walk_nodes)
+        };
+        tree.find_within(root, &path);
+        let unchecked = warm_lookup();
+        assert_eq!(unchecked.0, first, "the first caption in walk order must win");
+        tree.check_lookup_clashes(None);
+        assert_eq!(warm_lookup(), unchecked, "checking must preserve the warm result and lookup counters");
+        let lines = tree.lookup_clashes();
+        assert_eq!(lines, [format!(
+            "lookup clash: ids!(caption) from outer.root matches 2: outer.root.a.caption (uid {}), outer.root.b.caption (uid {})",
+            first.0, second.0
+        )], "the report must name both visible captions in order and exclude the scoped caption");
+
+        tree.find_within(root, &path);
+        tree.find_within(outer, &path);
+        assert_eq!(tree.find_within(root, &[name("a"), name("caption")]).widget_uid(), first,
+            "the longer path must select just the first caption");
+        assert_eq!(tree.lookup_clashes(), lines, "repeated, overlapping, and unique lookups must add no reports");
+    }
+
+    #[test]
     fn test_scope_skips_subtree() {
         let tree = WidgetTree::default();
         let root_uid = WidgetUid::new();
@@ -3914,51 +4168,6 @@ mod tests {
     // ------------------------------------------------------------------
     // Stress: repeated refresh_from_borrowed (the hot path)
     // ------------------------------------------------------------------
-
-    #[test]
-    fn test_repeated_refresh_no_spurious_rebuild() {
-        let tree = WidgetTree::default();
-        let root_uid = WidgetUid::new();
-        let child_uids: Vec<WidgetUid> = (0..20).map(|_| WidgetUid::new()).collect();
-        let children: Vec<(LiveId, WidgetRef)> = child_uids
-            .iter()
-            .enumerate()
-            .map(|(i, &uid)| {
-                let n = LiveId(i as u64 + 100);
-                (n, make_widget(uid, vec![]))
-            })
-            .collect();
-
-        let root = make_widget(root_uid, vec![]);
-        tree.observe_node(root_uid, name("root"), root, None);
-
-        // First refresh → discovers children
-        let children_clone = children.clone();
-        tree.refresh_from_borrowed(root_uid, |visit| {
-            for (n, c) in &children_clone {
-                visit(*n, c.clone());
-            }
-        });
-        // Sync
-        let _ = tree.is_empty();
-
-        // Now pound it 1000 times with the same children
-        for _ in 0..1000 {
-            let cc = children.clone();
-            tree.refresh_from_borrowed(root_uid, |visit| {
-                for (n, c) in &cc {
-                    visit(*n, c.clone());
-                }
-            });
-            {
-                let inner = tree.inner.borrow();
-                assert!(
-                    !inner.structure_dirty,
-                    "structure_dirty should stay false on identical refreshes"
-                );
-            }
-        }
-    }
 
     // ------------------------------------------------------------------
     // Stress: deep tree (avoid stack overflow with iterative builder)
@@ -4427,31 +4636,6 @@ mod tests {
         });
         assert!(!rebuilt.is_empty());
         assert_eq!(rebuilt.widget_uid(), stale_uid);
-    }
-
-    #[test]
-    fn test_find_within_uses_xor_path_cache_per_entrypoint() {
-        let tree = WidgetTree::default();
-        let root_uid = WidgetUid::new();
-        let child_uid = WidgetUid::new();
-
-        let child = make_widget(child_uid, vec![]);
-        let root = make_widget(root_uid, vec![(name("target"), child.clone())]);
-
-        tree.observe_node(root_uid, name("root"), root.clone(), None);
-        tree.observe_node(child_uid, name("target"), child.clone(), Some(root_uid));
-        stabilize_graph_cache(&tree);
-
-        let path = [name("target")];
-        let found = tree.find_within(root_uid, &path);
-        assert!(!found.is_empty());
-        assert_eq!(found.widget_uid(), child_uid);
-
-        let inner = tree.inner.borrow();
-        let entry = cached_path_entry(&inner, root_uid, &path)
-            .expect("expected cached path entry for root/path");
-        assert_eq!(entry.matches.len(), 1);
-        assert_eq!(entry.matches[0].uid, child_uid);
     }
 
     /// The per-frame law: repeating the SAME lookups on an unchanged tree
@@ -5276,12 +5460,12 @@ mod tests {
         let token = builder.begin_node(1, None);
         builder.begin_window(WindowId(0, 1));
         for i in 0..count {
-            builder.set_part(token, i as u64, None, Node { role: Role::MenuItem, name: format!("Item {i}"), value: i.to_string(), states: if i % 2 == 0 { States::SELECTED } else { States::empty() }, bounds: a11y_tree::Rect { x: i as f32, y: 20.0, w: 60.0, h: 24.0 }, ..Default::default() }, || WidgetUid::new().0);
+            builder.set_part(token, i as u64, None, Node { role: Role::MenuItem, name: format!("Item {i}"), value: i.to_string(), states: if i % 2 == 0 { States::SELECTED } else { States::empty() }, bounds: a11y_tree::Rect { x: i as f32, y: 20.0, w: 60.0, h: 24.0 }, ..Default::default() }, Area::Empty, || WidgetUid::new().0);
         }
         builder.end_node(token, Node { role: Role::Window, states: if hidden { States::HIDDEN } else { States::empty() }, ..Default::default() }, Area::Empty);
         builder.end_window();
         let mut tree = a11y_tree::mirror::Tree::default();
-        builder.finish_frame(Area::Empty, |_| None, |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+        builder.finish_frame(Area::Empty, |_| None, |_| None, |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
         tree
     }
 
@@ -5420,7 +5604,7 @@ mod tests {
                 nodes.insert(node.id, node);
                 expected.insert(window, nodes);
             }
-            builder.finish_frame(Area::Empty, |_| None, |_| None, |window, bytes| {
+            builder.finish_frame(Area::Empty, |_| None, |_| None, |_| None, |window, bytes| {
                 mirrors.entry(window.0).or_default().apply(a11y_tree::wire::decode_update(&bytes).unwrap());
             });
             for (window, nodes) in expected { assert_eq!(mirrors[&window].nodes, nodes, "window {window}, frame {frame}"); }

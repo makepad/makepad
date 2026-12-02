@@ -149,7 +149,7 @@ script_mod! {
             }
 
             self.pos = self.geom.pos
-            self.t = mix(self.t_min, self.t_max, self.geom.pos.xy)
+            self.set_atlas_uvs(self.geom.pos.xy)
             self.rotated_pos = rotated
 
             let half_extent = self.rect_size * self.label_scale * 0.5
@@ -297,7 +297,7 @@ impl DrawRotatedText {
         }
         self.draw_super.update_draw_vars(cx);
         self.draw_super.many_instances =
-            cx.begin_many_aligned_instances(&self.draw_super.draw_vars);
+            cx.begin_many_aligned_instances(&mut self.draw_super.draw_vars);
     }
 
     pub fn end_glyph_batch(&mut self, cx: &mut Cx2d) {

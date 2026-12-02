@@ -182,6 +182,10 @@ pub struct Dock {
     tab_bar: ScriptObjectRef,
     #[live]
     splitter: ScriptObjectRef,
+    /// A panel showing no tab bar still takes drops on its edges and middle (an app whose
+    /// one-tab panels hide their bar). Off, such a panel is no drop target.
+    #[live]
+    drop_on_hidden_tab_bars: bool,
 
     #[rust]
     needs_save: bool,
@@ -533,6 +537,24 @@ pub struct DropPosition {
     part: DropPart,
     rect: Rect,
     id: LiveId,
+}
+
+impl DropPosition {
+    /// Where on its target a drop would land.
+    pub fn part(&self) -> DropPart {
+        self.part
+    }
+
+    /// The target: a tab (`Tab`), a splitter (`Bar`), else a tab set, or the dock's root for its
+    /// outer band.
+    pub fn id(&self) -> LiveId {
+        self.id
+    }
+
+    /// The room the drop would take, as the dock's own preview shows it.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1070,10 +1092,15 @@ impl Dock {
             }
         }
         for (tab_bar_id, tab_bar) in self.tab_bars.iter() {
-            if self.hides_its_tab_bar(*tab_bar_id) {
+            let hidden = self.hides_its_tab_bar(*tab_bar_id);
+            if hidden && !self.drop_on_hidden_tab_bars {
                 continue;
             }
-            let body = panel_body(tab_bar.contents_rect, tab_bar.tab_bar.bar_rect(cx));
+            let body = if hidden {
+                tab_bar.contents_rect
+            } else {
+                panel_body(tab_bar.contents_rect, tab_bar.tab_bar.bar_rect(cx))
+            };
             if let Some((part, rect)) = drop_band(body, abs) {
                 return Some(DropPosition { part, id: *tab_bar_id, rect });
             }
@@ -1147,8 +1174,8 @@ impl Dock {
         })
     }
 
-    /// A panel with no tab bar showing is no drop target: there is nothing
-    /// to aim at and nothing to report having hit.
+    /// A panel with no tab bar showing has no tab or bar to aim at; it is
+    /// no drop target at all unless `drop_on_hidden_tab_bars` is on.
     fn hides_its_tab_bar(&self, tabs_id: LiveId) -> bool {
         matches!(
             self.dock_items.get(&tabs_id),
@@ -2807,6 +2834,12 @@ impl DockRef {
         }
     }
 
+    /// Where a drop at `abs` would land, as the dock's own drop finds it, without taking the
+    /// drag: for an app that shows its own preview and applies the drop itself.
+    pub fn drop_position(&self, cx: &Cx, abs: Vec2d) -> Option<DropPosition> {
+        self.borrow().and_then(|dock| dock.find_drop_position(cx, abs))
+    }
+
     pub fn accept_drag(&self, cx: &mut Cx, dh: DragHitEvent, dr: DragResponse) {
         if let Some(mut dock) = self.borrow_mut() {
             if let Some(pos) = dock.find_drop_position(cx, dh.abs) {
@@ -2937,6 +2970,14 @@ impl DockRef {
         None
     }
 
+    /// Returns the rect of the tab bar that holds the given tab, not the tab's own rect.
+    pub fn tab_bar_rect(&self, cx: &Cx, tab_id: LiveId) -> Option<Rect> {
+        let dock = self.borrow()?;
+        dock.find_tab_bar_of_tab(tab_id)
+            .and_then(|(tabs_id, _)| dock.tab_bars.get(&tabs_id))
+            .map(|tab_bar| tab_bar.tab_bar.bar_rect(cx))
+    }
+
     pub fn drop_target_tab_id(&self, cx: &Cx, abs: Vec2d) -> Option<LiveId> {
         if let Some(dock) = self.borrow() {
             return dock.drop_target_tab_id(cx, abs);
@@ -3004,6 +3045,20 @@ impl DockRef {
         false
     }
 
+    /// Whether the current layout contains a tab, tab set, or splitter.
+    pub fn contains_item(&self, id: LiveId) -> bool {
+        self.borrow().is_some_and(|dock| dock.dock_items.contains_key(&id))
+    }
+
+    /// The alignment of one splitter in the current layout.
+    pub fn splitter_align(&self, id: LiveId) -> Option<SplitterAlign> {
+        let dock = self.borrow()?;
+        match dock.dock_items.get(&id)? {
+            DockItem::Splitter { align, .. } => Some(*align),
+            _ => None,
+        }
+    }
+
     pub fn clone_state(&self) -> Option<HashMap<LiveId, DockItem>> {
         if let Some(dock) = self.borrow() {
             return Some(dock.dock_items.clone());
@@ -3028,8 +3083,6 @@ impl DockRef {
     }
 
     /// Starts dragging a tab, showing the grabbing cursor until the drag ends.
-    ///
-    /// On Windows the OLE drag session shows its own drag cursors instead.
     pub fn tab_start_drag(&self, cx: &mut Cx, _tab_id: LiveId, item: DragItem) {
         cx.start_dragging(vec![item]);
         cx.set_cursor(MouseCursor::Grabbing);
