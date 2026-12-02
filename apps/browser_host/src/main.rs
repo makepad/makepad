@@ -24,7 +24,7 @@ use makepad_browser_view::protocol::{self, ViewEvent, ViewOp};
 use makepad_cef::{AudioCaptureConfig, AudioEvent, BootstrapResult, Browser, CaptureTimestamp, FrameSink, SinkTarget};
 use makepad_widgets::*;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -68,6 +68,8 @@ struct Page {
     scroll_remainder: Vec2d,
     /// A paste arrived as text ahead of its key chord.
     pasted_text: bool,
+    /// Each injected paste belongs to the document that requested it.
+    paste_requests: BTreeMap<u64, u64>,
     /// The last press: when, where, and its click count.
     last_press: (f64, Vec2d, i32),
     /// Applied at the next poll once the page exists.
@@ -136,6 +138,7 @@ impl Page {
             pressed: MouseButton::empty(),
             scroll_remainder: Vec2d::default(),
             pasted_text: false,
+            paste_requests: BTreeMap::new(),
             last_press: (f64::MIN, Vec2d::default(), 0),
             dark: None,
             hidden: None,
@@ -215,11 +218,21 @@ impl Page {
         self.ensure_browser();
     }
 
-    /// A copy or cut: the selection goes on the shared clipboard and the
-    /// page runs its own command too (its copy/cut event, a cut's removal).
-    fn clipboard(browser: &mut Browser, event: &TextClipboardEvent, cut: bool) {
+    /// Answer a copy or cut with the page selection.
+    fn clipboard(browser: &mut Browser, event: &TextClipboardEvent, injected: bool, cut: bool) {
+        use cef_input::ClipboardCommand::*;
         let text = browser.selected_text();
-        let _ = if cut { browser.cut_selection() } else { browser.copy_selection() };
+        match cef_input::clipboard_command(injected, cut) {
+            PageCommand => {
+                let _ = if cut { browser.cut_selection() } else { browser.copy_selection() };
+            }
+            SelectionOnly => {}
+            SelectionThenDelete => {
+                if !text.is_empty() {
+                    let _ = browser.delete_selection();
+                }
+            }
+        }
         if !text.is_empty() {
             *event.response.borrow_mut() = Some(text);
         }
@@ -269,7 +282,14 @@ impl Page {
                 }
             }
             Event::KeyDown(key) => {
-                if !cef_input::page_takes_key_down(key, &mut self.pasted_text) {
+                let injected = cx.injected_by().is_some();
+                if !cef_input::page_takes_key_down(key, &mut self.pasted_text, injected) {
+                    if injected && key.key_code == KeyCode::KeyV {
+                        let request = cx.read_clipboard();
+                        if request != 0 {
+                            self.paste_requests.insert(request, browser.navigation_epoch());
+                        }
+                    }
                     return;
                 }
                 let modifiers = cef_input::key_event_modifiers(key);
@@ -290,6 +310,10 @@ impl Page {
             }
             Event::TextInput(text) => {
                 if text.was_paste {
+                    if cx.injected_by().is_some() {
+                        // The injected chord commits its sender's clipboard reply.
+                        return;
+                    }
                     self.pasted_text = true;
                 }
                 match cef_input::char_event_data(&text.input) {
@@ -303,8 +327,8 @@ impl Page {
                     }
                 }
             }
-            Event::TextCopy(event) => Self::clipboard(browser, event, false),
-            Event::TextCut(event) => Self::clipboard(browser, event, true),
+            Event::TextCopy(event) => Self::clipboard(browser, event, cx.injected_by().is_some(), false),
+            Event::TextCut(event) => Self::clipboard(browser, event, cx.injected_by().is_some(), true),
             _ => {}
         }
     }
@@ -364,6 +388,8 @@ impl App {
             page.evals.clear();
             page.eval_ids.clear();
             page.commands.clear();
+            page.paste_requests.clear();
+            page.pasted_text = false;
             page.pressed = MouseButton::empty();
             if self.focus == Some(view) {
                 self.focus = None;
@@ -574,6 +600,18 @@ impl AppMain for App {
                     self.audio_setup(setup);
                 }
             }
+            Event::Clipboard(reply) => {
+                for page in &mut self.pages {
+                    let Some(epoch) = page.paste_requests.remove(&reply.request) else { continue };
+                    let Some(browser) = &mut page.browser else { return };
+                    if page.view == self.focus && browser.navigation_epoch() == epoch {
+                        if let Some(text) = reply.content.text.as_deref().filter(|text| !text.is_empty()) {
+                            let _ = browser.ime_commit_text(text);
+                        }
+                    }
+                    return;
+                }
+            }
             Event::WindowGeomChange(e) => {
                 if let Some(page) = self.pages.iter_mut().find(|page| page.window.window_id().id() == e.window_id.id()) {
                     page.size = Some((e.new_geom.inner_size, e.new_geom.dpi_factor));
@@ -620,6 +658,16 @@ impl AppMain for App {
     }
 }
 
+#[cfg(target_os = "macos")]
+const BUNDLE_NAME: &str = "Makepad Browser Host";
+#[cfg(target_os = "macos")]
+const BUNDLE_IDENTIFIER: Option<&str> = Some("dev.makepad.browser-host");
+#[cfg(target_os = "macos")]
+#[used]
+#[link_section = "__TEXT,__info_plist"]
+static INFO_PLIST: [u8; app_meta::info_plist_len(BUNDLE_NAME, BUNDLE_IDENTIFIER)] =
+    app_meta::info_plist(BUNDLE_NAME, BUNDLE_IDENTIFIER);
+
 fn main() {
     if let Some(code) = makepad_cef::run_helper_if_subprocess() {
         std::process::exit(code);
@@ -629,17 +677,26 @@ fn main() {
 
 /// CEF's process bootstrap, then the hosted makepad event loop.
 pub fn app_main() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    if let Err(missing) = makepad_cef_locate::find_runtime(&exe) {
+        eprintln!("error: {missing}");
+        std::process::exit(1);
+    }
     match makepad_cef::bootstrap() {
         Ok(BootstrapResult::Continue) => {}
         Ok(BootstrapResult::Exit(code)) => std::process::exit(code),
-        Err(err) => panic!("CEF bootstrap failed: {err}"),
+        Err(err) => {
+            eprintln!("error: CEF could not start: {err}");
+            std::process::exit(1);
+        }
     }
     Cx::init_log();
     if Cx::pre_start() {
         return;
     }
     if let Err(err) = makepad_cef::prepare() {
-        panic!("CEF prepare failed: {err}");
+        eprintln!("error: CEF could not start: {err}");
+        std::process::exit(1);
     }
     let cx = Rc::new(RefCell::new(Cx::new(makepad_widgets::_app_main_event_closure!(App))));
     let studio_http = makepad_widgets::resolve_studio_http();

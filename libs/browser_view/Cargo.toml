@@ -23,4 +23,5 @@ makepad-platform = { path = "../../platform" }
 makepad-studio-protocol = { path = "../../platform/studio" }
 makepad-app-host = { path = "../app_host" }
 makepad-app-registry = { path = "../app_registry" }
+makepad-cef-locate = { path = "../cef_locate", version = "1.0.0" }
 makepad-error-log = { path = "../error_log" }

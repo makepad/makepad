@@ -19,16 +19,18 @@
 //! shared-memory audio ring on the same clock ([`BrowserViews::set_audio`],
 //! [`BrowserViews::take_audio`]).
 //!
-//! Without a built browser host, `open` returns None and says so once in
-//! the log: an app shows no page, no dialog.
+//! If the host or its Chromium runtime is missing, `open` returns None.
+//! [`BrowserViews::availability`] gives the reason to show on the page.
 
 pub mod cef_input;
 pub mod protocol;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
-use makepad_app_host::{forward_hit, ChildEvent, ChildSpec, Children, Forwarded, Home, HostAudioRing, HostRing, HostedApp, Life, RingSpec};
+use makepad_app_host::{forward_hit, ChildEvent, ChildSpec, Children, Forwarded, Home, HostAudioRing, HostRing, HostedApp, Life};
+use makepad_cef_locate::Search;
 use makepad_error_log::log;
 use makepad_platform::*;
 use makepad_studio_protocol::AppToStudio;
@@ -69,9 +71,11 @@ pub struct ViewState {
 }
 
 /// Slots of a displaying ring.
+#[cfg(not(target_arch = "wasm32"))]
 const DISPLAY_SLOTS: usize = 3;
 /// Ring textures are allocated on this grid, so a resize walks many page
 /// sizes inside one ring.
+#[cfg(not(target_arch = "wasm32"))]
 const RING_GRID: u32 = 256;
 /// The audio ring: a little over a second of 48 kHz stereo.
 const AUDIO_RING_BYTES: usize = 512 * 1024;
@@ -98,6 +102,7 @@ struct View {
     ring: Option<HostRing>,
     /// Replaced rings, kept while their frames are held or shown.
     retired: Vec<HostRing>,
+    #[cfg(not(target_arch = "wasm32"))]
     generation: u64,
     capture: Option<CaptureSpec>,
     captured: VecDeque<RingLease>,
@@ -117,6 +122,7 @@ impl View {
             ring_dirty: false,
             ring: None,
             retired: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             generation: 0,
             capture: None,
             captured: VecDeque::new(),
@@ -128,7 +134,9 @@ impl View {
 
     /// A new ring when the page outgrew the current one or the capture
     /// asks for another depth or other probes.
+    #[cfg(not(target_arch = "wasm32"))]
     fn ensure_ring(&mut self, cx: &mut Cx) {
+        use makepad_app_host::RingSpec;
         let Some((width, height)) = self.page_px else { return };
         let up = |v: u32| v.max(1).div_ceil(RING_GRID) * RING_GRID;
         let (slots, probes, capture) = match &self.capture {
@@ -155,6 +163,38 @@ impl View {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Unavailable {
+    person: String,
+    detail: String,
+}
+
+impl Unavailable {
+    fn host(message: String) -> Self {
+        Self { detail: message.clone(), person: message }
+    }
+}
+
+type Availability = Result<(), Arc<Unavailable>>;
+static AVAILABILITY: Mutex<Option<Availability>> = Mutex::new(None);
+
+fn probe_host(search: &Search) -> Result<(), Unavailable> {
+    if cfg!(target_arch = "wasm32") {
+        return Err(Unavailable::host("no browser host on the web".into()));
+    }
+    let entry = makepad_app_registry::find(protocol::HOST_APP)
+        .ok_or_else(|| Unavailable::host("no browser host in the app registry".into()))?;
+    let missing_host = || Unavailable::host(format!("the browser host is not installed ({})", entry.bin));
+    if !makepad_app_registry::is_available(entry) {
+        return Err(missing_host());
+    }
+    let exe = makepad_app_registry::binary_path(entry).ok_or_else(missing_host)?;
+    search.find_runtime(&exe).map(|_| ()).map_err(|missing| Unavailable {
+        person: missing.for_person(makepad_app_registry::repo_root().is_some()),
+        detail: missing.to_string(),
+    })
+}
+
 pub struct BrowserViews {
     children: Option<Children<(), ()>>,
     /// The profile the pages share: cookies, logins, storage.
@@ -162,8 +202,7 @@ pub struct BrowserViews {
     views: Vec<View>,
     next_view: u64,
     next_eval: u64,
-    /// Why there are no pages (said once).
-    unavailable: Option<String>,
+    search: Search,
     cursor: MouseCursor,
     /// The browser host is to be started (at the next `service`).
     start_pending: bool,
@@ -181,33 +220,44 @@ impl BrowserViews {
         } else {
             home_dir().map(|home| home.join(".makepad-cef").join(profile))
         };
-        BrowserViews { children: None, profile, views: Vec::new(), next_view: 1, next_eval: 1, unavailable: None, cursor: MouseCursor::Default, start_pending: false, closing: Vec::new() }
-    }
-
-    /// Whether pages can be shown: from a checkout the browser host's sources are there
-    /// (it starts with `cargo run`, built from them when needed, like every app);
-    /// installed, its binary is.
-    pub fn availability() -> Result<(), String> {
-        let entry = makepad_app_registry::find(protocol::HOST_APP).ok_or("no browser host in the app registry")?;
-        if makepad_app_registry::is_available(entry) {
-            Ok(())
-        } else {
-            Err(format!("the browser host is not installed ({})", entry.bin))
+        BrowserViews {
+            children: None, profile, views: Vec::new(), next_view: 1, next_eval: 1,
+            search: Search::from_env(), cursor: MouseCursor::Default,
+            start_pending: false, closing: Vec::new(),
         }
     }
 
-    /// Open a page (the browser host starts at the next `service`). None
-    /// when there is no browser host (said once).
+    #[cfg(test)]
+    fn with_search(search: Search) -> Self {
+        Self { search, ..Self::new("browser-view-test") }
+    }
+
+    fn check_availability(search: &Search) -> Availability {
+        let answer = probe_host(search).map_err(Arc::new);
+        let previous = AVAILABILITY.lock().unwrap().replace(answer.clone());
+        if let Err(why) = &answer {
+            if previous.as_ref() != Some(&answer) {
+                log!("browser view: no pages: {}", why.detail);
+            }
+        }
+        answer
+    }
+
+    /// The result of the most recent host and runtime check. The first query
+    /// checks the filesystem. Later queries read the cached answer until the
+    /// next attempt to open a page refreshes it.
+    pub fn availability() -> Result<(), String> {
+        let cached = AVAILABILITY.lock().unwrap().clone();
+        cached.unwrap_or_else(|| Self::check_availability(&Search::from_env())).map_err(|why| why.person.clone())
+    }
+
+    /// Check the installation and open a page. The host starts at the next
+    /// `service`. On failure, `availability` holds the reason for the page.
     pub fn open(&mut self, url: &str, dark: bool, background: u32) -> Option<ViewId> {
-        if self.unavailable.is_some() {
+        if Self::check_availability(&self.search).is_err() {
             return None;
         }
         if self.children.as_ref().is_none_or(|children| children.slot(&()).is_none()) {
-            if let Err(why) = Self::availability() {
-                log!("browser view: no pages: {why}");
-                self.unavailable = Some(why);
-                return None;
-            }
             self.start_pending = true;
         }
         let id = ViewId(self.next_view);
@@ -239,7 +289,7 @@ impl BrowserViews {
         // Pages arrive through their frame rings; the windows carry input.
         spec.frames_external = true;
         // Pages play sound: the host app's own mute applies to its pages.
-        spec.audio = std::env::var_os("SANDBOX_MUTE").is_none();
+        spec.audio = !audio_mute::process_muted();
         if let Some(profile) = &self.profile {
             spec.env.push((protocol::PROFILE_ENV.to_string(), profile.display().to_string()));
         }
@@ -433,6 +483,7 @@ impl BrowserViews {
             self.start(cx);
         }
         for view in &mut self.views {
+            #[cfg(not(target_arch = "wasm32"))]
             if std::mem::take(&mut view.ring_dirty) {
                 view.ensure_ring(cx);
             }
@@ -449,7 +500,9 @@ impl BrowserViews {
         if !self.views.is_empty() {
             self.send_queued();
         }
-        let changed = self.pump_rings(cx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.send_ring_setups(cx);
+        let changed = self.pump_rings();
         self.flush();
         changed
     }
@@ -490,19 +543,28 @@ impl BrowserViews {
         children.flush();
     }
 
-    /// Ring setups (once their textures are shared), new frames, sound.
-    fn pump_rings(&mut self, cx: &mut Cx) -> bool {
+    /// Ring setups, once their textures are shared (`pump_rings` flushes them).
+    /// Native only: the web has no browser host, so no view gets a ring.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn send_ring_setups(&mut self, cx: &mut Cx) {
         let connected = self.children.as_ref().is_some_and(|children| children.slot(&()).is_some_and(|slot| slot.is_connected()));
+        if !connected {
+            return;
+        }
+        for view in &mut self.views {
+            if let Some(setup) = view.ring.as_mut().and_then(|ring| ring.take_setup(cx)) {
+                if let Some(children) = &mut self.children {
+                    children.send_custom(&(), setup);
+                }
+            }
+        }
+    }
+
+    /// New frames and sound.
+    fn pump_rings(&mut self) -> bool {
         let mut changed = false;
         for view in &mut self.views {
             if let Some(ring) = &mut view.ring {
-                if connected {
-                    if let Some(setup) = ring.take_setup(cx) {
-                        if let Some(children) = &mut self.children {
-                            children.send_custom(&(), setup);
-                        }
-                    }
-                }
                 let (leases, shown) = ring.poll();
                 changed |= shown;
                 if view.capture.is_some() {
@@ -627,4 +689,42 @@ impl BrowserViews {
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|home| !home.is_empty()).map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn opening_a_page_rechecks_the_installed_runtime() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dist = std::env::temp_dir().join(format!("browser-view-cef-{}-{nonce}", std::process::id()));
+        let mut pages = BrowserViews::with_search(Search { dist_dir: Some(dist.clone()), ..Search::default() });
+        assert_eq!(pages.open("about:blank", false, 0), None, "an unavailable runtime cannot open a page");
+        let reason = BrowserViews::availability().expect_err("opening stored the reason");
+        if makepad_cef_locate::platform().is_none() {
+            assert!(!reason.is_empty(), "unsupported targets explain the failure");
+            return;
+        }
+        assert!(reason.starts_with("The Chromium (CEF) files on this computer are incomplete."), "the pane has the person's text: {reason}");
+        let library = if cfg!(target_os = "macos") {
+            "Release/Chromium Embedded Framework.framework/Chromium Embedded Framework"
+        } else if cfg!(windows) {
+            "Release/libcef.dll"
+        } else {
+            "Release/libcef.so"
+        };
+        fs::create_dir(&dist).unwrap();
+        fs::create_dir(dist.join("include")).unwrap();
+        let library = dist.join(library);
+        fs::create_dir_all(library.parent().unwrap()).unwrap();
+        fs::write(library, []).unwrap();
+
+        assert_eq!(BrowserViews::availability(), Err(reason), "a per-tab query reads the previous answer");
+        assert!(pages.open("about:blank", false, 0).is_some(), "opening again discovers the runtime");
+        assert_eq!(BrowserViews::availability(), Ok(()), "the next per-tab query sees the successful check");
+        fs::remove_dir_all(dist).unwrap();
+    }
 }

@@ -227,6 +227,55 @@ impl Drop for AccelTarget {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DropReason {
+    NoTarget,
+    RingFull,
+    BadFrame,
+    CopyFailed,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DropCount {
+    total: u64,
+    since_log: u64,
+    last_log: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PaintDrops {
+    no_target: DropCount,
+    ring_full: DropCount,
+    bad_frame: DropCount,
+    copy_failed: DropCount,
+}
+
+impl PaintDrops {
+    fn drop(&mut self, reason: DropReason, now: f64) -> Option<String> {
+        let (count, name) = match reason {
+            DropReason::NoTarget => (&mut self.no_target, "no target"),
+            DropReason::RingFull => (&mut self.ring_full, "ring full"),
+            DropReason::BadFrame => (&mut self.bad_frame, "bad frame"),
+            DropReason::CopyFailed => (&mut self.copy_failed, "copy failed"),
+        };
+        count.total += 1;
+        count.since_log += 1;
+        if count.last_log.is_some_and(|last| now - last < 5.0) {
+            return None;
+        }
+        count.last_log = Some(now);
+        let since = std::mem::take(&mut count.since_log);
+        Some(format!("paint dropped ({name}): since last log={since}, total={}", count.total))
+    }
+}
+
+impl std::fmt::Display for PaintDrops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "drops: no_target={} ring_full={} bad_frame={} copy_failed={}",
+            self.no_target.total, self.ring_full.total, self.bad_frame.total, self.copy_failed.total)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct AccelStats {
     frames: u64,
@@ -235,7 +284,7 @@ struct AccelStats {
     last_format: c_int,
     last_blit_micros: u64,
     total_blit_micros: u64,
-    dropped_no_target: u64,
+    drops: PaintDrops,
     /// Blits into the target that is registered *right now*, reset to 0 the
     /// moment a different IOSurface is registered. The embedder needs this to
     /// know when a freshly handed-over surface holds a page frame: until it
@@ -608,7 +657,6 @@ struct LifeSpanHandler {
     state: Arc<SharedBrowserState>,
 }
 
-#[repr(C)]
 /// Told once when something CEF was asked to do is done. Holds a flag the
 /// asker polls while turning the loop; the object lives as long as CEF
 /// holds a reference to it.
@@ -794,7 +842,10 @@ pub struct AcceleratedStats {
     pub last_format: i32,
     pub last_blit_micros: u64,
     pub total_blit_micros: u64,
-    pub dropped_no_target: u64,
+    pub no_target: u64,
+    pub ring_full: u64,
+    pub bad_frame: u64,
+    pub copy_failed: u64,
     /// Blits into the currently registered target since it was registered.
     /// `0` means the surface handed to `set_accelerated_target` is still
     /// blank — show the previous one until this turns non-zero.
@@ -815,78 +866,22 @@ unsafe fn load_symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T> {
     Ok(*symbol)
 }
 
-#[cfg(target_os = "macos")]
-fn framework_dir_for_bundle_executable(executable: &Path) -> Option<PathBuf> {
-    let macos_dir = executable.parent()?;
-    let contents_dir = macos_dir.parent()?;
-    let bundle_dir = contents_dir.parent()?;
-    if macos_dir.file_name().and_then(|value| value.to_str()) != Some("MacOS")
-        || contents_dir.file_name().and_then(|value| value.to_str()) != Some("Contents")
-        || bundle_dir.extension().and_then(|value| value.to_str()) != Some("app")
-    {
-        return None;
-    }
-
-    let bundle_parent = bundle_dir.parent()?;
-    if bundle_parent.file_name().and_then(|value| value.to_str()) == Some("Frameworks") {
-        Some(bundle_parent.join("Chromium Embedded Framework.framework"))
-    } else {
-        Some(
-            contents_dir
-                .join("Frameworks")
-                .join("Chromium Embedded Framework.framework"),
-        )
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn distribution_runtime_paths() -> Result<RuntimePaths> {
-    let framework_dir = match env::var_os("MAKEPAD_CEF_FRAMEWORK_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => crate::distribution::find().map_err(Error::new)?
-            .join("Release/Chromium Embedded Framework.framework"),
+fn runtime_paths() -> Result<RuntimePaths> {
+    let exe = env::current_exe().unwrap_or_default();
+    let paths = makepad_cef_locate::find_runtime(&exe).map_err(|err| Error::new(err.to_string()))?;
+    #[cfg(target_os = "macos")]
+    let paths = RuntimePaths {
+        framework_bin: paths.library,
+        framework_dir: paths.module_dir,
+        _resources_dir: paths.resources_dir,
     };
-    let framework_bin = env::var_os("MAKEPAD_CEF_FRAMEWORK_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| framework_dir.join("Chromium Embedded Framework"));
-    let resources_dir = env::var_os("MAKEPAD_CEF_RESOURCES_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| framework_dir.join("Resources"));
-    Ok(RuntimePaths {
-        framework_bin,
-        framework_dir,
-        _resources_dir: resources_dir,
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn runtime_paths() -> Result<RuntimePaths> {
-    if let Ok(current_executable) = env::current_exe() {
-        if let Some(framework_dir) = framework_dir_for_bundle_executable(&current_executable) {
-            let framework_bin = framework_dir.join("Chromium Embedded Framework");
-            let resources_dir = framework_dir.join("Resources");
-            if framework_bin.exists() && resources_dir.exists() {
-                return Ok(RuntimePaths {
-                    framework_bin,
-                    framework_dir,
-                    _resources_dir: resources_dir,
-                });
-            }
-        }
-    }
-
-    distribution_runtime_paths()
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-fn runtime_paths() -> Result<RuntimePaths> {
-    let dist_dir = crate::distribution::find().map_err(Error::new)?;
-    let module_dir = dist_dir.join("Release");
-    Ok(RuntimePaths {
-        libcef: module_dir.join(if cfg!(windows) { "libcef.dll" } else { "libcef.so" }),
-        resources_dir: dist_dir.join("Resources"),
-        module_dir,
-    })
+    #[cfg(any(windows, target_os = "linux"))]
+    let paths = RuntimePaths {
+        libcef: paths.library,
+        module_dir: paths.module_dir,
+        resources_dir: paths.resources_dir,
+    };
+    Ok(paths)
 }
 
 /// The Windows distribution keeps `Resources/` (icudtl.dat, the pak files,
@@ -1391,7 +1386,9 @@ fn chromium_switches() -> Vec<String> {
         "--disable-background-networking",
         "--disable-sync",
         "--disable-component-update",
-        "--disable-features=OptimizationHints,InterestFeedContentSuggestions,NativeNotifications,SystemNotifications",
+        // MacAppCodeSignClone: synthetic bundles are never updated in place, and the clone's hard
+        // link to the main executable trips check_helper_bundle's nlink check.
+        "--disable-features=OptimizationHints,InterestFeedContentSuggestions,NativeNotifications,SystemNotifications,MacAppCodeSignClone",
         "--disable-notifications",
         "--gcm-checkin-url=http://127.0.0.1:9/checkin",
         "--gcm-registration-url=http://127.0.0.1:9/register",
@@ -1651,7 +1648,45 @@ pub fn initialization_error() -> Option<String> {
     INITIALIZATION_ERROR.lock().unwrap().clone()
 }
 
+#[cfg(target_os = "macos")]
+fn check_loose_plists(start: &Path) -> Result<()> {
+    for dir in start.ancestors() {
+        let plist = dir.join("Info.plist");
+        match std::fs::symlink_metadata(&plist) {
+            Ok(_) => return Err(Error::new(format!(
+                "{} makes this build folder an unsigned app bundle (older Makepad builds wrote it); delete that file",
+                plist.display()
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::new(format!("failed to inspect {}: {err}", plist.display()))),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn check_executable_plists(executable: &Path) -> Result<()> {
+    let dir = enclosing_app_bundle(executable).unwrap_or(executable).parent()
+        .ok_or_else(|| Error::new("CEF executable has no parent directory"))?;
+    check_loose_plists(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn checked_current_exe() -> Result<PathBuf> {
+    let exe = env::current_exe()
+        .map_err(|err| Error::new(format!("failed to resolve current executable: {err}")))?;
+    check_executable_plists(&exe)?;
+    let real = exe.canonicalize()
+        .map_err(|err| Error::new(format!("failed to resolve {}: {err}", exe.display())))?;
+    if real != exe {
+        check_executable_plists(&real)?;
+    }
+    Ok(real)
+}
+
 fn ensure_initialized() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let current_exe = checked_current_exe()?;
     let runtime = runtime()?;
     let state = runtime.state.lock().unwrap();
     if state.shutting_down {
@@ -1675,8 +1710,10 @@ fn ensure_initialized() -> Result<()> {
     platform_prepare()?;
 
     let args = MainArgsStorage::current_process()?;
+    #[cfg(not(target_os = "macos"))]
     let current_exe = env::current_exe()
         .map_err(|err| Error::new(format!("failed to resolve current executable: {err}")))?;
+    #[cfg(not(target_os = "macos"))]
     let current_exe = current_exe.canonicalize().unwrap_or(current_exe);
     // A STABLE on-disk profile by default, so cookies/logins/localStorage
     // survive restarts (the per-pid temp dir made every launch incognito:
@@ -1695,10 +1732,12 @@ fn ensure_initialized() -> Result<()> {
     let (helper_executable, log_file, main_bundle, framework_dir) = {
         let synthetic_bundle =
             ensure_synthetic_app_bundle(&runtime_paths()?, &current_exe)?;
-        if let Some(root) = synthetic_bundle.bundle_dir.parent() {
-            remove_unused_synthetic_bundles(root);
-        }
-        let outside = !is_running_inside_app_bundle(&current_exe);
+        let root = synthetic_bundle.bundle_dir.parent()
+            .ok_or_else(|| Error::new("CEF helper bundle has no parent directory"))?;
+        let (files, bytes) = check_helper_bundle(root, &synthetic_bundle.bundle_dir)?;
+        say!("[makepad-cef] helper bundle {}: {files} files, {bytes} bytes", root.display());
+        remove_unused_synthetic_bundles(root);
+        let outside = enclosing_app_bundle(&current_exe).is_none();
         (
             synthetic_bundle.helper_executable.to_string_lossy().to_string(),
             synthetic_bundle.log_file.to_string_lossy().to_string(),
@@ -2012,7 +2051,7 @@ fn write_if_changed(path: &PathBuf, content: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn copy_executable(source: &PathBuf, destination: &PathBuf, hard_link: bool) -> Result<()> {
+fn copy_executable(source: &Path, destination: &Path) -> Result<()> {
     if source == destination {
         return Ok(());
     }
@@ -2061,13 +2100,7 @@ fn copy_executable(source: &PathBuf, destination: &PathBuf, hard_link: bool) -> 
         }
     }
 
-    if hard_link && std::fs::hard_link(source, destination).is_ok() {
-        return Ok(());
-    }
-
-    // The main bundle keeps a real copy: exec'ing a hard link to a freshly
-    // built binary got the process killed by taskgated ("Code Signature
-    // Invalid") on its first launch. Helpers fall back to copying across volumes.
+    // A separate inode keeps macOS's code checks inside the helper bundle.
     std::fs::copy(source, destination).map_err(|err| {
         Error::new(format!(
             "failed to copy {} to {}: {err}",
@@ -2084,13 +2117,12 @@ fn copy_executable(source: &PathBuf, destination: &PathBuf, hard_link: bool) -> 
             destination.display()
         ))
     })?;
-    if let Ok(modified) = metadata.modified() {
-        let _ = std::fs::File::options()
-            .write(true)
-            .open(destination)
-            .and_then(|file| file.set_modified(modified));
-    }
-    Ok(())
+    let modified = metadata.modified().map_err(|err| {
+        Error::new(format!("failed to read modification time of {}: {err}", source.display()))
+    })?;
+    std::fs::File::open(destination)
+        .and_then(|file| file.set_modified(modified))
+        .map_err(|err| Error::new(format!("failed to set modification time of {}: {err}", destination.display())))
 }
 
 #[cfg(target_os = "macos")]
@@ -2269,6 +2301,53 @@ fn ensure_synthetic_app_bundle(
     runtime_paths: &RuntimePaths,
     main_executable: &PathBuf,
 ) -> Result<SyntheticAppBundle> {
+    ensure_synthetic_app_bundle_in(&synthetic_bundle_base(), &runtime_paths.framework_dir, main_executable)
+}
+
+#[cfg(target_os = "macos")]
+fn check_helper_bundle(root: &Path, bundle: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    check_loose_plists(root)?;
+    let physical_root = root.canonicalize()
+        .map_err(|err| Error::new(format!("failed to resolve {}: {err}", root.display())))?;
+    if physical_root != root {
+        check_loose_plists(&physical_root)?;
+    }
+
+    let mut files = 0;
+    let mut bytes = 0;
+    let mut pending = vec![bundle.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let inspect_error = |err| Error::new(format!("failed to inspect {}: {err}", path.display()));
+        let metadata = std::fs::symlink_metadata(&path).map_err(inspect_error)?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path).map_err(inspect_error)? {
+                pending.push(entry.map_err(inspect_error)?.path());
+            }
+        } else if path == bundle {
+            return Err(Error::new(format!("{} is not a bundle directory", path.display())));
+        } else if metadata.is_file() {
+            let names = metadata.nlink();
+            if names != 1 {
+                return Err(Error::new(format!(
+                    "{} has {names} names; each CEF helper must be its own file (another name can put a build folder in reach of macOS's code checks); delete {} and start again",
+                    path.display(), root.display()
+                )));
+            }
+            files += 1;
+            bytes += metadata.len();
+        }
+    }
+    Ok((files, bytes))
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_synthetic_app_bundle_in(
+    base: &Path,
+    source_framework: &PathBuf,
+    main_executable: &Path,
+) -> Result<SyntheticAppBundle> {
     let app_name = main_executable
         .file_stem()
         .and_then(|value| value.to_str())
@@ -2279,7 +2358,13 @@ fn ensure_synthetic_app_bundle(
     // process (see `synthetic_bundle_root`, `hold_synthetic_bundle`). The
     // bundle's executable keeps the app's own name, so everything keyed by
     // that name (the CEF profile, the bundle id) stays as it was.
-    let root_dir = synthetic_bundle_root(main_executable, app_name);
+    let root_dir = synthetic_bundle_root(base, main_executable, app_name);
+    if let Some(app) = enclosing_app_bundle(main_executable)
+        .filter(|app| app.parent() == Some(root_dir.as_path()))
+    {
+        // Inspect an existing in-bundle launch before any layout repairs can change its files.
+        check_helper_bundle(&root_dir, app)?;
+    }
     std::fs::create_dir_all(&root_dir)
         .map_err(|err| Error::new(format!("failed to create {}: {err}", root_dir.display())))?;
     hold_synthetic_bundle(&root_dir)?;
@@ -2310,8 +2395,8 @@ fn ensure_synthetic_app_bundle(
     let main_pkginfo = contents_dir.join("PkgInfo");
     let log_file = root_dir.join("cef.log");
 
-    copy_executable(main_executable, &main_bundle_executable, false)?;
-    ensure_framework_bundle_layout(&runtime_paths.framework_dir, &framework_dir)?;
+    copy_executable(main_executable, &main_bundle_executable)?;
+    ensure_framework_bundle_layout(source_framework, &framework_dir)?;
 
     write_if_changed(
         &main_info_plist,
@@ -2346,7 +2431,7 @@ fn ensure_synthetic_app_bundle(
 
         // current_exe is the standalone app, or the Relax loader hosting it.
         // Both dispatch --type= before any application/loader initialization.
-        copy_executable(main_executable, &helper_binary, true)?;
+        copy_executable(main_executable, &helper_binary)?;
         write_if_changed(
             &helper_info_plist,
             &helper_bundle_info_plist(&helper_name, &helper_name, &helper_bundle_id),
@@ -2379,24 +2464,24 @@ fn synthetic_bundle_base() -> PathBuf {
 #[cfg(target_os = "macos")]
 const SYNTHETIC_BUNDLE_LOCK: &str = "bundle.lock";
 
+#[cfg(target_os = "macos")]
+const SYNTHETIC_BUNDLE_LAYOUT: u32 = 2;
+
 /// The directory of `main_executable`'s synthetic bundle. Already running
 /// from one, it is that one's. Otherwise it is named for this exact build:
 /// the executable's canonical path, size and modification time. Two builds
 /// (a copy elsewhere, a rebuild) launched together each get their own, so
 /// neither replaces the other's executable while it starts or runs.
 #[cfg(target_os = "macos")]
-fn synthetic_bundle_root(main_executable: &Path, app_name: &str) -> PathBuf {
-    let base = synthetic_bundle_base();
-    let inside = main_executable
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
+fn synthetic_bundle_root(base: &Path, main_executable: &Path, app_name: &str) -> PathBuf {
+    let inside = enclosing_app_bundle(main_executable)
         .and_then(Path::parent)
         .filter(|root| {
-            is_running_inside_app_bundle(&main_executable.to_path_buf())
-                && root.parent().and_then(|parent| parent.canonicalize().ok()) == base.canonicalize().ok()
+            root.parent().and_then(|parent| parent.canonicalize().ok())
+                .is_some_and(|parent| base.canonicalize().ok().as_ref() == Some(&parent))
         });
     if let Some(root) = inside {
+        // The launch check guards in-bundle starts because this path skips the layout version.
         return root.to_path_buf();
     }
     let canonical = main_executable.canonicalize().unwrap_or_else(|_| main_executable.to_path_buf());
@@ -2421,7 +2506,8 @@ fn build_key(path: &str, len: u64, modified_ns: u128) -> u64 {
     let bytes = path
         .bytes()
         .chain(len.to_le_bytes())
-        .chain(modified_ns.to_le_bytes());
+        .chain(modified_ns.to_le_bytes())
+        .chain(SYNTHETIC_BUNDLE_LAYOUT.to_le_bytes());
     for byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -2507,19 +2593,12 @@ fn remove_unused_synthetic_bundles(keep: &Path) {
 }
 
 #[cfg(target_os = "macos")]
-fn is_running_inside_app_bundle(executable: &PathBuf) -> bool {
-    let Some(macos_dir) = executable.parent() else {
-        return false;
-    };
-    let Some(contents_dir) = macos_dir.parent() else {
-        return false;
-    };
-    let Some(bundle_dir) = contents_dir.parent() else {
-        return false;
-    };
-    macos_dir.file_name().and_then(|value| value.to_str()) == Some("MacOS")
-        && contents_dir.file_name().and_then(|value| value.to_str()) == Some("Contents")
-        && bundle_dir.extension().and_then(|value| value.to_str()) == Some("app")
+fn enclosing_app_bundle(executable: &Path) -> Option<&Path> {
+    let macos_dir = executable.parent()?;
+    let contents_dir = macos_dir.parent()?;
+    let bundle_dir = contents_dir.parent()?;
+    (macos_dir.ends_with("Contents/MacOS") && bundle_dir.extension().is_some_and(|ext| ext == "app"))
+        .then_some(bundle_dir)
 }
 
 
@@ -2544,6 +2623,7 @@ pub fn prepare() -> Result<()> {
     return platform_prepare();
     #[cfg(target_os = "macos")]
     {
+        checked_current_exe()?;
         // Loading the framework swaps the process allocator (a library constructor, see
         // makepad-alloc-epoch): a free on another thread inside that window crashes the process.
         // Under the HAL the app thread runs next to the HAL's main thread, so the load happens
@@ -3389,6 +3469,19 @@ unsafe extern "system" fn render_on_popup_size(
     release_param(browser);
 }
 
+// Read expensive details (e.g. the HAL's last error) only when the line is due.
+// Release the stats lock before writing to stderr.
+macro_rules! paint_drop {
+    ($state:ident, $reason:ident, $($detail:tt)+) => {{
+        let line = $state.accel.lock().unwrap().drops.drop(
+            DropReason::$reason, $state.capture_clock.0.elapsed().as_secs_f64(),
+        );
+        if let Some(line) = line {
+            say!("[makepad-cef] {line}: {}", format_args!($($detail)+));
+        }
+    }};
+}
+
 unsafe extern "system" fn render_on_paint(
     self_: *mut ffi::cef_render_handler_t,
     browser: *mut ffi::cef_browser_t,
@@ -3400,11 +3493,15 @@ unsafe extern "system" fn render_on_paint(
     height: c_int,
 ) {
     release_param(browser);
-    if type_ != ffi::PET_VIEW || buffer.is_null() || width <= 0 || height <= 0 {
+    if type_ != ffi::PET_VIEW {
         return;
     }
     let render = self_ as *mut RenderHandler;
     let state: &SharedBrowserState = &(*render).state;
+    if buffer.is_null() || width <= 0 || height <= 0 {
+        paint_drop!(state, BadFrame, "software paint {width}x{height}, null buffer={}", buffer.is_null());
+        return;
+    }
     let timestamp = state.capture_timestamp(state.navigation_epoch.load(Ordering::Acquire));
     #[cfg(any(target_os = "linux", windows))]
     if let Some(sink) = state.frame_sink.lock().unwrap().clone() {
@@ -3454,19 +3551,24 @@ unsafe extern "system" fn render_on_accelerated_paint(
     info: *const c_void,
 ) {
     release_param(browser);
-    if type_ != ffi::PET_VIEW || info.is_null() {
+    if type_ != ffi::PET_VIEW {
         return;
     }
-    let info = &*(info as *const ffi::cef_accelerated_paint_info_t);
     let render = self_ as *mut RenderHandler;
     let state = &(*render).state;
+    let Some(info) = (info as *const ffi::cef_accelerated_paint_info_t).as_ref() else {
+        paint_drop!(state, BadFrame, "missing accelerated paint info");
+        return;
+    };
     let iosurface = info.shared_texture_io_surface;
     if iosurface.is_null() {
+        paint_drop!(state, BadFrame, "null IOSurface");
         return;
     }
     let width = IOSurfaceGetWidth(iosurface);
     let height = IOSurfaceGetHeight(iosurface);
     if width == 0 || height == 0 {
+        paint_drop!(state, BadFrame, "IOSurface {width}x{height}");
         return;
     }
 
@@ -3477,11 +3579,11 @@ unsafe extern "system" fn render_on_accelerated_paint(
     }
 
     let started = std::time::Instant::now();
-    let mut blitted = false;
-    let mut copied = (0usize, 0usize);
     let target = state.accel_target.lock().unwrap().clone();
-    if let Some(metal) = metal_blit() {
-        if let Some(target) = target.as_ref() {
+    let blit = match (target.as_ref(), metal_blit()) {
+        (None, _) => Err((DropReason::NoTarget, "no registered IOSurface target")),
+        (Some(_), None) => Err((DropReason::CopyFailed, "Metal blit unavailable")),
+        (Some(target), Some(metal)) => {
             // Blits need identical pixel formats on both sides, so the pool
             // surface is viewed with the destination's BGRA8 format. CEF on
             // macOS reports BGRA_8888; the format is recorded in the stats so
@@ -3493,7 +3595,9 @@ unsafe extern "system" fn render_on_accelerated_paint(
                 height,
                 MTL_PIXEL_FORMAT_BGRA8_UNORM,
             );
-            if !source.is_null() {
+            if source.is_null() {
+                Err((DropReason::CopyFailed, "null Metal source texture"))
+            } else {
                 let copy_width = width.min(target.width) as u64;
                 let copy_height = height.min(target.height) as u64;
                 let command_buffer: ObjcId = msg_send![metal.queue(), commandBuffer];
@@ -3520,14 +3624,14 @@ unsafe extern "system" fn render_on_accelerated_paint(
                 let () = msg_send![command_buffer, commit];
                 let () = msg_send![command_buffer, waitUntilCompleted];
                 let () = msg_send![source, release];
-                copied = (copy_width as usize, copy_height as usize);
-                blitted = true;
+                Ok((copy_width as usize, copy_height as usize))
             }
         }
-    }
+    };
     let micros = started.elapsed().as_micros() as u64;
 
-    let stats = {
+    let trace = cef_debug();
+    let (drop_line, report) = {
         let current = state.accel_target.lock().unwrap();
         // Resizing may have replaced the target while this copy ran; old pixels must never
         // promote a newly allocated surface in the app.
@@ -3537,52 +3641,50 @@ unsafe extern "system" fn render_on_accelerated_paint(
         stats.last_width = width;
         stats.last_height = height;
         stats.last_format = info.format;
-        if blitted {
-            stats.last_blit_micros = micros;
-            stats.total_blit_micros += micros;
-            if current_target {
-                stats.target_frames += 1;
-                stats.last_copy_width = copied.0;
-                stats.last_copy_height = copied.1;
+        let drop_line = match blit {
+            Ok((copy_width, copy_height)) => {
+                stats.last_blit_micros = micros;
+                stats.total_blit_micros += micros;
+                if current_target {
+                    stats.target_frames += 1;
+                    stats.last_copy_width = copy_width;
+                    stats.last_copy_height = copy_height;
+                }
+                None
             }
-        } else {
-            stats.dropped_no_target += 1;
-        }
-        *stats
-    };
-        // Measured evidence of the GPU path: frames 1, 2, 10, 100, 1000... are
-        // logged unconditionally (every frame with the `cef` topic).
+            Err((reason, detail)) => stats.drops.drop(reason, state.capture_clock.0.elapsed().as_secs_f64())
+                .map(|line| (line, detail)),
+        };
         let milestone = matches!(stats.frames, 1 | 2 | 10 | 100 | 1000 | 10000 | 100000);
-        let trace = cef_debug();
-        if milestone || trace {
-            let message = format!(
-                "accelerated paint #{}: IOSurface {}x{} format={} ({}) iosurface_pixel_format=0x{:08x} coded_size={}x{} visible_rect={:?} blit={}us (copied={}, no-target drops={})",
-                stats.frames,
-                width,
-                height,
-                info.format,
-                if info.format == ffi::CEF_COLOR_TYPE_BGRA_8888 { "BGRA_8888" } else { "RGBA_8888" },
-                IOSurfaceGetPixelFormat(iosurface),
-                info.extra.coded_size.width,
-                info.extra.coded_size.height,
-                (
-                    info.extra.visible_rect.x,
-                    info.extra.visible_rect.y,
-                    info.extra.visible_rect.width,
-                    info.extra.visible_rect.height
-                ),
-                micros,
-                blitted,
-                stats.dropped_no_target
-            );
-            if trace {
-                makepad_error_log::trace!("cef", "{}", message);
-            } else {
-                say!("[makepad-cef] {message}");
-            }
+        (drop_line, (milestone || trace).then(|| (stats.frames, stats.drops)))
+    };
+    if let Some((line, detail)) = drop_line {
+        say!("[makepad-cef] {line}: {detail}");
+    }
+    if let Some((frames, drops)) = report {
+        let message = format!(
+            "accelerated paint #{frames}: IOSurface {width}x{height} format={} ({}) iosurface_pixel_format=0x{:08x} coded_size={}x{} visible_rect={:?} blit={micros}us (copied={}, {drops})",
+            info.format,
+            if info.format == ffi::CEF_COLOR_TYPE_BGRA_8888 { "BGRA_8888" } else { "RGBA_8888" },
+            IOSurfaceGetPixelFormat(iosurface),
+            info.extra.coded_size.width,
+            info.extra.coded_size.height,
+            (
+                info.extra.visible_rect.x,
+                info.extra.visible_rect.y,
+                info.extra.visible_rect.width,
+                info.extra.visible_rect.height
+            ),
+            blit.is_ok(),
+        );
+        if trace {
+            makepad_error_log::trace!("cef", "{}", message);
+        } else {
+            say!("[makepad-cef] {message}");
         }
+    }
 
-    if blitted {
+    if blit.is_ok() {
         state.accel_frames.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -3602,23 +3704,23 @@ unsafe extern "system" fn render_on_accelerated_paint(
 ) {
     use makepad_hal::dmabuf::copy;
     release_param(browser);
-    if type_ != ffi::PET_VIEW || info.is_null() {
+    if type_ != ffi::PET_VIEW {
         return;
     }
-    let info = &*(info as *const ffi::cef_accelerated_paint_info_t);
     let render = self_ as *mut RenderHandler;
     let state = &(*render).state;
+    let Some(info) = (info as *const ffi::cef_accelerated_paint_info_t).as_ref() else {
+        paint_drop!(state, BadFrame, "missing accelerated paint info");
+        return;
+    };
     let (width, height) = (info.extra.coded_size.width.max(0) as usize, info.extra.coded_size.height.max(0) as usize);
     if info.plane_count != 1 || info.planes[0].fd < 0 || width == 0 || height == 0 {
-        let mut stats = state.accel.lock().unwrap();
-        stats.dropped_no_target += 1;
-        if stats.dropped_no_target == 1 {
-            say!("[makepad-cef] accelerated paint with {} planes, {width}x{height}: not taken", info.plane_count);
-        }
+        paint_drop!(state, BadFrame, "DMA-BUF {width}x{height}, planes={}, invalid fd={}",
+            info.plane_count, info.plane_count == 1 && info.planes[0].fd < 0);
         return;
     }
     let Some(sink) = state.frame_sink.lock().unwrap().clone() else {
-        state.accel.lock().unwrap().dropped_no_target += 1;
+        paint_drop!(state, NoTarget, "accelerated paint without a sink");
         return;
     };
     let timestamp = state.capture_timestamp(state.navigation_epoch.load(Ordering::Acquire));
@@ -3632,45 +3734,35 @@ unsafe extern "system" fn render_on_accelerated_paint(
         stride: plane.stride as u64,
     };
     let Some(target) = sink.acquire(width, height) else {
-        state.accel.lock().unwrap().dropped_no_target += 1;
+        paint_drop!(state, RingFull, "accelerated paint {width}x{height}");
         return;
     };
     let started = std::time::Instant::now();
-    let fd = std::os::fd::BorrowedFd::borrow_raw(plane.fd);
-    let probes = match copy::copy(fd, layout, target.handle, &sink.probes()) {
-        Ok(probes) => probes,
-        Err(error) => {
-            sink.abandon(target.slot);
-            let mut stats = state.accel.lock().unwrap();
-            stats.dropped_no_target += 1;
-            if stats.dropped_no_target < 4 {
-                say!("[makepad-cef] accelerated paint into sink slot {}: {error}", target.slot);
-            }
-            return;
-        }
-    };
+    // the HAL's op: the copy's device and the registered slots are the loader's
+    let points: Vec<u32> = sink.probes().iter().flatten().copied().collect();
+    let mut read = vec![0u8; points.len() / 2 * 4];
+    if makepad_hal::dmabuf::hal_dmabuf_copy(plane.fd, &layout.to_words(), target.handle, &points, &mut read) < 0 {
+        sink.abandon(target.slot);
+        paint_drop!(state, CopyFailed, "accelerated paint into sink slot {}: {}", target.slot, dmabuf_error());
+        return;
+    }
     let micros = started.elapsed().as_micros() as u64;
     let copied = (width.min(target.width), height.min(target.height));
-    sink.publish(target.slot, copied, timestamp, &probes.iter().map(|p| luminance(p[0], p[1], p[2])).collect::<Vec<_>>());
+    sink.publish(target.slot, copied, timestamp, &read.chunks_exact(4).map(|p| luminance(p[0], p[1], p[2])).collect::<Vec<_>>());
     sink_stats(state, width, height, copied, micros, target.slot);
 }
 
 /// Software paint into a sink (Linux): the CPU frame goes up into the slot.
 #[cfg(target_os = "linux")]
 fn sink_upload(state: &SharedBrowserState, sink: &dyn crate::FrameSink, pixels: &[u8], width: usize, height: usize, timestamp: CaptureTimestamp) {
-    use makepad_hal::dmabuf::copy;
     let Some(target) = sink.acquire(width, height) else {
-        state.accel.lock().unwrap().dropped_no_target += 1;
+        paint_drop!(state, RingFull, "software paint {width}x{height}");
         return;
     };
     let started = std::time::Instant::now();
-    if let Err(error) = copy::upload(target.handle, pixels, width as u32, height as u32, width * 4) {
+    if makepad_hal::dmabuf::hal_dmabuf_upload(target.handle, pixels, width as u32, height as u32, width as u64 * 4) < 0 {
         sink.abandon(target.slot);
-        let mut stats = state.accel.lock().unwrap();
-        stats.dropped_no_target += 1;
-        if stats.dropped_no_target < 4 {
-            say!("[makepad-cef] software paint into sink slot {}: {error}", target.slot);
-        }
+        paint_drop!(state, CopyFailed, "software paint into sink slot {}: {}", target.slot, dmabuf_error());
         return;
     }
     let micros = started.elapsed().as_micros() as u64;
@@ -3702,24 +3794,27 @@ unsafe extern "system" fn render_on_accelerated_paint(
 ) {
     use makepad_hal::shared_texture;
     release_param(browser);
-    if type_ != ffi::PET_VIEW || info.is_null() {
+    if type_ != ffi::PET_VIEW {
         return;
     }
-    let info = &*(info as *const ffi::cef_accelerated_paint_info_t);
     let render = self_ as *mut RenderHandler;
     let state = &(*render).state;
+    let Some(info) = (info as *const ffi::cef_accelerated_paint_info_t).as_ref() else {
+        paint_drop!(state, BadFrame, "missing accelerated paint info");
+        return;
+    };
     let (width, height) = (info.extra.coded_size.width.max(0) as usize, info.extra.coded_size.height.max(0) as usize);
     if info.shared_texture_handle.is_null() || width == 0 || height == 0 {
-        state.accel.lock().unwrap().dropped_no_target += 1;
+        paint_drop!(state, BadFrame, "shared texture {width}x{height}, null handle={}", info.shared_texture_handle.is_null());
         return;
     }
     let Some(sink) = state.frame_sink.lock().unwrap().clone() else {
-        state.accel.lock().unwrap().dropped_no_target += 1;
+        paint_drop!(state, NoTarget, "accelerated paint without a sink");
         return;
     };
     let timestamp = state.capture_timestamp(state.navigation_epoch.load(Ordering::Acquire));
     let Some(target) = sink.acquire(width, height) else {
-        state.accel.lock().unwrap().dropped_no_target += 1;
+        paint_drop!(state, RingFull, "accelerated paint {width}x{height}");
         return;
     };
     let started = std::time::Instant::now();
@@ -3727,11 +3822,7 @@ unsafe extern "system" fn render_on_accelerated_paint(
         Ok(probes) => probes,
         Err(error) => {
             sink.abandon(target.slot);
-            let mut stats = state.accel.lock().unwrap();
-            stats.dropped_no_target += 1;
-            if stats.dropped_no_target < 4 {
-                say!("[makepad-cef] accelerated paint into sink slot {}: {error}", target.slot);
-            }
+            paint_drop!(state, CopyFailed, "accelerated paint into sink slot {}: {error}", target.slot);
             return;
         }
     };
@@ -3746,17 +3837,13 @@ unsafe extern "system" fn render_on_accelerated_paint(
 fn sink_upload(state: &SharedBrowserState, sink: &dyn crate::FrameSink, pixels: &[u8], width: usize, height: usize, timestamp: CaptureTimestamp) {
     use makepad_hal::shared_texture;
     let Some(target) = sink.acquire(width, height) else {
-        state.accel.lock().unwrap().dropped_no_target += 1;
+        paint_drop!(state, RingFull, "software paint {width}x{height}");
         return;
     };
     let started = std::time::Instant::now();
     if let Err(error) = shared_texture::upload(target.handle, pixels, width as u32, height as u32, width * 4) {
         sink.abandon(target.slot);
-        let mut stats = state.accel.lock().unwrap();
-        stats.dropped_no_target += 1;
-        if stats.dropped_no_target < 4 {
-            say!("[makepad-cef] software paint into sink slot {}: {error}", target.slot);
-        }
+        paint_drop!(state, CopyFailed, "software paint into sink slot {}: {error}", target.slot);
         return;
     }
     let micros = started.elapsed().as_micros() as u64;
@@ -3773,15 +3860,23 @@ fn sink_upload(state: &SharedBrowserState, sink: &dyn crate::FrameSink, pixels: 
     sink_stats(state, width, height, copied, micros, target.slot);
 }
 
+/// The HAL's text for this thread's last failed DMA-BUF op.
+#[cfg(target_os = "linux")]
+fn dmabuf_error() -> String {
+    let mut text = vec![0u8; 512];
+    let n = makepad_hal::dmabuf::hal_dmabuf_error(&mut text) as usize;
+    text.truncate(n);
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 /// A BGRA pixel's luminance byte (the probes' measure).
 #[cfg(any(target_os = "linux", windows))]
 fn luminance(b: u8, g: u8, r: u8) -> u8 {
     ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8
 }
 
-#[cfg(any(target_os = "linux", windows))]
 fn sink_stats(state: &SharedBrowserState, width: usize, height: usize, copied: (usize, usize), micros: u64, slot: usize) {
-    let frames = {
+    let (frames, drops) = {
         let mut stats = state.accel.lock().unwrap();
         stats.frames += 1;
         stats.last_width = width;
@@ -3790,11 +3885,12 @@ fn sink_stats(state: &SharedBrowserState, width: usize, height: usize, copied: (
         stats.total_blit_micros += micros;
         stats.last_copy_width = copied.0;
         stats.last_copy_height = copied.1;
-        stats.frames
+        if !matches!(stats.frames, 1 | 2 | 10 | 100 | 1000 | 10000 | 100000) {
+            return;
+        }
+        (stats.frames, stats.drops)
     };
-    if matches!(frames, 1 | 2 | 10 | 100 | 1000 | 10000 | 100000) {
-        say!("[makepad-cef] paint #{frames} into sink slot {slot}: {width}x{height}, copy {micros}us");
-    }
+    say!("[makepad-cef] paint #{frames} into sink slot {slot}: {width}x{height}, copy {micros}us, {drops}");
 }
 
 /// The sink path of an accelerated paint: a slot of the sink's ring takes
@@ -3803,18 +3899,23 @@ fn sink_stats(state: &SharedBrowserState, width: usize, height: usize, copied: (
 #[cfg(target_os = "macos")]
 unsafe fn sink_paint(state: &SharedBrowserState, sink: &dyn crate::FrameSink, iosurface: *mut c_void, width: usize, height: usize) {
     let timestamp = state.capture_timestamp(state.navigation_epoch.load(Ordering::Acquire));
-    let Some(metal) = metal_blit() else { return };
+    let Some(metal) = metal_blit() else {
+        paint_drop!(state, CopyFailed, "Metal blit unavailable");
+        return;
+    };
     let Some(target) = sink.acquire(width, height) else {
-        state.accel.lock().unwrap().dropped_no_target += 1;
+        paint_drop!(state, RingFull, "accelerated paint {width}x{height}");
         return;
     };
     let Some(dest) = sink_target(state, metal, target) else {
         sink.abandon(target.slot);
+        paint_drop!(state, CopyFailed, "could not wrap sink slot {}", target.slot);
         return;
     };
     let source = metal_texture_for_iosurface(metal.device(), iosurface, width, height, MTL_PIXEL_FORMAT_BGRA8_UNORM);
     if source.is_null() {
         sink.abandon(target.slot);
+        paint_drop!(state, CopyFailed, "null Metal source texture for sink slot {}", target.slot);
         return;
     }
     let copy = (width.min(dest.width), height.min(dest.height));
@@ -3842,20 +3943,7 @@ unsafe fn sink_paint(state: &SharedBrowserState, sink: &dyn crate::FrameSink, io
     let micros = started.elapsed().as_micros() as u64;
     let probes = read_probes(iosurface, width, height, &sink.probes());
     sink.publish(target.slot, copy, timestamp, &probes);
-    let frames = {
-        let mut stats = state.accel.lock().unwrap();
-        stats.frames += 1;
-        stats.last_width = width;
-        stats.last_height = height;
-        stats.last_blit_micros = micros;
-        stats.total_blit_micros += micros;
-        stats.last_copy_width = copy.0;
-        stats.last_copy_height = copy.1;
-        stats.frames
-    };
-    if matches!(frames, 1 | 2 | 10 | 100 | 1000 | 10000 | 100000) {
-        say!("[makepad-cef] accelerated paint #{frames} into sink slot {}: {width}x{height}, blit {micros}us", target.slot);
-    }
+    sink_stats(state, width, height, copy, micros, target.slot);
 }
 
 /// The sink slot's texture on our blit device (wrapped once per handle).
@@ -4841,7 +4929,7 @@ impl Browser {
     }
 
     pub fn accelerated_stats(&self) -> AcceleratedStats {
-        let stats = *self.state.accel.lock().unwrap();
+        let stats = self.state.accel.lock().unwrap();
         AcceleratedStats {
             frames: stats.frames,
             last_width: stats.last_width,
@@ -4849,7 +4937,10 @@ impl Browser {
             last_format: stats.last_format,
             last_blit_micros: stats.last_blit_micros,
             total_blit_micros: stats.total_blit_micros,
-            dropped_no_target: stats.dropped_no_target,
+            no_target: stats.drops.no_target.total,
+            ring_full: stats.drops.ring_full.total,
+            bad_frame: stats.drops.bad_frame.total,
+            copy_failed: stats.drops.copy_failed.total,
             target_frames: stats.target_frames,
             last_copy_width: stats.last_copy_width,
             last_copy_height: stats.last_copy_height,
@@ -5091,6 +5182,14 @@ impl Browser {
     pub fn cut_selection(&mut self) -> Result<()> {
         self.with_focused_frame(move |frame| unsafe {
             (*frame).cut.ok_or_else(|| Error::new("cef_frame_t::cut missing"))?(frame);
+            Ok(())
+        })
+    }
+
+    /// Delete the focused frame's editable selection without writing to the clipboard.
+    pub fn delete_selection(&mut self) -> Result<()> {
+        self.with_focused_frame(move |frame| unsafe {
+            (*frame).del.ok_or_else(|| Error::new("cef_frame_t::del missing"))?(frame);
             Ok(())
         })
     }
@@ -5732,6 +5831,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_drop_stall_logs_once_then_rarely() {
+        use DropReason::{BadFrame, CopyFailed, NoTarget, RingFull};
+        let mut drops = PaintDrops::default();
+        let first = drops.drop(RingFull, 0.0).expect("the first full ring must log immediately");
+        assert!(first.contains("ring full") && first.contains("since last log=1, total=1"),
+            "the first line must identify the full ring and count its first drop: {first}");
+        assert!(drops.drop(RingFull, 1.0).is_none(), "a continuing stall must throttle its second drop");
+        let other = drops.drop(NoTarget, 4.0).expect("a different reason must log its first drop independently");
+        assert!(other.contains("no target") && other.contains("since last log=1, total=1"),
+            "the no-target line must report only its own drops: {other}");
+        assert!(drops.drop(RingFull, 4.999).is_none(), "the full five seconds must elapse before another line");
+        let next = drops.drop(RingFull, 5.0).expect("a full ring must log again exactly five seconds after its line");
+        assert!(next.contains("since last log=3, total=4"), "the next line must include every drop since the first: {next}");
+
+        // Delivered frames between these drops do not touch the accounting.
+        for now in [6.0, 8.0, 9.999] {
+            assert!(drops.drop(RingFull, now).is_none(), "intermittent drops must also throttle at {now}s");
+        }
+        let next = drops.drop(RingFull, 10.0).expect("intermittent drops must log after another five seconds");
+        assert!(next.contains("since last log=4, total=8"), "the interval must reset and the total keep growing: {next}");
+        assert!(drops.drop(BadFrame, 10.0).expect("the first bad frame must log").contains("bad frame"),
+            "a malformed frame must name its reason");
+        assert!(drops.drop(CopyFailed, 10.0).expect("the first copy failure must log").contains("copy failed"),
+            "a failed copy must name its reason");
+        assert_eq!(drops.to_string(), "drops: no_target=1 ring_full=8 bad_frame=1 copy_failed=1",
+            "milestone totals must include the suppressed drops under the right reasons");
+    }
+
+    #[cfg(target_os = "macos")]
+    struct BundleTestDir(PathBuf);
+
+    #[cfg(target_os = "macos")]
+    impl BundleTestDir {
+        fn new(name: &str) -> Self {
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let path = env::temp_dir().join(format!("makepad-cef-{name}-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for BundleTestDir {
+        fn drop(&mut self) {
+            HELD_BUNDLES.lock().unwrap().retain(|(path, _)| !path.starts_with(&self.0));
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
     fn split_switch_separates_name_and_value_at_the_first_equals() {
         assert_eq!(split_switch("--disable-sync"), ("disable-sync", None));
         assert_eq!(
@@ -5758,11 +5907,156 @@ mod tests {
             assert!(!is_keyed_bundle_name(unkeyed), "{unkeyed}");
         }
         // Running from a keyed bundle maps back to that bundle.
-        let root = synthetic_bundle_base().join(format!("app-{a:016x}"));
+        let base = BundleTestDir::new("key");
+        let root = base.0.join(format!("app-{a:016x}"));
         let exe = root.join("app.app/Contents/MacOS/app");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        assert_eq!(synthetic_bundle_root(&exe, "app").canonicalize().unwrap(), root.canonicalize().unwrap());
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(synthetic_bundle_root(&base.0, &exe, "app"), root);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn app_bundle_executables(bundle: &Path) -> Vec<PathBuf> {
+        let contents = bundle.join("Contents");
+        let mut paths = vec![contents.join("MacOS/app")];
+        for (suffix, _) in HELPER_APP_SUFFIXES {
+            let name = format!("app Helper{suffix}");
+            paths.push(contents.join("Frameworks").join(format!("{name}.app/Contents/MacOS")).join(name));
+        }
+        paths
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn build_folder_launch_gets_separate_executables_in_a_new_layout() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = BundleTestDir::new("layout");
+        let base = temp.0.join("bundles");
+        let framework = temp.0.join("distribution");
+        fs::create_dir(&framework).unwrap();
+        let source = temp.0.join("app");
+        fs::write(&source, b"test executable").unwrap();
+        fs::File::options().write(true).open(&source).unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+
+        // Recreate the previous layout for this exact build, using its unversioned key.
+        let metadata = source.metadata().unwrap();
+        let time = metadata.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+        let old_key = source.to_string_lossy().bytes()
+            .chain(metadata.len().to_le_bytes())
+            .chain(time.as_nanos().to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+        let old_root = base.join(format!("app-{old_key:016x}"));
+        let old_bundle = old_root.join("app.app");
+        let old_paths = app_bundle_executables(&old_bundle);
+        for path in &old_paths {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::copy(&source, &old_paths[0]).unwrap();
+        fs::File::open(&old_paths[0]).unwrap().set_modified(metadata.modified().unwrap()).unwrap();
+        for helper in &old_paths[1..] {
+            fs::hard_link(&source, helper).unwrap();
+        }
+
+        // An in-bundle launch sees the old root before the layout key is consulted.
+        let old_plist = old_bundle.join("Contents/Info.plist");
+        fs::write(&old_plist, b"old layout").unwrap();
+        let main_inode = old_paths[0].metadata().unwrap().ino();
+        let error = ensure_synthetic_app_bundle_in(&base, &framework, &old_paths[0])
+            .err().expect("the old hard-linked bundle must refuse an in-bundle launch").to_string();
+        assert!(old_paths[1..].iter().any(|helper| error == format!(
+            "{} has 5 names; each CEF helper must be its own file (another name can put a build folder in reach of macOS's code checks); delete {} and start again",
+            helper.display(), old_root.display()
+        )), "unexpected refusal: {error}");
+        assert_eq!(old_paths[0].metadata().unwrap().ino(), main_inode);
+        for helper in &old_paths[1..] {
+            assert_eq!(helper.metadata().unwrap().ino(), metadata.ino(), "old helper was replaced");
+        }
+        assert_eq!(fs::read(old_plist).unwrap(), b"old layout", "old plist was rewritten");
+        assert!(!old_root.join(SYNTHETIC_BUNDLE_LOCK).exists(), "refusal created a bundle lock");
+
+        let bundle = ensure_synthetic_app_bundle_in(&base, &framework, &source).unwrap();
+        assert_ne!(bundle.bundle_dir, old_bundle, "a new launch must skip the hard-linked layout");
+        assert_eq!(source.metadata().unwrap().nlink(), 5, "the old helper links survive the new build");
+        let paths = app_bundle_executables(&bundle.bundle_dir);
+        let mut inodes = std::collections::HashSet::from([metadata.ino()]);
+        for path in &paths {
+            let file = fs::symlink_metadata(path).unwrap();
+            assert!(file.is_file(), "expected a regular executable at {}", path.display());
+            assert_eq!(file.nlink(), 1, "multiple names for {}", path.display());
+            assert!(inodes.insert(file.ino()), "shared executable at {}", path.display());
+        }
+        assert_eq!(inodes.len(), 6, "the source and five bundled executables each have an inode");
+
+        // Hold each inode open so a replacement cannot recycle its number during the test.
+        let original: Vec<_> = paths.iter().map(|path| fs::File::open(path).unwrap()).collect();
+        let warm = ensure_synthetic_app_bundle_in(&base, &framework, &source).unwrap();
+        assert_eq!(warm.bundle_dir, bundle.bundle_dir);
+        for (path, original) in paths.iter().zip(original) {
+            assert_eq!(path.metadata().unwrap().ino(), original.metadata().unwrap().ino(),
+                "warm launch replaced {}", path.display());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_refuses_loose_plists_except_inside_the_executables_app() {
+        use std::fs;
+        let temp = BundleTestDir::new("plist");
+        let exe = temp.0.join("build/release/app");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let refusal = |plist: &Path| format!(
+            "{} makes this build folder an unsigned app bundle (older Makepad builds wrote it); delete that file",
+            plist.display()
+        );
+        for dir in exe.parent().unwrap().ancestors().take(2) {
+            let plist = dir.join("Info.plist");
+            fs::write(&plist, []).unwrap();
+            assert_eq!(check_executable_plists(&exe).unwrap_err().to_string(), refusal(&plist));
+            fs::remove_file(plist).unwrap();
+        }
+
+        let contents = temp.0.join("app.app/Contents");
+        let bundled_exe = contents.join("MacOS/app");
+        fs::create_dir_all(bundled_exe.parent().unwrap()).unwrap();
+        fs::write(contents.join("Info.plist"), []).unwrap();
+        check_executable_plists(&bundled_exe).expect("the app's own plist is allowed");
+        let loose = temp.0.join("Info.plist");
+        fs::write(&loose, []).unwrap();
+        assert_eq!(check_executable_plists(&bundled_exe).unwrap_err().to_string(), refusal(&loose));
+
+        let root = temp.0.join("bundles/build");
+        let bundle = root.join("app.app");
+        fs::create_dir_all(&bundle).unwrap();
+        assert_eq!(check_helper_bundle(&root, &bundle).unwrap_err().to_string(), refusal(&loose));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_bundle_walk_counts_files_and_skips_the_linked_distribution() {
+        use std::fs;
+        let temp = BundleTestDir::new("walk");
+        let root = temp.0.join("build");
+        let bundle = root.join("app.app");
+        let resources = bundle.join("Contents/Resources");
+        let dist = temp.0.join("distribution");
+        fs::create_dir_all(&resources).unwrap();
+        fs::create_dir(&dist).unwrap();
+        fs::write(dist.join("library"), b"outside").unwrap();
+        symlink(&dist, bundle.join("framework")).unwrap();
+        let resource = resources.join("data");
+        fs::write(&resource, b"data").unwrap();
+        fs::write(bundle.join("Contents/PkgInfo"), b"APPL????").unwrap();
+        assert_eq!(check_helper_bundle(&root, &bundle).unwrap(), (2, 12));
+        fs::hard_link(&resource, dist.join("second-name")).unwrap();
+        let error = check_helper_bundle(&root, &bundle).unwrap_err().to_string();
+        assert_eq!(error, format!(
+            "{} has 2 names; each CEF helper must be its own file (another name can put a build folder in reach of macOS's code checks); delete {} and start again",
+            resource.display(), root.display()
+        ));
     }
 
     #[test]

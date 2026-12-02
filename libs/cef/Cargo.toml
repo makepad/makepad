@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+makepad-cef-locate = { path = "../cef_locate", version = "1.0.0" }
 libloading = { path = "../vulkan/libloading", version = "0.8.9" }
 makepad-error-log = { path = "../error_log", version = "1.0.0" }
 makepad-alloc-epoch = { path = "../alloc_epoch", version = "1.0.0" }

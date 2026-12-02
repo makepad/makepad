@@ -476,23 +476,33 @@ pub fn sends_char_on_keydown(key_code: KeyCode) -> bool {
     )
 }
 
-/// Whether a key-down goes on to the page. For the copy, cut and paste
-/// chords every platform raises `TextCopy` / `TextCut` / a `TextInput`
-/// with `was_paste` (and the WM forwards its own to a hosted app); the
-/// page is served from those ([`answer_clipboard`], the paste
-/// commit), so running the chord in the page as well would do it twice.
-/// A paste chord still reaches the page on macOS and Windows when no text
-/// paste came first (an image on the clipboard: Chromium reads the system
-/// clipboard itself); never on Linux, where the windowless Chromium runs
-/// without a display server and its clipboard is private to the process.
-pub fn page_takes_key_down(key_event: &KeyEvent, pasted_text: &mut bool) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardCommand {
+    PageCommand,
+    SelectionOnly,
+    SelectionThenDelete,
+}
+
+/// Only local copy and cut run Chromium's clipboard commands.
+pub fn clipboard_command(injected: bool, cut: bool) -> ClipboardCommand {
+    match (injected, cut) {
+        (false, _) => ClipboardCommand::PageCommand,
+        (true, false) => ClipboardCommand::SelectionOnly,
+        (true, true) => ClipboardCommand::SelectionThenDelete,
+    }
+}
+
+/// Copy and cut arrive as separate clipboard events. An injected paste
+/// reads the sender's clipboard. A local paste with no preceding text goes
+/// to Chromium on macOS and Windows so it can paste other formats.
+pub fn page_takes_key_down(key_event: &KeyEvent, pasted_text: &mut bool, injected: bool) -> bool {
     let modifiers = &key_event.modifiers;
     if !(modifiers.control || modifiers.logo) || modifiers.alt {
         return true;
     }
     match key_event.key_code {
         KeyCode::KeyC | KeyCode::KeyX => false,
-        KeyCode::KeyV => !std::mem::take(pasted_text) && !cfg!(target_os = "linux"),
+        KeyCode::KeyV => !std::mem::take(pasted_text) && !injected && !cfg!(target_os = "linux"),
         _ => true,
     }
 }
@@ -544,4 +554,45 @@ pub fn key_event_modifiers(key_event: &KeyEvent) -> u32 {
         modifiers |= EVENTFLAG_IS_KEY_PAD;
     }
     modifiers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_commands_follow_input_origin() {
+        use ClipboardCommand::*;
+        assert_eq!(clipboard_command(false, false), PageCommand, "local copy");
+        assert_eq!(clipboard_command(false, true), PageCommand, "local cut");
+        assert_eq!(
+            (clipboard_command(true, false), clipboard_command(true, true)),
+            (SelectionOnly, SelectionThenDelete),
+            "injected copy and cut",
+        );
+    }
+
+    #[test]
+    fn clipboard_key_downs_follow_input_origin() {
+        for modifiers in [
+            KeyModifiers { control: true, ..Default::default() },
+            KeyModifiers { logo: true, ..Default::default() },
+        ] {
+            let key = |key_code| KeyEvent { key_code, modifiers, ..Default::default() };
+            for injected in [false, true] {
+                let mut pasted = false;
+                for code in [KeyCode::KeyC, KeyCode::KeyX] {
+                    assert!(!page_takes_key_down(&key(code), &mut pasted, injected), "{code:?}, injected={injected}");
+                }
+                pasted = true;
+                assert!(!page_takes_key_down(&key(KeyCode::KeyV), &mut pasted, injected), "paste text preceded the chord");
+                assert!(!pasted, "the chord consumes the preceding paste flag");
+                assert_eq!(
+                    page_takes_key_down(&key(KeyCode::KeyV), &mut pasted, injected),
+                    !injected && !cfg!(target_os = "linux"),
+                    "paste chord without preceding text, injected={injected}",
+                );
+            }
+        }
+    }
 }

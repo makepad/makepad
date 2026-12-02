@@ -21,5 +21,6 @@ path = "src/main.rs"
 [dependencies]
 makepad-widgets = { path = "../../widgets", default-features = false }
 makepad-cef = { path = "../../libs/cef" }
+makepad-cef-locate = { path = "../../libs/cef_locate", version = "1.0.0" }
 makepad-browser-view = { path = "../../libs/browser_view" }
 makepad-app-host = { path = "../../libs/app_host" }
