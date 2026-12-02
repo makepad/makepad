@@ -270,7 +270,7 @@ fn web_resource_request_path(cx: &Cx, dep_path: &str) -> String {
     }
     let mut base_path = String::new();
     if let crate::cx::OsType::Web(params) = &cx.os_type {
-        base_path = web_resource_base_path(&params.pathname);
+        base_path = params.resource_base.clone();
     }
     if base_path.is_empty() {
         dep_path.to_string()
@@ -283,20 +283,14 @@ fn web_resource_request_path(cx: &Cx, dep_path: &str) -> String {
     }
 }
 
+/// The folder of the page at `pathname`: all before its last `/`, which a
+/// browser resolves the page's relative URLs against, its `./` scripts among
+/// them. A deep link the server answers with the app's index.html
+/// (`/invite`) then loads its resources where its scripts are.
 #[cfg(any(test, target_arch = "wasm32"))]
-fn web_resource_base_path(pathname: &str) -> String {
-    let pathname = pathname.trim_end_matches('/');
-    if pathname.is_empty() {
-        return String::new();
-    }
-
-    let last_segment = pathname.rsplit('/').next().unwrap_or_default();
-    let base_path = if last_segment.contains('.') {
-        pathname.rsplit_once('/').map_or("", |(base, _)| base)
-    } else {
-        pathname
-    };
-    base_path.trim_start_matches('/').to_string()
+pub(crate) fn web_resource_base_path(pathname: &str) -> String {
+    let folder = pathname.rsplit_once('/').map_or("", |(folder, _)| folder);
+    folder.trim_start_matches('/').to_string()
 }
 
 fn register_crate_resource_parts(
@@ -705,6 +699,10 @@ mod tests {
             web_resource_base_path("/examples/splash/index.html"),
             "examples/splash"
         );
+        // A page the server answers with the app's index.html, like a deep
+        // link: its relative scripts, and so its resources, load from `/`.
+        assert_eq!(web_resource_base_path("/invite"), "");
+        assert_eq!(web_resource_base_path("/examples/splash/invite"), "examples/splash");
     }
 
     /// `crate_resource` of a crate the VM does not know is an error that names the crate and the
