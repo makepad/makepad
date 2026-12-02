@@ -1,37 +1,12 @@
 //! The analog components as a user meets them: picked one at a time in a
-//! Morph voice next to the kit's own, played through the engine. No
-//! allocation on the audio thread, CPU per voice, stability, and the
-//! presets' renders.
+//! Morph voice next to the kit's own, played through the engine. CPU per
+//! voice, stability, and the presets' renders (no allocation on the audio
+//! thread: `audio_thread.rs`).
 
 use makepad_audio_synth::morph::{layout, Morph, MorphPatch, PRESETS};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::sync::Arc;
 
 const RATE: f32 = 48_000.0;
-
-struct Counting;
-
-thread_local! {
-    static COUNT: Cell<usize> = const { Cell::new(0) };
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        let _ = COUNT.try_with(|c| c.set(c.get() + 1));
-        unsafe { System.realloc(p, l, n) }
-    }
-}
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
 
 fn engine(text: &str) -> Morph {
     let patch = MorphPatch::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -161,26 +136,6 @@ fn extreme_mod_rows_on_a_full_analog_voice_stay_finite() {
     }
 }
 
-#[test]
-fn the_audio_thread_never_allocates() {
-    for (name, _, text) in PRESETS.iter().filter(|p| p.0.starts_with("analog_")) {
-        let mut m = engine(text);
-        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
-        let before = COUNT.with(|c| c.get());
-        for i in 0..1000u32 {
-            if i % 50 == 0 {
-                m.note_on(40 + (i / 50 % 40) as u8, 100);
-            }
-            if i % 50 == 40 {
-                m.note_off(40 + (i / 50 % 40) as u8);
-            }
-            m.render(&mut l, &mut r);
-        }
-        let n = COUNT.with(|c| c.get()) - before;
-        assert_eq!(n, 0, "{name}: {n} allocations");
-    }
-}
-
 /// CPU per voice against the audio thread's budget. A generous bound (the
 /// numbers are printed for the report; boxes differ).
 #[test]
@@ -222,31 +177,4 @@ fn cpu_per_voice() {
         std::hint::black_box((&l, &r));
     }
     assert!(full < 5.0, "{full}% of a core per voice");
-}
-
-/// Renders for the ear: `ANALOG_RENDERS=<dir>` writes the example files.
-#[test]
-fn renders_for_the_ear() {
-    let Ok(dir) = std::env::var("ANALOG_RENDERS") else { return };
-    std::fs::create_dir_all(&dir).unwrap();
-    let phrase: &[(&str, &[u8], f32, f32)] = &[
-        ("analog_bass", &[33], 0.45, 1.0),
-        ("analog_brass", &[48, 55, 60, 64], 1.6, 2.6),
-        ("analog_strings", &[48, 60, 64, 67], 3.0, 5.0),
-        ("analog_sync_lead", &[60], 1.2, 2.0),
-        ("analog_reversal", &[48], 2.0, 2.6),
-        ("analog_pluck", &[60, 67, 72], 0.2, 1.4),
-        ("analog_whistle", &[72], 1.4, 2.2),
-        ("analog_phase_keys", &[48, 60, 64, 67], 3.0, 4.0),
-        ("analog_fm_bell", &[72], 0.5, 3.0),
-        ("analog_state_bass", &[36], 0.5, 1.2),
-    ];
-    for (name, notes, hold, secs) in phrase {
-        let text = PRESETS.iter().find(|p| p.0 == *name).unwrap().2;
-        let mut m = engine(text);
-        let (l, r) = render(&mut m, notes, *hold, *secs);
-        let path = format!("{dir}/{name}.wav");
-        std::fs::write(&path, makepad_audio_synth::wav::stereo_wav_16(&l, &r, RATE as u32)).unwrap();
-        eprintln!("wrote {path}");
-    }
 }

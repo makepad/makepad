@@ -11,7 +11,8 @@
 //! one refuses.
 
 use crate::listen::{self, Heard, Level};
-use crate::model::Diag;
+use crate::model::{load_controlled, Diag, Loaded, LoadError};
+use crate::palette::Features;
 use crate::NoSamples;
 use makepad_strict_json::{self as json, Value};
 
@@ -26,14 +27,21 @@ pub fn guide() -> String {
 /// against its schema by the registry). `open` is the app's open score, used when `args` has no
 /// `source`. Blocking: `score_listen` renders, so a UI thread hands it to a
 /// worker. `Err` is a refusal to show the model.
-pub fn call(name: &str, args: &Value, open: Option<&str>) -> Result<Value, String> {
+pub fn call(name: &str, args: &Value, open: Option<&str>, control: &crate::PrepareControl) -> Result<Value, String> {
+    match find(name).map(|tool| tool.api_name) {
+        Some("score_check") => check(&source_of(args, open)?, control).map_err(|e| e.to_string()),
+        Some("score_listen") => listen_args(args, open, control).map(|(json, _)| json),
+        _ => metadata_only(name, args),
+    }
+}
+
+/// Answer a guide or catalogue query without reading or compiling a score.
+pub fn metadata_only(name: &str, args: &Value) -> Result<Value, String> {
     match find(name).map(|tool| tool.api_name) {
         Some("score_guide") => match args.get("section").and_then(Value::as_str) {
             Some(name) => crate::guide::section(name).map(|text| json::obj(vec![("guide", json::s(text))])).ok_or_else(|| format!("the guide has no section `{name}`")),
             None => Ok(json::obj(vec![("guide", json::s(guide()))])),
         },
-        Some("score_check") => Ok(check(&source_of(args, open)?)),
-        Some("score_listen") => listen_args(args, open).map(|(json, _)| json),
         Some("instrument_search") => Ok(instrument_search(args)),
         Some("morph_params") => Ok(morph_params(args)),
         Some("tandem_params") => Ok(tandem_params(args)),
@@ -45,8 +53,23 @@ pub fn call(name: &str, args: &Value, open: Option<&str>) -> Result<Value, Strin
 
 /// `score_listen`: its answer and what was heard (for a host that also
 /// draws it), or its problems as the answer when the score does not load.
-pub fn listen_args(args: &Value, open: Option<&str>) -> Result<(Value, Option<Heard>), String> {
+pub fn listen_args(args: &Value, open: Option<&str>, control: &crate::PrepareControl) -> Result<(Value, Option<Heard>), String> {
     let source = source_of(args, open)?;
+    listen_args_after_load(args, &source, load_controlled(&source, control), control)
+}
+
+/// Finish a listen tool call with its load outcome, including a structured reply for an invalid score.
+pub fn listen_args_after_load(args: &Value, source: &str, load: Result<Loaded, LoadError>, control: &crate::PrepareControl) -> Result<(Value, Option<Heard>), String> {
+    match load.and_then(|loaded| hear_args(args, loaded, control)) {
+        Ok((answer, heard)) => Ok((answer, Some(heard))),
+        Err(error @ (LoadError::Unfinished { .. } | LoadError::Memory { .. })) => Err(error.to_string()),
+        Err(LoadError::Cancelled) => Err("the listen was cancelled".into()),
+        Err(LoadError::Problems(diags)) => Ok((json::obj(vec![("ok", Value::Bool(false)), ("problems", problems(&diags, source))]), None)),
+    }
+}
+
+fn hear_args(args: &Value, loaded: Loaded, control: &crate::PrepareControl) -> Result<(Value, Heard), LoadError> {
+    let doc = loaded.doc.clone();
     let int = |key: &str| match args.get(key) {
         Some(Value::Int(n)) => Some(*n as f64),
         Some(Value::F64(n)) => Some(*n),
@@ -64,7 +87,7 @@ pub fn listen_args(args: &Value, open: Option<&str>) -> Result<(Value, Option<He
     };
     // Fields held live from a bar on (a control moved mid-render): on the
     // one prepared graph, as the editor panel's knobs land.
-    let bar_seconds = crate::model::ScoreDoc::load(&source).map(|d| d.beats_per_bar() * 60.0 / d.clock.bpm.max(1.0)).unwrap_or(2.0);
+    let bar_seconds = doc.beats_per_bar() * 60.0 / doc.clock.bpm.max(1.0);
     let held: Vec<crate::held::Held> = match args.get("held") {
         Some(Value::Arr(items)) => items.iter().filter_map(|item| {
             let (node, field) = crate::held::node_field(item.get("path")?.as_str()?)?;
@@ -81,9 +104,8 @@ pub fn listen_args(args: &Value, open: Option<&str>) -> Result<(Value, Option<He
         _ => Vec::new(),
     };
     // What each held field lands on (none: it is only heard once written).
-    let doc = crate::model::ScoreDoc::load(&source).ok();
     let landed: Vec<Value> = held.iter().map(|h| {
-        let n = doc.as_ref().map_or(0, |d| crate::held::targets(d, &h.node, &h.field).len());
+        let n = crate::held::targets(&doc, &h.node, &h.field).len();
         json::obj(vec![
             ("path", json::s(format!("{}.{}", h.node, h.field))),
             ("value", Value::F64(h.value as f64)),
@@ -91,16 +113,13 @@ pub fn listen_args(args: &Value, open: Option<&str>) -> Result<(Value, Option<He
             ("lands", json::s(if n > 0 { format!("live on {n} loop(s) or control(s)") } else { "nowhere live: write it to hear it".to_string() })),
         ])
     }).collect();
-    match listen::listen(&source, from_bar, bars, params, held, &NoSamples) {
-        Ok(heard) => {
-            let mut answer = heard_json(&heard);
-            if let Value::Obj(fields) = &mut answer {
-                fields.push(("held".into(), Value::Arr(landed)));
-            }
-            Ok((answer, Some(heard)))
-        }
-        Err(diags) => Ok((json::obj(vec![("ok", Value::Bool(false)), ("problems", problems(&diags, &source))]), None)),
+    let mut heard = listen::listen_loaded(loaded, from_bar, bars, params, held, &NoSamples, control)?;
+    heard.warnings.extend(doc.missing_library_patches().map(|(_, patch)| crate::tandem_library::missing_patch_message(patch)));
+    let mut answer = heard_json(&heard);
+    if let Value::Obj(fields) = &mut answer {
+        fields.push(("held".into(), Value::Arr(landed)));
     }
+    Ok((answer, heard))
 }
 
 /// `morph_params`: Morph's schema as the AI reads it (some groups or all).
@@ -158,7 +177,7 @@ pub fn tandem_params(args: &Value) -> Value {
 pub fn tandem_patches(args: &Value) -> Value {
     let cats = crate::tandem_library::categories();
     if cats.is_empty() {
-        return json::obj(vec![("installed", Value::Bool(false)), ("note", json::s("the hybrid patch library is not installed: Resources offers it (an opt-in GPL-3 download)".to_string()))]);
+        return json::obj(vec![("installed", Value::Bool(false)), ("note", json::s(format!("not installed: {}; Tandem{{patch}} parts play Tandem's plain starting sound", crate::tandem_library::NOT_INSTALLED)))]);
     }
     let query = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
     let limit = match args.get("limit") {
@@ -236,15 +255,7 @@ pub fn instrument_search(args: &Value) -> Value {
             ("matched", Value::Arr(hit.matched.iter().map(|m| json::s(m.clone())).collect())),
         ];
         if let Some(f) = e.features {
-            fields.push(("measured", json::obj(vec![
-                ("centroid_hz", num(f.centroid.round() as f64)),
-                ("attack_ms", num(f.attack_ms.round() as f64)),
-                ("decay_ms", num(f.decay_ms.round() as f64)),
-                ("low", num((f.low * 100.0).round() as f64 / 100.0)),
-                ("mid", num((f.mid * 100.0).round() as f64 / 100.0)),
-                ("high", num((f.high * 100.0).round() as f64 / 100.0)),
-                ("lufs", num((f.lufs * 10.0).round() as f64 / 10.0)),
-            ])));
+            fields.push(("measured", measured_json(f)));
             if let Some(gain) = crate::palette::balance_gain(e) {
                 fields.push(("gain", num((gain * 100.0).round() as f64 / 100.0)));
             }
@@ -256,7 +267,7 @@ pub fn instrument_search(args: &Value) -> Value {
 
 /// The source a call names, else the open score; with its last newline
 /// (a trailing number without one is dropped by the parser).
-fn source_of(args: &Value, open: Option<&str>) -> Result<String, String> {
+pub fn source_of(args: &Value, open: Option<&str>) -> Result<String, String> {
     let source = match (args.get("source").and_then(Value::as_str), open) {
         (Some(given), _) => given,
         (None, Some(open)) => open,
@@ -277,37 +288,82 @@ pub fn problems(diags: &[Diag], source: &str) -> Value {
     ])).collect())
 }
 
+fn shader_warnings(doc: &crate::model::ScoreDoc) -> Value {
+    let warnings = doc.warnings().iter().map(|w| json::obj(vec![
+        ("node", json::s(w.diag.node.as_deref().unwrap_or(""))),
+        ("line", Value::Int(w.diag.line as i64)),
+        ("col", Value::Int(w.diag.col as i64)),
+        ("shader_start", Value::Int(w.start as i64)),
+        ("shader_end", Value::Int(w.end as i64)),
+        ("message", json::s(w.diag.message.clone())),
+    ])).collect();
+    Value::Arr(warnings)
+}
+
 /// Load `source` and run its loop code for 8 bars: the document's
 /// problems, or the loops' runtime errors with what the score declares.
-pub fn check_diags(source: &str) -> Vec<Diag> {
-    match crate::model::load(source) {
-        Err(diags) => diags,
-        Ok(loaded) => {
-            let bar = loaded.doc.beats_per_bar();
-            let mut composer = crate::compose::Composer::new(loaded);
-            let mut events = Vec::new();
-            composer.pump(bar * 8.0, &mut events);
-            composer.errors()
-        }
+pub fn check_diags(source: &str, control: &crate::PrepareControl) -> Result<Vec<Diag>, crate::LoadError> {
+    crate::drive(check_diags_async(source, control))
+}
+
+pub async fn check_diags_async(source: &str, control: &crate::PrepareControl) -> Result<Vec<Diag>, LoadError> {
+    match crate::load(source, control).await {
+        Err(LoadError::Problems(diags)) => Ok(diags),
+        Err(cancelled) => Err(cancelled),
+        Ok(loaded) => check_diags_loaded(loaded, control),
     }
 }
 
-/// `score_check`'s answer.
-pub fn check(source: &str) -> Value {
-    let loaded = match crate::model::load(source) {
-        Ok(loaded) => loaded,
-        Err(diags) => return json::obj(vec![("ok", Value::Bool(false)), ("problems", problems(&diags, source))]),
-    };
-    let doc = loaded.doc.clone();
-    let bar = doc.beats_per_bar();
-    let mut composer = crate::compose::Composer::new(loaded);
+/// Run the completed score's loops and return their diagnostics.
+pub fn check_diags_loaded(loaded: Loaded, control: &crate::PrepareControl) -> Result<Vec<Diag>, LoadError> {
+    check_loops(loaded, control).map(|(errors, _)| errors)
+}
+
+fn check_loops(loaded: Loaded, control: &crate::PrepareControl) -> Result<(Vec<Diag>, usize), LoadError> {
+    if control.is_cancelled() { return Err(LoadError::Cancelled); }
+    let bar = loaded.doc.beats_per_bar();
+    let mut composer = crate::compose::Composer::new(loaded.into_evaluated());
     let mut events = Vec::new();
     composer.pump(bar * 8.0, &mut events);
-    let errors = composer.errors();
+    if control.is_cancelled() { return Err(LoadError::Cancelled); }
+    Ok((composer.errors(), events.len()))
+}
+
+/// `score_check`'s answer.
+pub fn check(source: &str, control: &crate::PrepareControl) -> Result<Value, crate::LoadError> {
+    crate::drive(check_async(source, control))
+}
+
+pub async fn check_async(source: &str, control: &crate::PrepareControl) -> Result<Value, LoadError> {
+    check_after_load(source, crate::load(source, control).await, control)
+}
+
+/// Finish a check tool call from the same load outcome a stepped caller receives.
+pub fn check_after_load(source: &str, load: Result<Loaded, LoadError>, control: &crate::PrepareControl) -> Result<Value, LoadError> {
+    match load {
+        Ok(loaded) => check_loaded(loaded, control),
+        Err(LoadError::Problems(diags)) => Ok(json::obj(vec![("ok", Value::Bool(false)), ("problems", problems(&diags, source)), ("warnings", Value::Arr(Vec::new()))])),
+        Err(error) => Err(error),
+    }
+}
+
+/// Check the loops, library patches and shader warnings of a completed load.
+pub fn check_loaded(loaded: Loaded, control: &crate::PrepareControl) -> Result<Value, LoadError> {
+    let doc = loaded.doc.clone();
+    let (mut errors, notes) = check_loops(loaded, control)?;
+    let source = &doc.source;
+    // A patch of the opt-in library this machine lacks plays something else:
+    // a problem with the score as written, though it loads and plays.
+    for (inst, patch) in doc.missing_library_patches() {
+        let line = source.lines().position(|l| l.contains(patch)).map_or(1, |i| i as u32 + 1);
+        errors.push(Diag { line, col: 1, node: Some(inst.to_string()), message: crate::tandem_library::missing_patch_message(patch) });
+    }
     let names = |list: Vec<String>| Value::Arr(list.into_iter().map(json::s).collect());
-    json::obj(vec![
+    if control.is_cancelled() { return Err(crate::LoadError::Cancelled); }
+    Ok(json::obj(vec![
         ("ok", Value::Bool(errors.is_empty())),
         ("problems", problems(&errors, source)),
+        ("warnings", shader_warnings(&doc)),
         ("label", json::s(doc.label.clone())),
         ("bpm", num(doc.clock.bpm)),
         ("params", names(doc.clock.params.iter().map(|(n, v)| format!("{n} = {v}")).collect())),
@@ -318,22 +374,41 @@ pub fn check(source: &str) -> Value {
             let follow = l.follow.as_ref().map(|(p, a, b)| format!(" follows {p} {a}..{b}")).unwrap_or_default();
             format!("{}{follow}", l.name)
         }).collect())),
-        ("notes_in_8_bars", Value::Int(events.len() as i64)),
-    ])
+        ("notes_in_8_bars", Value::Int(notes as i64)),
+    ]))
 }
 
 fn num(value: f64) -> Value {
     Value::F64((value * 1000.0).round() / 1000.0)
 }
 
+fn measured_json(f: Features) -> Value {
+    json::obj(vec![
+        ("centroid_hz", num(f.centroid.round() as f64)),
+        ("attack_ms", num(f.attack_ms.round() as f64)),
+        ("decay_ms", num(f.decay_ms.round() as f64)),
+        ("low", num((f.low * 100.0).round() as f64 / 100.0)),
+        ("mid", num((f.mid * 100.0).round() as f64 / 100.0)),
+        ("high", num((f.high * 100.0).round() as f64 / 100.0)),
+        ("lufs", num((f.lufs * 10.0).round() as f64 / 10.0)),
+    ])
+}
+
 /// `score_listen`'s answer for what was heard.
 pub fn heard_json(heard: &Heard) -> Value {
-    let level = |l: &Level| json::obj(vec![("peak_db", num(l.peak_db as f64)), ("rms_db", num(l.rms_db as f64))]);
+    let level = |l: &Level| {
+        let mut fields = vec![("peak_db", num(l.peak_db as f64)), ("rms_db", num(l.rms_db as f64))];
+        if let Some(f) = l.measured {
+            fields.push(("measured", measured_json(f)));
+        }
+        json::obj(fields)
+    };
     let texts = |list: &[String]| Value::Arr(list.iter().map(|t| json::s(t.clone())).collect());
-    json::obj(vec![
+    let mut fields = vec![
         ("ok", Value::Bool(true)),
         ("from_bar", Value::Int(heard.from_bar as i64)),
         ("bars", Value::Int(heard.bars as i64)),
+        ("latency_frames", Value::Int(heard.latency as i64)),
         ("bpm", num(heard.bpm)),
         ("master", level(&heard.master)),
         ("nodes", Value::Obj(heard.nodes.iter().map(|(n, l)| (n.clone(), level(l))).collect())),
@@ -345,7 +420,17 @@ pub fn heard_json(heard: &Heard) -> Value {
         }).collect())),
         ("per_bar", Value::Arr(heard.per_bar.iter().map(|(rms, bright)| json::obj(vec![("rms_db", num(*rms as f64)), ("bright_hz", num(*bright as f64))])).collect())),
         ("warnings", texts(&heard.warnings)),
-    ])
+        ("plan_notes", texts(&heard.plan_notes)),
+    ];
+    if !heard.probes.is_empty() {
+        fields.push(("probes", Value::Obj(heard.probes.iter().map(|(node, probes)| {
+            let ranges = probes.iter().map(|(name, values)| {
+                (name.clone(), Value::Arr(values.iter().map(|v| Value::F64(*v as f64)).collect()))
+            }).collect();
+            (node.clone(), Value::Obj(ranges))
+        }).collect())));
+    }
+    json::obj(fields)
 }
 
 #[cfg(test)]
@@ -354,22 +439,76 @@ mod tests {
 
     #[test]
     fn guide_check_and_listen_answer() {
-        let guide = call("score_guide", &Value::Obj(Vec::new()), None).unwrap();
+        use crate::{load_begin, LoadStep};
+        use std::time::Duration;
+
+        let guide = call("score_guide", &Value::Obj(Vec::new()), None, &crate::PrepareControl::default()).unwrap();
         let text = guide.get("guide").and_then(Value::as_str).unwrap();
         assert!(text.starts_with("# Writing a score"));
         let source = crate::templates::template("techno").unwrap();
         let args = json::obj(vec![("source", json::s(source))]);
-        let checked = call("score_check", &args, None).unwrap();
+        let checked = call("score_check", &args, None, &crate::PrepareControl::default()).unwrap();
         assert_eq!(checked.get("ok").and_then(Value::as_bool), Some(true), "{}", checked.to_json());
+        let entry = "fn voice() { var x = gate if note > 120 { for i in 0..1000000 { x = fract(x + 0.125) } } x }";
+        let costly = format!("use mod.score.*\nlet clock = Clock{{}}\nlet lead = Shader{{code: {entry:?}}}\n\
+            let pitches = [60 62 64].filter(fn(p) {{ return p != 62 }})\n\
+            let line = Loop{{play: lead beats: 1 notes: pitches.map(fn(p) {{ return [0 p 0.5 1] }})}}\nScore{{clock lead line}}");
+        let report = check(&costly, &crate::PrepareControl::default()).unwrap();
+        assert_eq!(report.get("ok").and_then(Value::as_bool), Some(true), "{}", report.to_json());
+        assert!(report.get("problems").unwrap().as_arr().unwrap().is_empty());
+        let warnings = report.get("warnings").unwrap().as_arr().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].get("node").and_then(Value::as_str), Some("lead"));
+        assert_eq!(warnings[0].get("line"), Some(&Value::Int(3)));
+        assert_eq!(warnings[0].get("shader_start"), Some(&Value::Int(0)));
+        assert_eq!(warnings[0].get("shader_end"), Some(&Value::Int(entry.len() as i64)));
+        assert!(warnings[0].get("message").unwrap().as_str().unwrap().contains("reduce loop sizes"));
+        assert!(check_diags(&costly, &crate::PrepareControl::default()).unwrap().is_empty(), "a warning permits writing the score");
+
+        let word = crate::PrepareControl::default();
+        let whole = load_controlled(&costly, &word).unwrap();
+        let LoadStep::Pending(mut pending) = load_begin(&costly, &word, Duration::ZERO) else {
+            panic!("the checked score must exercise resume");
+        };
+        let stepped = loop {
+            match pending.step(Duration::ZERO) {
+                LoadStep::Pending(next) => pending = next,
+                LoadStep::Done(result) => break result.unwrap(),
+            }
+        };
+        assert_eq!(stepped.doc, whole.doc, "slicing preserves the checked document");
+        assert_eq!(stepped.doc.warnings(), whole.doc.warnings(), "slicing preserves the shader warning and its source range");
+        let notes = stepped.doc.loops[0].notes.as_ref().unwrap();
+        assert_eq!(notes.iter().map(|n| n.note).collect::<Vec<_>>(), [60.0, 64.0], "the checked loop has the filtered and mapped pitches");
+        assert_eq!(check_loaded(stepped, &word).unwrap(), report, "the loaded tool answer matches score_check, including diagnostics");
+
+        let LoadStep::Pending(mut pending) = load_begin("loop {}", &word, Duration::ZERO) else {
+            panic!("the runaway score must yield its first slice");
+        };
+        for slice in 1..=20 {
+            let LoadStep::Pending(next) = pending.step(Duration::ZERO) else {
+                panic!("the runaway score must stay pending at slice {slice}");
+            };
+            pending = next;
+        }
+        word.cancel();
+        assert!(matches!(pending.step(Duration::ZERO), LoadStep::Done(Err(LoadError::Cancelled))),
+            "the first slice after cancellation ends the load without a document or problems");
+        assert!(!word.script_running(), "cancelling the pending load releases the script registration");
         // The open score stands in for a missing source.
-        let open = call("score_check", &Value::Obj(Vec::new()), Some(source)).unwrap();
+        let open = call("score_check", &Value::Obj(Vec::new()), Some(source), &crate::PrepareControl::default()).unwrap();
         assert_eq!(open.to_json(), checked.to_json());
-        assert!(call("score_check", &Value::Obj(Vec::new()), None).is_err());
-        let broken = call("score_check", &json::obj(vec![("source", json::s("use mod.score.*\nlet x = Synth{preset: \n"))]), None).unwrap();
+        assert!(call("score_check", &Value::Obj(Vec::new()), None, &crate::PrepareControl::default()).is_err());
+        let broken = call("score_check", &json::obj(vec![("source", json::s("use mod.score.*\nlet x = Synth{preset: \n"))]), None, &crate::PrepareControl::default()).unwrap();
         assert_eq!(broken.get("ok").and_then(Value::as_bool), Some(false));
         assert!(broken.get("problems").and_then(Value::as_arr).is_some_and(|p| !p.is_empty()));
-        let heard = call("score_listen", &json::obj(vec![("source", json::s(source)), ("bars", Value::Int(1))]), None).unwrap();
+        let heard = call("score_listen", &json::obj(vec![("source", json::s(source)), ("bars", Value::Int(1))]), None, &crate::PrepareControl::default()).unwrap();
         assert_eq!(heard.get("ok").and_then(Value::as_bool), Some(true), "{}", heard.to_json());
+        assert_eq!(heard.get("latency_frames"), Some(&Value::Int(128)), "score_listen reports the master limiter's latency in frames");
         assert!(heard.get("master").is_some() && heard.get("bands_db").is_some());
+        let stopped = crate::PrepareControl::default();
+        stopped.cancel();
+        assert_eq!(call("score_listen", &args, None, &stopped).unwrap_err(), "the listen was cancelled",
+            "a stopped load ends the listen request");
     }
 }

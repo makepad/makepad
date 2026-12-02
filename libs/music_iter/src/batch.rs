@@ -83,7 +83,7 @@ pub enum Update {
 
 pub struct Run {
     rx: Receiver<Update>,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: makepad_score_live::PrepareControl,
     pending: usize,
 }
 
@@ -119,7 +119,16 @@ impl Run {
     }
 
     pub fn stop(&self) {
-        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancel.cancel();
+    }
+}
+
+/// What a caught panic said, for the song it ended.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+        (Some(s), _) => s.to_string(),
+        (_, Some(s)) => s.clone(),
+        _ => "a panic without a message".into(),
     }
 }
 
@@ -127,9 +136,13 @@ fn next_id(root: &Path) -> u32 {
     std::fs::read_dir(root.join("batches")).map_or(0, |dir| dir.filter_map(|e| e.ok()?.file_name().to_str()?.strip_prefix('b')?.parse::<u32>().ok()).max().unwrap_or(0)) + 1
 }
 
+/// Instructions per document read while reviewing history or composing a batch song.
+const SONG_INSTRUCTION_BUDGET: u64 = 4_000_000;
+
 /// One composer: write song `k` from its card, render, score and keep it.
 #[allow(clippy::too_many_arguments)]
-fn compose(k: usize, n: usize, concept: Option<gen::Concept>, writer: &dyn gen::Writer, system: &str, request: &Request, recent: &str, cancel: &AtomicBool, dir: &Path, tx: &std::sync::mpsc::Sender<Update>) {
+fn compose(k: usize, n: usize, concept: Option<gen::Concept>, writer: &dyn gen::Writer, system: &str, request: &Request, recent: &str, cancel: &makepad_score_live::PrepareControl, dir: &Path, tx: &std::sync::mpsc::Sender<Update>) {
+    let cancel = &cancel.with_instruction_budget(SONG_INSTRUCTION_BUDGET);
     let progress = |p: Progress| {
         let _ = tx.send(Update::State(k, match p {
             Progress::Writing { turn } => State::Writing { turn },
@@ -143,7 +156,7 @@ fn compose(k: usize, n: usize, concept: Option<gen::Concept>, writer: &dyn gen::
             // One producer's pass: the weak lines and the form, as notes for
             // a revision, kept only when it scores at least as well.
             let (w, card, revised) = match gen::critique(&w.song, &card) {
-                Some(notes) if !cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                Some(notes) if !cancel.is_cancelled() => {
                     progress(Progress::Revising);
                     let mut turns = w.history.clone();
                     turns.push(notes.clone());
@@ -160,11 +173,18 @@ fn compose(k: usize, n: usize, concept: Option<gen::Concept>, writer: &dyn gen::
                                 (w, card.clone(), format!("revision kept out: card {:.0} -> {:.0}", card.total(), rc.total()))
                             }
                         }
-                        Err(e) => (w, card, format!("revision failed: {e}")),
+                        Err(e) => {
+                            eprintln!("song {} revision: {e}", k + 1);
+                            (w, card, format!("revision failed: {e}"))
+                        }
                     }
                 }
                 _ => (w, card, "no revision needed".to_string()),
             };
+            if cancel.is_cancelled() {
+                let _ = tx.send(Update::State(k, State::Failed("the song was cancelled".into())));
+                return;
+            }
             let name = format!("s{}", k + 1);
             let _ = std::fs::write(dir.join(format!("{name}.splash")), &w.source);
             let _ = std::fs::write(dir.join(format!("{name}.wav")), crate::render::wav(w.song.mix.rate, &w.song.mix.left, &w.song.mix.right));
@@ -173,6 +193,7 @@ fn compose(k: usize, n: usize, concept: Option<gen::Concept>, writer: &dyn gen::
             let _ = tx.send(Update::Ready { index: k, title: w.title, idea: w.idea, source: w.source, card, seconds: w.song.mix.seconds() });
         }
         Err(e) => {
+            eprintln!("song {}: {e}", k + 1);
             let _ = std::fs::write(dir.join(format!("s{}.failed", k + 1)), &e);
             let _ = tx.send(Update::State(k, State::Failed(e)));
         }
@@ -181,13 +202,23 @@ fn compose(k: usize, n: usize, concept: Option<gen::Concept>, writer: &dyn gen::
 
 impl Batch {
     /// A new batch of `n` songs, written and rendered at once.
-    pub fn start(writer: SharedWriter, request: Request, n: usize) -> Result<(Batch, Run), String> {
-        Batch::start_with(writer, request, n, None)
+    pub fn start(writer: SharedWriter, request: Request, n: usize, cancel: &makepad_score_live::PrepareControl) -> Result<(Batch, Run), String> {
+        Batch::start_with(writer, request, n, None, cancel)
     }
 
     /// A new batch written from `cards` (no director): the same concepts
     /// again, e.g. to compare composers or patches before and after.
-    pub fn start_with(writer: SharedWriter, request: Request, n: usize, cards: Option<Vec<gen::Concept>>) -> Result<(Batch, Run), String> {
+    pub fn start_with(writer: SharedWriter, request: Request, n: usize, cards: Option<Vec<gen::Concept>>, cancel: &makepad_score_live::PrepareControl) -> Result<(Batch, Run), String> {
+        Self::start_on(writer, request, n, cards, Arc::new(|work| {
+            std::thread::Builder::new().spawn(work).map(|_| ()).map_err(|e| e.to_string())
+        }), cancel)
+    }
+
+    /// Schedule the director and each independent song on the host's executor.
+    pub fn start_on(writer: SharedWriter, request: Request, n: usize, cards: Option<Vec<gen::Concept>>,
+        dispatch: Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> Result<(), String> + Send + Sync>,
+        cancel: &makepad_score_live::PrepareControl,
+    ) -> Result<(Batch, Run), String> {
         let n = cards.as_ref().map_or(n, Vec::len);
         let root = root();
         let id = next_id(&root);
@@ -195,18 +226,29 @@ impl Batch {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         std::fs::write(dir.join("request.txt"), format!("{}model: {}\n", request.text(), writer.label())).map_err(|e| e.to_string())?;
         let (tx, rx) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let system = Arc::new(gen::system());
-        let recent = Arc::new(recent_verdicts(&root));
-        let history = history(&root, 3);
-        // The director plans five different songs, then five composers
-        // write them at once, each from its own card.
-        let director = (tx.clone(), writer.clone(), cancel.clone(), request.clone(), dir.clone());
-        std::thread::spawn(move || {
+        let cancel = cancel.clone();
+        let director = (tx, writer, cancel.clone(), request.clone(), dir.clone());
+        let composers = dispatch.clone();
+        dispatch(Box::new(move || {
             let (tx, writer, cancel, request, dir) = director;
+            let history = match history(&root, 3, &cancel) {
+                Ok(history) => history,
+                Err(error) => {
+                    let reason = match error {
+                        makepad_score_live::LoadError::Cancelled => "stopped".into(),
+                        other => other.to_string(),
+                    };
+                    for k in 0..n { let _ = tx.send(Update::State(k, State::Failed(reason.clone()))); }
+                    return;
+                }
+            };
+            let system = Arc::new(gen::system());
+            let recent = Arc::new(recent_verdicts(&root));
             let planned = match cards {
                 Some(cards) => Ok(cards),
-                None => gen::direct(&*writer, &request, n, &history, &cancel),
+                // a director that panics is a plan that failed: the composers still write
+                None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gen::direct(&*writer, &request, n, &history, &cancel)))
+                    .unwrap_or_else(|p| Err(format!("the director panicked: {}", panic_text(&*p)))),
             };
             let concepts = match planned {
                 Ok(cards) => {
@@ -226,10 +268,25 @@ impl Batch {
                 }
             };
             for (k, concept) in concepts.into_iter().enumerate() {
+                if cancel.is_cancelled() {
+                    let _ = tx.send(Update::State(k, State::Failed("stopped".into())));
+                    continue;
+                }
+                let failure = tx.clone();
                 let (tx, writer, cancel, system, recent, request, dir) = (tx.clone(), writer.clone(), cancel.clone(), system.clone(), recent.clone(), request.clone(), dir.clone());
-                std::thread::spawn(move || compose(k, n, concept, &*writer, &system, &request, &recent, &cancel, &dir, &tx));
+                let started = composers(Box::new(move || {
+                    // A composer that panics (writing, rendering or scoring) fails its song with
+                    // the panic's text: a dead composer left its song at Rendering for ever.
+                    let composed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compose(k, n, concept, &*writer, &system, &request, &recent, &cancel, &dir, &tx)));
+                    if let Err(p) = composed {
+                        let e = format!("its composer panicked: {}", panic_text(&*p));
+                        let _ = std::fs::write(dir.join(format!("s{}.failed", k + 1)), &e);
+                        let _ = tx.send(Update::State(k, State::Failed(e)));
+                    }
+                }));
+                if let Err(error) = started { let _ = failure.send(Update::State(k, State::Failed(error))); }
             }
-        });
+        }))?;
         let songs = vec![Entry::default(); n];
         Ok((Batch { id, dir, request, songs }, Run { rx, cancel, pending: n }))
     }
@@ -440,7 +497,8 @@ mod tests {
 
     /// A batch with a scripted model: songs arrive (one after a repair),
     /// ratings round trip, learning rewrites the rules in a copy of the
-    /// guide and the log records it.
+    /// guide and the log records it. Then a batch whose workers panic: its
+    /// songs fail with the panic's text and it ends.
     #[test]
     fn a_batch_writes_renders_rates_and_learns() {
         let dir = std::env::temp_dir().join(format!("music_iter_test_{}", std::process::id()));
@@ -466,7 +524,7 @@ mod tests {
             Ok(format!("TITLE: Test\nIDEA: a kick and an acid line\n```splash\n{song}```\n"))
         }));
         let req = Request { prompt: "a test".into(), markers: vec!["techno".into()], seconds: 8 };
-        let (mut batch, mut run) = Batch::start(writer.clone(), req, 2).unwrap();
+        let (mut batch, mut run) = Batch::start(writer.clone(), req, 2, &makepad_score_live::PrepareControl::default()).unwrap();
         let t0 = std::time::Instant::now();
         while !run.done() && t0.elapsed().as_secs() < 120 {
             run.poll(&mut batch);
@@ -489,9 +547,55 @@ mod tests {
         assert_eq!(crate::context::learned(&std::fs::read_to_string(&guide).unwrap()), learned.after);
         assert!(std::fs::read_to_string(dir.join("log.md")).unwrap().contains("drums up"));
         assert!(recent_verdicts(&dir).contains("too busy"));
-        let h = history(&dir, 3);
+        let word = makepad_score_live::PrepareControl::default();
+        let h = history(&dir, 3, &word).unwrap();
+        let iterations = 512;
+        let budgeted = word.with_instruction_budget(iterations);
+        let slow = format!("use mod.score.*\nlet n = 0\nfor i in 0..{iterations} {{ n += i }}\nScore{{}}");
+        let slow_path = batch.dir.join("s1.splash");
+        std::fs::write(&slow_path, &slow).unwrap();
+        let short_history = history(&dir, 3, &budgeted).unwrap();
+        let reason = makepad_score_live::model::evaluated_palette_controlled(&slow, &budgeted).unwrap_err();
+        assert!(matches!(reason, makepad_score_live::LoadError::Unfinished { .. }), "the history fixture exceeds the caller's budget");
+        let (_, after) = short_history.split_once(&reason.to_string()).expect("history records the unfinished read");
+        assert!(after.contains("too busy"), "history still includes the following song's feedback");
+        std::fs::write(slow_path, &reopened.songs[0].source).unwrap();
+
+        let writer = Scripted(|_: &str, turns: &[String]| {
+            assert_eq!(turns.len(), 1, "an unfinished song must not be sent back for repair");
+            Ok(format!("TITLE: Long\n```splash\n{slow}\n```"))
+        });
+        let (updates, _receiver) = channel();
+        let index = reopened.songs.len();
+        compose(index, index + 1, None, &writer, "", &reopened.request, "", &budgeted, &batch.dir, &updates);
+        let recorded = std::fs::read_to_string(batch.dir.join(format!("s{}.failed", index + 1))).unwrap();
+        assert_eq!(recorded, reason.to_string(), "the generated song records the same unfinished outcome");
+
+        word.cancel();
+        assert!(matches!(history(&dir, 3, &word), Err(makepad_score_live::LoadError::Cancelled)), "stopping the batch stops its history read");
         assert!(h.contains("(techno)") && h.contains("120 bpm") && h.contains("drums liked"), "{h}");
         assert!(std::fs::read_to_string(dir.join("log.md")).unwrap().contains("concept: techno"));
+        // A director and composers that panic: each song fails with its panic's text and the
+        // batch ends (a dead worker left its songs at Rendering, and its batch never ended).
+        let boom: SharedWriter = Arc::new(Scripted(|system: &str, _: &[String]| -> Result<String, String> {
+            if system.contains("You are the director") {
+                panic!("a test director's panic");
+            }
+            panic!("a test composer's panic");
+        }));
+        let req = Request { prompt: "a panic".into(), markers: vec!["techno".into()], seconds: 8 };
+        let (mut failed, mut run) = Batch::start(boom, req, 2, &makepad_score_live::PrepareControl::default()).unwrap();
+        let t0 = std::time::Instant::now();
+        while !run.done() && t0.elapsed().as_secs() < 120 {
+            run.poll(&mut failed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let states: Vec<_> = failed.songs.iter().map(|e| &e.state).collect();
+        assert!(run.done(), "a panicking worker ends its song: {states:?}");
+        assert!(states.iter().all(|s| matches!(s, State::Failed(e) if e.contains("its composer panicked: a test composer's panic"))), "{states:?}");
+        assert!(std::fs::read_to_string(failed.dir.join("concepts.failed")).unwrap().contains("the director panicked: a test director's panic"));
+        let reopened = Batch::open(&failed.dir).unwrap();
+        assert!(matches!(&reopened.songs[1].state, State::Failed(e) if e.contains("a test composer's panic")), "reopened: {:?}", reopened.songs[1].state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -499,28 +603,29 @@ mod tests {
 /// What the last `batches` batches made, for the director: per song its
 /// title, sub-genre, key (the scorecard's reading), tempo, palette (the
 /// instruments it played) and the person's ratings.
-pub fn history(root: &Path, batches: u32) -> String {
+pub fn history(root: &Path, batches: u32, control: &makepad_score_live::PrepareControl) -> Result<String, makepad_score_live::LoadError> {
+    let control = &control.with_instruction_budget(SONG_INSTRUCTION_BUDGET);
+    if control.is_cancelled() { return Err(makepad_score_live::LoadError::Cancelled); }
     let last = next_id(root) - 1;
     let mut out = String::new();
     for id in last.saturating_sub(batches - 1).max(1)..=last {
         let Some(b) = Batch::open(&root.join("batches").join(format!("b{id:03}"))) else { continue };
         out.push_str(&format!("b{id:03} ({}):\n", b.request.text().lines().collect::<Vec<_>>().join("; ")));
-        for e in b.songs.iter().filter(|e| e.state == State::Ready) {
+        for (index, e) in b.songs.iter().enumerate().filter(|(_, e)| e.state == State::Ready) {
             let key = e.card.as_ref().and_then(|c| c.get("harmony")).and_then(|m| m.value.split(':').next()).unwrap_or("?").to_string();
             let genre = e.concept.lines().find_map(|l| l.strip_prefix("SUBGENRE:")).unwrap_or("").trim().to_string();
-            let (bpm, palette) = makepad_score_live::model::load(&e.source).map_or((0.0, String::new()), |l| {
-                let names: Vec<String> = l.doc.insts.iter().map(|i| match &i.kind {
-                    makepad_score_live::model::InstKind::Synth { .. } => format!("{} (synth)", i.name),
-                    makepad_score_live::model::InstKind::Drums { kit, .. } => format!("drums {kit}"),
-                    makepad_score_live::model::InstKind::Native { native, program, .. } if native == "soundfont" => format!("{} (GM {program})", i.name),
-                    makepad_score_live::model::InstKind::Native { native, .. } => format!("{} ({native})", i.name),
-                    makepad_score_live::model::InstKind::Shader { shader, .. } => format!("{} (shader {})", i.name, shader.lib.as_deref().unwrap_or("own")),
-                    makepad_score_live::model::InstKind::Ironfish { .. } => format!("{} (ironfish)", i.name),
-                    makepad_score_live::model::InstKind::Voice { .. } => format!("{} (voice)", i.name),
-                    _ => i.name.clone(),
-                }).collect();
-                (l.doc.clock.bpm, names.join(", "))
-            });
+            let (bpm, instruments) = match makepad_score_live::model::evaluated_palette_controlled(&e.source, control) {
+                Ok(palette) => palette.unwrap_or_default(),
+                Err(makepad_score_live::LoadError::Problems(_)) => Default::default(),
+                Err(error @ (makepad_score_live::LoadError::Unfinished { .. } | makepad_score_live::LoadError::Memory { .. })) => {
+                    let item = format!("b{id:03}/s{} \"{}\": {error}", index + 1, e.title);
+                    eprintln!("{item}");
+                    out.push_str(&format!("- {item}\n"));
+                    continue;
+                }
+                Err(cancelled) => return Err(cancelled),
+            };
+            let palette = instruments.join(", ");
             let ratings: Vec<String> = ASPECTS.iter().zip(e.ratings).filter_map(|(a, r)| r.map(|r| format!("{a} {}", if r { "liked" } else { "disliked" }))).collect();
             out.push_str(&format!(
                 "- \"{}\"{} · {key} · {bpm:.0} bpm · {palette} · {}{}\n",
@@ -531,5 +636,5 @@ pub fn history(root: &Path, batches: u32) -> String {
             ));
         }
     }
-    out
+    Ok(out)
 }

@@ -212,7 +212,7 @@ impl Convolver {
 }
 
 /// Band-limited windowed-sinc resampling by `ratio` = out rate / in rate.
-fn resample(x: &[f32], ratio: f64) -> Vec<f32> {
+pub fn resample(x: &[f32], ratio: f64) -> Vec<f32> {
     if (ratio - 1.0).abs() < 1e-9 || x.is_empty() {
         return x.to_vec();
     }
@@ -339,6 +339,17 @@ impl Convolution {
         let (l, r) = prepare_ir(&left, right.as_deref(), ir_sr, sr, w.size.clamp(0.5, 2.0), w.start.clamp(0.0, 0.9), reverse);
         self.ir_len = l.len().max(r.len());
         self.conv = Some([Convolver::new(&l), Convolver::new(&r)]);
+    }
+
+    /// What [`Convolution::prepare`] sets, taken from `fresh`, prepared for
+    /// the same values off the audio thread; this one's convolver goes to
+    /// `fresh`.
+    pub fn adopt(&mut self, fresh: &mut Convolution) {
+        self.sr = fresh.sr;
+        self.prepared = fresh.prepared;
+        self.wanted = fresh.wanted;
+        self.ir_len = fresh.ir_len;
+        std::mem::swap(&mut self.conv, &mut fresh.conv);
     }
 
     pub fn needs_prepare(&self) -> bool {

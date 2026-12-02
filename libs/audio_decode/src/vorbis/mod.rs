@@ -311,6 +311,22 @@ pub struct VorbisDecoder<'a> {
     tags: Tags,
 }
 
+/// Recover the two channel values from a square-polar magnitude and angle.
+#[inline]
+pub fn decouple(mag: f32, ang: f32) -> (f32, f32) {
+    if mag > 0.0 {
+        if ang > 0.0 {
+            (mag, mag - ang)
+        } else {
+            (mag + ang, mag)
+        }
+    } else if ang > 0.0 {
+        (mag, mag + ang)
+    } else {
+        (mag - ang, mag)
+    }
+}
+
 /// Everything that is not the container reader, kept apart from it so a packet
 /// can borrow the reader while the decoder writes its own buffers.
 struct Core {
@@ -644,17 +660,7 @@ impl Core {
             for i in 0..half {
                 let mag = self.spectra[mb + i];
                 let ang = self.spectra[ab + i];
-                let (new_m, new_a) = if mag > 0.0 {
-                    if ang > 0.0 {
-                        (mag, mag - ang)
-                    } else {
-                        (mag + ang, mag)
-                    }
-                } else if ang > 0.0 {
-                    (mag, mag + ang)
-                } else {
-                    (mag - ang, mag)
-                };
+                let (new_m, new_a) = decouple(mag, ang);
                 self.spectra[mb + i] = new_m;
                 self.spectra[ab + i] = new_a;
             }

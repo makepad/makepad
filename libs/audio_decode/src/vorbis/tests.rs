@@ -252,3 +252,21 @@ fn garbage_is_refused_without_panicking() {
     assert!(read_tags(&[]).is_err());
     assert!(VorbisDecoder::new(&[]).is_err());
 }
+
+#[test]
+fn decouple_is_the_decoder_s_own_step() {
+    let grid = [-3.5f32, -2.0, -1.0, -0.25, 0.0, 0.25, 1.0, 2.0, 3.5];
+    for mag in grid {
+        for ang in grid {
+            let (m, a) = match (mag > 0.0, ang > 0.0) {
+                (true, true) => (mag, mag - ang),
+                (true, false) => (mag + ang, mag),
+                (false, true) => (mag, mag + ang),
+                (false, false) => (mag - ang, mag),
+            };
+            let (got_m, got_a) = decouple(mag, ang);
+            assert_eq!((got_m.to_bits(), got_a.to_bits()), (m.to_bits(), a.to_bits()),
+                "magnitude {mag}, angle {ang}");
+        }
+    }
+}

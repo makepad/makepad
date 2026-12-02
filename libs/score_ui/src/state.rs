@@ -6,7 +6,7 @@ use crate::{
     action::*,
     document::{DocumentError, DragTarget, NoteDrag, PartUiState, ScoreDocument},
     library::MusicLibrary,
-    playback::PlaybackBridge,
+    playback::{InstrumentLoad, PlaybackBridge},
     prefs::ScorePrefs,
     sound::{self, SoundParam, SoundSettings},
 };
@@ -331,7 +331,7 @@ pub struct ScoreAppState {
 impl Default for ScoreAppState {
     fn default() -> Self {
         let document = ScoreDocument::default();
-        let prefs = ScorePrefs::load();
+        let mut prefs = ScorePrefs::load();
         let mut practice = PracticeState::default();
         practice.metronome = prefs.metronome;
         practice.count_in = prefs.count_in;
@@ -342,10 +342,11 @@ impl Default for ScoreAppState {
         // A name that is no longer in the shipped list falls back rather than
         // resolving to whatever now sits at that index.
         let mut sound = SoundSettings::default();
-        sound.engine = prefs.engine();
-        if let Some(preset) = sound::preset_index_by_name(sound.engine, &prefs.instrument) {
-            sound.apply_preset(preset);
-        }
+        let (engine, preset) = prefs.instrument_selection();
+        sound.engine = engine;
+        sound.apply_preset(preset);
+        prefs.engine = crate::prefs::engine_name(engine).into();
+        prefs.instrument = sound::preset_name(engine, preset).into();
         // The two exposed controls outlive the session too; they are applied
         // after the instrument, which supplies the room they sit on.
         if let Some(room) = crate::prefs::reverb_preset_by_name(&prefs.room) {
@@ -399,7 +400,6 @@ impl ScoreAppState {
     /// says why. Returns whether the shipped piece is what is now open.
     pub fn open_bundled_score(
         &mut self,
-        cx: &mut Cx,
         bytes: &[u8],
         extension: &str,
         title: &str,
@@ -413,7 +413,7 @@ impl ScoreAppState {
                 self.ui.selection.clear();
                 self.ui.recentre_now();
                 self.adopt_score_tempo();
-                self.rebuild_playback(cx);
+                self.rebuild_playback();
                 self.ui.status = credit.to_string();
                 true
             }
@@ -539,7 +539,6 @@ impl ScoreAppState {
 
     pub fn handle_mouse_entry(
         &mut self,
-        cx: &mut Cx,
         measure: SemanticId,
         midi: u8,
         horizontal_fraction: f64,
@@ -552,7 +551,7 @@ impl ScoreAppState {
                 self.ui.selection.replace(semantic);
                 self.ui.caret = Some(semantic);
                 self.ui.status = format!("Entered MIDI {midi}");
-                self.rebuild_playback(cx);
+                self.rebuild_playback();
             }
             Err(error) => self.ui.status = error.to_string(),
         }
@@ -575,7 +574,6 @@ impl ScoreAppState {
     /// Commits a drag as one undoable edit, or reports why it could not be.
     pub fn finish_note_drag(
         &mut self,
-        cx: &mut Cx,
         drag: &NoteDrag,
         target: &DragTarget,
         copy: bool,
@@ -585,7 +583,7 @@ impl ScoreAppState {
                 self.ui.selection.replace(semantic);
                 self.ui.caret = Some(semantic);
                 self.ui.status = drag_description(&self.document, drag, target, copy);
-                self.rebuild_playback(cx);
+                self.rebuild_playback();
             }
             Err(error) => self.ui.status = format!("Drop refused · {error}"),
         }
@@ -620,11 +618,12 @@ impl ScoreAppState {
         self.instrument_rate = Some(rate);
         // The learned engine has to be built whatever the preset: unlike the
         // physical model there is no "default instrument" already standing.
-        if self.sound.engine != ScoreEngine::Physical {
-            self.playback.rebuild_instrument(
-                self.sound.engine,
-                sound::build_preset(self.sound.engine, self.sound.preset),
-            );
+        if self.sound.engine == ScoreEngine::AudioUnit {
+            self.playback.rebuild_audio_unit(self.sound.preset);
+            self.ui.status = format!("Loading {}…", sound::preset_name(self.sound.engine, self.sound.preset));
+        } else if self.sound.engine != ScoreEngine::Physical {
+            self.playback.rebuild_instrument_on_pool(self.sound.engine, self.sound.preset, sound::build_preset(self.sound.engine, self.sound.preset));
+            self.ui.status = format!("Loading {}…", sound::preset_name(self.sound.engine, self.sound.preset));
         }
     }
 
@@ -772,9 +771,29 @@ impl ScoreAppState {
     }
 
     pub fn sync_follow_page(&mut self) {
-        // Hand over any instrument a rebuild preset asked for, and drop the
-        // one the audio thread finished with. Two relaxed loads when idle.
-        self.playback.service_instrument();
+        // Hand over any instrument a rebuild preset asked for and any held
+        // transport command, and drop what the audio thread finished with.
+        // A few relaxed loads when idle.
+        if let Some(outcome) = self.playback.service() {
+            match outcome {
+                InstrumentLoad::Loaded(index) => {
+                    self.ui.status = format!("{} · Audio Unit", sound::preset_name(ScoreEngine::AudioUnit, index));
+                }
+                InstrumentLoad::Built(engine, index) => {
+                    self.ui.status = format!("{} · {}", sound::preset_name(engine, index), sound::preset_description(engine, index));
+                }
+                InstrumentLoad::Unbuilt(engine, index, error) => {
+                    let name = sound::preset_name(engine, index);
+                    self.select_instrument(InstrumentId::Acoustic(sound::default_preset_index(ScoreEngine::Physical)));
+                    self.ui.status = format!("Could not build {name}: {error}");
+                }
+                InstrumentLoad::Failed(index, error) => {
+                    let name = sound::preset_name(ScoreEngine::AudioUnit, index);
+                    self.select_instrument(InstrumentId::Acoustic(sound::default_preset_index(ScoreEngine::Physical)));
+                    self.ui.status = format!("Could not load {name}: {error}");
+                }
+            }
+        }
         self.settle_instrument();
         self.settle_hover_audition();
         self.playback
@@ -932,10 +951,9 @@ impl ScoreAppState {
         }
     }
 
-    fn rebuild_playback(&mut self, cx: &mut Cx) {
+    fn rebuild_playback(&mut self) {
         self.playback
             .rebuild_plan(self.document.score(), self.practice.tempo, self.practice.count_in);
-        self.playback.install_audio_output(cx);
     }
 
     /// Which instrument is playing.
@@ -945,6 +963,8 @@ impl ScoreAppState {
     pub fn selected_instrument(&self) -> InstrumentId {
         match self.sound.engine {
             ScoreEngine::Learned => InstrumentId::Electric(self.sound.preset),
+            ScoreEngine::AudioUnit => InstrumentId::AudioUnit(self.sound.preset),
+            ScoreEngine::Waveguide => InstrumentId::Waveguide(self.sound.preset),
             _ => InstrumentId::Acoustic(self.sound.preset),
         }
     }
@@ -952,7 +972,7 @@ impl ScoreAppState {
     /// Pick an instrument. Routing to the right synthesis is this function's
     /// job, not the reader's: that is the whole point of one flat list.
     pub fn select_instrument(&mut self, id: InstrumentId) {
-        let (InstrumentId::Acoustic(index) | InstrumentId::Electric(index)) = id;
+        let (InstrumentId::Acoustic(index) | InstrumentId::Electric(index) | InstrumentId::AudioUnit(index) | InstrumentId::Waveguide(index)) = id;
         let engine = id.engine();
         self.sound.engine = engine;
         self.sound.apply_preset(index);
@@ -963,18 +983,21 @@ impl ScoreAppState {
         // leaves the other one installed and still sounding, so the list moves
         // and the ear does not. The handoff is crossfaded, so switching
         // mid-phrase dissolves rather than cuts.
-        self.playback
-            .rebuild_instrument(engine, sound::build_preset(engine, index));
+        self.instrument_rate = self.playback.device_rate();
+        if engine == ScoreEngine::AudioUnit {
+            self.playback.rebuild_audio_unit(index);
+        } else {
+            // Every instrument of ours is long to build (88 key designs, a
+            // network to parse), so none is built on this thread.
+            self.playback.rebuild_instrument_on_pool(engine, index, sound::build_preset(engine, index));
+        }
         self.publish_sound();
         // The instrument is a choice, so it outlives the session.
         self.prefs.engine = crate::prefs::engine_name(engine).to_string();
         self.prefs.instrument = sound::preset_name(engine, index).to_string();
         self.prefs.save();
-        self.ui.status = format!(
-            "{} · {}",
-            sound::preset_name(engine, index),
-            sound::preset_description(engine, index)
-        );
+        // `service` replaces this with the instrument's own line once it sounds.
+        self.ui.status = format!("Loading {}…", sound::preset_name(engine, index));
     }
 
     /// Store the two exposed controls, so the room and the voicing the reader
@@ -1025,7 +1048,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
                             if *semitones > 0 { "+" } else { "" },
                             semitones
                         );
-                        state.rebuild_playback(cx);
+                        state.rebuild_playback();
                     }
                     Err(error) => state.ui.status = format!("Transpose refused · {error}"),
                 }
@@ -1045,7 +1068,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
                             removed,
                             if removed == 1 { "" } else { "s" }
                         );
-                        state.rebuild_playback(cx);
+                        state.rebuild_playback();
                     }
                     Err(error) => state.ui.status = format!("Delete refused · {error}"),
                 }
@@ -1129,7 +1152,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
         }
         ScoreAction::ToggleCountIn => {
             state.practice.count_in = !state.practice.count_in;
-            state.rebuild_playback(cx);
+            state.rebuild_playback();
             state.ui.status = if state.practice.count_in {
                 "Count-in on · one bar before the music"
             } else {
@@ -1234,19 +1257,19 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
         ScoreAction::Undo => {
             let result = state.document.undo();
             state.report(result);
-            state.rebuild_playback(cx);
+            state.rebuild_playback();
         }
         ScoreAction::Redo => {
             let result = state.document.redo();
             state.report(result);
-            state.rebuild_playback(cx);
+            state.rebuild_playback();
         }
         ScoreAction::SetDuration(key) => {
             state.ui.entry_duration = *key;
             if let Some(target) = state.ui.selection.active.or(state.ui.caret) {
                 let result = state.document.set_duration(target, *key);
                 state.report(result);
-                state.rebuild_playback(cx);
+                state.rebuild_playback();
             }
         }
         ScoreAction::EnterPitch(letter) => {
@@ -1258,7 +1281,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
                 if let Some(next) = state.ui.caret {
                     state.ui.selection.replace(next);
                 }
-                state.rebuild_playback(cx);
+                state.rebuild_playback();
             } else {
                 state.ui.status = "Click a note to place the entry caret".into();
             }
@@ -1287,7 +1310,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
                 };
                 let result = state.document.set_alter(target, alter);
                 state.report(result);
-                state.rebuild_playback(cx);
+                state.rebuild_playback();
             }
         }
         ScoreAction::SetPartGain { part, delta } => {
@@ -1384,7 +1407,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
                 PrefToggle::CountIn => {
                     state.prefs.count_in = !state.prefs.count_in;
                     state.practice.count_in = state.prefs.count_in;
-                    state.rebuild_playback(cx);
+                    state.rebuild_playback();
                 }
                 PrefToggle::DarkPaper => state.prefs.dark_paper = !state.prefs.dark_paper,
             }
@@ -1462,7 +1485,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
                     } => {
                         let title = entry.title.clone();
                         let opened =
-                            state.open_bundled_score(cx, bytes, extension, &title, credit);
+                            state.open_bundled_score(bytes, extension, &title, credit);
                         state.performance_credit = attribution;
                         opened
                     }
@@ -1511,7 +1534,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
                 state.prefs.remember(path);
                 state.prefs.save();
                 state.adopt_score_tempo();
-                state.rebuild_playback(cx);
+                state.rebuild_playback();
                 // The file name, not the score's own title: an imported MIDI
                 // often titles itself after its first track ("Piano right"),
                 // which is not what the user just picked.
@@ -1585,7 +1608,7 @@ pub fn apply_score_action(cx: &mut Cx, state: &mut ScoreAppState, action: &Score
                 state.ui.recentre_now();
                 state.ui.selection.clear();
                 state.adopt_score_tempo();
-                state.rebuild_playback(cx);
+                state.rebuild_playback();
                 state.ui.status = "New score".into();
             }
         }

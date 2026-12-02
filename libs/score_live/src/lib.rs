@@ -61,8 +61,10 @@ pub use makepad_audio_engine::feed::{live_params, LiveParams};
 /// Seconds at a beat under a tempo map (as renders and the transport time it).
 pub use makepad_audio_engine::feed::tempo_seconds;
 pub use build::{NoSamples, Samples};
-pub use live::{ClockSource, LiveConfig, LiveScore, Status};
-pub use model::{load, AssetRef, Diag, ScoreDoc};
+pub use live::{ClockSource, LiveConfig, LiveScore, LiveThread, Status};
+pub use makepad_flow::live::owner::PrepareControl;
+pub use model::{load, load_begin, load_controlled, LoadError, LoadStep, Loaded, PendingLoad, AssetRef, Diag, ScoreDoc};
+pub use vm::{drive, EVAL_SLICE};
 pub use render::{render, RenderOpts, Rendered};
 
 /// The stable key of a node name: what the player, the meters and the

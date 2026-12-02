@@ -21,15 +21,15 @@
 //! The instrument's `render` never allocates, locks or frees.
 
 use crate::compose::Composer;
-use crate::live::{ClockSource, Cmd, LiveConfig, LiveScore};
-use crate::model::{self, Diag};
-use crate::player::{prepare, prepare_slice, transport, ClockMode, Player};
+use crate::live::{ClockSource, Cmd, LiveConfig, LiveScore, LiveThread};
+use crate::model::{self, Diag, ScoreDoc};
+use crate::player::{prepare, transport, ClockMode, Player};
 use crate::render::transport_bpm;
 use makepad_audio_synth::instrument::Instrument;
 use makepad_flow::live::plan::OwnerSlice;
-use makepad_flow::live::spsc::{ring, Consumer, Producer};
+use makepad_lock_free::{ring, Consumer, Producer};
 use makepad_audio_engine::feed::{loop_feed, LoopFeed};
-use makepad_audio_engine::schedule::{migrate_state, ClockChunk, Layout};
+use makepad_audio_engine::schedule::{ClockChunk, Layout};
 use makepad_audio_engine::CHUNK;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -81,6 +81,10 @@ impl Shared {
     fn beat(&self) -> f64 {
         f64::from_bits(self.beat.load(Ordering::Acquire))
     }
+
+    fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Acquire) && !self.parked.load(Ordering::Acquire)
+    }
 }
 
 struct Clock(Arc<Shared>);
@@ -120,9 +124,11 @@ pub struct GameMusic {
     retired: Consumer<Box<Player>>,
     name: String,
     /// What the playing graph was prepared from.
-    slice: OwnerSlice,
+    slice: Arc<OwnerSlice>,
     layout: Arc<Layout>,
     generation: u64,
+    /// The source revisions handed to the composer (the first is its start's).
+    revision: u64,
     rate: f32,
     /// Realtime: the section last announced and the last cue's beat.
     section: Option<String>,
@@ -159,51 +165,259 @@ struct Inline {
     tempo: Arc<makepad_audio_engine::feed::TempoFeed>,
 }
 
-/// Prepare `source` as a game's music at the bus's `rate`.
-pub fn music(source: &str, rate: f32, clocking: Clocking) -> Result<(GameMusic, MusicInstrument), Vec<Diag>> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let loaded = model::load(source)?;
-    let name = format!("music_{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let instance = prepare(&loaded.doc, rate, &name, ClockMode::Own, None, 1)?;
-    let shared = Arc::new(Shared {
-        beat: AtomicU64::new(0f64.to_bits()),
-        bpm: AtomicU64::new(transport_bpm(&loaded.doc).to_bits()),
-        playing: AtomicBool::new(false),
-        gain: AtomicU32::new(1f32.to_bits()),
-        fade: AtomicU32::new(0f32.to_bits()),
-        parked: AtomicBool::new(false),
-        bar: AtomicU64::new(loaded.doc.beats_per_bar().to_bits()),
-        ready: AtomicBool::new(clocking == Clocking::Headless),
-        clock_reads: AtomicU32::new(0),
-    });
-    let slice = instance.slice.clone();
-    let (events_in, events) = ring(EVENTS);
-    let (swaps, swaps_out) = ring(2);
-    let (retired_in, retired) = ring(4);
-    let (live, inline) = match clocking {
-        Clocking::Realtime => {
-            let live = LiveScore::new(LiveConfig { instance: name.clone(), lookahead: LOOKAHEAD, clock: Arc::new(Clock(shared.clone())) });
-            live.set_source(source);
-            (Some(live), None)
-        }
-        Clocking::Headless => {
-            let feeds = instance.feeds.clone();
-            let tempo = makepad_audio_engine::feed::tempo_feed(&transport(&name));
-            (None, Some(Box::new(Inline { composer: Composer::new(loaded), feeds, tempo })))
-        }
-    };
-    let layout = instance.layout.clone();
-    let playing_index = layout.controls.get(&format!("{}.playing", transport(&name))).map(|c| c.0);
-    if let (Clocking::Realtime, Some(index)) = (clocking, playing_index) {
-        instance.schedule.controls.set_manual(index, 0.0);
+/// A score's graph prepared at a bus rate ([`prepare_music`]), not playing yet. It is `Send`:
+/// a host prepares it on a worker, may launch it there too ([`PreparedMusic::launch`]), and
+/// starts it ([`PreparedMusic::start`]) where its music plays.
+pub struct PreparedMusic {
+    control: crate::PrepareControl,
+    source: String,
+    rate: f32,
+    doc: ScoreDoc,
+    name: String,
+    stage: Stage,
+}
+
+/// How far a prepared score got off the thread that starts it.
+enum Stage {
+    Graph(Player, UnclaimedFeeds),
+    /// Its realtime start's halves, and its composer's thread waiting for the source.
+    Launched(Box<Launched>),
+}
+
+/// A prepared graph has already registered feeds, even if its startup is cancelled.
+struct UnclaimedFeeds(Option<String>);
+
+impl UnclaimedFeeds {
+    fn claimed(&mut self) { self.0.take(); }
+}
+
+impl Drop for UnclaimedFeeds {
+    fn drop(&mut self) {
+        if let Some(name) = &self.0 { makepad_audio_engine::feed::forget_instance(name); }
     }
-    let handle = GameMusic { shared: shared.clone(), live, inline, events, swaps, retired, name, slice, layout, generation: 1, rate, section: None, cued: f64::NEG_INFINITY };
-    let instrument = MusicInstrument {
-        instance: Box::new(instance), shared, events: events_in, swaps: swaps_out, retired: retired_in, playing_index,
-        rate, gain: 1.0, parked: false, last_beat: None,
-        buffer_l: vec![0.0; CHUNK].into_boxed_slice(), buffer_r: vec![0.0; CHUNK].into_boxed_slice(), buffered: 0, taken: 0, pass: ClockChunk::default(), started: false,
-    };
-    Ok((handle, instrument))
+}
+
+struct Launched {
+    shaders: Arc<model::CompiledShaders>,
+    parts: Parts,
+    live: LiveThread,
+}
+
+/// What a start hands out but the composer: the instrument, and the handle's transport and
+/// rings.
+struct Parts {
+    shared: Arc<Shared>,
+    events: Consumer<MusicEvent>,
+    swaps: Producer<Swap>,
+    retired: Consumer<Box<Player>>,
+    slice: Arc<OwnerSlice>,
+    layout: Arc<Layout>,
+    instrument: MusicInstrument,
+}
+
+// A prepared graph must be able to leave the worker that prepared it.
+const _: fn() = || { fn send<T: Send>() {} send::<PreparedMusic>(); };
+
+/// The host retains the slot while its worker holds the word. Replacing or dropping the
+/// request stops both the checked load and the subsequent device-rate prepare.
+#[derive(Default)]
+pub struct MusicSlot {
+    control: Option<crate::PrepareControl>,
+}
+
+impl MusicSlot {
+    pub fn begin(&mut self) -> crate::PrepareControl {
+        self.cancel();
+        let control = crate::PrepareControl::default();
+        self.control = Some(control.clone());
+        control
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(control) = self.control.take() { control.cancel(); }
+    }
+
+    /// Its result now belongs to the playing music.
+    pub fn finish(&mut self) { self.control = None; }
+}
+
+impl Drop for MusicSlot {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+pub fn prepare_music(source: &str, rate: f32, control: &crate::PrepareControl) -> Result<PreparedMusic, crate::LoadError> {
+    let doc = ScoreDoc::load_controlled(source, control)?;
+    prepare_document(source, doc, rate, control)
+}
+
+/// Start from the same checked document the host used to discover and register its audio.
+pub fn prepare_document(source: &str, doc: ScoreDoc, rate: f32, control: &crate::PrepareControl) -> Result<PreparedMusic, crate::LoadError> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let name = format!("music_{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let feeds = UnclaimedFeeds(Some(name.clone()));
+    let slice = crate::player::slice(&doc, &name, ClockMode::Own);
+    let instance = prepare(&doc, slice, rate, &name, ClockMode::Own, None, 1, control)?;
+    Ok(PreparedMusic { control: control.clone(), source: source.to_string(), rate, doc, name, stage: Stage::Graph(instance, feeds) })
+}
+
+impl PreparedMusic {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn rate(&self) -> f32 {
+        self.rate
+    }
+
+    pub fn doc(&self) -> &model::AuthoredDoc {
+        &self.doc
+    }
+
+    /// Build what a realtime start needs here (a host's worker), so the start only hands it
+    /// over: the instrument, the handle's rings, and the composer's thread, which waits for the
+    /// source the start sends. Without threads ([`crate::live::threads_available`]) it stays a
+    /// graph.
+    pub fn launch(self) -> PreparedMusic {
+        let Self { control, source, rate, doc, name, stage } = self;
+        let stage = match stage {
+            Stage::Graph(instance, mut feeds) if crate::live::threads_available() => {
+                let parts = Parts::new(instance, &doc, &name, rate, Clocking::Realtime);
+                let live = LiveThread::with_owned_feeds(live_config(&name, &parts.shared), &transport(&name));
+                feeds.claimed();
+                Stage::Launched(Box::new(Launched { parts, live, shaders: model::CompiledShaders::from_doc(&doc) }))
+            }
+            stage => stage,
+        };
+        PreparedMusic { control, source, rate, doc, name, stage }
+    }
+
+    /// Hand a prepared graph to its headless sender. From here its evaluation belongs to
+    /// the playing source, even when several graphs were staged under the same word.
+    pub fn start_headless(mut self, playing: &crate::PrepareControl) -> Result<(GameMusic, MusicInstrument), crate::LoadError> {
+        self.control = playing.clone();
+        self.start(Clocking::Headless)
+    }
+
+    /// The handle and the instrument (what [`music`] returns). Headless clocking evaluates with the
+    /// checked programs on the thread that will own its composer.
+    pub fn start(self, clocking: Clocking) -> Result<(GameMusic, MusicInstrument), crate::LoadError> {
+        let Self { control, source, rate, doc, name, stage } = self;
+        if control.is_cancelled() { return Err(crate::LoadError::Cancelled); }
+        let (instance, mut unclaimed) = match (stage, clocking) {
+            (Stage::Launched(launched), Clocking::Realtime) => {
+                let Launched { parts, live, shaders } = *launched;
+                let live = LiveScore::from_thread(live);
+                // A new composer thread has room for its first source.
+                live.try_set_prepared(Arc::from(source), shaders, 1);
+                return Ok(parts.finish(name, rate, Some(live), None));
+            }
+            // Launched for the bus, its graph is not a headless one: prepare that.
+            (Stage::Launched(_), Clocking::Headless) => return prepare_document(&source, doc, rate, &control)?.start(clocking),
+            (Stage::Graph(instance, feeds), _) => (instance, feeds),
+        };
+        let feeds = (clocking == Clocking::Headless).then(|| instance.feeds.clone());
+        let parts = Parts::new(instance, &doc, &name, rate, clocking);
+        let (live, inline) = match feeds {
+            None => {
+                let live = LiveScore::with_owned_feeds(live_config(&name, &parts.shared));
+                // A new composer thread has room for its first source.
+                live.try_set_prepared(Arc::from(source), model::CompiledShaders::from_doc(&doc), 1);
+                (Some(live), None)
+            }
+            Some(feeds) => {
+                let loaded = model::CompiledShaders::from_doc(&doc).evaluate_controlled(&source, &control)?;
+                let tempo = makepad_audio_engine::feed::tempo_feed(&transport(&name));
+                (None, Some(Box::new(Inline { composer: Composer::new(loaded.into_evaluated()), feeds, tempo })))
+            }
+        };
+        unclaimed.claimed();
+        Ok(parts.finish(name, rate, live, inline))
+    }
+}
+
+fn live_config(name: &str, shared: &Arc<Shared>) -> LiveConfig {
+    LiveConfig { instance: name.to_string(), lookahead: LOOKAHEAD, clock: Arc::new(Clock(shared.clone())) }
+}
+
+impl Parts {
+    fn new(instance: Player, doc: &ScoreDoc, name: &str, rate: f32, clocking: Clocking) -> Parts {
+        let shared = Arc::new(Shared {
+            beat: AtomicU64::new(0f64.to_bits()),
+            bpm: AtomicU64::new(transport_bpm(doc).to_bits()),
+            playing: AtomicBool::new(false),
+            gain: AtomicU32::new(1f32.to_bits()),
+            fade: AtomicU32::new(0f32.to_bits()),
+            parked: AtomicBool::new(false),
+            bar: AtomicU64::new(doc.beats_per_bar().to_bits()),
+            ready: AtomicBool::new(clocking == Clocking::Headless),
+            clock_reads: AtomicU32::new(0),
+        });
+        let slice = Arc::new(instance.slice.clone());
+        let (events_in, events) = ring(EVENTS);
+        let (swaps, swaps_out) = ring(2);
+        let (retired_in, retired) = ring(4);
+        let layout = instance.layout.clone();
+        let playing_index = layout.controls.get(&format!("{}.playing", transport(name))).map(|c| c.0);
+        if let (Clocking::Realtime, Some(index)) = (clocking, playing_index) {
+            instance.schedule.controls.set_manual(index, 0.0);
+        }
+        let instrument = MusicInstrument {
+            instance: Box::new(instance), shared: shared.clone(), events: events_in, swaps: swaps_out, retired: retired_in, playing_index,
+            rate, gain: 1.0, parked: false, last_beat: None,
+            buffer_l: vec![0.0; CHUNK].into_boxed_slice(), buffer_r: vec![0.0; CHUNK].into_boxed_slice(), buffered: 0, taken: 0, pass: ClockChunk::default(), started: false,
+        };
+        Parts { shared, events, swaps, retired, slice, layout, instrument }
+    }
+
+    fn finish(self, name: String, rate: f32, live: Option<LiveScore>, inline: Option<Box<Inline>>) -> (GameMusic, MusicInstrument) {
+        let Parts { shared, events, swaps, retired, slice, layout, instrument } = self;
+        let handle = GameMusic { shared, live, inline, events, swaps, retired, name, slice, layout, generation: 1, revision: 1, rate, section: None, cued: f64::NEG_INFINITY };
+        (handle, instrument)
+    }
+}
+
+/// Prepare and start `source` at the bus's `rate`. The caller can cancel the load through `control`.
+pub fn music(
+    source: &str,
+    rate: f32,
+    clocking: Clocking,
+    control: &crate::PrepareControl,
+) -> Result<(GameMusic, MusicInstrument), crate::LoadError> {
+    prepare_music(source, rate, control)?.start(clocking)
+}
+
+/// The last admitted graph, captured on the host before a worker prepares a replacement.
+#[derive(Clone)]
+pub struct MusicBase {
+    name: String,
+    slice: Arc<OwnerSlice>,
+    layout: Arc<Layout>,
+    generation: u64,
+    rate: f32,
+}
+
+pub struct MusicChange {
+    control: crate::PrepareControl,
+    source: Arc<str>,
+    shaders: Arc<model::CompiledShaders>,
+    bar: f64,
+    next: Option<Box<Player>>,
+}
+
+impl MusicChange {
+    /// The source word retained by the sender while its session installs the change.
+    pub fn control(&self) -> &crate::PrepareControl { &self.control }
+}
+
+impl MusicBase {
+    pub fn prepare(self, source: Arc<str>, doc: &ScoreDoc, control: &crate::PrepareControl) -> Result<MusicChange, crate::LoadError> {
+        let slice = crate::player::slice(doc, &self.name, ClockMode::Own);
+        let next = if slice != *self.slice {
+            Some(Box::new(prepare(doc, slice, self.rate, &self.name, ClockMode::Own, Some(&self.layout), self.generation + 1, control)?))
+        } else { None };
+        if control.is_cancelled() { return Err(crate::LoadError::Cancelled); }
+        Ok(MusicChange { control: control.clone(), source, shaders: model::CompiledShaders::from_doc(doc), bar: doc.beats_per_bar(), next })
+    }
 }
 
 impl GameMusic {
@@ -216,17 +430,6 @@ impl GameMusic {
         let Some(inline) = &mut self.inline else { return };
         let composer = &mut inline.composer;
         match cmd {
-            Cmd::Source(source) => {
-                if let Ok(loaded) = model::load(&source) {
-                    composer.reload(loaded, now);
-                    for name in composer.doc.feed_names() {
-                        let key = crate::key(&name);
-                        if !inline.feeds.iter().any(|(k, _)| *k == key) {
-                            inline.feeds.push((key, loop_feed(&format!("{}/{name}", self.name))));
-                        }
-                    }
-                }
-            }
             Cmd::Param(name, value) => {
                 composer.set_param(&name, value);
             }
@@ -242,7 +445,7 @@ impl GameMusic {
                 composer.seek(beat, now, quant);
             }
             Cmd::Loop(range) => composer.set_loop(range),
-            Cmd::Transport(_) | Cmd::Rewind(_) | Cmd::Quit => {}
+            Cmd::Source(..) | Cmd::Transport(_) | Cmd::Rewind(_) | Cmd::Quit => {}
         }
     }
 
@@ -295,22 +498,58 @@ impl GameMusic {
 
     /// Change the score. Loops change at their next cycle; when its
     /// instruments or effects changed, a new graph takes over at the next
-    /// block, staying loops keeping their voices. A problem leaves the
-    /// music playing as it was.
-    pub fn set_source(&mut self, source: &str) -> Result<(), Vec<Diag>> {
-        let loaded = model::load(source)?;
-        let slice = crate::player::slice(&loaded.doc, &self.name, ClockMode::Own);
-        if slice != self.slice {
-            self.generation += 1;
-            let next = prepare_slice(&loaded.doc, slice.clone(), self.rate, &self.name, ClockMode::Own, Some(&self.layout), self.generation)?;
-            self.layout = next.layout.clone();
-            if self.swaps.push(Swap::Next(Box::new(next))).is_err() {
-                return Err(vec![Diag { line: 1, col: 1, node: None, message: "the music is still taking the last change".into() }]);
-            }
-            self.slice = slice;
+    /// block, staying loops keeping their voices. A problem or cancellation
+    /// through `control` leaves the current music playing.
+    pub fn set_source(&mut self, source: &str, control: &crate::PrepareControl) -> Result<(), crate::LoadError> {
+        let doc = ScoreDoc::load_controlled(source, control)?;
+        let mut change = self.base().prepare(Arc::from(source), &doc, control)?;
+        if !self.post(&mut change)? {
+            return Err(vec![Diag { line: 1, col: 1, node: None, message: "the music is still taking the last change".into() }].into());
         }
-        self.shared.bar.store(loaded.doc.beats_per_bar().to_bits(), Ordering::Release);
-        self.command(Cmd::Source(source.into()));
+        Ok(())
+    }
+
+    pub fn base(&self) -> MusicBase {
+        MusicBase { name: self.name.clone(), slice: self.slice.clone(), layout: self.layout.clone(), generation: self.generation, rate: self.rate }
+    }
+
+    /// A full mailbox leaves the whole change with the caller for its next frame. Only this
+    /// handle produces swaps, so the free slot remains ours until we publish the graph.
+    pub fn post(&mut self, change: &mut MusicChange) -> Result<bool, crate::LoadError> {
+        if change.control.is_cancelled() { return Err(crate::LoadError::Cancelled); }
+        if change.next.is_some() && self.swaps.free() == 0 { return Ok(false); }
+        if let Some(live) = &self.live {
+            if !live.try_set_prepared(change.source.clone(), change.shaders.clone(), self.revision + 1) { return Ok(false); }
+        } else {
+            let inline = self.inline.as_mut().expect("headless music owns its composer");
+            let loaded = change.shaders.evaluate_controlled(&change.source, &change.control)?;
+            inline.composer.reload(loaded.into_evaluated(), self.shared.beat());
+            for name in inline.composer.doc.feed_names() {
+                let key = crate::key(&name);
+                if !inline.feeds.iter().any(|(k, _)| *k == key) {
+                    inline.feeds.push((key, loop_feed(&format!("{}/{name}", self.name))));
+                }
+            }
+        }
+        if let Some(next) = change.next.take() {
+            self.layout = next.layout.clone();
+            self.slice = Arc::new(next.slice.clone());
+            self.generation += 1;
+            let _ = self.swaps.push(Swap::Next(next));
+        }
+        self.revision += 1;
+        self.shared.bar.store(change.bar.to_bits(), Ordering::Release);
+        Ok(true)
+    }
+
+    /// Install between blocks on a headless session that owns both ends of the swap ring.
+    pub fn post_headless(&mut self, instrument: &mut MusicInstrument, change: &mut MusicChange) -> Result<(), crate::LoadError> {
+        if self.inline.is_none() || !Arc::ptr_eq(&self.shared, &instrument.shared) {
+            return Err(vec![Diag { line: 1, col: 1, node: None, message: "the instrument belongs to a different music session".into() }].into());
+        }
+        while !self.post(change)? { instrument.take_swap(); }
+        instrument.take_swap();
+        while self.retired.pop().is_some() {}
         Ok(())
     }
 
@@ -334,7 +573,7 @@ impl GameMusic {
 
     /// The beat at the output, and whether it plays.
     pub fn beat(&self) -> (f64, bool) {
-        (self.shared.beat(), self.shared.playing.load(Ordering::Acquire) && !self.shared.parked.load(Ordering::Acquire))
+        (self.shared.beat(), self.shared.is_playing())
     }
 
     /// Everything that happened since the last poll, in order (call it
@@ -348,28 +587,35 @@ impl GameMusic {
         }
         // Sections and cues are the composer's: they come due by beat.
         let now = self.shared.beat();
-        let (section, cues): (Option<String>, Vec<(String, f64)>) = match (&self.live, &mut self.inline) {
-            (Some(live), _) => {
-                let status = live.status();
-                (status.section, status.cues)
+        let mut collect = |section: Option<&str>, cues: (&[(String, f64)], &[(String, f64)])| {
+            if section != self.section.as_deref() && self.shared.is_playing() {
+                self.section = section.map(str::to_owned);
+                if let Some(name) = &self.section {
+                    out.push(MusicEvent::Section { beat: now, name: name.clone() });
+                }
             }
-            (_, Some(inline)) => (inline.composer.section_at(now), inline.composer.cues.iter().cloned().collect()),
-            _ => (None, Vec::new()),
+            let mut last = self.cued;
+            for (name, beat) in cues.0.iter().chain(cues.1) {
+                if *beat > self.cued && *beat <= now {
+                    out.push(MusicEvent::Cue { beat: *beat, name: name.clone() });
+                    last = last.max(*beat);
+                }
+            }
+            self.cued = last;
         };
-        if section != self.section && self.beat().1 {
-            if let Some(name) = &section {
-                out.push(MusicEvent::Section { beat: now, name: name.clone() });
+        match (&self.live, &mut self.inline) {
+            (Some(live), _) => live.with_status(|status| {
+                collect(status.section.as_deref(), (&status.cues, &[]));
+            }),
+            (_, Some(inline)) => {
+                let composer = &mut inline.composer;
+                let section = composer.section_index_at(now)
+                    .and_then(|i| composer.doc.sections.get(i))
+                    .map(|section| section.name.as_str());
+                collect(section, composer.cues.as_slices());
             }
-            self.section = section;
+            _ => collect(None, (&[], &[])),
         }
-        let mut last = self.cued;
-        for (name, beat) in cues {
-            if beat > self.cued && beat <= now {
-                out.push(MusicEvent::Cue { beat, name });
-                last = last.max(beat);
-            }
-        }
-        self.cued = last;
         out
     }
 
@@ -380,12 +626,12 @@ impl GameMusic {
 }
 
 impl Drop for GameMusic {
-    /// The music's feeds leave the registry with its handle (the
-    /// instrument keeps its rings until the bus drops it).
+    /// The inline composer is done here. A realtime composer forgets its
+    /// feeds on retirement. The bus instrument keeps its own rings.
     fn drop(&mut self) {
-        // The composer thread first, so nothing sends to them again.
-        self.live = None;
-        makepad_audio_engine::feed::forget_instance(&self.name);
+        if self.inline.is_some() {
+            makepad_audio_engine::feed::forget_instance(&self.name);
+        }
     }
 }
 
@@ -393,9 +639,7 @@ impl MusicInstrument {
     fn take_swap(&mut self) {
         let Some(Swap::Next(mut next)) = self.swaps.pop() else { return };
         if next.schedule.base == Some(self.instance.schedule.generation) {
-            for (from, to) in next.schedule.migrate.iter() {
-                migrate_state(&mut self.instance.schedule.states[*from as usize], &mut next.schedule.states[*to as usize]);
-            }
+            next.schedule.take_over(&mut self.instance.schedule);
         }
         self.playing_index = next.layout.controls.get(&format!("{}.playing", transport(&next.name))).map(|c| c.0);
         if let (true, Some(index)) = (self.parked || !self.started, self.playing_index) {

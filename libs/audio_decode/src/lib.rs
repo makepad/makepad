@@ -26,11 +26,13 @@ pub mod error;
 pub mod flac;
 pub mod mp3;
 pub mod ogg;
+mod stream;
 pub mod tags;
 pub mod vorbis;
 pub mod wav;
 
 pub use error::AudioError;
+pub use stream::{ogg_codec, AudioStream, OggCodec, PeakFold};
 pub use tags::Tags;
 
 /// Fully decoded audio: interleaved samples in [-1, 1].

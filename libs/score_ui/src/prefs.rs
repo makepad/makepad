@@ -83,6 +83,8 @@ impl Default for ScorePrefs {
 pub const ENGINE_PHYSICAL: &str = "physical";
 pub const ENGINE_HYBRID: &str = "hybrid";
 pub const ENGINE_LEARNED: &str = "learned";
+pub const ENGINE_AUDIO_UNIT: &str = "audio_unit";
+pub const ENGINE_WAVEGUIDE: &str = "waveguide";
 
 /// The stored engine name.
 pub fn engine_name(engine: ScoreEngine) -> &'static str {
@@ -90,6 +92,8 @@ pub fn engine_name(engine: ScoreEngine) -> &'static str {
         ScoreEngine::Physical => ENGINE_PHYSICAL,
         ScoreEngine::Hybrid => ENGINE_HYBRID,
         ScoreEngine::Learned => ENGINE_LEARNED,
+        ScoreEngine::AudioUnit => ENGINE_AUDIO_UNIT,
+        ScoreEngine::Waveguide => ENGINE_WAVEGUIDE,
     }
 }
 
@@ -102,6 +106,12 @@ impl ScorePrefs {
     /// longer see or change, so anything unrecognised — or no longer
     /// offered — falls back to the physical model.
     pub fn engine(&self) -> ScoreEngine {
+        if self.engine == ENGINE_AUDIO_UNIT {
+            return ScoreEngine::AudioUnit;
+        }
+        if self.engine == ENGINE_WAVEGUIDE {
+            return ScoreEngine::Waveguide;
+        }
         let stored = match self.engine.as_str() {
             ENGINE_LEARNED => ScoreEngine::Learned,
             ENGINE_HYBRID => ScoreEngine::Hybrid,
@@ -112,6 +122,15 @@ impl ScorePrefs {
         } else {
             ScoreEngine::Physical
         }
+    }
+
+    /// Resolve a stored name before constructing a voice. Missing plug-ins
+    /// fall back to the same physical piano as an unknown shipped name.
+    pub fn instrument_selection(&self) -> (ScoreEngine, usize) {
+        let engine = self.engine();
+        crate::sound::preset_index_by_name(engine, &self.instrument)
+            .map(|index| (engine, index))
+            .unwrap_or_else(|| (ScoreEngine::Physical, crate::sound::default_preset_index(ScoreEngine::Physical)))
     }
 
     /// The stored preferences, or the defaults when nothing is stored yet.
@@ -231,13 +250,16 @@ impl ScorePrefs {
     }
 
     /// Where the preferences file lives. Per-user configuration, never the
-    /// checkout: `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME`
-    /// (or `~/.config`) elsewhere.
+    /// checkout: `~/Library/Application Support` on macOS, `%APPDATA%` on
+    /// Windows, `$XDG_CONFIG_HOME` (or `~/.config`) elsewhere.
     pub fn path() -> Option<PathBuf> {
+        #[cfg(not(windows))]
         let home = std::env::var_os("HOME").map(PathBuf::from);
         #[cfg(target_os = "macos")]
         let base = home.map(|home| home.join("Library").join("Application Support"));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let base = std::env::var_os("APPDATA").map(PathBuf::from);
+        #[cfg(not(any(target_os = "macos", windows)))]
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| home.map(|home| home.join(".config")));
@@ -341,29 +363,46 @@ mod tests {
         assert_eq!(withdrawn.engine(), ScoreEngine::Physical);
     }
 
-    /// Someone who chose pianist mode and another instrument keeps both.
     #[test]
-    fn a_stored_choice_beats_the_default() {
-        let text = "start_in_editor = 0\ninstrument = Concert Grand\n";
-        let mut prefs = ScorePrefs::default();
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else { continue };
-            let (key, value) = (key.trim(), value.trim());
-            match key {
-                "start_in_editor" => prefs.start_in_editor = matches!(value, "1" | "true"),
-                "instrument" => prefs.instrument = value.to_string(),
-                _ => {}
-            }
+    fn audio_unit_preferences_round_trip_and_missing_instruments_fall_back() {
+        let mut prefs = ScorePrefs {
+            engine: engine_name(ScoreEngine::AudioUnit).into(),
+            instrument: "Missing instrument for preferences test".into(),
+            ..ScorePrefs::default()
+        };
+        let text = prefs.to_text();
+        prefs.engine = text.lines().find_map(|line| line.strip_prefix("engine = ")).unwrap().into();
+        assert_eq!(prefs.engine(), ScoreEngine::AudioUnit);
+        assert_eq!(prefs.instrument_selection(), (ScoreEngine::Physical, crate::sound::default_preset_index(ScoreEngine::Physical)));
+        for (index, unit) in crate::sound::audio_units().iter().enumerate() {
+            prefs.instrument = unit.info.name.clone();
+            assert_eq!(prefs.instrument_selection(), (ScoreEngine::AudioUnit, index));
         }
-        assert!(!prefs.start_in_editor);
-        assert_eq!(prefs.instrument, "Concert Grand");
+    }
+
+    #[test]
+    fn the_waveguide_grand_survives_a_restart() {
+        let mut prefs = ScorePrefs { engine: engine_name(ScoreEngine::Waveguide).into(), instrument: "Waveguide Grand".into(), ..ScorePrefs::default() };
+        let text = prefs.to_text();
+        prefs.engine = text.lines().find_map(|line| line.strip_prefix("engine = ")).unwrap().into();
+        assert_eq!(prefs.instrument_selection(), (ScoreEngine::Waveguide, 0));
     }
 
     #[test]
     fn preferences_never_land_inside_the_checkout() {
         let path = ScorePrefs::path().expect("a home directory");
         assert!(path.ends_with("makepad-score/preferences.conf"));
-        assert!(!path.to_string_lossy().contains("/makepad/makepad"));
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        assert!(
+            !path.starts_with(checkout),
+            "{} is inside {}",
+            path.display(),
+            checkout.display()
+        );
     }
 }
 

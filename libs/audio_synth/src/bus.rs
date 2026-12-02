@@ -2,12 +2,10 @@
 //! and instruments, each voice placed in 3D by its own [`Spatial`], a shared
 //! room reverb, and a master compressor + look-ahead limiter.
 //!
-//! Threading: the bus is one value behind the host's lock. The control side
-//! (UI thread) calls the `play_*`/`set_*` methods; the audio thread calls
-//! [`SynthBus::render`]. Neither path allocates once the bus is built: pools
-//! are sized at construction, instruments arrive already built, and anything
-//! that owns heap memory is handed BACK to the caller when replaced so it is
-//! dropped on the control side, never in the callback.
+//! Threading: a host either calls the methods on one thread, or keeps the bus
+//! on its audio thread and sends [`Command`]s (applied with [`SynthBus::apply`]),
+//! receiving everything the bus lets go of as [`Retired`] and its state as a
+//! [`BusView`]. Apply, render and reap neither allocate nor free.
 //!
 //! Voice budget: when a pool is full the quietest voice (placement gain ×
 //! its own level) yields — faded over ~3 ms, never hard-cut — and only to a
@@ -17,11 +15,11 @@
 use crate::dsp::{finite, Osc, Smooth, Wave};
 use crate::dynamics::{Compressor, Ducker, Limiter};
 use crate::engine::{EngineInput, EngineSpec};
-use crate::instrument::Instrument;
+use crate::instrument::{Control, Instrument};
 use crate::recipe::{Recipe, RecipeVoice};
 use crate::reverb::{Reverb, RoomParams, RoomPreset};
 use crate::spatial::{place, Distance, Listener3, Placement3, Spatial, V3};
-use crate::vehicle::{TyreInput, VehicleSound};
+use crate::vehicle::{LoopSet, TyreInput, VehicleSound};
 
 pub const RECIPE_VOICES: usize = 48;
 pub const VEHICLE_VOICES: usize = 12;
@@ -47,6 +45,193 @@ pub enum Group {
 
 /// Seconds a group volume change glides over (a mute is a quick fade).
 const GROUP_GLIDE: f32 = 0.08;
+
+/// A finite linear transition in audio time. Commands may retarget it mid-ramp.
+#[derive(Clone, Copy)]
+struct Glide {
+    value: f32,
+    target: f32,
+    left: f64,
+}
+
+impl Glide {
+    const fn new(value: f32) -> Self { Self { value, target: value, left: 0.0 } }
+
+    fn set(&mut self, target: f32, seconds: f64) {
+        self.target = target;
+        self.left = if target == self.value { 0.0 } else { seconds };
+        if self.left == 0.0 { self.value = target; }
+    }
+
+    fn advance(&mut self, frames: usize, rate: f32) -> f32 {
+        if self.left > 0.0 {
+            let remaining = (self.left * rate as f64).round().max(1.0);
+            if frames as f64 >= remaining {
+                self.value = self.target;
+                self.left = 0.0;
+            } else {
+                self.value += (self.target - self.value) * (frames as f64 / remaining) as f32;
+                self.left -= frames as f64 / rate as f64;
+            }
+        }
+        self.value
+    }
+}
+
+fn seconds(s: f32) -> f64 { finite(s, 0.0).max(0.0) as f64 }
+
+/// Script volume and a retriggerable duck, independent of the player's volume.
+#[derive(Clone, Copy)]
+pub struct GroupMix {
+    script: Glide,
+    duck: Glide,
+    floor: f32,
+    hold: f64,
+    release: f64,
+}
+
+impl Default for GroupMix {
+    fn default() -> Self {
+        Self { script: Glide::new(1.0), duck: Glide::new(1.0), floor: 1.0, hold: 0.0, release: 0.0 }
+    }
+}
+
+impl GroupMix {
+    pub fn set_gain(&mut self, gain: f32, ease: f32) {
+        self.script.set(finite(gain, 1.0).clamp(0.0, 4.0), seconds(ease));
+    }
+
+    pub fn duck(&mut self, to: f32, attack: f32, hold: f32, release: f32) {
+        let to = finite(to, 1.0).clamp(0.0, 1.0);
+        let (attack, hold, release) = (seconds(attack), seconds(hold), seconds(release));
+        let old_end = self.duck.left + self.hold + self.release;
+        if old_end == 0.0 && (to == 1.0 || attack + hold + release == 0.0) { return; }
+        let old_hold_end = if self.duck.target < 1.0 { self.duck.left + self.hold } else { 0.0 };
+        let hold_end = old_hold_end.max(attack + hold);
+        let end = old_end.max(attack + hold + release);
+        let attack = if old_hold_end > 0.0 && to > self.floor {
+            self.duck.left
+        } else if self.duck.target <= to {
+            self.duck.left.min(attack)
+        } else { attack };
+        self.floor = if old_end > 0.0 { self.floor.min(to) } else { to };
+        self.duck.set(self.floor, attack);
+        self.hold = (hold_end - self.duck.left).max(0.0);
+        self.release = end - hold_end;
+        self.begin_release();
+    }
+
+    fn begin_release(&mut self) {
+        if self.duck.left == 0.0 && self.hold == 0.0 && self.duck.target != 1.0 {
+            self.duck.set(1.0, self.release);
+            self.release = 0.0;
+        }
+    }
+
+    /// Write one gain per frame for all sources in this group. Unity leaves
+    /// the scratch untouched. Split at phase boundaries even for a one-buffer duck.
+    pub fn levels(&mut self, out: &mut [f32], rate: f32) -> bool {
+        if self.script.value == 1.0 && self.script.left == 0.0 && self.duck.value == 1.0
+            && self.duck.left == 0.0 && self.hold == 0.0 && self.release == 0.0 {
+            return false;
+        }
+        let mut offset = 0;
+        while offset < out.len() {
+            let holding = self.duck.left == 0.0 && self.hold > 0.0;
+            let mut n = out.len() - offset;
+            for time in [self.script.left, self.duck.left, if holding { self.hold } else { 0.0 }] {
+                if time > 0.0 { n = n.min((time * rate as f64).round().max(1.0) as usize); }
+            }
+            let script = self.script.value;
+            let duck = self.duck.value;
+            let ds = (self.script.advance(n, rate) - script) / n as f32;
+            let dd = (self.duck.advance(n, rate) - duck) / n as f32;
+            let span = &mut out[offset..offset+n];
+            if ds == 0.0 && dd == 0.0 {
+                span.fill(script * duck);
+            } else {
+                for (i, g) in span.iter_mut().enumerate() {
+                    let t = (i + 1) as f32;
+                    *g = (script + t * ds) * (duck + t * dd);
+                }
+            }
+            if holding {
+                let remaining = (self.hold * rate as f64).round();
+                self.hold = if n as f64 >= remaining { 0.0 } else { self.hold - n as f64 / rate as f64 };
+            }
+            self.begin_release();
+            offset += n;
+        }
+        true
+    }
+}
+
+/// Glides the feedback coefficient of two cascaded low-pass sections.
+/// A zero feedback coefficient is the exact identity at the end of a glide.
+#[derive(Clone, Copy)]
+pub struct Muffle {
+    amount: f32,
+    rate: f32,
+    pole: Glide,
+}
+
+impl Default for Muffle {
+    fn default() -> Self { Self { amount: 0.0, rate: 0.0, pole: Glide::new(0.0) } }
+}
+
+impl Muffle {
+    pub fn bypassed(&self) -> bool {
+        self.amount == 0.0 && self.pole.value == 0.0
+    }
+
+    pub fn set(&mut self, amount: f32, ease: f32, rate: f32) {
+        self.amount = finite(amount, 0.0).clamp(0.0, 1.0);
+        self.retune(rate, seconds(ease));
+    }
+
+    fn retune(&mut self, rate: f32, ease: f64) {
+        self.rate = rate;
+        let pole = if self.amount == 0.0 { 0.0 } else {
+            let cutoff = 20_000.0 * 0.03_f32.powf(self.amount);
+            (-std::f32::consts::TAU * cutoff / rate).exp()
+        };
+        self.pole.set(pole, ease);
+    }
+
+    /// The active prefix of the block. Frames after it bypass the filter.
+    pub fn poles(&mut self, out: &mut [f32], rate: f32) -> usize {
+        if self.bypassed() { return 0; }
+        if self.rate != rate { self.retune(rate, self.pole.left); }
+        let n = out.len().min((self.pole.left * rate as f64).round() as usize);
+        if n > 0 {
+            let start = self.pole.value;
+            let end = self.pole.advance(n, rate);
+            let step = (end - start) / n as f32;
+            for (i, p) in out[..n].iter_mut().enumerate() { *p = start + step * (i + 1) as f32; }
+            out[n-1] = end;
+        } else if self.pole.left > 0.0 {
+            self.pole.set(self.pole.target, 0.0);
+        }
+        if self.pole.value == 0.0 { return n.saturating_sub(1); }
+        out[n..].fill(self.pole.value);
+        out.len()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct LowPassPair {
+    first: f32,
+    second: f32,
+}
+
+impl LowPassPair {
+    #[inline]
+    pub fn filter(&mut self, x: f32, pole: f32) -> f32 {
+        self.first = x + pole * (self.first - x);
+        self.second = self.first + pole * (self.second - self.first);
+        self.second
+    }
+}
 
 /// Where a voice is and how it carries. `positional: false` is a 2D sound
 /// (UI, the player's own gun): centred, no distance, no doppler.
@@ -108,7 +293,69 @@ pub enum Priority {
     High,
 }
 
+/// What the bus lets go of: it never frees heap memory itself, so whoever drives it drops these
+/// where freeing is allowed (off the audio thread).
+pub enum Retired {
+    /// An instrument that left the bus: replaced under its key, removed, faded out ([`SynthBus::reap`]),
+    /// or a retiring one cut short to make room.
+    Instrument { key: u64, inst: Box<dyn Instrument> },
+    /// An instrument the bus had no slot for (every slot holds a live instrument).
+    Refused { key: u64, inst: Box<dyn Instrument> },
+    /// A vehicle's replaced loop set, or the given set when no vehicle has its key.
+    Loops(LoopSet),
+}
+
+/// One change to the bus as a value: what a control thread sends to the thread that renders the
+/// bus ([`SynthBus::apply`]). One variant per mutating method, with that method's arguments.
+pub enum Command {
+    Listener(Listener3),
+    Room(RoomParams),
+    Master(f32),
+    GroupGain { group: Group, gain: f32 },
+    GroupScript { group: Group, gain: f32, ease: f32 },
+    GroupDuck { group: Group, to: f32, attack: f32, hold: f32, release: f32 },
+    Muffle { amount: f32, ease: f32 },
+    ResetScriptMix,
+    InstrumentGroup { key: u64, group: Group },
+    Duck(f32),
+    PlayRecipe { id: u64, recipe: Recipe, pitch: f32, gain: f32, emitter: Emitter, priority: Priority, key: u64 },
+    /// An interface cue keeps the player's effects volume and bypasses script mix controls.
+    PlayUnmixedRecipe { id: u64, recipe: Recipe, pitch: f32, gain: f32, emitter: Emitter, priority: Priority, key: u64 },
+    MoveVoice { id: u64, pos: V3, vel: V3 },
+    StopVoice { id: u64 },
+    Vehicle { key: u64, spec: EngineSpec, engine: EngineInput, tyres: TyreInput, emitter: Emitter, interior: f32, gain: f32 },
+    VehicleStart { key: u64 },
+    VehicleStopEngine { key: u64 },
+    VehicleThump { key: u64, strength: f32 },
+    VehicleRelease { key: u64 },
+    /// The vehicle voice of `from` is `to`'s from now on ([`SynthBus::vehicle_rekey`]).
+    VehicleRekey { from: u64, to: u64 },
+    VehicleLoops { key: u64, loops: LoopSet, mix: f32 },
+    EndFrame,
+    Tone { id: u64, freq: f32, wave: Option<Wave>, gain: f32 },
+    ToneSet { id: u64, freq: Option<f32>, gain: Option<f32> },
+    ToneStop { id: u64 },
+    /// Every tone whose `id >> shift == prefix` ([`SynthBus::fade_tones`]); shift 0 names one tone.
+    /// (apply uses `id.checked_shr(shift).unwrap_or(0)`, so a shift of 64 or more matches prefix 0 only.)
+    FadeTones { prefix: u64, shift: u32, secs: f32 },
+    StopAllTones,
+    AddInstrument { key: u64, inst: Box<dyn Instrument>, emitter: Emitter, gain: f32 },
+    /// Simultaneous one-to-one key changes. Equal pairs are unused. A mover
+    /// whose destination is occupied by a stationary voice fades over `secs`.
+    InstrumentRemap { pairs: [(u64, u64); INSTRUMENT_SLOTS], secs: f32 },
+    InstrumentNotesOff { key: u64 },
+    RemoveInstrument { key: u64 },
+    FadeInstrument { key: u64, secs: f32 },
+    InstrumentEmitter { key: u64, emitter: Emitter, gain: Option<f32> },
+    NoteOn { key: u64, note: u8, velocity: u8 },
+    NoteOff { key: u64, note: u8 },
+    Control { key: u64, control: Control, value: f32 },
+    Silence,
+    Clear,
+}
+
 struct RecipeSlot {
+    bypass_mix: bool,
     active: bool,
     id: u64,
     key: u64,
@@ -134,6 +381,8 @@ struct VehicleSlot {
     stopping: bool,
     seen: u64,
     send: f32,
+    /// This voice's incarnation (see [`VehicleView::serial`]).
+    serial: u64,
 }
 
 struct ToneSlot {
@@ -159,8 +408,8 @@ struct InstrumentSlot {
     place: Placement3,
     gain: f32,
     send: f32,
-    /// A retiring slot's gain ramp, 1 -> 0; no lookup finds it. The control side reaps it at 0
-    /// ([`SynthBus::reap_instruments`]), so the callback never drops it.
+    /// A retiring slot's gain ramp, 1 -> 0; no lookup finds it. At 0 it goes to
+    /// [`SynthBus::reap`], so the callback never drops it.
     fade: f32,
     /// Per-sample ramp step; 0 while the slot is live.
     fade_step: f32,
@@ -170,6 +419,11 @@ struct InstrumentSlot {
 impl InstrumentSlot {
     fn live(&self) -> bool {
         self.fade_step == 0.0
+    }
+
+    fn fade(&mut self, secs: f32, rate: f32) {
+        self.inst.all_notes_off();
+        self.fade_step = 1.0 / (finite(secs, 0.25).max(0.005) * rate);
     }
 }
 
@@ -192,6 +446,39 @@ pub struct BusStats {
     pub blocks: u64,
 }
 
+/// One live vehicle voice, for diagnostics and the control side's view of the bus.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleView {
+    pub key: u64,
+    pub input: EngineInput,
+    pub gain: f32,
+    pub level: f32,
+    pub interior: f32,
+    pub stopping: bool,
+    /// Which incarnation of `key` this is: a new number each time a drive starts the voice
+    /// (a free or stolen slot, or one that was stopping), so a control thread knows when a
+    /// vehicle needs its loops and starter again.
+    pub serial: u64,
+}
+
+/// What the bus looks like after a block, by value: what its renderer publishes for a control
+/// thread that cannot look at the bus itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BusView {
+    pub rate: f32,
+    pub stats: BusStats,
+    pub recipe_voices: usize,
+    pub tone_voices: usize,
+    /// Instrument slots, retiring ones included.
+    pub instrument_slots: usize,
+    /// The live (not retiring) instruments' keys, `instrument_count` of them.
+    pub instruments: [u64; INSTRUMENT_SLOTS],
+    pub instrument_count: usize,
+    /// The active vehicle voices, `vehicle_count` of them.
+    pub vehicles: [VehicleView; VEHICLE_VOICES],
+    pub vehicle_count: usize,
+}
+
 pub struct SynthBus {
     rate: f32,
     listener: Listener3,
@@ -208,6 +495,14 @@ pub struct SynthBus {
     /// Group volumes ([`Group`]), smoothed so a mute fades.
     fx_gain: Smooth,
     music_gain: Smooth,
+    script: [GroupMix; 2],
+    muffle: Muffle,
+    low_pass: [LowPassPair; 3],
+    // Reusable control ramps and the dry L/R + send that bypass the effects filter.
+    fx_levels: [f32; BLOCK],
+    music_levels: [f32; BLOCK],
+    poles: [f32; BLOCK],
+    clear: [[f32; BLOCK]; 3],
     /// Reverb send for the external (sampled) input.
     pub external_send: f32,
     mono: [f32; BLOCK],
@@ -216,9 +511,10 @@ pub struct SynthBus {
     send: [f32; BLOCK],
     inst_l: [f32; BLOCK],
     inst_r: [f32; BLOCK],
-    next_id: u64,
     seed: u32,
     frame: u64,
+    /// The last vehicle incarnation handed out.
+    serial: u64,
     stats: BusStats,
     shed_level: usize,
 }
@@ -231,6 +527,7 @@ impl SynthBus {
         let default_recipe = Recipe::default();
         let recipes = (0..RECIPE_VOICES)
             .map(|_| RecipeSlot {
+                bypass_mix: false,
                 active: false,
                 id: 0,
                 key: 0,
@@ -257,6 +554,7 @@ impl SynthBus {
                 stopping: false,
                 seen: 0,
                 send: 0.1,
+                serial: 0,
             })
             .collect();
         let tones = (0..TONE_VOICES)
@@ -296,6 +594,13 @@ impl SynthBus {
             master: 1.0,
             fx_gain: Smooth::new(1.0),
             music_gain: Smooth::new(1.0),
+            script: [GroupMix::default(); 2],
+            muffle: Muffle::default(),
+            low_pass: [LowPassPair::default(); 3],
+            fx_levels: [0.0; BLOCK],
+            music_levels: [0.0; BLOCK],
+            poles: [0.0; BLOCK],
+            clear: [[0.0; BLOCK]; 3],
             external_send: 0.12,
             mono: [0.0; BLOCK],
             dry_l: [0.0; BLOCK],
@@ -303,9 +608,9 @@ impl SynthBus {
             send: [0.0; BLOCK],
             inst_l: [0.0; BLOCK],
             inst_r: [0.0; BLOCK],
-            next_id: 1,
             seed: 0x1234,
             frame: 0,
+            serial: 0,
             stats: BusStats::default(),
             shed_level: 0,
         }
@@ -317,6 +622,104 @@ impl SynthBus {
 
     pub fn stats(&self) -> BusStats {
         self.stats
+    }
+
+    pub fn view(&self) -> BusView {
+        let (recipe_voices, vehicle_count, tone_voices, instrument_slots) = self.live_counts();
+        let mut view = BusView {
+            rate: self.rate,
+            stats: self.stats,
+            recipe_voices,
+            tone_voices,
+            instrument_slots,
+            vehicle_count,
+            ..BusView::default()
+        };
+        for key in self.instrument_keys() {
+            view.instruments[view.instrument_count] = key;
+            view.instrument_count += 1;
+        }
+        for (v, s) in view.vehicles.iter_mut().zip(self.vehicles.iter().filter(|s| s.active)) {
+            *v = VehicleView {
+                key: s.key,
+                input: s.sound.engine.input(),
+                gain: s.place.gain * s.gain.value,
+                level: s.sound.level(),
+                interior: s.sound.engine.interior,
+                stopping: s.stopping,
+                serial: s.serial,
+            };
+        }
+        view
+    }
+
+    /// Apply one command. Allocates and frees nothing: a payload it replaces
+    /// or cannot place goes to `retire`. With [`SynthBus::render`] and
+    /// [`SynthBus::reap`] this is everything the audio thread calls.
+    pub fn apply(&mut self, cmd: Command, retire: &mut impl FnMut(Retired)) {
+        let bypass_mix = matches!(&cmd, Command::PlayUnmixedRecipe { .. });
+        match cmd {
+            Command::Listener(listener) => self.set_listener(listener),
+            Command::Room(room) => self.set_room(room),
+            Command::Master(gain) => self.set_master(gain),
+            Command::GroupGain { group, gain } => self.set_group_gain(group, gain),
+            Command::GroupScript { group, gain, ease } => self.set_group_script(group, gain, ease),
+            Command::GroupDuck { group, to, attack, hold, release } => self.duck_group(group, to, attack, hold, release),
+            Command::Muffle { amount, ease } => self.set_muffle(amount, ease),
+            Command::ResetScriptMix => self.reset_script_mix(),
+            Command::InstrumentGroup { key, group } => self.set_instrument_group(key, group),
+            Command::Duck(key) => self.set_duck(key),
+            Command::PlayRecipe { id, recipe, pitch, gain, emitter, priority, key }
+            | Command::PlayUnmixedRecipe { id, recipe, pitch, gain, emitter, priority, key } => {
+                self.start_recipe(id, &recipe, pitch, gain, emitter, priority, key, bypass_mix);
+            }
+            Command::MoveVoice { id, pos, vel } => self.move_voice(id, pos, vel),
+            Command::StopVoice { id } => self.stop_voice(id),
+            Command::Vehicle { key, spec, engine, tyres, emitter, interior, gain } => {
+                self.vehicle(key, &spec, engine, tyres, emitter, interior, gain);
+            }
+            Command::VehicleStart { key } => self.vehicle_start(key),
+            Command::VehicleStopEngine { key } => self.vehicle_stop_engine(key),
+            Command::VehicleThump { key, strength } => self.vehicle_thump(key, strength),
+            Command::VehicleRelease { key } => self.vehicle_release(key),
+            Command::VehicleRekey { from, to } => self.vehicle_rekey(from, to),
+            Command::VehicleLoops { key, loops, mix } => self.vehicle_loops(key, loops, mix, retire),
+            Command::EndFrame => self.end_frame(),
+            Command::Tone { id, freq, wave, gain } => self.tone(id, freq, wave, gain),
+            Command::ToneSet { id, freq, gain } => self.tone_set(id, freq, gain),
+            Command::ToneStop { id } => self.tone_stop(id),
+            Command::FadeTones { prefix, shift, secs } => self.fade_tones(|id| id.checked_shr(shift).unwrap_or(0) == prefix, secs),
+            Command::StopAllTones => self.stop_all_tones(),
+            Command::AddInstrument { key, inst, emitter, gain } => {
+                self.add_instrument(key, inst, emitter, gain, retire);
+            }
+            Command::InstrumentRemap { pairs, secs } => self.remap_instruments(&pairs, secs),
+            Command::InstrumentNotesOff { key } => {
+                if let Some(inst) = self.instrument_mut(key) { inst.all_notes_off(); }
+            }
+            Command::RemoveInstrument { key } => {
+                self.remove_instrument(key, retire);
+            }
+            Command::FadeInstrument { key, secs } => self.fade_instrument(key, secs),
+            Command::InstrumentEmitter { key, emitter, gain } => self.set_instrument_emitter(key, emitter, gain),
+            Command::NoteOn { key, note, velocity } => {
+                if let Some(inst) = self.instrument_mut(key) {
+                    inst.note_on(note, velocity);
+                }
+            }
+            Command::NoteOff { key, note } => {
+                if let Some(inst) = self.instrument_mut(key) {
+                    inst.note_off(note);
+                }
+            }
+            Command::Control { key, control, value } => {
+                if let Some(inst) = self.instrument_mut(key) {
+                    inst.control(control, value);
+                }
+            }
+            Command::Silence => self.silence(),
+            Command::Clear => self.clear(),
+        }
     }
 
     pub fn set_listener(&mut self, listener: Listener3) {
@@ -348,6 +751,24 @@ impl SynthBus {
         }
     }
 
+    pub fn set_group_script(&mut self, group: Group, gain: f32, ease: f32) {
+        self.script[group as usize].set_gain(gain, ease);
+    }
+
+    pub fn duck_group(&mut self, group: Group, to: f32, attack: f32, hold: f32, release: f32) {
+        self.script[group as usize].duck(to, attack, hold, release);
+    }
+
+    pub fn set_muffle(&mut self, amount: f32, ease: f32) {
+        if self.muffle.bypassed() && amount > 0.0 { self.low_pass = Default::default(); }
+        self.muffle.set(amount, ease, self.rate);
+    }
+
+    pub fn reset_script_mix(&mut self) {
+        self.script = Default::default();
+        self.muffle = Default::default();
+    }
+
     pub fn group_gain(&self, group: Group) -> f32 {
         match group {
             Group::Fx => self.fx_gain.target,
@@ -376,21 +797,28 @@ impl SynthBus {
 
     /// Start a recipe. `key` (non-zero) makes it replace a still-sounding
     /// voice with the same key (one footstep per body, one pain per enemy).
-    /// Returns the voice id, or `None` when every slot outranks it or it is
+    /// The caller mints `id`, unique per bus, for `move_voice`/`stop_voice`.
+    /// Returns true when started, false when every slot outranks it or it is
     /// out of earshot.
     pub fn play_recipe(
         &mut self,
+        id: u64,
         recipe: &Recipe,
         pitch: f32,
         gain: f32,
         emitter: Emitter,
         priority: Priority,
         key: u64,
-    ) -> Option<u64> {
+    ) -> bool {
+        self.start_recipe(id, recipe, pitch, gain, emitter, priority, key, false)
+    }
+
+    fn start_recipe(&mut self, id: u64, recipe: &Recipe, pitch: f32, gain: f32, emitter: Emitter,
+                    priority: Priority, key: u64, bypass_mix: bool) -> bool {
         let place = emitter.placement(&self.listener);
         let loudness = place.gain * gain;
         if emitter.positional && place.gain <= 0.0 {
-            return None;
+            return false;
         }
         // Same key: the old voice fades, the new one takes a fresh slot.
         if key != 0 {
@@ -428,17 +856,16 @@ impl SynthBus {
                             None => i,
                         }
                     }
-                    _ => return None,
+                    _ => return false,
                 }
             }
         };
         let seed = self.next_seed();
-        let id = self.next_id;
-        self.next_id += 1;
         let slot = &mut self.recipes[index];
         slot.active = true;
         slot.id = id;
         slot.key = key;
+        slot.bypass_mix = bypass_mix;
         slot.voice = RecipeVoice::new(recipe, pitch, None, false, seed);
         slot.emitter = emitter;
         slot.place = place;
@@ -450,7 +877,7 @@ impl SynthBus {
         slot.fade = 1.0;
         slot.fading = false;
         slot.priority = priority;
-        Some(id)
+        true
     }
 
     /// Move a playing recipe voice (a projectile's whoosh).
@@ -486,7 +913,13 @@ impl SynthBus {
         let place = emitter.placement(&self.listener);
         let frame = self.frame;
         let index = match self.vehicles.iter().position(|s| s.active && s.key == key) {
-            Some(i) => i,
+            Some(i) => {
+                if self.vehicles[i].stopping {
+                    self.serial += 1;
+                    self.vehicles[i].serial = self.serial;
+                }
+                i
+            }
             None => {
                 if emitter.positional && place.gain <= 0.0 {
                     return false;
@@ -510,9 +943,11 @@ impl SynthBus {
                     }
                 };
                 let seed = self.next_seed();
+                self.serial += 1;
                 let slot = &mut self.vehicles[index];
                 slot.active = true;
                 slot.key = key;
+                slot.serial = self.serial;
                 slot.sound.engine.set_spec(*spec);
                 slot.sound.engine.seed(seed);
                 slot.sound.engine.set_input(engine);
@@ -562,6 +997,26 @@ impl SynthBus {
         if let Some(s) = self.vehicles.iter_mut().find(|s| s.active && s.key == key) {
             s.stopping = true;
             s.gain.target = 0.0;
+        }
+    }
+
+    /// The body a vehicle voice follows goes on under another key (a world
+    /// rebuilt around it gave it a new id): the voice keeps sounding as it
+    /// was, its engine, loops and incarnation unchanged, and the next drive
+    /// of `to` is its next frame. A voice already under `to` keeps the key,
+    /// and `from`'s fades.
+    pub fn vehicle_rekey(&mut self, from: u64, to: u64) {
+        if from == to {
+            return;
+        }
+        let taken = self.vehicles.iter().any(|s| s.active && s.key == to);
+        if let Some(s) = self.vehicles.iter_mut().find(|s| s.active && s.key == from) {
+            if taken {
+                s.stopping = true;
+                s.gain.target = 0.0;
+            } else {
+                s.key = to;
+            }
         }
     }
 
@@ -647,16 +1102,19 @@ impl SynthBus {
 
     // ── instruments ──────────────────────────────────────────────────────
 
-    /// Add an instrument under `key`. Replacing an existing key hands the
-    /// old instrument back (drop it outside the lock). When every slot is
-    /// taken the new one is handed back in `Err`.
+    /// Add an instrument under `key`, returning true when installed. A live
+    /// key is replaced in place and its old instrument goes to `retire`.
+    /// A full live set refuses the new instrument through `retire` and returns
+    /// false. Otherwise a new slot is used; at capacity the retiring slot with
+    /// the lowest fade goes to `retire` first, so the pool never grows.
     pub fn add_instrument(
         &mut self,
         key: u64,
         inst: Box<dyn Instrument>,
         emitter: Emitter,
         gain: f32,
-    ) -> Result<Option<Box<dyn Instrument>>, Box<dyn Instrument>> {
+        retire: &mut impl FnMut(Retired),
+    ) -> bool {
         let place = emitter.placement(&self.listener);
         let make = |inst| {
             let mut spatial_l = Spatial::new(self.rate);
@@ -682,48 +1140,81 @@ impl SynthBus {
         if let Some(slot) = self.instruments.iter_mut().find(|s| s.live() && s.key == key) {
             let new = make(inst);
             let old = std::mem::replace(slot, new);
-            return Ok(Some(old.inst));
+            retire(Retired::Instrument { key, inst: old.inst });
+            return true;
         }
         // Retiring slots fade beside the new ones and do not count.
         if self.instruments.iter().filter(|s| s.live()).count() >= INSTRUMENT_SLOTS {
-            return Err(inst);
+            retire(Retired::Refused { key, inst });
+            return false;
+        }
+        // At capacity (more slots than live instruments, so one is retiring) the quietest
+        // retiring slot makes room.
+        if self.instruments.len() == self.instruments.capacity() {
+            let quietest = self.instruments.iter().enumerate().filter(|(_, s)| !s.live())
+                .min_by(|a, b| a.1.fade.partial_cmp(&b.1.fade).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i);
+            if let Some(i) = quietest {
+                let old = self.instruments.swap_remove(i);
+                retire(Retired::Instrument { key: old.key, inst: old.inst });
+            }
         }
         self.instruments.push(make(inst));
-        Ok(None)
+        true
     }
 
     /// Remove an instrument, handing it back to drop (or to keep).
-    pub fn remove_instrument(&mut self, key: u64) -> Option<Box<dyn Instrument>> {
-        let i = self.instruments.iter().position(|s| s.live() && s.key == key)?;
-        Some(self.instruments.swap_remove(i).inst)
+    pub fn remove_instrument(&mut self, key: u64, retire: &mut impl FnMut(Retired)) -> bool {
+        let Some(i) = self.instruments.iter().position(|s| s.live() && s.key == key) else { return false };
+        let old = self.instruments.swap_remove(i);
+        retire(Retired::Instrument { key, inst: old.inst });
+        true
     }
 
     /// Retire an instrument without a click: held notes release and its
     /// output fades to silence over `secs`. From now on no lookup finds it,
     /// so the same key can be installed again at once;
-    /// [`SynthBus::reap_instruments`] frees it once the fade has run out.
+    /// [`SynthBus::reap`] hands it back once the fade has run out.
     pub fn fade_instrument(&mut self, key: u64, secs: f32) {
         let rate = self.rate;
         if let Some(s) = self.instruments.iter_mut().find(|s| s.live() && s.key == key) {
-            s.inst.all_notes_off();
-            s.fade_step = 1.0 / (finite(secs, 0.25).max(0.005) * rate);
+            s.fade(secs, rate);
+        }
+    }
+
+    fn remap_instruments(&mut self, pairs: &[(u64, u64); INSTRUMENT_SLOTS], secs: f32) {
+        // Visit the live slots once, with every original key still intact.
+        let mut movers = [None; INSTRUMENT_SLOTS];
+        let mut blocked = [false; INSTRUMENT_SLOTS];
+        for (slot, inst) in self.instruments.iter().enumerate().filter(|(_, s)| s.live()) {
+            if let Some(i) = pairs.iter().position(|&(from, to)| from != to && from == inst.key) {
+                movers[i] = Some(slot);
+            } else if let Some(i) = pairs.iter().position(|&(from, to)| from != to && to == inst.key) {
+                blocked[i] = true;
+            }
+        }
+        for (i, slot) in movers.into_iter().enumerate() {
+            if let Some(slot) = slot {
+                let inst = &mut self.instruments[slot];
+                if blocked[i] { inst.fade(secs, self.rate); }
+                else { inst.key = pairs[i].1; }
+            }
         }
     }
 
     /// Hand back every retired instrument whose fade has finished, to be
-    /// dropped by the caller outside its lock.
-    pub fn reap_instruments(&mut self) -> Vec<Box<dyn Instrument>> {
-        let mut done = Vec::new();
+    /// dropped by the caller off the audio thread.
+    pub fn reap(&mut self, retire: &mut impl FnMut(Retired)) {
         let mut i = 0;
         while i < self.instruments.len() {
             let s = &self.instruments[i];
             if !s.live() && s.fade <= 0.0 {
-                done.push(self.instruments.swap_remove(i).inst);
+                let old = self.instruments.swap_remove(i);
+                retire(Retired::Instrument { key: old.key, inst: old.inst });
             } else {
                 i += 1;
             }
         }
-        done
     }
 
     pub fn instrument_mut(&mut self, key: u64) -> Option<&mut (dyn Instrument + 'static)> {
@@ -781,11 +1272,12 @@ impl SynthBus {
 
     /// Install recorded engine loops on a vehicle voice (see
     /// [`VehicleSound::set_loops`]); the replaced set comes back to drop.
-    pub fn vehicle_loops(&mut self, key: u64, loops: Vec<crate::vehicle::EngineLoop>, mix: f32) -> Vec<crate::vehicle::EngineLoop> {
-        match self.vehicles.iter_mut().find(|s| s.active && s.key == key) {
+    pub fn vehicle_loops(&mut self, key: u64, loops: LoopSet, mix: f32, retire: &mut impl FnMut(Retired)) {
+        let old = match self.vehicles.iter_mut().find(|s| s.active && s.key == key) {
             Some(s) => s.sound.set_loops(loops, mix),
             None => loops,
-        }
+        };
+        retire(Retired::Loops(old));
     }
 
     /// (key, engine input, placement gain, engine level, interior) of every
@@ -823,8 +1315,18 @@ impl SynthBus {
         let mut peak = 0.0f32;
         while at < n {
             let len = (n - at).min(BLOCK);
-            self.render_block(&mut out_l[at..at + len], &mut out_r[at..at + len], &mut peak);
-            at += len;
+            let end = at + len;
+            // Resume the original summation order on the first fully clear frame,
+            // even when the release ends in the middle of this render block.
+            if self.muffle.amount == 0.0 && self.muffle.pole.left > 0.0 {
+                let wet = ((self.muffle.pole.left * self.rate as f64).round() as usize).saturating_sub(1);
+                if wet > 0 && wet < len {
+                    self.render_block(&mut out_l[at..at + wet], &mut out_r[at..at + wet], &mut peak);
+                    at += wet;
+                }
+            }
+            self.render_block(&mut out_l[at..end], &mut out_r[at..end], &mut peak);
+            at = end;
         }
         // CPU accounting and graceful shedding.
         let spent = match (started, cpu_seconds()) {
@@ -870,6 +1372,18 @@ impl SynthBus {
         let group_coef = crate::dsp::Smooth::coef(GROUP_GLIDE, rate);
         let mono = &mut self.mono[..len];
 
+        let fx_script = self.script[Group::Fx as usize].levels(&mut self.fx_levels[..len], rate);
+        let music_script = self.script[Group::Music as usize].levels(&mut self.music_levels[..len], rate);
+        let filtered = self.muffle.poles(&mut self.poles[..len], rate);
+        let bypass_voices = (filtered > 0 || fx_script) && self.recipes.iter().any(|s| s.active && s.bypass_mix);
+        let split_fx = filtered > 0 || bypass_voices;
+        let [clear_l, clear_r, clear_send] = &mut self.clear;
+        if bypass_voices {
+            clear_l[..len].fill(0.0);
+            clear_r[..len].fill(0.0);
+            clear_send[..len].fill(0.0);
+        }
+
         // Recipes.
         let fade_step = len as f32 * inv / STEAL_FADE;
         for s in self.recipes.iter_mut().filter(|s| s.active) {
@@ -883,6 +1397,11 @@ impl SynthBus {
                 (f0, s.fade)
             } else {
                 (1.0, 1.0)
+            };
+            let (dry_l, dry_r, send) = if split_fx && s.bypass_mix {
+                (&mut clear_l[..len], &mut clear_r[..len], &mut clear_send[..len])
+            } else {
+                (&mut *dry_l, &mut *dry_r, &mut *send)
             };
             let g = s.gain;
             for i in 0..len {
@@ -942,18 +1461,42 @@ impl SynthBus {
         // The effects' group volume, then the external input (already
         // balanced by its host) as it is.
         let ext_send = self.external_send;
-        for i in 0..len {
-            let g = self.fx_gain.next(group_coef);
-            dry_l[i] = dry_l[i] * g + out_l[i];
-            dry_r[i] = dry_r[i] * g + out_r[i];
-            send[i] = send[i] * g + (out_l[i] + out_r[i]) * 0.5 * ext_send;
+        if split_fx {
+            for i in 0..len {
+                let player = self.fx_gain.next(group_coef);
+                let g = if fx_script { player * self.fx_levels[i] } else { player };
+                dry_l[i] *= g;
+                dry_r[i] *= g;
+                send[i] *= g;
+                if bypass_voices {
+                    clear_l[i] = clear_l[i] * player + out_l[i];
+                    clear_r[i] = clear_r[i] * player + out_r[i];
+                    clear_send[i] = clear_send[i] * player + (out_l[i] + out_r[i]) * 0.5 * ext_send;
+                } else {
+                    clear_l[i] = out_l[i];
+                    clear_r[i] = out_r[i];
+                    clear_send[i] = (out_l[i] + out_r[i]) * 0.5 * ext_send;
+                }
+            }
+        } else {
+            for i in 0..len {
+                let player = self.fx_gain.next(group_coef);
+                let g = if fx_script { player * self.fx_levels[i] } else { player };
+                dry_l[i] = dry_l[i] * g + out_l[i];
+                dry_r[i] = dry_r[i] * g + out_r[i];
+                send[i] = send[i] * g + (out_l[i] + out_r[i]) * 0.5 * ext_send;
+            }
         }
         // One ramp per group for this block, shared by its instruments.
         let music = &mut self.mono[..len];
-        for m in music.iter_mut() {
-            *m = self.music_gain.next(group_coef);
+        for m in music.iter_mut() { *m = self.music_gain.next(group_coef); }
+        if music_script {
+            for (m, script) in music.iter_mut().zip(&self.music_levels) { *m *= script; }
         }
         let fx_now = self.fx_gain.value;
+        if fx_script && self.instruments.iter().any(|s| s.group == Group::Fx) {
+            for level in &mut self.fx_levels[..len] { *level *= fx_now; }
+        }
 
         // Instruments (stereo sources: each side placed at the emitter).
         let il = &mut self.inst_l[..len];
@@ -965,6 +1508,11 @@ impl SynthBus {
             s.spatial_r.set(&s.place, s.emitter.occlusion);
             let g = s.gain;
             let step = s.fade_step;
+            let (dry_l, dry_r, send) = if split_fx && s.group == Group::Music {
+                (&mut clear_l[..len], &mut clear_r[..len], &mut clear_send[..len])
+            } else {
+                (&mut *dry_l, &mut *dry_r, &mut *send)
+            };
             for i in 0..len {
                 // A retiring slot ramps to silence and stays there until
                 // the control side reaps it.
@@ -972,7 +1520,7 @@ impl SynthBus {
                 if step > 0.0 {
                     s.fade = (s.fade - step).max(0.0);
                 }
-                let f = f * if s.group == Group::Music { music[i] } else { fx_now };
+                let f = f * if s.group == Group::Music { music[i] } else if fx_script { self.fx_levels[i] } else { fx_now };
                 let (a, b) = (il[i] * g * f, ir[i] * g * f);
                 if s.emitter.positional {
                     // A positioned instrument is a point source: its own
@@ -985,6 +1533,21 @@ impl SynthBus {
                     dry_r[i] += b;
                 }
                 send[i] += (a + b) * 0.5 * s.send * if s.emitter.positional { s.spatial_l.gain() } else { 0.4 };
+            }
+        }
+
+        if split_fx {
+            // The room is shared. Only the effects' dry stereo and mono send pass the poles.
+            for i in 0..filtered {
+                let pole = self.poles[i];
+                dry_l[i] = self.low_pass[0].filter(dry_l[i], pole);
+                dry_r[i] = self.low_pass[1].filter(dry_r[i], pole);
+                send[i] = self.low_pass[2].filter(send[i], pole);
+            }
+            for i in 0..len {
+                dry_l[i] += clear_l[i];
+                dry_r[i] += clear_r[i];
+                send[i] += clear_send[i];
             }
         }
 
@@ -1012,7 +1575,7 @@ mod tests {
     fn a_recipe_plays_through_the_bus_and_ends() {
         let mut bus = SynthBus::new(48_000.0);
         let r = Recipe::parse(builtin("coin").unwrap()).unwrap();
-        assert!(bus.play_recipe(&r, 1.0, 1.0, Emitter::FLAT, Priority::Normal, 0).is_some());
+        assert!(bus.play_recipe(1, &r, 1.0, 1.0, Emitter::FLAT, Priority::Normal, 0));
         let (mut l, mut rr) = (vec![0.0; 48_000], vec![0.0; 48_000]);
         bus.render(&mut l, &mut rr);
         assert!(l.iter().any(|x| x.abs() > 0.01));
@@ -1025,7 +1588,7 @@ mod tests {
         let r = Recipe::parse("sine freq=440 a=0.01 hold=5 d=0.1 s=1 r=0.1").unwrap();
         for i in 0..200 {
             let far = Emitter::at([0.0, 0.0, -(1.0 + i as f32 * 0.1)], 100.0);
-            bus.play_recipe(&r, 1.0, 1.0, far, Priority::Normal, 0);
+            bus.play_recipe(i + 1, &r, 1.0, 1.0, far, Priority::Normal, 0);
         }
         assert!(bus.live_counts().0 <= RECIPE_VOICES);
         assert!(bus.stats().steals > 0);
@@ -1035,8 +1598,8 @@ mod tests {
     fn the_master_never_clips() {
         let mut bus = SynthBus::new(48_000.0);
         let r = Recipe::parse(builtin("explosion_big").unwrap()).unwrap();
-        for _ in 0..20 {
-            bus.play_recipe(&r, 1.0, 4.0, Emitter::FLAT, Priority::High, 0);
+        for i in 0..20 {
+            bus.play_recipe(i + 1, &r, 1.0, 4.0, Emitter::FLAT, Priority::High, 0);
         }
         let (mut l, mut rr) = (vec![0.0; 96_000], vec![0.0; 96_000]);
         bus.render(&mut l, &mut rr);
@@ -1067,9 +1630,173 @@ mod tests {
     }
 
     #[test]
+    fn commands_play_as_the_methods_do() {
+        let mut a = SynthBus::new(48_000.0);
+        let mut b = SynthBus::new(48_000.0);
+        let listener = Listener3 { pos: [2.0, 1.0, 3.0], ..Listener3::default() };
+        let room = RoomPreset::Room.params();
+        let recipe = Recipe::parse(builtin("coin").unwrap()).unwrap();
+        let emitter = Emitter::at([1.0, 0.0, -4.0], 40.0);
+        let spec = crate::engine::preset("v8").unwrap();
+        let engine = EngineInput { rpm: 3000.0, throttle: 0.7, load: 0.5, gear: 2, speed: 12.0 };
+        let tyres = TyreInput { speed: 12.0, load: 1.0, grounded: 4, ..TyreInput::default() };
+        a.set_listener(listener);
+        a.set_room(room);
+        a.set_group_gain(Group::Music, 0.5);
+        assert!(a.play_recipe(1, &recipe, 1.1, 0.6, emitter, Priority::Normal, 0));
+        a.tone(2, 220.0, Some(Wave::Sine), 0.3);
+        a.tone_set(2, Some(330.0), Some(0.2));
+        assert!(a.vehicle(7, &spec, engine, tyres, emitter, 0.25, 0.6));
+        a.end_frame();
+        assert!(a.add_instrument(3, Box::new(Drone), Emitter::FLAT, 0.8, &mut |_| panic!("no retirement")));
+        a.set_instrument_group(3, Group::Music);
+        a.instrument_mut(3).unwrap().note_on(60, 100);
+        for cmd in [
+            Command::Listener(listener),
+            Command::Room(room),
+            Command::GroupScript { group: Group::Music, gain: 1.0, ease: 0.3 },
+            Command::GroupScript { group: Group::Fx, gain: 1.0, ease: 0.3 },
+            Command::GroupDuck { group: Group::Music, to: 1.0, attack: 0.1, hold: 0.2, release: 0.1 },
+            Command::Muffle { amount: 0.0, ease: 0.1 },
+            Command::GroupGain { group: Group::Music, gain: 0.5 },
+            Command::PlayRecipe { id: 1, recipe, pitch: 1.1, gain: 0.6, emitter, priority: Priority::Normal, key: 0 },
+            Command::Tone { id: 2, freq: 220.0, wave: Some(Wave::Sine), gain: 0.3 },
+            Command::ToneSet { id: 2, freq: Some(330.0), gain: Some(0.2) },
+            Command::Vehicle { key: 7, spec, engine, tyres, emitter, interior: 0.25, gain: 0.6 },
+            Command::EndFrame,
+            Command::AddInstrument { key: 3, inst: Box::new(Drone), emitter: Emitter::FLAT, gain: 0.8 },
+            Command::InstrumentGroup { key: 3, group: Group::Music },
+            Command::NoteOn { key: 3, note: 60, velocity: 100 },
+        ] {
+            b.apply(cmd, &mut |_| panic!("no retirement"));
+        }
+        let (mut al, mut ar) = (vec![0.0; 4800], vec![0.0; 4800]);
+        let (mut bl, mut br) = (vec![0.0; 4800], vec![0.0; 4800]);
+        a.render(&mut al, &mut ar);
+        b.render(&mut bl, &mut br);
+        assert!(al.iter().chain(&ar).zip(bl.iter().chain(&br)).all(|(a,b)| a.to_bits() == b.to_bits()),
+            "explicit unity script gains, unity duck and bypass leave both output channels bit-identical");
+        // CPU timings measure separate renders, not synthesis state.
+        let same_view = |a: &SynthBus, b: &SynthBus| {
+            let (mut a, mut b) = (a.view(), b.view());
+            a.stats.cpu_load = 0.0;
+            a.stats.peak_cpu_load = 0.0;
+            b.stats.cpu_load = 0.0;
+            b.stats.peak_cpu_load = 0.0;
+            assert_eq!(a, b);
+        };
+        same_view(&a, &b);
+        a.fade_instrument(3, 0.05);
+        a.stop_voice(1);
+        a.fade_tones(|id| id == 2, 0.05);
+        a.vehicle_release(7);
+        for cmd in [
+            Command::FadeInstrument { key: 3, secs: 0.05 },
+            Command::StopVoice { id: 1 },
+            Command::FadeTones { prefix: 2, shift: 0, secs: 0.05 },
+            Command::VehicleRelease { key: 7 },
+        ] {
+            b.apply(cmd, &mut |_| panic!("no retirement"));
+        }
+        let (mut al, mut ar) = (vec![0.0; 48_000], vec![0.0; 48_000]);
+        let (mut bl, mut br) = (vec![0.0; 48_000], vec![0.0; 48_000]);
+        a.render(&mut al, &mut ar);
+        b.render(&mut bl, &mut br);
+        assert_eq!(al, bl);
+        assert_eq!(ar, br);
+        for bus in [&mut a, &mut b] {
+            let mut reaped = 0;
+            bus.reap(&mut |r| {
+                assert!(matches!(r, Retired::Instrument { key: 3, .. }));
+                reaped += 1;
+            });
+            assert_eq!(reaped, 1);
+        }
+        same_view(&a, &b);
+    }
+
+    #[test]
+    fn a_full_bus_refuses_cuts_the_oldest_fade_and_never_grows() {
+        let mut bus = SynthBus::new(48_000.0);
+        let capacity = bus.instruments.capacity();
+        let mut retired = Vec::new();
+        for key in 1..=8 {
+            assert!(bus.add_instrument(key, Box::new(Drone), Emitter::FLAT, 1.0, &mut |r| retired.push(r)));
+            assert_eq!(bus.instruments.capacity(), capacity);
+        }
+        assert!(retired.is_empty());
+        assert!(!bus.add_instrument(9, Box::new(Drone), Emitter::FLAT, 1.0, &mut |r| retired.push(r)));
+        assert_eq!(retired.len(), 1);
+        assert!(matches!(retired.pop(), Some(Retired::Refused { key: 9, .. })));
+        assert!(bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 1.0, &mut |r| retired.push(r)));
+        assert_eq!(retired.len(), 1);
+        assert!(matches!(retired.pop(), Some(Retired::Instrument { key: 1, .. })));
+        assert_eq!(bus.instruments.capacity(), capacity);
+        for key in 1..=8 {
+            bus.fade_instrument(key, key as f32 * 0.1);
+        }
+        let (mut l, mut r) = (vec![0.0; 2400], vec![0.0; 2400]);
+        bus.render(&mut l, &mut r);
+        for key in 11..=18 {
+            assert!(bus.add_instrument(key, Box::new(Drone), Emitter::FLAT, 1.0, &mut |r| retired.push(r)));
+            assert_eq!(bus.instruments.capacity(), capacity);
+        }
+        assert!(retired.is_empty());
+        assert_eq!(bus.instruments.len(), capacity);
+        bus.fade_instrument(11, 0.1);
+        let (mut l, mut r) = ([0.0; 240], [0.0; 240]);
+        bus.render(&mut l, &mut r);
+        assert!(bus.add_instrument(21, Box::new(Drone), Emitter::FLAT, 1.0, &mut |r| retired.push(r)));
+        assert_eq!(retired.len(), 1);
+        assert!(matches!(retired.pop(), Some(Retired::Instrument { key: 1, .. })));
+        assert_eq!(bus.instruments.capacity(), capacity);
+        assert_eq!(bus.view().instrument_count, 8);
+    }
+
+    #[test]
+    fn simultaneous_instrument_key_changes_preserve_the_voices() {
+        use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+        struct Witness(Arc<AtomicU32>);
+        impl Instrument for Witness {
+            fn name(&self) -> &str { "witness" }
+            fn sample_rate(&self) -> f32 { 48_000.0 }
+            fn render(&mut self, _: &mut [f32], _: &mut [f32]) {}
+            fn note_on(&mut self, note: u8, _: u8) { self.0.store(u32::from(note), Ordering::Relaxed); }
+            fn note_off(&mut self, _: u8) {}
+            fn all_notes_off(&mut self) { self.0.store(0, Ordering::Relaxed); }
+        }
+        let mut bus = SynthBus::new(48_000.0);
+        let notes: [Arc<AtomicU32>; 3] = std::array::from_fn(|_| Arc::new(AtomicU32::new(1)));
+        for (i, note) in notes.iter().enumerate() {
+            assert!(bus.add_instrument(i as u64 + 1, Box::new(Witness(note.clone())), Emitter::FLAT, 1.0, &mut |_| {}));
+        }
+        let heard = || notes.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let remap = |bus: &mut SynthBus, changes: &[(u64, u64)]| {
+            let mut pairs = [(0, 0); INSTRUMENT_SLOTS];
+            pairs[..changes.len()].copy_from_slice(changes);
+            bus.apply(Command::InstrumentRemap { pairs, secs: 0.25 }, &mut |_| {});
+        };
+        let play = |bus: &mut SynthBus, key, note| bus.apply(Command::NoteOn { key, note, velocity: 100 }, &mut |_| {});
+        remap(&mut bus, &[(2, 4), (1, 2)]);
+        for (key, note) in [(1, 59), (2, 60), (4, 61)] { play(&mut bus, key, note); }
+        assert_eq!(heard(), [60, 61, 1], "a shift chain takes each original key once");
+        assert!(bus.instrument_mut(1).is_none(), "the vacated key is free");
+        remap(&mut bus, &[(2, 4), (4, 2)]);
+        play(&mut bus, 2, 62);
+        play(&mut bus, 4, 63);
+        assert_eq!(heard(), [63, 62, 1], "each new key plays the other voice after a swap");
+        remap(&mut bus, &[(4, 3)]);
+        play(&mut bus, 3, 64);
+        bus.apply(Command::InstrumentNotesOff { key: 2 }, &mut |_| {});
+        assert_eq!(heard(), [0, 0, 64], "the blocked mover releases; the stationary destination still plays");
+        assert!(bus.instrument_mut(4).is_none(), "the fading mover is no longer addressable");
+        assert_eq!(bus.live_counts().3, 3, "the mover is still on the bus for its fade");
+    }
+
+    #[test]
     fn a_retired_instrument_fades_frees_its_key_and_is_reaped() {
         let mut bus = SynthBus::new(48_000.0);
-        assert!(bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 1.0).is_ok());
+        assert!(bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 1.0, &mut |_| {}));
         let (mut l, mut r) = (vec![0.0; 4800], vec![0.0; 4800]);
         bus.render(&mut l, &mut r);
         let before = l.iter().fold(0.0f32, |a, x| a.max(x.abs()));
@@ -1077,7 +1804,7 @@ mod tests {
         bus.fade_instrument(1, 0.2);
         assert!(bus.instrument_mut(1).is_none(), "a retiring slot is not found");
         // The same key installs again at once, beside the fading one.
-        assert!(bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 0.0).is_ok());
+        assert!(bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 0.0, &mut |_| {}));
         assert_eq!(bus.live_counts().3, 2);
         // The first 50 ms of the fade: no cut, and falling.
         let (mut l, mut r) = (vec![0.0; 2400], vec![0.0; 2400]);
@@ -1086,13 +1813,22 @@ mod tests {
         let (first, later) = (peak(&l[..240]), peak(&l[2160..]));
         assert!(first > before * 0.5, "no cut at the retire: {first} vs {before}");
         assert!(later < first, "falling: {later} after {first}");
-        assert!(bus.reap_instruments().is_empty(), "not reaped mid-fade");
+        let mut reaped = 0;
+        bus.reap(&mut |r| {
+            assert!(matches!(r, Retired::Instrument { key: 1, .. }));
+            reaped += 1;
+        });
+        assert_eq!(reaped, 0, "not reaped mid-fade");
         let (mut l, mut r) = (vec![0.0; 9600], vec![0.0; 9600]);
         bus.render(&mut l, &mut r);
         // Only the room's (slowly decaying) tail is left.
         let after = l[4800..].iter().fold(0.0f32, |a, x| a.max(x.abs()));
         assert!(after < before * 0.5, "the fade ended: {after} vs {before}");
-        assert_eq!(bus.reap_instruments().len(), 1, "the retired one is handed back");
+        bus.reap(&mut |r| {
+            assert!(matches!(r, Retired::Instrument { key: 1, .. }));
+            reaped += 1;
+        });
+        assert_eq!(reaped, 1, "the retired one is handed back");
         assert_eq!(bus.live_counts().3, 1, "the new one stays");
     }
 
@@ -1106,7 +1842,7 @@ mod tests {
         };
         // Music: an instrument in the music group, muted -> near silence.
         let mut bus = SynthBus::new(48_000.0);
-        assert!(bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 1.0).is_ok());
+        assert!(bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 1.0, &mut |_| {}));
         bus.set_instrument_group(1, Group::Music);
         let loud = peak(&mut bus);
         bus.set_group_gain(Group::Music, 0.0);
@@ -1124,6 +1860,107 @@ mod tests {
         bus.set_group_gain(Group::Fx, 0.0);
         let quiet = peak(&mut bus);
         assert!(tone > 0.01 && quiet < tone * 0.05, "fx muted: {quiet} vs {tone}");
+
+        // Below the master compressor threshold, a tone measures the actual group product.
+        let frames = |bus: &mut SynthBus, n| {
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            bus.render(&mut l, &mut r);
+            l
+        };
+        let amplitude = |x: &[f32]| x.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        let mut bus = SynthBus::new(48_000.0);
+        bus.tone(1, 1000.0, Some(Wave::Sine), 0.05);
+        let full = amplitude(&frames(&mut bus, 24_000)[23_000..]);
+        bus.set_group_gain(Group::Fx, 0.5);
+        frames(&mut bus, 36_000);
+        bus.set_group_script(Group::Fx, 0.5, 0.3);
+        let glide = frames(&mut bus, 14_400 + 384);
+        let ratio = |x: &[f32]| amplitude(x) / full;
+        assert!((ratio(&glide[7200..7296]) - 0.375).abs() < 0.015, "script gain is halfway through its 0.3 s ease");
+        assert!((ratio(&glide[14_600..]) - 0.25).abs() < 0.01, "script and player gains multiply");
+        bus.duck_group(Group::Fx, 0.55, 0.005, 0.035, 0.01);
+        let held = frames(&mut bus, 960);
+        assert!((ratio(&held[720..]) * 4.0 - 0.55).abs() < 0.03, "duck holds 0.55 of the scaled group");
+        bus.duck_group(Group::Fx, 0.3, 0.005, 0.015, 0.01);
+        bus.duck_group(Group::Fx, 0.8, 0.005, 0.05, 0.01);
+        let overlap = frames(&mut bus, 3840);
+        assert!((ratio(&overlap[2160..2400]) * 4.0 - 0.3).abs() < 0.03, "overlap holds the deeper target through the later hold");
+        assert!((ratio(&overlap[3600..]) * 4.0 - 1.0).abs() < 0.03, "release restores the player's scaled level");
+    }
+
+    #[test]
+    fn muffle_attenuates_the_effects_band_and_spares_unmixed_recipes() {
+        for (freq, minimum, maximum) in [(4000.0, -100.0, -20.0), (200.0, -3.0, 0.1)] {
+            let measured = |amount| {
+                let mut bus = SynthBus::new(48_000.0);
+                bus.set_muffle(amount, 0.01);
+                bus.tone(1, freq, Some(Wave::Sine), 0.05);
+                let mut l = [0.0; 4800];
+                bus.render(&mut l, &mut [0.0; 4800]);
+                l[2400..].iter().map(|x| x*x).sum::<f32>()
+            };
+            let db = 10.0 * (measured(1.0) / measured(0.0)).log10();
+            assert!(db > minimum && db < maximum, "effects tone at {freq} Hz has {db} dB change");
+        }
+        // Refer the independently filtered dry tone through the same master, so
+        // the comparison includes its look-ahead without assuming a delay length.
+        let mut dry = SynthBus::new(48_000.0);
+        let mut wet = SynthBus::new(48_000.0);
+        let mut reference = SynthBus::new(48_000.0);
+        reference.external_send = 0.0;
+        for bus in [&mut dry, &mut wet] { bus.tone(1, 4000.0, Some(Wave::Sine), 0.05); }
+        let mut history = [0.0_f64; 2];
+        let closed = (-std::f64::consts::TAU * 600.0 / 48_000.0).exp();
+        let mut error = 0.0_f32;
+        for (stage, amount) in [0.0, 1.0, 0.0].into_iter().enumerate() {
+            wet.set_muffle(amount, 0.005);
+            let mut at = 0;
+            for n in [157, 131, 211] {
+                let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
+                dry.render(&mut l[..n], &mut r[..n]);
+                for i in 0..n {
+                    let x = dry.dry_l[i] as f64;
+                    let t = ((at + i + 1) as f64 / 240.0).min(1.0);
+                    let pole = match stage { 1 => t * closed, 2 => (1.0 - t) * closed, _ => 0.0 };
+                    if stage == 0 {
+                        l[i] = x as f32;
+                    } else {
+                        history[0] = x + pole * (history[0] - x);
+                        history[1] = history[0] + pole * (history[1] - history[0]);
+                        l[i] = history[1] as f32;
+                    }
+                    r[i] = l[i];
+                }
+                reference.render(&mut l[..n], &mut r[..n]);
+                let (mut wl, mut wr) = ([0.0; BLOCK], [0.0; BLOCK]);
+                wet.render(&mut wl[..n], &mut wr[..n]);
+                for i in 0..n { error = error.max((wl[i] - l[i]).abs()).max((wr[i] - r[i]).abs()); }
+                at += n;
+            }
+        }
+        assert!(error < 2.0e-5, "bus muffle transitions match the glided reference within 2e-5 full scale: {error}");
+
+        let render = |controlled, music| {
+            let mut bus = SynthBus::new(48_000.0);
+            if music {
+                bus.add_instrument(1, Box::new(Drone), Emitter::FLAT, 1.0, &mut |_| {});
+                bus.set_instrument_group(1, Group::Music);
+            } else {
+                bus.apply(Command::PlayUnmixedRecipe {
+                    id: 1, recipe: Recipe::parse(builtin("coin").unwrap()).unwrap(), pitch: 1.0, gain: 0.25,
+                    emitter: Emitter::FLAT, priority: Priority::Normal, key: 0,
+                }, &mut |_| {});
+            }
+            if controlled {
+                bus.duck_group(Group::Fx, 0.0, 0.0, 0.5, 0.0);
+                bus.set_muffle(1.0, 0.0);
+            }
+            let mut l = [0.0; 4096];
+            bus.render(&mut l, &mut [0.0; 4096]);
+            l.map(f32::to_bits)
+        };
+        assert_eq!(render(true, false), render(false, false), "a UI recipe and its room send bypass the effects controls");
+        assert_eq!(render(true, true), render(false, true), "a music instrument and its room send bypass the effects controls");
     }
 
     #[test]
@@ -1142,11 +1979,20 @@ mod tests {
         assert_eq!(bus.live_counts().2, 1, "only the owned tone ended");
     }
 
+    /// An undriven vehicle fades out; its view keeps one incarnation while it is driven and gets
+    /// a new one when a drive revives it from stopping.
     #[test]
     fn an_undriven_vehicle_fades_out() {
         let mut bus = SynthBus::new(48_000.0);
         let spec = crate::engine::preset("v8").unwrap();
+        let serial = |bus: &SynthBus| bus.view().vehicles[..bus.view().vehicle_count].iter().find(|v| v.key == 7).map(|v| v.serial);
         bus.vehicle(7, &spec, EngineInput::default(), TyreInput::default(), Emitter::FLAT, 0.0, 1.0);
+        let first = serial(&bus);
+        bus.vehicle(7, &spec, EngineInput::default(), TyreInput::default(), Emitter::FLAT, 0.0, 1.0);
+        assert_eq!(serial(&bus), first, "driving it again is the same incarnation");
+        bus.vehicle_release(7);
+        bus.vehicle(7, &spec, EngineInput::default(), TyreInput::default(), Emitter::FLAT, 0.0, 1.0);
+        assert!(first.is_some() && serial(&bus) != first, "a drive while stopping starts a new incarnation");
         bus.end_frame();
         let (mut l, mut r) = (vec![0.0; 4800], vec![0.0; 4800]);
         bus.render(&mut l, &mut r);

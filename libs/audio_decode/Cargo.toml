@@ -5,8 +5,15 @@ authors = ["Makepad <info@makepad.nl>"]
 edition = "2021"
 description = "From-scratch MP3 (MPEG-1/2/2.5 Layer III), Ogg Vorbis, and FLAC decoders in safe Rust, no dependencies"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/makepad/makepad/"
 repository = "https://github.com/makepad/makepad/"
 
+[package.metadata.makepad.fuzz]
+"test:fuzz" = { targets = ["audio_stream"], minutes = 30 }
+
 [dependencies]
-makepad-relax = { workspace = true }
+relax-attr = { workspace = true }
+
+[dev-dependencies]
+makepad-audio-encode = { path = "../audio_encode" }
+# tests/fuzz.rs: the audio fuzz target. Path only, so publishing drops it.
+makepad-fuzz = { path = "../fuzz" }

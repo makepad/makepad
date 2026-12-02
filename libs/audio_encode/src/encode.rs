@@ -15,6 +15,7 @@
 
 use crate::bits::BitWriter;
 use crate::floor_enc::FloorFitter;
+use crate::huffman::HuffBook;
 use crate::ogg::OggWriter;
 use crate::psy::{Psy, PsyTuning};
 use crate::setup::{
@@ -233,14 +234,10 @@ fn pass1(
     let mut desired = [0i32; FLOOR_POINTS];
     let mut vals_i32 = [0i32; FLOOR_POINTS];
 
-    let mut t_mdct = 0f64;
-    let mut t_psy = 0f64;
-    let mut t_quant = 0f64;
-    let mut t_gather = 0f64;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut t_mdct, mut t_psy, mut t_quant, mut t_gather) = (0.0, 0.0, 0.0, 0.0);
     #[cfg(not(target_arch = "wasm32"))]
     let timing = std::env::var("OGGENC_PHASES").is_ok();
-    #[cfg(target_arch = "wasm32")]
-    let timing = false;
     for (bi, b) in range.enumerate() {
         for c in 0..ch {
             #[cfg(not(target_arch = "wasm32"))]
@@ -321,6 +318,7 @@ fn pass1(
             if let Some(t) = t0 { t_quant += t.elapsed().as_secs_f64(); }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if timing {
         eprintln!("phases: gather {t_gather:.3}s mdct {t_mdct:.3}s psy+floor {t_psy:.3}s quant+hist {t_quant:.3}s");
     }
@@ -337,63 +335,94 @@ fn pass2(books: &BookSet, ch: usize, slab: &Slab) -> Vec<Vec<u8>> {
         w.push(0, 1); // audio packet
         // Single mode: zero mode bits, blockflag 0, no window flags.
 
-        let at0 = bi * ch;
-        for c in 0..ch {
-            let at = at0 + c;
-            if slab.silent[at] {
-                w.push(0, 1);
-                continue;
-            }
-            w.push(1, 1);
-            let vals = &slab.vals[at * FLOOR_POINTS..(at + 1) * FLOOR_POINTS];
-            w.push(vals[0] as u32, FLOOR_Y_BITS);
-            w.push(vals[1] as u32, FLOOR_Y_BITS);
-            for &v in &vals[2..] {
-                let cw = books.floor.codes[v as usize];
-                debug_assert!(cw.len > 0, "floor symbol {v} has no codeword");
-                w.push(cw.bits, cw.len);
-            }
-        }
-
-        if !(0..ch).all(|c| slab.silent[at0 + c]) {
-            for group in (0..PARTS).step_by(CLASSWORDS) {
-                for c in 0..ch {
-                    let at = at0 + c;
-                    if slab.silent[at] {
-                        continue;
-                    }
-                    let cls = &slab.cls[at * PARTS..(at + 1) * PARTS];
-                    let sym = cls[group] as usize * N_CLASSES + cls[group + 1] as usize;
-                    let cw = books.class.codes[sym];
-                    debug_assert!(cw.len > 0, "class symbol {sym} has no codeword");
-                    w.push(cw.bits, cw.len);
-                }
-                for p in group..group + CLASSWORDS {
-                    for c in 0..ch {
-                        let at = at0 + c;
-                        if slab.silent[at] {
-                            continue;
-                        }
-                        let cls = slab.cls[at * PARTS + p] as usize;
-                        if cls == 0 {
-                            continue;
-                        }
-                        let q = &slab.q[at * HALF..(at + 1) * HALF];
-                        let part = &q[p * PARTITION..(p + 1) * PARTITION];
-                        let book = &books.res[cls - 1];
-                        for chunk in part.chunks_exact(CLASS_DIM[cls]) {
-                            let sym = BookSet::res_symbol(cls, chunk);
-                            let cw = book.codes[sym];
-                            debug_assert!(cw.len > 0, "res c{cls} symbol {sym} has no codeword");
-                            w.push(cw.bits, cw.len);
-                        }
-                    }
-                }
-            }
-        }
+        let start = bi * ch;
+        let end = start + ch;
+        pack_packet(
+            &mut w, &books.floor, &books.class, &books.res, PARTS,
+            &slab.silent[start..end], &slab.vals[start * FLOOR_POINTS..end * FLOOR_POINTS],
+            &slab.cls[start * PARTS..end * PARTS], &slab.q[start * HALF..end * HALF],
+        );
         out.push(w.finish());
     }
     out
+}
+
+/// The file writer takes LSB-first fields.
+pub(crate) trait PacketWriter {
+    fn push(&mut self, bits: u32, len: u32);
+}
+
+impl PacketWriter for BitWriter {
+    #[inline]
+    fn push(&mut self, bits: u32, len: u32) {
+        BitWriter::push(self, bits, len);
+    }
+}
+
+/// Pack the floors and residue after the caller has written the packet type and mode.
+pub(crate) fn pack_packet(
+    w: &mut impl PacketWriter,
+    floor: &HuffBook,
+    class: &HuffBook,
+    res: &[HuffBook; N_CLASSES - 1],
+    parts: usize,
+    silent: &[bool],
+    vals: &[u8],
+    cls: &[u8],
+    q: &[i16],
+) {
+    let ch = silent.len();
+    let stride = parts * PARTITION;
+    for c in 0..ch {
+        if silent[c] {
+            w.push(0, 1);
+            continue;
+        }
+        w.push(1, 1);
+        let vals = &vals[c * FLOOR_POINTS..(c + 1) * FLOOR_POINTS];
+        w.push(vals[0] as u32, FLOOR_Y_BITS);
+        w.push(vals[1] as u32, FLOOR_Y_BITS);
+        for &v in &vals[2..] {
+            let cw = floor.codes[v as usize];
+            debug_assert!(cw.len > 0, "floor symbol {v} has no codeword");
+            w.push(cw.bits, cw.len);
+        }
+    }
+
+    if !(0..ch).all(|c| silent[c]) {
+        for group in (0..parts).step_by(CLASSWORDS) {
+            for c in 0..ch {
+                if silent[c] {
+                    continue;
+                }
+                let cls = &cls[c * parts..(c + 1) * parts];
+                let sym = cls[group] as usize * N_CLASSES + cls[group + 1] as usize;
+                let cw = class.codes[sym];
+                debug_assert!(cw.len > 0, "class symbol {sym} has no codeword");
+                w.push(cw.bits, cw.len);
+            }
+            for p in group..group + CLASSWORDS {
+                for c in 0..ch {
+                    if silent[c] {
+                        continue;
+                    }
+                    let cls = cls[c * parts + p] as usize;
+                    if cls == 0 {
+                        continue;
+                    }
+                    let q = &q[c * stride..(c + 1) * stride];
+                    let part = &q[p * PARTITION..(p + 1) * PARTITION];
+                    let book = &res[cls - 1];
+                    for chunk in part.chunks_exact(CLASS_DIM[cls]) {
+                        let sym = BookSet::res_symbol(cls, chunk);
+                        let cw = book.codes[sym];
+                        debug_assert!(cw.len > 0, "res c{cls} symbol {sym} has no codeword");
+                        w.push(cw.bits, cw.len);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

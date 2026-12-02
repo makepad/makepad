@@ -328,7 +328,7 @@ pub fn read_tags(bytes: &[u8]) -> Result<Tags, AudioError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::flac::bits::write_utf8_uint;
     use crate::flac::frame::{crc16, crc8};
@@ -366,7 +366,7 @@ mod tests {
         }
     }
 
-    fn streaminfo_body(
+    pub(crate) fn streaminfo_body(
         rate: u32,
         channels: u8,
         bps: u8,

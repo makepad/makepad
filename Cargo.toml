@@ -35,15 +35,22 @@ workspace.members = [
     # === xr app ===
     # === own SQLite-format database engine (P0 reader, sqlq CLI) ===
     # === headless music score engine ===
+    "libs/score_layout",
+    "libs/score_play",
+    "libs/soundfont",
     # === Synth: live-coded scores, their player and the tweak UI kit ===
+    "libs/beat",
     "libs/edit_values",
+    "libs/score_live/tools",
     # === host a macOS Audio Unit instrument (offline renders and live) ===
     # === own MP3 / Ogg Vorbis decoders ===
     # === own Ogg Vorbis encoder (stem side-channels) ===
     # === own Opus codec (RFC 6716), ported from libopus 1.5.2 ===
     # === calls of several people over encrypted datagram links (voice, video) ===
     # === pictures of audio (spectrogram, wave strip, composite) ===
+    "libs/audio_picture",
     # === per-application audio tap, mixer input for a host equalizer ===
+    "libs/audio_route",
     # === mkfl motion payload + classical optical flow + all-intra re-encode
     # (shared by the enhance backend and the VJ's flow-warp import) ===
     # === realtime frame tweening: the classical GPU optical-flow pass

@@ -231,6 +231,41 @@ fn skip_expr(src: &str, toks: &[Token], mut i: usize) -> usize {
     }
 }
 
+/// Byte ranges of the source expressions, keeping a whole Port object as
+/// one entry. The ranges let graph edits preserve comments and formatting.
+pub(crate) fn wire_entries(text: &str) -> Vec<Span> {
+    let toks = lex(text);
+    if !is(text, toks.first(), "[") {
+        return vec![Span { start: 0, end: text.len() }];
+    }
+    let mut entries = Vec::new();
+    let mut i = 1;
+    while i < toks.len() && !is(text, toks.get(i), "]") {
+        if toks[i].kind == Tok::Comment || is(text, toks.get(i), ",") {
+            i += 1;
+            continue;
+        }
+        let end = skip_expr(text, &toks, i).max(i + 1);
+        entries.push(Span { start: toks[i].start, end: toks[end - 1].end });
+        i = end;
+    }
+    entries
+}
+
+/// Remove an entry together with an adjacent delimiter, leaving comments
+/// and the remaining entries in place.
+pub(crate) fn wire_removal(text: &str, span: Span) -> std::ops::Range<usize> {
+    let mut start = text[..span.start].trim_end_matches([' ', '\t']).len();
+    let mut end = span.end;
+    if text[..start].ends_with(',') { start -= 1; }
+    else if let Some(rest) = text[end..].trim_start_matches([' ', '\t']).strip_prefix(',') {
+        end = text.len() - rest.trim_start_matches([' ', '\t']).len();
+    } else if start == span.start {
+        end = text.len() - text[end..].trim_start_matches([' ', '\t']).len();
+    }
+    start..end
+}
+
 /// The fields of the object body whose `{` is token `open`.
 fn fields(src: &str, toks: &[Token], open: usize, close: usize) -> Vec<Field> {
     let mut out = Vec::new();
@@ -359,6 +394,16 @@ fn indent_at(src: &str, at: usize) -> &str {
     let line_start = src[..at].rfind('\n').map_or(0, |nl| nl + 1);
     let rest = &src[line_start..];
     &rest[..rest.len() - rest.trim_start_matches([' ', '\t']).len()]
+}
+
+/// The score's base tempo when its Clock writes `bpm` as a number literal.
+/// None when there is no Clock node, no `bpm` field, or the value is an
+/// expression: the evaluated document is then the only source.
+pub fn clock_bpm(src: &str) -> Option<f64> {
+    let outline = outline(src);
+    let clock = outline.nodes.iter().find(|node| node.type_name == "Clock")?;
+    let bpm = clock.field("bpm")?.value.text(src).trim().parse::<f64>().ok()?;
+    bpm.is_finite().then_some(bpm)
 }
 
 /// Set `key: value` on a node (`""` or `"Score"` is the root). An existing
@@ -491,14 +536,41 @@ fn add_member(src: &str, root: &Ctor, name: &str) -> Result<String, String> {
 pub fn remove_node(src: &str, name: &str) -> Result<String, String> {
     let outline = outline(src);
     let ctor = outline.node(name).ok_or_else(|| format!("no node `{name}`"))?;
-    for other in &outline.nodes {
+    let mut splices = Vec::new();
+    let mut edited_lists = Vec::new();
+    for other in outline.nodes.iter().filter(|other| other.name != name) {
         for field in other.fields.iter().filter(|f| !f.bare) {
-            if field.value.text(src).trim() == name {
+            let value = field.value.text(src);
+            let native_param = crate::model::native_param(&other.type_name, &field.key);
+            if value == name {
+                if (other.type_name == "Shader" || native_param) && crate::model::audio_source_type(&ctor.type_name) {
+                    splices.push(Splice { file: 0, range: field.value.start..field.value.end, text: "[]".into() });
+                    continue;
+                }
                 return Err(format!("`{}.{}` is `{name}`: change it first", other.name, field.key));
+            }
+            if !value.contains("Port") && !(native_param && value.starts_with('[')) { continue; }
+            let mut list = value.to_owned();
+            for entry in wire_entries(value).into_iter().rev() {
+                let expr = entry.text(value);
+                let tokens = lex(expr);
+                let reads_port = is(expr, tokens.first(), "Port") && is(expr, tokens.get(1), "{")
+                    && fields(expr, &tokens, 1, close_of(expr, &tokens, 1)).iter()
+                        .any(|f| f.key == "node" && f.value.text(expr) == name);
+                if reads_port || expr == name {
+                    if !value.starts_with('[') {
+                        list = "[]".to_owned();
+                        break;
+                    }
+                    list.replace_range(wire_removal(&list, entry), "");
+                }
+            }
+            if list != value {
+                edited_lists.push(field.value);
+                splices.push(Splice { file: 0, range: field.value.start..field.value.end, text: list });
             }
         }
     }
-    let mut splices = Vec::new();
     // The statement with its trailing newline (and a blank line after).
     let start = src[..ctor.span.start].rfind('\n').map_or(0, |nl| nl + 1);
     // Doc comments directly above go with it.
@@ -526,7 +598,7 @@ pub fn remove_node(src: &str, name: &str) -> Result<String, String> {
             let inside_list = outline.nodes.iter().chain(outline.root.iter()).any(|node| {
                 node.fields.iter().any(|f| (f.bare && f.value.start == token.start) || (!f.bare && f.value.start < token.start && token.end <= f.value.end && f.value.text(src).trim_start().starts_with('[')))
             });
-            if inside_list {
+            if inside_list && !edited_lists.iter().any(|span| span.start <= token.start && token.end <= span.end) {
                 let s = src[..token.start].trim_end_matches(' ').len();
                 splices.push(Splice { file: 0, range: s..token.end, text: String::new() });
             }
@@ -561,6 +633,16 @@ mod tests {
         assert_eq!(o.node("clock").unwrap().field("sig").unwrap().value.text(SRC), "[4 4]");
         let root = o.root.unwrap();
         assert_eq!(root.fields.iter().filter(|f| f.bare).map(|f| f.key.as_str()).collect::<Vec<_>>(), ["clock", "kit", "kick", "verb"]);
+    }
+
+    #[test]
+    fn clock_bpm_reads_only_literals() {
+        let blank = include_str!("../examples/blank.splash");
+        assert_eq!(clock_bpm(blank), Some(120.0), "blank template");
+        assert_eq!(clock_bpm("let tempo = Clock{bpm: 96.5 sig: [4 4]}"), Some(96.5), "fractional bpm");
+        assert_eq!(clock_bpm("let tempo = Clock{sig: [4 4]}"), None, "Clock without bpm");
+        assert_eq!(clock_bpm("let tempo = Clock{bpm: base * 2}"), None, "bpm expression");
+        assert_eq!(clock_bpm("Score{bpm: 120}"), None, "score without a Clock");
     }
 
     #[test]

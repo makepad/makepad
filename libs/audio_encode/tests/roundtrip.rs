@@ -5,64 +5,8 @@
 use makepad_audio_decode::vorbis;
 use makepad_audio_encode::{encode_vorbis, EncodeOptions};
 
-/// A music-shaped test signal: chords, a moving bass, hats-like noise bursts
-/// and a transient every half second — enough spectral and temporal variety
-/// to exercise every class book.
-fn music(rate: u32, channels: u16, secs: f64) -> Vec<f32> {
-    let frames = (rate as f64 * secs) as usize;
-    let ch = channels as usize;
-    let mut out = vec![0f32; frames * ch];
-    let mut noise = 0x853c49e6748fea9bu64;
-    let mut rng = move || {
-        noise ^= noise >> 12;
-        noise ^= noise << 25;
-        noise ^= noise >> 27;
-        ((noise.wrapping_mul(0x2545F4914F6CDD1D) >> 40) as f32 / 16_777_216.0) * 2.0 - 1.0
-    };
-    for f in 0..frames {
-        let t = f as f64 / rate as f64;
-        let bass_hz = 55.0 * (1.0 + ((t * 0.5).floor() % 4.0));
-        let bass = (2.0 * std::f64::consts::PI * bass_hz * t).sin() * 0.30;
-        let chord = [261.63, 329.63, 392.0, 523.25]
-            .iter()
-            .map(|&hz| (2.0 * std::f64::consts::PI * hz * t).sin())
-            .sum::<f64>()
-            * 0.08;
-        let shimmer = (2.0 * std::f64::consts::PI * 6000.0 * t).sin()
-            * 0.03
-            * (2.0 * std::f64::consts::PI * 3.0 * t).sin().max(0.0);
-        let hat_gate = if (t * 4.0).fract() < 0.08 { 1.0 } else { 0.0 };
-        let kick_phase = (t * 2.0).fract();
-        let kick = if kick_phase < 0.05 {
-            ((2.0 * std::f64::consts::PI * 60.0 * kick_phase * 20.0).sin()
-                * (1.0 - kick_phase / 0.05))
-                * 0.5
-        } else {
-            0.0
-        };
-        for c in 0..ch {
-            let pan = if ch == 1 { 1.0 } else if c == 0 { 0.8 } else { 1.2 };
-            let hats = rng() * 0.05 * hat_gate as f32;
-            out[f * ch + c] =
-                ((bass + chord * pan + shimmer + kick) as f32 + hats).clamp(-1.0, 1.0);
-        }
-    }
-    out
-}
-
-fn snr_db(reference: &[f32], got: &[f32]) -> f64 {
-    assert_eq!(reference.len(), got.len());
-    let mut signal = 0f64;
-    let mut noise = 0f64;
-    for (&r, &g) in reference.iter().zip(got.iter()) {
-        signal += r as f64 * r as f64;
-        noise += (r as f64 - g as f64) * (r as f64 - g as f64);
-    }
-    if noise == 0.0 {
-        return f64::INFINITY;
-    }
-    10.0 * (signal / noise).log10()
-}
+mod common;
+use common::{music, snr_db};
 
 #[test]
 fn stereo_music_round_trips_above_35_db() {

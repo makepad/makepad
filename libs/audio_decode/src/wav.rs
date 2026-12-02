@@ -35,16 +35,16 @@ pub fn looks_like_wav(bytes: &[u8]) -> bool {
 }
 
 /// The `fmt ` fields and the byte range of the `data` chunk.
-struct Layout {
-    format: u16,
-    channels: u16,
-    rate: u32,
-    bits: u16,
-    start: usize,
-    end: usize,
+pub(crate) struct Layout {
+    pub(crate) format: u16,
+    pub(crate) channels: u16,
+    pub(crate) rate: u32,
+    pub(crate) bits: u16,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
-fn layout(bytes: &[u8]) -> Result<Layout, AudioError> {
+pub(crate) fn layout(bytes: &[u8]) -> Result<Layout, AudioError> {
     if bytes.len() < 12 {
         return Err(AudioError::Truncated);
     }
@@ -126,7 +126,10 @@ pub fn decode_all_limited(bytes: &[u8], limits: Limits) -> Result<DecodedAudio, 
         return Err(AudioError::TooLarge("channel count"));
     }
     let raw = &bytes[l.start..l.end];
-    let samples = decode_samples(raw, l.format, l.bits)?;
+    let mut samples = decode_samples(raw, l.format, l.bits)?;
+    // A data chunk can end inside a frame (a cut file, or a forged size); the partial frame goes,
+    // as in the streaming path, so the buffer is whole interleaved frames.
+    samples.truncate(samples.len() - samples.len() % l.channels as usize);
     if samples.len() / l.channels as usize > limits.max_frames {
         return Err(AudioError::TooLarge("frames"));
     }
@@ -144,31 +147,34 @@ pub fn probe_duration(bytes: &[u8]) -> Result<f64, AudioError> {
 }
 
 fn decode_samples(raw: &[u8], format: u16, bits: u16) -> Result<Vec<f32>, AudioError> {
+    let mut out = Vec::new();
+    decode_samples_into(raw, format, bits, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn decode_samples_into(
+    raw: &[u8], format: u16, bits: u16, out: &mut Vec<f32>,
+) -> Result<(), AudioError> {
+    out.clear();
     match (format, bits) {
         (FORMAT_PCM, 8) => {
             // 8-bit WAV is unsigned, biased at 128.
-            Ok(raw
-                .iter()
-                .map(|&b| (b as f32 - 128.0) / 128.0)
-                .collect())
+            out.extend(raw.iter().map(|&b| (b as f32 - 128.0) / 128.0))
         }
-        (FORMAT_PCM, 16) => Ok(raw
+        (FORMAT_PCM, 16) => out.extend(raw
             .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-            .collect()),
-        (FORMAT_PCM, 24) => Ok(raw
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)),
+        (FORMAT_PCM, 24) => out.extend(raw
             .chunks_exact(3)
             .map(|c| {
                 // Sign-extend 24 -> 32.
                 let v = ((c[2] as i32) << 24) | ((c[1] as i32) << 16) | ((c[0] as i32) << 8);
                 (v >> 8) as f32 / 8_388_608.0
-            })
-            .collect()),
-        (FORMAT_PCM, 32) => Ok(raw
+            })),
+        (FORMAT_PCM, 32) => out.extend(raw
             .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
-            .collect()),
-        (FORMAT_FLOAT, 32) => Ok(raw
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)),
+        (FORMAT_FLOAT, 32) => out.extend(raw
             .chunks_exact(4)
             .map(|c| {
                 let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
@@ -177,9 +183,8 @@ fn decode_samples(raw: &[u8], format: u16, bits: u16) -> Result<Vec<f32>, AudioE
                 } else {
                     0.0
                 }
-            })
-            .collect()),
-        (FORMAT_FLOAT, 64) => Ok(raw
+            })),
+        (FORMAT_FLOAT, 64) => out.extend(raw
             .chunks_exact(8)
             .map(|c| {
                 let v = f64::from_le_bytes([
@@ -190,10 +195,10 @@ fn decode_samples(raw: &[u8], format: u16, bits: u16) -> Result<Vec<f32>, AudioE
                 } else {
                     0.0
                 }
-            })
-            .collect()),
-        _ => Err(AudioError::Unsupported("WAV sample format")),
+            })),
+        _ => return Err(AudioError::Unsupported("WAV sample format")),
     }
+    Ok(())
 }
 
 #[cfg(test)]

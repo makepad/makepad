@@ -28,6 +28,8 @@
 //! Nothing in the render path allocates, locks or does I/O.
 
 pub mod bus;
+#[cfg(feature = "instruments")]
+pub mod concert_piano;
 pub mod delay;
 pub mod dsp;
 pub mod dynamics;
@@ -46,5 +48,7 @@ pub mod tandem;
 pub mod svf;
 pub mod vehicle;
 pub mod wav;
+#[cfg(feature = "instruments")]
+pub mod waveguide_piano;
 
 pub use instrument::{Control, Instrument};
