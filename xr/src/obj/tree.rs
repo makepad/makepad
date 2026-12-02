@@ -93,7 +93,7 @@ script_mod! {
 
     mod.draw.DrawTreeBranches = mod.std.set_type_default() do #(DrawTreeBranches::script_shader(vm)){
         alpha_blend: false
-        backface_culling: true
+        cull_mode: @Back
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
         draw_call: uniform_buffer(draw.DrawCallUniforms)
@@ -172,7 +172,7 @@ script_mod! {
 
     mod.draw.DrawTreeLeaves = mod.std.set_type_default() do #(DrawTreeLeaves::script_shader(vm)){
         alpha_blend: false
-        backface_culling: false
+        cull_mode: @None
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
         draw_call: uniform_buffer(draw.DrawCallUniforms)
@@ -1150,7 +1150,7 @@ impl DrawTreeBranches {
         self.draw_vars.options.depth_write = true;
         self.depth_clip = 1.0;
         self.apply_uniforms(cx, camera_pos);
-        let mi = cx.begin_many_instances(&self.draw_vars);
+        let mi = cx.begin_many_instances(&mut self.draw_vars);
         if let Some(mut mi) = mi {
             for instance in instances {
                 self.origin = instance.origin;
@@ -1246,7 +1246,7 @@ impl DrawTreeLeaves {
         self.draw_vars.options.depth_write = true;
         self.depth_clip = 1.0;
         self.apply_uniforms(cx, camera_pos);
-        let mi = cx.begin_many_instances(&self.draw_vars);
+        let mi = cx.begin_many_instances(&mut self.draw_vars);
         if let Some(mut mi) = mi {
             for instance in instances {
                 self.origin = instance.origin;

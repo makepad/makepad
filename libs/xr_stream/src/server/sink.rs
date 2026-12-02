@@ -3,14 +3,14 @@
 //! desktop's mirror is fed:
 //!
 //! ```text
-//! window pass   the app's own UI, and a mirror (the left eye, letterboxed) on its own clock
+//! window pass   the app's own UI, and a mirror (the first view, letterboxed) on its own clock
 //! picture       w/4 x 9h/4 shared BGRA8, NV12 packed (draw_nv12_pack): per eye column its colour
 //!  (no parent,  (luma rows 0..h, chroma rows), below it a band h/2 tall: coverage (left half)
 //!   paints      and inverse depth (right half) at half resolution in the luma, neutral chroma;
 //!   after XR)   `w x h` the eyes' encoded (foveated) columns
 //! foveation     each eye's colour and inverse depth warped into its encoded column (fewer pixels
 //!               towards the view's edges, `makepad_desk_link::xr::Fovea`), painted before the pack
-//! XR pass       both eyes side by side into the app's colour + depth textures (paints first)
+//! XR pass       its views side by side into the app's colour + depth textures (paints first)
 //! ```
 //!
 //! The picture has three slots: one is never drawn into while its encode reads it. A frame is
@@ -20,10 +20,10 @@
 //! Without room the app renders nothing more until the encoder or the headset catches up (the
 //! server's wake signals): the stream never queues stale pictures.
 
-use super::pipeline::{Picture, RenderedPose};
+use super::pipeline::{Layout, Picture, RenderedPose};
 use super::external::ExternalFrame;
 use super::{ServerShared, XrServer};
-use makepad_desk_link::xr::{Fovea, DEPTH_NEAR_M};
+use makepad_desk_link::xr::DEPTH_NEAR_M;
 use makepad_widgets::makepad_draw::render_target::{Nv12Target, RenderTarget, RenderTargetFormat};
 use makepad_widgets::makepad_draw::shader::draw_fxaa::DrawFxaa;
 use makepad_widgets::makepad_draw::shader::draw_nv12_pack::{DrawNv12Chroma, DrawNv12Luma};
@@ -61,6 +61,18 @@ script_mod! {
         depth_clear: uniform(1.0)
         mode: uniform(0.0)
         opaque: uniform(0.0)
+        // 1: the eyes hold linear light (`XrPresented::linear_light`): the colour is encoded
+        // (gamma 2.2) after its filter, as a pass without linear light writes it
+        linear: uniform(0.0)
+        // `c` (premultiplied) encoded for display when the eyes hold linear light; alpha 0 holds
+        // nothing to encode (the pass decoded nothing there)
+        encoded: fn(c: vec4) -> vec4 {
+            if self.linear < 0.5 || c.w <= 0.0 {
+                return c
+            }
+            let g = 1.0 / 2.2
+            return vec4(pow(max(c.xyz / c.w, vec3(0.0, 0.0, 0.0)), vec3(g, g, g)) * c.w, c.w)
+        }
         unsqueeze: fn(e: float, r: float, d: float) -> float {
             let er = r * (1.0 + d) * 0.5
             if e <= er {
@@ -119,11 +131,11 @@ script_mod! {
             let hi_q = vec2(self.column.x + self.column.y - 0.5, self.column.z - 0.5)
             let inv = vec2(1.0 / self.extent.x, 1.0 / self.extent.y)
             if fp.x * fp.y <= 1.0 {
-                let c = self.image.sample(clamp(q, lo_q, hi_q) * inv)
+                let c = self.encoded(self.image.sample(clamp(q, lo_q, hi_q) * inv))
                 return vec4(c.xyz, mix(c.w, 1.0, self.opaque))
             }
-            let c = (self.image.sample(clamp(q + vec2(-dq.x, -dq.y), lo_q, hi_q) * inv) + self.image.sample(clamp(q + vec2(dq.x, -dq.y), lo_q, hi_q) * inv)
-                + self.image.sample(clamp(q + vec2(-dq.x, dq.y), lo_q, hi_q) * inv) + self.image.sample(clamp(q + vec2(dq.x, dq.y), lo_q, hi_q) * inv)) * 0.25
+            let c = self.encoded((self.image.sample(clamp(q + vec2(-dq.x, -dq.y), lo_q, hi_q) * inv) + self.image.sample(clamp(q + vec2(dq.x, -dq.y), lo_q, hi_q) * inv)
+                + self.image.sample(clamp(q + vec2(-dq.x, dq.y), lo_q, hi_q) * inv) + self.image.sample(clamp(q + vec2(dq.x, dq.y), lo_q, hi_q) * inv)) * 0.25)
             return vec4(c.xyz, mix(c.w, 1.0, self.opaque))
         }
     }
@@ -258,7 +270,7 @@ script_mod! {
 pub struct DrawXrBand {
     #[deref]
     pub draw_super: DrawQuad,
-    /// The foveated columns' size (both eyes side by side, px).
+    /// The foveated picture's size (its views side by side, px).
     #[live]
     pub extent: Vec2f,
     /// x: one eye's encoded column width (px).
@@ -306,11 +318,11 @@ use makepad_widgets::makepad_platform::makepad_hal::{XR_EYE_FAR_M as EYE_FAR, XR
 const DEFAULT_FOCUS_M: f32 = 1.0;
 
 struct Slot {
-    /// The packed picture (`nv12` off): BGRA8 texels holding the NV12 bytes, both eye columns.
+    /// The packed picture (`nv12` off): BGRA8 texels holding the NV12 bytes of its views side by side.
     target: RenderTarget,
     /// Its texture as the encoder's surface, once exported.
     handle: Option<(SurfaceHandle, Texture)>,
-    /// `nv12` on: an NV12 picture per tile (eye column), rendered into its planes, each the
+    /// `nv12` on: an NV12 picture per tile, rendered into its planes, each the
     /// encoder's surface of its tile.
     planes: Vec<(Nv12Target, Option<(SurfaceHandle, Texture)>)>,
     /// The picture it holds (pixels; the texture is its packed NV12 texels).
@@ -330,8 +342,10 @@ impl Drop for Held {
 /// A frame packed this draw, handed on once submitted.
 struct Packed {
     slot: usize,
+    generation: u64,
     display_ns: u64,
     built_at: Instant,
+    asked: Option<Instant>,
     rendered: Option<RenderedPose>,
     focus_m: f32,
 }
@@ -369,6 +383,9 @@ pub struct XrPack {
     /// The next pose waits for room.
     #[rust]
     owed: bool,
+    /// When the app last asked for a pose (`hal_xr_remote_drawn`).
+    #[rust]
+    asked_at: Option<Instant>,
     /// The server's wake (its `Signal`s are this sink's).
     #[rust]
     signal: Option<SignalToUI>,
@@ -408,16 +425,17 @@ impl XrPack {
         &self.server.as_ref().unwrap().shared
     }
 
-    /// After the app drew its XR pass (its colour and depth, eyes side by side): a new XR frame
+    /// After the app drew its XR pass (its colour and depth, its views side by side): a new XR frame
     /// is packed into the stream picture.
-    fn pack(&mut self, cx: &mut Cx2d, color: &Texture, depth: &Texture) {
-        self.pack_images(cx, color, depth, None);
+    fn pack(&mut self, cx: &mut Cx2d, color: &Texture, depth: &Texture, linear: bool) {
+        self.pack_images(cx, color, depth, linear, None);
     }
 
     pub(super) fn external_ready(&self) -> bool {
         self.packed.is_none() && (self.slots.is_empty() || self.slots.iter().any(|s| !s.busy.load(Ordering::Acquire))) && self.shared().streaming() && self.shared().room()
     }
 
+    /// External renderers supply two views. The hello refuses a one-view client on these hosts.
     pub(super) fn pack_external(&mut self, cx: &mut Cx2d, frame: &ExternalFrame<'_>) -> Result<bool, String> {
         if !frame.focus_m.is_finite() || frame.focus_m <= 0.0 { return Err("invalid external XR focus distance".into()); }
         for eye in &frame.eyes {
@@ -435,25 +453,35 @@ impl XrPack {
         }
         if !self.external_ready() { return Ok(false); }
         if frame.tracking.display_ns == self.last_display_ns { return Err("external XR frame already submitted".into()); }
-        self.pack_images(cx, frame.eyes[0].color, frame.eyes[0].color, Some(frame));
+        self.pack_images(cx, frame.eyes[0].color, frame.eyes[0].color, false, Some(frame));
         Ok(self.packed.is_some())
     }
 
-    fn pack_images(&mut self, cx: &mut Cx2d, color: &Texture, depth: &Texture, external: Option<&ExternalFrame<'_>>) {
+    /// `linear`: the XR pass's colour holds linear light (`XrPresented::linear_light`): the
+    /// foveation encodes it, FXAA works on it in a float target, the mirror encodes what it shows.
+    fn pack_images(&mut self, cx: &mut Cx2d, color: &Texture, depth: &Texture, linear: bool, external: Option<&ExternalFrame<'_>>) {
         if external.is_none() && !cx.cx.xr_offscreen() {
             return;
         }
         let shared = self.shared().clone();
         self.counts.draws += 1;
+        let session = shared.session_layout();
         // the desktop's mirrors read the XR pass (on their own clock, `XrMirrorClock`); the
         // desktop renders nothing for the headset's frames (the platform paints no window for them)
+        // (the picture's place in the device's view: the eyes this frame was rendered with)
+        let drawn = cx.cx.xr_frame_wire().and_then(|(_, w)| makepad_widgets::makepad_platform::makepad_hal::buffers::read_items::<makepad_widgets::makepad_platform::makepad_hal::XrFrame>(&w, 1).next()).map(|f| f.eyes[0].fov);
+        let part = shared.mirror_part(drawn);
         let source = cx.cx.global::<crate::mirror::XrMirrorSource>();
-        if external.is_none() { source.color = Some(color.clone()); }
-        source.mirror = external.is_none() && shared.mirror.load(Ordering::Acquire);
-        if let Some(eye) = shared.session_eye() {
-            source.eye = eye;
+        if let (None, Some((_, layout))) = (external, session) {
+            source.color = Some(color.clone());
+            source.linear = linear;
+            source.eye = layout.eye;
+            source.views = layout.views;
+            source.part = part;
         }
+        source.mirror = external.is_none() && shared.mirror.load(Ordering::Acquire);
         self.counts.desktop_now = cx.cx.window_paints();
+        self.counts.frozen += u32::from(shared.interaction.load(Ordering::Acquire));
         self.host_load(cx.cx, &shared);
         self.counts.window(&shared);
         // the stream's AA and render scale: the XR pass renders multisampled, at the supersample
@@ -484,7 +512,7 @@ impl XrPack {
         let rendered = external.map(|f| RenderedPose { seq: f.tracking.seq, eyes: [f.eyes[0].rendered, f.eyes[1].rendered], arrived: f.tracking.arrived });
         let focus_m = external.map_or(DEFAULT_FOCUS_M, |f| f.focus_m);
         let fxaa_on = external.is_none() && aa.fxaa;
-        let Some(eye) = shared.session_eye() else { return };
+        let Some((generation, layout)) = session else { return };
         if display_ns == self.last_display_ns {
             return;
         }
@@ -503,29 +531,31 @@ impl XrPack {
         };
         self.next = (slot + 1) % SLOTS;
         // the picture: each eye's encoded column (foveated), its colour over its band
-        let (fovea, [ew, eh]) = shared.session_fovea().unwrap_or((Fovea::OFF, eye));
-        let (w, h) = (ew * 2, eh * 3 / 2);
+        let Layout { views, eye, fovea, encoded: [ew, eh], size: [w, h], .. } = layout;
         let s = &mut self.slots[slot];
         if !self.nv12 && s.target.ensure(cx.cx, (w / 4, h + h / 2), RenderTargetFormat::SharedBgra8) {
             s.handle = None;
         }
-        s.picture = [w as u32, h as u32];
+        s.picture = [w, h];
         // the colour and depth as the XR pass rendered them: `ss` of their pixels per eye
         // pixel (a supersampled pass; the same rounding as the pass's size)
         let ss = cx.cx.xr_supersample() as f64;
         let (sw, sh) = ((eye[0] as f64 * ss).round() as u32, (eye[1] as f64 * ss).round() as u32);
-        let extent = vec2((2 * sw) as f32, sh as f32);
+        let source_w = views * sw;
+        let extent = vec2(source_w as f32, sh as f32);
         // FXAA (a mode with it): the eyes anti-aliased into a target of their size, each eye
         // on its own; the foveation reads that (it paints after the XR pass, before the pack)
         let fxaa = if fxaa_on {
             let target = self.fxaa.get_or_insert_with(|| RenderTarget::new(cx.cx, "xr_stream_fxaa"));
-            target.ensure(cx.cx, (2 * sw, sh), RenderTargetFormat::Bgra8);
+            // linear light stays linear (a float target) until the foveation encodes it
+            target.ensure(cx.cx, (source_w, sh), if linear { RenderTargetFormat::Rgba16f } else { RenderTargetFormat::Bgra8 });
             target.begin(cx, vec4(0.0, 0.0, 0.0, 0.0));
             self.draw_fxaa.draw_vars.set_texture(0, color);
             self.draw_fxaa.extent = extent;
-            self.draw_fxaa.split = 2.0;
+            self.draw_fxaa.split = views as f32;
             self.draw_fxaa.subpix = 0.5;
-            self.draw_fxaa.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2((2 * sw) as f64, sh as f64) });
+            self.draw_fxaa.linear = if linear { 1.0 } else { 0.0 };
+            self.draw_fxaa.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size: dvec2(source_w as f64, sh as f64) });
             target.end(cx);
             Some(target.texture.clone())
         } else {
@@ -536,15 +566,16 @@ impl XrPack {
         // the eyes into their encoded columns, warped by the frame's own fields of view (the
         // headset unwarps by the ones the picture's head carries: the same)
         let fovs = if let Some(f) = external { [f.eyes[0].rendered.fov, f.eyes[1].rendered.fov] } else { match cx.cx.xr_frame_wire().and_then(|(_, w)| makepad_widgets::makepad_platform::makepad_hal::buffers::read_items::<makepad_widgets::makepad_platform::makepad_hal::XrFrame>(&w, 1).next()) {
+            Some(f) if views == 1 => [f.eyes[0].fov; 2],
             Some(f) => [f.eyes[0].fov, f.eyes[1].fov],
             None => [[-0.785, 0.785, 0.785, -0.785]; 2],
         }};
         let [fov_color, fov_depth] = self.foveated.get_or_insert_with(|| [RenderTarget::new(cx.cx, "xr_stream_foveated"), RenderTarget::new(cx.cx, "xr_stream_foveated_depth")]);
         let (n, f) = (EYE_NEAR, EYE_FAR);
         for (mode, target) in [(0.0f32, &mut *fov_color), (1.0, &mut *fov_depth)] {
-            target.ensure(cx.cx, (2 * ew, eh), RenderTargetFormat::Bgra8);
+            target.ensure(cx.cx, (w, eh), RenderTargetFormat::Bgra8);
             target.begin(cx, vec4(0.0, 0.0, 0.0, 0.0));
-            for e in 0..2 {
+            for e in 0..views as usize {
                 let [fx, fy] = fovea.axes(fovs[e]);
                 let d = &mut self.draw_foveate;
                 let (color, depth, extent, column, clip, opaque) = if let Some(frame) = external {
@@ -571,21 +602,22 @@ impl XrPack {
                 set(d, cx, live_id!(clip), &clip);
                 set(d, cx, live_id!(depth_clear), &[external.and_then(|f| f.eyes[e].depth.as_ref()).map_or(1.0, |d| d.range[1])]);
                 set(d, cx, live_id!(mode), &[mode]);
+                set(d, cx, live_id!(linear), &[if linear && external.is_none() { 1.0 } else { 0.0 }]);
                 d.new_draw_call(cx);
                 d.draw_abs(cx, Rect { pos: dvec2((e as u32 * ew) as f64, 0.0), size: dvec2(ew as f64, eh as f64) });
             }
             target.end(cx);
         }
         let (fov_color, fov_depth) = (fov_color.texture.clone(), fov_depth.texture.clone());
-        let fextent = vec2((2 * ew) as f32, eh as f32);
+        let fextent = vec2(w as f32, eh as f32);
         if self.nv12 {
-            self.pack_planes(cx, slot, &fov_color, &fov_depth, [ew, eh], fextent);
+            self.pack_planes(cx, slot, &fov_color, &fov_depth, layout, fextent);
             self.chain_foveation(cx, slot, fxaa_on);
             self.slots[slot].busy.store(true, Ordering::Release);
             self.counts.packed += 1;
-            self.packed = Some(Packed { slot, display_ns, built_at: Instant::now(), rendered, focus_m });
+            self.packed = Some(Packed { slot, generation, display_ns, built_at: Instant::now(), asked: self.asked_at, rendered, focus_m });
             if let Some(signal) = &self.signal {
-                signal.set();
+                signal.set_for_hooks();
             }
             return;
         }
@@ -623,7 +655,8 @@ impl XrPack {
                 let [fx, fy] = fovea.axes(fov);
                 vec2(fx.to_encoded(-l / (r - l)), fy.to_encoded(u / (u - d)))
             };
-            let (al, ar) = (axis(fovs[0]), axis(fovs[1]));
+            let al = axis(fovs[0]);
+            let ar = if views == 1 { al } else { axis(fovs[1]) };
             self.draw_test.eye = vec2(ew as f32, eh as f32);
             self.draw_test.axis = vec4(al.x, al.y, ar.x, ar.y);
             for (mode, y, rows) in [(0.0, 0, eh), (1.0, h, eh / 2), (2.0, eh, h - eh)] {
@@ -639,9 +672,9 @@ impl XrPack {
         self.chain_foveation_to(cx, first, fxaa_on);
         self.slots[slot].busy.store(true, Ordering::Release);
         self.counts.packed += 1;
-        self.packed = Some(Packed { slot, display_ns, built_at: Instant::now(), rendered, focus_m });
+        self.packed = Some(Packed { slot, generation, display_ns, built_at: Instant::now(), asked: self.asked_at, rendered, focus_m });
         if let Some(signal) = &self.signal {
-            signal.set();
+            signal.set_for_hooks();
         }
     }
 
@@ -664,16 +697,14 @@ impl XrPack {
         }
     }
 
-    /// The foveated picture (`color` / `depth`: both eyes' encoded columns, `extent` px; eyes
-    /// `eye` px encoded) into the slot's NV12 textures, a tile (eye column) each: per tile a luma
+    /// The foveated picture (`color` / `depth`: its views side by side, `extent` px)
+    /// into the slot's NV12 textures, one per encoder tile: per tile a luma
     /// pass (the colour's luma rows, then the band's coverage and inverse depth) and a chroma
     /// pass (the colour's U V, then the band's neutral chroma). The passes paint in a chain
     /// after the foveation's (`chain_foveation`).
-    fn pack_planes(&mut self, cx: &mut Cx2d, slot: usize, color: &Texture, depth: &Texture, eye: [u32; 2], extent: Vec2f) {
-        let [ew, eh] = eye;
-        let h = eh * 3 / 2;
-        let tiles = self.shared().session_tiles().max(1);
-        let tw = ew * 2 / tiles;
+    fn pack_planes(&mut self, cx: &mut Cx2d, slot: usize, color: &Texture, depth: &Texture, layout: Layout, extent: Vec2f) {
+        let Layout { encoded: [ew, eh], size: [w, h], tiles, .. } = layout;
+        let tw = w / tiles;
         let s = &mut self.slots[slot];
         while s.planes.len() < tiles as usize {
             s.planes.push((Nv12Target::new(cx.cx, "xr_stream_picture_nv12"), None));
@@ -747,7 +778,7 @@ impl XrPack {
         }
         self.owed = true;
         if let Some(signal) = &self.signal {
-            signal.set();
+            signal.set_for_hooks();
         }
     }
 
@@ -756,6 +787,7 @@ impl XrPack {
     pub(super) fn wake(&mut self, cx: &mut Cx) {
         // a headset linked or gone: the desktop's mirrors show it (or that none streams)
         let live = self.shared().frames_flowing();
+        if !live { crate::XrDesktopFreeze::clear(cx); }
         if !live && self.load_at.take().is_some() {
             cx.set_pass_load_enabled(false);
             self.shared().host_load.lock().unwrap().clear();
@@ -775,6 +807,7 @@ impl XrPack {
         if self.owed && self.room() {
             self.owed = false;
             self.counts.asked += 1;
+            self.asked_at = Some(Instant::now());
             makepad_widgets::makepad_platform::makepad_hal::xr_remote::hal_xr_remote_drawn();
         } else if self.owed {
             self.counts.waited += 1;
@@ -835,15 +868,17 @@ impl XrPack {
             }
         };
         let picture = Picture {
+            generation: p.generation,
             surfaces,
             ready,
             held: Box::new(Held(busy.clone())),
             display_ns: p.display_ns,
             built_at: p.built_at,
+            asked: p.asked,
             focus_m: p.focus_m,
             rendered: p.rendered,
         };
-        // dropped (and the slot freed) when no headset streams
+        // dropped (and the slot freed) if its session ended
         if self.shared().submit(picture) {
             self.counts.handed += 1;
         }
@@ -899,6 +934,8 @@ struct Counts {
     /// The desktop's window paints (`Cx::window_paints`): at the window's start and now.
     desktop_at: u64,
     desktop_now: u64,
+    /// Draws made while the desktop interaction hold was active.
+    frozen: u32,
 }
 
 impl Counts {
@@ -914,10 +951,10 @@ impl Counts {
         // the host's frame by what its passes draw for, per frame packed (the last seconds)
         let per = r(self.packed).max(1.0);
         let load = match super::HostLoad::of(shared.host_load.lock().unwrap().iter()) {
-            Some(l) => format!(" · per frame: draw {:.1} ms, GPU eyes {:.1} desktop {:.1} other {:.1} ms{}", l.draw_ms_s / per, l.eyes_gpu_ms_s / per, l.desktop_gpu_ms_s / per, l.other_gpu_ms_s / per, if l.timed { "" } else { " (untimed)" }),
+            Some(l) => format!(" · per frame: UI thread {:.1} ms (draw {:.1}, build {:.1}, submit {:.1}), GPU eyes {:.1} desktop {:.1} other {:.1} ms{}", l.busy_ms_s / per, l.draw_ms_s / per, l.build_ms_s / per, l.submit_ms_s / per, l.eyes_gpu_ms_s / per, l.desktop_gpu_ms_s / per, l.other_gpu_ms_s / per, if l.timed { "" } else { " (untimed)" }),
             None => String::new(),
         };
-        log!("xr serve: draws {:.0}/s · new XR frames {:.0}/s · packed {:.0}/s · handed {:.0}/s · poses asked {:.0}/s · waited for room {} · not streamed (empty) {} · desktop painted {:.1}/s{load}", r(self.draws), r(self.frames), r(self.packed), r(self.handed), r(self.asked), self.waited, if skipped.is_empty() { "0".to_string() } else { skipped.join(", ") }, painted as f64 / secs);
+        log!("xr serve: draws {:.0}/s · new XR frames {:.0}/s · packed {:.0}/s · handed {:.0}/s · poses asked {:.0}/s · waited for room {} · not streamed (empty) {} · desktop painted {:.1}/s · frozen {} ({:.0}/s, active={}){load}", r(self.draws), r(self.frames), r(self.packed), r(self.handed), r(self.asked), self.waited, if skipped.is_empty() { "0".to_string() } else { skipped.join(", ") }, painted as f64 / secs, self.frozen, r(self.frozen), shared.interaction.load(Ordering::Acquire));
         // the app's audio (what the headset hears) stops for good when its callback panics
         {
             use makepad_widgets::makepad_platform::audio_output_fence as fence;
@@ -931,7 +968,7 @@ impl Counts {
 
 impl XrFrameSink for XrPack {
     fn presented(&mut self, cx: &mut Cx2d, frame: &XrPresented) {
-        self.pack(cx, frame.color, frame.depth);
+        self.pack(cx, frame.color, frame.depth, frame.linear_light);
     }
 
     fn empty(&mut self, cx: &mut Cx, why: &'static str) {

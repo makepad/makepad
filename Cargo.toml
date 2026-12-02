@@ -1,5 +1,6 @@
 workspace.members = [
     # === app ===
+    "tools/xr_proton",
     "libs/xkb_keymap",
     "libs/a11y",
     "libs/dbus_wire",
