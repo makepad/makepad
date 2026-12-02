@@ -5,13 +5,15 @@
 //! sample's byte range, decode/presentation time and whether it is a
 //! keyframe. With that index a player asks the server for exactly the
 //! bytes it is about to decode — and can start at minute forty with one
-//! request — while the container's own decoder-facing bits (the H.264
-//! SPS/PPS from `avcC`, the NAL length size) come along for the ride.
+//! request. The index also reads the video parameter sets and AAC config.
 //!
-//! Scope: unfragmented files, one video track (`avc1`/`avc3` = H.264;
-//! other codecs are reported, not decoded). Edit lists are ignored beyond
+//! The video index covers one track in a flat or fragmented file (H.264 or
+//! HEVC, with other codecs reported by name). Edit lists are ignored beyond
 //! normalising timestamps to start at zero. Everything is bounds-checked;
 //! a hostile file yields an error, never a panic.
+
+mod fragment;
+pub use fragment::{FragmentSample, FragmentTrack, Fragments, PcmFormat, PcmRun, Run, SampleAt, MAX_MOOF_BYTES};
 
 use std::fmt;
 
@@ -33,7 +35,7 @@ pub enum Mp4Error {
     Missing(&'static str),
     /// A box is malformed or truncated.
     Malformed(&'static str),
-    /// Fragmented (`moof`) files carry their samples elsewhere.
+    /// A fragmented file's samples are in its fragments: use [`Fragments`].
     Fragmented,
     /// No track with a video handler.
     NoVideoTrack,
@@ -46,7 +48,7 @@ impl fmt::Display for Mp4Error {
             Mp4Error::NotMp4 => write!(f, "not an mp4 file"),
             Mp4Error::Missing(what) => write!(f, "mp4 index: missing {what}"),
             Mp4Error::Malformed(what) => write!(f, "mp4 index: malformed {what}"),
-            Mp4Error::Fragmented => write!(f, "fragmented mp4 is not supported"),
+            Mp4Error::Fragmented => write!(f, "a fragmented file's samples are in its fragments: use `Fragments`"),
             Mp4Error::NoVideoTrack => write!(f, "mp4 has no video track"),
             Mp4Error::TooLarge => write!(f, "mp4 index over the size limit"),
         }
@@ -70,6 +72,18 @@ pub struct BoxHeader {
 impl BoxHeader {
     pub fn kind_str(&self) -> String {
         String::from_utf8_lossy(&self.kind).into_owned()
+    }
+
+    /// Payload bounds within a container whose first byte has offset zero.
+    fn payload_range(&self, container_len: usize) -> Option<std::ops::Range<usize>> {
+        let remaining = (container_len as u64).checked_sub(self.offset)?;
+        let size = self.size.unwrap_or(remaining);
+        if size < self.header_len || size > remaining {
+            return None;
+        }
+        let start = usize::try_from(self.offset.checked_add(self.header_len)?).ok()?;
+        let end = usize::try_from(self.offset.checked_add(size)?).ok()?;
+        Some(start..end)
     }
 }
 
@@ -110,6 +124,14 @@ pub enum VideoCodec {
         sps: Vec<Vec<u8>>,
         pps: Vec<Vec<u8>>,
         /// Bytes of the length prefix before each NAL in a sample (1, 2 or 4).
+        nal_length_size: u8,
+    },
+    Hevc {
+        vps: Vec<Vec<u8>>,
+        sps: Vec<Vec<u8>>,
+        pps: Vec<Vec<u8>>,
+        /// Prefix and suffix SEI from the config, in file order.
+        sei: Vec<Vec<u8>>,
         nal_length_size: u8,
     },
     /// Something this index does not decode; the sample entry's fourcc.
@@ -193,17 +215,11 @@ fn need(b: &[u8], at: usize, len: usize, what: &'static str) -> Result<(), Mp4Er
 fn children(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, Mp4Error> {
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while pos + 8 <= data.len() {
+    while data.len() - pos >= 8 {
         let header = parse_box_header(&data[pos..], pos as u64)?;
-        let size = match header.size {
-            Some(s) => s as usize,
-            None => data.len() - pos,
-        };
-        if size < header.header_len as usize || pos + size > data.len() {
-            return Err(Mp4Error::Malformed("child box size"));
-        }
-        out.push((header.kind, &data[pos + header.header_len as usize..pos + size]));
-        pos += size;
+        let range = header.payload_range(data.len()).ok_or(Mp4Error::Malformed("child box size"))?;
+        pos = range.end;
+        out.push((header.kind, &data[range]));
         if out.len() > 4096 {
             return Err(Mp4Error::Malformed("too many child boxes"));
         }
@@ -228,11 +244,35 @@ fn to_hns(value: i64, timescale: u32) -> i64 {
     ((value as i128 * HNS_PER_SECOND as i128) / timescale as i128) as i64
 }
 
+fn first_sample_entry(stsd: &[u8]) -> Result<([u8; 4], &[u8]), Mp4Error> {
+    let (_, stsd) = full_box(stsd, "stsd")?;
+    need(stsd, 0, 4, "stsd count")?;
+    children(&stsd[4..])?.into_iter().next().ok_or(Mp4Error::Malformed("stsd entries"))
+}
+
 // ------------------------------------------------------------------ moov
 
 /// Parse the payload of a `moov` box (everything after its 8/16-byte
 /// header) into the video track's sample index.
 pub fn parse_moov(moov: &[u8]) -> Result<Mp4Index, Mp4Error> {
+    first_valid(video_tracks(moov)?.map(|track| track?.index()))
+}
+
+/// Preserve the first track error when none of the video tracks can be read.
+fn first_valid<T>(tracks: impl Iterator<Item = Result<T, Mp4Error>>) -> Result<T, Mp4Error> {
+    let mut first_error = None;
+    for track in tracks {
+        match track {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.unwrap_or(Mp4Error::NoVideoTrack))
+}
+
+fn video_tracks(moov: &[u8]) -> Result<impl Iterator<Item = Result<VideoTrack<'_>, Mp4Error>>, Mp4Error> {
     if moov.len() as u64 > MAX_MOOV_BYTES {
         return Err(Mp4Error::TooLarge);
     }
@@ -240,26 +280,18 @@ pub fn parse_moov(moov: &[u8]) -> Result<Mp4Index, Mp4Error> {
     if kids.iter().any(|(k, _)| k == b"mvex") {
         return Err(Mp4Error::Fragmented);
     }
-    let mut first_error = None;
-    for (kind, trak) in &kids {
-        if kind != b"trak" {
-            continue;
-        }
-        match parse_trak(trak) {
-            Ok(Some(index)) => return Ok(index),
-            Ok(None) => {}
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
-            }
-        }
-    }
-    Err(first_error.unwrap_or(Mp4Error::NoVideoTrack))
+    Ok(kids.into_iter().filter(|(kind, _)| kind == b"trak")
+        .filter_map(|(_, trak)| parse_trak(trak).transpose()))
 }
 
-/// `Ok(None)` for a track that is not video.
-fn parse_trak(trak: &[u8]) -> Result<Option<Mp4Index>, Mp4Error> {
+struct VideoTrack<'a> {
+    timescale: u32,
+    duration: i64,
+    tkhd: Option<&'a [u8]>,
+    minf: Option<&'a [u8]>,
+}
+
+fn parse_trak(trak: &[u8]) -> Result<Option<VideoTrack<'_>>, Mp4Error> {
     let kids = children(trak)?;
     let mdia = child(&kids, b"mdia").ok_or(Mp4Error::Missing("mdia"))?;
     let mdia_kids = children(mdia)?;
@@ -281,8 +313,14 @@ fn parse_trak(trak: &[u8]) -> Result<Option<Mp4Index>, Mp4Error> {
     if timescale == 0 {
         return Err(Mp4Error::Malformed("mdhd timescale"));
     }
+    Ok(Some(VideoTrack {
+        timescale, duration, tkhd: child(&kids, b"tkhd"), minf: child(&mdia_kids, b"minf"),
+    }))
+}
+
+fn track_dimensions(tkhd: Option<&[u8]>) -> Result<(u32, u32), Mp4Error> {
     let (mut width, mut height) = (0u32, 0u32);
-    if let Some(tkhd) = child(&kids, b"tkhd") {
+    if let Some(tkhd) = tkhd {
         let (version, tkhd) = full_box(tkhd, "tkhd")?;
         let base = if version == 1 { 32 } else { 20 };
         // reserved(8) layer(2) alt_group(2) volume(2) reserved(2) matrix(36)
@@ -292,18 +330,37 @@ fn parse_trak(trak: &[u8]) -> Result<Option<Mp4Index>, Mp4Error> {
             height = be_u32(tkhd, at + 4) >> 16;
         }
     }
-    let minf = child(&mdia_kids, b"minf").ok_or(Mp4Error::Missing("minf"))?;
-    let minf_kids = children(minf)?;
-    let stbl = child(&minf_kids, b"stbl").ok_or(Mp4Error::Missing("stbl"))?;
-    let stbl_kids = children(stbl)?;
+    Ok((width, height))
+}
 
-    // ---- codec
-    let stsd = child(&stbl_kids, b"stsd").ok_or(Mp4Error::Missing("stsd"))?;
-    let (_, stsd) = full_box(stsd, "stsd")?;
-    need(stsd, 0, 4, "stsd count")?;
-    let entries = children(&stsd[4..])?;
-    let (fourcc, entry) = entries.first().ok_or(Mp4Error::Malformed("stsd entries"))?;
-    let codec = if fourcc == b"avc1" || fourcc == b"avc3" {
+impl<'a> VideoTrack<'a> {
+    fn sample_boxes(&self) -> Result<Vec<([u8; 4], &'a [u8])>, Mp4Error> {
+        let minf = self.minf.ok_or(Mp4Error::Missing("minf"))?;
+        let stbl = child(&children(minf)?, b"stbl").ok_or(Mp4Error::Missing("stbl"))?;
+        children(stbl)
+    }
+
+    fn index(self) -> Result<Mp4Index, Mp4Error> {
+        let dimensions = track_dimensions(self.tkhd)?;
+        let boxes = self.sample_boxes()?;
+        let (codec, width, height) = video_codec(child(&boxes, b"stsd"), dimensions)?;
+        let table = sample_table(&boxes)?;
+        let (min_cts, duration_100ns) = table.presentation_timing(self.timescale, self.duration);
+        let samples = (0..table.sizes.len()).map(|i| Sample {
+            offset: table.offsets[i],
+            size: table.sizes[i],
+            dts_100ns: to_hns(table.dts[i], self.timescale),
+            pts_100ns: to_hns(table.cts(i) - min_cts, self.timescale),
+            sync: table.sync[i],
+        }).collect();
+        Ok(Mp4Index { timescale: self.timescale, duration_100ns, width, height, codec, samples })
+    }
+}
+
+fn video_codec(stsd: Option<&[u8]>, (mut width, mut height): (u32, u32)) -> Result<(VideoCodec, u32, u32), Mp4Error> {
+    let stsd = stsd.ok_or(Mp4Error::Missing("stsd"))?;
+    let (fourcc, entry) = first_sample_entry(stsd)?;
+    let codec = if matches!(&fourcc, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
         // VisualSampleEntry: 78 bytes before the child boxes.
         need(entry, 0, 78, "visual sample entry")?;
         if width == 0 || height == 0 {
@@ -311,36 +368,16 @@ fn parse_trak(trak: &[u8]) -> Result<Option<Mp4Index>, Mp4Error> {
             height = be_u16(entry, 26) as u32;
         }
         let ext = children(&entry[78..])?;
-        let avcc = child(&ext, b"avcC").ok_or(Mp4Error::Missing("avcC"))?;
-        parse_avcc(avcc)?
+        if matches!(&fourcc, b"hvc1" | b"hev1") {
+            parse_hvcc(child(&ext, b"hvcC").ok_or(Mp4Error::Missing("hvcC"))?)?
+        } else {
+            parse_avcc(child(&ext, b"avcC").ok_or(Mp4Error::Missing("avcC"))?)?
+        }
     } else {
-        VideoCodec::Other(String::from_utf8_lossy(fourcc).into_owned())
+        VideoCodec::Other(String::from_utf8_lossy(&fourcc).into_owned())
     };
 
-    let table = sample_table(&stbl_kids)?;
-    let sample_count = table.sizes.len();
-    let (dts, sizes, offsets, sync) = (table.dts, table.sizes, table.offsets, table.sync);
-    let ctts_offsets: Vec<i64> = table.cts_offsets;
-
-    // ---- assemble, zero-based pts (shifted in ticks, so no rounding drift)
-    let cts: Vec<i64> = (0..sample_count)
-        .map(|i| dts[i] + ctts_offsets.get(i).copied().unwrap_or(0))
-        .collect();
-    let min_cts = cts.iter().copied().min().unwrap_or(0);
-    let mut samples: Vec<Sample> = Vec::with_capacity(sample_count);
-    for i in 0..sample_count {
-        samples.push(Sample {
-            offset: offsets[i],
-            size: sizes[i],
-            dts_100ns: to_hns(dts[i], timescale),
-            pts_100ns: to_hns(cts[i] - min_cts, timescale),
-            sync: sync[i],
-        });
-    }
-    let duration_100ns = to_hns(duration, timescale).max(
-        samples.last().map(|s| s.pts_100ns).unwrap_or(0),
-    );
-    Ok(Some(Mp4Index { timescale, duration_100ns, width, height, codec, samples }))
+    Ok((codec, width, height))
 }
 
 /// One track's sample table in its own timescale ticks: what `stts`,
@@ -354,6 +391,19 @@ struct SampleTable {
     sizes: Vec<u32>,
     offsets: Vec<u64>,
     sync: Vec<bool>,
+}
+
+impl SampleTable {
+    fn cts(&self, i: usize) -> i64 {
+        self.dts[i] + self.cts_offsets.get(i).copied().unwrap_or(0)
+    }
+
+    /// Earliest composition time in track ticks, and the duration in 100 ns units.
+    fn presentation_timing(&self, timescale: u32, duration: i64) -> (i64, i64) {
+        let min_cts = (0..self.dts.len()).map(|i| self.cts(i)).min().unwrap_or(0);
+        let last_pts = self.dts.len().checked_sub(1).map(|i| self.cts(i) - min_cts).unwrap_or(0);
+        (min_cts, to_hns(duration, timescale).max(to_hns(last_pts, timescale)))
+    }
 }
 
 fn sample_table(stbl_kids: &[([u8; 4], &[u8])]) -> Result<SampleTable, Mp4Error> {
@@ -516,6 +566,38 @@ fn parse_avcc(avcc: &[u8]) -> Result<VideoCodec, Mp4Error> {
     Ok(VideoCodec::H264 { sps, pps, nal_length_size })
 }
 
+/// Consume a field within its enclosing record.
+fn take<'a>(data: &mut &'a [u8], len: usize, what: &'static str) -> Result<&'a [u8], Mp4Error> {
+    let field = data.get(..len).ok_or(Mp4Error::Malformed(what))?;
+    *data = &data[len..];
+    Ok(field)
+}
+
+/// Read an `hvcC` payload. In-band parameter sets may leave any array empty.
+pub fn parse_hvcc(mut hvcc: &[u8]) -> Result<VideoCodec, Mp4Error> {
+    let header = take(&mut hvcc, 23, "hvcC")?;
+    let nal_length_size = (header[21] & 3) + 1;
+    let (mut vps, mut sps, mut pps, mut sei) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..header[22] {
+        let array = take(&mut hvcc, 3, "hvcC array")?;
+        let mut sets = match array[0] & 0x3f {
+            32 => Some(&mut vps),
+            33 => Some(&mut sps),
+            34 => Some(&mut pps),
+            39 | 40 => Some(&mut sei),
+            _ => None,
+        };
+        for _ in 0..be_u16(array, 1) {
+            let len = be_u16(take(&mut hvcc, 2, "hvcC NAL length")?, 0);
+            let nal = take(&mut hvcc, usize::from(len), "hvcC NAL")?;
+            if let Some(dest) = &mut sets {
+                dest.push(nal.to_vec());
+            }
+        }
+    }
+    Ok(VideoCodec::Hevc { vps, sps, pps, sei, nal_length_size })
+}
+
 /// Split one sample's payload (NALs with `nal_length_size`-byte length
 /// prefixes) into an Annex-B access unit (4-byte start codes).
 pub fn sample_to_annex_b(sample: &[u8], nal_length_size: u8, out: &mut Vec<u8>) -> Result<(), Mp4Error> {
@@ -523,20 +605,18 @@ pub fn sample_to_annex_b(sample: &[u8], nal_length_size: u8, out: &mut Vec<u8>) 
     if !matches!(n, 1 | 2 | 4) {
         return Err(Mp4Error::Malformed("nal length size"));
     }
-    let mut pos = 0usize;
-    while pos + n <= sample.len() {
+    let mut remaining = sample;
+    while let Some(prefix) = remaining.get(..n) {
         let len = match n {
-            1 => sample[pos] as usize,
-            2 => be_u16(sample, pos) as usize,
-            _ => be_u32(sample, pos) as usize,
+            1 => prefix[0] as usize,
+            2 => be_u16(prefix, 0) as usize,
+            _ => be_u32(prefix, 0) as usize,
         };
-        pos += n;
-        if pos + len > sample.len() {
-            return Err(Mp4Error::Malformed("nal length"));
-        }
+        let end = n.checked_add(len).ok_or(Mp4Error::Malformed("nal length"))?;
+        let nal = remaining.get(n..end).ok_or(Mp4Error::Malformed("nal length"))?;
         out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(&sample[pos..pos + len]);
-        pos += len;
+        out.extend_from_slice(nal);
+        remaining = &remaining[end..];
     }
     Ok(())
 }
@@ -545,8 +625,13 @@ pub fn sample_to_annex_b(sample: &[u8], nal_length_size: u8, out: &mut Vec<u8>) 
 /// before the first keyframe, and again after a seek).
 pub fn parameter_sets_annex_b(codec: &VideoCodec) -> Vec<u8> {
     let mut out = Vec::new();
-    if let VideoCodec::H264 { sps, pps, .. } = codec {
-        for nal in sps.iter().chain(pps.iter()) {
+    let groups: &[&[Vec<u8>]] = match codec {
+        VideoCodec::H264 { sps, pps, .. } => &[sps, pps],
+        VideoCodec::Hevc { vps, sps, pps, sei, .. } => &[vps, sps, pps, sei],
+        VideoCodec::Other(_) => &[],
+    };
+    for group in groups {
+        for nal in *group {
             out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(nal);
         }
@@ -690,6 +775,152 @@ pub fn tracks(moov: &[u8]) -> Result<Vec<Track>, Mp4Error> {
     Ok(out)
 }
 
+/// AAC setup and samples from the container. Implicit SBR can change the output
+/// rate, so playback uses the decoder's output format after its first frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AacTrack {
+    /// AudioSpecificConfig as stored in DecoderSpecificInfo.
+    pub config: Vec<u8>,
+    /// The initially signalled audio object type, including explicit SBR or PS.
+    pub object_type: u8,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub timescale: u32,
+    pub samples: Vec<TrackSample>,
+}
+
+/// The first descriptor tagged `wanted` among `siblings`. Descriptor sizes use one to four
+/// big-endian groups of seven bits. What follows it is not read.
+fn descriptor(mut siblings: &[u8], wanted: u8) -> Result<&[u8], Mp4Error> {
+    while !siblings.is_empty() {
+        let tag = take(&mut siblings, 1, "esds tag")?[0];
+        let mut size = 0usize;
+        for i in 0..4 {
+            let byte = take(&mut siblings, 1, "esds descriptor size")?[0];
+            size = (size << 7) | usize::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                break;
+            }
+            if i == 3 {
+                return Err(Mp4Error::Malformed("esds descriptor size"));
+            }
+        }
+        let body = take(&mut siblings, size, "esds descriptor")?;
+        if tag == wanted {
+            return Ok(body);
+        }
+    }
+    Err(Mp4Error::Malformed("missing esds descriptor"))
+}
+
+fn aac_config(esds: &[u8]) -> Result<Option<&[u8]>, Mp4Error> {
+    let (_, esds) = full_box(esds, "esds")?;
+    let mut es = descriptor(esds, 3)?; // ES_Descriptor
+    let flags = take(&mut es, 3, "esds ES header")?[2];
+    if flags & 0x80 != 0 {
+        take(&mut es, 2, "esds dependsOn_ES_ID")?;
+    }
+    if flags & 0x40 != 0 {
+        let len = take(&mut es, 1, "esds URL length")?[0];
+        take(&mut es, usize::from(len), "esds URL")?;
+    }
+    if flags & 0x20 != 0 {
+        take(&mut es, 2, "esds OCR_ES_Id")?;
+    }
+    let mut decoder = descriptor(es, 4)?; // DecoderConfigDescriptor
+    let header = take(&mut decoder, 13, "esds decoder config")?;
+    if !matches!(header[0], 0x40 | 0x66..=0x68) {
+        return Ok(None);
+    }
+    Ok(Some(descriptor(decoder, 5)?)) // DecoderSpecificInfo
+}
+
+struct AudioConfigBits<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl AudioConfigBits<'_> {
+    fn read(&mut self, count: u8) -> Result<u32, Mp4Error> {
+        let mut value = 0;
+        for _ in 0..count {
+            let byte = self.bytes.get(self.pos / 8).ok_or(Mp4Error::Malformed("AudioSpecificConfig"))?;
+            value = (value << 1) | u32::from((byte >> (7 - self.pos % 8)) & 1);
+            self.pos += 1;
+        }
+        Ok(value)
+    }
+
+    fn object_type(&mut self) -> Result<u8, Mp4Error> {
+        match self.read(5)? {
+            31 => Ok(32 + self.read(6)? as u8),
+            n => Ok(n as u8),
+        }
+    }
+
+    fn frequency(&mut self) -> Result<u32, Mp4Error> {
+        const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+        match self.read(4)? {
+            15 => self.read(24),
+            i => RATES.get(i as usize).copied().ok_or(Mp4Error::Malformed("AAC frequency index")),
+        }
+    }
+}
+
+/// AAC from the first `soun` track only. An unsupported first audio track
+/// gives `None` even if a later track contains AAC.
+pub fn aac_track(moov: &[u8]) -> Result<Option<AacTrack>, Mp4Error> {
+    let Some(track) = tracks(moov)?.into_iter().find(|t| &t.handler == b"soun") else { return Ok(None) };
+    let Some(mut aac) = aac_setup(&track.stsd, track.timescale)? else { return Ok(None) };
+    aac.samples = track.samples;
+    Ok(Some(aac))
+}
+
+fn aac_setup(stsd: &[u8], timescale: u32) -> Result<Option<AacTrack>, Mp4Error> {
+    // Both indexes wrap the stsd payload in a new eight-byte box header.
+    let (kind, entry) = first_sample_entry(stsd.get(8..).ok_or(Mp4Error::Malformed("stsd"))?)?;
+    if &kind != b"mp4a" {
+        return Ok(None);
+    }
+    need(entry, 0, 28, "mp4a")?;
+    // QuickTime versions 1 and 2 extend the fixed audio sample entry.
+    let (fixed, entry_channels) = match be_u16(entry, 8) {
+        0 => (28, u32::from(be_u16(entry, 16))),
+        1 => (44, u32::from(be_u16(entry, 16))),
+        2 => {
+            need(entry, 0, 64, "mp4a v2")?;
+            (64, be_u32(entry, 40))
+        }
+        _ => return Ok(None),
+    };
+    let ext = children(entry.get(fixed..).ok_or(Mp4Error::Malformed("mp4a"))?)?;
+    let Some(esds) = child(&ext, b"esds") else { return Ok(None) };
+    let Some(config) = aac_config(esds)? else { return Ok(None) };
+    let mut bits = AudioConfigBits { bytes: config, pos: 0 };
+    let object_type = bits.object_type()?;
+    let mut sample_rate = bits.frequency()?;
+    // The declared layout: 1 to 6 as written, 7 and 12 and 14 are eight channels, 11 is seven.
+    // Configuration 0 (a PCE) and the values this index cannot read take the sample entry's
+    // count; the decoder's output format settles the real one.
+    let channels = match bits.read(4)? {
+        n @ 1..=6 => n as u8,
+        7 | 12 | 14 => 8,
+        11 => 7,
+        _ => u8::try_from(entry_channels).map_err(|_| Mp4Error::Malformed("mp4a channel count"))?,
+    };
+    if matches!(object_type, 5 | 29) {
+        sample_rate = bits.frequency()?;
+        let core_type = bits.object_type()?;
+        if core_type == 22 {
+            bits.read(4)?; // extensionChannelConfiguration
+        }
+    }
+    Ok(Some(AacTrack {
+        config: config.to_vec(), object_type, sample_rate, channels,
+        timescale, samples: Vec::new(),
+    }))
+}
+
 // ------------------------------------------------------------ audio edit
 
 /// What the container says about where its sound starts and how long it
@@ -713,7 +944,8 @@ pub struct AudioEdit {
 impl AudioEdit {
     /// The edit in sample frames at `sample_rate`: (frames to skip at the
     /// front, frames the presentation holds). Each converts with its own
-    /// timescale.
+    /// timescale. A zero segment duration runs to the end of the media,
+    /// represented by `u64::MAX`.
     pub fn in_samples(&self, sample_rate: u32) -> (u64, u64) {
         let scale = |value: i64, timescale: u32| -> u64 {
             if value <= 0 || timescale == 0 {
@@ -723,7 +955,7 @@ impl AudioEdit {
         };
         (
             scale(self.media_time, self.media_timescale),
-            scale(self.segment_duration, self.movie_timescale),
+            if self.segment_duration == 0 { u64::MAX } else { scale(self.segment_duration, self.movie_timescale) },
         )
     }
 }
@@ -822,7 +1054,8 @@ pub fn locate_moov(
 ) -> Result<BoxHeader, Mp4Error> {
     let mut pos: u64 = 0;
     let mut hops = 0;
-    while pos + 8 <= file_size {
+    // `pos` is the file's own sum of box sizes: compare what is left, never `pos + 8`.
+    while file_size.checked_sub(pos).is_some_and(|left| left >= 8) {
         let head = read(pos, 16).map_err(|_| Mp4Error::Malformed("read box header"))?;
         let header = parse_box_header(&head, pos)?;
         if &header.kind == b"moof" {
@@ -844,20 +1077,62 @@ pub fn locate_moov(
     Err(Mp4Error::Missing("moov"))
 }
 
+fn file_moov(bytes: &[u8]) -> Result<(&[u8], u64), Mp4Error> {
+    let header = locate_moov(bytes.len() as u64, &mut |offset, len| {
+        let start = offset.min(bytes.len() as u64) as usize;
+        let rest = &bytes[start..];
+        Ok(rest[..len.min(rest.len())].to_vec())
+    })?;
+    let range = header.payload_range(bytes.len()).ok_or(Mp4Error::Malformed("moov extent"))?;
+    let first = range.end as u64;
+    Ok((&bytes[range], first))
+}
+
+fn fragment_index(bytes: &[u8], moov: &[u8], first: u64) -> Result<Mp4Index, Mp4Error> {
+    let mut fragments = Fragments::new(moov, first)?;
+    fragments.extend(bytes.len() as u64, &mut |pos, len| {
+        bytes.get(pos as usize..).and_then(|tail| tail.get(..len))
+            .map(<[u8]>::to_vec).ok_or_else(|| "fragment read outside file".into())
+    })?;
+    fragments.video_index()
+}
+
 /// Parse a whole in-memory mp4 (tests, small files): find `moov`, index it.
 pub fn parse_file(bytes: &[u8]) -> Result<Mp4Index, Mp4Error> {
-    let header = locate_moov(bytes.len() as u64, &mut |offset, len| {
-        let start = (offset as usize).min(bytes.len());
-        let end = start.saturating_add(len).min(bytes.len());
-        Ok(bytes[start..end].to_vec())
-    })?;
-    let size = header.size.unwrap_or(bytes.len() as u64 - header.offset) as usize;
-    let start = header.offset as usize + header.header_len as usize;
-    let end = header.offset as usize + size;
-    if end > bytes.len() || start > end {
-        return Err(Mp4Error::Malformed("moov extent"));
+    let (moov, first) = file_moov(bytes)?;
+    match parse_moov(moov) {
+        Err(Mp4Error::Fragmented) => fragment_index(bytes, moov, first),
+        result => result,
     }
-    parse_moov(&bytes[start..end])
+}
+
+/// The video duration `parse_file` reports, in 100 ns units. For unfragmented files,
+/// this can be read without the codec configuration, including when that configuration
+/// is damaged. It is the duration of the track `parse_file` indexes (the first
+/// video track that parses whole) and, when no track does, of the first video track whose
+/// timing parses. A lone timed track's codec is never read.
+pub fn duration_100ns(bytes: &[u8]) -> Result<i64, Mp4Error> {
+    let (moov, first) = file_moov(bytes)?;
+    let tracks = match video_tracks(moov) {
+        Err(Mp4Error::Fragmented) => return Ok(fragment_index(bytes, moov, first)?.duration_100ns),
+        result => result?,
+    };
+    let mut timed = tracks.map(|track| {
+        let track = track?;
+        let boxes = track.sample_boxes()?;
+        let table = sample_table(&boxes)?;
+        let (_, duration) = table.presentation_timing(track.timescale, track.duration);
+        let stsd = child(&boxes, b"stsd");
+        let can_index = move || track_dimensions(track.tkhd).and_then(|dims| video_codec(stsd, dims)).is_ok();
+        Ok((duration, can_index))
+    });
+
+    let (first, first_can_index) = first_valid(&mut timed)?;
+    let mut rest = timed.filter_map(Result::ok).peekable();
+    if rest.peek().is_none() || first_can_index() {
+        return Ok(first);
+    }
+    Ok(rest.find_map(|(duration, can_index)| can_index().then_some(duration)).unwrap_or(first))
 }
 
 #[cfg(test)]
@@ -865,27 +1140,27 @@ mod tests {
     use super::*;
 
     // ---- a tiny box builder for synthetic files
-    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    pub(super) fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
         out.extend_from_slice(kind);
         out.extend_from_slice(payload);
         out
     }
-    fn full(kind: &[u8; 4], version: u8, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn full(kind: &[u8; 4], version: u8, payload: &[u8]) -> Vec<u8> {
         let mut p = vec![version, 0, 0, 0];
         p.extend_from_slice(payload);
         bx(kind, &p)
     }
-    fn u32s(v: &[u32]) -> Vec<u8> {
+    pub(super) fn u32s(v: &[u32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_be_bytes()).collect()
     }
 
     /// Two chunks: chunk 1 holds samples 0,1 at 1000; chunk 2 holds sample
     /// 2 at 5000. 30 fps at timescale 90000; sample 1 is a B-frame shown
     /// after sample 2 (ctts).
-    fn synthetic(codec_box: Vec<u8>) -> Vec<u8> {
-        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"vide", &[0u8; 12], b"\0"].concat());
+    fn indexed_trak(handler: &[u8; 4], codec_box: Vec<u8>) -> Vec<u8> {
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], handler, &[0u8; 12], b"\0"].concat());
         let mut mdhd = u32s(&[0, 0, 90000, 9000]); // creation, modification, timescale, duration
         mdhd.extend_from_slice(&[0, 0, 0, 0]);
         let mdhd = full(b"mdhd", 0, &mdhd);
@@ -903,7 +1178,11 @@ mod tests {
         let stbl = bx(b"stbl", &[stsd, stts, ctts, stss, stsc, stsz, stco].concat());
         let minf = bx(b"minf", &stbl);
         let mdia = bx(b"mdia", &[mdhd, hdlr, minf].concat());
-        let trak = bx(b"trak", &[tkhd, mdia].concat());
+        bx(b"trak", &[tkhd, mdia].concat())
+    }
+
+    fn synthetic(codec_box: Vec<u8>) -> Vec<u8> {
+        let trak = indexed_trak(b"vide", codec_box);
         let audio_trak = {
             let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"soun", &[0u8; 12], b"\0"].concat());
             bx(b"trak", &bx(b"mdia", &hdlr))
@@ -961,6 +1240,8 @@ mod tests {
         assert_eq!(edit.movie_timescale, 1000);
         assert_eq!(edit.in_samples(44_100), (2112, d as u64), "each converts with its own");
         assert_eq!(edit.in_samples(48_000), (2298, 48_000 * 3));
+        let open = moov_with(1000, &[sound_trak(44_100, Some(&[(0, 2112)]), 0)]);
+        assert_eq!(audio_edit(&open).unwrap().unwrap().in_samples(44_100), (2112, u64::MAX));
     }
 
     #[test]
@@ -1006,7 +1287,7 @@ mod tests {
         assert_eq!(audio_edit(&no_mvhd), Err(Mp4Error::Missing("mvhd")));
     }
 
-    fn avc1() -> Vec<u8> {
+    pub(super) fn avc1() -> Vec<u8> {
         let mut entry = vec![0u8; 78];
         entry[24..26].copy_from_slice(&640u16.to_be_bytes());
         entry[26..28].copy_from_slice(&360u16.to_be_bytes());
@@ -1087,6 +1368,155 @@ mod tests {
     }
 
     #[test]
+    fn aac_config_is_read_from_esds() {
+        fn esds(oti: u8, config: &[u8]) -> Vec<u8> {
+            let mut decoder = vec![0; 13];
+            decoder[0] = oti;
+            decoder[1] = 0x15; // AudioStream
+            decoder.extend_from_slice(&[5, config.len() as u8]);
+            decoder.extend_from_slice(config);
+            // All three optional ES fields, then DecoderConfig and SLConfig.
+            let mut es = vec![0, 1, 0xe0, 0, 2, 1, b'x', 0, 3, 4, decoder.len() as u8];
+            es.extend(decoder);
+            es.extend_from_slice(&[6, 1, 2]);
+            let mut encoded = vec![3, 0x80, 0x80, 0x80, es.len() as u8];
+            encoded.extend(es);
+            encoded
+        }
+        let track = |kind, descriptors: &[u8]| {
+            let mut entry = vec![0; 28];
+            entry[16..18].copy_from_slice(&6u16.to_be_bytes());
+            entry[24..28].copy_from_slice(&(22_050u32 << 16).to_be_bytes());
+            entry.extend(full(b"esds", 0, descriptors));
+            indexed_trak(b"soun", bx(kind, &entry))
+        };
+        let parse = |descriptors: &[u8]| aac_track(&moov_with(1000, &[track(b"mp4a", descriptors)]));
+        for (oti, config, object_type, rate, channels) in [
+            (0x40, &[0x11, 0x90][..], 2, 48_000, 2),              // LC
+            (0x66, &[0x2b, 0x11, 0x88], 5, 48_000, 2),            // explicit SBR, core 24 kHz
+            (0x40, &[0xeb, 0x09, 0x88], 29, 48_000, 1),           // explicit PS
+            (0x67, &[0x11, 0x80], 2, 48_000, 6),                  // PCE uses entry channels
+            (0x68, &[0x17, 0x80, 0xbb, 0x80, 0x38], 2, 96_000, 8), // explicit rate, channel config 7
+            (0x40, &[0xf9, 0x48, 0x40], 42, 44_100, 2),           // escaped object type
+            (0x40, &[0x11, 0xd8], 2, 48_000, 7),                  // channel config 11: 6.1
+            (0x40, &[0x11, 0xe0], 2, 48_000, 8),                  // channel config 12: 7.1
+            (0x40, &[0x11, 0xf0], 2, 48_000, 8),                  // channel config 14: 7.1
+        ] {
+            let aac = parse(&esds(oti, config)).unwrap().unwrap();
+            assert_eq!(aac.config, config, "the decoder receives the original config");
+            assert_eq!((aac.object_type, aac.sample_rate, aac.channels), (object_type, rate, channels));
+            assert_eq!(aac.timescale, 90_000, "sample times stay in media ticks");
+            assert_eq!(aac.samples.len(), 3);
+            assert_eq!((aac.samples[1].offset, aac.samples[1].size, aac.samples[1].duration), (1100, 50, 3000));
+        }
+        for unread in [8u8, 9, 10, 13, 15] {
+            let aac = parse(&esds(0x40, &[0x11, 0x80 | unread << 3])).unwrap().unwrap();
+            assert_eq!(aac.channels, 6, "channel config {unread} takes the entry's count");
+        }
+        let lc = esds(0x40, &[0x11, 0x90]);
+        let padded = parse(&[&lc[..], &[0]].concat()).unwrap().map(|aac| aac.sample_rate);
+        assert_eq!(padded, Some(48_000), "bytes after the wanted descriptor are not read");
+        let mixed = moov_with(1000, &[track(b"Opus", &[]), track(b"mp4a", &lc)]);
+        assert_eq!(aac_track(&mixed), Ok(None), "only the first sound track counts");
+        for mp3 in [0x69, 0x6b] {
+            assert_eq!(parse(&esds(mp3, &[])), Ok(None), "MP3 in mp4a is not AAC");
+        }
+        assert_eq!(parse(&esds(0x40, &[0x16, 0x90])), Err(Mp4Error::Malformed("AAC frequency index")));
+        assert!(matches!(parse(&lc[..lc.len() - 1]), Err(Mp4Error::Malformed(_))), "truncated ES descriptor");
+        assert!(matches!(parse(&[3, 0x80, 0x80, 0x80, 0x80, 0]), Err(Mp4Error::Malformed(_))), "overlong size");
+    }
+
+    #[test]
+    fn an_hevc_movie_indexes_like_an_h264_one() {
+        let avc = parse_file(&synthetic(avc1())).unwrap();
+        let movie = |kind, config: &[u8]| {
+            let entry = [vec![0; 78], bx(b"hvcC", config), bx(b"free", &[0; 8])].concat();
+            parse_file(&synthetic(bx(kind, &entry)))
+        };
+        let mut config = vec![0; 23];
+        config[21] = 1; // two-byte sample NAL lengths
+        let empty = movie(b"hev1", &config).unwrap();
+        assert_eq!(empty.codec, VideoCodec::Hevc {
+            vps: vec![], sps: vec![], pps: vec![], sei: vec![], nal_length_size: 2,
+        }, "hev1 may carry all parameter sets in its samples");
+        config[22] = 6;
+        for kind in [39, 34, 32, 35, 33, 40] {
+            config.extend_from_slice(&[0x80 | kind, 0, 1, 0, 2, kind << 1, 1]);
+        }
+        for kind in [b"hvc1", b"hev1"] {
+            let index = movie(kind, &config).unwrap();
+            assert_eq!(index.codec, VideoCodec::Hevc {
+                vps: vec![vec![64, 1]], sps: vec![vec![66, 1]], pps: vec![vec![68, 1]],
+                sei: vec![vec![78, 1], vec![80, 1]], nal_length_size: 2,
+            });
+            let mut expected = Vec::new();
+            for byte in [64, 66, 68, 78, 80] {
+                expected.extend_from_slice(&[0, 0, 0, 1, byte, 1]);
+            }
+            assert_eq!(parameter_sets_annex_b(&index.codec), expected, "VPS, SPS, PPS, then both SEIs");
+            assert_eq!(index.samples, avc.samples, "codec choice preserves the full sample table");
+            assert_eq!(index.sync_sample_before(900_000), 0);
+        }
+        config.pop();
+        assert!(matches!(movie(b"hvc1", &config), Err(Mp4Error::Malformed(_))),
+            "a NAL cannot extend into the next box");
+        assert_eq!(parse_file(&synthetic(bx(b"hvc1", &[0; 78]))), Err(Mp4Error::Missing("hvcC")));
+    }
+
+    #[test]
+    fn a_duration_does_not_need_the_codec() {
+        let entry = |kind, config_kind, config: &[u8]| {
+            bx(kind, &[vec![0; 78], bx(config_kind, config)].concat())
+        };
+        let mut hvcc = vec![0; 22];
+        hvcc.extend_from_slice(&[1, 32, 0, 1, 0, 2, 64, 1]); // one VPS
+        for valid in [
+            avc1(), entry(b"hvc1", b"hvcC", &hvcc),
+            entry(b"hev1", b"hvcC", &[0; 23]), bx(b"mp4v", &[0; 78]),
+        ] {
+            let file = synthetic(valid); // includes a sound track, no mvhd
+            assert_eq!(duration_100ns(&file), Ok(parse_file(&file).unwrap().duration_100ns));
+        }
+        for (broken, expected) in [
+            (bx(b"hvc1", &[0; 78]), Mp4Error::Missing("hvcC")),
+            (entry(b"hvc1", b"hvcC", &[1]), Mp4Error::Malformed("hvcC")),
+            (bx(b"hvc1", &[0; 77]), Mp4Error::Malformed("visual sample entry")),
+            (entry(b"avc1", b"avcC", &[1]), Mp4Error::Malformed("avcC")),
+        ] {
+            let file = synthetic(broken);
+            assert_eq!(parse_file(&file).unwrap_err(), expected);
+            assert_eq!(duration_100ns(&file), Ok(1_000_000), "mdhd still supplies the duration");
+        }
+
+        let mut first = indexed_trak(b"vide", entry(b"hvc1", b"hvcC", &hvcc));
+        let mdhd = first.windows(4).position(|w| w == b"mdhd").unwrap();
+        first[mdhd + 20..mdhd + 24].fill(0); // mdhd duration zero: use the last sample's normalized PTS
+        let second = indexed_trak(b"vide", avc1());
+        let healthy = bx(b"moov", &[first.as_slice(), &second].concat());
+        assert_eq!(parse_file(&healthy).unwrap().duration_100ns, 666_666);
+        assert_eq!(duration_100ns(&healthy), Ok(666_666), "prefer the first indexable track");
+        let config = first.windows(4).position(|w| w == b"hvcC").unwrap();
+        first[config..config + 4].copy_from_slice(b"free");
+        let both = bx(b"moov", &[first.as_slice(), &second].concat());
+        assert_eq!(parse_file(&both).unwrap().duration_100ns, 1_000_000);
+        assert_eq!(duration_100ns(&both), Ok(1_000_000), "prefer the second, indexable track");
+        let broken_second = indexed_trak(b"vide", bx(b"avc1", &[0; 78]));
+        let neither = bx(b"moov", &[first.as_slice(), &broken_second].concat());
+        assert!(parse_file(&neither).is_err(), "no track indexes");
+        assert_eq!(duration_100ns(&neither), Ok(666_666), "fall back to the first timed track");
+
+        for missing in ["mdhd", "stts"] {
+            let mut trak = second.clone();
+            let at = trak.windows(4).position(|w| w == missing.as_bytes()).unwrap();
+            trak[at..at + 4].copy_from_slice(b"free");
+            let file = bx(b"moov", &trak);
+            let error = Mp4Error::Missing(missing);
+            assert_eq!(parse_file(&file).unwrap_err(), error);
+            assert_eq!(duration_100ns(&file).unwrap_err(), error, "timing needs both mdhd and the sample table");
+        }
+    }
+
+    #[test]
     fn other_codecs_are_named_not_decoded() {
         let mut entry = vec![0u8; 78];
         entry[24..26].copy_from_slice(&320u16.to_be_bytes());
@@ -1120,8 +1550,40 @@ mod tests {
         let cut = file.len() - 8100;
         file.truncate(cut);
         assert!(parse_file(&file).is_err());
-        let frag = [bx(b"ftyp", b"iso5"), bx(b"moof", b""), bx(b"mdat", b"")].concat();
-        assert_eq!(parse_file(&frag).unwrap_err(), Mp4Error::Fragmented);
+        let (frag, _) = fragment::tests::movie(1);
+        assert_eq!(parse_file(&frag).unwrap().samples.len(), 4);
+        assert_eq!(parse_moov(&bx(b"mvex", &[])).unwrap_err(), Mp4Error::Fragmented);
+
+        // An extended-size box whose last byte is missing.
+        let mut short = bx(b"moov", &17u64.to_be_bytes());
+        short[..4].copy_from_slice(&1u32.to_be_bytes());
+        let child_size = Mp4Error::Malformed("child box size");
+        assert_eq!(parse_moov(&short).unwrap_err(), child_size, "video index bounds each child");
+        assert_eq!(tracks(&short).unwrap_err(), child_size, "track listing bounds each child");
+        assert_eq!(audio_edit(&short).unwrap_err(), child_size, "audio edit bounds each child");
+        assert_eq!(parse_file(&short).unwrap_err(), Mp4Error::Malformed("moov extent"), "moov must fit the file");
+
+        let mut header = BoxHeader { kind: *b"free", offset: 8, header_len: 16, size: Some(32) };
+        assert_eq!(header.payload_range(40), Some(24..40), "a box can end exactly at its container boundary");
+        header.size = Some(u64::MAX);
+        assert_eq!(header.payload_range(40), None, "a box end cannot wrap back into its container");
+        header.size = Some((1u64 << 32) + 20);
+        assert_eq!(header.payload_range(40), None, "a 64-bit size must fit before conversion to a slice index");
+
+        // A child whose 64-bit size wraps `pos + size` back inside the container (an 8-byte box,
+        // then 2^64 - 4): the old bounds check passed and the slice panicked.
+        let wrap = [&8u32.to_be_bytes()[..], b"free", &1u32.to_be_bytes(), b"free", &(u64::MAX - 3).to_be_bytes()].concat();
+        assert_eq!(parse_moov(&wrap).unwrap_err(), child_size, "a wrapping child size is refused by the video index");
+        assert_eq!(tracks(&wrap).unwrap_err(), child_size, "a wrapping child size is refused by the track listing");
+        assert_eq!(audio_edit(&wrap).unwrap_err(), child_size, "a wrapping child size is refused by the audio edit");
+        // A top-level box sized to just below 2^64: the walk must not overflow `pos + 8`.
+        let far = [&1u32.to_be_bytes()[..], b"free", &(u64::MAX - 3).to_be_bytes(), &[0u8; 8]].concat();
+        assert!(parse_file(&far).is_err(), "a top-level size near 2^64 ends the walk with an error");
+
+        let mut out = Vec::new();
+        assert_eq!(sample_to_annex_b(&2u32.to_be_bytes(), 4, &mut out), Err(Mp4Error::Malformed("nal length")),
+            "the declared NAL must fit after the length prefix");
+        assert!(out.is_empty(), "an incomplete first NAL emits no start code");
     }
 
     #[test]

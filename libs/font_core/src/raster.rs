@@ -110,7 +110,6 @@ pub struct MsdfComplexitySettings {
 #[derive(Clone, Copy, Debug)]
 pub struct RasterizedGlyph {
     pub atlas_kind: AtlasKind,
-    pub atlas_size: Size<usize>,
     pub atlas_image_bounds: Rect<usize>,
     pub atlas_image_padding: usize,
     pub atlas_plane: u8,
@@ -133,6 +132,17 @@ pub struct GlyphSource {
     pub kind: u32,
     /// the requested pixels per em, as bits
     pub dpxs_bits: u32,
+}
+
+/// What a look-up of an outline glyph's SDF found. Until it's `Ready`, the text draws the glyph's
+/// slug curves in its place (`GlyphRendering::Hybrid`).
+#[derive(Clone, Copy, Debug)]
+pub enum OutlineSdf {
+    Ready(RasterizedGlyph),
+    /// asked for: the text draws again once it's here
+    Pending,
+    /// none is coming (no outline, no image, or no room for it)
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,6 +172,18 @@ pub fn glyph_outline_image_size(size_in_ems: Size<f32>, dpxs_per_em: f32) -> Siz
     )
 }
 
+/// The largest raster size (device pixels per em) at which an outline glyph `size_in_ems` big, with
+/// `padding` all around, fits within half the atlas's side in each dimension. A larger image could
+/// never sit in the atlas beside the frame's other glyphs, so a bigger glyph is rasterized at this
+/// size and drawn scaled (a glyph draws at its font size over its own `dpxs_per_em`): text that
+/// big is soft, never a giant allocation. Infinite for an empty outline.
+pub fn max_outline_dpxs_per_em(size_in_ems: Size<f32>, padding: usize, atlas_size: Size<usize>) -> f32 {
+    // One pixel under the room, so the ceiling of the image size never passes it.
+    let room = |side: usize| ((side / 2).saturating_sub(2 * padding) as f32 - 1.0).max(1.0);
+    let fit = |room: f32, ems: f32| if ems > 0.0 { room / ems } else { f32::INFINITY };
+    fit(room(atlas_size.width), size_in_ems.width).min(fit(room(atlas_size.height), size_in_ems.height))
+}
+
 pub fn is_msdf_complexity_acceptable(
     settings: MsdfComplexitySettings,
     complexity: OutlineComplexity,
@@ -176,8 +198,6 @@ pub fn is_msdf_complexity_acceptable(
 /// outline to render it from.
 pub struct SdfPlan {
     pub key: GlyphImageKey,
-    /// the coverage image (without padding)
-    pub image_size: Size<usize>,
     pub padding: usize,
     pub origin_in_dpxs: Point<f32>,
     pub dpxs_per_em: f32,
@@ -187,17 +207,26 @@ pub struct SdfPlan {
 impl SdfPlan {
     /// The distance field, `key.size` pixels (the coverage plus the padding all around).
     pub fn render(&self, sdfer: &mut Sdfer) -> Image<R> {
-        let mut coverage = Image::new(self.image_size);
-        self.outline
-            .rasterize(self.dpxs_per_em, &mut coverage.subimage_mut(self.image_size.into()));
-        let size = self.image_size + Size::from(self.padding) * 2;
-        let mut sdf = Image::<R>::new(size);
-        sdfer.coverage_to_sdf(
-            &coverage.subimage(self.image_size.into()),
-            &mut sdf.subimage_mut(Rect::from(size)),
-        );
-        sdf
+        render_sdf(sdfer, &self.outline, self.dpxs_per_em, self.key.size)
     }
+
+    /// A copy of the outline for a thread that renders it.
+    pub fn outline(&self) -> GlyphOutline {
+        (*self.outline).clone()
+    }
+}
+
+/// Renders the distance field of `outline`, `size` pixels (the coverage plus the padding all around).
+pub fn render_sdf(sdfer: &mut Sdfer, outline: &GlyphOutline, dpxs_per_em: f32, size: Size<usize>) -> Image<R> {
+    let image_size = size - Size::from(sdfer.settings().padding) * 2;
+    let mut coverage = Image::new(image_size);
+    outline.rasterize(dpxs_per_em, &mut coverage.subimage_mut(image_size.into()));
+    let mut sdf = Image::<R>::new(size);
+    sdfer.coverage_to_sdf(
+        &coverage.subimage(image_size.into()),
+        &mut sdf.subimage_mut(Rect::from(size)),
+    );
+    sdf
 }
 
 pub fn plan_outline_sdf(
@@ -211,8 +240,9 @@ pub fn plan_outline_sdf(
     let mut outline = None;
     let bounds_in_ems = font.glyph_outline_bounds_in_ems(glyph_id, &mut outline)?;
     let outline = outline.unwrap_or_else(|| font.glyph_outline_rc(glyph_id).unwrap());
-    let image_size = glyph_outline_image_size(bounds_in_ems.size, dpxs_per_em);
     let padding = settings.sdfer.padding;
+    dpxs_per_em = dpxs_per_em.min(max_outline_dpxs_per_em(bounds_in_ems.size, padding, settings.atlas_size));
+    let image_size = glyph_outline_image_size(bounds_in_ems.size, dpxs_per_em);
     Some(SdfPlan {
         key: GlyphImageKey {
             font_id: font.id(),
@@ -220,7 +250,6 @@ pub fn plan_outline_sdf(
             size: image_size + Size::from(padding) * 2,
             kind: GlyphImageKind::OutlineSdf,
         },
-        image_size,
         padding,
         origin_in_dpxs: bounds_in_ems.origin * dpxs_per_em,
         dpxs_per_em,
@@ -261,9 +290,10 @@ pub fn plan_outline_msdf(
     if !is_msdf_complexity_acceptable(settings.msdf_complexity, outline.complexity()) {
         return None;
     }
-    let dpxs_per_em = dpxs_per_em.max(settings.msdf_resolution.min_dpxs_per_em);
-    let image_size = glyph_outline_image_size(bounds_in_ems.size, dpxs_per_em);
     let padding = settings.msdfer.padding;
+    let dpxs_per_em = dpxs_per_em.max(settings.msdf_resolution.min_dpxs_per_em)
+        .min(max_outline_dpxs_per_em(bounds_in_ems.size, padding, settings.atlas_size));
+    let image_size = glyph_outline_image_size(bounds_in_ems.size, dpxs_per_em);
     Some(MsdfPlan {
         key: GlyphImageKey {
             font_id: font.id(),
@@ -627,16 +657,21 @@ impl RectPacker {
         {
             return false;
         }
-        let mut next_free_rects = Vec::with_capacity(self.free_rects.len().saturating_mul(2));
+        // No free rect is inside another, so none of the ones `used` misses can be inside a piece
+        // cut from one it hits: only the pieces need pruning, which keeps a big atlas's rebuild fast.
+        let mut kept = Vec::with_capacity(self.free_rects.len().saturating_mul(2));
+        let mut pieces = Vec::new();
         for free in self.free_rects.drain(..) {
-            if !rects_intersect(free, used) {
-                next_free_rects.push(free);
-                continue;
+            if rects_intersect(free, used) {
+                split_free_rect(free, used, &mut pieces);
+            } else {
+                kept.push(free);
             }
-            split_free_rect(free, used, &mut next_free_rects);
         }
-        self.free_rects = next_free_rects;
-        prune_contained_rects(&mut self.free_rects);
+        prune_contained_rects(&mut pieces);
+        pieces.retain(|piece| !kept.iter().any(|free| free.contains_rect(*piece)));
+        kept.append(&mut pieces);
+        self.free_rects = kept;
         true
     }
 }
@@ -763,7 +798,35 @@ fn push_non_empty_rect(out: &mut Vec<Rect<usize>>, rect: Rect<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_text_atlas_size_value, Size};
+    use super::{parse_text_atlas_size_value, plan_outline_msdf, plan_outline_sdf, Settings, Size};
+
+    /// A glyph asked for at a huge size (a label zoomed far in, 3D text seen up close) plans and
+    /// renders at the size its atlas can hold, and draws scaled: the 16,000 px request that once
+    /// took a gigabyte per glyph now takes a bounded image. Ordinary sizes are untouched.
+    #[test]
+    fn a_huge_outline_glyph_rasterizes_at_the_atlas_bound() {
+        use crate::{font::{Font, FontId}, font_face::FontFace, sdfer::Sdfer, HostBuf};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets/resources/IBMPlexSans-Text.ttf");
+        let data = HostBuf::from_file_mmap_or_read(path).expect("the test font reads");
+        let font = Font::new(FontId::from(1), FontFace::from_data_and_index(data, 0).expect("the test font parses"), 0.0, 0.0);
+        let glyph = font.face().with_ttf_parser_face(|face| face.glyph_index('M')).expect("the font has M").0;
+        let settings = Settings { atlas_size: Size::new(2048, 2048), ..Settings::default() };
+        let room = 2048 / 2;
+        let huge = 16_000.0;
+
+        let sdf = plan_outline_sdf(&font, glyph, huge, &settings).expect("M has an outline");
+        assert!(sdf.key.size.width <= room && sdf.key.size.height <= room, "bounded plan: the padded SDF fits half the atlas side, {:?}", sdf.key.size);
+        assert!(sdf.dpxs_per_em < huge / 10.0, "capped size: the raster is far below the request, {}", sdf.dpxs_per_em);
+        let image = sdf.render(&mut Sdfer::new(settings.sdfer));
+        assert_eq!(image.size(), sdf.key.size, "bounded render: the image is the planned one, not the requested size");
+        assert!(image.size().width > room / 2, "still sharp: the capped glyph uses most of its room");
+
+        let msdf = plan_outline_msdf(&font, glyph, huge, &settings).expect("M takes a multi-channel field");
+        assert!(msdf.key.size.width <= room && msdf.key.size.height <= room, "bounded MSDF plan: {:?}", msdf.key.size);
+
+        let small = plan_outline_sdf(&font, glyph, 64.0, &settings).expect("M has an outline");
+        assert_eq!(small.dpxs_per_em, 64.0, "ordinary sizes rasterize as asked");
+    }
 
     #[test]
     fn parses_text_atlas_size_from_env_value() {

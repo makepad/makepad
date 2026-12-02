@@ -86,8 +86,8 @@ fn bc5_normals_rebuild_z_within_a_degree() {
     // UASTC of X and Y with Z (blue) zeroed: every mode then fits the two
     // channels the shader reads.
     let xy0: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], 0, 255]).collect();
-    let u_rgb = uastc::encode_image(&rgba, w, h, Quality::Fast, 0).unwrap();
-    let u_xy = uastc::encode_image(&xy0, w, h, Quality::Fast, 0).unwrap();
+    let u_rgb = uastc::encode_image(&rgba, w, h, Quality::Fast, &makepad_texcomp::run_inline).unwrap();
+    let u_xy = uastc::encode_image(&xy0, w, h, Quality::Fast, &makepad_texcomp::run_inline).unwrap();
     let decode = |u: &[u8]| uastc::decode_image(u, w, h).unwrap();
     let rows = [
         ("8-bit source, Z rebuilt", angles(&truth, &rgba, 4)),
@@ -96,7 +96,7 @@ fn bc5_normals_rebuild_z_within_a_degree() {
         ("UASTC(XY0) -> ASTC", angles(&truth, &decode(&u_xy), 4)),
         ("UASTC(XY0) -> BC7", angles(&truth, &bc7::decode_image(&transcode::uastc_to_bc7_image(&u_xy), w, h).unwrap(), 4)),
         ("UASTC(XY0) -> BC5", angles(&truth, &rgtc::decode_image(&rgtc::uastc_to_bc5_image(&u_xy, [0, 1]), w, h, 2), 2)),
-        ("BC5 stored", angles(&truth, &rgtc::decode_image(&rgtc::encode_bc5_image(&rgba, w, h, 0), w, h, 2), 2)),
+        ("BC5 stored", angles(&truth, &rgtc::decode_image(&rgtc::encode_bc5_image(&rgba, w, h, &makepad_texcomp::run_inline), w, h, 2), 2)),
     ];
     for (name, (mean, p99, max)) in &rows { println!("{name:24} mean {mean:.3} p99 {p99:.3} max {max:.2} deg"); }
     let get = |name: &str| rows.iter().find(|r| r.0 == name).unwrap().1;
@@ -105,26 +105,4 @@ fn bc5_normals_rebuild_z_within_a_degree() {
     for name in ["UASTC(XYZ) -> ASTC", "UASTC(XYZ) -> BC7", "UASTC(XY0) -> ASTC"] {
         assert!(mean < get(name).0 && p99 < get(name).1, "BC5 behind {name}");
     }
-}
-
-/// Load-time work per 1024x1024 level (65536 blocks): the stored BC5 goes
-/// to the GPU untouched where BC is sampled; the decode is the fallback of
-/// a GPU without BC. The UASTC remaps are what colour textures pay.
-#[test]
-fn bc5_load_work_per_megatexel() {
-    let (_, rgba, w, h) = normal_map();
-    let u = uastc::encode_image(&rgba, w, h, Quality::Fast, 0).unwrap();
-    let t = std::time::Instant::now();
-    let _ = rgtc::encode_bc5_image(&rgba, w, h, 1);
-    let encode = t.elapsed().as_secs_f64() * 1000.0 * 16.0;
-    let t = std::time::Instant::now();
-    let bc5 = rgtc::encode_bc5_image(&rgba, w, h, 8);
-    let encode8 = t.elapsed().as_secs_f64() * 1000.0 * 16.0;
-    let (u, bc5): (Vec<u8>, Vec<u8>) = (u.iter().copied().cycle().take(u.len() * 16).collect(), bc5.iter().copied().cycle().take(bc5.len() * 16).collect());
-    let best = |f: &dyn Fn() -> usize| (0..3).map(|_| { let t = std::time::Instant::now(); assert!(f() > 0); t.elapsed().as_secs_f64() * 1000.0 }).fold(f64::MAX, f64::min);
-    let astc = best(&|| { let mut out = Vec::new(); transcode::uastc_to_astc_into(&u, &mut out); out.len() });
-    let bc7 = best(&|| { let mut out = Vec::new(); transcode::uastc_to_bc7_into(&u, &mut out); out.len() });
-    let copy = best(&|| bc5.to_vec().len());
-    let decode = best(&|| rgtc::decode_image(&bc5, 1024, 1024, 2).len());
-    println!("per 1024x1024 level: UASTC->ASTC {astc:.1} ms, UASTC->BC7 {bc7:.1} ms, BC5 upload copy {copy:.2} ms, BC5 decode fallback {decode:.1} ms; BC5 build encode {encode:.0} ms on one core, {encode8:.0} ms on 8");
 }

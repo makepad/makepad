@@ -1,17 +1,29 @@
 workspace.members = [
     # === app ===
+    "libs/xkb_keymap",
+    "libs/a11y",
+    "libs/dbus_wire",
+    "libs/atspi",
     "tools/dbus_codegen",
+    "libs/xr_core",
+    "libs/civil_time",
     "libs/lz4",
     "libs/zstd_decode",
     # === Flow: the generation studio and graph workbench's libraries ===
+    "libs/gen/tools",
+    "libs/texcomp",
     # The AI stack: loader (disk), cuda/metal (kernel and residency stores),
     # job (the one cross-model contract), llm and models/* (per-family model
     # crates), the generate hub and the live pipe.
     # Long-running Splash compute programs (in-process and on hub nodes).
     # Constructive solid geometry.
+    "libs/web_manifest",
+    "libs/bounded_http",
     # zero-dependency shared primitives (SHA-256, reuse-address UDP bind)
+    "libs/core_util",
     # pictures decoded to RGBA with no platform (the app's and headless tools' one decoder)
     "libs/strict_json",
+    "libs/cell_width",
     # === remesh (FaithC port) / xatlas (jpcy port) ===
     "libs/xatlas",
     # Editable polygon topology and worker-owned model documents.
@@ -39,6 +51,7 @@ workspace.members = [
     # === mp4 sample index for range-streaming playback ===
     # === necessary tools ===
     # === OSM PBF -> tile archive + nav artifact bake passes (CLI + in-app) ===
+    "libs/stack",
     # === makepad run: the app-VM host (tools/run, package makepad-run, binary makepad)
     # and its host crates; Relax's Rust JIT library crates live in libs/relax ===
     # Relax run-time benchmark: real-world workloads (rustc --release vs makepad run)

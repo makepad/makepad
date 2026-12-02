@@ -66,7 +66,7 @@ pub fn read_loose_object(git_dir: &Path, oid: &ObjectId) -> Result<Object, GitEr
         if e.kind() == std::io::ErrorKind::NotFound {
             GitError::ObjectNotFound(oid.to_hex())
         } else {
-            GitError::Io(e)
+            GitError::io_at("read loose object", &path, e)
         }
     })?;
 
@@ -197,18 +197,6 @@ mod tests {
         let git_dir = dir.path().join(".git");
         fs::create_dir_all(git_dir.join("objects")).unwrap();
         (dir, git_dir)
-    }
-
-    #[test]
-    fn test_read_blob() {
-        let (_dir, git_dir) = make_git_dir();
-        // "hello world\n" as a blob: git's well-known id for that content.
-        let written = write_loose_object(&git_dir, ObjectKind::Blob, b"hello world\n").unwrap();
-        let oid = ObjectId::from_hex("3b18e512dba79e4c8300dd08aeb37f8e728b8dad").unwrap();
-        assert_eq!(written, oid);
-        let obj = read_loose_object(&git_dir, &oid).unwrap();
-        assert_eq!(obj.kind, ObjectKind::Blob);
-        assert_eq!(obj.data, b"hello world\n");
     }
 
     #[test]

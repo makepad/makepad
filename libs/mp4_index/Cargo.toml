@@ -9,4 +9,11 @@ edition = "2021"
 description = "MP4 sample table index for range-streaming playback"
 license = "MIT OR Apache-2.0"
 
+[package.metadata.makepad.fuzz]
+"test:fuzz" = { targets = ["mp4_index"], minutes = 30 }
+
 [dependencies]
+
+[dev-dependencies]
+# tests/fuzz.rs: the mp4 index fuzz target. Path only, so publishing drops it.
+makepad-fuzz = { path = "../fuzz" }

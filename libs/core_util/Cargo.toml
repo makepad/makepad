@@ -2,10 +2,15 @@
 name = "makepad-core-util"
 version = "0.1.0"
 edition = "2021"
-description = "Small std-only primitives shared across Makepad and the applications built on it: streaming SHA-256 and a reuse-address UDP bind"
+description = "Small std-only primitives shared across Makepad and the applications built on it: streaming SHA-256, a reuse-address UDP bind, how a process ends and a value computed once whose waiters hold no CPU"
 license = "MIT OR Apache-2.0"
 
 # Zero dependencies, on purpose. The AI hub, the model document, the asset
 # contract and the flow engine all need these few primitives; none of them
 # should link another of them, or a transport crate, to reach one.
 [dependencies]
+
+[lints.rust]
+# `cfg(relax)`: set when makepad run (Relax) compiles the crate; `cfg(makepad_profile_runtime)`: an
+# instrumented build (tools/run/host/build.sh gen) whose _exit writes the profile runtime's counts
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(makepad_profile_runtime)"] }
