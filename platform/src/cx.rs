@@ -468,6 +468,11 @@ pub struct WebParams {
     pub hostname: String,
     #[live]
     pub pathname: String,
+    /// The folder the page loaded from (`web_resource_base_path`), which its
+    /// resources load from: kept from startup, as `pathname` follows the
+    /// app's navigation.
+    #[rust]
+    pub resource_base: String,
     #[live]
     pub search: String,
     #[live]

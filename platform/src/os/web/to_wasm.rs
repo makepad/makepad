@@ -45,6 +45,7 @@ impl Into<OsType> for WBrowserInfo {
             protocol: self.protocol,
             hostname: self.hostname,
             host: self.host,
+            resource_base: crate::script::res::web_resource_base_path(&self.pathname),
             pathname: self.pathname,
             search: self.search,
             hash: self.hash,
