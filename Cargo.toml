@@ -18,7 +18,9 @@ workspace.members = [
     # crates), the generate hub and the live pipe.
     # Long-running Splash compute programs (in-process and on hub nodes).
     # Constructive solid geometry.
+    "libs/render_kernels/tools",
     "libs/web_manifest",
+    "libs/dynamics",
     "libs/bounded_http",
     # zero-dependency shared primitives (SHA-256, reuse-address UDP bind)
     "libs/core_util",

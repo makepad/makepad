@@ -336,6 +336,11 @@ pub struct SurfaceMaterial {
 
     /// Custom debug draw color. Ignored if 0.
     pub custom_color: u32,
+
+    /// The normal force in newtons at which the surface gives. A contact can push no
+    /// harder than the softer of its two sides allows (the minimum of the non-zero
+    /// values). The force must be finite and nonnegative. Zero means rigid.
+    pub yield_force: f32,
 }
 
 /// Use this to initialize your surface material.
@@ -360,10 +365,14 @@ pub enum ShapeType {
     Sphere = 5,
     /// A closed polyline swept by a sphere.
     Tube = 6,
+    /// A solid given by a distance query.
+    Field = 7,
+    /// An editable set of axis-aligned boxes in one local frame.
+    BoxSet = 8,
 }
 
 /// The number of shape types.
-pub const SHAPE_TYPE_COUNT: usize = 7;
+pub const SHAPE_TYPE_COUNT: usize = 9;
 
 /// Used to create a shape.
 #[derive(Clone, Debug)]
@@ -371,7 +380,8 @@ pub struct ShapeDef {
     /// Use this to store application specific shape data.
     pub user_data: u64,
 
-    /// Surface material used on mesh shapes per triangle. Ignored for convex/compound shapes.
+    /// Mesh triangles, height-field cells and box-set children select materials by index.
+    /// Convex shapes use slot zero. Compounds supply their own table.
     pub materials: Vec<SurfaceMaterial>,
 
     /// The base surface material. Ignored for compound shapes.
@@ -892,6 +902,10 @@ pub struct ContactHitEvent {
     pub shape_id_b: ShapeId,
     /// Id of the contact. May have been destroyed.
     pub contact_id: ContactId,
+    /// Child slot of the winning point on shape A, or NULL_INDEX for an ordinary shape.
+    pub child_index_a: i32,
+    /// Child slot of the winning point on shape B, or NULL_INDEX for an ordinary shape.
+    pub child_index_b: i32,
     /// Point where the shapes hit at the beginning of the time step.
     pub point: Pos,
     /// Normal vector pointing from shape A to shape B.

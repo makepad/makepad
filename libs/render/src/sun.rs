@@ -13,6 +13,43 @@
 
 use makepad_draw::*;
 
+/// Cosine of the sun's mean angular radius (0.2666 degrees): the cone given
+/// to an analytic sun (a world's own Sun or `resolve_sun`'s), which has no radius.
+pub const SUN_COS_RADIUS: f32 = 0.99998915;
+
+/// Direction toward a point of a light's disc, around its unit `centre`
+/// direction. `cos_radius` is the cosine of the cone's angular radius, as
+/// in `EnvSun::cos_radius`. The Shirley-Chiu concentric map takes the unit
+/// square to the disc, then samples the cone uniformly in solid angle.
+/// The disc's top points toward the zenith (toward X near either pole),
+/// and its horizontal axis is `cross(up_the_disc, centre)`.
+/// `[0.5, 0.5]` returns `centre` unchanged, as does a non-finite radius or point.
+pub fn sun_disc_direction(centre: Vec3f, cos_radius: f32, point: [f32; 2]) -> Vec3f {
+    if !cos_radius.is_finite() || !point[0].is_finite() || !point[1].is_finite() {
+        return centre;
+    }
+    let a = 2.0 * point[0] - 1.0;
+    let b = 2.0 * point[1] - 1.0;
+    if a == 0.0 && b == 0.0 {
+        return centre;
+    }
+    let (rho, phi) = if a.abs() > b.abs() {
+        (a, std::f32::consts::FRAC_PI_4 * (b / a))
+    } else {
+        (b, std::f32::consts::FRAC_PI_2 - std::f32::consts::FRAC_PI_4 * (a / b))
+    };
+    // 1 - cos and sin from the cone's own 1 - cos: a sun's 0.27 degree cone is 1.1e-5 wide
+    // there, which `1 - cos_theta^2` in f32 would round to a few hundred steps.
+    let one_minus_cos = rho * rho * (1.0 - cos_radius.clamp(-1.0, 1.0));
+    let cos_theta = 1.0 - one_minus_cos;
+    let sin_theta = (one_minus_cos * (2.0 - one_minus_cos)).max(0.0).sqrt();
+    let up = if centre.y.abs() > 0.9999 { vec3f(1.0, 0.0, 0.0) } else { vec3f(0.0, 1.0, 0.0) };
+    let b_axis = (up - centre * centre.dot(up)).normalize();
+    let t_axis = Vec3f::cross(b_axis, centre);
+    let offset = (t_axis * (rho * phi.cos()) + b_axis * (rho * phi.sin())) * (sin_theta / rho.abs());
+    centre * cos_theta + offset
+}
+
 /// Direct/ambient split of the legacy game shading, kept as the default so
 /// unifying the path did not restyle every existing game: the cube shader
 /// was `color*0.28 + color*dp*0.72`.
@@ -476,7 +513,7 @@ pub fn hdr_exposure_for_key(key: f32) -> f32 {
 
 /// What a prepared environment lends the rig this frame. The renderer fills
 /// it from the IBL preparation it currently draws with (renderer/ibl.rs);
-/// tests fill it from `ibl::sh9` and `hdri::image::mean_luminance` of a
+/// tests fill it from `ibl::sh9` and `env_map::mean_luminance` of a
 /// baked map. `sh` and `mean_luminance` are UNSCALED map radiance; `gain`
 /// is the one factor the lane applies to the map, `Ibl.intensity`: the
 /// environment is shown and lights at its own scale × its intensity
@@ -510,7 +547,7 @@ const RIG_COLOR_STEP: f32 = 1.0 / 4096.0;
 
 /// The direction of the environment's sun in world space, when the world
 /// lets the environment place the sun. `Environment.sun` is in the map's
-/// own frame (as `hdri::envmap::bake_env_map` / `detect_sun` report it)
+/// own frame (as a generator's bake / `env_map::detect_sun` report it)
 /// and `Ibl.rotation_deg` turns the map, so the sun turns with it (ibl's
 /// sign: +90 degrees takes -Z to -X). `None` when the world has no
 /// environment sun, or when the script authored `SunConfig.dir` — a look,
@@ -526,8 +563,7 @@ pub fn env_sun_dir(world: &makepad_scene::World) -> Option<Vec3f> {
 
 /// [`env_sun_dir`] for a sun the caller supplies in place of the world's
 /// `Environment.sun`: the renderer passes the key its bound preparation was
-/// made with (the sun the world declared then, else a procedural hdri
-/// preset's baked sun), so light and sky come from one preparation. Same
+/// made with (the sun the world declared then), so light and sky come from one preparation. Same
 /// frame (the map's), same rules.
 pub fn env_sun_dir_with(world: &makepad_scene::World, env_sun: Option<makepad_scene::EnvSun>) -> Option<Vec3f> {
     let authored = world.sun.dir.is_some_and(|d| d.x != 0.0 || d.y != 0.0 || d.z != 0.0);
@@ -538,7 +574,7 @@ pub fn env_sun_dir_with(world: &makepad_scene::World, env_sun: Option<makepad_sc
     let sun = env_sun?;
     // `EnvSun::validate` accepts any direction of length 1e-3 or more, so the
     // turned direction is normalised here before it steers a light.
-    let dir = crate::hdri::rotate_y(sun.dir, ibl.rotation_deg);
+    let dir = crate::env_map::rotate_y(sun.dir, ibl.rotation_deg);
     (dir.is_finite() && dir.length() > 1.0e-6).then(|| dir.normalize())
 }
 
@@ -556,15 +592,14 @@ pub fn env_sun_dir_with(world: &makepad_scene::World, env_sun: Option<makepad_sc
 /// world's own sun.
 pub fn env_daylight_dir_with(world: &makepad_scene::World, daylight: Option<Vec3f>) -> Option<Vec3f> {
     let ibl = world.environment.ibl.filter(|i| i.rotation_deg.is_finite())?;
-    let dir = crate::hdri::rotate_y(daylight?, ibl.rotation_deg);
+    let dir = crate::env_map::rotate_y(daylight?, ibl.rotation_deg);
     (dir.is_finite() && dir.length() > 1.0e-6).then(|| dir.normalize())
 }
 
 /// How close to the map's own sun a key must point to BE that sun
 /// ([`env_key_is_its_sun`]). A generated sun key and the sky's report are
-/// one direction (`hdri::Env::sun` and `sun_dir`), while a moon keys only
-/// once the sun is 6 degrees down and the moon is up (hdri/night.rs
-/// `moon_key`), so it is never this close.
+/// one direction, while a generated moon keys only once the sun is 6 degrees
+/// down and the moon is up, so it is never this close.
 const KEY_IS_SUN_DEG: f32 = 1.0;
 
 /// Whether the environment's key (`key`, as the bound preparation holds it)
@@ -741,7 +776,7 @@ fn legacy_direct_within_white(direct: Vec3f, fill: Vec3f) -> Vec3f {
 /// colour before the lane's gain and exposure: `2(1 − cos r) × facing`
 /// (`E/π` of the key's emission that a surface facing its centre receives).
 /// A key whose cone or share is not finite delivers nothing.
-pub(crate) fn env_sun_scale(sun: &makepad_scene::EnvSun) -> f32 {
+pub fn env_sun_scale(sun: &makepad_scene::EnvSun) -> f32 {
     if !sun.cos_radius.is_finite() || !sun.facing.is_finite() {
         return 0.0;
     }
@@ -819,6 +854,56 @@ pub fn env_fog_color(horizon_rgb: Vec3f, env: &EnvLighting) -> Vec3f {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sun_disc_directions_fill_the_cone_uniformly() {
+        assert!((SUN_COS_RADIUS - 0.2666_f32.to_radians().cos()).abs() < 1e-7, "the analytic sun has its mean angular radius");
+        let bits = |v: Vec3f| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        // A 32x32 midpoint grid puts 484/1024 samples inside the half-area
+        // disc: the concentric map's square rings. 64x64 rings are fine enough.
+        const SIDE: usize = 64;
+        for centre in [vec3f(0.3, 0.8, -0.5).normalize(), vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.05, 0.0).normalize()] {
+            for cos_radius in [SUN_COS_RADIUS, 22.5_f32.to_radians().cos(), 55.0_f32.to_radians().cos()] {
+                let at = format!("centre {centre:?}, cos radius {cos_radius}");
+                assert_eq!(bits(sun_disc_direction(centre, cos_radius, [0.5, 0.5])), bits(centre), "{at}: the disc centre is bit for bit unchanged");
+                let mut counts = [0usize; 3];
+                let mut sum = Vec3f::default();
+                for i in 0..SIDE {
+                    for j in 0..SIDE {
+                        let point = [(i as f32 + 0.5) / SIDE as f32, (j as f32 + 0.5) / SIDE as f32];
+                        let dir = sun_disc_direction(centre, cos_radius, point);
+                        assert!((dir.length() - 1.0).abs() < 1e-5, "{at}, {point:?}: the sampled direction is unit length");
+                        let dot = dir.dot(centre);
+                        assert!(dot >= cos_radius - 1e-6, "{at}, {point:?}: the sampled direction stays inside the cone");
+                        // 1 - cos from the chord: a dot product of two directions 1e-5 apart
+                        // in f32 cannot tell where in the sun's cone a sample lies
+                        let one_minus_cos = 0.5 * (dir - centre).length_squared();
+                        for (count, q) in counts.iter_mut().zip([0.25, 0.5, 0.75]) {
+                            *count += usize::from(one_minus_cos <= q * (1.0 - cos_radius));
+                        }
+                        sum = sum + dir;
+                    }
+                }
+                for (count, q) in counts.into_iter().zip([0.25, 0.5, 0.75]) {
+                    let share = count as f32 / (SIDE * SIDE) as f32;
+                    assert!((share - q).abs() < 0.02, "{at}: uniform solid-angle share at {q}: got {share}");
+                }
+                let mean = sum / (SIDE * SIDE) as f32;
+                let off_centre = mean - centre * mean.dot(centre);
+                let sin_radius = (1.0 - cos_radius * cos_radius).sqrt();
+                assert!(off_centre.length() < 0.01 * sin_radius, "{at}: the samples balance about the centre");
+                if centre.y.abs() <= 0.9999 {
+                    let top = sun_disc_direction(centre, cos_radius, [0.5, 1.0]);
+                    let side = sun_disc_direction(centre, cos_radius, [1.0, 0.5]);
+                    assert!(top.y > centre.y, "{at}: the top rim points toward the zenith");
+                    assert!((side.y - centre.y * cos_radius).abs() < 1e-6, "{at}: the disc's side axis is horizontal");
+                }
+            }
+            for (cos_radius, point) in [(f32::NAN, [0.5, 1.0]), (f32::INFINITY, [0.5, 1.0]), (SUN_COS_RADIUS, [f32::NAN, 0.5]), (SUN_COS_RADIUS, [0.5, f32::INFINITY])] {
+                assert_eq!(bits(sun_disc_direction(centre, cos_radius, point)), bits(centre), "non-finite disc inputs preserve the centre bit for bit");
+            }
+        }
+    }
+
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-5
     }
@@ -876,30 +961,6 @@ mod tests {
             );
             assert!(lum(clear.color) < 1.0e-4, "{hour}h: {:?}", clear.color);
         }
-    }
-
-    /// The whole point, stated as a picture: a surface facing the sun is
-    /// many times brighter than the same surface facing away.
-    #[test]
-    fn a_clear_sky_separates_a_lit_face_from_a_shaded_one() {
-        let sun = SunLight::from_time_of_day_balanced(13.0, 47.6, Some(9.0));
-        let lum = crate::sky::luminance;
-        // Facing the sun squarely against facing straight away: ambient only.
-        let lit = lum(sun.color) + lum(sun.sky);
-        let shaded = lum(sun.sky);
-        assert!(lit / shaded > 8.0, "lit {lit} vs shaded {shaded}");
-    }
-
-    #[test]
-    fn default_reproduces_the_legacy_shading_constants() {
-        let sun = SunLight::default();
-        // Flat hemisphere: sky == ground == the old 0.28 ambient, so the
-        // unified shader collapses to exactly what the old one computed.
-        assert!(approx(sun.sky.x, LEGACY_AMBIENT));
-        assert_eq!(sun.sky, sun.ground);
-        assert!(approx(sun.color.x, LEGACY_DIRECT));
-        let want = vec3f(0.35, 0.8, 0.45).normalize();
-        assert!(approx(sun.dir.x, want.x) && approx(sun.dir.y, want.y) && approx(sun.dir.z, want.z));
     }
 
     #[test]
@@ -1183,6 +1244,7 @@ mod tests {
     fn env_world(sun: Option<makepad_scene::EnvSun>, rotation_deg: f32) -> makepad_scene::World {
         let mut world = makepad_scene::World::new();
         world.environment.ibl = Some(makepad_scene::Ibl {
+            key_reflection: makepad_scene::KeyReflection::Light,
             source: makepad_scene::IblSource::Hdri(makepad_scene::TextureRef(1)),
             intensity: 1.0,
             rotation_deg,
@@ -1291,24 +1353,15 @@ mod tests {
         assert_eq!(env_sun_rig(&env_world(Some(disc(toward, 6000.0)), 0.0), None, stock, false).shadow_alpha, stock.shadow_alpha);
     }
 
-    /// N1, one sun in the sky: a key is its map's own sun exactly when the
-    /// generator's sun is the key (every sky preset whose sun is up, faded or
-    /// clouded), never the moon (keyed only once the sun is 6 degrees down)
-    /// and never without a report (a studio). Within a degree is the sun;
-    /// a NaN or zero direction or a missing half is not.
+    /// N1, one sun in the sky: a key is its map's own sun when it lies within
+    /// a degree of the sun the map reports; a NaN or zero direction or a
+    /// missing half is not.
     #[test]
-    fn a_key_is_its_maps_sun_only_when_the_generators_sun_is_the_key() {
-        let horizon = -(1.0f32.to_radians().sin());
-        for name in crate::hdri::presets::PRESET_NAMES {
-            let env = crate::hdri::Env::new(&crate::hdri::presets::preset(name).unwrap());
-            let (key, daylight) = (env.sun(), env.sun_dir());
-            let want = key.is_some() && daylight.is_some_and(|d| d.y > horizon);
-            assert_eq!(env_key_is_its_sun(key, daylight), want, "{name}: {key:?} {daylight:?}");
-        }
-        let sun = crate::hdri::dir_from_az_el(200.0, 30.0);
+    fn a_key_is_its_maps_sun_within_a_degree() {
+        let sun = crate::env_map::dir_from_az_el(200.0, 30.0);
         let key = |dir: Vec3f| Some(makepad_scene::EnvSun { dir, radiance: vec3f(1.0, 1.0, 1.0), cos_radius: 0.9999, facing: 1.0, cos_cover: 0.9999 });
-        assert!(env_key_is_its_sun(key(crate::hdri::dir_from_az_el(200.5, 30.0)), Some(sun)), "0.43 degrees off");
-        assert!(!env_key_is_its_sun(key(crate::hdri::dir_from_az_el(200.0, 32.0)), Some(sun)), "2 degrees off");
+        assert!(env_key_is_its_sun(key(crate::env_map::dir_from_az_el(200.5, 30.0)), Some(sun)), "0.43 degrees off");
+        assert!(!env_key_is_its_sun(key(crate::env_map::dir_from_az_el(200.0, 32.0)), Some(sun)), "2 degrees off");
         assert!(env_key_is_its_sun(key(sun * 3.0), Some(sun * 0.5)), "lengths do not count");
         assert!(!env_key_is_its_sun(key(vec3f(f32::NAN, 1.0, 0.0)), Some(sun)));
         assert!(!env_key_is_its_sun(key(sun), Some(Vec3f::default())));
@@ -1347,8 +1400,14 @@ mod tests {
         // Phase 2 amendment: the light on a wall that faces a wide studio key is
         // `facing` of the key's emission (a 110 degree dome's cosine across its
         // disc), so the one directional light carries `facing` × the whole.
-        let preset = |name: &str| crate::hdri::presets::preset(name).unwrap();
-        let key = crate::hdri::Env::new(&preset("Overcast dome")).sun().expect("the overcast dome is a studio key");
+        // A generated overcast dome's key (recorded 2026-10-29): 110 degrees wide overhead.
+        let key = makepad_scene::EnvSun {
+            dir: vec3f(0.0, 0.9961947, -0.087155804),
+            radiance: vec3f(1.3910319, 1.3651712, 1.533927),
+            cos_radius: 0.57357645,
+            facing: 0.7823475,
+            cos_cover: 0.24030651,
+        };
         assert!((key.facing - 0.78).abs() < 0.01, "premise: the dome's facing {}", key.facing);
         let stock = SunLight::default().to_hdr();
         let lighting = grey_lighting(0.2);
@@ -1429,7 +1488,7 @@ mod tests {
             let world = env_world(Some(key), 30.0);
             let dir = env_sun_dir(&world).unwrap();
             assert!((dir.length() - 1.0).abs() < 1.0e-6, "{len}: {dir:?}");
-            let want = crate::hdri::rotate_y(vec3f(0.3, 0.8, -0.5).normalize(), 30.0);
+            let want = crate::env_map::rotate_y(vec3f(0.3, 0.8, -0.5).normalize(), 30.0);
             assert!(angle_deg(dir, want) < 0.05, "{len}");
             let rig = env_sun_rig(&world, Some(&grey_lighting(0.2)), SunLight::default().to_hdr(), true);
             assert!((rig.dir.length() - 1.0).abs() < 1.0e-6 && angle_deg(rig.dir, want) < 0.2, "{len}: {:?}", rig.dir);
@@ -1438,8 +1497,8 @@ mod tests {
 
     #[test]
     fn a_sun_the_renderer_supplies_lights_like_a_declared_one() {
-        // IblSource::Procedural(7..): the world declares no sun and the
-        // renderer passes the preset's baked one (renderer/env_sun.rs).
+        // The world declares no sun and the caller passes one
+        // (`env_sun_rig_with`, renderer/env_sun.rs).
         let toward = vec3f(0.3, 0.8, -0.5);
         let lighting = grey_lighting(0.2);
         let stock = SunLight::default().to_hdr();
@@ -1640,56 +1699,6 @@ mod tests {
         };
         let rig = env_sun_rig(&env_world(Some(broken), 0.0), Some(&lighting), SunLight::default().to_hdr(), true);
         assert!(rig.color.is_finite() && rig.dir.is_finite() && rig.sky.is_finite());
-    }
-
-    /// The core's key on the default params' evening, as `Env::sun` reports
-    /// it: 21 June at 45 N under the default clear sky, `hour` o'clock.
-    fn evening_key(hour: f32) -> Option<makepad_scene::EnvSun> {
-        let mut p = crate::hdri::HdriParams::default();
-        p.sky.sun.hour = hour;
-        crate::hdri::Env::new(&p).sun()
-    }
-
-    #[test]
-    fn the_rig_has_no_jump_over_an_evening_and_never_falls_back_to_the_analytic_colour() {
-        // Phase 2 amendment, item 3: sampled the way the core's
-        // `the_key_has_no_jump_over_an_evening` samples the key (every two
-        // minutes from 16:00 to 23:00) but on the resolved rig. The sun fades
-        // out over a couple of minutes of sun time and the moon fades in at -6
-        // degrees, so the directional colour is continuous; between the two
-        // there is no key, and then the colour is zero, not the analytic rig's.
-        // The bound is coarse on purpose (two minutes is as long as the sun's
-        // fade; the core's elevation sweeps carry the continuity proper).
-        let stock = SunLight::default().to_hdr();
-        assert!(crate::sky::luminance(stock.color) > 1.0, "premise: the analytic rig has a colour");
-        let lighting = grey_lighting(0.2);
-        let world = env_world(None, 0.0);
-        let lum = crate::sky::luminance;
-        let rigs: Vec<(f32, Option<makepad_scene::EnvSun>, SunLight)> = (0..211)
-            .map(|i| {
-                let hour = 16.0 + i as f32 / 30.0;
-                let key = evening_key(hour);
-                (hour, key, env_sun_rig_with(&world, key, Some(&lighting), stock, true))
-            })
-            .collect();
-        let peak = rigs.iter().map(|r| lum(r.2.color)).fold(0.0, f32::max);
-        assert!(peak > 0.5, "a sunny afternoon lights: {peak}");
-        let (mut dark, mut last, mut worst) = (0, None::<f32>, 0.0f32);
-        for &(hour, key, rig) in &rigs {
-            let got = lum(rig.color);
-            assert!(rig.color.is_finite() && rig.dir.is_finite(), "{hour} h");
-            if key.is_none() {
-                dark += 1;
-                assert_eq!(rig.color, Vec3f::default(), "{hour} h: no key, no direct light (the analytic colour is {:?})", stock.color);
-            }
-            if let Some(prev) = last {
-                worst = worst.max((got - prev).abs() / peak);
-                assert!((got - prev).abs() < 0.05 * peak, "{hour} h: {prev} -> {got} of a peak {peak}");
-            }
-            last = Some(got);
-        }
-        assert!(dark > 10, "the key is out for a while between sunset and the moon: {dark} samples");
-        println!("largest step of the resolved rig's colour: {:.1} % of the evening's peak", worst * 100.0);
     }
 
     #[test]

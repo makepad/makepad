@@ -23,6 +23,7 @@ pub enum Operation {
         object: String,
         size: [f64; 2],
     },
+    Baked { object: String, mesh: std::sync::Arc<crate::BakedMesh> },
     ImportMesh {
         object: String,
         source: Vec<u8>,
@@ -177,6 +178,7 @@ impl Operation {
             Self::Surface(op) => op.object_name(),
             Self::Cube { object, .. }
             | Self::Plane { object, .. }
+            | Self::Baked { object, .. }
             | Self::ImportMesh { object, .. }
             | Self::DeleteObject { object }
             | Self::Transform { object, .. }
@@ -198,7 +200,16 @@ impl Operation {
             _ => None,
         }
     }
+    pub(crate) fn baked_bytes(&self) -> usize {
+        match self { Self::Baked { mesh, .. } => mesh.memory_bytes(), _ => 0 }
+    }
+    pub(crate) fn baked_source_bytes(&self) -> usize {
+        match self { Self::Baked { mesh, .. } => mesh.encoded_size(), _ => 0 }
+    }
     pub(crate) fn memory_bytes(&self) -> usize {
+        if let Self::Baked { object, mesh } = self {
+            return std::mem::size_of::<Self>() + object.capacity() + mesh.memory_bytes();
+        }
         let variable = match self {
             Self::SoftBody(op) => op.memory_bytes(),
             Self::Selection(op) => op.memory_bytes(),
@@ -252,9 +263,14 @@ impl Operation {
     /// against the document (missing objects, stale ids) come later.
     pub fn check(&self, limits: &crate::Limits) -> crate::Result<()> {
         use crate::Error;
-        let budget = |n: usize, max: usize, what: &'static str| if n > max { Err(Error::Budget(what)) } else { Ok(()) };
         let axis = |a: u8| if a > 2 { Err(Error::Invalid("axis must be 0, 1 or 2")) } else { Ok(()) };
         match self {
+            Self::Baked { object, mesh } => {
+                crate::schema::name(object, limits)?;
+                let needed = mesh.memory_bytes();
+                if needed > limits.mesh.max_bytes { return Err(Error::WorkingBytes { what: "baked geometry", needed, limit: limits.mesh.max_bytes }); }
+                return mesh.view().validate();
+            }
             Self::SoftBody(op) => return op.check(limits),
             Self::Selection(op) => return op.check(limits),
             Self::Construction(op) => return op.check(limits),
@@ -264,25 +280,8 @@ impl Operation {
             Self::MeshEditing(op) => return op.check(limits),
             _ => {}
         }
-        if let Some(object) = self.object_name() {
-            budget(object.len(), limits.max_name_bytes, "object name")?;
-        }
         match self {
-            Self::Transform { vertices, .. } | Self::Weld { vertices, .. } | Self::Smooth { vertices, .. } | Self::Brush { vertices, .. } => budget(vertices.len(), limits.mesh.max_vertices, "selection size"),
-            Self::DeleteFaces { faces, .. } | Self::AssignMaterial { faces, .. } => budget(faces.len(), limits.mesh.max_faces, "selection size"),
-            Self::ProjectUv { faces, axis: a, .. } => { budget(faces.len(), limits.mesh.max_faces, "selection size")?; axis(*a) }
-            Self::Mirror { axis: a, .. } => axis(*a),
-            Self::SetWeights { weights, .. } => budget(weights.len(), limits.mesh.max_weights_per_vertex, "joint influences"),
-            Self::SetSkeleton { skeleton } => {
-                budget(skeleton.joints.len(), limits.max_joints, "joints")?;
-                skeleton.joints.iter().try_for_each(|j| budget(j.name.len(), limits.max_name_bytes, "joint name"))
-            }
-            Self::SetClip { clip } => {
-                budget(clip.name.len(), limits.max_name_bytes, "clip name")?;
-                budget(clip.channels.len(), limits.max_joints.saturating_mul(3), "clip channels")?;
-                budget(clip.channels.iter().map(|c| c.keys.len()).sum(), limits.max_keyframes, "keyframes")
-            }
-            Self::ImportMesh { source, .. } => budget(source.len(), limits.max_transaction_bytes, "generated transaction bytes"),
+            Self::ProjectUv { axis: a, .. } | Self::Mirror { axis: a, .. } => axis(*a),
             _ => Ok(()),
         }
     }
@@ -299,8 +298,11 @@ impl Operation {
     }
     /// A typed import operation for a mesh built from positions and polygons.
     pub fn polygon_mesh(object: impl Into<String>, positions: &[[f64; 3]], polygons: &[crate::mesh::Polygon], limits: &crate::Limits) -> crate::Result<Self> {
-        if positions.len() > limits.mesh.max_vertices || polygons.len() > limits.mesh.max_faces { return Err(crate::Error::Budget("polygon mesh size")); }
         let mut ctx = crate::mesh::Context::new(limits.mesh.clone(), None);
-        Ok(Self::ImportMesh { object: object.into(), source: crate::mesh::Mesh::from_polygons(positions, polygons, &mut ctx)?.to_bytes(&mut ctx)? })
+        Ok(Self::ImportMesh { object: object.into(), source: polygon_mesh(positions, polygons, &mut ctx)?.to_bytes(&mut ctx)? })
     }
+}
+
+pub(crate) fn polygon_mesh(positions: &[[f64; 3]], polygons: &[crate::mesh::Polygon], ctx: &mut crate::mesh::Context<'_>) -> crate::Result<crate::mesh::Mesh> {
+    Ok(crate::mesh::Mesh::from_polygons(positions, polygons, ctx)?)
 }

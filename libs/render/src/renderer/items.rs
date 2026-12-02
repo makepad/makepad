@@ -141,6 +141,10 @@ pub(super) struct ItemState {
     pub(super) glow: Vec<Vec3f>,
     /// The custom materials this frame's items draw through.
     used_custom: Vec<String>,
+    pub(super) recorded_pass: Option<DrawPassId>,
+    /// This frame drew an item through another lane than its own because
+    /// its own lane's pipeline was not ready.
+    pub(super) fallback: bool,
     /// Items this frame the model lanes do not draw (lines, points, cards,
     /// models, unresolved buffers), for a host's diagnostics.
     pub(super) skipped: usize,
@@ -260,6 +264,14 @@ impl Renderer {
         Some(t)
     }
 
+    pub(super) fn recorded_shader_ready(&self, cx: &Cx, id: DrawShaderId) -> bool {
+        match self.items.recorded_pass {
+            Some(pass) => cx.draw_shader_ready_in(id, pass),
+            // A fresh renderer can borrow material draws before it records a view.
+            None => cx.draw_shader_ready(id, self.hdr_output),
+        }
+    }
+
     /// Whether every custom material the last frame's items used, and the
     /// PBR lane, has its pipeline, and the world's environment is prepared:
     /// until then those items draw through the stock (matte) lane, and
@@ -270,18 +282,77 @@ impl Renderer {
     /// (`environment_pending`); the host's next draw adopts it. Under an
     /// environment the stock IBL program's pipeline is waited for too
     /// (`stock_ibl_ready`): until it exists shiny stock models draw on the
-    /// analytic PBR lane.
+    /// analytic PBR lane. While a lamp casts shadows, the lamp shadows'
+    /// depth pipelines are waited for too: until they exist its faces hold
+    /// no casters.
     pub fn items_ready(&self, cx: &Cx) -> bool {
         if self.environment_pending() {
             return false;
         }
         // A material that is not installed (it did not build) draws through
         // the stock lane for good: nothing to wait for.
-        let custom = self.items.used_custom.iter().all(|name| self.custom_draws.get(name).and_then(|m| m.draw.draw_vars.draw_shader_id).is_none_or(|id| cx.draw_shader_ready(id, self.hdr_output)));
+        let custom = self.used_item_shaders().all(|id| self.recorded_shader_ready(cx, id));
         // Shiny models draw matte (no emission, no maps) until the PBR
         // pipeline exists; it is made once a frame has any.
-        let pbr = self.pbr_draw.as_ref().is_none_or(|d| d.skinned.draw_vars.draw_shader_id.is_some_and(|id| cx.draw_shader_ready(id, self.hdr_output)));
-        custom && pbr && self.stock_ibl_ready(cx)
+        let pbr = self.pbr_draw.as_ref().is_none_or(|d| d.skinned.draw_vars.draw_shader_id.is_some_and(|id| self.recorded_shader_ready(cx, id)));
+        // Shadowed lamps render their faces without casters until the depth pipelines exist.
+        custom && pbr && self.stock_ibl_ready(cx) && !self.clustered.shadows.draws_waiting(cx)
+    }
+
+    /// Whether this frame drew short of whole (the next frame draws it again): an item or
+    /// model through a stock lane while its material's pipeline is made, a shiny model on the
+    /// diffuse lane while the PBR pipeline is, or the lamps' shadow faces before their depth
+    /// pipelines were made, or VFX while their draws or particle atlas were being made.
+    pub fn drew_fallback(&self) -> bool {
+        self.items.fallback || !self.clustered.shadows.settled()
+    }
+
+    fn used_item_shaders(&self) -> impl Iterator<Item = DrawShaderId> + '_ {
+        self.items.used_custom.iter().filter_map(move |name| self.custom_draws.get(name)?.draw.draw_vars.draw_shader_id)
+    }
+
+    /// Whether the last draw needs recording again. A host composing several passes
+    /// keeps their outstanding pipelines so it can retry once each pass can draw.
+    pub fn record_item_fallback(&self, cx: &Cx, waiting: &mut Vec<(DrawPassId, DrawShaderId)>) -> bool {
+        if self.items_ready(cx) {
+            return self.drew_fallback();
+        }
+        if let Some(pass) = self.items.recorded_pass {
+            let pbr = self.pbr_draw.as_ref().and_then(|d| d.skinned.draw_vars.draw_shader_id);
+            let ibl = self.custom_draws.get(stock_ibl::STOCK_IBL_MATERIAL)
+                .filter(|_| !self.stock_ibl_ready(cx)).and_then(|m| m.draw.draw_vars.draw_shader_id);
+            for id in self.used_item_shaders().chain(pbr).chain(ibl) {
+                if !cx.draw_shader_ready_in(id, pass) && !waiting.contains(&(pass, id)) {
+                    waiting.push((pass, id));
+                }
+            }
+        }
+        true
+    }
+
+    /// What `items_ready` waits for, by name (empty: nothing), for a host's
+    /// log when a wait goes on: the environment, a custom material, the PBR
+    /// lane's shader or the stock IBL program's.
+    pub fn items_waiting_on(&self, cx: &Cx) -> Vec<String> {
+        let mut waits = Vec::new();
+        if self.environment_pending() {
+            waits.push(if self.environment_needs_draw() { "the environment (waits for a draw)" } else { "the environment (preparing)" }.to_string());
+        }
+        for name in &self.items.used_custom {
+            if self.custom_draws.get(name).and_then(|m| m.draw.draw_vars.draw_shader_id).is_some_and(|id| !self.recorded_shader_ready(cx, id)) {
+                waits.push(format!("material {name}'s pipeline"));
+            }
+        }
+        if self.pbr_draw.as_ref().is_some_and(|d| !d.skinned.draw_vars.draw_shader_id.is_some_and(|id| self.recorded_shader_ready(cx, id))) {
+            waits.push("the PBR lane's pipeline".to_string());
+        }
+        if !self.stock_ibl_ready(cx) {
+            waits.push("the stock IBL program's pipeline".to_string());
+        }
+        if self.clustered.shadows.draws_waiting(cx) {
+            waits.push("the lamp shadows' depth pipelines".to_string());
+        }
+        waits
     }
 
     /// Items the model lanes skipped last frame (lines, points, cards,
@@ -333,6 +404,7 @@ impl Renderer {
         }
         pbr.surface = Some(Arc::new(surface));
         let model = crate::model::StaticModel {
+            material_name: Default::default(),
             vertices,
             indices: data.indices.clone(),
             texture_uri: None,
@@ -397,6 +469,12 @@ impl Renderer {
         Some(id)
     }
 
+    /// Forget the built-in materials that did not build (a live edit's
+    /// reload walk: what did not build may build now).
+    pub(super) fn item_materials_forget_failures(&mut self) {
+        self.items.failed.clear();
+    }
+
     /// The custom material an item draws through, installed on first use.
     fn item_custom(&mut self, cx: &mut Cx, material: &MaterialFrame, ibl: bool) -> Option<String> {
         if let MaterialKind::Splash(s) = &material.kind {
@@ -444,11 +522,13 @@ impl Renderer {
 
     /// Append this frame's item instances to the placed models (removed
     /// again by [`Self::pop_item_instances`]).
-    pub(super) fn push_item_instances(&mut self, cx: &mut Cx, world: &World) {
+    pub(super) fn push_item_instances(&mut self, cx: &mut Cx, world: &World, pass: DrawPassId) {
         self.items.appended = 0;
         self.items.glow.clear();
         self.items.skipped = 0;
         self.items.used_custom.clear();
+        self.items.recorded_pass = Some(pass);
+        self.items.fallback = false;
         if world.items.is_empty() {
             return;
         }
@@ -505,6 +585,7 @@ impl Renderer {
                 out.push(ModelInstance {
                     model: model.clone(),
                     custom_material: custom.clone().map(|name| CustomMaterialInstance { name, params }),
+                    layer_materials: Vec::new(),
                     transform,
                     tint: vec4(shade.x, shade.y, shade.z, color.w * tint.w),
                     color_adjust: vec4(0.0, 1.0, 1.0, 0.0),
@@ -516,12 +597,12 @@ impl Renderer {
             }
         }
         self.items.appended = out.len();
-        self.placed_models.extend(out);
+        self.placed_models.append_items(out);
     }
 
     pub(super) fn pop_item_instances(&mut self) {
         let keep = self.placed_models.len().saturating_sub(self.items.appended);
-        self.placed_models.truncate(keep);
+        self.placed_models.truncate_items(keep);
         self.items.appended = 0;
         self.items.glow.clear();
     }

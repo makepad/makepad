@@ -2,7 +2,7 @@ use crate::{Document,PrimitiveSource,Result,Error,mesh,transform::*,Interpolatio
 use makepad_gltf::*;
 
 fn num(v:f64)->Result<f32>{let out=v as f32;if out.is_finite(){Ok(out)}else{Err(Error::Invalid("morph render precision"))}}
-pub(crate) fn source<'a>(doc:&'a Document,name:&'a str)->Result<&'a str>{let mut name=name;for _ in 0..=doc.limits().max_objects{
+pub(crate) fn source<'a>(doc:&'a Document,name:&'a str)->Result<&'a str>{let mut name=name;for _ in 0..=doc.scene().nodes.len(){
     match doc.scene().nodes.get(name).and_then(|n|n.linked_to.as_deref()){Some(next)=>name=next,None=>return Ok(name)}
 }Err(Error::Invalid("linked morph cycle"))}
 fn json_value(value:json::Value)->Result<JsonValue>{Ok(match value{
@@ -12,13 +12,22 @@ fn json_value(value:json::Value)->Result<JsonValue>{Ok(match value{
 })}
 pub(crate) fn finish(doc:&Document,glb:Vec<u8>,primitives:&[PrimitiveSource],ctx:&mut mesh::Context<'_>)->Result<Vec<u8>>{
     if doc.rig().morphs.is_empty()&&doc.rig().clip_options.is_empty(){return Ok(glb);}
-    let vertices=primitives.iter().map(|p|p.positions.len()).sum::<usize>();
-    if vertices.saturating_mul(doc.rig().morphs.len()).saturating_mul(128).saturating_add(glb.len()*3)>ctx.limits.max_bytes{return Err(Error::Budget("morph export working bytes"));}
+    let count = |p: &PrimitiveSource| match doc.state.objects.get(&p.object) {
+        Some(crate::ObjectGeometry::Baked(m)) => m.positions.len(), _ => p.positions.len(),
+    };
+    let vertices=primitives.iter().map(count).sum::<usize>();
+    let needed=vertices.saturating_mul(doc.rig().morphs.len()).saturating_mul(128).saturating_add(glb.len()*3);
+    if needed>ctx.limits.max_bytes{return Err(Error::WorkingBytes{what:"morph export working bytes",needed,limit:ctx.limits.max_bytes});}
     let mut targets=Vec::new();
     for morph in doc.rig().morphs.values(){
         let mut streams=Vec::new();
         for primitive in primitives{
-            ctx.checkpoint(1)?;let count=primitive.positions.len();let active=source(doc,&primitive.object)?==morph.object;
+            ctx.checkpoint(1)?;let count=count(primitive);
+            if matches!(doc.state.objects.get(&primitive.object), Some(crate::ObjectGeometry::Baked(_))) {
+                streams.push(GlbMorphDeltas { positions: vec![[0.;3]; count], normals: vec![[0.;3]; count] });
+                continue;
+            }
+            let active=source(doc,&primitive.object)?==morph.object;
             let world=if doc.skeleton().is_some(){doc.scene().world_matrix(&primitive.object)?}else{IDENTITY_MATRIX};
             let mut positions=Vec::with_capacity(count);let mut normals=vec![[0.;3];count];
             for vertex in &primitive.source_vertices{ctx.checkpoint(1)?;let delta=if active{morph.deltas.get(vertex).copied().unwrap_or([0.;3])}else{[0.;3]};let d=transform_vector(world,delta);positions.push([num(d[0])?,num(d[1])?,num(d[2])?]);}
@@ -36,10 +45,9 @@ pub(crate) fn finish(doc:&Document,glb:Vec<u8>,primitives:&[PrimitiveSource],ctx
         let mut times=Vec::new();let mut weights=Vec::new();
         if !options.morph_keys.is_empty(){
             let duration=clip.duration();
-            if options.interpolation==Interpolation::Cubic{let steps=(duration*60.).ceil()as usize;if steps>doc.limits().max_keyframes{return Err(Error::Budget("baked morph frames"));}
+            if options.interpolation==Interpolation::Cubic{let steps=(duration*60.).ceil()as usize;
                 for i in 0..=steps{times.push((i as f64/60.).min(duration));}}
             else{times.push(0.);times.push(duration);for keys in options.morph_keys.values(){times.extend(keys.iter().map(|k|k.time));}times.sort_by(f64::total_cmp);times.dedup();}
-            if times.len().saturating_mul(targets.len())>doc.limits().max_keyframes{return Err(Error::Budget("morph weight tracks"));}
             for &time in &times{for morph in doc.rig().morphs.values(){ctx.checkpoint(1)?;
                 let weight=options.morph_keys.get(&morph.name).map(|keys|{
                     let hi=keys.partition_point(|k|k.time<=time).min(keys.len()-1);let lo=hi.saturating_sub(1);let a=&keys[lo];let b=&keys[hi];

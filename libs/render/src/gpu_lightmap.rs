@@ -54,8 +54,8 @@
 //! casters shadow and where SUN visibility comes from at shade time:
 //!
 //! [`GpuLightmapMode::OnChange`] (the type's default, the slow-GPU tier):
-//! sun visibility from the atlas A channel; dynamics cast through the
-//! prebaked SDF silhouette quads ([`dynamic_shadow_tiers`]).
+//! the atlas and settled sun cascades hold the static shadows. Dynamics
+//! cast through prebaked SDF silhouette quads ([`dynamic_shadow_tiers`]).
 //!
 //! [`GpuLightmapMode::Realtime`] (fast GPUs; [`GpuLightmapMode::for_gpu`]
 //! picks it for desktop-class HDR GPUs): classic CASCADED
@@ -91,8 +91,8 @@ const CSM_MIN_SUN_Y: f32 = 0.005;
 /// conditionals; switchable live via [`Renderer::set_gpu_lightmap_mode`].
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum GpuLightmapMode {
-    /// The universal default (slow-GPU tier): sun from the baked atlas,
-    /// dynamics through the prebaked SDF quad tier.
+    /// The universal default (slow-GPU tier): static atlas and settled sun
+    /// cascades, dynamics through the prebaked SDF quad tier.
     #[default]
     OnChange,
     /// Fast-GPU tier: per-frame cascaded shadow maps serve SUN visibility
@@ -127,7 +127,7 @@ impl GpuLightmapMode {
     }
 }
 
-/// Device-local budget for the Realtime cascaded-shadow tier.
+/// Device-local budget for the sun cascades.
 ///
 /// `tile_resolution` is the edge of ONE cascade. The four cascade tiles sit
 /// in a 2x2 grid (shadow_csm::CSM_GRID), with one R32F color target and one
@@ -147,7 +147,8 @@ pub const DEFAULT_CSM_CONFIG: CsmConfig = CsmConfig {
 
 const MIN_CSM_TILE_RESOLUTION: usize = 256;
 const MAX_CSM_TILE_RESOLUTION: usize = 4096;
-const MIN_CSM_FAR_RANGE: f32 = 10.0;
+const MAX_SETTLED_TILE_RESOLUTION: usize = 1024;
+const MIN_CSM_FAR_RANGE: f32 = 0.05;
 const MAX_CSM_FAR_RANGE: f32 = 4096.0;
 
 impl Default for CsmConfig {
@@ -207,6 +208,16 @@ impl CsmPolicy {
         self.device = CsmConfig::clamped(tile_resolution, far_range);
         self.effective()
     }
+
+    /// An explicit launch resolution also overrides the settled tier's memory budget.
+    fn tile_resolution(&self, mode: GpuLightmapMode) -> usize {
+        let res = self.effective().tile_resolution;
+        if dynamic_shadow_tiers(mode).static_csm && self.env_resolution.is_none() {
+            res.min(MAX_SETTLED_TILE_RESOLUTION)
+        } else {
+            res
+        }
+    }
 }
 
 /// Which tier serves the DYNAMIC casters under a scheduling mode. ONE
@@ -220,6 +231,9 @@ pub struct DynamicShadowTiers {
     /// Everything renders into the per-frame shadow-map cascades (and every
     /// material samples them for sun visibility).
     pub csm: bool,
+    /// Static casters alone render into settled cascades. Realtime already
+    /// includes them in its dynamic cascade pass.
+    pub static_csm: bool,
 }
 
 pub fn dynamic_shadow_tiers(mode: GpuLightmapMode) -> DynamicShadowTiers {
@@ -227,14 +241,17 @@ pub fn dynamic_shadow_tiers(mode: GpuLightmapMode) -> DynamicShadowTiers {
         GpuLightmapMode::OnChange => DynamicShadowTiers {
             sdf_quads: true,
             csm: false,
+            static_csm: true,
         },
         GpuLightmapMode::Realtime => DynamicShadowTiers {
             sdf_quads: false,
             csm: true,
+            static_csm: false,
         },
         GpuLightmapMode::Off => DynamicShadowTiers {
             sdf_quads: false,
             csm: false,
+            static_csm: false,
         },
     }
 }
@@ -298,9 +315,14 @@ pub struct GpuBakeMesh {
     /// World AABB (transformed model bounds).
     pub min: Vec3f,
     pub max: Vec3f,
+    /// This layer's derived Splash caster. None uses the stock or texture-cutout caster.
+    pub material: Option<MoverMaterial>,
     /// A cut-out layer (leaf cards): its base-colour texture, alpha-tested
     /// in the cascades (DrawLmSunDepthCutout).
     pub cutout: Option<Texture>,
+    /// Text distance fields need material coverage, not the raw badge SDF.
+    /// The two scalars are ink alpha and the per-copy digit selector.
+    pub msdf: Option<(crate::material_surface::MsdfText, f32, f32)>,
     /// Which cascades draw it (foliage LOD for shadows).
     pub band: CasterBand,
 }
@@ -323,6 +345,74 @@ pub struct CasterBlock {
 pub struct CasterSlice<'a> {
     pub casters: &'a [GpuBakeMesh],
     pub blocks: &'a [CasterBlock],
+}
+
+/// Casters a host draws itself: geometry the renderer holds no mesh of. The cascade pass asks
+/// them per cascade, after its own casters.
+pub trait CascadeCasters {
+    /// Changes when what they draw changes: the cascades are kept while this and their fit hold.
+    fn revision(&self) -> u64;
+    /// Draws into one cascade's tile of the open pass; how many draws it added.
+    fn draw_cascade(&mut self, cx: &mut CxDraw, at: &CascadeTile) -> usize;
+}
+
+/// One cascade of the pass being drawn. With z01 the cascade's own depth, a caster's clip position
+/// is `(ndc_x * tile.x + tile.z, ndc_y * tile.y + tile.w, z01 * depth.0 + depth.1, 1)`.
+pub struct CascadeTile<'a> {
+    pub cascade: &'a crate::shadow_csm::CsmCascade,
+    /// The next finer cascade, which may already hold a caster's whole shadow
+    /// ([`crate::shadow_csm::cascade_holds_shadow`]).
+    pub finer: Option<&'a crate::shadow_csm::CsmCascade>,
+    pub tile: Vec4f,
+    pub depth: (f32, f32),
+    /// The tile in target pixels, where the backend applies it.
+    pub scissor: Option<[u32; 4]>,
+}
+
+pub(crate) struct TracedGroup {
+    pub(crate) geometry: GeometryId,
+    pub(crate) transform: Mat4f,
+    pub(crate) min: Vec3f,
+    pub(crate) max: Vec3f,
+}
+
+/// Published groups share their program's volume binding and tile pitch.
+#[derive(Default)]
+pub(crate) struct TracedSunBatch {
+    pub(crate) groups: Vec<TracedGroup>,
+    pub(crate) draw: Option<DrawTracedSun>,
+    pub(crate) draw_serial: u64,
+}
+
+#[derive(PartialEq)]
+struct TracedCasterKey {
+    draw_serial: u64,
+    volumes: [Option<(TextureId, u64)>; 2],
+    geometry: GeometryId,
+    geometry_generation: u64,
+    transform: Mat4f,
+    min: Vec3f,
+    max: Vec3f,
+}
+
+/// Far CSM cascades trace occupied `2³` coarse cells instead of fine `1³`
+/// voxels once a shadow texel spans at least `1.5×` the volume's cell pitch.
+#[inline]
+fn traced_cascade_coarse_only(texel_world: f32, pitch: Option<f32>) -> f32 {
+    match pitch {
+        Some(pitch) if pitch.is_finite() && pitch > 0.0 && texel_world >= 1.5 * pitch => 1.0,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn traced_batch_pitch(cx: &Cx, draw: &DrawTracedSun) -> Option<f32> {
+    let (offset, slots) = draw.draw_vars.uniform_range(cx, live_id!(trace_cells_per_unit))?;
+    if slots == 0 {
+        return None;
+    }
+    let cells_per_unit = *draw.draw_vars.dyn_uniforms.get(offset)?;
+    (cells_per_unit.is_finite() && cells_per_unit > 0.0).then(|| cells_per_unit.recip())
 }
 
 /// Runs of up to 32 consecutive casters.
@@ -390,7 +480,7 @@ pub struct GpuLmMover {
     pub material: Option<MoverMaterial>,
 }
 
-/// The derived caster a mover's material asked for, and what it binds.
+/// The derived caster a layer's material asked for, and what it binds.
 #[derive(Clone)]
 pub struct MoverMaterial {
     pub shader: DrawShaderId,
@@ -410,6 +500,23 @@ pub struct GpuLmSkin {
     pub joint_base: f32,
 }
 
+/// Last submitted static bindings. A host can overwrite its model list in place,
+/// so comparing the new inputs needs a snapshot independent of the placed list.
+#[derive(Default)]
+pub(crate) struct StaticCasterBindings {
+    pub tracking: bool,
+    pub copies: Vec<SubmittedCasterBinding>,
+    pub layout: u64,
+    pub key: u64,
+}
+
+pub(crate) struct SubmittedCasterBinding {
+    pub slot: usize,
+    pub model: Option<usize>,
+    pub material: Option<crate::renderer::CustomMaterialInstance>,
+    pub layers: Vec<crate::renderer::LayerMaterialInstance>,
+}
+
 /// A snapshot the renderer hands over on the settle path (the same moment
 /// the CPU bake used to be kicked).
 pub struct GpuBakeJob {
@@ -418,6 +525,9 @@ pub struct GpuBakeJob {
     pub scene: LmScene,
     /// Parallel to `scene.meshes`: each instance's GPU geometry.
     pub mesh_geometry: Vec<GeometryId>,
+    /// Parallel to `scene.meshes`. A chart has one geometry, so a copy with
+    /// per-layer bindings uses the stock caster. An instance-wide binding can cut it.
+    pub mesh_materials: Vec<Option<MoverMaterial>>,
     /// Parallel to `scene.meshes`: the placed-model index each region maps
     /// back to (for the renderer's lm_remaps).
     pub mesh_map: Vec<usize>,
@@ -445,6 +555,8 @@ pub enum BakeTrigger {
     WorldEdit,
     /// The sun moved far enough to restrengthen the lamps.
     SunChange,
+    /// A material that fell back during the bake can now draw its caster.
+    CasterReady,
 }
 
 impl BakeTrigger {
@@ -453,6 +565,7 @@ impl BakeTrigger {
             BakeTrigger::FirstBake => "first bake",
             BakeTrigger::WorldEdit => "world edit / re-eval",
             BakeTrigger::SunChange => "sun change",
+            BakeTrigger::CasterReady => "material caster ready",
         }
     }
 }
@@ -550,11 +663,12 @@ struct BakeState {
     size: usize,
     regions: Vec<Region>,
     meshes: Vec<GpuBakeMesh>,
-    /// Prefix of `meshes` that owns lightmap regions. The suffix is the old
-    /// caster-only snapshot used by atlas passes; Realtime gets those same
-    /// uncharted statics from the renderer's upload-time registry instead,
-    /// including all material layers.
+    /// Prefix of `meshes` that owns lightmap regions. The suffix is the
+    /// caster-only snapshot used by atlas passes. Realtime takes uncharted
+    /// statics from the renderer's per-layer registry.
     region_mesh_count: usize,
+    /// In mesh order, so cut-out draws follow the opaque geometry without a second scene walk.
+    material_meshes: Vec<usize>,
     /// All occluder boxes packed as one world-space triangle soup.
     box_geometry: Option<Geometry>,
     lights: Vec<LmLight>,
@@ -579,7 +693,7 @@ struct LmDraws {
     sun_depth_inside: DrawLmSunDepthInside,
     sun_depth_skinned: DrawLmSunDepthSkinned,
     /// Splash materials' derived casters: one draw struct, the variant's
-    /// shader swapped in per mover (every variant has this struct's layout).
+    /// shader swapped in per caster (every variant has this struct's layout).
     material_shadow: Option<crate::custom_material::DrawMaterialShadow>,
     lamp_depth: DrawLmLampDepth,
     gather_mesh: DrawLmSunGatherMesh,
@@ -615,16 +729,16 @@ fn zero_rect(cx: &mut CxDraw, d: &mut DrawLmZero, rect: LmRect, size: usize, fil
     d.quad_a = rect.uv_remap(size);
     d.fill_a = fill;
     if d.draw_vars.can_instance() {
-        cx.add_instance(&d.draw_vars);
+        cx.add_instance(&mut d.draw_vars);
     }
 }
 
 /// Grow `pool` to `n` reusable passes. A free function rather than a method
 /// so the atlas chain and the cascade chain can each own a pool while the
 /// baker keeps the rest of its state borrowable.
-fn ensure_pool(pool: &mut Vec<BakePass>, cx: &mut Cx, n: usize) {
+fn ensure_pool(pool: &mut Vec<BakePass>, cx: &mut Cx, n: usize, time: Option<f32>) {
     while pool.len() < n {
-        let pass = DrawPass::new_with_name(cx, "lightmap");
+        let pass = crate::renderer::new_scene_pass(cx, "lightmap", time);
         // Recover the pool index of this pass id: pass ids are small
         // (one per pass ever alive), so a linear probe terminates fast.
         let probe = (0..1_000_000)
@@ -634,6 +748,7 @@ fn ensure_pool(pool: &mut Vec<BakePass>, cx: &mut Cx, n: usize) {
             pass,
             list: DrawList::new(cx),
             probe,
+            sun_depth_binding: None,
         });
     }
 }
@@ -655,6 +770,8 @@ struct BakePass {
     /// yields exactly the chain order (a child must carry a HIGHER id than
     /// the pass that consumes its output).
     probe: usize,
+    /// Last atlas batch and position at which this pass acquired its current sun-depth binding.
+    sun_depth_binding: Option<(u64, usize)>,
 }
 
 /// One frame's chained pass sequence over the (persistent) pool: opens
@@ -666,6 +783,8 @@ struct PassSeq<'a> {
     /// Pool indices in execution order (descending pass id).
     order: Vec<usize>,
     cursor: usize,
+    /// The atlas sun targets and their shared depth attachment. Cascades have their own pool.
+    sun_targets: Option<([TextureId; 2], TextureId, u64)>,
 }
 
 impl<'a> PassSeq<'a> {
@@ -690,6 +809,10 @@ impl<'a> PassSeq<'a> {
             cx.make_child_pass(&self.pool[self.order[k]].pass);
         }
         let bp = &mut self.pool[self.order[k]];
+        bp.sun_depth_binding = self.sun_targets.and_then(|(colors, z, batch)| {
+            (depth.is_some_and(|t| t.texture_id() == z) && colors.contains(&color.texture_id()))
+                .then_some((batch, k))
+        });
         cx.begin_pass(&bp.pass, Some(1.0));
         bp.pass.set_size(cx.cx, dvec2(w as f64, h as f64));
         bp.pass.clear_color_textures(cx.cx);
@@ -715,12 +838,15 @@ impl<'a> PassSeq<'a> {
 }
 
 pub struct GpuLightmapBaker {
+    scene_time: Option<f32>,
     mode: GpuLightmapMode,
-    /// Realtime CSM resolution/range are presentation policy, not realm
+    /// CSM resolution/range are presentation policy, not realm
     /// state. They survive realm switches and may change live.
     csm_policy: CsmPolicy,
     /// See [`GpuLightmapBaker::set_csm_far_reach`].
     csm_far_reach: f32,
+    /// See [`GpuLightmapBaker::set_csm_near_bounds`].
+    csm_near: Option<(Vec3f, Vec3f)>,
     /// A job scheduled by the renderer, realized on the next draw.
     pending: Option<GpuBakeJob>,
     /// Keep the previous completed atlas visible until every new region is
@@ -729,25 +855,26 @@ pub struct GpuLightmapBaker {
     state: Option<BakeState>,
     draws: Option<Box<LmDraws>>,
     pool: Vec<BakePass>,
-    /// Realtime's cascaded shadow maps: CSM_CASCADES tiles in a 2x2 grid in
-    /// one Rf32 strip (one texture slot in every material family), plus its
-    /// hardware depth. Written every Realtime frame, sampled by the PCF
-    /// compare in the material shaders.
-    ///
-    /// Owned by the BAKER, never by a realized atlas layout. The cascade
-    /// tier must serve worlds that have NO static lightmap at all — flat
-    /// starter terrain, a props-free scene, anything where
-    /// `kick_lightmap_bake` finds no AO mesh and no receiver box and so
-    /// never schedules a job. Hanging these off `state` made F8 silently
-    /// drop EVERY dynamic shadow in exactly those worlds: no state, no
-    /// cascades, no binding, `csm_vis` returning full sun.
-    ///
-    /// Allocated only while Realtime is serving. At the default 2048 tile
-    /// edge these two targets are about 128 MiB per view, so retaining them
-    /// in OnChange (where they are never sampled) is a serious split/mobile
-    /// memory leak rather than harmless scratch.
+    atlas_batch: u64,
+    fallback_shaders: Vec<DrawShaderId>,
+    fallback_pass: Option<DrawPassId>,
+    fallback_checked_at: Option<u64>,
+    pub(crate) caster_ready_revision: u64,
+    pub(crate) caster_ready_kick: bool,
+    pub(crate) caster_bindings: StaticCasterBindings,
+    /// The baker owns both cascade tiers' targets because a world can have no
+    /// realized lightmap atlas. Tying them to the atlas used to drop every
+    /// dynamic shadow when F8 switched such a world to Realtime.
+    /// OnChange keeps the four tiles resident. At the capped 1024 tile edge,
+    /// the Rf32 colour and D32 depth attachments use 16 MiB each (32 MiB total).
+    /// Off releases both attachments.
     csm_tex: Option<Texture>,
     csm_depth: Option<Texture>,
+    /// Targets a tier or resolution change let go, their storage released at
+    /// the next `sync_csm_targets`. Dropping our handles alone frees nothing
+    /// while a receiver that does not draw in the new tier (another lane
+    /// variant, the fog march) still binds the old depth.
+    csm_spent: Vec<Texture>,
     /// One cascade tile's edge, texels — latched when the targets allocate,
     /// so a live `set_csm_config` can never mix a new inverse resolution
     /// with an old target.
@@ -774,9 +901,18 @@ pub struct GpuLightmapBaker {
     bake_frames: u32,
     bake_passes: usize,
     bake_us: u64,
-    /// This frame's fitted cascades (Realtime), for the renderer's material
-    /// uniforms. None in OnChange.
+    /// This frame's fitted cascades for the renderer's material uniforms.
     csm_last: Option<CsmFrame>,
+    /// Whether the sun can serve a binding. The first world draw sets the actual elevation.
+    csm_sun_up: bool,
+    /// World-space snap distance, derived when the device budget changes.
+    settled_cell: f32,
+    /// Inputs of the settled rings in `csm_tiles`. A caster invalidation also
+    /// invalidates the keep, since their world bounds contribute to the fit.
+    settled_fit: Option<SettledFit>,
+    /// The cascade filter's rotation seed for the frames that follow
+    /// ([`CsmFrame::seed`]).
+    csm_seed: f32,
     /// The last announced `(static, live)` caster counts. A scene can upload
     /// after the first empty Realtime frame, so count changes announce again
     /// instead of leaving the log permanently claiming zero casters.
@@ -794,7 +930,22 @@ pub struct GpuLightmapBaker {
     /// Caster instances the last cascade pass encoded, summed over the
     /// cascades after per-cascade culling.
     csm_draws: usize,
+    pub(crate) csm_kept: bool,
+    /// The last frame's cascades hold every caster it has: drawn from a
+    /// clear (with or without casters in view) or kept from the drawing
+    /// before. False when they did not render, or published only lit.
+    pub(crate) csm_whole: bool,
+    /// An aux draw is recording (a map that shades nothing with the sun):
+    /// its receivers take the off binding, never the scene's cascades.
+    csm_unbound: bool,
+    /// The drawing (`Cx::drawing_id`) whose scene draw ran the cascade step
+    /// last: a view of the frame binds `csm_last` only when it is its own.
+    csm_drawing: Option<u64>,
     csm_mover_bounds: Vec<(Vec3f, Vec3f)>,
+    /// Admitted batches for this recording of the realtime cascades.
+    pub(crate) traced_casters: Vec<std::rc::Rc<std::cell::RefCell<TracedSunBatch>>>,
+    traced_drawn: Vec<TracedCasterKey>,
+    traced_scratch: Vec<TracedCasterKey>,
     /// Rigid movers grouped by geometry (scratch, per frame).
     csm_mover_order: Vec<usize>,
     /// The cascades the tiles were rendered with this frame (receivers
@@ -803,22 +954,87 @@ pub struct GpuLightmapBaker {
     /// A 1x1 sampled depth texture parked in the `csm_map` slot while the
     /// tier is off: the slot is a depth texture in every material family.
     csm_fallback: Option<Texture>,
+    /// The host's per-element lookup, read by the cascades' casters
+    /// (`Renderer::set_element_lookup`), and the host's key of what the
+    /// casters read in it.
+    element_lookup: Option<(Texture, [f32; 4])>,
+    element_lookup_casters: u64,
+    /// What the cascade target holds: the inputs it was drawn from and the
+    /// repaint it was recorded at. While they stay the same the target is
+    /// kept instead of drawn again (a part dragged that casts no cascade
+    /// shadow, a settled view drawn for anything else). Anything that
+    /// changes what a caster draws clears it ([`Self::csm_casters_changed`]).
+    csm_drawn: Option<(CsmDrawn, u64)>,
+    /// What the host draws into the cascades itself.
+    cascade_casters: Option<std::rc::Rc<std::cell::RefCell<dyn CascadeCasters>>>,
 }
 
+/// The inputs of one cascade drawing, compared whole: the fitted cascades
+/// (sun, camera, scene bounds, resolution all land in them) and the element
+/// lookup the casters read.
+#[derive(Clone, Copy, PartialEq)]
+struct CsmDrawn {
+    frame: [crate::shadow_csm::CsmCascade; CSM_CASCADES],
+    res: usize,
+    lookup: Option<(TextureId, [u32; 4], u64)>,
+    casters: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SettledFit {
+    eye: Vec3f,
+    sun: Vec3f,
+    disc: Option<([f32; 2], f32)>,
+    light_dir: Vec3f,
+    scene_bounds: Option<(Vec3f, Vec3f)>,
+}
+
+impl GpuLightmapBaker {
+    fn collect_traced_keep_key(&mut self, cx: &Cx) -> bool {
+        self.traced_scratch.clear();
+        for batch in &self.traced_casters {
+            let batch = batch.borrow();
+            let draw = batch.draw.as_ref().expect("admitted Sun draw");
+            let mut volumes = [None; 2];
+            for (key, volume) in volumes.iter_mut().zip(draw.draw_vars.texture_slots.iter().flatten()) {
+                let Some(texels) = volume.uploaded_texel_generation(cx) else { return false };
+                *key = Some((volume.texture_id(), texels));
+            }
+            self.traced_scratch.extend(batch.groups.iter().map(|g| TracedCasterKey {
+                draw_serial: batch.draw_serial, volumes,
+                geometry: g.geometry, geometry_generation: cx.geometries[g.geometry].data_generation,
+                transform: g.transform, min: g.min, max: g.max,
+            }));
+        }
+        true
+    }
+}
 
 impl Default for GpuLightmapBaker {
     fn default() -> Self {
+        let csm_policy = CsmPolicy::default();
+        let config = csm_policy.effective();
         Self {
             mode: GpuLightmapMode::default(),
-            csm_policy: CsmPolicy::default(),
+            csm_policy,
             csm_far_reach: 0.0,
+            csm_near: None,
             pending: None,
             pending_delivery: None,
             state: None,
             draws: None,
+            scene_time: None,
             pool: Vec::new(),
+            atlas_batch: 0,
+            fallback_shaders: Vec::new(),
+            fallback_pass: None,
+            fallback_checked_at: None,
+            caster_ready_revision: 0,
+            caster_ready_kick: false,
+            caster_bindings: Default::default(),
             csm_tex: None,
             csm_depth: None,
+            csm_spent: Vec::new(),
             csm_res: DEFAULT_CSM_CONFIG.tile_resolution,
             csm_pool: Vec::new(),
             dirty: false,
@@ -829,16 +1045,31 @@ impl Default for GpuLightmapBaker {
             bake_passes: 0,
             bake_us: 0,
             csm_last: None,
+            csm_sun_up: true,
+            settled_cell: crate::shadow_csm::settled_cell(config.far_range, csm_policy.tile_resolution(GpuLightmapMode::OnChange) as f32),
+            settled_fit: None,
+            csm_seed: 0.0,
             csm_logged: None,
             rt_frames: 0,
             rt_us: 0,
             csm_frame_stats: (0, 0, 0),
             csm_gpu_ms: 0.0,
             csm_draws: 0,
+            csm_kept: false,
+            csm_whole: false,
+            csm_unbound: false,
+            csm_drawing: None,
             csm_mover_bounds: Vec::new(),
+            traced_casters: Vec::new(),
+            traced_drawn: Vec::new(),
+            traced_scratch: Vec::new(),
             csm_mover_order: Vec::new(),
             csm_tiles: CsmFrame::default(),
             csm_fallback: None,
+            element_lookup: None,
+            element_lookup_casters: 0,
+            csm_drawn: None,
+            cascade_casters: None,
         }
     }
 }
@@ -877,6 +1108,104 @@ pub(crate) fn ema_ms(avg: f32, sample: f64) -> f32 {
 pub(crate) fn cutout_slot(cx: &Cx, dv: &DrawVars) -> Option<usize> {
     let id = dv.draw_shader_id?;
     cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == live_id!(tex))
+}
+
+#[derive(Clone, Copy)]
+enum SunCasterDraw {
+    Stock,
+    Derived,
+    Fallback(DrawShaderId),
+}
+
+fn new_material_shadow(cx: &mut Cx) -> Option<crate::custom_material::DrawMaterialShadow> {
+    cx.try_with_vm(|vm| {
+        crate::custom_material::register(vm);
+        crate::custom_material::DrawMaterialShadow::script_new_with_default(vm)
+    })
+}
+
+/// Both sun tiers use the pass projection (rows, flip, tile and scissor) set on
+/// `stock`. Lamp cube faces have a different projection and keep their stock caster.
+fn draw_sun_caster(
+    cx: &mut CxDraw,
+    stock: &mut DrawLmSunDepth,
+    shadow: &mut Option<crate::custom_material::DrawMaterialShadow>,
+    create_shadow: &mut bool,
+    material: Option<&MoverMaterial>,
+    geometry: GeometryId,
+    transform: Mat4f,
+    morph: Option<&crate::asset_morph::DepthMorph>,
+) -> SunCasterDraw {
+    // Waiting: the drawer or the caster's pipeline in this pass is not there
+    // yet, and a later answer can change that. A ready caster that still
+    // cannot instance would not, so it draws stock without asking again.
+    let mut waiting = false;
+    if let Some(mat) = material {
+        if std::mem::take(create_shadow) {
+            *shadow = new_material_shadow(cx.cx);
+        }
+        waiting = shadow.is_none() || !cx.draw_shader_ready_here(mat.shader);
+        if let Some(dm) = shadow.as_mut().filter(|_| !waiting) {
+            dm.draw_vars.draw_shader_id = Some(mat.shader);
+            dm.set_morph(cx.cx, morph);
+            dm.depth.depth.flip_a = stock.flip_a;
+            dm.depth.depth.tile_a = stock.tile_a;
+            dm.depth.depth.draw_vars.options.scissor = stock.draw_vars.options.scissor;
+            dm.depth.depth.sun_rx = stock.sun_rx;
+            dm.depth.depth.sun_ry = stock.sun_ry;
+            dm.depth.depth.sun_rz = stock.sun_rz;
+            dm.depth.depth.transform = transform;
+            dm.params = mat.params;
+            dm.cutoff = mat.cutoff;
+            dm.draw_vars.geometry_id = Some(geometry);
+            if let Some(slot) = cutout_slot(cx.cx, &dm.draw_vars) {
+                dm.draw_vars.set_texture(slot, &mat.texture);
+            }
+            if dm.draw_vars.can_instance() {
+                cx.add_instance(&mut dm.draw_vars);
+                return SunCasterDraw::Derived;
+            }
+        }
+    }
+    stock.set_morph(cx.cx, morph);
+    stock.transform = transform;
+    stock.draw_vars.geometry_id = Some(geometry);
+    if stock.draw_vars.can_instance() {
+        cx.add_instance(&mut stock.draw_vars);
+    }
+    match material {
+        Some(m) if waiting => SunCasterDraw::Fallback(m.shader),
+        _ => SunCasterDraw::Stock,
+    }
+}
+
+fn draw_atlas_sun_depth(
+    cx: &mut CxDraw, draws: &mut LmDraws, state: &BakeState, cam: SunCam, flip: Vec4f,
+    create_shadow: &mut bool, fallbacks: &mut Vec<DrawShaderId>,
+) {
+    let stock = &mut draws.sun_depth;
+    stock.sun_rx = cam.rx;
+    stock.sun_ry = cam.ry;
+    stock.sun_rz = cam.rz;
+    stock.flip_a = flip;
+    stock.tile_a = FULL_TILE;
+    stock.draw_vars.options.scissor = None;
+    for mesh in state.meshes.iter().filter(|m| m.material.is_none()) {
+        draw_sun_caster(cx, stock, &mut draws.material_shadow, create_shadow, None,
+            mesh.geometry, mesh.transform, None);
+    }
+    if let Some(boxes) = &state.box_geometry {
+        draw_sun_caster(cx, stock, &mut draws.material_shadow, create_shadow, None,
+            boxes.geometry_id(), Mat4f::identity(), None);
+    }
+    for &i in &state.material_meshes {
+        let mesh = &state.meshes[i];
+        if let SunCasterDraw::Fallback(shader) = draw_sun_caster(cx, stock, &mut draws.material_shadow,
+            create_shadow, mesh.material.as_ref(), mesh.geometry, mesh.transform, None)
+        {
+            if !fallbacks.contains(&shader) { fallbacks.push(shader); }
+        }
+    }
 }
 
 fn csm_caster_counts(
@@ -1249,6 +1578,11 @@ fn render_tex(cx: &mut Cx, w: usize, h: usize) -> Texture {
     )
 }
 
+pub(crate) fn cascade_layout() -> PassLayout {
+    PassLayout::offscreen(&[TextureFormat::RenderRf32 { size: TextureSize::Auto, initial: true }],
+        Some(&TextureFormat::DepthD32Sampled { size: TextureSize::Auto, initial: true }))
+}
+
 fn depth_tex_sampled(cx: &mut Cx, w: usize, h: usize) -> Texture {
     Texture::new_with_format(
         cx,
@@ -1305,6 +1639,13 @@ const FULL_TILE: Vec4f = Vec4f {
 };
 
 impl GpuLightmapBaker {
+    pub(crate) fn set_scene_time(&mut self, cx: &mut Cx, time: Option<f32>) {
+        self.scene_time = time;
+        for stage in self.pool.iter().chain(&self.csm_pool) {
+            stage.pass.set_own_time(cx, time);
+        }
+    }
+
     pub fn mode(&self) -> GpuLightmapMode {
         self.mode
     }
@@ -1328,7 +1669,24 @@ impl GpuLightmapBaker {
     /// `far_range * FAR_REACH`). The detail cascades are unchanged.
     pub fn set_csm_far_reach(&mut self, metres: f32) {
         let metres = if metres.is_finite() { metres.clamp(0.0, 16384.0) } else { 0.0 };
-        if metres != self.csm_far_reach { self.csm_far_reach = metres; self.csm_last = None; }
+        if metres != self.csm_far_reach { self.csm_far_reach = metres; self.csm_last = None; self.csm_drawn = None; }
+    }
+
+    /// The cascade filter's rotation seed ([`CsmFrame::seed`]).
+    pub fn set_csm_seed(&mut self, seed: f32) {
+        self.csm_seed = seed;
+    }
+
+    /// Fit the near cascade to these world bounds when they are tighter than its slice or ring
+    /// ([`crate::shadow_csm::fit_near`]); `None`: the ladder alone.
+    pub fn set_csm_near_bounds(&mut self, bounds: Option<(Vec3f, Vec3f)>) {
+        if bounds != self.csm_near {
+            self.csm_near = bounds;
+            if dynamic_shadow_tiers(self.mode).csm {
+                self.csm_last = None;
+                self.csm_drawn = None;
+            }
+        }
     }
 
     pub fn set_csm_config(&mut self, tile_resolution: usize, far_range: f32) -> CsmConfig {
@@ -1339,12 +1697,15 @@ impl GpuLightmapBaker {
         }
 
         self.csm_last = None;
-        if old.tile_resolution != new.tile_resolution {
+        self.settled_fit = None;
+        let settled_res = self.csm_policy.tile_resolution(GpuLightmapMode::OnChange);
+        self.settled_cell = crate::shadow_csm::settled_cell(new.far_range, settled_res as f32);
+        if self.csm_res != self.csm_policy.tile_resolution(self.mode) {
             // The strip and depth attachment are one shape-coupled pair.
             // Drop both even if one was unexpectedly absent so the next
             // sync can never assemble a mixed-resolution framebuffer.
-            self.csm_tex = None;
-            self.csm_depth = None;
+            self.csm_spent.extend(self.csm_tex.take());
+            self.csm_spent.extend(self.csm_depth.take());
         }
         log!(
             "gpu csm: tile {}px, far {:.0} (requested {}px/{:.0})",
@@ -1361,6 +1722,12 @@ impl GpuLightmapBaker {
     /// are device resources, while `pending`/`state`/`csm_last` contain
     /// geometry and bounds belonging to one particular realm.
     pub(crate) fn enter_realm(&mut self) {
+        self.fallback_shaders.clear();
+        self.fallback_pass = None;
+        self.fallback_checked_at = None;
+        self.caster_ready_revision = 0;
+        self.caster_ready_kick = false;
+        self.caster_bindings = Default::default();
         self.pending = None;
         self.pending_delivery = None;
         self.state = None;
@@ -1373,6 +1740,8 @@ impl GpuLightmapBaker {
         self.bake_passes = 0;
         self.bake_us = 0;
         self.csm_last = None;
+        self.csm_drawn = None;
+        self.csm_sun_up = true;
         self.csm_logged = None;
         self.rt_frames = 0;
         self.rt_us = 0;
@@ -1383,6 +1752,25 @@ impl GpuLightmapBaker {
     /// GPU device (`Renderer::gpu_reset`), whose targets came back empty.
     pub fn debug_redirty(&mut self) {
         self.dirty = true;
+        self.csm_drawn = None;
+    }
+
+    /// The same casters handed again keep the cascades: their revision says when they change.
+    pub(crate) fn set_cascade_casters(&mut self, casters: Option<std::rc::Rc<std::cell::RefCell<dyn CascadeCasters>>>) {
+        let same = match (&self.cascade_casters, &casters) {
+            (Some(had), Some(new)) => std::rc::Rc::ptr_eq(had, new),
+            (had, new) => had.is_none() && new.is_none(),
+        };
+        self.cascade_casters = casters;
+        if !same {
+            self.csm_drawn = None;
+        }
+    }
+
+    /// A caster the cascades draw changed (the static caster lists, a
+    /// streamed caster set): the next serving frame draws them again.
+    pub(crate) fn csm_casters_changed(&mut self) {
+        self.csm_drawn = None;
     }
 
     /// DEBUG: `(regions, lamps)` of the realized layout — the probe waits
@@ -1421,39 +1809,150 @@ impl GpuLightmapBaker {
             return;
         }
         self.mode = mode;
+        self.csm_last = None;
+        self.csm_drawn = None;
         log!("gpu lightmap: mode -> {:?}", mode);
     }
 
-    /// Match the expensive realtime targets to the active serving tier.
-    /// Called from `run_frame`, where a draw context is available; mode
-    /// switches themselves deliberately remain allocation-free.
-    ///
-    /// Deliberately NOT gated on a realized atlas: the cascades are the
-    /// whole dynamic-shadow tier in Realtime and must exist for a world
-    /// with no static lightmap.
-    fn sync_csm_targets(&mut self, cx: &mut Cx) {
-        if self.mode == GpuLightmapMode::Realtime {
-            let res = self.csm_policy.effective().tile_resolution;
+    pub(crate) fn realtime_sun_active(&self) -> bool {
+        self.mode == GpuLightmapMode::Realtime && self.csm_sun_up
+    }
+
+    pub(crate) fn set_cascade_daylight(&mut self, sun_dir: Vec3f) {
+        self.csm_sun_up = sun_dir.y > CSM_MIN_SUN_Y;
+    }
+
+    pub(crate) fn realtime_cascade_pass(&self) -> Option<DrawPassId> {
+        if self.mode != GpuLightmapMode::Realtime || self.csm_depth.is_none() || self.csm_res != self.csm_policy.tile_resolution(self.mode) {
+            return None;
+        }
+        self.csm_pool.first().map(|stage| stage.pass.draw_pass_id())
+    }
+
+    /// Match both attachments to the active tier, even in a world without an atlas.
+    /// The real pass can be probed as soon as it has attachments, before it records any casters.
+    pub(crate) fn sync_csm_targets(&mut self, cx: &mut Cx) {
+        let tiers = dynamic_shadow_tiers(self.mode);
+        if tiers.csm || tiers.static_csm {
+            let res = self.csm_policy.tile_resolution(self.mode);
             if self.csm_tex.is_none() || self.csm_depth.is_none() || self.csm_res != res {
                 self.csm_res = res;
                 let edge = res * CSM_GRID;
-                self.csm_tex = Some(render_tex_rf32(cx, edge, edge));
-                self.csm_depth = Some(depth_tex_sampled(cx, edge, edge));
+                let color = render_tex_rf32(cx, edge, edge);
+                let depth = depth_tex_sampled(cx, edge, edge);
+                if self.csm_pool.is_empty() {
+                    ensure_pool(&mut self.csm_pool, cx, 1, self.scene_time);
+                    let pass = &self.csm_pool[0].pass;
+                    pass.set_pass_name(cx, "csm");
+                    pass.set_gpu_timing_enabled(cx, true);
+                    pass.set_color_scratch(cx, true);
+                }
+                let pass = &self.csm_pool[0].pass;
+                pass.set_color_texture(cx, &color, DrawPassClearColor::ClearWith(Vec4f::all(1.0)));
+                pass.set_depth_texture(cx, &depth, DrawPassClearDepth::ClearWith(1.0));
+                self.csm_spent.extend(self.csm_tex.replace(color));
+                self.csm_spent.extend(self.csm_depth.replace(depth));
+                self.csm_last = None;
+                self.csm_drawn = None;
             }
         } else {
-            // Dropping the last handles lets the backend reclaim ~128 MiB per
-            // 2048px view instead of carrying realtime-only memory forever.
-            self.csm_tex = None;
-            self.csm_depth = None;
+            // The recorded pass also owns clones of both attachments.
+            for bp in self.csm_pool.drain(..) {
+                bp.pass.withdraw(cx);
+                bp.pass.clear_color_textures(cx);
+                bp.pass.clear_depth_texture(cx);
+            }
+            self.csm_spent.extend(self.csm_tex.take());
+            self.csm_spent.extend(self.csm_depth.take());
             self.csm_last = None;
+            self.csm_drawn = None;
             self.csm_gpu_ms = 0.0;
+            self.csm_draws = 0;
+            self.csm_kept = false;
+            self.csm_whole = false;
+            self.csm_frame_stats = (0, 0, 0);
         }
+        // Receivers rebind this frame's targets before they draw, and a
+        // sampled target with no storage reads empty: nothing allocates it again.
+        for texture in self.csm_spent.drain(..) {
+            texture.release(cx);
+        }
+    }
+
+    pub(crate) fn set_element_lookup(&mut self, lookup: Option<(Texture, [f32; 4])>, casters: u64) {
+        self.element_lookup = lookup;
+        self.element_lookup_casters = casters;
+    }
+
+    /// The host's key of the casters the element lookup names (`set_element_lookup`).
+    pub(crate) fn element_lookup_casters(&self) -> u64 {
+        self.element_lookup_casters
+    }
+
+    /// While on, receivers take the off binding (an aux draw records).
+    pub(crate) fn set_csm_unbound(&mut self, on: bool) {
+        self.csm_unbound = on;
+    }
+
+    /// A scene draw of `drawing` runs the cascade step.
+    pub(crate) fn stamp_csm_drawing(&mut self, drawing: u64) {
+        self.csm_drawing = Some(drawing);
+    }
+
+    /// Whether the cascades as they stand are the ones a scene draw of
+    /// `drawing` fitted (or found off).
+    pub(crate) fn csm_fitted_in(&self, drawing: u64) -> bool {
+        self.csm_drawing == Some(drawing)
+    }
+
+    /// The pass the sun cascades render in, once made.
+    pub(crate) fn cascade_pass(&self) -> Option<DrawPassId> {
+        self.csm_pool.first().map(|stage| stage.pass.draw_pass_id())
     }
 
     /// The off-tier `csm_map` binding (1x1 sampled depth), created once.
     pub fn ensure_csm_fallback(&mut self, cx: &mut Cx) {
         if self.csm_fallback.is_none() {
             self.csm_fallback = Some(depth_tex_sampled(cx, 1, 1));
+        }
+    }
+
+    pub(crate) fn set_caster_keys(&mut self, layout: u64, key: u64) {
+        self.caster_bindings.layout = layout;
+        self.caster_bindings.key = key;
+        if key == 0 {
+            self.fallback_shaders.clear();
+            self.caster_ready_revision = 0;
+            self.caster_ready_kick = false;
+        }
+    }
+
+    /// Consume each ready answer once. The resulting kick shares the world-edit debounce.
+    pub(crate) fn poll_caster_readiness(&mut self, cx: &mut Cx) {
+        if self.fallback_shaders.is_empty() || self.fallback_checked_at == Some(cx.redraw_id) { return; }
+        self.fallback_checked_at = Some(cx.redraw_id);
+        let pass = self.fallback_pass;
+        // If the VM was held on first use, acquire the drawer before requesting another
+        // bake. A warm pipeline alone would keep re-kicking while the VM was unavailable.
+        let Some(draws) = self.draws.as_mut() else { return };
+        if draws.material_shadow.is_none() {
+            draws.material_shadow = new_material_shadow(cx);
+        }
+        let has_drawer = draws.material_shadow.is_some();
+        let mut ready = false;
+        self.fallback_shaders.retain(|&shader| {
+            if cx.draw_shader_failed(shader) { return false; }
+            let can_draw = match pass {
+                Some(pass) => cx.draw_shader_ready_in(shader, pass),
+                None => cx.draw_shader_ready(shader, false),
+            };
+            let usable = has_drawer && can_draw;
+            ready |= usable;
+            !usable
+        });
+        if ready {
+            self.caster_ready_revision = self.caster_ready_revision.wrapping_add(1);
+            self.caster_ready_kick = true;
         }
     }
 
@@ -1490,14 +1989,7 @@ impl GpuLightmapBaker {
         Some((self.bake_total.saturating_sub(left), self.bake_total))
     }
 
-    /// This frame's cascade binding for the material shaders: the fitted
-    /// cascades, the tile-strip texture and one tile's inverse resolution.
-    /// None whenever the CSM tier is not serving (OnChange/Off, sun below
-    /// the horizon) — the renderer then writes csm off into the uniforms.
-    /// A realized atlas is NOT a precondition: a world with no static
-    /// lightmap still gets full cascade shadows for its dynamics.
-    /// Last Realtime frame's cascade work: (static casters, movers, CPU
-    /// encode us).
+    /// Last frame's cascade work (static casters, movers, CPU encode us).
     pub fn csm_frame_stats(&self) -> (usize, usize, u64) {
         self.csm_frame_stats
     }
@@ -1509,21 +2001,27 @@ impl GpuLightmapBaker {
     }
 
     /// Caster instances the last cascade pass drew, summed over cascades
-    /// (after per-cascade culling; each caster counts once per cascade).
+    /// (after per-cascade culling; each caster counts once per cascade);
+    /// 0 on a frame that kept the drawing before.
     pub fn csm_draws(&self) -> usize {
         self.csm_draws
     }
 
-    /// This frame's cascade binding for the material shaders: the fitted
-    /// cascades (each tile's fit, `on` set), the
-    /// sampled depth target and one tile's inverse resolution. Whenever the
-    /// tier is not serving (OnChange/Off, sun below the horizon, no target)
-    /// the frame is off (`on` false) and the texture is the 1x1 depth
-    /// fallback; None only before that fallback exists.
+    /// This frame's cascade fit, sampled depth and inverse tile resolution.
+    /// A daylight settled binding is active as soon as the targets exist.
+    /// Before its first fit, every receiver projects outside the tiles.
     pub fn csm_binding(&self) -> Option<(CsmFrame, Texture, f32)> {
-        if let (Some(frame), Some(depth)) = (self.csm_last, self.csm_depth.as_ref()) {
-            let mut frame = frame;
+        let tiers = dynamic_shadow_tiers(self.mode);
+        let on = !self.csm_unbound && self.csm_sun_up && (tiers.static_csm || (tiers.csm && self.csm_last.is_some()));
+        if let Some(depth) = self.csm_depth.as_ref().filter(|_| on) {
+            let mut frame = self.csm_last.unwrap_or_else(|| {
+                let mut frame = CsmFrame::default();
+                for c in &mut frame.cascades { c.rz.w = -1.0; }
+                frame
+            });
             frame.on = true;
+            frame.settled = tiers.static_csm;
+            frame.seed = self.csm_seed;
             return Some((frame, depth.clone(), 1.0 / self.csm_res.max(1) as f32));
         }
         Some((CsmFrame::default(), self.csm_fallback.clone()?, 0.001))
@@ -1557,12 +2055,16 @@ impl GpuLightmapBaker {
     /// occluder boxes, upload the heightfield, dirty everything.
     fn realize(&mut self, cx: &mut Cx, job: GpuBakeJob) -> Option<GpuLmDelivery> {
         self.pending_delivery = None;
+        self.fallback_shaders.clear();
+        // the atlas layout's region meshes cast into the cascades too
+        self.csm_drawn = None;
         let (size, rects) = plan_atlas(&job.scene);
         let mesh_count = job.scene.meshes.len();
         let mut regions = Vec::new();
         let mut meshes = Vec::new();
         let mut scene_min = v3(f32::MAX, f32::MAX, f32::MAX);
         let mut scene_max = v3(f32::MIN, f32::MIN, f32::MIN);
+        let mut materials = job.mesh_materials.into_iter();
         for (i, m) in job.scene.meshes.iter().enumerate() {
             let (lo, hi) = m.world_bounds();
             scene_min = min3(scene_min, lo);
@@ -1575,23 +2077,22 @@ impl GpuLightmapBaker {
                 tpu: crate::lightmap::chart_density(m, rects[i].w, rects[i].h),
             });
             meshes.push(GpuBakeMesh {
+                material: materials.next().flatten(),
                 geometry: job.mesh_geometry[i],
                 transform: m.transform,
                 min: lo,
-                max: hi, cutout: None, band: Default::default() });
+                max: hi, cutout: None, msdf: None, band: Default::default() });
         }
         // Caster-only statics come AFTER the regioned meshes, so the
         // `RegionKind::Mesh(i)` indices above stay valid; every depth loop
         // walks `state.meshes` whole and so shadows from them.
-        for m in &job.casters_only {
+        for m in job.casters_only {
             scene_min = min3(scene_min, m.min);
             scene_max = max3(scene_max, m.max);
-            meshes.push(GpuBakeMesh {
-                geometry: m.geometry,
-                transform: m.transform,
-                min: m.min,
-                max: m.max, cutout: None, band: Default::default() });
+            meshes.push(m);
         }
+        let material_meshes = meshes.iter().enumerate()
+            .filter_map(|(i, m)| m.material.is_some().then_some(i)).collect();
         for (bmin, bmax) in &job.scene.boxes {
             scene_min = min3(scene_min, *bmin);
             scene_max = max3(scene_max, *bmax);
@@ -1752,6 +2253,7 @@ impl GpuLightmapBaker {
             regions,
             meshes,
             region_mesh_count: mesh_count,
+            material_meshes,
             box_geometry,
             lights: job.scene.lights.clone(),
             sun_dir: job.scene.sun_dir,
@@ -1766,7 +2268,11 @@ impl GpuLightmapBaker {
         Some(delivery)
     }
 
-    fn ensure_draws(&mut self, cx: &mut Cx) -> bool {
+    pub(crate) fn has_draws(&self) -> bool {
+        self.draws.is_some()
+    }
+
+    pub(crate) fn ensure_draws(&mut self, cx: &mut Cx) -> bool {
         if self.draws.is_some() {
             return true;
         }
@@ -1796,6 +2302,8 @@ impl GpuLightmapBaker {
         match draws {
             Some(d) => {
                 self.draws = Some(d);
+                // A settled pass recorded while the VM was busy only cleared depth.
+                self.csm_drawn = None;
                 true
             }
             None => false, // VM held (script-driven draw); retry next frame
@@ -1804,15 +2312,19 @@ impl GpuLightmapBaker {
 
     /// Per-frame entry, called by the renderer inside its 3D pass. Realizes
     /// pending jobs and encodes this frame's passes: the whole atlas once
-    /// per dirty kick (camera-blind, statics only, both modes), plus — in
-    /// Realtime — the cascade depth pass every frame with every caster.
+    /// per dirty kick (camera-blind, statics only), plus the sun cascades.
+    /// Settled rings draw only statics. Realtime includes movers.
     /// The chain renders before the scene pass that samples it, so nothing
     /// is ever sampled half-written. Returns a new atlas and its matching
-    /// remaps only after every region has completed.
+    /// remaps only after every region has completed. `sun_disc`: a still
+    /// recording's point of the key's disc and the cosine of its radius; the
+    /// cascades are fitted toward it ([`crate::shadow_csm::cascade_light_dir`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn run_frame(
         &mut self,
         cx: &mut CxDraw,
         sun_dir: Vec3f,
+        sun_disc: Option<([f32; 2], f32)>,
         static_casters: &[CasterSlice],
         movers: &[GpuLmMover],
         csm_view: Option<&CsmView>,
@@ -1820,12 +2332,20 @@ impl GpuLightmapBaker {
         scene_bounds: Option<(Vec3f, Vec3f)>,
     ) -> Option<GpuLmDelivery> {
         self.csm_last = None;
+        self.csm_draws = 0;
+        self.csm_kept = false;
+        self.csm_whole = false;
+        self.csm_frame_stats = (0, 0, 0);
+        let tiers = dynamic_shadow_tiers(self.mode);
+        self.set_cascade_daylight(sun_dir);
+        self.sync_csm_targets(cx.cx);
         for bp in &self.csm_pool {
-            for ms in bp.pass.take_gpu_times_ms(cx.cx) {
+            for ms in bp.pass.gpu_times_ms(cx.cx) {
                 self.csm_gpu_ms = ema_ms(self.csm_gpu_ms, ms);
             }
         }
-        if !self.ensure_draws(cx.cx) {
+        let draws_ready = self.ensure_draws(cx.cx);
+        if !draws_ready && !(tiers.static_csm && self.csm_sun_up) {
             return None;
         }
         // Sun updates may arrive faster than a large atlas finishes. Coalesce
@@ -1835,20 +2355,12 @@ impl GpuLightmapBaker {
         let can_start = self.pending.as_ref().is_some_and(|job| {
             !in_flight || job.trigger != BakeTrigger::SunChange
         });
-        if can_start {
+        if draws_ready && can_start {
             let job = self.pending.take().unwrap();
             self.pending_delivery = self.realize(cx.cx, job);
         }
-        let realtime = self.mode == GpuLightmapMode::Realtime;
-        // Deliberately BEFORE any `state` test: the cascade tier is the whole
-        // dynamic-shadow contract in Realtime, and a world can legitimately
-        // carry no atlas layout at all (flat starter terrain, no props — the
-        // renderer's bake kick finds nothing to bake and never schedules a
-        // job). Gating this on a realized atlas is what made F8 read as
-        // "realtime deletes shadows" in those worlds.
-        self.sync_csm_targets(cx.cx);
         let mut batch: Vec<usize> = match self.state.as_ref() {
-            Some(state) => {
+            Some(state) if draws_ready => {
                 let only_region = std::env::var("MAKEPAD_GPU_LM_ONLY_REGION")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok());
@@ -1875,35 +2387,63 @@ impl GpuLightmapBaker {
                 }
                 batch
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         };
-        // Realtime: fit this frame's cascades (sun below the horizon fits
-        // nothing — the materials' sun term is dead anyway).
-        let csm = (realtime && sun_dir.y > CSM_MIN_SUN_Y && self.csm_tex.is_some()).then(|| {
-            let range = self.csm_policy.effective().far_range;
-            // The z window reaches from the cascade slice BACK to the scene
-            // bound toward the sun. With a realized atlas that bound is
-            // exact; without one, a range-sized box around the eye is the
-            // honest stand-in — it can only make the window longer than
-            // needed, never clip a caster out of it.
-            let (scene_min, scene_max) = match (scene_bounds, self.state.as_ref()) {
-                (Some(bounds), _) => bounds,
-                (None, Some(state)) => (state.scene_min, state.scene_max),
-                (None, None) => (
-                    v3(eye.x - range, eye.y - range, eye.z - range),
-                    v3(eye.x + range, eye.y + range, eye.z + range),
-                ),
+        let movers = if tiers.csm { movers } else { &[] };
+        let live_count = movers.len();
+        let csm = (self.csm_sun_up && self.csm_tex.is_some()).then(|| {
+            let (csm_view, eye) = crate::shadow_csm::cascade_camera(
+                csm_view, eye, tiers.static_csm.then_some(self.settled_cell),
+            );
+            let last = self.settled_fit.filter(|_| tiers.static_csm && self.csm_drawn.is_some());
+            let light_dir = match last {
+                Some(f) if f.sun == sun_dir && f.disc == sun_disc => f.light_dir,
+                _ => crate::shadow_csm::cascade_light_dir(sun_dir, sun_disc),
             };
-            crate::shadow_csm::fit_cascades_reach(
+            if tiers.static_csm {
+                self.settled_fit = Some(SettledFit { eye, sun: sun_dir, disc: sun_disc, light_dir, scene_bounds });
+                if last.is_some_and(|f| f.eye == eye && f.light_dir == light_dir && f.scene_bounds == scene_bounds) {
+                    return self.csm_tiles;
+                }
+            }
+            let range = self.csm_policy.effective().far_range;
+            let pad = v3(range, range, range);
+            let (mut scene_min, mut scene_max) = scene_bounds
+                .or_else(|| self.state.as_ref().map(|s| (s.scene_min, s.scene_max)))
+                .unwrap_or((eye - pad, eye + pad));
+            for batch in &self.traced_casters {
+                for group in &batch.borrow().groups {
+                    scene_min = min3(scene_min, group.min);
+                    scene_max = max3(scene_max, group.max);
+                }
+            }
+            if tiers.static_csm && scene_bounds.is_none() {
+                // Include uncharted and streamed casters in the sun's depth window.
+                // The detail range and far ring reach come from the device and host.
+                for slice in static_casters {
+                    let loose = if slice.blocks.is_empty() { slice.casters } else { &[] };
+                    for (lo, hi) in slice.blocks.iter().map(|b| (b.min, b.max))
+                        .chain(loose.iter().map(|m| (m.min, m.max)))
+                    {
+                        scene_min = min3(scene_min, lo);
+                        scene_max = max3(scene_max, hi);
+                    }
+                }
+            }
+            let mut frame = crate::shadow_csm::fit_cascades_reach(
                 csm_view,
                 eye,
-                sun_dir,
+                light_dir,
                 scene_min,
                 scene_max,
                 range,
                 self.csm_far_reach,
                 self.csm_res as f32,
-            )
+            );
+            if let Some((lo, hi)) = self.csm_near.filter(|_| tiers.csm) {
+                crate::shadow_csm::fit_near(&mut frame, csm_view, lo, hi, light_dir, scene_min, scene_max, range, self.csm_res as f32);
+            }
+            frame
         });
         if batch.is_empty() && csm.is_none() {
             return take_completed_delivery(&mut self.pending_delivery, self.dirty, self.bake_queue.len());
@@ -1919,10 +2459,40 @@ impl GpuLightmapBaker {
             passes += self.encode_batch(cx, sun_dir, &batch);
         }
         if let Some(frame) = &csm {
-            // Every tile is rendered from a clear every frame. (Keeping far
-            // tiles across frames drew stale, misplaced shadow blocks on
-            // Metal while the camera moved.)
-            passes += self.encode_cascades(cx, static_casters, movers, frame);
+            // The tiles are drawn whole from a clear, or kept whole: a frame
+            // whose cascades, casters and element lookup are those of the
+            // last drawing keeps it (live movers always draw). Tiles are
+            // never kept piecemeal: keeping far tiles while the near ones
+            // redrew showed stale, misplaced shadow blocks on Metal while the
+            // camera moved.
+            let drawn = CsmDrawn {
+                frame: frame.cascades,
+                res: self.csm_res,
+                lookup: self.element_lookup.as_ref().map(|(t, c)| (t.texture_id(), c.map(f32::to_bits), self.element_lookup_casters)),
+                casters: self.cascade_casters.as_ref().map_or(0, |c| c.borrow().revision()),
+            };
+            let reusable = live_count == 0 && self.collect_traced_keep_key(cx.cx);
+            let kept = reusable && self.csm_drawn.as_ref().is_some_and(|(d, _)| *d == drawn)
+                && self.traced_drawn == self.traced_scratch;
+            self.csm_kept = kept;
+            self.csm_whole = kept;
+            if kept {
+                // Not painted whole yet (the GPU is behind, or a draw was left
+                // out while its pipeline compiled): the recording stays
+                // attached, so the platform paints it again when it can.
+                if let (Some((_, repaint)), Some(bp)) = (&self.csm_drawn, self.csm_pool.first()) {
+                    // Once is enough: the kept pass paints again every frame, the same cascades each time.
+                    if !bp.pass.painted_whole_once_since(cx.cx, *repaint) {
+                        cx.make_child_pass(&bp.pass);
+                    }
+                }
+            } else {
+                let (encoded, static_material_pending) = self.encode_cascades(cx, static_casters, movers, frame, live_count);
+                passes += encoded;
+                // Retry a temporary stock caster even when the camera and all copies stand still.
+                self.csm_drawn = (reusable && !static_material_pending).then(|| (drawn, cx.cx.repaint_id()));
+                if self.csm_drawn.is_some() { std::mem::swap(&mut self.traced_drawn, &mut self.traced_scratch); }
+            }
         }
         let us = ((Cx::monotonic_now() - t0) * 1_000_000.0) as u64;
         if let Some(frame) = &csm {
@@ -1935,12 +2505,12 @@ impl GpuLightmapBaker {
                 self.csm_tex.as_ref().map(|t| t.texture_id()),
                 c.rx.w, c.ry.w, c.rz.w, c.bias01,
                 sun_dir.x, sun_dir.y, sun_dir.z,
-                static_casters.iter().map(|s| s.casters.len()).sum::<usize>(), movers.len(),
+                static_casters.iter().map(|s| s.casters.len()).sum::<usize>(), live_count,
                 self.state.is_some()
             );
         }
         self.csm_frame_stats = if csm.is_some() {
-            (static_casters.iter().map(|s| s.casters.len()).sum::<usize>(), movers.len(), us)
+            (static_casters.iter().map(|s| s.casters.len()).sum::<usize>(), live_count, us)
         } else {
             (0, 0, 0)
         };
@@ -1981,7 +2551,7 @@ impl GpuLightmapBaker {
                 log!(
                     "gpu csm: avg {:.0}us cascade encode/frame ({} movers)",
                     self.rt_us as f64 / 120.0,
-                    movers.len()
+                    live_count
                 );
                 self.rt_us = 0;
             }
@@ -1998,6 +2568,7 @@ impl GpuLightmapBaker {
         let state = self.state.take().unwrap();
         let sun_dir = state.sun_dir;
         let mut draws = self.draws.take().unwrap();
+        let mut create_material_shadow = draws.material_shadow.is_none();
         let sun_up = sun_dir.y > 0.02;
         let inv_size = 1.0 / state.size as f32;
 
@@ -2035,11 +2606,13 @@ impl GpuLightmapBaker {
             };
         let lamp_dilate_passes = 3;
         let dt_passes = 1 + CHAMFER_STEPS;
-        ensure_pool(&mut self.pool, cx.cx, n_passes);
+        ensure_pool(&mut self.pool, cx.cx, n_passes, self.scene_time);
         // Execution order = DESCENDING pass id (see BakePass::probe).
         let order = pass_order(&self.pool, n_passes);
+        self.atlas_batch = self.atlas_batch.wrapping_add(1);
         let mut seq = PassSeq {
             pool: &mut self.pool,
+            sun_targets: Some(([state.tex.sun_depth.texture_id(), state.tex.sun_far.texture_id()], state.tex.sun_depth_z.texture_id(), self.atlas_batch)),
             order,
             cursor: 0,
         };
@@ -2086,7 +2659,7 @@ impl GpuLightmapBaker {
                         d.draw_vars.set_texture(0, &state.tex.lamp_depth);
                         d.draw_vars.geometry_id = Some(m.geometry);
                         if d.draw_vars.can_instance() {
-                            cx.add_instance(&d.draw_vars);
+                            cx.add_instance(&mut d.draw_vars);
                         }
                     }
                     RegionKind::Ground => {
@@ -2104,7 +2677,7 @@ impl GpuLightmapBaker {
                         d.draw_vars.set_texture(0, &state.tex.lamp_depth);
                         d.draw_vars.set_texture(1, &g.heights_tex);
                         if d.draw_vars.can_instance() {
-                            cx.add_instance(&d.draw_vars);
+                            cx.add_instance(&mut d.draw_vars);
                         }
                     }
                 }
@@ -2146,27 +2719,8 @@ impl GpuLightmapBaker {
                 );
                 // Statics only: the atlas is the STATIC bake in both modes
                 // (Realtime dynamics live in the cascades, section 8).
-                let d = &mut draws.sun_depth;
-                d.set_morph(cx.cx,None);
-                d.sun_rx = cam.rx;
-                d.sun_ry = cam.ry;
-                d.sun_rz = cam.rz;
-                d.flip_a = Vec4f::default();
-                d.tile_a = FULL_TILE;
-                for m in &state.meshes {
-                    d.transform = m.transform;
-                    d.draw_vars.geometry_id = Some(m.geometry);
-                    if d.draw_vars.can_instance() {
-                        cx.add_instance(&d.draw_vars);
-                    }
-                }
-                if let Some(g) = &state.box_geometry {
-                    d.transform = Mat4f::identity();
-                    d.draw_vars.geometry_id = Some(g.geometry_id());
-                    if d.draw_vars.can_instance() {
-                        cx.add_instance(&d.draw_vars);
-                    }
-                }
+                draw_atlas_sun_depth(cx, &mut draws, &state, cam, Vec4f::default(),
+                    &mut create_material_shadow, &mut self.fallback_shaders);
                 seq.close(cx, idx);
             }
             // 2b. gather at 4x into the mask scratch
@@ -2210,7 +2764,7 @@ impl GpuLightmapBaker {
                         d.draw_vars.set_texture(0, &state.tex.sun_depth);
                         d.draw_vars.geometry_id = Some(m.geometry);
                         if d.draw_vars.can_instance() {
-                            cx.add_instance(&d.draw_vars);
+                            cx.add_instance(&mut d.draw_vars);
                         }
                     }
                     RegionKind::Ground => {
@@ -2237,7 +2791,7 @@ impl GpuLightmapBaker {
                         d.draw_vars.set_texture(0, &state.tex.sun_depth);
                         d.draw_vars.set_texture(1, &g.heights_tex);
                         if d.draw_vars.can_instance() {
-                            cx.add_instance(&d.draw_vars);
+                            cx.add_instance(&mut d.draw_vars);
                         }
                     }
                 }
@@ -2263,7 +2817,7 @@ impl GpuLightmapBaker {
                 };
                 d.draw_vars.set_texture(0, &state.tex.mask_a);
                 if d.draw_vars.can_instance() {
-                    cx.add_instance(&d.draw_vars);
+                    cx.add_instance(&mut d.draw_vars);
                 }
                 seq.close(cx, idx);
             }
@@ -2299,7 +2853,7 @@ impl GpuLightmapBaker {
                 };
                 d.draw_vars.set_texture(0, &state.tex.mask_b);
                 if d.draw_vars.can_instance() {
-                    cx.add_instance(&d.draw_vars);
+                    cx.add_instance(&mut d.draw_vars);
                 }
                 seq.close(cx, idx);
             }
@@ -2348,14 +2902,14 @@ impl GpuLightmapBaker {
                         d.transform = m.transform;
                         d.draw_vars.geometry_id = Some(m.geometry);
                         if d.draw_vars.can_instance() {
-                            cx.add_instance(&d.draw_vars);
+                            cx.add_instance(&mut d.draw_vars);
                         }
                     }
                     if let Some(g) = &state.box_geometry {
                         d.transform = Mat4f::identity();
                         d.draw_vars.geometry_id = Some(g.geometry_id());
                         if d.draw_vars.can_instance() {
-                            cx.add_instance(&d.draw_vars);
+                            cx.add_instance(&mut d.draw_vars);
                         }
                     }
                 }
@@ -2412,7 +2966,7 @@ impl GpuLightmapBaker {
                             d.draw_vars.set_texture(0, &state.tex.lamp_depth);
                             d.draw_vars.geometry_id = Some(m.geometry);
                             if d.draw_vars.can_instance() {
-                                cx.add_instance(&d.draw_vars);
+                                cx.add_instance(&mut d.draw_vars);
                             }
                         }
                         RegionKind::Ground => {
@@ -2428,7 +2982,7 @@ impl GpuLightmapBaker {
                             d.draw_vars.set_texture(0, &state.tex.lamp_depth);
                             d.draw_vars.set_texture(1, &g.heights_tex);
                             if d.draw_vars.can_instance() {
-                                cx.add_instance(&d.draw_vars);
+                                cx.add_instance(&mut d.draw_vars);
                             }
                         }
                     }
@@ -2475,7 +3029,7 @@ impl GpuLightmapBaker {
                 // the interior — see DrawLmLampDilate.
                 d.draw_vars.set_texture(1, &state.tex.cov);
                 if d.draw_vars.can_instance() {
-                    cx.add_instance(&d.draw_vars);
+                    cx.add_instance(&mut d.draw_vars);
                 }
             }
             seq.close(cx, idx);
@@ -2516,7 +3070,7 @@ impl GpuLightmapBaker {
                 d.draw_vars.set_texture(0, &state.tex.cov);
                 d.draw_vars.set_texture(1, src);
                 if d.draw_vars.can_instance() {
-                    cx.add_instance(&d.draw_vars);
+                    cx.add_instance(&mut d.draw_vars);
                 }
             }
             seq.close(cx, idx);
@@ -2579,7 +3133,7 @@ impl GpuLightmapBaker {
                 d.draw_vars.set_texture(1, &state.tex.cov);
                 d.draw_vars.set_texture(2, &state.tex.lamp_b);
                 if d.draw_vars.can_instance() {
-                    cx.add_instance(&d.draw_vars);
+                    cx.add_instance(&mut d.draw_vars);
                 }
             }
             seq.close(cx, idx);
@@ -2629,27 +3183,8 @@ impl GpuLightmapBaker {
                     // Statics only, like every atlas pass: the top plane
                     // serves the OnChange ground-projection path, and its
                     // blockers are the baked scene's.
-                    let d = &mut draws.sun_depth;
-                d.set_morph(cx.cx,None);
-                    d.sun_rx = cam.rx;
-                    d.sun_ry = cam.ry;
-                    d.sun_rz = cam.rz;
-                    d.flip_a = flip;
-                    d.tile_a = FULL_TILE;
-                    for m in &state.meshes {
-                        d.transform = m.transform;
-                        d.draw_vars.geometry_id = Some(m.geometry);
-                        if d.draw_vars.can_instance() {
-                            cx.add_instance(&d.draw_vars);
-                        }
-                    }
-                    if let Some(gb) = &state.box_geometry {
-                        d.transform = Mat4f::identity();
-                        d.draw_vars.geometry_id = Some(gb.geometry_id());
-                        if d.draw_vars.can_instance() {
-                            cx.add_instance(&d.draw_vars);
-                        }
-                    }
+                    draw_atlas_sun_depth(cx, &mut draws, &state, cam, flip,
+                        &mut create_material_shadow, &mut self.fallback_shaders);
                     seq.close(cx, idx);
                 }
                 {
@@ -2689,7 +3224,7 @@ impl GpuLightmapBaker {
                     d.draw_vars.set_texture(1, &state.tex.sun_far);
                     d.draw_vars.set_texture(2, &g.heights_tex);
                     if d.draw_vars.can_instance() {
-                        cx.add_instance(&d.draw_vars);
+                        cx.add_instance(&mut d.draw_vars);
                     }
                     seq.close(cx, idx);
                 }
@@ -2723,7 +3258,7 @@ impl GpuLightmapBaker {
                     };
                     d.draw_vars.set_texture(0, src);
                     if d.draw_vars.can_instance() {
-                        cx.add_instance(&d.draw_vars);
+                        cx.add_instance(&mut d.draw_vars);
                     }
                     seq.close(cx, idx);
                 }
@@ -2731,50 +3266,38 @@ impl GpuLightmapBaker {
         }
 
         let encoded = seq.cursor;
+        if !self.fallback_shaders.is_empty() {
+            // Pool entries can be rebound even across batches of the same bake.
+            self.fallback_pass = self.pool.iter().filter_map(|p| {
+                p.sun_depth_binding.map(|when| (when, p.pass.draw_pass_id()))
+            }).max_by_key(|(when, _)| *when).map(|(_, pass)| pass);
+        }
         assert!(encoded <= n_passes, "gpu lightmap pass budget mismatch");
         self.draws = Some(draws);
         self.state = Some(state);
         encoded
     }
 
-    /// Realtime cascades: ONE pass, CSM_CASCADES tiles in the 2x2 grid of the
-    /// target, EVERY caster — static meshes, occluder boxes, rigid movers
-    /// and skinned characters (posed from the same joint palette the
-    /// visible draw binds, so a character shadows in exactly the pose it
-    /// renders in). Each cascade draws only the casters whose world box
-    /// overlaps its light-space box (shadow_csm::cascade_overlaps), so the
-    /// far cascade's town does not cost the near cascades anything. Tiles
-    /// are still clipped by `discard` in the depth shader: the platform has
-    /// no per-draw viewport/scissor to confine a draw to its tile.
-    ///
-    /// The static half comes from the realized atlas layout when there IS
-    /// one; a world without a layout still encodes its dynamic casters,
-    /// which is the whole point of separating this from `encode_batch`.
+    /// Render all sun cascades into the tiles of one cleared pass. Both
+    /// modes draw the registered statics and any realized atlas casters.
+    /// Realtime additionally draws rigid movers, posed characters and traced layers.
+    /// Returns the pass count and whether a static caster is waiting for its material.
     fn encode_cascades(
         &mut self,
         cx: &mut CxDraw,
         static_casters: &[CasterSlice],
         movers: &[GpuLmMover],
         frame: &CsmFrame,
-    ) -> usize {
+        live_count: usize,
+    ) -> (usize, bool) {
         let res = self.csm_res;
         let (Some(csm_tex), Some(csm_z)) = (self.csm_tex.clone(), self.csm_depth.clone()) else {
-            return 0;
+            return (0, false);
         };
-        let state = self.state.take();
-        let mut draws = self.draws.take().unwrap();
-        if self.csm_pool.is_empty() {
-            ensure_pool(&mut self.csm_pool, cx.cx, 1);
-            let pass = &self.csm_pool[0].pass;
-            pass.set_pass_name(cx.cx, "csm");
-            pass.set_gpu_timing_enabled(cx.cx, true);
-            // Receivers sample the cascade DEPTH; the R32F colour is only
-            // the attachment the depth pipeline writes.
-            pass.set_color_scratch(cx.cx, true);
-        }
         let order = pass_order(&self.csm_pool, 1);
         let mut seq = PassSeq {
             pool: &mut self.csm_pool,
+            sun_targets: None,
             order,
             cursor: 0,
         };
@@ -2791,6 +3314,15 @@ impl GpuLightmapBaker {
             }),
             Some(&csm_z),
         );
+        self.csm_tiles = *frame;
+        let Some(mut draws) = self.draws.take() else {
+            // The first settled frame can arrive while script holds the VM.
+            // Publish a lit target now. Acquiring the drawers invalidates this keep.
+            seq.close(cx, idx);
+            self.csm_draws = 0;
+            return (seq.cursor, false);
+        };
+        let state = self.state.take();
         // Rigid movers in geometry order: the batcher only appends to the
         // previous draw of the same geometry, and a town's cars interleave
         // body, glass and wheels copy by copy: every part of every car was
@@ -2813,6 +3345,7 @@ impl GpuLightmapBaker {
         self.csm_mover_bounds.extend(
             movers.iter().map(|m| crate::lightmap::world_bounds(&m.transform, (m.min, m.max))),
         );
+        let host_casters = self.cascade_casters.clone();
         let mut draws_n = 0usize;
         // Casters that reach past their cascade's tile (drawn after the rest
         // through the discarding pipeline), by index.
@@ -2820,20 +3353,31 @@ impl GpuLightmapBaker {
         // Where the backend applies the tile scissor, nothing reaches past
         // the tile at all and every caster takes the discard-free pipeline.
         let scissored = cx.cx.gpu_backend().honors_scissor();
-        if draws.material_shadow.is_none() && movers.iter().any(|m| m.material.is_some()) {
-            draws.material_shadow = cx.cx.try_with_vm(|vm| {
-                crate::custom_material::register(vm);
-                crate::custom_material::DrawMaterialShadow::script_new_with_default(vm)
-            });
-        }
+        let material_shadow = &mut draws.material_shadow;
+        let mut create_material_shadow = material_shadow.is_none();
+        let mut static_material_pending = false;
         // The GPU profiler names each cascade's draws (fixed names: no formatting per frame).
         const CASCADE_NAMES: [&str; 8] = ["shadow csm cascade 0", "shadow csm cascade 1", "shadow csm cascade 2", "shadow csm cascade 3",
             "shadow csm cascade 4", "shadow csm cascade 5", "shadow csm cascade 6", "shadow csm cascade 7"];
         let outer_owner = cx.enter_draw_name(CASCADE_NAMES[0]);
+        // The casters take the table the picture takes, bound by name in each pipeline.
+        let elem_ctl = self.element_lookup.as_ref().map_or(Vec4f::default(), |(_, c)| vec4(c[0], c[1], c[2], c[3]));
+        if let Some((map, _)) = &self.element_lookup {
+            for vars in [&mut draws.sun_depth.draw_vars, &mut draws.sun_depth_inside.depth.draw_vars, &mut draws.sun_depth_cutout.depth.draw_vars, &mut draws.sun_depth_impostor.cutout.depth.draw_vars] {
+                let shader = vars.draw_shader_id;
+                let slot = shader.and_then(|s| cx.cx.draw_shaders[s.index].mapping.textures.iter().position(|t| t.id == live_id!(elem_map)));
+                if let Some(slot) = slot {
+                    vars.set_texture(slot, map);
+                }
+            }
+        }
+        draws.sun_depth.elem_ctl = elem_ctl;
+        draws.sun_depth_inside.depth.elem_ctl = elem_ctl;
+        draws.sun_depth_cutout.depth.elem_ctl = elem_ctl;
+        draws.sun_depth_impostor.cutout.depth.elem_ctl = elem_ctl;
         for (ci, casc) in frame.cascades.iter().enumerate() {
             cx.exit_draw_label(outer_owner);
             cx.enter_draw_name(CASCADE_NAMES[ci.min(CASCADE_NAMES.len() - 1)]);
-            self.csm_tiles.cascades[ci] = *casc;
             let tile = csm_tile_clip(ci);
             // The tile in target pixels: every draw into this cascade is
             // scissored to it, so a caster larger than the tile (a city block
@@ -2856,23 +3400,20 @@ impl GpuLightmapBaker {
                 // Regioned meshes already live in the realized atlas state.
                 // Its caster-only suffix is deliberately skipped here: the
                 // upload-time registry below owns that lane in Realtime and
-                // carries every material layer rather than only layer zero.
-                for m in state.meshes.iter().take(state.region_mesh_count) {
+                // carries every material layer.
+                for m in state.meshes.iter().take(state.region_mesh_count).filter(|m| m.material.is_none()) {
                     if !cascade_overlaps(casc, m.min, m.max) || !crate::shadow_csm::cascade_sees(casc, m.min, m.max) {
                         continue;
                     }
                     draws_n += 1;
-                    d.transform = m.transform;
-                    d.draw_vars.geometry_id = Some(m.geometry);
-                    if d.draw_vars.can_instance() {
-                        cx.add_instance(&d.draw_vars);
-                    }
+                    draw_sun_caster(cx, d, material_shadow, &mut create_material_shadow, None,
+                        m.geometry, m.transform, None);
                 }
                 if let Some(g) = &state.box_geometry {
                     d.transform = Mat4f::identity();
                     d.draw_vars.geometry_id = Some(g.geometry_id());
                     if d.draw_vars.can_instance() {
-                        cx.add_instance(&d.draw_vars);
+                        cx.add_instance(&mut d.draw_vars);
                     }
                 }
             }
@@ -2904,7 +3445,7 @@ impl GpuLightmapBaker {
             di.sun_ry = casc.ry;
             di.sun_rz = casc.rz;
             straddle.clear();
-            for m in casters_reaching(static_casters, casc).filter(|m| m.cutout.is_none() && draws_in(m.band)) {
+            for m in casters_reaching(static_casters, casc).filter(|m| m.cutout.is_none() && m.material.is_none() && draws_in(m.band)) {
                 if !cascade_overlaps(casc, m.min, m.max) || !crate::shadow_csm::cascade_sees(casc, m.min, m.max) || held(m.band, m.min, m.max) {
                     continue;
                 }
@@ -2916,7 +3457,7 @@ impl GpuLightmapBaker {
                 di.transform = m.transform;
                 di.draw_vars.geometry_id = Some(m.geometry);
                 if di.draw_vars.can_instance() {
-                    cx.add_instance(&di.draw_vars);
+                    cx.add_instance(&mut di.draw_vars);
                 }
             }
             let d = &mut draws.sun_depth;
@@ -2924,7 +3465,22 @@ impl GpuLightmapBaker {
                 d.transform = m.transform;
                 d.draw_vars.geometry_id = Some(m.geometry);
                 if d.draw_vars.can_instance() {
-                    cx.add_instance(&d.draw_vars);
+                    cx.add_instance(&mut d.draw_vars);
+                }
+            }
+            if let Some(state) = state.as_ref() {
+                // Charted cut-outs follow the opaque prefix, boxes and layer casters.
+                for &i in state.material_meshes.iter().take_while(|&&i| i < state.region_mesh_count) {
+                    let m = &state.meshes[i];
+                    if !cascade_overlaps(casc, m.min, m.max) || !crate::shadow_csm::cascade_sees(casc, m.min, m.max) {
+                        continue;
+                    }
+                    draws_n += 1;
+                    if let SunCasterDraw::Fallback(shader) = draw_sun_caster(cx, d, material_shadow,
+                        &mut create_material_shadow, m.material.as_ref(), m.geometry, m.transform, None)
+                    {
+                        static_material_pending = static_material_pending || !cx.cx.draw_shader_failed(shader);
+                    }
                 }
             }
             // Cut-out layers after every opaque caster: their pipeline
@@ -2933,7 +3489,6 @@ impl GpuLightmapBaker {
             // a masked model without a stand-in in every one.
             // A stand-in (band Far) draws through the sun-facing impostor
             // caster: its quad is not the shape it casts.
-            let cutouts = static_casters;
             let dc = &mut draws.sun_depth_cutout;
             let dimp = &mut draws.sun_depth_impostor.cutout;
             let cut_slot = cutout_slot(cx.cx, &dc.depth.draw_vars);
@@ -2946,17 +3501,46 @@ impl GpuLightmapBaker {
                 d.depth.sun_ry = casc.ry;
                 d.depth.sun_rz = casc.rz;
             }
-            for m in casters_reaching(cutouts, casc).filter(|m| m.cutout.is_some() && mode != 2 && draws_in(m.band) && !(mode == 1 && m.band == CasterBand::Near)) {
+            for m in casters_reaching(static_casters, casc).filter(|m| {
+                let selected = if m.cutout.is_some() {
+                    mode != 2 && !(mode == 1 && m.band == CasterBand::Near)
+                } else {
+                    m.material.is_some()
+                };
+                selected && draws_in(m.band)
+            }) {
                 if !cascade_overlaps(casc, m.min, m.max) || !crate::shadow_csm::cascade_sees(casc, m.min, m.max) || held(m.band, m.min, m.max) {
                     continue;
                 }
                 draws_n += 1;
+                if m.material.is_some() {
+                    let stock = if scissored || crate::shadow_csm::cascade_contains_xy(casc, m.min, m.max) {
+                        &mut *di
+                    } else {
+                        &mut *d
+                    };
+                    if let SunCasterDraw::Fallback(shader) = draw_sun_caster(cx, stock, material_shadow,
+                        &mut create_material_shadow, m.material.as_ref(), m.geometry, m.transform, None)
+                    {
+                        static_material_pending = static_material_pending || !cx.cx.draw_shader_failed(shader);
+                    }
+                    continue;
+                }
                 let (d, slot) = if m.band == CasterBand::Far { (&mut *dimp, imp_slot) } else { (&mut *dc, cut_slot) };
                 d.depth.transform = m.transform;
                 d.depth.draw_vars.geometry_id = Some(m.geometry);
                 if let (Some(t), Some(slot)) = (&m.cutout, slot) { d.depth.draw_vars.set_texture(slot, t); }
+                let vars = &mut d.depth.draw_vars;
+                if let Some((text, ink_alpha, number)) = m.msdf {
+                    vars.set_uniform(cx.cx, live_id!(msdf_fill), &text.fill);
+                    vars.set_uniform(cx.cx, live_id!(msdf_border), &text.border);
+                    vars.set_uniform(cx.cx, live_id!(msdf_ctl), &[text.border_width, text.range, 0.0, 0.0]);
+                    vars.set_uniform(cx.cx, live_id!(msdf_plate_cells), &text.plate_cells.unwrap_or([0.0;4]));
+                    vars.set_uniform(cx.cx, live_id!(msdf_ink_alpha), &[ink_alpha]);
+                    vars.set_uniform(cx.cx, live_id!(msdf_number), &[number]);
+                } else { vars.set_uniform(cx.cx, live_id!(msdf_ctl), &[0.0;4]); }
                 if d.depth.draw_vars.can_instance() {
-                    cx.add_instance(&d.depth.draw_vars);
+                    cx.add_instance(&mut d.depth.draw_vars);
                 }
             }
             let d = &mut draws.sun_depth;
@@ -2970,47 +3554,13 @@ impl GpuLightmapBaker {
                     continue;
                 }
                 draws_n += 1;
-                // A material's derived caster, once its pipeline exists
-                // (until then the stock shadow below).
-                if let (Some(mat), Some(dm)) = (&mv.material, draws.material_shadow.as_mut()) {
-                    if cx.cx.draw_shader_ready(mat.shader, false) {
-                        // The material's own pipeline first: the morph map and
-                        // the alpha texture bind by name into ITS slots.
-                        dm.draw_vars.draw_shader_id = Some(mat.shader);
-                        dm.set_morph(cx.cx, mv.morph.as_ref());
-                        dm.depth.depth.flip_a = gen;
-                        dm.depth.depth.tile_a = tile;
-                        dm.depth.depth.draw_vars.options.scissor = scissor;
-                        dm.depth.depth.sun_rx = casc.rx;
-                        dm.depth.depth.sun_ry = casc.ry;
-                        dm.depth.depth.sun_rz = casc.rz;
-                        dm.depth.depth.transform = mv.transform;
-                        dm.params = mat.params;
-                        dm.cutoff = mat.cutoff;
-                        dm.draw_vars.geometry_id = Some(mv.geometry);
-                        if let Some(slot) = cutout_slot(cx.cx, &dm.draw_vars) {
-                            dm.draw_vars.set_texture(slot, &mat.texture);
-                        }
-                        if dm.draw_vars.can_instance() {
-                            cx.add_instance(&dm.draw_vars);
-                        }
-                        continue;
-                    }
-                }
-                if mv.morph.is_none() && (scissored || crate::shadow_csm::cascade_contains_xy(casc, *lo, *hi)) {
-                    di.transform = mv.transform;
-                    di.draw_vars.geometry_id = Some(mv.geometry);
-                    if di.draw_vars.can_instance() {
-                        cx.add_instance(&di.draw_vars);
-                    }
-                    continue;
-                }
-                d.set_morph(cx.cx,mv.morph.as_ref());
-                d.transform = mv.transform;
-                d.draw_vars.geometry_id = Some(mv.geometry);
-                if d.draw_vars.can_instance() {
-                    cx.add_instance(&d.draw_vars);
-                }
+                let stock = if mv.morph.is_none() && (scissored || crate::shadow_csm::cascade_contains_xy(casc, *lo, *hi)) {
+                    &mut *di
+                } else {
+                    &mut *d
+                };
+                draw_sun_caster(cx, stock, material_shadow, &mut create_material_shadow,
+                    mv.material.as_ref(), mv.geometry, mv.transform, mv.morph.as_ref());
             }
             for (mv, (lo, hi)) in movers.iter().zip(&self.csm_mover_bounds) {
                 let Some(skin) = &mv.skin else { continue };
@@ -3041,39 +3591,71 @@ impl GpuLightmapBaker {
                 ds.draw_vars.set_texture(0, &skin.joint_tex);
                 ds.draw_vars.geometry_id = Some(mv.geometry);
                 if ds.draw_vars.can_instance() {
-                    cx.add_instance(&ds.draw_vars);
+                    cx.add_instance(&mut ds.draw_vars);
+                }
+            }
+            if let Some(casters) = &host_casters {
+                draws_n += casters.borrow_mut().draw_cascade(cx, &CascadeTile { cascade: casc, finer, tile, depth: CSM_DEPTH_WINDOW, scissor });
+            }
+            if self.mode == GpuLightmapMode::Realtime {
+                for batch in &self.traced_casters {
+                    let mut batch = batch.borrow_mut();
+                    let TracedSunBatch { groups, draw, .. } = &mut *batch;
+                    let draw = draw.as_mut().expect("admitted Sun draw");
+                    debug_assert_eq!(gen.x, 0.0, "traced rays require the unflipped cascade");
+                    let pitch = traced_batch_pitch(cx.cx, draw);
+                    let coarse_only = traced_cascade_coarse_only(casc.texel_world, pitch);
+                    draw.draw_vars.set_uniform(cx.cx, live_id!(trace_coarse_only), &[coarse_only]);
+                    draw.sun_rx = casc.rx;
+                    draw.sun_ry = casc.ry;
+                    draw.sun_rz = casc.rz;
+                    draw.tile_a = tile;
+                    draw.flip_a = gen;
+                    draw.draw_vars.options.scissor = scissor;
+                    for group in groups {
+                        if !cascade_overlaps(casc, group.min, group.max) || !crate::shadow_csm::cascade_sees(casc, group.min, group.max)
+                            || held(CasterBand::All, group.min, group.max) { continue; }
+                        draw.transform = group.transform;
+                        draw.draw_vars.geometry_id = Some(group.geometry);
+                        if draw.draw_vars.can_instance() {
+                            cx.add_instance(&mut draw.draw_vars);
+                            draws_n += 1;
+                        }
+                    }
                 }
             }
         }
         cx.exit_draw_label(outer_owner);
         seq.close(cx, idx);
-        // The depth drawers are shared with the atlas passes (whole target).
+        // The depth drawers are shared with the atlas passes (whole target, no lookup).
+        draws.sun_depth.elem_ctl = Vec4f::default();
         draws.sun_depth.draw_vars.options.scissor = None;
         draws.sun_depth_cutout.depth.draw_vars.options.scissor = None;
         draws.sun_depth_impostor.cutout.depth.draw_vars.options.scissor = None;
         draws.sun_depth_inside.depth.draw_vars.options.scissor = None;
         draws.sun_depth_skinned.draw_vars.options.scissor = None;
         self.csm_draws = draws_n;
+        self.csm_whole = true;
         let encoded = seq.cursor;
         let caster_counts = csm_caster_counts(
             state.as_ref(),
             static_casters.iter().map(|s| s.casters.len()).sum::<usize>(),
-            movers.len(),
+            live_count,
         );
         let statics = caster_counts.0;
         if encoded > 0 && self.csm_logged != Some(caster_counts) {
             log!(
-                "gpu csm: first Realtime shadow pass — {} cascades at {}px, {} static + {} live caster(s)",
+                "gpu csm: {} cascades at {}px, {} static + {} live caster(s)",
                 CSM_CASCADES,
                 res,
                 statics,
-                movers.len()
+                live_count
             );
             self.csm_logged = Some(caster_counts);
         }
         self.draws = Some(draws);
         self.state = state;
-        encoded
+        (encoded, static_material_pending)
     }
 }
 
@@ -3089,6 +3671,8 @@ mod tests {
             env_far_range: None,
         };
         assert_eq!(policy.effective(), DEFAULT_CSM_CONFIG);
+        assert_eq!(policy.tile_resolution(GpuLightmapMode::OnChange), 1024);
+        assert_eq!(policy.tile_resolution(GpuLightmapMode::Realtime), DEFAULT_CSM_CONFIG.tile_resolution);
         assert_eq!(
             policy.set_device(1, 100_000.0),
             CsmConfig {
@@ -3097,6 +3681,7 @@ mod tests {
             }
         );
 
+        assert_eq!(policy.tile_resolution(GpuLightmapMode::OnChange), MIN_CSM_TILE_RESOLUTION);
         policy.env_resolution = Some(1536);
         policy.env_far_range = Some(120.0);
         assert_eq!(
@@ -3107,6 +3692,29 @@ mod tests {
             },
             "explicit launch overrides must not be silently replaced by XR policy"
         );
+        assert_eq!(policy.tile_resolution(GpuLightmapMode::OnChange), 1536);
+    }
+
+    #[test]
+    fn the_same_cascade_casters_handed_again_keep_the_drawn_cascades() {
+        struct Casters;
+        impl CascadeCasters for Casters {
+            fn revision(&self) -> u64 { 1 }
+            fn draw_cascade(&mut self, _cx: &mut CxDraw, _at: &CascadeTile) -> usize { 0 }
+        }
+        let drawn = CsmDrawn { frame: [crate::shadow_csm::CsmCascade::default(); CSM_CASCADES], res: 1024, lookup: None, casters: 1 };
+        let casters: std::rc::Rc<std::cell::RefCell<dyn CascadeCasters>> = std::rc::Rc::new(std::cell::RefCell::new(Casters));
+        let mut baker = GpuLightmapBaker::default();
+        baker.set_cascade_casters(Some(casters.clone()));
+        baker.csm_drawn = Some((drawn, 1));
+        // a second camera hands its fork the shared casters on every draw
+        baker.set_cascade_casters(Some(casters));
+        assert!(baker.csm_drawn.is_some(), "the same casters handed again keep the cascades drawn from them");
+        baker.set_cascade_casters(Some(std::rc::Rc::new(std::cell::RefCell::new(Casters))));
+        assert!(baker.csm_drawn.is_none(), "other casters draw the cascades again");
+        baker.csm_drawn = Some((drawn, 1));
+        baker.set_cascade_casters(None);
+        assert!(baker.csm_drawn.is_none(), "taking the casters away draws the cascades again");
     }
 
     #[test]
@@ -3135,6 +3743,7 @@ mod tests {
         // cannot assemble a mixed-resolution framebuffer.
         assert!(baker.csm_tex.is_none());
         assert!(baker.csm_depth.is_none());
+        assert_eq!(baker.csm_spent.len(), 2, "the dropped pair waits for the next sync to release its storage");
         assert!(
             baker.csm_binding().is_none(),
             "no target means no binding, whatever the last fitted frame was"
@@ -3160,6 +3769,8 @@ mod tests {
             "the scenario under test is a world the atlas never realized"
         );
 
+        // At a common tile resolution the live switch reuses both attachments.
+        baker.set_csm_config(1024, 40.0);
         baker.set_mode(GpuLightmapMode::Realtime);
         baker.sync_csm_targets(&mut cx);
         assert!(
@@ -3167,19 +3778,68 @@ mod tests {
             "Realtime must allocate its cascade targets without an atlas"
         );
         baker.csm_last = Some(CsmFrame::default());
-        let (_, _, inv_res) = baker
+        let (frame, depth, inv_res) = baker
             .csm_binding()
             .expect("a fitted frame plus a target is a complete binding");
+        assert!(frame.on && !frame.settled);
         assert!(
             (inv_res - 1.0 / baker.csm_res as f32).abs() < 1.0e-9,
             "the binding's inverse resolution must match the allocated tile"
         );
 
-        // ...and OnChange still reclaims them, atlas or no atlas.
+        // A live switch keeps both targets, with an active daylight binding
+        // even before the first settled fit. Off releases the pair.
+        let color = baker.csm_tex.as_ref().unwrap().texture_id();
         baker.set_mode(GpuLightmapMode::OnChange);
         baker.sync_csm_targets(&mut cx);
+        assert_eq!(baker.csm_tex.as_ref().unwrap().texture_id(), color);
+        assert!(baker.csm_last.is_none());
+        let (frame, settled_depth, settled_inv_res) = baker.csm_binding().unwrap();
+        assert!(frame.on && frame.settled);
+        assert!(frame.cascades.iter().all(|c| c.rz.w < 0.0), "unfitted rings must read lit");
+        assert_eq!(settled_depth.texture_id(), depth.texture_id());
+        assert_eq!(settled_inv_res, inv_res);
+        // With no caster drawers yet, the recording itself must still clear
+        // the sampled depth. Off must release the pass's texture handles too.
+        let parent = DrawPass::new(&mut cx);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            draw.begin_pass(&parent, Some(1.0));
+            assert_eq!(baker.encode_cascades(&mut draw, &[], &[], &frame, 0), (1, false));
+            draw.end_pass(&parent);
+        }
+        let pass = baker.csm_pool[0].pass.draw_pass_id();
+        assert!(matches!(cx.passes[pass].clear_depth, DrawPassClearDepth::ClearWith(d) if d == 1.0));
+        assert_eq!(cx.passes[pass].depth_texture.as_ref().unwrap().texture_id(), depth.texture_id());
+        baker.csm_sun_up = false;
+        assert!(baker.csm_binding().is_none(), "sun down disables the cascade binding");
+        baker.set_mode(GpuLightmapMode::Off);
+        baker.sync_csm_targets(&mut cx);
         assert!(baker.csm_tex.is_none() && baker.csm_depth.is_none());
+        assert!(cx.passes[pass].depth_texture.is_none() && cx.passes[pass].color_textures.is_empty());
         assert!(baker.csm_binding().is_none());
+
+        baker.enter_realm();
+        baker.set_mode(GpuLightmapMode::OnChange);
+        baker.sync_csm_targets(&mut cx);
+        assert!(baker.csm_binding().unwrap().0.settled, "a cold settled world needs no atlas or prior Realtime frame");
+
+        baker.set_csm_config(2048, 40.0);
+        for (mode, edge) in [(GpuLightmapMode::Realtime, 2048), (GpuLightmapMode::OnChange, 1024)] {
+            // A receiver bound this depth; one that does not draw in the next tier keeps it.
+            let held = baker.csm_depth.clone();
+            baker.set_mode(mode);
+            baker.sync_csm_targets(&mut cx);
+            assert_eq!(baker.csm_res, edge, "the allocated tile follows the active tier");
+            assert!(baker.csm_spent.is_empty(), "the sync releases the storage of the targets it replaced");
+            assert!(
+                held.is_some_and(|h| Some(h.texture_id()) != baker.csm_depth.as_ref().map(|d| d.texture_id())),
+                "a new tile edge gets a new pair, the receiver's old one released under it"
+            );
+        }
+        assert_eq!(baker.csm_binding().unwrap().2, 1.0 / 1024.0);
+        assert_eq!(baker.settled_cell, crate::shadow_csm::settled_cell(40.0, 1024.0));
     }
 
     /// Imported editor geometry has no renderer lightmap chart, but its
@@ -3214,10 +3874,13 @@ mod tests {
     fn each_mode_serves_dynamics_through_exactly_one_tier() {
         let on_change = dynamic_shadow_tiers(GpuLightmapMode::OnChange);
         assert!(on_change.sdf_quads && !on_change.csm);
+        assert!(on_change.static_csm);
         let realtime = dynamic_shadow_tiers(GpuLightmapMode::Realtime);
         assert!(!realtime.sdf_quads && realtime.csm);
+        assert!(!realtime.static_csm);
         let off = dynamic_shadow_tiers(GpuLightmapMode::Off);
         assert!(!off.sdf_quads && !off.csm);
+        assert!(!off.static_csm);
         for mode in [GpuLightmapMode::OnChange, GpuLightmapMode::Realtime] {
             let t = dynamic_shadow_tiers(mode);
             assert!(
@@ -3552,5 +4215,117 @@ mod tests {
         assert_eq!(baker.rt_frames, 0);
         assert_eq!(baker.rt_us, 0);
         assert_eq!(baker.pool.capacity(), pool_capacity);
+    }
+
+    #[test]
+    fn far_cascade_sets_trace_coarse_only_at_1_5x_pitch() {
+        use crate::custom_material::{TracedProgram, TracedSurfacePasses, TracedSurfaceRecipe};
+        use makepad_draw::makepad_platform::{Geometry, Texture, TextureFormat};
+
+        assert_eq!(traced_cascade_coarse_only(0.149, Some(0.10)), 0.0);
+        assert_eq!(traced_cascade_coarse_only(0.15, Some(0.10)), 1.0);
+        assert_eq!(traced_cascade_coarse_only(0.50, Some(0.10)), 1.0);
+        assert_eq!(traced_cascade_coarse_only(0.50, None), 0.0);
+        assert_eq!(traced_cascade_coarse_only(0.50, Some(0.0)), 0.0);
+
+        let mut cx = crate::renderer::variants::tests::shader_cx();
+        let vol = Texture::new_with_format(&mut cx, TextureFormat::Unknown);
+        let coarse = Texture::new_with_format(&mut cx, TextureFormat::Unknown);
+        let palette = Texture::new_with_format(&mut cx, TextureFormat::Unknown);
+        let mut recipe = TracedSurfaceRecipe::volume(0.10, 32);
+        recipe.textures = [
+            (live_id!(trace_volume), vol),
+            (live_id!(trace_coarse), coarse),
+            (live_id!(trace_palette), palette),
+        ].into();
+        let mut program = TracedProgram::new(
+            recipe,
+            TracedSurfacePasses { sun: true, ..TracedSurfacePasses::OUTSIDE },
+            false,
+        );
+        program.prepare_sun(&mut cx, |_| Ok(true)).expect("sun volume shader compiles");
+        let batch = program.sun_batch.expect("sun batch");
+        let geom = Geometry::new(&mut cx);
+        let (sun_shader_id, coarse_offset) = {
+            let mut b = batch.borrow_mut();
+            let draw = b.draw.as_ref().expect("compiled DrawTracedSun");
+            let pitch = traced_batch_pitch(&cx, draw).expect("pitch uniform populated");
+            assert!((pitch - 0.10).abs() < 1e-6, "expected 0.10 m pitch, got {pitch}");
+            let (off, slots) = draw
+                .draw_vars
+                .uniform_range(&cx, live_id!(trace_coarse_only))
+                .expect("trace_coarse_only uniform");
+            assert_eq!(slots, 1);
+            let shader_id = draw.draw_vars.draw_shader_id.expect("sun shader id");
+            // Four casters placed in successive cascade rings so shadow-LOD `held()`
+            // admits one into each of cascades 0..4 without suppressing outer rings.
+            for x in [0.0f32, 12.0, 30.0, 70.0] {
+                b.groups.push(TracedGroup {
+                    geometry: geom.geometry_id(),
+                    transform: Mat4f::translation(vec3f(x, 0.0, 0.0)),
+                    min: vec3f(x - 1.0, 0.0, -1.0),
+                    max: vec3f(x + 1.0, 2.0, 1.0),
+                });
+            }
+            (shader_id, off)
+        };
+
+        let mut baker = GpuLightmapBaker::default();
+        baker.csm_policy.env_resolution = None;
+        baker.csm_policy.env_far_range = None;
+        baker.set_mode(GpuLightmapMode::Realtime);
+        baker.set_csm_config(1024, 40.0);
+        baker.sync_csm_targets(&mut cx);
+        assert!(baker.ensure_draws(&mut cx), "cascade draws must initialize");
+        baker.traced_casters.push(batch);
+
+        let mut frame = CsmFrame::default();
+        frame.on = true;
+        for (i, (half_extent, texel)) in [
+            (8.0f32, 0.05f32),
+            (20.0, 0.14),
+            (45.0, 0.15),
+            (100.0, 0.40),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let inv = 1.0 / half_extent;
+            let c = &mut frame.cascades[i];
+            c.texel_world = texel;
+            c.rx = vec4(inv, 0.0, 0.0, 0.0);
+            c.ry = vec4(0.0, inv, 0.0, 0.0);
+            c.rz = vec4(0.0, 0.0, inv, 0.5);
+            c.view_hull_n = 0;
+        }
+
+        let parent = DrawPass::new(&mut cx);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            draw.begin_pass(&parent, Some(1.0));
+            let (encoded, _) = baker.encode_cascades(&mut draw, &[], &[], &frame, 0);
+            assert_eq!(encoded, 1);
+            draw.end_pass(&parent);
+        }
+
+        let pass = baker.csm_pool[0].pass.draw_pass_id();
+        let dl_id = cx.passes[pass].main_draw_list_id.expect("cascade draw list");
+        let items = &cx.draw_lists[dl_id].draw_items;
+        let mut recorded = Vec::new();
+        for i in 0..items.len() {
+            if let Some(call) = items[i].draw_call() {
+                if call.draw_shader_id == sun_shader_id {
+                    if let Some(&val) = call.dyn_uniforms.get(coarse_offset) {
+                        recorded.push(val);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            recorded,
+            vec![0.0, 0.0, 1.0, 1.0],
+            "cascades with texel_world >= 1.5 * pitch must record trace_coarse_only = 1.0"
+        );
     }
 }

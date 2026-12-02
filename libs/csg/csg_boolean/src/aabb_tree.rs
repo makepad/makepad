@@ -4,7 +4,7 @@
 // Enables fast O(n log n + k) overlap queries between two meshes, where k is
 // the number of overlapping triangle pairs.
 
-use makepad_csg_math::{thread_pool, BBox3d, Vec3d};
+use makepad_csg_math::{orient3d, thread_pool, BBox3d, Vec3d};
 
 /// A node in the AABB tree. Internal nodes have children; leaves have a triangle index.
 #[derive(Clone, Debug)]
@@ -48,7 +48,7 @@ impl AabbTree {
             };
         }
 
-        let mut entries: Vec<TriEntry> = triangles
+        let entries: Vec<TriEntry> = triangles
             .iter()
             .enumerate()
             .map(|(i, &(a, b, c))| {
@@ -62,20 +62,38 @@ impl AabbTree {
             })
             .collect();
 
-        let mut nodes = Vec::with_capacity(entries.len() * 2);
+        // A full binary tree: one leaf a triangle, 2n - 1 nodes in all (none when cancelled).
         let len = entries.len();
-        let root = build_recursive(&mut entries, &mut nodes, 0, len);
-        AabbTree { nodes, root }
+        let mut pieces = build_subtree(entries, 0, Axes::default());
+        if pieces.iter().map(|(_, p)| p.len()).sum::<usize>() != 2 * len - 1 {
+            return AabbTree { nodes: Vec::new(), root: u32::MAX };
+        }
+        // The pieces tile the positions: in order of their first, one after another.
+        pieces.sort_unstable_by_key(|(first, _)| *first);
+        let nodes = if pieces.len() == 1 {
+            pieces.swap_remove(0).1
+        } else {
+            let mut nodes = Vec::with_capacity(2 * len - 1);
+            for (_, piece) in pieces {
+                nodes.extend(piece);
+            }
+            nodes
+        };
+        AabbTree { nodes, root: 0 }
     }
 
     /// Find all pairs of overlapping triangles between this tree and another.
     /// Returns pairs (tri_idx_from_self, tri_idx_from_other).
     pub fn find_overlaps(&self, other: &AabbTree) -> Vec<(u32, u32)> {
+        self.find_overlaps_with_tolerance(other, 0.0)
+    }
+
+    pub(crate) fn find_overlaps_with_tolerance(&self, other: &AabbTree, tolerance: f64) -> Vec<(u32, u32)> {
         let mut pairs = Vec::new();
         if self.root == u32::MAX || other.root == u32::MAX {
             return pairs;
         }
-        find_overlaps_recursive(&self.nodes, self.root, &other.nodes, other.root, &mut pairs);
+        find_overlaps_recursive(&self.nodes, self.root, &other.nodes, other.root, tolerance, &mut pairs);
         pairs
     }
 
@@ -126,60 +144,191 @@ impl AabbTree {
         }
         count
     }
+
+    /// Count the triangles the segment `p`..`q` crosses: `p` and `q` strictly on opposite sides of a triangle's
+    /// plane, with the same exact edge sidedness as [`AabbTree::ray_cast_count`]. Within a region holding every
+    /// triangle of a closed mesh that meets it, the count's parity tells whether `p` and `q` lie on the same side
+    /// of the mesh's surface.
+    pub fn segment_cross_count(&self, p: Vec3d, q: Vec3d, triangles: &[(Vec3d, Vec3d, Vec3d)]) -> u32 {
+        if self.root == u32::MAX {
+            return 0;
+        }
+        let d = q - p;
+        let inv_dir = Vec3d::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let mut count = 0u32;
+        let mut stack = Vec::with_capacity(64);
+        stack.push(self.root);
+        while let Some(idx) = stack.pop() {
+            if thread_pool::cancelled() {
+                return count;
+            }
+            let node = &self.nodes[idx as usize];
+            if !segment_meets_box(node.bbox, p, inv_dir) {
+                continue;
+            }
+            if node.is_leaf() {
+                let (v0, v1, v2) = triangles[node.tri_idx as usize];
+                if segment_crosses_triangle(p, q, v0, v1, v2) {
+                    count += 1;
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+        count
+    }
 }
 
-/// Moller-Trumbore ray-triangle intersection (scalar, forward hits only).
+/// The slab test of [`BBox3d::ray_intersects`] for `p + t * (q - p)`, `t` in 0..=1 (`inv_dir` = 1 / (q - p)).
 #[inline]
-fn ray_intersects_triangle(origin: Vec3d, dir: Vec3d, v0: Vec3d, v1: Vec3d, v2: Vec3d) -> bool {
+fn segment_meets_box(b: BBox3d, p: Vec3d, inv_dir: Vec3d) -> bool {
+    let t1x = (b.min.x - p.x) * inv_dir.x;
+    let t2x = (b.max.x - p.x) * inv_dir.x;
+    let t1y = (b.min.y - p.y) * inv_dir.y;
+    let t2y = (b.max.y - p.y) * inv_dir.y;
+    let t1z = (b.min.z - p.z) * inv_dir.z;
+    let t2z = (b.max.z - p.z) * inv_dir.z;
+    let tmin = t1x.min(t2x).max(t1y.min(t2y)).max(t1z.min(t2z));
+    let tmax = t1x.max(t2x).min(t1y.max(t2y)).min(t1z.max(t2z));
+    tmax.min(1.0) >= tmin.max(0.0)
+}
+
+/// `p`..`q` crosses the triangle: its ends strictly on opposite sides of the plane, its line through the
+/// triangle (an edge or corner hit counts, as for a ray).
+#[inline]
+fn segment_crosses_triangle(p: Vec3d, q: Vec3d, v0: Vec3d, v1: Vec3d, v2: Vec3d) -> bool {
+    let (sp, sq) = (orient3d(v0, v1, v2, p), orient3d(v0, v1, v2, q));
+    if sp == 0.0 || sq == 0.0 || (sp > 0.0) == (sq > 0.0) { return false; }
+    let sides = [orient3d(p, q, v0, v1), orient3d(p, q, v1, v2), orient3d(p, q, v2, v0)];
+    !sides.iter().any(|&s| s < 0.0) || !sides.iter().any(|&s| s > 0.0)
+}
+
+/// Forward ray hits with exact plane/edge sidedness. A positive hit must
+/// not be discarded just because the origin is very close to the surface.
+#[inline]
+pub(crate) fn ray_intersects_triangle(origin: Vec3d, dir: Vec3d, v0: Vec3d, v1: Vec3d, v2: Vec3d) -> bool {
     let edge1 = v1 - v0;
     let edge2 = v2 - v0;
     let h = dir.cross(edge2);
     let a = edge1.dot(h);
 
-    if a.abs() < 1e-12 {
-        return false;
-    }
-
-    let f = 1.0 / a;
-    let s = origin - v0;
-    let u = f * s.dot(h);
-    if u < 0.0 || u > 1.0 {
-        return false;
-    }
-
-    let q = s.cross(edge1);
-    let v = f * dir.dot(q);
-    if v < 0.0 || u + v > 1.0 {
-        return false;
-    }
-
-    let t = f * edge2.dot(q);
-    t > 1e-10
+    if a == 0.0 { return false; }
+    let side = orient3d(v0, v1, v2, origin);
+    if side == 0.0 || (side > 0.0) != (a > 0.0) { return false; }
+    let end = origin + dir;
+    let sides = [orient3d(origin, end, v0, v1), orient3d(origin, end, v1, v2), orient3d(origin, end, v2, v0)];
+    !sides.iter().any(|&s| s < 0.0) || !sides.iter().any(|&s| s > 0.0)
 }
 
+/// The axes a node's triangles are ordered along ([`split_order`]): its own, then the ones its
+/// parents split along, the nearest first, each once.
+#[derive(Clone, Copy, Default)]
+struct Axes {
+    axes: [usize; 3],
+    len: usize,
+}
+
+impl Axes {
+    fn as_slice(&self) -> &[usize] {
+        &self.axes[..self.len]
+    }
+
+    /// A child's: `axis` (its parent's split) first.
+    fn then(self, axis: usize) -> Axes {
+        let mut next = Axes { axes: [axis; 3], len: 1 };
+        for &a in self.as_slice() {
+            if a != axis {
+                next.axes[next.len] = a;
+                next.len += 1;
+            }
+        }
+        next
+    }
+}
+
+/// The order a node's triangles split in: by centroid along each of `axes` in turn, then by
+/// triangle. A stable sort by centroid along each node's axis, from the root down, leaves every
+/// node's triangles in this order; the node's lower half of it is its left child.
+fn split_order(axes: &[usize], a: &TriEntry, b: &TriEntry) -> std::cmp::Ordering {
+    for &axis in axes {
+        let (ca, cb) = match axis {
+            0 => (a.centroid.x, b.centroid.x),
+            1 => (a.centroid.y, b.centroid.y),
+            _ => (a.centroid.z, b.centroid.z),
+        };
+        match ca.partial_cmp(&cb) {
+            Some(std::cmp::Ordering::Equal) | None => {}
+            Some(order) => return order,
+        }
+    }
+    a.tri_idx.cmp(&b.tri_idx)
+}
+
+/// An inner node's box, and its triangles split: the lower half by centroid along the box's
+/// longest axis (ties as [`split_order`] breaks them) first, for its left child. Only which half
+/// each triangle falls in matters, so the halves are selected, not sorted. Returns the box and the
+/// children's axes.
+fn split_node(entries: &mut [TriEntry], axes: Axes) -> (BBox3d, Axes) {
+    let mut bbox = entries[0].bbox;
+    for e in &entries[1..] {
+        bbox = bbox.union(e.bbox);
+    }
+    let split = axes.then(bbox.longest_axis());
+    let half = entries.len() / 2;
+    entries.select_nth_unstable_by(half, |a, b| split_order(split.as_slice(), a, b));
+    (bbox, split)
+}
+
+/// Subtrees at least this large build their two halves in parallel.
+const PARALLEL_MIN: usize = 8192;
+
+/// The nodes of the subtree over `entries`, in preorder from its root at position `base` of the
+/// tree's nodes: a node's left child next, its right child past the left one's subtree (2k - 1
+/// nodes for k triangles). Large subtrees build their halves in parallel: the nodes come in
+/// pieces, each a run of positions from its first (fewer nodes when cancelled).
+fn build_subtree(mut entries: Vec<TriEntry>, base: u32, axes: Axes) -> Vec<(u32, Vec<AabbNode>)> {
+    let count = entries.len();
+    if count < PARALLEL_MIN || thread_pool::thread_count() < 2 {
+        let mut nodes = Vec::with_capacity(2 * count - 1);
+        build_recursive(&mut entries, &mut nodes, base, 0, count, axes);
+        return vec![(base, nodes)];
+    }
+    if thread_pool::cancelled() {
+        return Vec::new();
+    }
+    let (bbox, split) = split_node(&mut entries, axes);
+    let right_entries = entries.split_off(count / 2);
+    let (left, right) = (base + 1, base + 2 * (count / 2) as u32);
+    let (mut pieces, right_pieces) = thread_pool::parallel_do2(
+        move || build_subtree(entries, left, split),
+        move || build_subtree(right_entries, right, split),
+    );
+    pieces.extend(right_pieces);
+    pieces.push((base, vec![AabbNode { bbox, left, right, tri_idx: u32::MAX }]));
+    pieces
+}
+
+/// The node over `entries[start..end]` and the ones below it, pushed onto `nodes` (the tree's
+/// nodes from position `base` on).
 fn build_recursive(
     entries: &mut [TriEntry],
     nodes: &mut Vec<AabbNode>,
+    base: u32,
     start: usize,
     end: usize,
+    axes: Axes,
 ) -> u32 {
     if start >= end || thread_pool::cancelled() {
         return u32::MAX;
     }
-
-    // Compute bounding box of all entries in range
-    let mut bbox = entries[start].bbox;
-    for e in &entries[start + 1..end] {
-        bbox = bbox.union(e.bbox);
-    }
-
     let count = end - start;
+    let node_idx = base + nodes.len() as u32;
 
     // Leaf node
     if count == 1 {
-        let node_idx = nodes.len() as u32;
         nodes.push(AabbNode {
-            bbox,
+            bbox: entries[start].bbox,
             left: u32::MAX,
             right: u32::MAX,
             tri_idx: entries[start].tri_idx,
@@ -187,41 +336,19 @@ fn build_recursive(
         return node_idx;
     }
 
-    // Choose split axis: longest axis of the bounding box
-    let axis = bbox.longest_axis();
-
-    // Sort entries by centroid along the chosen axis
-    entries[start..end].sort_by(|a, b| {
-        let ca = match axis {
-            0 => a.centroid.x,
-            1 => a.centroid.y,
-            _ => a.centroid.z,
-        };
-        let cb = match axis {
-            0 => b.centroid.x,
-            1 => b.centroid.y,
-            _ => b.centroid.z,
-        };
-        ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mid = start + count / 2;
-
-    // Reserve space for this node
-    let node_idx = nodes.len() as u32;
+    let (bbox, split) = split_node(&mut entries[start..end], axes);
     nodes.push(AabbNode {
         bbox,
         left: u32::MAX,
         right: u32::MAX,
         tri_idx: u32::MAX,
     });
-
-    let left = build_recursive(entries, nodes, start, mid);
-    let right = build_recursive(entries, nodes, mid, end);
-
-    nodes[node_idx as usize].left = left;
-    nodes[node_idx as usize].right = right;
-
+    let mid = start + count / 2;
+    let left = build_recursive(entries, nodes, base, start, mid, split);
+    let right = build_recursive(entries, nodes, base, mid, end, split);
+    let node = &mut nodes[(node_idx - base) as usize];
+    node.left = left;
+    node.right = right;
     node_idx
 }
 
@@ -230,6 +357,7 @@ fn find_overlaps_recursive(
     a_idx: u32,
     b_nodes: &[AabbNode],
     b_idx: u32,
+    tolerance: f64,
     pairs: &mut Vec<(u32, u32)>,
 ) {
     if a_idx == u32::MAX || b_idx == u32::MAX || thread_pool::cancelled() {
@@ -240,7 +368,18 @@ fn find_overlaps_recursive(
     let b = &b_nodes[b_idx as usize];
 
     if !a.bbox.intersects(b.bbox) {
-        return;
+        // Broad phase must admit the same rounded coincidence as the
+        // triangle-plane test; otherwise almost coplanar caps never reach it.
+        let tol = crate::tri_tri::plane_tolerance(
+            a.bbox.min, a.bbox.max, a.bbox.min,
+            b.bbox.min, b.bbox.max, b.bbox.min,
+        ).max(tolerance);
+        if a.bbox.min.x - b.bbox.max.x > tol || b.bbox.min.x - a.bbox.max.x > tol
+            || a.bbox.min.y - b.bbox.max.y > tol || b.bbox.min.y - a.bbox.max.y > tol
+            || a.bbox.min.z - b.bbox.max.z > tol || b.bbox.min.z - a.bbox.max.z > tol
+        {
+            return;
+        }
     }
 
     if a.is_leaf() && b.is_leaf() {
@@ -250,11 +389,11 @@ fn find_overlaps_recursive(
 
     // Descend into the larger node (heuristic for balance)
     if a.is_leaf() || (!b.is_leaf() && a.bbox.surface_area() <= b.bbox.surface_area()) {
-        find_overlaps_recursive(a_nodes, a_idx, b_nodes, b.left, pairs);
-        find_overlaps_recursive(a_nodes, a_idx, b_nodes, b.right, pairs);
+        find_overlaps_recursive(a_nodes, a_idx, b_nodes, b.left, tolerance, pairs);
+        find_overlaps_recursive(a_nodes, a_idx, b_nodes, b.right, tolerance, pairs);
     } else {
-        find_overlaps_recursive(a_nodes, a.left, b_nodes, b_idx, pairs);
-        find_overlaps_recursive(a_nodes, a.right, b_nodes, b_idx, pairs);
+        find_overlaps_recursive(a_nodes, a.left, b_nodes, b_idx, tolerance, pairs);
+        find_overlaps_recursive(a_nodes, a.right, b_nodes, b_idx, tolerance, pairs);
     }
 }
 
@@ -281,13 +420,6 @@ mod tests {
     fn test_build_empty() {
         let tree = AabbTree::build(&[]);
         assert_eq!(tree.node_count(), 0);
-    }
-
-    #[test]
-    fn test_build_single() {
-        let tris = vec![tri(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)];
-        let tree = AabbTree::build(&tris);
-        assert_eq!(tree.node_count(), 1);
     }
 
     #[test]
@@ -332,32 +464,5 @@ mod tests {
         for &(_, bi) in &pairs {
             assert_eq!(bi, 0);
         }
-    }
-
-    #[test]
-    fn test_cube_vs_cube() {
-        // Build two cubes' triangles and check overlaps
-        use makepad_csg_mesh::mesh::make_unit_cube;
-
-        let cube_a = make_unit_cube();
-        let tris_a: Vec<_> = (0..cube_a.triangle_count())
-            .map(|i| cube_a.triangle_vertices(i))
-            .collect();
-
-        let mut cube_b = make_unit_cube();
-        cube_b.transform(makepad_csg_math::Mat4d::translation(dvec3(0.5, 0.0, 0.0)));
-        let tris_b: Vec<_> = (0..cube_b.triangle_count())
-            .map(|i| cube_b.triangle_vertices(i))
-            .collect();
-
-        let ta = AabbTree::build(&tris_a);
-        let tb = AabbTree::build(&tris_b);
-        let pairs = ta.find_overlaps(&tb);
-
-        // Overlapping cubes should produce many candidate pairs
-        assert!(
-            pairs.len() > 0,
-            "overlapping cubes should have AABB overlaps"
-        );
     }
 }

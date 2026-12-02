@@ -18,8 +18,11 @@ pub mod asset_animation;
 pub mod asset_sockets;
 pub mod asset_metadata;
 pub mod asset_lod;
+pub mod lod_view;
 pub mod ao;
 pub mod custom_material;
+pub mod traced_volume;
+pub mod custom_sky;
 pub mod clustered;
 pub mod fast_gi;
 pub mod entity_lights;
@@ -38,7 +41,9 @@ pub mod light_grid;
 pub mod lightmap;
 pub mod model;
 pub mod material_surface;
+pub mod texture_compression;
 pub mod texture_pack;
+pub mod texture_restore;
 pub use makepad_texcomp;
 pub mod renderer;
 pub mod scene;
@@ -53,13 +58,17 @@ pub mod shadow;
 pub mod shadow_mesh;
 pub mod shadow_csm;
 pub mod shadow_sdf;
-// Procedural HDRI environments (outdoor sky, studio lights) as the engine's
-// linear equirect `EnvMap`s.
-pub mod hdri;
+// Environment maps: their IBL preparation, a generated map's key, a photographed sky's sun.
+pub mod env_map;
 pub mod sky;
 pub mod smoke;
 pub mod vfx;
 pub mod ssao;
+pub mod cortao;
+pub mod volume_fog;
+pub mod ssr;
+pub mod trample;
+pub mod still_aa;
 pub mod stream;
 pub mod sun;
 pub mod thermometer;
@@ -69,10 +78,10 @@ pub use bake::*;
 pub use custom_material::{DrawSceneCustom, DrawMaterialShadow};
 pub use makepad_render_material;
 pub use clustered::{ClusterConfig, ClusterStats};
-pub use fast_gi::{GiMode, GiConfig, GiStats, GiDebug};
+pub use fast_gi::{GiMode, GiConfig, GiStats, GiDebug, GiReceivers, GiScreenView, GiScreenCache, GiInstance, GiMesh, GiField};
 pub use local_shadows::{LocalShadowConfig, LocalShadowStats};
 pub use gpu_lightmap::{
-    dynamic_shadow_tiers, CsmConfig, DynamicShadowTiers, GpuLightmapMode, GpuLmMover,
+    dynamic_shadow_tiers, CascadeCasters, CascadeTile, CsmConfig, DynamicShadowTiers, GpuLightmapMode, GpuLmMover,
     GpuLmSkin, DEFAULT_CSM_CONFIG,
 };
 pub use geometry::*;
@@ -87,6 +96,8 @@ pub use preview::*;
 pub use shadow::*;
 pub use shadow_mesh::*;
 pub use ssao::*;
+pub use ssr::SsrSettings;
+pub use still_aa::{jittered_projection, still_aa_offset, DrawStillAaBlend, StillAa, STILL_AA_SAMPLES};
 pub use smoke::SmokeVolume;
 pub use sun::*;
 // `sun::solar_dir` (axis-mapped game-space wrapper) and
@@ -102,18 +113,44 @@ use makepad_draw::*;
 /// `makepad_widgets::script_mod` (the shader block uses the widgets prelude)
 /// and before any widget that declares these draw types.
 pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
-    // The shared Splash stdlib (`mod.shared`: sRGB, hashes) the shaders use.
-    makepad_render_graph::pass_stdlib(vm);
-    local_shadows::sampling::script_mod(vm);
-    if local_shadows::hardware_shadow_maps() {
-        local_shadows::hardware_sampling::script_mod(vm);
+    for (_, step) in script_mod_steps() {
+        step(vm);
     }
-    clustered::script_mod(vm);
-    fast_gi::script_mod(vm);
-    ssao::script_mod(vm);
-    makepad_render_graph::script_mod(vm);
-    smoke::script_mod(vm);
-    vfx::shader::script_mod(vm);
-    shaders::script_mod(vm);
-    local_shadows::script_mod(vm)
+    NIL
+}
+
+/// One module of the scene layer's registration: its name and what registers it.
+pub type ScriptModStep = (&'static str, fn(&mut ScriptVm) -> ScriptValue);
+
+/// The modules `script_mod` registers, one at a time in its order, for a host
+/// that spreads the registration over frames (`custom_material::Registration`).
+pub fn script_mod_steps() -> impl Iterator<Item = ScriptModStep> {
+    const BEFORE_SHADERS: &[ScriptModStep] = &[
+        // The shared Splash stdlib (`mod.shared`: sRGB, hashes) the shaders use.
+        ("pass_stdlib", makepad_render_graph::pass_stdlib),
+        ("shadow sampling", local_shadows::sampling::script_mod),
+        ("hardware shadow sampling", hardware_sampling),
+        ("clustered", clustered::script_mod),
+        ("fast_gi", fast_gi::script_mod),
+        ("ssao", ssao::script_mod),
+        ("cortao", cortao::script_mod),
+        ("still_aa", still_aa::script_mod),
+        ("render_graph", makepad_render_graph::script_mod),
+        ("smoke", smoke::script_mod),
+        ("vfx", vfx::shader::script_mod),
+    ];
+    const AFTER_SHADERS: &[ScriptModStep] = &[
+        ("volume_fog", volume_fog::script_mod),
+        ("gi screen fill", fast_gi::screen_fill_script_mod),
+        ("ssr", ssr::script_mod),
+        ("trample", trample::script_mod),
+        ("local_shadows", local_shadows::script_mod),
+    ];
+    fn hardware_sampling(vm: &mut ScriptVm) -> ScriptValue {
+        if local_shadows::hardware_shadow_maps() {
+            local_shadows::hardware_sampling::script_mod(vm);
+        }
+        NIL
+    }
+    BEFORE_SHADERS.iter().chain(shaders::SCRIPT_MOD_STEPS).chain(AFTER_SHADERS).copied()
 }

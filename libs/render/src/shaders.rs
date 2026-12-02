@@ -11,6 +11,8 @@ mod effects;
 mod sky_dome;
 mod skinned;
 mod pbr;
+mod traced;
+mod traced_volume;
 mod city;
 mod grass;
 mod foliage;
@@ -23,31 +25,45 @@ mod lm_depth;
 mod lm_gather;
 mod lm_encode;
 
-/// Register every scene shader block, in the order the single block used to
-/// declare them (later blocks spread earlier `mod.draw` objects).
-pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
-    mixins::script_mod(vm);
-    csm::script_mod(vm);
-    cube::script_mod(vm);
-    effects::script_mod(vm);
-    sky_dome::script_mod(vm);
-    skinned::script_mod(vm);
-    pbr::script_mod(vm);
-    city::script_mod(vm);
-    grass::script_mod(vm);
-    foliage::script_mod(vm);
-    splat::script_mod(vm);
-    impostor::script_mod(vm);
-    // The skin lane assigns render-material's IBL lookups by name
-    // (skinned_gpu.rs), so they exist before it is declared. Idempotent:
-    // custom_material.rs registers them again for the material programs.
+/// Every scene shader block, in the order the single block used to declare
+/// them (later blocks spread earlier `mod.draw` objects): `script_mod` runs
+/// them all, `crate::script_mod_steps` one at a time.
+pub(crate) const SCRIPT_MOD_STEPS: &[crate::ScriptModStep] = &[
+    ("shaders: mixins", mixins::script_mod),
+    ("shaders: csm", csm::script_mod),
+    ("shaders: cube", cube::script_mod),
+    ("shaders: effects", effects::script_mod),
+    ("shaders: sky_dome", sky_dome::script_mod),
+    ("shaders: skinned", skinned::script_mod),
+    ("shaders: pbr", pbr::script_mod),
+    // Both traced and skinned shaders use render-material's named IBL lookups.
+    ("shaders: material builtins", material_builtins),
+    ("shaders: traced", traced::script_mod),
+    ("shaders: traced volume", traced_volume::script_mod),
+    ("shaders: city", city::script_mod),
+    ("shaders: grass", grass::script_mod),
+    ("shaders: foliage", foliage::script_mod),
+    ("shaders: splat", splat::script_mod),
+    ("shaders: impostor", impostor::script_mod),
+    ("shaders: skinned_gpu", skinned_gpu::script_mod),
+    ("shaders: world", world::script_mod),
+    ("shaders: water", water::script_mod),
+    ("shaders: lm_depth", lm_depth::script_mod),
+    ("shaders: lm_gather", lm_gather::script_mod),
+    ("shaders: lm_encode", lm_encode::script_mod),
+];
+
+fn material_builtins(vm: &mut ScriptVm) -> ScriptValue {
     makepad_render_material::builtin::register(vm);
-    skinned_gpu::script_mod(vm);
-    world::script_mod(vm);
-    water::script_mod(vm);
-    lm_depth::script_mod(vm);
-    lm_gather::script_mod(vm);
-    lm_encode::script_mod(vm)
+    NIL
+}
+
+/// Register every scene shader block (`SCRIPT_MOD_STEPS`).
+pub fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
+    for (_, step) in SCRIPT_MOD_STEPS {
+        step(vm);
+    }
+    NIL
 }
 
 /// The concatenated shader source, for the tests that pin shader text.
@@ -323,9 +339,9 @@ pub struct DrawSceneSkinned {
     pub prelit: f32,
     /// x = 1: the base-colour texture's glTF sampler asks for NEAREST
     /// magnification, so a texel larger than a pixel draws as a hard square
-    /// (the classic games' look); minified texels stay filtered. y unused
-    /// (keeps the payload a multiple of eight bytes). Set per draw from the
-    /// layer's material; 0 everywhere else draws exactly as before.
+    /// (the classic games' look); minified texels stay filtered.
+    /// x = 3: MSDF text; x = 4: MSDF text with per-copy plate digits.
+    /// Set per draw from the layer's material; 0 draws exactly as before.
     /// y = the PBR lane's shading terms (`makepadShading`), packed as
     /// rim * 255 * 65536 + clearcoat * 255 * 256 + flake * 255 (0 = plain;
     /// `MaterialSurface::packed_shading`).
@@ -828,6 +844,10 @@ pub struct DrawLmSunDepth {
     /// = the whole target (every atlas pass).
     #[live(vec4(1.0, 1.0, 0.0, 0.0))]
     pub tile_a: Vec4f,
+    /// The host's per-element lookup in the cascades: (map width, map height, texels per
+    /// element, enable). See [`crate::Renderer::set_element_lookup`].
+    #[live]
+    pub elem_ctl: Vec4f,
     #[live]
     pub morph_ctl: Vec4f,
     #[live]
@@ -847,6 +867,20 @@ pub struct DrawLmSunDepth {
     #[live]
     pub morph_weights7: Vec4f,
 
+}
+
+/// A traced layer in a cascade, with the same projection, tile and depth window as
+/// [`DrawLmSunDepth`]. The fitted z row points along the incoming light ray.
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawTracedSun {
+    #[deref] pub draw_vars: DrawVars,
+    #[live] pub transform: Mat4f,
+    #[live(vec4(1.0, 0.0, 0.0, 0.0))] pub sun_rx: Vec4f,
+    #[live(vec4(0.0, 1.0, 0.0, 0.0))] pub sun_ry: Vec4f,
+    #[live(vec4(0.0, 0.0, 1.0, 0.0))] pub sun_rz: Vec4f,
+    #[live(vec4(1.0, 1.0, 0.0, 0.0))] pub tile_a: Vec4f,
+    #[live] pub flip_a: Vec4f,
 }
 
 /// [`DrawLmSunDepth`] for cut-out casters (leaf cards, fences): the same
@@ -1212,6 +1246,217 @@ pub struct DrawLmTopDilate {
 /// the window would darken at all must carry a blocker height.
 pub const LM_SUN_SOFT: (f32, f32) = (0.2, 0.8);
 
+/// Compile the same draw object with the WebGL2 instance layout used by the browser.
+#[cfg(test)]
+pub(crate) fn compile_scene_webgl2(vm: &mut ScriptVm, program: ScriptObject, name: &str)
+    -> makepad_draw::makepad_platform::makepad_script::shader_compile::CompiledShader
+{
+    use makepad_draw::makepad_platform::makepad_script::{
+        shader_backend::ShaderBackend, shader_compile::{compile_shader, ShaderCompileOptions},
+    };
+    let opts = ShaderCompileOptions::new(ShaderBackend::Glsl, false, false, true, false);
+    let compiled = compile_shader(vm, program, &opts);
+    let view = compiled.view();
+    assert!(!view.has_errors, "{name} WebGL2: {}", view.error_report);
+    assert!(!view.glsl_vertex.is_empty() && !view.glsl_fragment.is_empty(), "{name}: missing WebGL2 stages");
+    compiled
+}
+
+#[cfg(test)]
+pub(crate) fn check_scene_backends(vm: &mut ScriptVm, program: ScriptObject, name: &str) {
+    inspect_scene_backends(vm, program, name, None);
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_scene_backends(vm: &mut ScriptVm, program: ScriptObject, name: &str, traced_ssr: Option<bool>) {
+    inspect_draw_backends(vm, program, name, traced_ssr.map(TracedOutput::Scene));
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum TracedOutput {
+    Scene(bool),
+    SceneInside(bool),
+    Sun,
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_draw_backends(vm: &mut ScriptVm, program: ScriptObject, name: &str, traced: Option<TracedOutput>) {
+    use makepad_draw::makepad_platform::makepad_script::{
+        shader_backend::ShaderBackend, shader_compile::{compile_shader, ShaderCompileOptions},
+    };
+    for (target, backend) in [
+        ("Metal", ShaderBackend::Metal), ("HLSL", ShaderBackend::Hlsl),
+        ("GL", ShaderBackend::Glsl), ("GLES", ShaderBackend::Glsl),
+        ("SPIR-V", ShaderBackend::Glsl), ("WGSL", ShaderBackend::Wgsl),
+    ] {
+        let mut opts = ShaderCompileOptions::new(backend, false, matches!(target, "SPIR-V" | "WGSL"), false, false);
+        opts.gles_complete = target == "GLES";
+        opts.xr = target == "SPIR-V";
+        let inside = matches!(traced, Some(TracedOutput::SceneInside(_)));
+        opts.pick = matches!(traced, Some(TracedOutput::Scene(_) | TracedOutput::SceneInside(_))) && backend == ShaderBackend::Metal;
+        let compiled = compile_shader(vm, program, &opts);
+        let view = compiled.view();
+        assert!(!view.has_errors, "{name} {target}: {}", view.error_report);
+        if opts.xr {
+            let result = view.spirv.expect("SPIR-V compiler output").view();
+            assert!(result.error.is_none(), "{name} SPIR-V: {:?}", result.error);
+            for stage in &result.stages {
+                assert!(!stage.vertex.is_empty() && !stage.fragment.is_empty(), "{name}: incomplete SPIR-V program");
+                if traced.is_some() {
+                    use makepad_draw::makepad_platform::makepad_script::makepad_shader::spirv::*;
+                    // Walk instructions after the five-word module header. An operand
+                    // with the value of an opcode is not an instruction.
+                    let mut words = &stage.fragment[5..];
+                    let mode = if inside { EXEC_MODE_DEPTH_LESS } else { EXEC_MODE_DEPTH_GREATER };
+                    let (mut replacing, mut depth_mode, mut kill) = (false, false, false);
+                    let (mut volume, mut fetch) = (false, false);
+                    let mut location_zero = Vec::new();
+                    let (mut scratch, mut depth) = (None, None);
+                    let (mut writes_scratch, mut writes_depth) = (false, false);
+                    while let Some(&header) = words.first() {
+                        let size = (header >> 16) as usize;
+                        assert!(size > 0 && size <= words.len(), "{name}: invalid SPIR-V instruction length");
+                        match (header & 0xffff, &words[1..size]) {
+                            (OP_EXECUTION_MODE, [_, EXEC_MODE_DEPTH_REPLACING]) => replacing = true,
+                            (OP_EXECUTION_MODE, [_, value]) if *value == mode => depth_mode = true,
+                            (OP_KILL, []) => kill = true,
+                            (OP_TYPE_IMAGE, [_, _, DIM_3D, _, 0, ..]) => volume = true,
+                            (OP_IMAGE_FETCH, _) => fetch = true,
+                            (OP_DECORATE, [id, DECO_LOCATION, 0]) => location_zero.push(*id),
+                            (OP_DECORATE, [id, DECO_BUILT_IN, BUILTIN_FRAG_DEPTH]) => depth = Some(*id),
+                            (OP_VARIABLE, [_, id, SC_OUTPUT, ..]) if location_zero.contains(id) => scratch = Some(*id),
+                            (OP_STORE, [id, ..]) => {
+                                writes_scratch |= scratch == Some(*id);
+                                writes_depth |= depth == Some(*id);
+                            }
+                            _ => {}
+                        }
+                        words = &words[size..];
+                    }
+                    assert!(replacing && depth_mode && kill, "{name}: SPIR-V needs DepthReplacing, depth mode {mode} and OpKill");
+                    if matches!(traced, Some(TracedOutput::Sun)) {
+                        assert!(volume && fetch, "{name}: SPIR-V needs an integer fetch from the tile volume");
+                        assert!(writes_depth && writes_scratch, "{name}: SPIR-V must store FragDepth and color 0");
+                    }
+                }
+            }
+        } else if backend == ShaderBackend::Glsl {
+            assert!(!view.glsl_vertex.is_empty() && !view.glsl_fragment.is_empty(), "{name}: missing {target} stages");
+        } else {
+            assert!(!view.combined.is_empty(), "{name}: no {target} program");
+        }
+        if let Some(output) = traced.filter(|_| !opts.xr) {
+            let (source, depth, discard) = match backend {
+                ShaderBackend::Metal => (view.combined, if inside { "[[depth(less)]]" } else { "[[depth(greater)]]" }, "discard_fragment();"),
+                ShaderBackend::Hlsl => (view.combined, if inside { "SV_DepthLessEqual" } else { "SV_DepthGreaterEqual" }, "discard;"),
+                ShaderBackend::Glsl => (view.glsl_fragment, "gl_FragDepth =", "discard;"),
+                ShaderBackend::Wgsl => (view.combined, "@builtin(frag_depth)", "discard;"),
+                _ => unreachable!(),
+            };
+            let check = |source: &str| {
+                assert!(source.contains(depth), "{name} {target}: missing {depth}");
+                let body = lowered_fn_body(source, "fragment").expect("traced fragment entry");
+                let (face, hit) = body.split_once(if inside { "io_traced_hit_interval(" } else { "io_traced_hit(" })
+                    .expect("entry calls the hit hook");
+                let reject = match output {
+                    TracedOutput::Scene(_) | TracedOutput::SceneInside(_) => {
+                        let (before_planes, ray) = face.split_once("io_trace_model_plane(").expect("scene pulls back the pixel planes");
+                        let (before_ndc, _) = before_planes.split_once("io_trace_ndc(").expect("scene ray starts at the fragment pixel");
+                        if inside {
+                            assert_eq!(face.matches("io_trace_model_plane(").count(), 2, "{name} {target}: only the pixel planes are built in the fragment");
+                            assert_eq!(ray.matches("io_trace_slab(").count(), 3, "{name} {target}: near point slab test");
+                            let vertex_source = if backend == ShaderBackend::Glsl { view.glsl_vertex } else { source };
+                            let vertex = lowered_fn_body(vertex_source, "vertex").expect("Inside vertex");
+                            let (plane, cull) = vertex.split_once("io_trace_inside_cull_box(").expect("tile cull");
+                            let (culled, live) = cull.split_once("return;").expect("culled vertex exits");
+                            let (side_cull, _) = live.split_once("io_trace_model_eye(").expect("surviving tile builds the eye");
+                            let position = if backend == ShaderBackend::Wgsl { "(2.0f, 2.0f, 2.0f, 1.0f)" } else { "(2.0, 2.0, 2.0, 1.0)" };
+                            assert!(plane.contains("io_trace_model_plane(") && culled.contains("vtx_pos =") && culled.contains(position)
+                                && side_cull.contains("vtx_pos =") && side_cull.contains(position) && side_cull.contains("return;"),
+                                "{name} {target}: reject outside tiles before building the eye");
+                            assert_eq!(side_cull.matches("io_trace_inside_outside_plane(").count(), 4, "{name} {target}: four frustum sides");
+                        } else { assert!(ray.contains("io_trace_face_point("), "{name} {target}: march starts on the pixel ray's entry plane"); }
+                        before_ndc.split_once("io_trace_raster_plane(").expect("raster selects the box plane before the ray build").1
+                    }
+                    TracedOutput::Sun => face.split_once("io_trace_entry_face(").expect("Sun checks its entry face").1,
+                };
+                let (_, after_face) = reject.split_once(discard).unwrap_or_else(|| panic!("{name} {target}: wrong face reaches the hit hook"));
+                let (miss, surface) = hit.split_once("frag_depth_out =").expect("entry writes hit depth");
+                let (_, after_miss) = miss.split_once(discard).unwrap_or_else(|| panic!("{name} {target}: miss must discard before writing depth"));
+                if backend != ShaderBackend::Wgsl {
+                    for (site, after) in [("back face", after_face), ("miss", after_miss)] {
+                        assert_eq!(after.split_whitespace().next(), Some("return;"), "{name} {target}: {site} discard must exit immediately");
+                    }
+                }
+                match output {
+                    TracedOutput::Scene(_) | TracedOutput::SceneInside(_) => {
+                        assert!(surface.contains("io_trace_shade_hit(") &&
+                            lowered_fn_body(source, "trace_shade_hit").is_some_and(|s| s.contains("io_shade_mr_surface_at(")),
+                            "{name} {target}: missing shared surface shading");
+                        assert!(surface.trim_start().starts_with(if inside { "min(" } else { "max(" }),
+                            "{name} {target}: conservative hit depth");
+                    }
+                    TracedOutput::Sun => {
+                        let (material_load, load) = match backend {
+                            ShaderBackend::Metal => ("tex_trace_volume.read(uint3(", ".read(uint3("),
+                            ShaderBackend::Hlsl => ("tex_trace_volume.Load(int4(", ".Load(int4("),
+                            ShaderBackend::Glsl => ("texelFetch(tex_trace_volume,", "texelFetch("),
+                            ShaderBackend::Wgsl => ("textureLoad(tex_trace_volume,", "textureLoad("),
+                            _ => unreachable!(),
+                        };
+                        let march = lowered_fn_body(source, "traced_hit_interval").or_else(|| lowered_fn_body(source, "traced_hit"))
+                            .expect("tile intersection");
+                        assert_eq!(march.matches(material_load).count(), 1, "{name} {target}: one material volume load");
+                        assert!(march.matches(load).count() <= 2 && !source.contains("tex_trace_palette"),
+                            "{name} {target}: the cascade walk may also read a coarse volume");
+                        let before_depth = test_source(miss);
+                        assert!(before_depth.lines().any(|line| line.contains("l_z01") && line.contains("l_hit.x")),
+                            "{name} {target}: cascade z01 must include the traced hit distance");
+                        let depth_and_color = test_source(surface);
+                        let (depth, color) = depth_and_color.split_once("frag_fb0 =").expect("Sun scratch output");
+                        assert!(depth.contains("io_cascade_depth(") && depth.contains("l_z01") && color.contains("(l_z01,"),
+                            "{name} {target}: depth needs the windowed hit and scratch color needs the raw hit");
+                    }
+                }
+            };
+            check(source);
+            if opts.pick {
+                let (TracedOutput::Scene(reflections) | TracedOutput::SceneInside(reflections)) = output else { unreachable!() };
+                let pick = view.pick_code.expect("Metal pick program");
+                check(pick);
+                let (_, entry) = pick.split_once("fragment PickOut fragment_main(").expect("Metal pick entry point");
+                assert!(entry.contains("io_fragment(") && pick.contains("o.frag_depth = c.frag_depth;"),
+                    "{name}: Metal pick must forward the surface depth alongside the pick ID");
+                for color in ["[[color(1)]]", "[[color(2)]]"] {
+                    assert_eq!(source.contains(color), reflections, "{name}: Metal reflection output {color}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn check_vertex_input_budget(cx: &Cx, vars: &DrawVars, name: &str) {
+    let id = vars.draw_shader_id.unwrap_or_else(|| panic!("{name} registered"));
+    let mapping = &cx.draw_shaders[id.index].mapping;
+    // One input register per element, and a matrix is one
+    // element per row: what the vertex declaration spends.
+    let instance_elements: usize = mapping
+        .instances
+        .inputs
+        .iter()
+        .chain(mapping.dyn_instances.inputs.iter())
+        .map(|input| if input.slots > 4 { input.slots.div_ceil(4) } else { 1 })
+        .sum();
+    let geometry_elements = mapping.geometries.total_slots.div_ceil(4);
+    assert!(
+        instance_elements + geometry_elements <= 30,
+        "{name}: {instance_elements} instance + {geometry_elements} geometry vertex inputs, \
+         and fxc adds two system values on top of a vs_5_0 limit of 32"
+    );
+}
+
 /// The body of the function `name` in a lowered shader source a compile
 /// test emitted (GLSL and HLSL both define it as `io_<name>(`): the lines
 /// between its opening line and its closing brace.
@@ -1279,9 +1524,92 @@ mod lowered_source_tests {
 }
 
 #[cfg(test)]
-mod shader_registration_tests {
+pub(crate) fn test_sky_hook(vm: &mut ScriptVm, kinds: &[crate::custom_sky::SkyKind]) -> crate::custom_sky::SkyHook {
+    use makepad_draw::makepad_platform::makepad_script::script_eval;
+    if vm.value(vm.modules(), id!(widgets)).as_object().is_none() {
+        makepad_draw::script_mod(vm);
+        vm.heap_mut().new_module(id!(prelude));
+        script_eval!(vm, {
+            mod.prelude.widgets_internal = { ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw: mod.draw }
+        });
+        vm.heap_mut().new_module(id!(widgets));
+    }
+    let pixel = script_eval!(vm, {
+        use mod.prelude.widgets_internal.*
+        let paint = fn(dir: vec3, base: vec3) -> vec3 {
+            return base + self.params.xyz * (dot(dir, self.sky_sun()) + sin(self.sky_time()))
+        }
+        paint
+    }).as_object().expect("sky function");
+    crate::custom_sky::SkyHook::build(vm, pixel, kinds, Vec4f::default()).expect("compile sky hook")
+}
+
+#[cfg(test)]
+pub(crate) mod shader_registration_tests {
     use super::*;
     use makepad_draw::makepad_platform::makepad_script::script_eval;
+
+    // Count only allocations on the thread taking the two readings. Other renderer tests
+    // can prepare shaders and textures concurrently. The web has its own global allocator.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) mod allocations {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! { static COUNT: Cell<usize> = const { Cell::new(0) }; }
+
+        pub(crate) fn count() -> usize { COUNT.with(Cell::get) }
+
+        fn note() { let _ = COUNT.try_with(|c| c.set(c.get().wrapping_add(1))); }
+
+        struct Counting;
+        #[global_allocator]
+        static ALLOCATOR: Counting = Counting;
+
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note();
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                note();
+                unsafe { System.alloc_zeroed(layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+                note();
+                unsafe { System.realloc(ptr, layout, size) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+    }
+
+    #[test]
+    fn splat_relief_marches_only_inside_its_uniform_gate() {
+        let source = include_str!("shaders/splat.rs");
+        let gate = "if self.splat_relief_on > 0.5 {";
+        let start = source.find(gate).expect("draw-wide relief gate") + gate.len();
+        let mut depth = 1;
+        let end = source[start..].char_indices().find_map(|(i, c)| {
+            if c == '{' { depth += 1; }
+            if c == '}' { depth -= 1; }
+            (depth == 0).then_some(start + i)
+        }).expect("closed relief gate");
+        let gated = &source[start..end];
+        for call in ["self.splat_relief_trace(", "self.splat_relief_shadow("] {
+            assert_eq!(source.matches(call).count(), 1, "one {call} call site");
+            assert_eq!(gated.matches(call).count(), 1, "{call} must be inside the gate");
+        }
+        assert!(gated.contains("surface_param.x > 0.0 && dist < 20.0"), "visible layer and distance gate");
+        assert!(gated.contains("self.splat_relief_steps"), "the relief gate reads the tier's step ceiling");
+        assert!(gated.lines().any(|line| line.contains("self.splat_relief_trace(") && line.contains(", steps,")), "the gated trace call passes the step count");
+        let signature = source.lines().find(|line| line.contains("splat_relief_trace: fn(")).expect("relief trace signature");
+        assert!(signature.contains("steps: float") && !signature.contains("nv: float"), "the trace takes its step count from the caller");
+        assert!(gated.contains("if dist < 8.0"), "self shadow is near-only");
+        assert!(source.contains("for i in 0..24") && source.contains("for i in 0..4"), "constant march bounds");
+        assert!(source.contains("smoothstep(12.0, 20.0, dist)") && source.contains("smoothstep(0.1391731, 0.2756374, nv)"), "distance and grazing fades");
+    }
 
     /// The hard budget the scene lanes sit against, pinned so that adding
     /// one `#[live]` field cannot silently cross it again.
@@ -1323,23 +1651,7 @@ mod shader_registration_tests {
                 ("DrawSceneSkinnedGpu", DrawSceneSkinnedGpu::script_new_with_default(vm).draw_vars),
             ];
             for (name, vars) in shaders {
-                let id = vars.draw_shader_id.unwrap_or_else(|| panic!("{name} registered"));
-                let mapping = &vm.cx().draw_shaders[id.index].mapping;
-                // One input register per element, and a matrix is one
-                // element per row: what the vertex declaration spends.
-                let instance_elements: usize = mapping
-                    .instances
-                    .inputs
-                    .iter()
-                    .chain(mapping.dyn_instances.inputs.iter())
-                    .map(|input| if input.slots > 4 { input.slots.div_ceil(4) } else { 1 })
-                    .sum();
-                let geometry_elements = mapping.geometries.total_slots.div_ceil(4);
-                assert!(
-                    instance_elements + geometry_elements <= 30,
-                    "{name}: {instance_elements} instance + {geometry_elements} geometry vertex inputs, \
-                     and fxc adds two system values on top of a vs_5_0 limit of 32"
-                );
+                super::check_vertex_input_budget(vm.cx(), &vars, name);
             }
         });
     }
@@ -1427,6 +1739,66 @@ mod shader_registration_tests {
             assert!(setup_errors.is_empty(), "script setup errors: {setup_errors:#?}");
             assert!(errors.is_empty(), "env background: {errors}");
             assert_env_background_sources(vm);
+
+            use crate::custom_sky::SkyKind::{Analytic, Environment, Gradient};
+            let mut renderer = crate::Renderer::default();
+            renderer.set_sky_hook(Some(test_sky_hook(vm, &[Gradient, Analytic, Environment])));
+            let frame = vec4(0.0, 1.0, 0.0, 1.0);
+            let params = vec4(0.25, 0.5, 2.0, 3.0);
+            let mut ids = [None; 3];
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let before = allocations::count();
+                drop(std::hint::black_box(Box::new(1u8)));
+                assert!(allocations::count() > before, "the counter must see allocations on this thread");
+            }
+            for expected in [Vec4f::default(), params] {
+                #[cfg(not(target_arch = "wasm32"))]
+                let before = allocations::count();
+                renderer.set_sky_params(expected);
+                #[cfg(not(target_arch = "wasm32"))]
+                assert_eq!(allocations::count(), before, "changing sky params allocated");
+                let mut hook = renderer.set_sky_hook(None).unwrap();
+                for (index, kind) in [Gradient, Analytic, Environment].into_iter().enumerate() {
+                    let vars = match kind {
+                        Gradient => &hook.gradient(vm.cx(), frame).unwrap().cube.draw_vars,
+                        Analytic => &hook.analytic(vm.cx(), frame).unwrap().cube.draw_vars,
+                        Environment => &hook.environment(vm.cx(), frame).unwrap().draw_vars,
+                    };
+                    let id = vars.draw_shader_id.expect("derived sky shader");
+                    let (offset, slots) = vars.uniform_range(vm.cx(), live_id!(params)).expect("the hook reads params");
+                    assert_eq!(&vars.dyn_uniforms[offset..offset + slots], &[expected.x, expected.y, expected.z, expected.w]);
+                    if let Some(previous) = ids[index] {
+                        assert_eq!(id, previous, "{kind:?}: live params keep the shader");
+                        continue;
+                    }
+                    ids[index] = Some(id);
+                    let mapping = &vm.cx().draw_shaders[id.index].mapping;
+                    match kind {
+                        Analytic => assert_eq!(mapping.textures[0].id, live_id!(star_tex)),
+                        Environment => {
+                            assert_eq!(mapping.textures[0].id, live_id!(detail_map));
+                            assert_eq!(mapping.textures[1].id, live_id!(env_tex));
+                        }
+                        Gradient => {}
+                    }
+                    let program = mapping.source.as_object();
+                    for backend in ["metal", "hlsl", "glsl", "wgsl"] {
+                        let result = script_eval!(vm, {mod.shader.test_compile_draw_source(#(program), #(backend), false)});
+                        let source = vm.heap().string_with(result, |_, s| s.to_string()).expect("shader source");
+                        assert!(!source.starts_with("ERRORS:") && source.contains("sky_paint"), "{kind:?} {backend}: {source}");
+                    }
+                }
+                renderer.set_sky_hook(Some(hook));
+            }
+            assert!(vm.take_errors().is_empty(), "sky variants must compile without script errors");
+            let wrong_rgb = script_eval!(vm, {
+                use mod.prelude.widgets_internal.*
+                let paint = fn(dir: vec3, base: vec3) { return vec4(base, 1.0) }
+                paint
+            }).as_object().expect("sky function");
+            assert!(crate::custom_sky::SkyHook::build(vm, wrong_rgb, &[Gradient], params).is_err(),
+                "a four-channel result must fail during lowering");
         });
     }
 
@@ -1516,6 +1888,7 @@ mod shader_registration_tests {
             // here it is registered explicitly (builtin's mat_ibl_* are in
             // by custom_material::register).
             crate::renderer::ibl::script_mod(vm);
+            crate::trample::script_mod(vm);
 
             // These shaders write numeric payloads (including negatives and
             // triangle ids), not display colors. A successful shader compile
@@ -1604,6 +1977,18 @@ mod shader_registration_tests {
                 assert!(!source.starts_with("ERRORS:"),"{name}: {source}");
                 assert!(source.contains("gi_"),"{name}: missing GI code");
             }
+            // The trampled-grass field's passes (crate::trample) on every backend.
+            for (name,result) in [
+                ("trample feedback GLSL",script_eval!(vm,{mod.shader.test_compile_draw_source(mod.draw.DrawTrampleFeedback,"glsl",false)})),
+                ("trample feedback HLSL",script_eval!(vm,{mod.shader.test_compile_draw_source(mod.draw.DrawTrampleFeedback,"hlsl",false)})),
+                ("trample feedback Metal",script_eval!(vm,{mod.shader.test_compile_draw_source(mod.draw.DrawTrampleFeedback,"metal",false)})),
+                ("trample stamp GLSL",script_eval!(vm,{mod.shader.test_compile_draw_source(mod.draw.DrawTrampleStamp,"glsl",false)})),
+                ("trample stamp HLSL",script_eval!(vm,{mod.shader.test_compile_draw_source(mod.draw.DrawTrampleStamp,"hlsl",false)})),
+                ("trample stamp Metal",script_eval!(vm,{mod.shader.test_compile_draw_source(mod.draw.DrawTrampleStamp,"metal",false)})),
+            ] {
+                let source=vm.heap().string_with(result,|_heap,value|value.to_string()).unwrap();
+                assert!(!source.starts_with("ERRORS:"),"{name}: {source}");
+            }
             for (name,result) in [
                 ("sun depth GLSL",script_eval!(vm,{mod.shader.test_compile_draw_source(mod.draw.DrawLmSunDepth,"glsl",false)})),
                 ("skin depth GLSL",script_eval!(vm,{mod.shader.test_compile_draw_source(mod.draw.DrawLmSunDepthSkinned,"glsl",false)})),
@@ -1627,8 +2012,7 @@ mod shader_registration_tests {
             assert!(!textures.iter().any(|t|t.id==live_id!(gi_positions)||t.id==live_id!(gi_movers)),"GI preparation textures leaked into the scene shader");
             assert!(textures.iter().any(|texture|texture.id==live_id!(gi_field)));
             assert_eq!(textures[8].id, live_id!(cluster_data));
-            assert_eq!(textures[9].id, live_id!(local_shadow_data));
-            assert_eq!(textures[10].id, live_id!(local_shadow_map));
+            assert_eq!(textures[9].id, live_id!(local_shadow_map));
             assert!(textures.iter().any(|texture|texture.id==live_id!(orm_map)));
             assert!(textures.iter().any(|texture|texture.id==live_id!(morph_map)));
             // The grass lane instantiates (its field rides the instance
@@ -1664,12 +2048,22 @@ mod shader_registration_tests {
                 ("foliage", DrawSceneFoliageLit::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
                 ("splat", DrawSceneSplat::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
                 ("impostor", DrawSceneImpostor::script_new_with_default(vm).pbr.skinned.draw_vars.draw_shader_id),
+                ("skin", DrawSceneSkinnedGpu::script_new_with_default(vm).draw_vars.draw_shader_id),
+                ("terrain", DrawSceneTerrain::script_new_with_default(vm).draw_vars.draw_shader_id),
             ];
             for (name, id) in lanes {
                 let m = &vm.cx().draw_shaders[id.expect("registered").index].mapping;
                 let n = m.geometries.total_slots.div_ceil(4);
                 let limit = makepad_draw::makepad_platform::draw_shader_layout::MAX_VERTEX_ATTRIBUTES;
                 assert!(n <= limit, "{name}: {n} geometry vertex attributes (the limit is {limit})");
+                // Every family's textures fit a draw call's bindings (one more and the draw list
+                // indexes past them), and all but the vertex-only morph map fit WebGL2's 16
+                // fragment units.
+                let names: Vec<String> = m.textures.iter().map(|t| format!("{:?}", t.id)).collect();
+                let slots = makepad_draw::makepad_platform::DRAW_CALL_TEXTURE_SLOTS;
+                assert!(m.textures.len() <= slots, "{name}: {} textures, a draw call binds {slots}: {names:?}", m.textures.len());
+                let fragment = m.textures.iter().filter(|t| t.id != live_id!(morph_map)).count();
+                assert!(fragment <= 16, "{name}: {fragment} fragment textures (WebGL2 guarantees 16): {names:?}");
             }
         });
     }
@@ -1750,17 +2144,19 @@ mod skin_ibl_tests {
             ] {
                 let source = test_source(&vm.heap().string_with(result, |_heap, value| value.to_string()).unwrap());
                 assert!(!source.starts_with("ERRORS:"), "{name}: {source}");
-                assert!(source.contains("mat_ibl_sky_env") && source.contains("mat_ibl_ambient"), "{name}: the IBL lookups are in the surface path");
+                assert!(source.contains("mat_ibl_lookup") && source.contains("mat_ibl_ambient"), "{name}: the IBL lookups are in the surface path");
                 assert!(source.contains("detail_map"), "{name}: the atlas is sampled");
                 assert!(source.contains("cluster_lights"), "{name}: the clustered lights stay");
                 // The lane takes both lookups through render-material's
                 // lane functions, which carry its control (ibl_ctl): the
                 // lane's scale on the reflection and on the fill (y), and
                 // the fill from the map only while the switch is set (z),
-                // else the fill the lane had (an authored ambient, the
-                // gathered GI).
-                let reflection = lowered_fn_body(&source, "mat_ibl_lane_sky_env").unwrap_or_else(|| panic!("{name}: no lane reflection lookup"));
-                assert!(reflection.contains("mat_ibl_sky_env(p_r, p_rough) * ") && reflection.contains("ibl_ctl.y"), "{name}: the reflection lookup carries the lane's scale: {reflection}");
+                // else the fill the lane had (an authored ambient).
+                let reflection = lowered_fn_body(&source, "mat_ibl_lane_sky_env_lit").unwrap_or_else(|| panic!("{name}: no lane reflection lookup"));
+                assert!(reflection.contains("mat_ibl_lookup(p_r, p_rough)") && reflection.contains("ibl_ctl.y"), "{name}: the reflection lookup carries the lane's scale: {reflection}");
+                assert!(reflection.contains("key_spec.y") && reflection.contains("p_vis"), "{name}: the reflection takes the key's share out by the lobe's visibility, only with a Map key: {reflection}");
+                assert!(reflection.contains("key_tint"), "{name}: the reflection uses the key's colour and measured fit: {reflection}");
+                assert!(reflection.contains("l_e.xyz - ((l_d * l_lum) * l_kk)"), "{name}: the removal is the exact-at-zero form e - (d L) kk: {reflection}");
                 let fill = lowered_fn_body(&source, "mat_ibl_lane_ambient").unwrap_or_else(|| panic!("{name}: no lane fill lookup"));
                 assert!(fill.contains("mat_ibl_ambient(p_n, p_a) * ") && fill.contains("ibl_ctl.y"), "{name}: the fill lookup carries the lane's scale: {fill}");
                 assert!(fill.contains("ibl_ctl.z > 0.5") && fill.contains("return p_a;"), "{name}: the fill is the map's only while the switch is set, else the lane's own: {fill}");
@@ -1779,9 +2175,9 @@ mod skin_ibl_tests {
                 // (`uni_<name>`, `io_<name>`).
                 let (switch, f) = ("if ((uni_ibl_ctl.x > 0.5)) {", "io_");
                 assert_eq!(source.matches("ibl_ctl.x > 0.5").count(), 2, "{name}: the switch set turns the lookups on, once in the surface path and once in the coat");
-                assert!(pixel.contains(&format!("{switch}\nl_environment = {f}mat_ibl_lane_sky_env(normalize(l_reflection), l_rough);\n")), "{name}: under the switch the surface reflects the map along its reflection, at its roughness: {pixel}");
+                assert!(pixel.contains(&format!("{switch}\nl_environment = {f}mat_ibl_lane_sky_env_lit(normalize(l_reflection), l_rough, l_sun_vis);\n")), "{name}: under the switch the surface reflects the map along its reflection, at its roughness, with its lobe's visibility: {pixel}");
                 assert!(pixel.contains(&format!("\nl_fill = {f}mat_ibl_lane_ambient(l_n, l_fill);\n}}\n")), "{name}: under the switch the surface fills from the map along its normal, over the fill it had, and the block ends: {pixel}");
-                assert!(coat.contains(&format!("{switch}\nl_env = {f}mat_ibl_lane_sky_env(normalize(l_r), 0.03);\n}}\n")), "{name}: under the switch the coat reflects the map along its own reflection, as a lacquer: {coat}");
+                assert!(coat.contains(&format!("{switch}\nl_env = {f}mat_ibl_lane_sky_env_lit(normalize(l_r), 0.03, p_sun_vis);\n}}\n")), "{name}: under the switch the coat reflects the map along its own reflection, as a lacquer, with its glint's visibility: {coat}");
                 // Nothing in the lane's pixel stage takes a raw lookup.
                 for (stage, body) in [("pixel", &pixel), ("toy_coat", &coat)] {
                     assert!(!body.contains("io_mat_ibl_sky_env(") && !body.contains("io_mat_ibl_ambient("), "{name}: {stage} takes a lookup at the map's raw scale");

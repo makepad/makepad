@@ -161,6 +161,7 @@ impl RecBuffer {
         self.w_vec3(m.tangent_velocity);
         self.w_u64(m.user_material_id);
         self.w_u32(m.custom_color);
+        self.w_f32(m.yield_force);
     }
 }
 
@@ -198,6 +199,7 @@ pub enum GeometryKind {
     Mesh = 1,
     HeightField = 2,
     Compound = 3,
+    BoxSet = 4,
 }
 
 pub fn geometry_kind_from_u8(v: u8) -> Option<GeometryKind> {
@@ -206,6 +208,7 @@ pub fn geometry_kind_from_u8(v: u8) -> Option<GeometryKind> {
         1 => Some(GeometryKind::Mesh),
         2 => Some(GeometryKind::HeightField),
         3 => Some(GeometryKind::Compound),
+        4 => Some(GeometryKind::BoxSet),
         _ => None,
     }
 }
@@ -254,7 +257,9 @@ pub fn intern_geometry(reg: &mut GeometryRegistry, kind: GeometryKind, content_h
         let mut idx = head as i32;
         while idx != NULL_INDEX {
             let e = &reg.entries[idx as usize];
-            if e.bytes == bytes {
+            // Keep the legacy kinds' byte-identity rule. A set needs a slot
+            // handled by its own decoder even if another blob has the same bytes.
+            if e.bytes == bytes && (e.kind == GeometryKind::BoxSet) == (kind == GeometryKind::BoxSet) {
                 // Duplicate: return the existing id
                 return e.id;
             }
@@ -296,6 +301,7 @@ pub struct Recording {
     /// Union of world bounds over every recorded step, written at stop.
     pub accumulated_bounds: AABB,
     pub have_bounds: bool,
+    box_set_geometry_changed: bool,
 }
 
 /// Query tag from QueryFilter (C: b3RecTag). Stored once per key in the
@@ -313,6 +319,13 @@ pub struct RecTag {
 impl Recording {
     pub fn new() -> Recording {
         Recording::default()
+    }
+
+    pub(crate) fn mark_box_set_unsupported(&mut self) {
+        if !self.box_set_geometry_changed {
+            self.box_set_geometry_changed = true;
+            crate::core::log("Recording unavailable: box set geometry changed during capture.");
+        }
     }
 }
 
@@ -557,6 +570,13 @@ pub fn rec_intern_mesh(rec: &mut Recording, mesh: &Arc<MeshData>) -> u32 {
     intern_geometry(&mut rec.registry, GeometryKind::Mesh, h, bytes)
 }
 
+pub(crate) fn rec_intern_box_set(rec: &mut Recording, set: &crate::box_set::BoxSetData) -> u32 {
+    let mut buf = RecBuffer::new();
+    set.write_snapshot(&mut buf);
+    let h = hash64_blob(&buf.data);
+    intern_geometry(&mut rec.registry, GeometryKind::BoxSet, h, buf.data)
+}
+
 pub fn rec_intern_height_field(rec: &mut Recording, hf: &Arc<HeightFieldData>) -> u32 {
     let mut buf = RecBuffer::new();
     ser_height_field_data(&mut buf, hf);
@@ -610,7 +630,7 @@ pub const SNAP_FNV_PRIME: u64 = 1099511628211;
 
 // Magic 'B3RC' in little-endian (C: B3_REC_MAGIC)
 pub const REC_MAGIC: u32 = 0x43523342;
-pub const REC_VERSION_MAJOR: u16 = 3;
+pub const REC_VERSION_MAJOR: u16 = 4;
 pub const REC_VERSION_MINOR: u16 = 0;
 
 /// Fixed header size (C: sizeof(b3RecHeader) == 48).
@@ -715,6 +735,8 @@ pub enum RecOp {
     ShapeSetSphere = 0x59,
     ShapeSetCapsule = 0x5A,
     ShapeApplyWind = 0x5B,
+    ShapeSetMeshMaterial = 0x5C,
+    ShapeAppendMeshMaterial = 0x5D,
 
     Step = 0x80,
 
@@ -1517,10 +1539,14 @@ pub fn world_start_recording(world: &mut World) {
 }
 
 /// Stop recording and return the finished, self-contained recording.
-/// Returns None if no recording is active.
+/// A snapshot-seeded box set can change materials during capture. Creating,
+/// replacing, editing or removing its geometry still invalidates the recording.
 pub fn world_stop_recording(world: &mut World) -> Option<Recording> {
     let cell = world.recording.take()?;
     let mut rec = cell.into_inner();
+    if rec.box_set_geometry_changed {
+        return None;
+    }
 
     // Write accumulated bounds so a viewer can frame the whole recorded motion.
     let bounds = if rec.have_bounds { rec.accumulated_bounds } else { AABB::default() };

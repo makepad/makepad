@@ -4,16 +4,31 @@ use crate::*;
 use makepad_csg_cad as cad;
 use makepad_csg_cad::Region;
 use makepad_csg_math::{dvec3, Vec3d};
-use std::collections::HashMap;
+use makepad_csg_mesh::subdiv::{catmull_clark, Levels};
+use makepad_csg_mesh::transfer_tags;
+use std::collections::{HashMap, HashSet};
 
 const SANS: &[u8] = include_bytes!("../../../../widgets/resources/IBMPlexSans-SemiBold.ttf");
 const MONO: &[u8] = include_bytes!("../../../../widgets/resources/LiberationMono-Regular.ttf");
+
+/// The width of a [`Op::Text`]'s widest line, `size` its capitals' height: a layout places text
+/// by it without building the text.
+pub fn text_width(text: &str, size: f64, spacing: f64, font: Font) -> Result<f64, String> {
+    let font = match font {
+        Font::Sans => SANS,
+        Font::Mono => MONO,
+    };
+    cad::text_width(font, text, &cad::TextStyle { cap_height: size, spacing, ..Default::default() })
+}
 
 /// A node that could not be built.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
     pub node: NodeId,
     pub op: &'static str,
+    /// A B-rep step's selector that names nothing on its body any more, by its place among the
+    /// names the step selects by ([`BrepFailure::lost`]).
+    pub lost: Option<usize>,
     pub message: String,
 }
 
@@ -23,8 +38,8 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// Rounds a mesh stays cached after its last use.
-const KEEP_ROUNDS: u64 = 4;
+/// Rounds a mesh stays cached after its last use, unless it is the kept build's ([`Evaluator::keep`]).
+pub(crate) const KEEP_ROUNDS: u64 = 4;
 
 /// The most holes one Hole drills (each is a boolean).
 const MAX_HOLES: usize = 256;
@@ -33,7 +48,8 @@ const MAX_HOLES: usize = 256;
 const MAX_TRIANGLES: usize = 4_000_000;
 
 /// Builds nodes into meshes and keeps every mesh it built by key (and, for
-/// meshed fields, by draft), dropping those no evaluation used for two rounds.
+/// meshed fields, by draft), dropping those no evaluation used for [`KEEP_ROUNDS`] rounds
+/// unless they are the kept build's.
 pub struct Evaluator {
     pub tolerance: Tolerance,
     /// Field and shell cells are multiplied by this (a live drag's coarse
@@ -42,14 +58,28 @@ pub struct Evaluator {
     /// The finest default field cell.
     pub finest_cell: f64,
     cache: HashMap<(Key, u64), (Arc<TriMesh>, u64)>,
+    /// The node keys of the build the person has ([`Self::keep`]): their meshes stay however
+    /// many rounds pass.
+    kept: HashSet<Key>,
     round: u64,
     /// Meshes built (not found in the cache) since the last `begin`.
     pub built: usize,
+    /// What builds exact bodies; `None` in a host without them.
+    pub brep: Option<Arc<dyn BrepEngine>>,
+    /// The chord of an exact body's mesh (mm), times `draft`: what the meshes made from it
+    /// (and their checks) see. A view shows it at its own ([`Self::brep_mesh`]).
+    pub brep_chord: f64,
+    /// What building a kept mesh noted ([`Self::note`]), by its key in `cache`: dropped with it.
+    notes: HashMap<(Key, u64), StepNote>,
 }
+
+/// The chord (mm) exact bodies and cages are meshed at for print: about how far the mesh may
+/// stray from the true surface.
+pub const PRINT_CHORD: f64 = 0.05;
 
 impl Default for Evaluator {
     fn default() -> Self {
-        Evaluator { tolerance: Tolerance::default(), draft: 1.0, finest_cell: 0.25, cache: HashMap::new(), round: 0, built: 0 }
+        Evaluator { tolerance: Tolerance::default(), draft: 1.0, finest_cell: 0.25, cache: HashMap::new(), kept: HashSet::new(), round: 0, built: 0, brep: None, brep_chord: PRINT_CHORD, notes: HashMap::new() }
     }
 }
 
@@ -83,12 +113,58 @@ pub fn transform_matrix(at: P3, rotate: P3, scale: P3) -> [[f64; 4]; 3] {
     std::array::from_fn(|i| [r[i][0] * scale[0], r[i][1] * scale[1], r[i][2] * scale[2], at[i]])
 }
 
+/// The frame a body's hole points are written in. A hole with an identity placement
+/// inherits its source's drilling frame, including through a chain of holes.
+pub fn drill_frame(graph: &Graph, mut node: NodeId) -> [[f64; 4]; 3] {
+    loop {
+        match &graph.node(brep_source(graph, node)).op {
+            Op::Brep { op: BrepOp::Place { at, rotate, scale }, inputs } => {
+                if *at != [0.0; 3] || *rotate != [0.0; 3] || *scale != [1.0; 3] {
+                    return transform_matrix(*at, *rotate, *scale);
+                }
+                let [input] = inputs.as_slice() else { break };
+                node = brep_source(graph, *input);
+                if !matches!(graph.node(node).op, Op::Brep { op: BrepOp::Hole { .. }, .. }) {
+                    break;
+                }
+            }
+            Op::Brep { op: BrepOp::Hole { .. }, inputs } => {
+                let [input] = inputs.as_slice() else { break };
+                node = *input;
+            }
+            _ => break,
+        }
+    }
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
+}
+
 fn place(mut m: TriMesh, frame: (Vec3d, Vec3d, Vec3d)) -> TriMesh {
     let (u, v, w) = frame;
+    m.clear_normals();
     for p in &mut m.vertices {
         *p = u * p.x + v * p.y + w * p.z;
     }
     m
+}
+
+fn transform_mesh(mut out: TriMesh, at: P3, rotate: P3, scale: P3) -> TriMesh {
+    let m = transform_matrix(at, rotate, scale);
+    out.clear_normals();
+    for p in &mut out.vertices {
+        let q = [p.x, p.y, p.z];
+        *p = dvec3(
+            m[0][0] * q[0] + m[0][1] * q[1] + m[0][2] * q[2] + m[0][3],
+            m[1][0] * q[0] + m[1][1] * q[1] + m[1][2] * q[2] + m[1][3],
+            m[2][0] * q[0] + m[2][1] * q[1] + m[2][2] * q[2] + m[2][3],
+        );
+    }
+    // A mirroring scale turns the triangles inside out.
+    if scale[0] * scale[1] * scale[2] < 0.0 {
+        for t in &mut out.triangles {
+            t.swap(1, 2);
+        }
+    }
+    out
 }
 
 fn nonempty(m: TriMesh, what: &str) -> Result<TriMesh, String> {
@@ -102,13 +178,66 @@ fn v3(p: P3) -> Vec3d {
     dvec3(p[0], p[1], p[2])
 }
 
-/// The gear a node is (through transforms).
+fn tag_mesh(mut mesh: TriMesh, tag: u32) -> TriMesh {
+    mesh.tags = if tag == 0 { Vec::new() } else { vec![tag; mesh.triangle_count()] };
+    mesh
+}
+
+fn field_has_slots(node: &SdfNode) -> bool {
+    use SdfNode::*;
+    match node {
+        Material { .. } => true,
+        Combine { of, .. } => of.iter().any(field_has_slots),
+        Shell { of, .. } | Round { of, .. } | Transform { of, .. } | Instance { of, .. } | Bone { of, .. } | Deform { of, .. } | Id { of, .. } | Sculpt { of, .. } | Clay { of, .. } | Texture { of, .. } => field_has_slots(of),
+        Sphere { .. } | Box { .. } | Cylinder { .. } | Torus { .. } | Capsule { .. } | Ellipsoid { .. } | Gyroid { .. } | Kernel(_) | Mesh(_) | Links(_) | Tubes(_) | Sketch(_) => false,
+    }
+}
+
+// A tag changes the mesh channel, not the exact body used in a recipe.
+fn brep_source(g: &Graph, mut id: NodeId) -> NodeId {
+    while let Op::Tag { source, .. } = &g.node(id).op {
+        id = *source;
+    }
+    id
+}
+
+// Do not tessellate earlier bodies just to transfer an absent channel.
+fn brep_has_tags(g: &Graph, id: NodeId) -> bool {
+    match &g.node(id).op {
+        Op::Tag { tag, .. } => *tag != 0,
+        Op::Brep { inputs, .. } => inputs.iter().any(|&i| brep_has_tags(g, i)),
+        _ => false,
+    }
+}
+
+/// The gear a node is (through transforms and tags).
 fn gear_of(g: &Graph, id: NodeId) -> Option<&GearSpec> {
     match &g.node(id).op {
         Op::Gear { gear, .. } => Some(gear),
-        Op::Transform { source, .. } => gear_of(g, *source),
+        Op::Transform { source, .. } | Op::Tag { source, .. } => gear_of(g, *source),
         _ => None,
     }
+}
+
+/// The recipe of a body: its steps, inputs before what reads them, each once.
+pub fn brep_steps(g: &Graph, id: NodeId) -> Vec<BrepStep> {
+    fn visit(g: &Graph, id: NodeId, seen: &mut Vec<NodeId>, out: &mut Vec<BrepStep>) {
+        let id = brep_source(g, id);
+        if seen.contains(&id) {
+            return;
+        }
+        seen.push(id);
+        let node = g.node(id);
+        if let Op::Brep { op, inputs } = &node.op {
+            for i in inputs {
+                visit(g, *i, seen, out);
+            }
+            out.push(BrepStep { key: node.key, op: op.clone(), inputs: inputs.iter().map(|i| g.node(brep_source(g, *i)).key).collect() });
+        }
+    }
+    let (mut seen, mut out) = (Vec::new(), Vec::new());
+    visit(g, id, &mut seen, &mut out);
+    out
 }
 
 fn cad_gear(g: &GearSpec) -> cad::Gear {
@@ -116,45 +245,290 @@ fn cad_gear(g: &GearSpec) -> cad::Gear {
 }
 
 impl Evaluator {
+    /// The box for placing highlights and handles on a body node.
+    pub fn brep_bounds(&self, g: &Graph, id: NodeId) -> Option<Result<(P3, P3), BrepFailure>> {
+        matches!(g.node(id).op, Op::Brep { .. }).then(|| match &self.brep {
+            Some(e) => e.bounds(brep_steps(g, id)),
+            None => Err(BrepFailure { step: None, lost: None, message: "this build has no B-rep engine".into() }),
+        })
+    }
+
+    /// Exact properties of a body node.
+    pub fn brep_measure(&self, g: &Graph, id: NodeId) -> Option<Result<BrepMeasure, BrepFailure>> {
+        matches!(g.node(id).op, Op::Brep { .. }).then(|| match &self.brep {
+            Some(e) => e.measure(brep_steps(g, id)),
+            None => Err(BrepFailure { step: None, lost: None, message: "this build has no B-rep engine".into() }),
+        })
+    }
+
+    /// Centre of mass (mm) of a body node.
+    pub fn brep_centroid(&self, g: &Graph, id: NodeId) -> Option<Result<P3, BrepFailure>> {
+        matches!(g.node(id).op, Op::Brep { .. }).then(|| match &self.brep {
+            Some(e) => e.centroid(brep_steps(g, id)),
+            None => Err(BrepFailure { step: None, lost: None, message: "this build has no B-rep engine".into() }),
+        })
+    }
+
+    /// Exact (edges, faces) of a body node.
+    pub fn brep_entities(&self, g: &Graph, id: NodeId) -> Option<Result<(Vec<BrepEntity>, Vec<BrepEntity>), BrepFailure>> {
+        matches!(g.node(id).op, Op::Brep { .. }).then(|| match &self.brep {
+            Some(e) => e.entities(brep_steps(g, id)),
+            None => Err(BrepFailure { step: None, lost: None, message: "this build has no B-rep engine".into() }),
+        })
+    }
+
+    /// What of a body node is at point `p` (see [`BrepEngine::at`]).
+    pub fn brep_point(&self, g: &Graph, id: NodeId, p: [f64; 3], reach: f64) -> Option<Result<BrepAt, BrepFailure>> {
+        matches!(g.node(id).op, Op::Brep { .. }).then(|| match &self.brep {
+            Some(e) => e.at(brep_steps(g, id), p, reach),
+            None => Err(BrepFailure { step: None, lost: None, message: "this build has no B-rep engine".into() }),
+        })
+    }
+
+    /// What a body node's written selections took when the engine built it (see
+    /// [`BrepEngine::taken`]); `None` for no exact body, or one the engine no longer holds.
+    pub fn brep_taken(&self, g: &Graph, id: NodeId) -> Option<Vec<BrepTaken>> {
+        let node = g.node(id);
+        matches!(node.op, Op::Brep { .. }).then_some(())?;
+        self.brep.as_ref()?.taken(node.key)
+    }
+
+    /// What building node `id` noted ([`StepNote`]): an exact body's as its engine keeps it,
+    /// another's while its mesh at the current draft is kept. `None` for a node built without a
+    /// note, or not built. One lookup, nothing built.
+    pub fn note(&self, g: &Graph, id: NodeId) -> Option<StepNote> {
+        let node = g.node(id);
+        if let Op::Brep { .. } = node.op {
+            return self.brep.as_ref()?.note(node.key);
+        }
+        let draft = if self.drafted(g, id) { (self.draft_scale() * self.brep_chord).to_bits() } else { 0 };
+        self.notes.get(&(node.key, draft)).copied()
+    }
+
+    /// An evaluator that builds exact bodies with this engine.
+    pub fn with_brep(engine: Arc<dyn BrepEngine>) -> Evaluator {
+        Evaluator { brep: Some(engine), ..Evaluator::default() }
+    }
+
     pub fn new() -> Evaluator {
         Evaluator::default()
+    }
+
+    /// The node keys of the build the person has: their meshes stay in the cache however many
+    /// rounds (a drag's drafts) pass, until a later call names others.
+    pub fn keep(&mut self, keys: impl IntoIterator<Item = Key>) {
+        self.kept = keys.into_iter().collect();
     }
 
     /// Start an evaluation round: meshes none of the last few rounds used are dropped (the
     /// ones before stay for an undo and for a value dragged back).
     pub fn begin(&mut self) {
         self.round += 1;
-        let keep = self.round.saturating_sub(KEEP_ROUNDS);
-        self.cache.retain(|_, (_, used)| *used >= keep);
+        let (keep, kept) = (self.round.saturating_sub(KEEP_ROUNDS), &self.kept);
+        self.cache.retain(|(key, _), (_, used)| *used >= keep || kept.contains(key));
+        let cache = &self.cache;
+        self.notes.retain(|at, _| cache.contains_key(at));
         self.built = 0;
     }
 
     /// The mesh of `id` (model frame).
     pub fn mesh(&mut self, g: &Graph, id: NodeId, cancelled: Option<&dyn Fn() -> bool>) -> Result<Arc<TriMesh>, Failure> {
         let node = g.node(id);
-        let draft = if self.drafted(g, id) { self.draft.to_bits() } else { 0 };
+        // An exact body's mesh follows the draft too: both make its chord.
+        if let Op::Brep { .. } = &node.op {
+            return self.brep_at(g, id, self.brep_chord * self.draft_scale(), cancelled);
+        }
+        let draft = if self.drafted(g, id) { (self.draft_scale() * self.brep_chord).to_bits() } else { 0 };
         if let Some((m, used)) = self.cache.get_mut(&(node.key, draft)) {
             *used = self.round;
             return Ok(m.clone());
         }
         if cancelled.is_some_and(|c| c()) {
-            return Err(Failure { node: id, op: node.op.name(), message: "cancelled".into() });
+            return Err(Failure { node: id, op: node.op.name(), lost: None, message: "cancelled".into() });
         }
         let mut inputs = Vec::new();
         for i in node.op.inputs() {
             inputs.push(self.mesh(g, i, cancelled)?);
         }
         if let Some(big) = inputs.iter().find(|m| m.triangles.len() > MAX_TRIANGLES) {
-            return Err(Failure { node: id, op: node.op.name(), message: format!("an input has {} triangles (at most {MAX_TRIANGLES}): use a coarser cell or fewer segments", big.triangles.len()) });
+            return Err(Failure { node: id, op: node.op.name(), lost: None, message: format!("an input has {} triangles (at most {MAX_TRIANGLES}): use a coarser cell or fewer segments", big.triangles.len()) });
         }
-        let m = self.build(g, &node.op, &inputs, cancelled).map_err(|message| Failure { node: id, op: node.op.name(), message })?;
+        let m = self.build(g, (node.key, draft), &node.op, &inputs, cancelled).map_err(|message| Failure { node: id, op: node.op.name(), lost: None, message })?;
         if m.triangles.len() > MAX_TRIANGLES {
-            return Err(Failure { node: id, op: node.op.name(), message: format!("the result has {} triangles (at most {MAX_TRIANGLES}): use a coarser cell or fewer segments", m.triangles.len()) });
+            return Err(Failure { node: id, op: node.op.name(), lost: None, message: format!("the result has {} triangles (at most {MAX_TRIANGLES}): use a coarser cell or fewer segments", m.triangles.len()) });
         }
         let m = Arc::new(m);
         self.built += 1;
         self.cache.insert((node.key, draft), (m.clone(), self.round));
         Ok(m)
+    }
+
+    /// Builds the meshes [`Self::mesh`] would build for `ids` side by side, and keeps them as it
+    /// would: the nodes below each id not kept yet, in groups that build none in common, each on an
+    /// evaluator of its own (these settings, the kept meshes it reads), the caller building groups
+    /// too while the CSG pool's workers take the others. `mesh` then finds them, the same meshes
+    /// it builds itself. An id that builds an exact body is left to `mesh` (the B-rep engine
+    /// reports on the thread that asks), and so is a mesh that fails.
+    pub fn mesh_ahead(&mut self, g: &Graph, ids: &[NodeId], cancelled: Option<&dyn Fn() -> bool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Mutex};
+        let workers = makepad_csg_math::thread_pool::thread_count();
+        if workers < 2 || cancelled.is_some_and(|c| c()) {
+            return;
+        }
+        // per id: the meshes it would build, and the kept ones they read
+        struct Group {
+            ids: Vec<NodeId>,
+            builds: HashSet<(Key, u64)>,
+            reads: HashMap<(Key, u64), (Arc<TriMesh>, u64)>,
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        'ids: for &id in ids {
+            let mut group = Group { ids: vec![id], builds: HashSet::new(), reads: HashMap::new() };
+            let mut stack = vec![id];
+            while let Some(n) = stack.pop() {
+                let node = g.node(n);
+                let at = (node.key, if self.drafted(g, n) { (self.draft_scale() * self.brep_chord).to_bits() } else { 0 });
+                if let Some(kept) = self.cache.get(&at) {
+                    group.reads.insert(at, kept.clone());
+                } else if matches!(node.op, Op::Brep { .. }) {
+                    continue 'ids;
+                } else if group.builds.insert(at) {
+                    stack.extend(node.op.inputs());
+                }
+            }
+            if group.builds.is_empty() {
+                continue;
+            }
+            // ids that build a mesh in common are one group
+            for other in std::mem::take(&mut groups) {
+                if other.builds.is_disjoint(&group.builds) {
+                    groups.push(other);
+                } else {
+                    group.ids.splice(0..0, other.ids);
+                    group.builds.extend(other.builds);
+                    group.reads.extend(other.reads);
+                }
+            }
+            groups.push(group);
+        }
+        let total = groups.len();
+        if total < 2 {
+            return;
+        }
+        let (tolerance, draft, finest_cell, round, brep_chord) = (self.tolerance, self.draft, self.finest_cell, self.round, self.brep_chord);
+        let build = move |g: &Graph, group: Group, cancelled: &dyn Fn() -> bool| {
+            let mut e = Evaluator { tolerance, draft, finest_cell, cache: group.reads, kept: HashSet::new(), round, built: 0, brep: None, brep_chord, notes: HashMap::new() };
+            for id in group.ids {
+                if e.mesh(g, id, Some(cancelled)).is_err() {
+                    break;
+                }
+            }
+            e
+        };
+        let graph = Arc::new(g.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(Mutex::new(groups));
+        let (done, finished) = mpsc::channel::<Option<Evaluator>>();
+        for _ in 1..total.min(workers) {
+            let (graph, stop, queue, done) = (graph.clone(), stop.clone(), queue.clone(), done.clone());
+            makepad_csg_math::thread_pool::spawn(move || loop {
+                let Some(group) = queue.lock().unwrap().pop() else { break };
+                // a panic is `mesh`'s to meet again; the caller hears the group is done
+                let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&graph, group, &|| stop.load(Ordering::Relaxed))));
+                if done.send(e.ok()).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(done);
+        let mut merge = |e: Option<Evaluator>| {
+            if let Some(e) = e {
+                self.built += e.built;
+                self.cache.extend(e.cache);
+                self.notes.extend(e.notes);
+            }
+        };
+        // the caller's groups, with its cancel (which stops the others too)
+        let watch = || {
+            let c = cancelled.is_some_and(|c| c());
+            if c {
+                stop.store(true, Ordering::Relaxed);
+            }
+            c
+        };
+        let mut merged = 0;
+        loop {
+            let Some(group) = queue.lock().unwrap().pop() else { break };
+            merge(Some(build(g, group, &watch)));
+            merged += 1;
+        }
+        // then the ones the workers took
+        while merged < total {
+            match finished.recv_timeout(std::time::Duration::from_millis(2)) {
+                Ok(e) => {
+                    merge(e);
+                    merged += 1;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    watch();
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    /// An exact body's mesh at `chord` (mm), whatever `brep_chord` is: what a view shows it at.
+    /// `None`: `id` is no exact body. Kept with the meshes [`Self::mesh`] makes (one chord's
+    /// mesh is the same mesh whichever asked for it).
+    pub fn brep_mesh(&mut self, g: &Graph, id: NodeId, chord: f64, cancelled: Option<&dyn Fn() -> bool>) -> Option<Result<Arc<TriMesh>, Failure>> {
+        matches!(g.node(id).op, Op::Brep { .. }).then(|| self.brep_at(g, id, chord, cancelled))
+    }
+
+    fn brep_at(&mut self, g: &Graph, id: NodeId, chord: f64, cancelled: Option<&dyn Fn() -> bool>) -> Result<Arc<TriMesh>, Failure> {
+        let node = g.node(id);
+        if let Some((m, used)) = self.cache.get_mut(&(node.key, chord.to_bits())) {
+            *used = self.round;
+            return Ok(m.clone());
+        }
+        if cancelled.is_some_and(|c| c()) {
+            return Err(Failure { node: id, op: node.op.name(), lost: None, message: "cancelled".into() });
+        }
+        // A recipe for the engine: bodies, no meshes of the steps before.
+        let engine = self.brep.clone().ok_or_else(|| Failure { node: id, op: node.op.name(), lost: None, message: "this build has no B-rep engine".into() })?;
+        let mut m = engine.mesh(brep_steps(g, id), chord, cancelled).map_err(|f| {
+            // The failure belongs at the step's own line, not the last op's.
+            let at = f.step.and_then(|k| g.nodes.iter().position(|n| n.key == k)).map_or(id, |i| NodeId(i as u32));
+            Failure { node: at, op: g.node(at).op.name(), lost: f.lost, message: f.message }
+        })?;
+        if let Op::Brep { op, inputs } = &node.op {
+            if let [source] = inputs.as_slice() {
+                if brep_has_tags(g, *source) {
+                    let source = self.brep_tag_mesh(g, *source, chord, cancelled)?;
+                    let tagged = source.is_tagged();
+                    if tagged {
+                        if let BrepOp::Place { at, rotate, scale } = op {
+                            let placed = transform_mesh((*source).clone(), *at, *rotate, *scale);
+                            transfer_tags(&placed, Arc::make_mut(&mut m));
+                        } else {
+                            transfer_tags(&source, Arc::make_mut(&mut m));
+                        }
+                    }
+                }
+            }
+        }
+        self.built += 1;
+        self.cache.insert((node.key, chord.to_bits()), (m.clone(), self.round));
+        Ok(m)
+    }
+
+    fn brep_tag_mesh(&mut self, g: &Graph, id: NodeId, chord: f64, cancelled: Option<&dyn Fn() -> bool>) -> Result<Arc<TriMesh>, Failure> {
+        if let Op::Tag { source, tag } = &g.node(id).op {
+            let source = self.brep_tag_mesh(g, *source, chord, cancelled)?;
+            Ok(Arc::new(tag_mesh((*source).clone(), *tag)))
+        } else {
+            self.brep_at(g, id, chord, cancelled)
+        }
     }
 
     /// The draft as a cell scale: above 1 coarser (live editing), below 1 finer (export);
@@ -163,10 +537,11 @@ impl Evaluator {
         if self.draft.is_finite() && self.draft > 0.0 { self.draft } else { 1.0 }
     }
 
-    /// Whether the node's mesh depends on the draft (a field or a shell below it).
+    /// Whether the node's mesh depends on the draft (a field, a shell, an exact body or a cage
+    /// below it).
     fn drafted(&self, g: &Graph, id: NodeId) -> bool {
         match &g.node(id).op {
-            Op::Field { .. } | Op::Shell { .. } => true,
+            Op::Field { .. } | Op::Shell { .. } | Op::Offset { .. } | Op::Brep { .. } | Op::Cage { .. } => true,
             op => op.inputs().into_iter().any(|i| self.drafted(g, i)),
         }
     }
@@ -175,9 +550,10 @@ impl Evaluator {
         s.regions(&self.tolerance)
     }
 
-    fn build(&mut self, g: &Graph, op: &Op, inputs: &[Arc<TriMesh>], cancelled: Option<&dyn Fn() -> bool>) -> Result<TriMesh, String> {
+    /// The mesh of `op` (kept at `at` in the cache) from its inputs' meshes.
+    fn build(&mut self, g: &Graph, at: (Key, u64), op: &Op, inputs: &[Arc<TriMesh>], cancelled: Option<&dyn Fn() -> bool>) -> Result<TriMesh, String> {
         let tol = self.tolerance;
-        match op {
+        let mut out = match op {
             Op::Box { size, radius } => {
                 if !(size[0] > 0.0 && size[1] > 0.0 && size[2] > 0.0) {
                     return Err("a box needs three positive sizes".into());
@@ -189,6 +565,23 @@ impl Evaluator {
                     return Err(format!("a {radius} rounding does not fit a box of {:?}", size));
                 }
                 Ok(rounded_box(*size, *radius, tol.segments(*radius, std::f64::consts::FRAC_PI_2).max(2)))
+            }
+            Op::Hull { points } => makepad_csg_primitives::hull(&points.iter().map(|p| v3(*p)).collect::<Vec<_>>()),
+            Op::HullOf { points, .. } => {
+                let mut all: Vec<_> = points.iter().map(|p| v3(*p)).collect();
+                // Only the vertices a triangle uses: a mesh may carry ones its last step dropped.
+                for m in inputs {
+                    let mut used = vec![false; m.vertices.len()];
+                    m.triangles.iter().flatten().for_each(|&i| used[i as usize] = true);
+                    all.extend(m.vertices.iter().zip(&used).filter(|(_, u)| **u).map(|(p, _)| *p));
+                }
+                makepad_csg_primitives::hull(&all)
+            }
+            Op::RingLoft { rings, prism } => {
+                let rings: Vec<_> = rings.iter().map(|ring| makepad_csg_primitives::LoftRing {
+                    origin: v3(ring.origin), u: v3(ring.u), v: v3(ring.v), points: ring.points.clone(), crease: ring.crease,
+                }).collect();
+                makepad_csg_primitives::ring_loft(&rings, *prism)
             }
             Op::Sphere { radius, segments, rings } => {
                 if !(*radius > 0.0) {
@@ -273,6 +666,7 @@ impl Evaluator {
                     let phi = dir - (dir / pitch_o).round() * pitch_o;
                     let turn = std::f64::consts::PI + dir + std::f64::consts::PI / cg.teeth as f64 + phi * og.teeth as f64 / cg.teeth as f64;
                     let (s, c) = turn.sin_cos();
+                    m.clear_normals();
                     for p in &mut m.vertices {
                         let (x, y) = (p.x, p.y);
                         p.x = x * c - y * s;
@@ -280,17 +674,18 @@ impl Evaluator {
                     }
                 }
                 let mut m = place(m, plane_frame(*plane));
+                m.clear_normals();
                 for p in &mut m.vertices {
                     *p = *p + offset;
                 }
                 Ok(m)
             }
-            Op::Thread { diameter, pitch, length, clearance, left } => {
+            Op::Thread { diameter, pitch, length, clearance, left, runout, internal } => {
                 let pitch = match pitch {
                     Some(p) => *p,
                     None => cad::iso_coarse_pitch(*diameter).ok_or_else(|| format!("no ISO coarse pitch for {diameter}: give 'pitch'"))?,
                 };
-                let t = cad::Thread { diameter: *diameter, pitch, length: *length, clearance: *clearance, left: *left };
+                let t = cad::Thread { diameter: *diameter, pitch, length: *length, clearance: *clearance, left: *left, runout: *runout, internal: *internal };
                 // Along +Y.
                 Ok(place(t.solid(&tol)?, (dvec3(1.0, 0.0, 0.0), dvec3(0.0, 0.0, -1.0), dvec3(0.0, 1.0, 0.0))))
             }
@@ -305,6 +700,7 @@ impl Evaluator {
             Op::Mirror { plane, center, keep, .. } => {
                 let source = &inputs[0];
                 let mut m = (**source).clone();
+                m.clear_normals();
                 for p in &mut m.vertices {
                     match plane {
                         MirrorPlane::Yz => p.x = 2.0 * center[0] - p.x,
@@ -317,7 +713,41 @@ impl Evaluator {
                 }
                 Ok(if *keep { cad::union(source, &m) } else { m })
             }
-            Op::Shell { thickness, open, cell, .. } => shell(&inputs[0], *thickness, *open, cell.map(|c| c * self.draft_scale()), self.draft_scale()),
+            Op::Split { center, normal, piece, pins, .. } => {
+                let source = &inputs[0];
+                let plan = cad::split::plan(source, *center, *normal, pins)?;
+                if *piece == SplitPiece::Pins && plan.spots.is_empty() {
+                    return Err("no place on the cut has room for a pin: a smaller 'pin' radius fits a thinner cut".into());
+                }
+                if let Some(no_room) = plan.no_room {
+                    self.notes.insert(at, StepNote::SplitWithoutPins(no_room));
+                }
+                let [u, n, w] = plan.turn();
+                let placed = |m: TriMesh, at: Vec3d| {
+                    let mut m = place(m, (u, n, w));
+                    for p in &mut m.vertices {
+                        *p = *p + at;
+                    }
+                    m
+                };
+                let slab = placed(makepad_csg_primitives::cube(dvec3(plan.slab, plan.slab, plan.slab), true), plan.slab_center);
+                let rod = |r: &cad::split::Rod| placed(makepad_csg_primitives::cylinder(r.radius, r.length(), tol.segments(r.radius, std::f64::consts::TAU).max(12) as u32, true), r.middle());
+                let (gain, lose) = plan.rods(*piece);
+                let mut out = match piece {
+                    SplitPiece::Below => cad::difference(source, &slab),
+                    SplitPiece::Above => cad::intersection(source, &slab),
+                    SplitPiece::Pins => TriMesh::new(),
+                };
+                for g in &gain {
+                    out = if out.triangles.is_empty() { rod(g) } else { cad::union(&out, &rod(g)) };
+                }
+                for l in &lose {
+                    out = cad::difference(&out, &rod(l));
+                }
+                nonempty(out, "split's piece")
+            }
+            Op::Shell { thickness, open, cell, .. } => shell(&inputs[0], *thickness, open, cell.map(|c| c * self.draft_scale()), self.draft_scale()),
+            Op::Offset { distance, cell, .. } => offset(&inputs[0], *distance, cell.map(|c| c * self.draft_scale()), self.draft_scale()),
             Op::Boolean { mode, .. } => {
                 let mut out = (*inputs[0]).clone();
                 for other in &inputs[1..] {
@@ -333,36 +763,46 @@ impl Evaluator {
                 }
                 nonempty(out, op.name())
             }
-            Op::Transform { at, rotate, scale, .. } => {
-                let m = transform_matrix(*at, *rotate, *scale);
-                let mut out = (*inputs[0]).clone();
-                for p in &mut out.vertices {
-                    let q = [p.x, p.y, p.z];
-                    *p = dvec3(
-                        m[0][0] * q[0] + m[0][1] * q[1] + m[0][2] * q[2] + m[0][3],
-                        m[1][0] * q[0] + m[1][1] * q[1] + m[1][2] * q[2] + m[1][3],
-                        m[2][0] * q[0] + m[2][1] * q[1] + m[2][2] * q[2] + m[2][3],
-                    );
-                }
-                // A mirroring scale turns the triangles inside out.
-                if scale[0] * scale[1] * scale[2] < 0.0 {
-                    for t in &mut out.triangles {
-                        t.swap(1, 2);
-                    }
-                }
-                Ok(out)
-            }
+            Op::Transform { at, rotate, scale, .. } => Ok(transform_mesh((*inputs[0]).clone(), *at, *rotate, *scale)),
+            Op::Tag { tag, .. } => Ok(tag_mesh((*inputs[0]).clone(), *tag)),
             Op::Field { shape, cell } => {
                 let (min, max) = (v3(shape.min), v3(shape.max));
                 if !(max.x > min.x && max.y > min.y && max.z > min.z) {
                     return Err("an SDF's bounds need min below max on every axis".into());
                 }
                 let cell = cell.unwrap_or_else(|| makepad_csg_sdf::default_cell(min, max, self.finest_cell)) * self.draft_scale();
-                nonempty(makepad_csg_sdf::mesh_field(shape.field(), min, max, cell, shape.lipschitz()), "shape (nothing inside its surface)")
+                let mut out = makepad_csg_sdf::mesh_field(shape.field(), min, max, cell, shape.clearance());
+                let tagged = field_has_slots(&shape.root);
+                if tagged {
+                    out.tags = (0..out.triangle_count()).map(|ti| {
+                        let (a, b, c) = out.triangle_vertices(ti);
+                        let p = a + ((b - a) + (c - a)) / 3.0;
+                        makepad_csg_sdf::distance_slot(&shape.root, p).1 as u32
+                    }).collect();
+                }
+                nonempty(out, "shape (nothing inside its surface)")
             }
             Op::Mesh { mesh } => Ok((**mesh).clone()),
+            // `mesh` hands these to the engine before it gets here.
+            Op::Brep { .. } => Err("an exact body reached the mesh builder".into()),
             Op::Links { links, sides, .. } => nonempty(links.mesh(*sides), "links (no link has three points)"),
+            // A coarser draft (live editing) takes one level fewer; a finer one (export) a
+            // finer chord.
+            Op::Cage { points, faces, levels } => {
+                let levels = match levels {
+                    Some(n) => Levels::Steps(*n),
+                    None => Levels::Chord(self.brep_chord * self.draft_scale().min(1.0)),
+                };
+                catmull_clark(&points.iter().map(|p| v3(*p)).collect::<Vec<_>>(), faces, levels, self.draft_scale() > 1.0)
+            }
+        }?;
+        if matches!(op, Op::Fillet { .. } | Op::Chamfer { .. } | Op::Shell { .. } | Op::Offset { .. }) {
+            let tagged = inputs[0].is_tagged();
+            if tagged {
+                transfer_tags(&inputs[0], &mut out);
+            }
         }
+        Ok(out)
     }
 }
 
@@ -450,8 +890,9 @@ fn hole(source: &TriMesh, kind: HoleKind, d: f64, depth: Option<f64>, points: &[
                 None => cad::iso_coarse_pitch(d).ok_or_else(|| format!("no ISO coarse pitch for {d}: give 'pitch'"))?,
             };
             let len = depth.min(through) + 1.0;
-            let t = cad::Thread { diameter: d, pitch, length: len, clearance, left: false };
+            let t = cad::Thread { diameter: d, pitch, length: len, clearance, left: false, runout: None, internal: true };
             let mut m = t.solid(tol)?;
+            m.clear_normals();
             // Along +Z from 0: turned half round X (a rotation, so the hand stays) and
             // raised, it runs from 1 above the surface down.
             for p in &mut m.vertices {
@@ -476,6 +917,7 @@ fn hole(source: &TriMesh, kind: HoleKind, d: f64, depth: Option<f64>, points: &[
         }
         let o = v3(*p);
         let mut t = tool.clone();
+        t.clear_normals();
         for q in &mut t.vertices {
             *q = o + u * q.x + vv * q.y + w * q.z;
         }
@@ -490,7 +932,7 @@ fn hole(source: &TriMesh, kind: HoleKind, d: f64, depth: Option<f64>, points: &[
 
 /// The cavity of a shell: points deeper than `t` inside the source.
 struct Cavity {
-    bvh: cad::measure::Bvh,
+    bvh: makepad_csg_mesh::bvh::Bvh,
     t: f64,
 }
 
@@ -500,10 +942,51 @@ impl makepad_csg_sdf::Sdf3 for Cavity {
     }
 }
 
+/// A solid with its surface moved out by `d`.
+struct Grown {
+    bvh: makepad_csg_mesh::bvh::Bvh,
+    d: f64,
+}
+
+impl makepad_csg_sdf::Sdf3 for Grown {
+    fn distance(&self, p: Vec3d) -> f64 {
+        self.bvh.signed_distance(p) - self.d
+    }
+}
+
+/// `source` with its surface moved out by `d` (in, negative), meshed from the solid's distance
+/// field at `cell`.
+fn offset(source: &TriMesh, d: f64, cell: Option<f64>, draft: f64) -> Result<TriMesh, String> {
+    if d == 0.0 {
+        return Ok(source.clone());
+    }
+    let bb = source.bounding_box();
+    let ext = bb.max - bb.min;
+    let largest = ext.x.max(ext.y).max(ext.z);
+    let cell = cell.unwrap_or((largest / 64.0).clamp(0.1, 2.0) * draft);
+    let depth = ((largest / cell).log2().ceil() as usize).clamp(4, 8);
+    let pad = d.max(0.0) + cell;
+    let pad = dvec3(pad, pad, pad);
+    let mut grown = makepad_csg_sdf::sdf_to_mesh(Grown { bvh: makepad_csg_mesh::bvh::Bvh::build(source), d }, bb.min - pad, bb.max + pad, depth);
+    if grown.triangles.is_empty() {
+        return Err(format!("an offset of {d} leaves nothing of the solid"));
+    }
+    if cad::signed_volume(&grown) < 0.0 {
+        grown.clear_normals();
+        for tri in &mut grown.triangles {
+            tri.swap(1, 2);
+        }
+    }
+    Ok(grown)
+}
+
 /// Hollow `source` to walls of `t`: the outer skin stays exactly as it was; the
 /// cavity (everything deeper than the wall) is meshed from the solid's distance
 /// field at `cell` and cut away, opened through the top or bottom face when asked.
-fn shell(source: &TriMesh, t: f64, open: Open, cell: Option<f64>, draft: f64) -> Result<TriMesh, String> {
+fn shell(source: &TriMesh, t: f64, open: &Open, cell: Option<f64>, draft: f64) -> Result<TriMesh, String> {
+    if let Open::Faces(_) = open {
+        return Err("a shell opens faces by name only on an exact body (m.brep.shell)".into());
+    }
     if !(t > 0.0) {
         return Err("'thickness' must be positive".into());
     }
@@ -516,13 +999,14 @@ fn shell(source: &TriMesh, t: f64, open: Open, cell: Option<f64>, draft: f64) ->
     let cell = cell.unwrap_or((t / 3.0).clamp(0.1, 2.0) * draft);
     let largest = ext.x.max(ext.y).max(ext.z);
     let depth = ((largest / cell).log2().ceil() as usize).clamp(4, 8);
-    let field = Cavity { bvh: cad::measure::Bvh::build(source), t };
+    let field = Cavity { bvh: makepad_csg_mesh::bvh::Bvh::build(source), t };
     let pad = dvec3(cell, cell, cell);
     let mut cavity = makepad_csg_sdf::sdf_to_mesh(field, bb.min - pad, bb.max + pad, depth);
     if cavity.triangles.is_empty() {
         return Err("the walls fill the object: nothing left to hollow".into());
     }
     if cad::signed_volume(&cavity) < 0.0 {
+        cavity.clear_normals();
         for tri in &mut cavity.triangles {
             tri.swap(1, 2);
         }
@@ -531,7 +1015,7 @@ fn shell(source: &TriMesh, t: f64, open: Open, cell: Option<f64>, draft: f64) ->
     let face = match open {
         Open::Top => Some(true),
         Open::Bottom => Some(false),
-        Open::Closed => None,
+        Open::Closed | Open::Faces(_) => None,
     };
     if let Some(top) = face {
         let cut_y = if top { bb.max.y - t - cell } else { bb.min.y + t + cell };
@@ -541,6 +1025,7 @@ fn shell(source: &TriMesh, t: f64, open: Open, cell: Option<f64>, draft: f64) ->
         }
         let (from, to) = if top { (cut_y - cell, bb.max.y + 1.0) } else { (bb.min.y - 1.0, cut_y + cell) };
         let mut prism = cad::extrude(&regions, to - from, 0.0, false)?;
+        prism.clear_normals();
         // Section (u, v) = model (x, z); extrude +Z = model +Y.
         for p in &mut prism.vertices {
             *p = dvec3(p.x, from + p.z, p.y);

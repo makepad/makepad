@@ -1,6 +1,37 @@
 //! Per-frame draw payloads: GPU-skinned characters, SDF shadow quads, layer materials.
 
 use super::*;
+use makepad_scene::Blend;
+use std::sync::Arc;
+
+/// An owned draw value or a shared immutable snapshot of the same data.
+pub enum SkinnedDrawData<T: ?Sized + ToOwned> {
+    Owned(T::Owned),
+    Shared(Arc<T>),
+}
+
+impl<T: ?Sized + ToOwned> Clone for SkinnedDrawData<T>
+where
+    T::Owned: Clone,
+{
+    fn clone(&self) -> Self {
+        match self {
+            Self::Owned(value) => Self::Owned(value.clone()),
+            Self::Shared(value) => Self::Shared(value.clone()),
+        }
+    }
+}
+
+impl<T: ?Sized + ToOwned> std::ops::Deref for SkinnedDrawData<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Owned(value) => std::borrow::Borrow::borrow(value),
+            Self::Shared(value) => value,
+        }
+    }
+}
 
 /// One GPU-skinned character instance for [`Renderer::draw_scene_full`].
 /// The per-frame payload is the joint `palette`; the rig's rest mesh is
@@ -23,7 +54,7 @@ pub struct SkinnedDraw {
     /// does not fail — it renders, wrongly, looking like a shading bug.
     pub texture: usize,
     /// This frame's joint palette ([`crate::skin::SkinnedModel::palette`]).
-    pub palette: Vec<Mat4f>,
+    pub palette: SkinnedDrawData<[Mat4f]>,
     /// Posed model-space bounds for frustum culling
     /// ([`crate::skin::SkinnedModel::posed_bounds`]) — no posed vertices
     /// exist on the CPU to measure any more.
@@ -31,7 +62,7 @@ pub struct SkinnedDraw {
     /// Walk-cycle phase, 0..1 through the clip — picks the pose-phase atlas
     /// row pair so the shadow breathes with the stride.
     pub gait_phase: f32,
-    pub morph_clip:Option<String>,
+    pub morph_clip: Option<SkinnedDrawData<str>>,
     pub morph_time:f32,
     pub morph_looping:bool,
     /// 0 = idle stance, 1 = full walk; mixes the idle row toward the
@@ -55,7 +86,7 @@ impl SkinnedDraw {
             tint: vec4(1.0, 1.0, 1.0, 1.0),
             color_adjust: vec4(0.0, 1.0, 1.0, 0.0),
             texture: 0,
-            palette: Vec::new(),
+            palette: SkinnedDrawData::Owned(Vec::new()),
             bounds: None,
             gait_phase: 0.0,
             morph_clip:None,morph_time:0.0,morph_looping:true,
@@ -64,7 +95,13 @@ impl SkinnedDraw {
         }
     }
 
-    pub fn with_morph_time(mut self,clip:Option<String>,time:f32,looping:bool)->Self{self.morph_clip=clip;self.morph_time=time;self.morph_looping=looping;self}
+    pub fn with_morph_time(mut self, clip: Option<String>, time: f32, looping: bool) -> Self {
+        self.morph_clip = clip.map(SkinnedDrawData::Owned);
+        self.morph_time = time;
+        self.morph_looping = looping;
+        self
+    }
+
     pub fn with_tint(mut self, tint: Vec4f) -> Self {
         self.tint = tint;
         self
@@ -82,7 +119,18 @@ impl SkinnedDraw {
     }
 
     pub fn with_palette(mut self, palette: Vec<Mat4f>) -> Self {
-        self.palette = palette;
+        self.palette = SkinnedDrawData::Owned(palette);
+        self
+    }
+
+    /// Submit a retained palette and clip name, including to additional camera views.
+    pub fn with_shared_pose(
+        mut self, palette: Arc<[Mat4f]>, clip: Arc<str>, time: f32, looping: bool,
+    ) -> Self {
+        self.palette = SkinnedDrawData::Shared(palette);
+        self.morph_clip = Some(SkinnedDrawData::Shared(clip));
+        self.morph_time = time;
+        self.morph_looping = looping;
         self
     }
 
@@ -154,6 +202,13 @@ pub(super) struct SdfMeta {
 /// SDF shadow edge softness, sprite units: the base half-width at the feet
 /// and the extra per unit of source height (contact hardening — the tip of
 /// a shadow is cast by the head and blurs wider than the feet's contact).
+/// The paint lane's map slot: a terrain tile's weight map, or a worn road
+/// part's band map (material_surface.rs `SplatBand`). It is the PBR lane's
+/// occlusion slot, which the paint lane never reads as occlusion
+/// (occlusion_strength stays 0); shaders/splat.rs reads it only through
+/// the weight lookup and `splat_band_texel`.
+const SPLAT_MAP_SLOT: LiveId = live_id!(occlusion_map);
+
 pub(super) const SDF_SOFT_BASE: f32 = 0.05;
 pub(super) const SDF_SOFT_HARDEN: f32 = 0.10;
 
@@ -343,6 +398,8 @@ pub(super) fn sdf_quad_ground(anchor: Vec3f, receiver: &Receiver, gx: f32, gz: f
 /// diffuse lobe and render black.
 #[derive(Clone)]
 pub(super) struct LayerMaterial {
+    pub(super) name: std::sync::Arc<str>,
+    pub(super) traced_required: Option<(std::sync::Arc<str>, TracedLayerRole)>,
     pub(super) surface: Option<crate::material_surface::UploadedSurface>,
     pub(super) metallic: f32,
     pub(super) roughness: f32,
@@ -369,6 +426,8 @@ pub(super) struct LayerMaterial {
 pub(super) enum ModelDraw<'a> {
     Diffuse(&'a mut DrawSceneSkinned),
     Pbr(&'a mut DrawScenePbr),
+    Traced(&'a str, &'a mut DrawScenePbr, bool),
+    TracedInside(&'a str, &'a mut DrawScenePbr, bool),
     Custom(&'a str, &'a mut crate::custom_material::CustomMaterial),
     /// The streamed world's surfaces (stream_draw.rs).
     City(&'a mut crate::shaders::DrawSceneCity),
@@ -384,7 +443,7 @@ impl ModelDraw<'_> {
     pub(super) fn base(&mut self) -> &mut DrawSceneSkinned {
         match self {
             ModelDraw::Diffuse(d) => d,
-            ModelDraw::Pbr(d) => &mut d.skinned,
+            ModelDraw::Pbr(d) | ModelDraw::Traced(_, d, _) | ModelDraw::TracedInside(_, d, _) => &mut d.skinned,
             ModelDraw::Custom(_, d) => &mut d.draw.pbr.skinned,
             ModelDraw::City(d) => &mut d.pbr.skinned,
             ModelDraw::Grass(d) => &mut d.pbr.skinned,
@@ -396,13 +455,13 @@ impl ModelDraw<'_> {
     /// The PBR shader and its game.material variant: both bind the eye and
     /// each layer's metallic-roughness.
     pub(super) fn is_pbr(&self) -> bool {
-        matches!(self, ModelDraw::Pbr(_) | ModelDraw::Custom(..) | ModelDraw::City(_) | ModelDraw::Grass(_) | ModelDraw::Foliage(_) | ModelDraw::Splat(_))
+        !matches!(self, ModelDraw::Diffuse(_))
     }
 
     fn pbr(&mut self) -> Option<&mut DrawScenePbr> {
         match self {
             ModelDraw::Diffuse(_) => None,
-            ModelDraw::Pbr(d) => Some(d),
+            ModelDraw::Pbr(d) | ModelDraw::Traced(_, d, _) | ModelDraw::TracedInside(_, d, _) => Some(d),
             ModelDraw::Custom(_, d) => Some(&mut d.draw.pbr),
             ModelDraw::City(d) => Some(&mut d.pbr),
             ModelDraw::Grass(d) => Some(&mut d.pbr),
@@ -452,26 +511,64 @@ impl ModelDraw<'_> {
             self.base().draw_vars.set_uniform(cx, live_id!(morph_ctl), &[0.0, 0.0, 0.0, 0.0]);
         }
         self.base().tex_mag = vec2f(if m.mag_nearest { 1.0 } else { 0.0 }, 0.0);
+        let msdf = m.surface.as_ref().and_then(|s| s.definition.msdf);
+        let base = self.base();
+        // Read the bound texture when it has an allocation; on the first
+        // upload the shader obtains the same dimensions with texture.size().
+        let size = base.draw_vars.texture_slots[0].as_ref().and_then(|t|t.allocated_size(cx)).unwrap_or((0, 0));
+        let (fill, border, ctl, cells, ink_alpha) = if let Some(text) = msdf {
+            base.tex_mag.x = if text.plate_cells.is_some() { 4.0 } else { 3.0 };
+            (text.fill, text.border, [text.border_width, text.range, size.0 as f32, size.1 as f32], text.plate_cells.unwrap_or([0.0; 4]), m.surface.as_ref().unwrap().definition.base_alpha)
+        } else { ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], 1.0) };
+        base.draw_vars.set_uniform(cx, live_id!(msdf_fill), &fill);
+        base.draw_vars.set_uniform(cx, live_id!(msdf_border), &border);
+        base.draw_vars.set_uniform(cx, live_id!(msdf_ctl), &ctl);
+        base.draw_vars.set_uniform(cx, live_id!(msdf_plate_cells), &cells);
+        base.draw_vars.set_uniform(cx, live_id!(msdf_ink_alpha), &[ink_alpha]);
+        let program_blend = match self {
+            ModelDraw::Custom(_, material) => material.blend,
+            _ => Blend::Opaque,
+        };
         if let Some(d) = self.pbr() {
             let surface_on = if m.surface.is_some() { 1.0 } else { 0.0 };
             let (mut material_alpha, mut alpha_mode, mut alpha_cutoff) = (1.0f32, 0.0f32, 0.5f32);
             let (mut normal_scale, mut occlusion_strength) = (0.0f32, 0.0f32);
             let (mut emissive, mut double_sided, mut triplanar) = (vec3f(0.0, 0.0, 0.0), 0.0f32, 0.0f32);
-            d.skinned.draw_vars.options.alpha_blend=false;d.skinned.draw_vars.options.depth_write=true;d.skinned.draw_vars.options.backface_culling=true;
+            let mut crown = 0.0f32;
+            d.skinned.draw_vars.options.alpha_blend=false;d.skinned.draw_vars.options.depth_write=true;
+            d.skinned.draw_vars.options.cull_mode = CullMode::Back;
             if let Some(surface)=&m.surface {
                 let definition=&surface.definition;
                 fur = crate::material_surface::fur_params(definition.fur);
-                material_alpha=definition.base_alpha;alpha_mode=definition.alpha_mode as f32;alpha_cutoff=definition.alpha_cutoff;
+                material_alpha=if definition.msdf.is_some(){1.0}else{definition.base_alpha};alpha_mode=definition.alpha_mode as f32;alpha_cutoff=definition.alpha_cutoff;
                 triplanar=definition.triplanar;
+                crown=if definition.crown{1.0}else{0.0};
                 // Race paint in the spare tex_mag lane (shaders.rs DrawSceneSkinned).
                 d.skinned.tex_mag.y=definition.packed_shading();
-                // A number plate: tex_mag.x = 2 selects the per-copy digit remap.
-                if definition.plate { d.skinned.tex_mag.x = 2.0; }
                 normal_scale=definition.normal_scale;occlusion_strength=definition.occlusion_strength;
                 emissive=vec3f(definition.emissive[0],definition.emissive[1],definition.emissive[2]);double_sided=if definition.double_sided{1.0}else{0.0};
-                d.skinned.draw_vars.options.alpha_blend=definition.alpha_mode==2;d.skinned.draw_vars.options.depth_write=definition.alpha_mode!=2;d.skinned.draw_vars.options.backface_culling=!definition.double_sided;
+                d.skinned.draw_vars.options.alpha_blend=definition.alpha_mode==2;d.skinned.draw_vars.options.depth_write=definition.alpha_mode!=2;
+                d.skinned.draw_vars.options.cull_mode = if definition.double_sided { CullMode::None } else { CullMode::Back };
             }
+            // An opaque layer's texture alpha is not coverage: a program that
+            // masks or blends over it starts from alpha 1, not from that data.
+            let tex_alpha = if m.surface.as_ref().is_some_and(|s| s.definition.alpha_mode == 0) { 0.0 } else { 1.0 };
             let vars = &mut d.skinned.draw_vars;
+            // An opaque layer leaves the program's mask or blending in effect.
+            if alpha_mode == 0.0 {
+                match program_blend {
+                    Blend::Mask { cutoff } => {
+                        alpha_mode = 1.0;
+                        alpha_cutoff = cutoff;
+                    }
+                    Blend::Over => {
+                        alpha_mode = 2.0;
+                        vars.options.alpha_blend = true;
+                        vars.options.depth_write = false;
+                    }
+                    _ => {}
+                }
+            }
             vars.set_uniform(cx, live_id!(metallic), &[m.metallic]);
             vars.set_uniform(cx, live_id!(roughness), &[m.roughness]);
             vars.set_uniform(cx, live_id!(orm_on), &[if m.orm_on { 1.0 } else { 0.0 }]);
@@ -479,11 +576,15 @@ impl ModelDraw<'_> {
             vars.set_uniform(cx, live_id!(material_alpha), &[material_alpha]);
             vars.set_uniform(cx, live_id!(alpha_mode), &[alpha_mode]);
             vars.set_uniform(cx, live_id!(alpha_cutoff), &[alpha_cutoff]);
+            vars.set_uniform(cx, live_id!(tex_alpha), &[tex_alpha]);
             vars.set_uniform(cx, live_id!(normal_scale), &[normal_scale]);
             vars.set_uniform(cx, live_id!(occlusion_strength), &[occlusion_strength]);
             vars.set_uniform(cx, live_id!(emissive), &[emissive.x, emissive.y, emissive.z]);
             vars.set_uniform(cx, live_id!(double_sided), &[double_sided]);
             vars.set_uniform(cx, live_id!(triplanar), &[triplanar]);
+            // A crown layer keeps its normals and reads its vertex colour as
+            // occlusion (shaders/foliage.rs); the other lanes have no `crown`.
+            vars.set_uniform(cx, live_id!(crown), &[crown]);
             if let Some(id)=d.skinned.draw_vars.draw_shader_id {
                 for (name,texture) in [(live_id!(normal_map),m.surface.as_ref().map(|s|&s.normal)),(live_id!(occlusion_map),m.surface.as_ref().map(|s|&s.occlusion)),(live_id!(emissive_map),m.surface.as_ref().map(|s|&s.emissive))] {
                     if let Some(slot)=cx.draw_shaders[id.index].mapping.textures.iter().position(|t|t.id==name).filter(|slot|*slot<d.skinned.draw_vars.texture_slots.len()){d.skinned.draw_vars.set_texture(slot,texture.unwrap_or(&m.orm));}
@@ -514,8 +615,22 @@ impl ModelDraw<'_> {
             for (i, id) in [live_id!(splat_l0), live_id!(splat_l1), live_id!(splat_l2), live_id!(splat_l3), live_id!(splat_l4), live_id!(splat_l5), live_id!(splat_l6), live_id!(splat_l7)].into_iter().enumerate() {
                 vars.set_uniform(cx, id, &p.params[i]);
             }
+            // One uniform branch skips relief work for the entire draw.
+            vars.set_uniform(cx, live_id!(splat_relief_on), &[if p.surface.iter().any(|p| p[0] > 0.0) { 1.0 } else { 0.0 }]);
+            for (i, id) in [live_id!(splat_s0), live_id!(splat_s1), live_id!(splat_s2), live_id!(splat_s3), live_id!(splat_s4), live_id!(splat_s5), live_id!(splat_s6), live_id!(splat_s7)].into_iter().enumerate() {
+                vars.set_uniform(cx, id, &p.surface[i]);
+            }
+            for (i, id) in [live_id!(splat_m0), live_id!(splat_m1), live_id!(splat_m2), live_id!(splat_m3), live_id!(splat_m4), live_id!(splat_m5), live_id!(splat_m6), live_id!(splat_m7)].into_iter().enumerate() {
+                vars.set_uniform(cx, id, &p.macro_variation[i]);
+            }
+            vars.set_uniform(cx, live_id!(splat_hex_a), &p.stochastic[0]);
+            vars.set_uniform(cx, live_id!(splat_hex_b), &p.stochastic[1]);
+            // A worn road part's band (zero: none, the masks are skipped).
+            vars.set_uniform(cx, live_id!(splat_band), &p.band[0]);
+            vars.set_uniform(cx, live_id!(splat_band_map), &p.band[1]);
+            vars.set_uniform(cx, live_id!(splat_wear), &p.band[2]);
             if let Some(id) = vars.draw_shader_id {
-                for (name, texture) in [(live_id!(normal_map), &p.normal), (live_id!(occlusion_map), &p.weights)] {
+                for (name, texture) in [(live_id!(normal_map), &p.normal), (SPLAT_MAP_SLOT, &p.weights)] {
                     if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == name).filter(|slot| *slot < vars.texture_slots.len()) {
                         vars.set_texture(slot, texture);
                     }
@@ -541,7 +656,7 @@ impl ModelDraw<'_> {
         for layer in 0..=shells {
             draw.fur_layer.x = layer as f32 / shells.max(1) as f32;
             draw.draw_vars.draw_shader_id = if layer == 0 { opaque.or(stock) } else { stock };
-            let area = cx.add_instance(&draw.draw_vars);
+            let area = cx.add_instance(&mut draw.draw_vars);
             draw.draw_vars.area = cx.update_area_refs(draw.draw_vars.area, area);
         }
         draw.draw_vars.draw_shader_id = stock;

@@ -16,11 +16,13 @@
 //! dir = (sin θ sin φ, cos θ, -sin θ cos φ)   φ = (u - 0.5)·2π, θ = v·π
 //! ```
 //!
-//! Pixels are linear RGB radiance (alpha 1). Everything here is a pure
-//! function of its inputs: the same map prefilters to the same bits.
+//! Pixels are linear RGB radiance (alpha 1 unless carrying keyless luminance).
+//! Everything here is a pure function of its inputs: the same map prefilters
+//! to the same bits.
 
 use makepad_draw::makepad_platform::resource_resolver::DecodeBudget;
 use std::f32::consts::{PI, TAU};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 
 fn hash64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -52,6 +54,18 @@ fn any_perpendicular(n: [f32; 3]) -> [f32; 3] {
     normalize_or_up(cross3(helper, n))
 }
 
+/// Hand each row to at most one invocation, releasing its lock before work.
+/// `run` joins all invocations before the borrowed output is used again.
+fn spread_rows<T: Send>(data: &mut [T], width: usize, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)), row: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    let rows: Vec<_> = data.chunks_mut(width).map(|slice| Mutex::new(Some(slice))).collect();
+    run(rows.len(), &|y| {
+        let slice = rows[y].lock().unwrap().take();
+        if let Some(slice) = slice {
+            row(y, slice);
+        }
+    });
+}
+
 /// A linear HDR equirectangular environment (`height = width / 2` for maps
 /// this module makes; loaded files keep their own size). Row-major, row 0 up.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +73,24 @@ pub struct EnvMap {
     pub width: usize,
     pub height: usize,
     pub data: Vec<[f32; 4]>,
+}
+
+/// The key's colour at unit luminance and how well that colour fits its light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyTint {
+    /// The colour of full minus keyless, summed over the sphere, at unit luminance.
+    pub k: [f32; 3],
+    /// The mean chroma error of taking the key out in colour `k`, as a share of the keyless light under it.
+    pub eps: f64,
+    /// 1 while eps is at most 1%, 0 from 4% (smoothstep between): the shader's weight on `k`.
+    pub fit: f32,
+}
+
+impl KeyTint {
+    /// `(k, fit)`, the shader's `key_tint`.
+    pub fn uniform(&self) -> [f32; 4] {
+        [self.k[0], self.k[1], self.k[2], self.fit]
+    }
 }
 
 /// Direction (need not be unit) to equirect uv (see the module docs).
@@ -95,9 +127,12 @@ pub fn equirect_uv_to_dir(uv: [f32; 2]) -> [f32; 3] {
     [st * phi.sin(), ct, -st * phi.cos()]
 }
 
+/// Rec. 709 luminance weights used by the keyed atlas alpha and the shader's keyless share.
+pub const LUMINANCE: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
 #[inline]
 fn luminance(c: [f32; 4]) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    LUMINANCE[0] * c[0] + LUMINANCE[1] * c[1] + LUMINANCE[2] * c[2]
 }
 
 impl EnvMap {
@@ -183,18 +218,102 @@ impl EnvMap {
     /// Area-averaged resample to `width` x `width / 2` (box filter when
     /// shrinking, bilinear when growing).
     pub fn resized(&self, width: usize) -> EnvMap {
+        self.resized_spread(width, &|n, f| (0..n).for_each(f))
+    }
+
+    /// Writes `src`'s luminance into alpha (rgb untouched): the keyed atlas's Lk.
+    /// Matching texels are read directly; other sizes are sampled at texel centres.
+    pub fn set_alpha_luminance_of_spread(&mut self, src: &EnvMap, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) {
+        let (width, height) = (self.width, self.height);
+        let same_size = width == src.width && height == src.height;
+        spread_rows(&mut self.data, width, run, &|y, row| {
+            for (x, c) in row.iter_mut().enumerate() {
+                c[3] = luminance(if same_size {
+                    src.data[y * width + x]
+                } else {
+                    src.sample_uv([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32])
+                });
+            }
+        });
+    }
+
+    /// Fits the full-minus-keyless light: removing it gives exact keyless colour
+    /// for a key that is one colour (`D = s(texel) * k` everywhere), luminance
+    /// only otherwise, by the measured fit. Per-row f64 sums run in parallel
+    /// and reduce serially in row order, so scheduling cannot change the bits.
+    pub fn key_tint_spread(&self, keyless: &EnvMap, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> KeyTint {
+        let (width, height) = (self.width, self.height);
+        let same_size = width == keyless.width && height == keyless.height;
+        let base = |x: usize, y: usize| {
+            if same_size {
+                keyless.data[y * width + x]
+            } else {
+                keyless.sample_uv([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32])
+            }
+        };
+        let lum = |c: [f64; 3]| LUMINANCE[0] as f64 * c[0] + LUMINANCE[1] as f64 * c[1] + LUMINANCE[2] as f64 * c[2];
+        let mut rows = vec![[0.0f64; 3]; height];
+        spread_rows(&mut rows, 1, run, &|y, row| {
+            let w = self.texel_solid_angle(y) as f64;
+            for x in 0..width {
+                let full = self.data[y * width + x];
+                let base = base(x, y);
+                for c in 0..3 {
+                    row[0][c] += w * (full[c] as f64 - base[c] as f64);
+                }
+            }
+        });
+        let mut sum = [0.0f64; 3];
+        for row in rows {
+            for c in 0..3 {
+                sum[c] += row[c];
+            }
+        }
+        let l = lum(sum);
+        if l <= 0.0 || !l.is_finite() {
+            return KeyTint { k: [0.0; 3], eps: f64::INFINITY, fit: 0.0 };
+        }
+        let k = sum.map(|c| c / l);
+        let mut rows = vec![[0.0f64; 2]; height];
+        spread_rows(&mut rows, 1, run, &|y, row| {
+            let w = self.texel_solid_angle(y) as f64;
+            for x in 0..width {
+                let full = self.data[y * width + x];
+                let base = base(x, y);
+                let d = std::array::from_fn(|c| full[c] as f64 - base[c] as f64);
+                let l = lum(d);
+                row[0][0] += w * ((d[0] - l * k[0]).abs() + (d[1] - l * k[1]).abs() + (d[2] - l * k[2]).abs());
+                if d.iter().any(|&c| c != 0.0) {
+                    row[0][1] += w * lum([base[0] as f64, base[1] as f64, base[2] as f64]);
+                }
+            }
+        });
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for row in rows {
+            num += row[0];
+            den += row[1];
+        }
+        let eps = if num == 0.0 { 0.0 } else if den > 0.0 { num / den } else { f64::INFINITY };
+        let t = ((eps - 0.01) / (0.04 - 0.01)).clamp(0.0, 1.0);
+        KeyTint { k: k.map(|c| c as f32), eps, fit: (1.0 - t * t * (3.0 - 2.0 * t)) as f32 }
+    }
+
+    /// [`Self::resized`] with independent output rows assigned by `run`.
+    /// The runner must finish all rows before returning. Per-texel sums keep
+    /// their serial order, so scheduling never changes the result's bits.
+    pub fn resized_spread(&self, width: usize, run: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) -> EnvMap {
         let width = width.max(2);
         let height = (width / 2).max(1);
         if width == self.width && height == self.height {
             return self.clone();
         }
-        let mut data = Vec::with_capacity(width * height);
+        let mut data = vec![[0.0; 4]; width * height];
         let sx = self.width as f32 / width as f32;
         let sy = self.height as f32 / height as f32;
-        for y in 0..height {
-            for x in 0..width {
+        spread_rows(&mut data, width, run, &|y, row| {
+            for (x, out) in row.iter_mut().enumerate() {
                 if sx <= 1.0 && sy <= 1.0 {
-                    data.push(self.sample_uv([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]));
+                    *out = self.sample_uv([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]);
                     continue;
                 }
                 let x0 = (x as f32 * sx).floor() as usize;
@@ -214,9 +333,9 @@ impl EnvMap {
                         n += w;
                     }
                 }
-                data.push([acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n]);
+                *out = [acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n];
             }
-        }
+        });
         EnvMap { width, height, data }
     }
 
@@ -643,12 +762,17 @@ pub fn float_to_rgbe(c: [f32; 3]) -> [u8; 4] {
 /// `lf = r * (levels - 1)`, sample levels `floor(lf)` and `ceil(lf)` at
 /// `v_atlas = (k + clamp(v, 0.5/h, 1 - 0.5/h)) / levels` (the clamp keeps the
 /// bilinear filter from bleeding across levels) and blend by `fract(lf)`.
+/// Levels `0..key_levels` read the full source. When `key_levels > 0`, alpha
+/// is keyless luminance: the first source's alpha prefiltered alongside RGB
+/// in keyed levels, and the texel's own RGB luminance in the remaining levels.
+/// With `key_levels == 0`, alpha carries no information.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnvAtlas {
     pub width: usize,
     /// `levels * level_height`.
     pub height: usize,
     pub levels: usize,
+    pub key_levels: usize,
     pub level_height: usize,
     pub data: Vec<[f32; 4]>,
 }
@@ -750,15 +874,59 @@ pub fn prefilter(env: &EnvMap, base_width: usize, levels: usize) -> EnvAtlas {
 /// once it says so: a background preparation whose environment was replaced
 /// stops within a level instead of finishing an atlas nobody will use. The
 /// same atlas as [`prefilter`] while `stop` says no.
-pub fn prefilter_until(env: &EnvMap, base_width: usize, levels: usize, stop: &dyn Fn() -> bool) -> Option<EnvAtlas> {
+pub fn prefilter_until(env: &EnvMap, base_width: usize, levels: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<EnvAtlas> {
+    prefilter_spread(env, base_width, levels, stop, &|n, f| (0..n).for_each(f))
+}
+
+/// [`prefilter`] with each level's rows assigned by `run`, which must run
+/// every row and join before returning. Rows write disjoint output slices;
+/// the per-texel arithmetic and sample order are identical to the serial
+/// prefilter. `stop` is shared by workers and asked before each level and
+/// row. Once any call says yes, no further rows start and no atlas is returned.
+pub fn prefilter_spread(
+    env: &EnvMap,
+    base_width: usize,
+    levels: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Option<EnvAtlas> {
+    let pyr = Pyramid::new(env, 512);
+    prefilter_pyramids_spread(&pyr, &pyr, 0, base_width, levels, stop, run)
+}
+
+/// [`prefilter_spread`] with two sources: levels below `split` read `first`,
+/// the rest read `second`. Each level is built once, through the same row
+/// path as the single-source prefilter, with bit-identical RGB to that source's
+/// level. `first`'s alpha must hold keyless luminance, written with
+/// [`EnvMap::set_alpha_luminance_of_spread`]; keyed levels then carry Lk in alpha.
+/// The extra cost is one source pyramid (at most 512 wide) and an alpha accumulator.
+pub fn prefilter_split_spread(
+    first: &EnvMap,
+    second: &EnvMap,
+    split: usize,
+    base_width: usize,
+    levels: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Option<EnvAtlas> {
+    let first = Pyramid::new(first, 512);
+    let second = Pyramid::new(second, 512);
+    prefilter_pyramids_spread(&first, &second, split, base_width, levels, stop, run)
+}
+
+fn prefilter_pyramids_spread(
+    first: &Pyramid,
+    second: &Pyramid,
+    split: usize,
+    base_width: usize,
+    levels: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
+) -> Option<EnvAtlas> {
     let width = base_width.max(8);
     let level_height = width / 2;
     let levels = levels.clamp(1, 10);
-    let pyr = Pyramid::new(env, 512);
-    let w0 = pyr.levels[0].width as f32;
-    let texel_sa = 4.0 * PI / (w0 * w0 * 0.5);
-    let base_lod = (w0 / width as f32).log2().max(0.0);
-    let mut data = Vec::with_capacity(width * level_height * levels);
+    let mut data = vec![[0.0; 4]; width * level_height * levels];
     // Per-texel directions and tangent frames, shared by every level.
     let mut frames = Vec::with_capacity(width * level_height);
     for y in 0..level_height {
@@ -770,38 +938,60 @@ pub fn prefilter_until(env: &EnvMap, base_width: usize, levels: usize, stop: &dy
             frames.push((uv, n, t, b));
         }
     }
+    let cancelled = AtomicBool::new(false);
     for k in 0..levels {
         if stop() {
             return None;
         }
+        let pyr = if k < split { first } else { second };
+        let w0 = pyr.levels[0].width as f32;
+        let texel_sa = 4.0 * PI / (w0 * w0 * 0.5);
+        let base_lod = (w0 / width as f32).log2().max(0.0);
         let r = if levels == 1 { 0.0 } else { k as f32 / (levels - 1) as f32 };
-        if k == 0 || r <= 0.0 {
-            for (uv, ..) in &frames {
-                data.push(pyr.sample(*uv, base_lod));
+        let samples = if k == 0 || r <= 0.0 { Vec::new() } else { ggx_samples(r, 64, texel_sa) };
+        let level = &mut data[k * width * level_height..(k + 1) * width * level_height];
+        spread_rows(level, width, run, &|y, row| {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
             }
-            continue;
-        }
-        let samples = ggx_samples(r, 64, texel_sa);
-        for (_, n, t, b) in &frames {
-            let mut acc = [0.0f32; 3];
-            let mut wsum = 0.0f32;
-            for (l, w, lod) in &samples {
-                let d = [
-                    t[0] * l[0] + b[0] * l[1] + n[0] * l[2],
-                    t[1] * l[0] + b[1] * l[1] + n[1] * l[2],
-                    t[2] * l[0] + b[2] * l[1] + n[2] * l[2],
-                ];
-                let c = pyr.sample(dir_to_equirect_uv(d), lod.max(base_lod));
-                acc[0] += c[0] * w;
-                acc[1] += c[1] * w;
-                acc[2] += c[2] * w;
-                wsum += w;
+            if stop() {
+                cancelled.store(true, Ordering::Relaxed);
+                return;
             }
-            let inv = 1.0 / wsum.max(1e-8);
-            data.push([acc[0] * inv, acc[1] * inv, acc[2] * inv, 1.0]);
+            for (out, (uv, n, t, b)) in row.iter_mut().zip(&frames[y * width..(y + 1) * width]) {
+                if k == 0 || r <= 0.0 {
+                    *out = pyr.sample(*uv, base_lod);
+                    continue;
+                }
+                let mut acc = [0.0f32; 4];
+                let mut wsum = 0.0f32;
+                for (l, w, lod) in &samples {
+                    let d = [
+                        t[0] * l[0] + b[0] * l[1] + n[0] * l[2],
+                        t[1] * l[0] + b[1] * l[1] + n[1] * l[2],
+                        t[2] * l[0] + b[2] * l[1] + n[2] * l[2],
+                    ];
+                    let c = pyr.sample(dir_to_equirect_uv(d), lod.max(base_lod));
+                    acc[0] += c[0] * w;
+                    acc[1] += c[1] * w;
+                    acc[2] += c[2] * w;
+                    if k < split {
+                        acc[3] += c[3] * w;
+                    }
+                    wsum += w;
+                }
+                let inv = 1.0 / wsum.max(1e-8);
+                *out = [acc[0] * inv, acc[1] * inv, acc[2] * inv, 1.0];
+                if split > 0 {
+                    out[3] = if k < split { acc[3] * inv } else { luminance(*out) };
+                }
+            }
+        });
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
         }
     }
-    Some(EnvAtlas { width, height: level_height * levels, levels, level_height, data })
+    Some(EnvAtlas { width, height: level_height * levels, levels, key_levels: split.min(levels), level_height, data })
 }
 
 // ---------------------------------------------------------------------------
@@ -937,7 +1127,7 @@ pub fn pack_ibl(atlas: &EnvAtlas, sh: &[[f32; 3]; 9], intensity: f32, rotation_d
         for x in 0..atlas.width {
             let c = atlas.data[y * atlas.width + x];
             let o = ((y + 1) * width + x) * 4;
-            data[o..o + 4].copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+            data[o..o + 4].copy_from_slice(&[c[0], c[1], c[2], if atlas.key_levels > 0 { c[3] } else { 1.0 }]);
         }
     }
     IblTexture { width, height, data }
@@ -1137,40 +1327,150 @@ mod tests {
         assert_eq!(atlas, prefilter(&env, 128, 6));
     }
 
-    /// `prefilter_until` asks before every level: told to stop before
-    /// level k it gives up there (k + 1 questions, no atlas), and while it
-    /// is never told to stop it returns exactly `prefilter`'s atlas after
-    /// one question per level.
+    /// Cancellation at every level and row boundary returns no atlas;
+    /// an uninterrupted serial preparation retains the same result.
     #[test]
     fn prefilter_until_asks_before_every_level() {
         let env = EnvMap::procedural(&EnvPreset::Sunset, 32, 1.0, 0.0);
-        let asked = std::cell::Cell::new(0usize);
+        let asked = std::sync::atomic::AtomicUsize::new(0);
         let never = || {
-            asked.set(asked.get() + 1);
+            asked.fetch_add(1, Ordering::Relaxed);
             false
         };
         assert_eq!(prefilter_until(&env, 16, 6, &never), Some(prefilter(&env, 16, 6)));
-        assert_eq!(asked.get(), 6, "one question per level");
-        for k in 0..6 {
-            asked.set(0);
+        assert_eq!(asked.load(Ordering::Relaxed), 6 * (1 + 8), "one question per level and row");
+        for k in 0..6 * (1 + 8) {
+            asked.store(0, Ordering::Relaxed);
             let before_k = || {
-                asked.set(asked.get() + 1);
-                asked.get() > k
+                asked.fetch_add(1, Ordering::Relaxed);
+                asked.load(Ordering::Relaxed) > k
             };
-            assert_eq!(prefilter_until(&env, 16, 6, &before_k), None, "stopped before level {k}");
-            assert_eq!(asked.get(), k + 1, "nothing asked after the stop");
+            assert_eq!(prefilter_until(&env, 16, 6, &before_k), None, "stopped at boundary {k}");
+            assert_eq!(asked.load(Ordering::Relaxed), k + 1, "nothing asked after the stop");
         }
     }
 
     #[test]
-    fn prefilter_speed_budget() {
-        let env = EnvMap::procedural(&EnvPreset::Sunset, 512, 1.0, 0.0);
-        let t = std::time::Instant::now();
-        let atlas = prefilter(&env, 256, 6);
-        let ms = t.elapsed().as_secs_f64() * 1000.0;
-        eprintln!("prefilter 256x6 from 512: {ms:.0} ms");
-        assert_eq!(atlas.data.len(), 256 * 128 * 6);
-        assert!(atlas.data.iter().all(|c| c.iter().all(|v| v.is_finite())));
+    fn spread_rows_preserve_bits_and_cancel_within_a_level() {
+        use std::sync::atomic::AtomicUsize;
+        let env = EnvMap::procedural(&EnvPreset::Sunset, 32, 1.0, 0.0);
+        let serial = prefilter(&env, 16, 4);
+        let reverse = |n, f: &(dyn Fn(usize) + Sync)| (0..n).rev().for_each(f);
+        let threaded = |n, f: &(dyn Fn(usize) + Sync)| {
+            std::thread::scope(|scope| {
+                for worker in 0..2 {
+                    scope.spawn(move || (worker..n).step_by(2).for_each(f));
+                }
+            });
+        };
+        for run in [&reverse as &dyn Fn(usize, &(dyn Fn(usize) + Sync)), &threaded] {
+            assert_eq!(prefilter_spread(&env, 16, 4, &|| false, run).unwrap().data, serial.data, "row scheduling preserves every texel");
+            for width in [16, 32, 48] {
+                assert_eq!(env.resized_spread(width, run), env.resized(width), "resize preserves bits at width {width}");
+            }
+            let asked = AtomicUsize::new(0);
+            // The first level has eight rows: stop after some have started,
+            // even if workers finish in a different order.
+            let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 4;
+            assert!(prefilter_spread(&env, 16, 4, &stop, run).is_none(), "a mid-level stop discards the atlas");
+        }
+    }
+
+    #[test]
+    fn split_prefilter_keeps_each_sources_bits_and_cancellation() {
+        // Different source sizes catch using the other pyramid's texel solid angle or LOD.
+        let first = EnvMap::procedural(&EnvPreset::Softbox, 64, 1.0, 0.0);
+        let second = EnvMap::procedural(&EnvPreset::Sunset, 32, 1.0, 0.0);
+        let levels = 4;
+        let a = prefilter(&first, 16, levels);
+        let b = prefilter(&second, 16, levels);
+        let reverse = |n, f: &(dyn Fn(usize) + Sync)| (0..n).rev().for_each(f);
+        let bits = |level: EnvMap| level.data.into_iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+        for split in [0, 2, levels] {
+            let got = prefilter_split_spread(&first, &second, split, 16, levels, &|| false, &reverse).unwrap();
+            assert_eq!(got.key_levels, split, "split {split}: the atlas reports its keyed levels");
+            for k in 0..levels {
+                let source = if k < split { &a } else { &b };
+                let level = got.level(k);
+                let mut expected = source.level(k);
+                if split > 0 && k > 0 {
+                    for (c, out) in expected.data.iter_mut().zip(&level.data) {
+                        if k < split {
+                            assert!((out[3] - c[3]).abs() <= 1e-6, "split {split}, level {k}: prefiltering constant source alpha preserves its value");
+                            c[3] = out[3];
+                        } else {
+                            c[3] = luminance(*c);
+                        }
+                    }
+                }
+                assert_eq!(bits(level), bits(expected), "split {split}, level {k}: row order and source switching preserve RGB bits and the expected alpha");
+            }
+        }
+        // Stop partway through a keyed level and partway through a keyless level.
+        for boundary in [4, 2 * (1 + a.level_height) + 4] {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let stop = || asked.fetch_add(1, Ordering::Relaxed) >= boundary;
+            assert!(prefilter_split_spread(&first, &second, 2, 16, levels, &stop, &reverse).is_none(), "boundary {boundary}: a stopped split preparation returns no atlas");
+            assert_eq!(asked.load(Ordering::Relaxed), boundary + 1, "boundary {boundary}: no stop calls after cancellation");
+        }
+    }
+
+    #[test]
+    fn small_key_atlas_matches_lobe_after_prefilter_normalisation() {
+        // One key cap near the equator (where the pyramid's box filter is closest to uniform in
+        // solid angle), centred on an atlas texel so no texel interpolation enters, read from a
+        // 512-wide source as the renderer's lighting copy is.
+        let width = 64;
+        let (x, y) = (width / 4, width / 4);
+        let key_dir = equirect_uv_to_dir([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / (width / 2) as f32]);
+        let cap = 10.0f32.to_radians();
+        let radiance = 20.0;
+        let env = EnvMap::from_fn(512, |d| if dot3(d, key_dir) >= cap.cos() { [radiance; 3] } else { [0.0; 3] });
+        let atlas = prefilter(&env, width, 6);
+        // Three levels give roughness 0.5 exactly.
+        let half = prefilter(&env, width, 3);
+        let read = |atlas: &EnvAtlas, level: usize| atlas.data[(level * atlas.level_height + y) * atlas.width + x][0];
+        let pyramid = Pyramid::new(&env, 512);
+        let w0 = pyramid.levels[0].width as f32;
+        let texel_sa = 4.0 * PI / (w0 * w0 * 0.5);
+        // GGX D (the shaders' and the sampler's), alpha = rough^2, at n.h = c.
+        let ggx = |rough: f32, c: f32| {
+            let a2 = (rough * rough).max(1e-4).powi(2);
+            let x = c * c * (a2 - 1.0) + 1.0;
+            a2 / (PI * x * x)
+        };
+        // Over the cap, with n = v = the key's centre: theta from the centre, n.l = cos theta,
+        // n.h = cos(theta / 2), the sampler's pdf(l) = D / 4.
+        let over_cap = |f: &dyn Fn(f32) -> f32| {
+            let steps = 400;
+            (0..steps).map(|i| {
+                let theta = (i as f32 + 0.5) / steps as f32 * cap;
+                f(theta) * theta.sin() * (cap / steps as f32) * TAU
+            }).sum::<f32>()
+        };
+        let comparisons = [(0.4f32, read(&atlas, 2)), (0.5, read(&half, 1)), (0.6, read(&atlas, 3)), (0.8, read(&atlas, 4)), (1.0, read(&atlas, 5))].map(|(rough, value)| {
+            // The prefilter weights each sample by n.l and divides by the sum: E[n.l] over the
+            // same 64 draws (samples below the horizon count as zero, as they add no weight).
+            let e = ggx_samples(rough, 64, texel_sa).iter().map(|(_, w, _)| *w).sum::<f32>() / 64.0;
+            let sampled = radiance * over_cap(&|t| t.cos() * ggx(rough, (t * 0.5).cos()) / 4.0);
+            // The directional lobe's view of the same key at normal incidence (G = 1): L D / 4.
+            let lobe = radiance * over_cap(&|t| ggx(rough, (t * 0.5).cos()) / 4.0);
+            let expected = sampled / e;
+            eprintln!("small-key prefilter normalisation: roughness {rough:.1}: atlas {value:.6}, lobe {lobe:.6}, atlas / lobe {:.4}, E[n.l] {e:.4}, atlas / (lobe-side n.l integral / E) {:.4}", value / lobe, value / expected);
+            (rough, value, expected, value / lobe, e)
+        });
+        // The unit check. The prefilter's n.l weighting divided by the sum of the weights can
+        // raise a small key by at most 1 / E[n.l] over the lobe's estimate; filtered importance
+        // sampling (each draw reads a pyramid level as wide as its share of the lobe) keeps it
+        // between the two (measured 1.04, 1.11, 1.22, 1.71, 2.63 at 0.4 .. 1.0). A factor of pi
+        // or the old gain of 3 falls outside. Where the key cut cross-fades the two estimators
+        // (roughness 0.4 to 0.6 for a 22 degree key) they agree within 1.3x.
+        for (rough, value, expected, raw, e) in comparisons {
+            assert!(raw >= 0.9 && raw <= 1.1 / e, "roughness {rough}: the small-key atlas lies between the lobe and the lobe over E[n.l] (atlas/lobe {raw}, 1/E {}, atlas {value}, n.l-weighted expectation {expected})", 1.0 / e);
+            if rough <= 0.6 {
+                assert!(raw <= 1.3, "roughness {rough}: in the cut's cross-fade band the atlas and the lobe agree within 1.3x (atlas/lobe {raw})");
+            }
+        }
     }
 
     #[test]

@@ -8,8 +8,7 @@
 //! selection), drawn as a tree: a folder row folds with a press, Return or
 //! the Left and Right keys; a preset row loads with a press or Return. The
 //! grid does its own hit testing against where its rows really are, which
-//! is what the old TreeView could not do inside an aligned parent (see the
-//! report in `local/agent_state/skeuomorph/music/browser/`).
+//! is what the old TreeView could not do inside an aligned parent.
 //!
 //! The widget owns its library: a worker thread scans the pack (with the
 //! index cache) and the person's own presets
@@ -930,7 +929,7 @@ impl MilkdropBrowser {
 
     fn focus_list(&mut self, cx: &mut Cx) {
         let area = self.view.widget(cx, ids!(grid)).area();
-        cx.set_key_focus(area);
+        cx.set_key_focus_from_user(area);
     }
 
     /// The next (`delta` 1) or previous (-1) preset in the shown list.

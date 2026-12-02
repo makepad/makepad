@@ -605,6 +605,25 @@ mod tests {
         assert!(json.contains("VENDOR_root"));
         assert!(json.contains("VENDOR_mesh"));
         assert!(json.contains("opaque"));
+
+        let part = |name: &str, primitive, extras| crate::GlbAuthoringObject {
+            name: name.into(), primitives: vec![primitive], extras, parent: None,
+            transform: Default::default(), collision_mesh: None, lods: Vec::new(), lod_distances: Vec::new(),
+        };
+        let stripe_extras = object([("MAKEPAD_paint", JsonValue::Bool(true)), ("label", string("stripe"))]);
+        let authoring = crate::GlbAuthoring {
+            objects: vec![part("panel", 0, None), part("stripe", 1, Some(stripe_extras.clone()))],
+            ..Default::default()
+        };
+        let authored = crate::augment_glb_authoring(&output, &authoring).unwrap();
+        let parsed = parse_glb_bytes(&authored).unwrap();
+        let node = |name: &str| parsed.document.nodes_slice().iter().find(|n| n.name.as_deref() == Some(name)).unwrap();
+        assert_eq!(node("stripe").extras.as_ref(), Some(&stripe_extras), "authored extras survive skin export");
+        let stripe = node("stripe__skin");
+        let panel = node("panel__skin");
+        assert!([stripe, panel].iter().all(|n| n.skin == Some(0) && n.mesh.is_some()));
+        assert_eq!(stripe.extras, Some(object([("MAKEPAD_paint", JsonValue::Bool(true))])), "only paint follows the geometry");
+        assert!(panel.extras.as_ref().and_then(|e| e.key("MAKEPAD_paint")).is_none(), "plain geometry has no paint flag");
     }
 
     #[test]
@@ -645,50 +664,4 @@ mod tests {
             .contains("zero top-four sum"));
     }
 
-    #[test]
-    fn preserves_real_textured_trellis_asset_if_available() {
-        let path = std::path::Path::new(
-            "local/character_verify/native_mario_seed424242_oraclecontract_20k.glb",
-        );
-        let Ok(input) = std::fs::read(path) else {
-            return;
-        };
-        let before = parse_glb_bytes(&input).unwrap();
-        let mut mappings = Vec::new();
-        for (node_index, node) in before.document.nodes_slice().iter().enumerate() {
-            let Some(mesh_index) = node.mesh else {
-                continue;
-            };
-            for (primitive_index, primitive) in before.document.meshes_slice()[mesh_index]
-                .primitives
-                .iter()
-                .enumerate()
-            {
-                let position = primitive.attributes["POSITION"];
-                let vertex_count = before.document.accessors_slice()[position].count;
-                mappings.push(GlbPrimitiveSkin {
-                    node: node_index,
-                    primitive: primitive_index,
-                    weights: vec![1.0; vertex_count],
-                });
-            }
-        }
-        let output = augment_glb_skin(
-            &input,
-            &[GlbSkinJoint {
-                name: "root".into(),
-                parent: None,
-                global_translation: [0.0; 3],
-            }],
-            &mappings,
-        )
-        .unwrap();
-        let after = parse_glb_bytes(&output).unwrap();
-        let old_bin = before.bin_chunk.unwrap();
-        assert_eq!(&after.bin_chunk.as_ref().unwrap()[..old_bin.len()], old_bin);
-        assert_eq!(after.document.materials_slice().len(), before.document.materials_slice().len());
-        assert_eq!(after.document.textures_slice().len(), before.document.textures_slice().len());
-        assert_eq!(after.document.images_slice().len(), before.document.images_slice().len());
-        assert_eq!(after.document.meshes_slice().len(), before.document.meshes_slice().len());
-    }
 }

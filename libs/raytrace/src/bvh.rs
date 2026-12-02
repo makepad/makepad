@@ -126,6 +126,8 @@ pub struct Bvh {
     pub priorities: Vec<u16>,
     /// Coplanar conflict group in NEW/BVH order; zero disables tie-breaking.
     pub coplanar_groups: Vec<u32>,
+    /// Scene bounds diagonal; packing supplies its already-computed value.
+    pub scene_scale: f32,
     pub max_depth: u32,
     pub leaf_tris: u32,
 }
@@ -142,12 +144,38 @@ pub struct Hit {
 }
 
 impl Hit {
+    /// `tri` of a shadow ray that met a certain blocker (`Bvh::trace_shadow`).
+    pub const BLOCKED: i32 = -3;
     pub fn miss(tmax: f32) -> Self {
         Self { t: tmax, tri: -1, u: 0.0, v: 0.0, truncated: false }
     }
     pub fn is_hit(&self) -> bool {
         self.tri >= 0
     }
+    pub fn blocked(&self) -> bool {
+        self.tri == Self::BLOCKED
+    }
+}
+
+/// A shadow ray's early end: the first front-facing triangle marked in `certain` (BVH order) met
+/// inside `min..=max` and inside the triangle by a margin m ends the walk as `Hit::BLOCKED` (the
+/// GPU twin's `block`). A later hop's origin sits up to 32 ray errors aside, which moves the hit
+/// by that over the cosine: m covers it, along the ray and across the triangle (tested times the
+/// cosine, so a ray in the triangle's plane never ends early).
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowBlock<'a> {
+    pub min: f32,
+    pub max: f32,
+    pub certain: &'a [bool],
+}
+
+/// What a walk returns: the closest hit, the first hit found, or the closest unless a certain
+/// blocker ends it.
+#[derive(Clone, Copy)]
+enum Walk<'a> {
+    Closest,
+    Any,
+    Shadow(&'a ShadowBlock<'a>),
 }
 
 /// Per-ray constants for Woop's watertight ray/triangle test.
@@ -233,12 +261,33 @@ impl RayPrep {
     }
 }
 
-/// Building geometry is authored in metres. Two hits closer than the scene's
-/// 2 mm coplanar analysis tolerance (plus a small relative f32 term) are a
-/// depth tie when either triangle carries a non-zero overlap priority.
+/// Scene-relative coplanar tolerance plus a relative f32 distance term.
+/// Calibrated to the building fixtures at a 200-unit diagonal; priority
+/// remains restricted to triangles in the same measured conflict group.
 #[inline]
-pub fn hit_tie_epsilon(t: f32) -> f32 {
-    0.002 + t.abs() * 2.0e-6
+/// How far a spawned ray's origin may sit from its surface point (the GPU twin's `ray_error`).
+pub fn ray_error(p: Vec3f, scene_scale: f32) -> f32 {
+    // Relative reconstruction bound (16 f32 ulps at the largest component)
+    // plus a scene-relative floor for geometry near the rebased origin.
+    scene_scale * 5.0e-9 + p.x.abs().max(p.y.abs()).max(p.z.abs()) * 1.907_348_6e-6
+}
+
+/// Whether a shadow ray from `ro` along `rd` meets `tri` at `(t, u, v)` inside `block` and inside
+/// the triangle by the margin a later hop's displaced origin needs (see `ShadowBlock`).
+fn certainly_blocks(tri: &Tri, ro: Vec3f, rd: Vec3f, (t, u, v): (f32, f32, f32), block: &ShadowBlock, scene_scale: f32) -> bool {
+    let cr = Vec3f::cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
+    let c = cr.dot(rd).abs();
+    let e = 32.0 * ray_error(ro, scene_scale).max(ray_error(ro + rd * t, scene_scale));
+    let ea = e * cr.length();
+    (t - block.min) * c >= ea
+        && (block.max - t) * c >= ea
+        && (1.0 - u - v) * c > e * (tri.v1 - tri.v2).length()
+        && u * c > e * (tri.v2 - tri.v0).length()
+        && v * c > e * (tri.v0 - tri.v1).length()
+}
+
+pub fn hit_tie_epsilon(t: f32, scene_scale: f32) -> f32 {
+    scene_scale * 1.0e-5 + t.abs() * 2.0e-6
 }
 
 #[inline]
@@ -253,17 +302,18 @@ fn candidate_wins(
     hit_priority: u16,
     hit_group: u32,
     hit_original: u32,
+    scene_scale: f32,
 ) -> bool {
     if !hit.is_hit() {
         return true;
     }
     let prioritized = group != 0 && group == hit_group;
-    if prioritized && (t - hit.t).abs() <= hit_tie_epsilon(t.max(hit.t)) {
+    if prioritized && (t - hit.t).abs() <= hit_tie_epsilon(t.max(hit.t), scene_scale) {
         // Facing outranks priority inside a coplanar tie: stacked
         // construction layers carry priorities for the EXPOSED side, and a
         // face turned away from the viewer is never the exposed one.
         // Measured on the woodside roof: framing boards are front/back pairs
-        // 0.1..0.4 mm apart, and priority-first deterministically picked the
+        // 0.1..0.4 mm apart in a metre-scale scene; priority-first deterministically picked the
         // farther back face on alternating pixels — the black stripe of the
         // pair of stripes the roof drew.
         if front != hit_front {
@@ -298,9 +348,15 @@ impl Bvh {
     /// Build with render-only priority and measured conflict group per
     /// original triangle. Priority comparisons are only valid within a group.
     pub fn build_with_coplanar(tris: &[Tri], priorities: &[u16], groups: &[u32]) -> Bvh {
+        Self::build_with_scene_scale(tris, priorities, groups, None)
+    }
+
+    pub(crate) fn build_with_scene_scale(
+        tris: &[Tri], priorities: &[u16], groups: &[u32], scene_scale: Option<f32>,
+    ) -> Bvh {
         let n = tris.len();
         if n == 0 {
-            return Bvh::default();
+            return Bvh { scene_scale: scene_scale.unwrap_or(0.0), ..Default::default() };
         }
         let boxes: Vec<Aabb> = tris
             .iter()
@@ -320,6 +376,10 @@ impl Bvh {
         // Flatten to DFS order with skip links.
         let mut nodes = Vec::with_capacity(nodes2.len());
         flatten(&nodes2, 0, &mut nodes);
+        let scene_scale = scene_scale.unwrap_or_else(|| {
+            let bounds = nodes2[0].bounds();
+            (bounds.max - bounds.min).length()
+        });
         let tris_new: Vec<Tri> = order.iter().map(|&i| tris[i as usize].clone()).collect();
         let priorities_new: Vec<u16> = order
             .iter()
@@ -340,6 +400,7 @@ impl Bvh {
             tris: tris_new,
             priorities: priorities_new,
             coplanar_groups: groups_new,
+            scene_scale,
             max_depth,
             leaf_tris,
         }
@@ -380,7 +441,40 @@ impl Bvh {
         any_hit: bool,
         skip: i32,
     ) -> Hit {
-        self.trace_from_limit(ro, rd, tmin, tmax, any_hit, MAX_STEPS, skip).0
+        self.trace_from_limit(ro, rd, tmin, tmax, if any_hit { Walk::Any } else { Walk::Closest }, MAX_STEPS, skip).0
+    }
+
+    /// The closest hit, unless a certain blocker of `block` is met first: then `Hit::BLOCKED`.
+    /// Whether a triangle `pick` takes (BVH order) has a bounding box meeting the box `lo..=hi`.
+    pub fn any_tri_in_box(&self, lo: Vec3f, hi: Vec3f, pick: impl Fn(usize) -> bool) -> bool {
+        let meets = |min: [f32; 3], max: [f32; 3]| {
+            min[0] <= hi.x && max[0] >= lo.x && min[1] <= hi.y && max[1] >= lo.y && min[2] <= hi.z && max[2] >= lo.z
+        };
+        let mut i = 0;
+        while i < self.nodes.len() {
+            let nd = &self.nodes[i];
+            if meets(nd.min, nd.max) {
+                if nd.code < 0.0 {
+                    let first = nd.skip as usize;
+                    for k in first..first + (-nd.code) as usize {
+                        let t = &self.tris[k];
+                        let min = [t.v0.x.min(t.v1.x).min(t.v2.x), t.v0.y.min(t.v1.y).min(t.v2.y), t.v0.z.min(t.v1.z).min(t.v2.z)];
+                        let max = [t.v0.x.max(t.v1.x).max(t.v2.x), t.v0.y.max(t.v1.y).max(t.v2.y), t.v0.z.max(t.v1.z).max(t.v2.z)];
+                        if pick(k) && meets(min, max) {
+                            return true;
+                        }
+                    }
+                }
+                i += 1;
+            } else {
+                i = if nd.code < 0.0 { i + 1 } else { nd.skip as usize };
+            }
+        }
+        false
+    }
+
+    pub fn trace_shadow(&self, ro: Vec3f, rd: Vec3f, tmin: f32, tmax: f32, skip: i32, block: &ShadowBlock) -> Hit {
+        self.trace_from_limit(ro, rd, tmin, tmax, Walk::Shadow(block), MAX_STEPS, skip).0
     }
 
     fn trace_from_limit(
@@ -389,10 +483,12 @@ impl Bvh {
         rd: Vec3f,
         tmin: f32,
         tmax: f32,
-        any_hit: bool,
+        walk: Walk,
         max_steps: u32,
         skip: i32,
     ) -> (Hit, u32) {
+        let any_hit = matches!(walk, Walk::Any);
+        let block = if let Walk::Shadow(block) = walk { Some(block) } else { None };
         let mut hit = Hit::miss(tmax);
         let count = self.nodes.len() as u32;
         if count == 0 {
@@ -417,7 +513,7 @@ impl Bvh {
             let near = t0x.min(t1x).max(t0y.min(t1y)).max(t0z.min(t1z).max(tmin));
             // Conservative WBW slab expansion: 2*gamma(3), rounded up.
             let hit_limit = if !any_hit && hit.is_hit() && hit_group != 0 {
-                (hit.t + hit_tie_epsilon(hit.t)).min(tmax)
+                (hit.t + hit_tie_epsilon(hit.t, self.scene_scale)).min(tmax)
             } else {
                 hit.t
             };
@@ -439,12 +535,22 @@ impl Bvh {
                         let priority = self.priorities.get(k as usize).copied().unwrap_or(0);
                         let group = self.coplanar_groups.get(k as usize).copied().unwrap_or(0);
                         let tri_limit = if !any_hit && hit.is_hit() && group != 0 && group == hit_group {
-                            (hit.t + hit_tie_epsilon(hit.t)).min(tmax)
+                            (hit.t + hit_tie_epsilon(hit.t, self.scene_scale)).min(tmax)
                         } else {
                             hit.t
                         };
-                        if let Some((t, u, v, front)) = ray.intersect(&self.tris[k as usize], tri_limit) {
+                        let certain = block.filter(|b| b.certain.get(k as usize).copied().unwrap_or(false));
+                        let limit = certain.map_or(tri_limit, |b| tri_limit.max(b.max));
+                        if let Some((t, u, v, front)) = ray.intersect(&self.tris[k as usize], limit) {
                             if t <= tmin || t > tmax {
+                                continue;
+                            }
+                            if certain.is_some_and(|b| {
+                                front && t >= b.min && t <= b.max && certainly_blocks(&self.tris[k as usize], ro, rd, (t, u, v), b, self.scene_scale)
+                            }) {
+                                return (Hit { t, tri: Hit::BLOCKED, u: 0.0, v: 0.0, truncated: false }, steps);
+                            }
+                            if t > tri_limit {
                                 continue;
                             }
                             let original = self.tri_order[k as usize];
@@ -459,6 +565,7 @@ impl Bvh {
                                 hit_priority,
                                 hit_group,
                                 hit_original,
+                                self.scene_scale,
                             ) {
                                 hit = Hit { t, tri: k as i32, u, v, truncated: false };
                                 hit_front = front;
@@ -487,7 +594,7 @@ impl Bvh {
     /// nodes actually visited. Lets a harness histogram traversal cost on a
     /// real model instead of guessing at `MAX_STEPS`.
     pub fn trace_counted(&self, ro: Vec3f, rd: Vec3f, tmax: f32, max_steps: u32) -> (Hit, u32) {
-        self.trace_from_limit(ro, rd, 0.0, tmax, false, max_steps, -1)
+        self.trace_from_limit(ro, rd, 0.0, tmax, Walk::Closest, max_steps, -1)
     }
 
     /// Brute force over every triangle (the oracle for the traversal test).
@@ -502,7 +609,7 @@ impl Bvh {
             let priority = self.priorities.get(i).copied().unwrap_or(0);
             let group = self.coplanar_groups.get(i).copied().unwrap_or(0);
             let limit = if hit.is_hit() && group != 0 && group == hit_group {
-                (hit.t + hit_tie_epsilon(hit.t)).min(tmax)
+                (hit.t + hit_tie_epsilon(hit.t, self.scene_scale)).min(tmax)
             } else {
                 hit.t
             };
@@ -519,6 +626,7 @@ impl Bvh {
                     hit_priority,
                     hit_group,
                     hit_original,
+                    self.scene_scale,
                 ) {
                     hit = Hit { t, tri: i as i32, u, v, truncated: false };
                     hit_front = front;
@@ -585,7 +693,7 @@ fn build2(
     let ext = cbounds.max - cbounds.min;
     let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
     let (cmin, cmax) = cbounds.axis(axis);
-    if cmax - cmin < 1.0e-9 {
+    if cmax <= cmin {
         // All centroids coincide: median split keeps the tree finite.
         let mid = (start + end) / 2;
         let id = nodes.len() as u32;
@@ -764,7 +872,7 @@ mod tests {
             vec3f(0.0, 0.0, -1.0),
             0.0,
             1.0e30,
-            false,
+            Walk::Closest,
             1,
             -1,
         );
@@ -822,19 +930,21 @@ mod tests {
             v1: vec3f(1.0, -1.0, z),
             v2: vec3f(0.0, 1.0, z),
         };
-        let near_tie = Bvh::build_with_priorities(&[make(0.0), make(-0.001)], &[1, 9]);
+        let scale = Bvh::build(&[make(0.0)]).scene_scale;
+        let epsilon = hit_tie_epsilon(1.0, scale);
+        let near_tie = Bvh::build_with_priorities(&[make(0.0), make(-0.5 * epsilon)], &[1, 9]);
         let ray = (vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0));
         let h = near_tie.trace(ray.0, ray.1, 10.0, false);
-        assert_eq!(near_tie.tri_order[h.tri as usize], 1, "priority must resolve the 1 mm tie");
+        assert_eq!(near_tie.tri_order[h.tri as usize], 1, "priority must resolve a half-window tie");
 
-        let separated = Bvh::build_with_priorities(&[make(0.0), make(-0.01)], &[1, 9]);
+        let separated = Bvh::build_with_priorities(&[make(0.0), make(-5.0 * epsilon)], &[1, 9]);
         let h = separated.trace(ray.0, ray.1, 10.0, false);
         assert_eq!(separated.tri_order[h.tri as usize], 0, "nearest geometry wins beyond epsilon");
     }
 
     #[test]
     fn facing_beats_priority_inside_a_tie() {
-        // A backfacing board bottom 0.5 mm CLOSER and with HIGHER priority
+        // A backfacing board bottom a quarter-window CLOSER, with HIGHER priority,
         // still loses to the viewer-facing top inside the coplanar tie: the
         // exposed side of a stacked assembly is the one facing the ray.
         let front = Tri {
@@ -842,10 +952,11 @@ mod tests {
             v1: vec3f(1.0, -1.0, 0.0),
             v2: vec3f(0.0, 1.0, 0.0),
         };
+        let gap = 0.25 * hit_tie_epsilon(1.0, Bvh::build(&[front.clone()]).scene_scale);
         let back = Tri {
-            v0: vec3f(-1.0, -1.0, 0.0005),
-            v1: vec3f(0.0, 1.0, 0.0005),
-            v2: vec3f(1.0, -1.0, 0.0005),
+            v0: vec3f(-1.0, -1.0, gap),
+            v1: vec3f(0.0, 1.0, gap),
+            v2: vec3f(1.0, -1.0, gap),
         };
         let bvh = Bvh::build_with_coplanar(&[front, back], &[1, 9], &[7, 7]);
         let h = bvh.trace(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -1.0), 10.0, false);
@@ -910,8 +1021,9 @@ mod tests {
             v1: vec3f(1.0, -1.0, z),
             v2: vec3f(0.0, 1.0, z),
         };
+        let gap = 0.5 * hit_tie_epsilon(1.0, Bvh::build(&[make(0.0)]).scene_scale);
         let bvh = Bvh::build_with_coplanar(
-            &[make(0.0), make(-0.001)],
+            &[make(0.0), make(-gap)],
             &[1, 9],
             &[10, 11],
         );

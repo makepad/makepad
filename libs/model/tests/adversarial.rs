@@ -85,6 +85,22 @@ fn cancellation_midway_does_not_commit() {
     );
     assert_eq!(bytes(&doc), snapshot);
     assert_eq!(doc.head(), head);
+
+    // Both arms flush the pending cube. With no skeleton, bind_all stops just after
+    // that flush, so its poll count locates the first poll inside weathering.
+    let mut ops = [ProgramOp::Op(cube("body")), ProgramOp::BindAll, ProgramOp::Impostor { distance: 10., cell: 32 }];
+    let failure = |ops: &[ProgramOp], cancel: &dyn Fn() -> bool| {
+        build_program(ops, Limits::default(), &mut |_| panic!("the fixture has no imports"), Some(cancel))
+            .err().expect("the program must stop at the tested arm")
+    };
+    calls.set(0);
+    let control = failure(&ops, &|| { calls.set(calls.get() + 1); false });
+    assert_eq!((control.index, control.op.as_str()), (1, "bind_all"), "the control must reach the arm that flushes the cube");
+    let through_flush = calls.replace(0);
+    ops[1] = ProgramOp::Weathering { ao: 0.5, distance: 1., edges: 1., samples: 1, objects: None };
+    let stopped = failure(&ops, &|| { calls.set(calls.get() + 1); calls.get() > through_flush });
+    assert_eq!((stopped.index, stopped.op.as_str(), stopped.message.as_str()), (1, "weathering", "cancelled"),
+        "weathering must report cancellation at its own index before the next operation runs");
 }
 
 #[test]
@@ -271,12 +287,8 @@ fn hostile_and_truncated_document_sources_are_refused() {
     let mut bad_magic = encoded.clone();
     bad_magic[0] ^= 0x5a;
     assert!(Document::from_bytes(&bad_magic, limits.clone(), None).is_err());
-    let mut tiny = limits.clone();
-    tiny.max_source_bytes = 16;
-    assert!(matches!(
-        Document::from_bytes(&encoded, tiny, None),
-        Err(Error::Budget("source bytes"))
-    ));
+    let reopened = Document::from_bytes(&encoded, limits.clone(), None).unwrap();
+    assert_eq!(reopened.head(), doc.head(), "source size alone does not refuse a document");
     // Swap the two object records so the name order is no longer canonical.
     let mut shuffled = encoded.clone();
     if let Some(a) = find_ascii(&shuffled, b"body") {

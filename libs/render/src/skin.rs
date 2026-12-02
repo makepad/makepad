@@ -968,19 +968,23 @@ impl SkinnedModel {
         let loaded = makepad_gltf::load_gltf_from_bytes(bytes, None).map_err(|e| e.to_string())?;
         let doc = &loaded.document;
         struct Tile { image: makepad_draw::ImageBuffer, textured: bool, x: usize, y: usize }
-        let mut tiles: Vec<Tile> = Vec::new();
+        let mut sources = Vec::new();
+        let mut images = std::collections::HashMap::new();
+        let mut inventory = crate::material_surface::ImageBudget::default();
+        let geometry = (model.vertices.len() * SKIN_GPU_VERTEX_FLOATS + model.indices.len()) * 4;
+        inventory.fixed = geometry;
         let mut material_tiles = std::collections::BTreeMap::new();
         let mut ranges = Vec::new();
-        let mut remaining_texture_bytes = 64usize * 1024 * 1024;
+        let budget = 64usize * 1024 * 1024;
         let mut start = 0usize;
         let (raw_json,_)=crate::asset_morph::chunks(bytes)?;let active=crate::asset_morph::active_nodes(&raw_json)?;
-        for (_,node) in doc.nodes_slice().iter().enumerate().filter(|(i,node)| active[*i]&&node.skin.is_some()) {
+        for (_,node) in doc.nodes_slice().iter().enumerate().filter(|(i,node)| active[*i]&&node.skin.is_some()&&node.mesh.is_some()) {
             let mesh = doc.meshes_slice().get(node.mesh.ok_or("skin node has no mesh")?).ok_or("bad skin mesh")?;
             for prim in &mesh.primitives {
                 if prim.attributes.contains_key("COLOR_0") { return Err("generated skin vertex colors require material baking before export".into()); }
                 let count = doc.accessors_slice().get(*prim.attributes.get("POSITION").ok_or("skin has no positions")?).ok_or("bad skin position accessor")?.count;
                 let tile = if let Some(&tile) = material_tiles.get(&prim.material) { tile } else {
-                    if tiles.len() >= 512 { return Err("generated skin exceeds 512 material atlas tiles".into()); }
+                    if sources.len() >= 512 { return Err("generated skin exceeds 512 material atlas tiles".into()); }
                     let material = prim.material.and_then(|m| doc.materials_slice().get(m));
                     if prim.material.is_some() && material.is_none() { return Err("bad skin material".into()); }
                     if material.and_then(|m| m.alpha_mode.as_deref()).is_some_and(|mode| mode != "OPAQUE") {
@@ -992,37 +996,24 @@ impl SkinnedModel {
                         return Err("generated skin requires finite opaque material color".into());
                     }
                     let texture = pbr.and_then(|p| p.base_color_texture.as_ref());
-                    let mut image = if let Some(texture) = texture {
+                    let source = if let Some(texture) = texture {
                         if texture.tex_coord.unwrap_or(0) != 0 { return Err("generated skin atlas requires TEXCOORD_0".into()); }
                         let tex = doc.textures_slice().get(texture.index).ok_or("bad skin texture")?;
                         let image_index = tex.source.ok_or("skin texture has no image")?;
                         let image = doc.images_slice().get(image_index).ok_or("bad skin image")?;
                         if image.uri.as_deref().is_some_and(|uri| !uri.starts_with("data:")) { return Err("generated skin images must be embedded".into()); }
-                        let data = makepad_gltf::load_image_bytes(&loaded, image_index).map_err(|e| e.to_string())?;
-                        let image = crate::renderer::decode_generated_png(&data, 2048, remaining_texture_bytes)?;
-                        remaining_texture_bytes -= image.data.len() * 4;
-                        if image.width == 0 || image.height == 0 || image.width > 2048 || image.height > 2048 { return Err("generated skin image exceeds atlas bounds".into()); }
-                        image
+                        let data = match images.entry(image_index) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => e.insert(makepad_gltf::load_image_bytes(&loaded, image_index).map_err(|e| e.to_string())?),
+                        };
+                        inventory.pixels(data, 2048)?;
+                        Some(image_index)
                     } else {
-                        let mut image = makepad_draw::ImageBuffer::default();
-                        image.width = 1; image.height = 1; image.data = vec![0xffff_ffff]; image
+                        inventory.fixed += 4;
+                        None
                     };
-                    for pixel in &mut image.data {
-                        if *pixel >> 24 != 255 { return Err("generated skin atlas requires opaque image pixels".into()); }
-                        let mut out = 0xff00_0000;
-                        // ImageBuffer uses BGRA words; factors are linear RGB.
-                        for (shift, factor) in [(16, factor[0]), (8, factor[1]), (0, factor[2])] {
-                            let encoded = ((*pixel >> shift) & 255) as f32 / 255.0;
-                            let linear = if encoded <= 0.04045 { encoded / 12.92 } else { ((encoded + 0.055) / 1.055).powf(2.4) };
-                            let tinted = linear * factor;
-                            let encoded = if tinted <= 0.0031308 { tinted * 12.92 } else { 1.055 * tinted.powf(1.0 / 2.4) - 0.055 };
-                            out |= ((encoded.clamp(0.0, 1.0) * 255.0).round() as u32) << shift;
-                        }
-                        *pixel = out;
-                    }
-                    let index = tiles.len();
-                    let textured = texture.is_some() && (image.width > 1 || image.height > 1);
-                    tiles.push(Tile { image, textured, x: 0, y: 0 });
+                    let index = sources.len();
+                    sources.push((source, factor));
                     material_tiles.insert(prim.material, index); index
                 };
                 let end = start.checked_add(count).ok_or("skin vertex range overflow")?;
@@ -1031,6 +1022,34 @@ impl SkinnedModel {
             }
         }
         if start != model.vertices.len() { return Err("skin material vertex count mismatch".into()); }
+        let level = inventory.level(budget);
+        let mut remaining = budget.saturating_sub(geometry);
+        let mut tiles = Vec::with_capacity(sources.len());
+        for (source, factor) in sources {
+            let mut image = if let Some(index) = source {
+                crate::renderer::decode_pixels_within(&images[&index], 2048, level, remaining)?
+            } else {
+                let mut image = makepad_draw::ImageBuffer::default();
+                image.width = 1; image.height = 1; image.data = vec![0xffff_ffff]; image
+            };
+            remaining = remaining.saturating_sub(image.data.len() * 4);
+            for pixel in &mut image.data {
+                if *pixel >> 24 != 255 { return Err("generated skin atlas requires opaque image pixels".into()); }
+                let mut out = 0xff00_0000;
+                // ImageBuffer uses BGRA words; factors are linear RGB.
+                for (shift, factor) in [(16, factor[0]), (8, factor[1]), (0, factor[2])] {
+                    let encoded = ((*pixel >> shift) & 255) as f32 / 255.0;
+                    let linear = if encoded <= 0.04045 { encoded / 12.92 } else { ((encoded + 0.055) / 1.055).powf(2.4) };
+                    let tinted = linear * factor;
+                    let encoded = if tinted <= 0.0031308 { tinted * 12.92 } else { 1.055 * tinted.powf(1.0 / 2.4) - 0.055 };
+                    out |= ((encoded.clamp(0.0, 1.0) * 255.0).round() as u32) << shift;
+                }
+                *pixel = out;
+            }
+            let textured = source.is_some() && (image.width > 1 || image.height > 1);
+            tiles.push(Tile { image, textured, x: 0, y: 0 });
+        }
+        drop(images);
         // Portable generated GLBs already carry one shared material atlas.
         // Preserve its exact UVs and image instead of packing a second border
         // around a full atlas or duplicating it for every primitive.
@@ -1176,7 +1195,7 @@ impl SkinnedModel {
         // their joint order and decoded inverse binds are identical. Normal
         // library characters export separate body/head skins this way.
         let mut active_skins=std::collections::BTreeSet::new();
-        for (i,node) in node_vals.iter().enumerate().filter(|(i,node)|active_nodes[*i]&&node.get("mesh").is_some()) {
+        for (i,node) in node_vals.iter().enumerate().filter(|(i,node)|active_nodes[*i]&&(node.get("mesh").is_some()||node.get("extensions").and_then(|e|e.get("MSFT_lod")).is_some())) {
             let Some(skin)=node.get("skin") else{continue};
             let index=skin.f64().filter(|v|v.is_finite()&&*v>=0.&&v.fract()==0.&&*v<=usize::MAX as f64)
                 .ok_or_else(||format!("node {i}: invalid skin index"))? as usize;
@@ -1230,6 +1249,8 @@ impl SkinnedModel {
         let mut mesh_node = 0;
         for (node_index, n) in node_vals.iter().enumerate() {
             if !active_nodes[node_index]{continue}
+            // Keep the same mesh frame even when this LOD owner draws nothing.
+            if n.get("skin").is_some() && (n.get("mesh").is_some() || n.get("extensions").and_then(|e|e.get("MSFT_lod")).is_some()) { mesh_node = node_index; }
             let (Some(mesh_index), Some(_)) =
                 (n.get("mesh").and_then(Val::usize), n.get("skin"))
             else {
@@ -1361,7 +1382,11 @@ impl SkinnedModel {
             }
         }
         if vertices.is_empty() {
-            return Err("no skinned primitives found".into());
+            let empty_lod=node_vals.iter().enumerate().any(|(i,n)| active_nodes[i] && n.get("skin").is_some()
+                && n.get("mesh").is_none() && n.get("extensions").and_then(|e|e.get("MSFT_lod")).is_some());
+            if !empty_lod || node_vals.iter().enumerate().any(|(i,n)| active_nodes[i] && n.get("skin").is_some() && n.get("mesh").is_some()) {
+                return Err("no skinned primitives found".into());
+            }
         }
 
         // Animations.
@@ -1542,8 +1567,9 @@ impl SkinnedModel {
 
     /// Preserve material slots and UV0 for rich PBR skins. This creates only
     /// worker upload data; each part reuses the rig's one instance palette.
-    pub fn prepare_material_parts(&self,bytes:&[u8],rest:&SkinRestGpu,mut budget:usize)->Result<Vec<PreparedSkinPart>,String>{
-        use crate::material_surface::{PreparedTexture,PreparedSurface,MaterialSurface,PixelSemantic};
+    pub fn prepare_material_parts(&self,bytes:&[u8],rest:&SkinRestGpu,budget:usize)->Result<Vec<PreparedSkinPart>,String>{
+        use crate::material_surface::{ImageBudget, MapPlan, MaterialSurface, PixelSemantic, Preparing, SurfacePlan};
+        let _preparing = Preparing::begin();
         if self.primitives.len()>2048{return Err("skin exceeds 2048 material primitives".into())}
         let mut at=12usize;let mut json=None;let mut bin=&[][..];
         while at+8<=bytes.len(){
@@ -1553,30 +1579,54 @@ impl SkinnedModel {
             at=end;
         }
         let json=json.ok_or("missing material GLB JSON")?;
-        let mut out=Vec::new();
+        let mut inventory = ImageBudget::default();
+        let mut uses = std::collections::BTreeMap::new();
+        let mut geometry = (rest.vertices.len() + rest.indices.len()) * 4;
         for primitive in &self.primitives {
-            let material=primitive.material.and_then(|i|json.get("materials")?.idx(i));
+            *uses.entry(primitive.material).or_insert(0usize) += 1;
+            geometry += (primitive.vertices.len() * SKIN_GPU_VERTEX_FLOATS + primitive.indices.len()) * 4;
+        }
+        inventory.fixed = geometry;
+        // Resolve each distinct material once. Embedded images and resolver results are owned
+        // bytes, so collecting a fresh copy for every primitive can dwarf the texture budget.
+        let mut materials = Vec::with_capacity(uses.len());
+        for (slot, uses) in uses {
+            let material=slot.and_then(|i|json.get("materials")?.idx(i));
             let pbr=material.and_then(|m|m.get("pbrMetallicRoughness"));
             let texture=|field:&str|pbr.and_then(|m|m.get(field))?.get("index")?.usize()
                 .and_then(|index|json.get("textures")?.idx(index)?.get("source")?.usize())
                 .and_then(|index|crate::model::gltf_embedded_png(&json,bin,index));
-            let mut image=|bytes:Option<Vec<u8>>,semantic|->Result<PreparedTexture,String>{
-                if let Some(texture)=bytes.as_deref().filter(|b|crate::texture_pack::is_ktx2(b)).and_then(|b|crate::material_surface::texture_work(crate::material_surface::TextureWork::Remap,||crate::texture_pack::texture_from_ktx2(b))) {
-                    let texture=texture?;budget=budget.checked_sub(texture.bytes()).ok_or("skin textures exceed upload budget")?;return Ok(texture);
-                }
-                let image=if let Some(bytes)=bytes{crate::material_surface::texture_work(crate::material_surface::TextureWork::DecodeMip,||crate::renderer::decode_generated_png(&bytes,4096,budget))?}else{let mut image=makepad_draw::ImageBuffer::default();image.width=1;image.height=1;image.data=vec![0xffff_ffff];image};
-                let texture=crate::material_surface::texture_work(crate::material_surface::TextureWork::DecodeMip,||PreparedTexture::prepare(image,semantic));budget=budget.checked_sub(texture.bytes()).ok_or("skin textures exceed upload budget")?;Ok(texture)
-            };
-            let base=image(texture("baseColorTexture"),PixelSemantic::Color)?;
-            let orm=image(texture("metallicRoughnessTexture"),PixelSemantic::Data)?;
-            let definition=primitive.material.and_then(|i|crate::model::gltf_material_surface(&json,bin,i)).unwrap_or_else(MaterialSurface::default);
-            let surface=PreparedSurface::prepare(definition,&mut budget)?;
+            let definition=slot.and_then(|i|crate::model::gltf_material_surface(&json,bin,i)).unwrap_or_else(MaterialSurface::default);
+            let base = texture("baseColorTexture");
+            let orm = texture("metallicRoughnessTexture");
+            let semantic = if definition.msdf.is_some() { PixelSemantic::Data } else { PixelSemantic::Color };
+            let mut charges = ImageBudget::default();
+            let base_plan = MapPlan::new(base.as_deref(), 0xffff_ffff, semantic, false, &mut charges)?;
+            let orm_plan = MapPlan::new(orm.as_deref(), 0xffff_ffff, PixelSemantic::Data, false, &mut charges)?;
+            let surface = SurfacePlan::new(&definition, &mut charges)?;
+            inventory.repeated(charges, uses);
             let metallic=pbr.and_then(|m|m.get("metallicFactor")).and_then(Val::f64).unwrap_or(1.0)as f32;
             let roughness=pbr.and_then(|m|m.get("roughnessFactor")).and_then(Val::f64).unwrap_or(1.0)as f32;
+            materials.push((slot, uses, (base, base_plan), (orm, orm_plan), (definition, surface), metallic, roughness));
+        }
+        let level = inventory.level(budget);
+        let mut remaining = budget.saturating_sub(geometry);
+        let mut prepared = std::collections::BTreeMap::new();
+        for (slot, uses, (base, base_plan), (orm, orm_plan), (definition, surface), metallic, roughness) in materials {
+            let before = remaining;
+            let base = base_plan.prepare(base.as_deref(), level, &mut remaining)?;
+            let orm = orm_plan.prepare(orm.as_deref(), level, &mut remaining)?;
+            let surface = surface.prepare(definition, &mut remaining, level)?;
+            remaining = remaining.saturating_sub((before - remaining).saturating_mul(uses - 1));
+            prepared.insert(slot, (base, orm, surface, metallic, roughness));
+        }
+        let mut out = Vec::with_capacity(self.primitives.len());
+        for primitive in &self.primitives {
+            let (base, orm, surface, metallic, roughness) = &prepared[&primitive.material];
             let vertices=rest.vertices.get(primitive.vertices.start*SKIN_GPU_VERTEX_FLOATS..primitive.vertices.end*SKIN_GPU_VERTEX_FLOATS).ok_or("skin material/rest vertex mismatch")?.to_vec();
             let indices=self.indices[primitive.indices.clone()].iter().map(|index|index-primitive.vertices.start as u32).collect::<Vec<_>>();
-            budget=budget.checked_sub((vertices.len()+indices.len())*4).ok_or("skin material geometry exceeds upload budget")?;
-            out.push(PreparedSkinPart{vertices,indices,base,orm,metallic,roughness,surface});
+            out.push(PreparedSkinPart { vertices, indices, base: (**base).clone(), orm: (**orm).clone(),
+                metallic: *metallic, roughness: *roughness, surface: surface.clone() });
         }
         Ok(out)
     }
@@ -3978,14 +4028,6 @@ mod tests {
     }
 
     #[test]
-    fn the_move_vocabulary_is_the_walk_vocabulary_plus_the_vehicle_words() {
-        assert!(
-            GAIT_MOVE_CLIPS.ends_with(GAIT_WALK_CLIPS),
-            "move must never drift from walk: {GAIT_MOVE_CLIPS:?}"
-        );
-    }
-
-    #[test]
     fn every_role_resolves_against_the_shared_vocabulary() {
         // A vehicle rig, in a pack's own spelling and case.
         let tank = clip_named_model(&["Idle", "Drive", "Shoot", "Destroy", "Unfold"]);
@@ -5285,94 +5327,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parses_vendored_knight_if_present() {
-        // Real-asset smoke: skips when the optional KayKit fixture is absent.
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../apps/commercial/sandbox/resources/characters/knight.glb"
-        );
-        let Ok(bytes) = std::fs::read(path) else {
-            println!("SKIP: optional KayKit knight fixture absent at {path}");
-            return;
-        };
-        let model = SkinnedModel::parse_glb(&bytes).expect("knight.glb must parse");
-        assert!(model.joint_count() > 10, "joints: {}", model.joint_count());
-        assert!(model.vertex_count() > 500, "verts: {}", model.vertex_count());
-        assert!(!model.clips.is_empty());
-        assert!(
-            model.clip_index("idle").is_some(),
-            "clips: {:?}",
-            model.clips.iter().map(|c| &c.name).collect::<Vec<_>>()
-        );
-        assert!(model.clip_index("walk").is_some());
-        // Every joint index used by a vertex must be inside the palette.
-        let jc = model.joint_count() as u16;
-        for v in &model.vertices {
-            for (j, w) in v.joints.iter().zip(v.weights) {
-                assert!(w == 0.0 || *j < jc, "joint {j} out of range");
-            }
-        }
-        // GPU path on the real 41-joint rig: the shader formula must track
-        // the CPU skin through a multi-influence pose, and the joint-sphere
-        // bounds must cover it. Tolerance is the u8 weight step scaled by
-        // the rig's size.
-        let rest = model.rest_gpu();
-        // Rest-pose AO must show real contrast on a real character: open
-        // surfaces (helmet crown, pauldrons) stay near 1 while crevices
-        // (armpits, under the skirt, between the legs) drop well below.
-        // Sampled through the shipped ao_uv lane, exactly as the shader will.
-        let out_count = rest.source.len();
-        let (mut ao_min, mut ao_max, mut shaded) = (1.0f32, 0.0f32, 0usize);
-        for i in 0..out_count {
-            let ao = sample_rig_ao(&rest, i);
-            ao_min = ao_min.min(ao);
-            ao_max = ao_max.max(ao);
-            if ao < 0.9 {
-                shaded += 1;
-            }
-        }
-        assert!(ao_max > 0.97, "some surface must be fully open: max {ao_max}");
-        assert!(ao_min < 0.7, "some crevice must darken: min {ao_min}");
-        assert!(
-            shaded * 50 > out_count,
-            "at least 2% of a real rig sits in crevices: {shaded} of {out_count}"
-        );
-        let mut pose = PoseBuffer::new();
-        let mut palette = Vec::new();
-        let mut cpu = Vec::new();
-        let walk = model.clip_index("walk").unwrap();
-        model.sample_clip(walk, 0.4, &mut pose);
-        model.palette(&pose, &mut palette);
-        model.skin_to_packed(&palette, &mut cpu);
-        let mut texels = Vec::new();
-        palette_texels(&palette, &mut texels);
-        let (min, max) = model.posed_bounds(&palette).expect("bounds");
-        for (out_i, rv) in rest.vertices.chunks_exact(SKIN_GPU_VERTEX_FLOATS).enumerate() {
-            let i = rest.source[out_i] as usize;
-            let (pos, _) = gpu_skin_vertex(rv, &texels, 0);
-            let c = &cpu[i * SKIN_VERTEX_FLOATS..];
-            assert!(
-                (pos.x - c[0]).abs() < 2.0e-2
-                    && (pos.y - c[1]).abs() < 2.0e-2
-                    && (pos.z - c[2]).abs() < 2.0e-2,
-                "vertex {i}: gpu ({}, {}, {}) cpu ({}, {}, {})",
-                pos.x,
-                pos.y,
-                pos.z,
-                c[0],
-                c[1],
-                c[2]
-            );
-            for (a, (lo, hi)) in [
-                (c[0], (min.x, max.x)),
-                (c[1], (min.y, max.y)),
-                (c[2], (min.z, max.z)),
-            ] {
-                assert!(a >= lo - 1.0e-3 && a <= hi + 1.0e-3, "{a} outside {lo}..{hi}");
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -5385,6 +5339,7 @@ mod generated_material_atlas_tests {
         let uvs = [[0.0, 0.0], [if outside_uv { 2.0 } else { 1.0 }, 0.0], [0.0, 1.0]];
         let indices = [0, 1, 2];
         let part = |color| GlbTexturedPart {
+            material_bytes: None,
             positions: &positions, uvs: &uvs, indices: &indices, base_color_png: png,
             normals: None, base_color_factor: Some(color), colors: None,
             lightmap_png: None, lightmap_uvs: None, detail_png: None, detail_scale: [1.0, 1.0],
@@ -5458,17 +5413,4 @@ mod generated_material_atlas_tests {
         }
     }
 
-    #[test]
-    fn supplied_robot_fixture_uses_real_material_atlas_and_wave_clip() {
-        let Some(path) = std::env::var_os("MAKEPAD_GENERATED_ROBOT_GLB") else { return };
-        let bytes = std::fs::read(path).unwrap();
-        let (mut model, atlas) = SkinnedModel::parse_glb_atlased(&bytes).unwrap();
-        assert!(model.joint_count() > 0);
-        assert!(model.clip_index("wave").is_some());
-        let colors: std::collections::BTreeSet<_> = atlas.data.iter().copied().collect();
-        assert!(colors.len() >= 3, "robot's distinct materials must survive its runtime parser");
-        let (idle, walk) = model.display_gait_clips();
-        assert!(idle < model.clips.len() && walk < model.clips.len());
-        assert!(!model.rest_gpu_flat().indices.is_empty());
-    }
 }

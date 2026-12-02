@@ -6,6 +6,17 @@ use crate::particles::{ParticleSystem, PARTICLE_SHEET};
 use crate::vfx::{record_radius, DrawSceneVfx, DrawSceneVfxDecal, VfxFrame, VfxLight};
 
 impl Renderer {
+    /// Copy this frame's effects for a secondary camera before the live VFX
+    /// pass consumes its records. Passes and camera state remain independent.
+    pub fn mirror_frame_effects_from(&mut self, live: &Self) {
+        self.vfx.records.clone_from(&live.vfx.records);
+        self.vfx.decals.clone_from(&live.vfx.decals);
+        self.vfx.cpu_sim = live.vfx.cpu_sim;
+        self.vfx.pass_enabled = live.vfx.pass_enabled;
+        self.smoke_volumes.clone_from(&live.smoke_volumes);
+        self.firework_instances.clone_from(&live.firework_instances);
+    }
+
     /// Hand this frame's particles to the renderer: explicit records (a
     /// host's markers) or burst records. Replaces the previous frame's.
     pub fn set_particles(&mut self, instances: Vec<ParticleInstance>) {
@@ -71,6 +82,8 @@ impl Renderer {
         if let Some(mut d) = draw {
             stats.particles += self.emit_particles(cx, &mut d, &frame, frustum, None);
             self.vfx.draw_scene = Some(d);
+        } else if !self.vfx.records.is_empty() {
+            self.items.fallback = true;
         }
         self.vfx.records.clear();
     }
@@ -82,7 +95,7 @@ impl Renderer {
         if self.vfx.draw_decal.is_none() {
             self.vfx.draw_decal = cx.cx.try_with_vm(|vm| Box::new(DrawSceneVfxDecal::script_new_with_default(vm)));
         }
-        let Some(mut d) = self.vfx.draw_decal.take() else { return };
+        let Some(mut d) = self.vfx.draw_decal.take() else { self.items.fallback = true; return };
         let geometry_id = self.ensure_flare_geometry(cx.cx);
         d.draw_vars.geometry_id = Some(geometry_id);
         d.depth_clip = 1.0;
@@ -104,7 +117,7 @@ impl Renderer {
             d.d_color = vec4(m.color.x, m.color.y, m.color.z, m.color.w * m.fade());
             d.d_extra = vec4(m.seed, 0.0, 0.0, 0.0);
             if d.draw_vars.can_instance() {
-                let new_area = cx.add_instance(&d.draw_vars);
+                let new_area = cx.add_instance(&mut d.draw_vars);
                 d.draw_vars.area = cx.update_area_refs(d.draw_vars.area, new_area);
             }
         }
@@ -169,6 +182,8 @@ impl Renderer {
         let explicit_order = back_to_front(&explicit);
 
         let (atlas, atlas_on) = self.vfx.atlas_texture(cx.cx);
+        // A retained picture needs the finished flipbook when these particles use its placeholder.
+        if !atlas_on { self.items.fallback = true; }
         let l = &frame.light;
         let dv = &mut draw.draw_vars;
         dv.set_texture(0, &atlas);
@@ -191,7 +206,7 @@ impl Renderer {
                 let c = &batch[i as usize].1;
                 draw.set_record(c);
                 if draw.draw_vars.can_instance() {
-                    let new_area = cx.add_instance(&draw.draw_vars);
+                    let new_area = cx.add_instance(&mut draw.draw_vars);
                     draw.draw_vars.area = cx.update_area_refs(draw.draw_vars.area, new_area);
                 }
             }
@@ -236,9 +251,12 @@ impl Renderer {
         if self.vfx.draw_pass.is_none() {
             self.vfx.draw_pass = cx.cx.try_with_vm(|vm| Box::new(DrawSceneVfx::script_new_with_default(vm)));
         }
-        let mut draw = self.vfx.draw_pass.take()?;
+        let Some(mut draw) = self.vfx.draw_pass.take() else {
+            self.items.fallback = true;
+            return None;
+        };
         let (pass, mut list) = self.vfx.pass.take().unwrap_or_else(|| {
-            let pass = DrawPass::new_with_name(cx.cx, "vfx");
+            let pass = super::new_scene_pass(cx.cx, "vfx", self.scene_time);
             pass.set_gpu_timing_enabled(cx.cx, true);
             (pass, DrawList::new(cx.cx))
         });
@@ -252,19 +270,15 @@ impl Renderer {
         pass.set_keep_camera_matrix(cx.cx, true);
         pass.insert_after(cx.cx, scene_id);
         crate::scene::set_pass_camera(cx.cx, &pass, &frame.scene);
-        if let Some(ms) = pass.take_gpu_times_ms(cx.cx).last() {
-            self.vfx.note_gpu_ms(*ms);
+        if let Some(ms) = pass.gpu_times_ms(cx.cx).last() {
+            self.vfx.note_gpu_ms(ms);
         }
         let p = frame.scene.projection.v;
-        // Metal, Vulkan and D3D keep clip z/w as the stored depth; only GL
-        // maps it to 0..1. Read as GL, a Vulkan depth put the scene a few
-        // metres from the eye, so every particle with geometry behind it was
-        // discarded (a hearth's flames; only sparks against the sky showed).
-        let unmapped = match cx.cx.gpu_backend() {
-            GpuBackend::OpenGl | GpuBackend::WebGl => 0.0,
-            _ => 1.0,
-        };
-        let depth_ctl = [1.0, p[10], p[14], unmapped];
+        // Every backend stores clip z/w as the depth: one 0..w clip-z convention on every backend (platform/script/tests/clip_z.rs), GL included.
+        // Read as z/w * 0.5 + 0.5, a depth put the scene a few metres from the
+        // eye, so every particle with geometry behind it was discarded (a
+        // hearth's flames; only sparks against the sky showed).
+        let depth_ctl = [1.0, p[10], p[14], 0.0];
         // The scene target's own density: a pass at any other dpi would
         // re-allocate the shared target and lose the scene in it.
         let dpi = cx.current_dpi_factor();

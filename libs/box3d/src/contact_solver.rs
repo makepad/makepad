@@ -41,7 +41,7 @@ use crate::math_functions::{
     mul_sub, mul_sv, neg, perp, rotate_vector, sub, vec2, Matrix3, Vec2, Vec3,
 };
 use crate::math_internal::{dot2, invert2, mul_mv2, sub2, Matrix2};
-use crate::solver::{Softness, SolverBlock, SolverBlockType, SolverShared};
+use crate::solver::{Softness, SolverBlock, SolverBlockType, SolverShared, YieldMember};
 
 // B3_SIMD_WIDTH
 pub const SIMD_WIDTH: usize = 4;
@@ -62,6 +62,11 @@ pub struct ManifoldConstraintPoint {
 pub struct ManifoldConstraint {
     pub points: [ManifoldConstraintPoint; 4],
     pub point_count: i32,
+    pub friction: f32,
+    pub restitution: f32,
+    /// Impulse cap. Zero is unbounded; ZERO_YIELD_CAP permits no impulse.
+    pub yield_cap: f32,
+    pub rolling_resistance: f32,
     pub normal: Vec3,
     pub tangent1: Vec3,
     pub tangent2: Vec3,
@@ -92,13 +97,156 @@ pub struct ContactConstraint {
     pub rolling_mass: Matrix3,
     pub friction: f32,
     pub restitution: f32,
+    pub yield_force: f32,
     pub rolling_resistance: f32,
     pub manifold_count: i32,
+    pub has_restitution: bool,
 }
 
 // ---------------------------------------------------------------------------
 // contact_solver.c — scalar (mesh + overflow) stages
 // ---------------------------------------------------------------------------
+
+// Subtract an already assigned impulse, rounding the remaining allowance down. If subtraction
+// rounded up, `room - left` is exact (left is at least half of room) and exposes the lost bits.
+// When used exceeds half of room the original subtraction itself is exact (Sterbenz's lemma).
+#[inline]
+fn remaining_impulse(room: f32, used: f32) -> f32 {
+    let left = max_float(room - used, 0.0);
+    if left > 0.0 && used > room - left { left.next_down() } else { left }
+}
+
+fn point_limit(cm: &ManifoldConstraint, point: usize) -> f32 {
+    let mut room = cm.yield_cap.max(0.0);
+    for (index, other) in cm.points[..cm.point_count as usize].iter().enumerate() {
+        if index != point {
+            room = remaining_impulse(room, other.normal_impulse);
+        }
+    }
+    room
+}
+
+const ZERO_YIELD_CAP: f32 = -1.0;
+
+pub(crate) fn pack_yield_cap(cap: f32) -> f32 {
+    if cap == 0.0 { ZERO_YIELD_CAP } else { cap }
+}
+
+fn warm_allowance(cap: f32) -> f32 {
+    if cap == 0.0 { f32::INFINITY } else { cap.max(0.0) }
+}
+
+/// Consume the cache in solver point order before any impulse reaches the bodies.
+#[inline]
+fn warm_normal_impulse(cached: f32, room: &mut f32) -> f32 {
+    if room.is_finite() {
+        let impulse = if cached > *room { *room } else { cached };
+        *room = remaining_impulse(*room, impulse);
+        impulse
+    } else {
+        cached
+    }
+}
+
+/// Preview a cold normal solve on local velocity copies. Both constraint layouts use
+/// the same arithmetic. Only the prepared mass and separation need unpacking per point.
+fn preview_normal_demand(
+    shared: &SolverShared, id: i32, manifold: usize, point_data: impl Fn(usize) -> (f32, f32),
+) -> f64 {
+    // SAFETY: the orchestrator is between completed integration and warm start.
+    let c = unsafe { shared.contacts.get_ref(id as usize) };
+    let m = &c.manifolds[manifold];
+    let body = |index: i32| {
+        if index == NULL_INDEX {
+            (IDENTITY_BODY_STATE, 0.0, Matrix3::ZERO)
+        } else {
+            let sim = &shared.context.sims[index as usize];
+            (shared.states.get(index as usize), sim.inv_mass, sim.inv_inertia_world)
+        }
+    };
+    let (mut a, mass_a, inertia_a) = body(c.body_sim_index_a);
+    let (mut b, mass_b, inertia_b) = body(c.body_sim_index_b);
+    let dp = sub(b.delta_position, a.delta_position);
+    let soft = if c.flags & CONTACT_STATIC_FLAG != 0 { shared.context.static_softness } else { shared.context.contact_softness };
+    let mut demand = 0.0;
+    for (i, p) in m.points[..m.point_count as usize].iter().enumerate() {
+        let (normal_mass, base_separation) = point_data(i);
+        let (ra, rb) = (p.anchor_a, p.anchor_b);
+        let ds = add(dp, sub(rotate_vector(b.delta_rotation, rb), rotate_vector(a.delta_rotation, ra)));
+        let separation = dot(ds, m.normal) + base_separation;
+        let va = add(a.linear_velocity, cross(a.angular_velocity, ra));
+        let vb = add(b.linear_velocity, cross(b.angular_velocity, rb));
+        let vn = dot(sub(vb, va), m.normal);
+        let closing = if separation > 0.0 {
+            vn + separation * shared.context.inv_h
+        } else {
+            // The relaxation pass can supply the full support impulse. The biased
+            // pass can need more when penetrating. Preview the larger cold demand.
+            let bias_s = max_float(separation, -crate::constants::linear_slop());
+            let bias = (soft.mass_scale * soft.bias_rate * bias_s).max(-shared.world.contact_speed);
+            vn.min(soft.mass_scale.mul_add(vn, bias))
+        };
+        let impulse = (-normal_mass * closing).max(0.0);
+        demand += f64::from(impulse);
+        let push = mul_sv(impulse, m.normal);
+        a.linear_velocity = mul_sub(a.linear_velocity, mass_a, push);
+        a.angular_velocity = sub(a.angular_velocity, mul_mv(inertia_a, cross(ra, push)));
+        b.linear_velocity = mul_add(b.linear_velocity, mass_b, push);
+        b.angular_velocity = add(b.angular_velocity, mul_mv(inertia_b, cross(rb, push)));
+    }
+    demand
+}
+
+pub(crate) fn allocate_yield_caps(shared: &SolverShared) {
+    let table = &shared.context.yield_groups;
+    // SAFETY: only the orchestrator uses this scratch. No worker can access a
+    // constraint until this entire pass ends and the next stage is published.
+    let scratch = unsafe { shared.yield_scratch.get() };
+    for &index in &table.multi {
+        let group = &table.groups[index];
+        scratch.demands.clear();
+        for &member in &group.members {
+            let demand = match member {
+                YieldMember::Wide { index, lane } => {
+                    let c = unsafe { shared.wide_constraints.get_ref(index) };
+                    preview_normal_demand(shared, c.contact_ids[lane], 0, |i| {
+                        (c.points[i].normal_masses.get(lane), c.points[i].base_separations.get(lane))
+                    })
+                }
+                YieldMember::Scalar { contact, manifold } => {
+                    let c = unsafe { shared.contact_constraints.get_ref(contact) };
+                    let m = unsafe { shared.manifold_constraints.get_ref(manifold) };
+                    preview_normal_demand(shared, c.contact_id, manifold - c.constraint_start as usize, |i| {
+                        (m.points[i].normal_mass, m.points[i].base_separation)
+                    })
+                }
+            };
+            scratch.demands.push(demand);
+        }
+        crate::contact::allocate_yield_shares(group.force, shared.context.h, &scratch.demands,
+            &mut scratch.order, &mut scratch.caps);
+        for (&member, &cap) in group.members.iter().zip(&scratch.caps) {
+            let mut room = cap;
+            match member {
+                YieldMember::Wide { index, lane } => {
+                    let c = unsafe { shared.wide_constraints.get_mut(index) };
+                    c.yield_caps.set(lane, pack_yield_cap(cap));
+                    for p in &mut c.points {
+                        let impulse = warm_normal_impulse(p.normal_impulses.get(lane), &mut room);
+                        p.normal_impulses.set(lane, impulse);
+                    }
+                }
+                YieldMember::Scalar { manifold, .. } => {
+                    let m = unsafe { shared.manifold_constraints.get_mut(manifold) };
+                    m.yield_cap = pack_yield_cap(cap);
+                    for p in &mut m.points[..m.point_count as usize] {
+                        p.normal_impulse = warm_normal_impulse(p.normal_impulse, &mut room);
+                    }
+                }
+            }
+        }
+    }
+}
 
 // contact separation for sub-stepping
 // s = s0 + dot(cB + rB - cA - rA, normal)
@@ -218,7 +366,7 @@ pub fn prepare_contacts_mesh(block: SolverBlock, shared: &SolverShared) {
             }
 
             let manifold_count = contact.manifold_count();
-            let contact_constraint = ContactConstraint {
+            let mut contact_constraint = ContactConstraint {
                 constraint_start: spec.manifold_start,
                 contact_id,
                 manifold_count,
@@ -237,9 +385,10 @@ pub fn prepare_contacts_mesh(block: SolverBlock, shared: &SolverShared) {
                 },
                 friction: contact.friction,
                 restitution: contact.restitution,
+                yield_force: contact.yield_force,
                 rolling_resistance: contact.rolling_resistance,
+                has_restitution: contact.restitution != 0.0,
             };
-            *unsafe { contact_constraints.get_mut(((base_offset + index) as usize) as usize) } = contact_constraint;
 
             for manifold_index in 0..manifold_count {
                 let manifold = &contact.manifolds[manifold_index as usize];
@@ -249,6 +398,16 @@ pub fn prepare_contacts_mesh(block: SolverBlock, shared: &SolverShared) {
                 let tangent1 = perp(normal);
                 let tangent2 = cross(tangent1, normal);
 
+                if let Some(set) = &contact.set_contact {
+                    (constraint.friction, constraint.restitution, constraint.rolling_resistance) =
+                        set.material_coefficients(manifold_index as usize);
+                    // A point-weighted contact mean can round to zero.
+                    contact_constraint.has_restitution |= constraint.restitution != 0.0;
+                } else {
+                    constraint.friction = contact_constraint.friction;
+                    constraint.restitution = contact_constraint.restitution;
+                    constraint.rolling_resistance = contact_constraint.rolling_resistance;
+                }
                 constraint.point_count = point_count;
                 constraint.normal = normal;
                 constraint.tangent1 = tangent1;
@@ -257,6 +416,7 @@ pub fn prepare_contacts_mesh(block: SolverBlock, shared: &SolverShared) {
                 constraint.tangent_velocity1 = dot(contact.tangent_velocity, constraint.tangent1);
                 constraint.tangent_velocity2 = dot(contact.tangent_velocity, constraint.tangent2);
 
+                let mut warm_room = warm_allowance(constraint.yield_cap);
                 let mut center_a = Vec3::ZERO;
                 let mut center_b = Vec3::ZERO;
 
@@ -268,7 +428,7 @@ pub fn prepare_contacts_mesh(block: SolverBlock, shared: &SolverShared) {
                     cp.r_a = mp.anchor_a;
                     cp.r_b = mp.anchor_b;
                     cp.base_separation = mp.separation - dot(sub(cp.r_b, cp.r_a), normal);
-                    cp.normal_impulse = warm_start_scale * mp.normal_impulse;
+                    cp.normal_impulse = warm_normal_impulse(warm_start_scale * mp.normal_impulse, &mut warm_room);
                     cp.total_normal_impulse = 0.0;
 
                     let r_a = cp.r_a;
@@ -327,6 +487,7 @@ pub fn prepare_contacts_mesh(block: SolverBlock, shared: &SolverShared) {
                 }
             }
 
+            *unsafe { contact_constraints.get_mut(((base_offset + index) as usize) as usize) } = contact_constraint;
             index += 1;
         }
 
@@ -478,12 +639,12 @@ pub fn solve_contacts_mesh(block: SolverBlock, shared: &SolverShared, use_bias: 
 
         let dp = sub(state_b.delta_position, state_a.delta_position);
         let softness = contact_constraint.softness;
-        let friction = contact_constraint.friction;
-        let rolling_resistance = contact_constraint.rolling_resistance;
 
         for j in 0..manifold_count {
             let constraint = unsafe { manifold_constraints.get_mut(((contact_constraint.constraint_start + j) as usize) as usize) };
 
+            let friction = constraint.friction;
+            let rolling_resistance = constraint.rolling_resistance;
             let point_count = constraint.point_count;
             let normal = constraint.normal;
 
@@ -491,7 +652,7 @@ pub fn solve_contacts_mesh(block: SolverBlock, shared: &SolverShared, use_bias: 
             let mut total_twist_limit = 0.0;
 
             for point_index in 0..point_count {
-                let cp = &mut constraint.points[point_index as usize];
+                let cp = &constraint.points[point_index as usize];
 
                 // Fixed anchor points for applying impulses
                 let r_a = cp.r_a;
@@ -509,7 +670,12 @@ pub fn solve_contacts_mesh(block: SolverBlock, shared: &SolverShared, use_bias: 
                     // speculative bias
                     velocity_bias = s * inv_h;
                 } else if use_bias {
-                    velocity_bias = max_float(softness.mass_scale * softness.bias_rate * s, -contact_speed);
+                    let bias_s = if constraint.yield_cap != 0.0 {
+                        max_float(s, -crate::constants::linear_slop())
+                    } else {
+                        s
+                    };
+                    velocity_bias = max_float(softness.mass_scale * softness.bias_rate * bias_s, -contact_speed);
                     mass_scale = softness.mass_scale;
                     impulse_scale = softness.impulse_scale;
                 }
@@ -524,7 +690,14 @@ pub fn solve_contacts_mesh(block: SolverBlock, shared: &SolverShared, use_bias: 
                     (-cp.normal_mass).mul_add(mass_scale.mul_add(vn, velocity_bias), -(impulse_scale * cp.normal_impulse));
 
                 // clamp the accumulated impulse
-                let new_impulse = max_float(cp.normal_impulse + delta_impulse, 0.0);
+                let mut new_impulse = max_float(cp.normal_impulse + delta_impulse, 0.0);
+                if constraint.yield_cap != 0.0 && new_impulse > cp.normal_impulse {
+                    let limit = max_float(point_limit(constraint, point_index as usize), cp.normal_impulse);
+                    if new_impulse > limit {
+                        new_impulse = limit;
+                    }
+                }
+                let cp = &mut constraint.points[point_index as usize];
                 delta_impulse = new_impulse - cp.normal_impulse;
                 cp.normal_impulse = new_impulse;
                 cp.total_normal_impulse += new_impulse;
@@ -655,8 +828,7 @@ pub fn apply_restitution_mesh(block: SolverBlock, shared: &SolverShared) {
 
     for constraint_index in start_index..end_index {
         let contact_constraint = *unsafe { contact_constraints.get_ref(((cc_start + constraint_index) as usize) as usize) };
-        let restitution = contact_constraint.restitution;
-        if restitution == 0.0 {
+        if !contact_constraint.has_restitution {
             continue;
         }
 
@@ -679,13 +851,17 @@ pub fn apply_restitution_mesh(block: SolverBlock, shared: &SolverShared) {
         let manifold_count = contact_constraint.manifold_count;
         for manifold_index in 0..manifold_count {
             let cm = unsafe { manifold_constraints.get_mut(((contact_constraint.constraint_start + manifold_index) as usize) as usize) };
+            let restitution = cm.restitution;
+            if restitution == 0.0 {
+                continue;
+            }
 
             let normal = cm.normal;
             let point_count = cm.point_count;
             b3_assert!(0 < point_count && point_count <= MAX_MANIFOLD_POINTS as i32);
 
             for point_index in 0..point_count {
-                let cp = &mut cm.points[point_index as usize];
+                let cp = &cm.points[point_index as usize];
 
                 // If the total normal impulse is zero then there was no collision
                 // this skips speculative contact points that didn't generate an impulse
@@ -706,7 +882,17 @@ pub fn apply_restitution_mesh(block: SolverBlock, shared: &SolverShared) {
                 let mut impulse = -cp.normal_mass * restitution.mul_add(cp.relative_velocity, vn);
 
                 // clamp the accumulated impulse
-                let new_impulse = max_float(cp.normal_impulse + impulse, 0.0);
+                let mut new_impulse = max_float(cp.normal_impulse + impulse, 0.0);
+                if cm.yield_cap != 0.0 {
+                    let limit = point_limit(cm, point_index as usize);
+                    if cp.normal_impulse >= limit {
+                        continue;
+                    }
+                    if new_impulse > limit {
+                        new_impulse = limit;
+                    }
+                }
+                let cp = &mut cm.points[point_index as usize];
                 impulse = new_impulse - cp.normal_impulse;
                 cp.normal_impulse = new_impulse;
                 cp.total_normal_impulse += impulse;
@@ -988,6 +1174,11 @@ mod wide {
     }
 
     #[inline(always)]
+    pub(super) fn prev_positive_w(a: FloatW) -> FloatW {
+        unsafe { FloatW(vreinterpretq_f32_u32(vsubq_u32(vreinterpretq_u32_f32(a.0), vdupq_n_u32(1)))) }
+    }
+
+    #[inline(always)]
     pub fn greater_than_w(a: FloatW, b: FloatW) -> FloatW {
         unsafe { FloatW(vreinterpretq_f32_u32(vcgtq_f32(a.0, b.0))) }
     }
@@ -1148,6 +1339,11 @@ mod wide {
     }
 
     #[inline(always)]
+    pub(super) fn prev_positive_w(a: FloatW) -> FloatW {
+        unsafe { FloatW(_mm_castsi128_ps(_mm_sub_epi32(_mm_castps_si128(a.0), _mm_set1_epi32(1)))) }
+    }
+
+    #[inline(always)]
     pub fn greater_than_w(a: FloatW, b: FloatW) -> FloatW {
         unsafe { FloatW(_mm_cmpgt_ps(a.0, b.0)) }
     }
@@ -1303,6 +1499,11 @@ mod wide {
             z: if a.z != 0.0 || b.z != 0.0 { 1.0 } else { 0.0 },
             w: if a.w != 0.0 || b.w != 0.0 { 1.0 } else { 0.0 },
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn prev_positive_w(a: FloatW) -> FloatW {
+        set_w(a.x.next_down(), a.y.next_down(), a.z.next_down(), a.w.next_down())
     }
 
     #[inline(always)]
@@ -1553,6 +1754,8 @@ pub struct ContactConstraintWide {
     pub mass_scale: FloatW,
     pub impulse_scale: FloatW,
     pub restitution: FloatW,
+    /// Packed impulse caps, with the same encoding as the scalar manifolds.
+    pub yield_caps: FloatW,
 
     /// C: b3Manifold* manifolds[4] — per lane contact id (the manifold is
     /// world.contacts[id].manifolds[0]); NULL_INDEX for empty lanes.
@@ -1591,10 +1794,29 @@ impl Default for ContactConstraintWide {
             mass_scale: FloatW::default(),
             impulse_scale: FloatW::default(),
             restitution: FloatW::default(),
+            yield_caps: FloatW::default(),
             contact_ids: [NULL_INDEX; SIMD_WIDTH],
             points: [ContactConstraintPointWide::default(); MAX_MANIFOLD_POINTS],
         }
     }
+}
+
+// Same directed subtraction as remaining_impulse. Only capped lanes take the resulting limit.
+fn point_limit_w(c: &ContactConstraintWide, point: usize, rigid: FloatW) -> FloatW {
+    let zero = zero_w();
+    let mut room = max_w(c.yield_caps, zero);
+    for (index, other) in c.points.iter().enumerate() {
+        if index != point {
+            let used = other.normal_impulses;
+            let left = max_w(sub_w(room, used), zero);
+            // A non-positive difference has no allowance left. In particular never select
+            // the predecessor of zero.
+            let rounded_up = greater_than_w(used, sub_w(room, left));
+            let down = blend_w(zero, prev_positive_w(left), greater_than_w(left, zero));
+            room = blend_w(left, down, rounded_up);
+        }
+    }
+    blend_w(room, splat_w(f32::INFINITY), rigid)
 }
 
 pub fn get_wide_contact_constraint_byte_count() -> i32 {
@@ -1877,6 +2099,7 @@ pub fn prepare_contacts_convex(block: SolverBlock, shared: &SolverShared) {
 
                 constraint.friction.set(lane, contact.friction);
                 constraint.restitution.set(lane, contact.restitution);
+                let mut warm_room = warm_allowance(constraint.yield_caps.get(lane));
                 constraint.rolling_resistance.set(lane, contact.rolling_resistance);
 
                 constraint.tangent_velocity1.set(lane, dot(contact.tangent_velocity, tangent1));
@@ -1910,7 +2133,7 @@ pub fn prepare_contacts_convex(block: SolverBlock, shared: &SolverShared) {
                     let base_separation = mp.separation - dot(sub(r_b, r_a), normal);
                     cp.base_separations.set(lane, base_separation);
 
-                    cp.normal_impulses.set(lane, warm_start_scale * mp.normal_impulse);
+                    cp.normal_impulses.set(lane, warm_normal_impulse(warm_start_scale * mp.normal_impulse, &mut warm_room));
                     cp.total_normal_impulses.set(lane, 0.0);
 
                     let rn_a = cross(r_a, normal);
@@ -2114,8 +2337,10 @@ pub fn solve_contacts_convex(block: SolverBlock, shared: &SolverShared, use_bias
         let mut total_normal_impulse = zero_w();
         let mut total_twist_limit = zero_w();
 
+        let yielding = !all_zero_w(c.yield_caps);
+        let rigid = equals_w(c.yield_caps, zero_w());
         for point_index in 0..MAX_MANIFOLD_POINTS {
-            let cp = &mut c.points[point_index];
+            let cp = &c.points[point_index];
 
             // Fixed anchor points for applying impulses
             let r_a = cp.anchor_as;
@@ -2133,7 +2358,13 @@ pub fn solve_contacts_convex(block: SolverBlock, shared: &SolverShared, use_bias
             // Apply speculative bias if separation is greater than zero, otherwise apply soft constraint bias
             let mask = greater_than_w(s, zero_w());
             let spec_bias = mul_w(s, inv_h);
-            let soft_bias = max_w(mul_w(bias_rate, s), contact_speed);
+            let bias_s = if yielding {
+                let neg_slop = splat_w(-crate::constants::linear_slop());
+                blend_w(max_w(s, neg_slop), s, rigid)
+            } else {
+                s
+            };
+            let soft_bias = max_w(mul_w(bias_rate, bias_s), contact_speed);
             let bias = blend_w(soft_bias, spec_bias, mask);
 
             let point_mass_scale = blend_w(mass_scale, one_w, mask);
@@ -2151,7 +2382,14 @@ pub fn solve_contacts_convex(block: SolverBlock, shared: &SolverShared, use_bias
             );
 
             // Clamp the accumulated impulse
-            let new_impulse = max_w(sub_w(cp.normal_impulses, neg_impulse), zero_w());
+            let mut new_impulse = max_w(sub_w(cp.normal_impulses, neg_impulse), zero_w());
+            if yielding {
+                // The old impulse already fits. Directed subtraction may round the newly
+                // computed limit below it by an ulp when other points hold small impulses.
+                let limit = max_w(point_limit_w(c, point_index, rigid), cp.normal_impulses);
+                new_impulse = blend_w(new_impulse, limit, greater_than_w(new_impulse, limit));
+            }
+            let cp = &mut c.points[point_index];
             let delta_impulse = sub_w(new_impulse, cp.normal_impulses);
             cp.normal_impulses = new_impulse;
             cp.total_normal_impulses = add_w(cp.total_normal_impulses, new_impulse);
@@ -2301,9 +2539,11 @@ pub fn apply_restitution_convex(block: SolverBlock, shared: &SolverShared) {
         // Create a mask based on restitution so that lanes with no restitution are not
         // affected by the calculations below.
         let restitution_mask = equals_w(c.restitution, zero);
+        let yielding = !all_zero_w(c.yield_caps);
+        let rigid = equals_w(c.yield_caps, zero_w());
 
         for point_index in 0..MAX_MANIFOLD_POINTS {
-            let cp = &mut c.points[point_index];
+            let cp = &c.points[point_index];
 
             // Set effective mass to zero if restitution should not be applied
             let mask1 = greater_than_w(add_w(cp.relative_velocities, threshold), zero);
@@ -2324,7 +2564,14 @@ pub fn apply_restitution_convex(block: SolverBlock, shared: &SolverShared) {
             let neg_impulse = mul_w(mass, add_w(vn, mul_w(c.restitution, cp.relative_velocities)));
 
             // Clamp the accumulated impulse
-            let new_impulse = max_w(sub_w(cp.normal_impulses, neg_impulse), zero_w());
+            let mut new_impulse = max_w(sub_w(cp.normal_impulses, neg_impulse), zero_w());
+            if yielding {
+                let limit = point_limit_w(c, point_index, rigid);
+                new_impulse = blend_w(new_impulse, limit, greater_than_w(new_impulse, limit));
+                // Skip all restitution on saturated lanes, including a negative increment.
+                new_impulse = blend_w(cp.normal_impulses, new_impulse, greater_than_w(limit, cp.normal_impulses));
+            }
+            let cp = &mut c.points[point_index];
             let delta_impulse = sub_w(new_impulse, cp.normal_impulses);
             cp.normal_impulses = new_impulse;
             cp.total_normal_impulses = add_w(cp.total_normal_impulses, delta_impulse);

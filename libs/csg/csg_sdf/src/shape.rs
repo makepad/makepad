@@ -8,7 +8,7 @@
 //! [`SdfKernel`] is a Splash `fn(p)` compiled by the kernel compiler: `key` is
 //! its program identity and `field` the compiled field.
 
-use crate::sdf::Sdf3;
+use crate::sdf::{Hints, Sdf3};
 use makepad_csg_math::Vec3d;
 use std::sync::Arc;
 
@@ -33,13 +33,37 @@ pub struct SdfKernel {
     /// A box holding the solid in the kernel's own frame (the document's
     /// declared bounds); `None`: unbounded.
     pub bounds: Option<crate::bounds::Bounds>,
+    /// The grid whose read `field` is and nothing more ([`SdfKernel::grid_read`]): its solid is
+    /// known from its samples, without reading the field.
+    pub solid: Option<Arc<crate::SdfGrid>>,
 }
 
 impl SdfKernel {
     /// A Splash field as a kernel node, its solid inside `bounds`.
     pub fn splash(field: crate::SdfSplashExpr, bounds: Option<crate::bounds::Bounds>) -> SdfKernel {
         let field = Arc::new(field);
-        SdfKernel { key: field.key(), field: field.clone(), splash: Some(field), bounds }
+        SdfKernel { key: field.key(), field: field.clone(), splash: Some(field), bounds, solid: None }
+    }
+
+    /// A Splash field that is its grid's read and nothing more (`sdf_grid3(p)`), read inside
+    /// `within`: its bounds are the box of the grid's solid there.
+    pub fn grid_read(field: crate::SdfSplashExpr, within: crate::bounds::Bounds) -> SdfKernel {
+        let grid = field.grid().expect("a field that reads a grid").clone();
+        let centre: crate::shape::P3 = std::array::from_fn(|k| 0.5 * (within.0[k] + within.1[k]));
+        let bounds = grid.solid_box().and_then(|b| crate::bounds::meet(&b, &within)).unwrap_or((centre, centre));
+        SdfKernel { solid: Some(grid), ..SdfKernel::splash(field, Some(bounds)) }
+    }
+
+    /// The kernel as points in `region` (its frame) read it: a gridded field with the piece of
+    /// its grid they read, any other the same.
+    pub fn cropped(&self, region: &crate::bounds::Bounds) -> SdfKernel {
+        let Some(s) = &self.splash else { return self.clone() };
+        let Some(g) = s.grid() else { return self.clone() };
+        let piece = g.crop(region);
+        if piece.hash() == g.hash() {
+            return self.clone();
+        }
+        SdfKernel { solid: self.solid.clone(), ..SdfKernel::splash(s.with_grid(piece), self.bounds) }
     }
 }
 
@@ -76,6 +100,10 @@ pub enum SdfNode {
     Mesh(Arc<crate::mesh_field::MeshField>),
     /// Separate links (chains, chainmail): closed polylines swept by one radius, each in its own slot.
     Links(Arc<crate::links::Links>),
+    /// Smooth tubes through points, each point with its own radius ([`crate::tubes`]).
+    Tubes(Arc<crate::tubes::Tubes>),
+    /// A sketch extruded or revolved ([`crate::sketches`]).
+    Sketch(Arc<crate::sketches::SketchSolid>),
     /// `of` in material `slot` of [`SdfShape::materials`] (0 is the default);
     /// the innermost Material wins. Slots through the other nodes: see
     /// [`distance_slot`].
@@ -92,6 +120,17 @@ pub enum SdfNode {
     /// The picking id of one source part: the low 32 bits of the sha256 of
     /// its source id (`bolts[2]`, `left.body`), see [`part_id`].
     Id { id: u32, of: Box<SdfNode> },
+    /// `of` sculpted by the shape strokes of a strokes log in `of`'s frame
+    /// ([`crate::strokes`]): each applied one in order, its tube smooth-unioned
+    /// (raise) or smooth-subtracted (lower, crease). A point reads only the
+    /// strokes indexed to its brick; culled to a region it is the plain
+    /// Combines of the capsules there ([`crate::bounds::cull`]), so the engines
+    /// draw it with the nodes they have.
+    Sculpt { strokes: Arc<crate::strokes::Strokes>, of: Box<SdfNode> },
+    /// Sparse part-local clay over the analytic field.
+    Clay { island: Arc<crate::clay::ClayIsland>, of: Box<SdfNode> },
+    /// `of` displaced by a pattern ([`crate::texture`]): a knurl, a hex grip, noise.
+    Texture { tex: Arc<crate::texture::SdfTexture>, of: Box<SdfNode> },
 }
 
 /// A rigid placement with a uniform scale: scaled, then turned by the unit
@@ -152,10 +191,14 @@ pub enum SdfDeform {
     /// Mirrored across the plane through the origin normal to `axis` (0 x,
     /// 1 y, 2 z): the half on the positive side, twice.
     Mirror { axis: u8 },
+    /// Stretched along its own axes by `scale` (each above zero): a placement that scales a
+    /// part by axis ([`stretched`]). Its value, divided by the warp's bound, is the source's
+    /// times the smallest of `scale`: a lower bound on the distance.
+    Stretch { scale: P3 },
 }
 
 /// The smallest taper scale used: a taper that reaches zero is clamped here.
-const TAPER_MIN: f64 = 1e-3;
+pub const TAPER_MIN: f64 = 1e-3;
 
 impl SdfDeform {
     /// A bound on how much the warp stretches distances over a node with
@@ -174,6 +217,7 @@ impl SdfDeform {
                 (1.0 / smin).max(1.0) + rate.abs() * ext(0).hypot(ext(2)) / smin
             }
             SdfDeform::Mirror { .. } => 1.0,
+            SdfDeform::Stretch { scale } => 1.0 / scale[0].min(scale[1]).min(scale[2]),
         }
     }
 
@@ -197,11 +241,34 @@ impl SdfDeform {
                 1 => Vec3d::new(p.x, p.y.abs(), p.z),
                 _ => Vec3d::new(p.x, p.y, p.z.abs()),
             },
+            SdfDeform::Stretch { scale } => Vec3d::new(p.x / scale[0], p.y / scale[1], p.z / scale[2]),
         }
     }
 }
 
 impl SdfNode {
+    /// Whether a run so far of a program under this node, for any reader, had a `while` or `loop`
+    /// reach the language's stop ([`crate::SdfSplashExpr::stopped`]): its value there is what the
+    /// loop had by then.
+    pub fn loop_stopped(&self) -> bool {
+        use SdfNode::*;
+        let kernel = |k: &SdfKernel| k.splash.as_ref().is_some_and(|s| s.stopped());
+        match self {
+            Sphere { .. } | Box { .. } | Cylinder { .. } | Torus { .. } | Capsule { .. } | Ellipsoid { .. } | Gyroid { .. } | Mesh(_) | Links(_) | Tubes(_) | Sketch(_) => false,
+            Kernel(k) => kernel(k),
+            Combine { of, .. } => of.iter().any(SdfNode::loop_stopped),
+            Material { within, of, .. } => of.loop_stopped() || within.as_deref().is_some_and(SdfNode::loop_stopped),
+            Texture { tex, of } => kernel(&tex.kernel) || of.loop_stopped(),
+            Shell { of, .. } | Round { of, .. } | Transform { of, .. } | Instance { of, .. } | Bone { of, .. } | Deform { of, .. } | Id { of, .. } | Sculpt { of, .. } | Clay { of, .. } => of.loop_stopped(),
+        }
+    }
+
+    /// The node as a field: [`distance`] and [`distance_many`] at its points, bit for bit, and
+    /// read only as far as bounds need ([`Sdf3::distance_bounded`]).
+    pub fn field(&self) -> Arc<dyn Sdf3 + Send + Sync> {
+        Arc::new(Compiled::new(self))
+    }
+
     /// `of` warped by `deform`, with its Lipschitz bound.
     pub fn deform(deform: SdfDeform, of: SdfNode) -> SdfNode {
         let lipschitz = deform.lipschitz(crate::bounds::node_bounds(&of).as_ref());
@@ -415,6 +482,10 @@ impl Out {
                         self.u8(3);
                         self.u8(axis);
                     }
+                    SdfDeform::Stretch { scale } => {
+                        self.u8(4);
+                        scale.iter().for_each(|v| self.f(*v));
+                    }
                 }
                 self.f(*lipschitz);
                 self.node(of);
@@ -427,6 +498,41 @@ impl Out {
             SdfNode::Links(l) => {
                 self.u8(18);
                 l.key().iter().for_each(|b| self.u8(*b));
+            }
+            SdfNode::Tubes(t) => {
+                self.u8(21);
+                t.key().iter().for_each(|b| self.u8(*b));
+            }
+            SdfNode::Sketch(s) => {
+                self.u8(22);
+                s.key().iter().for_each(|b| self.u8(*b));
+            }
+            SdfNode::Sculpt { strokes, of } => {
+                self.u8(19);
+                self.u64(strokes.shape_key());
+                self.node(of);
+            }
+            SdfNode::Clay { island, of } => {
+                self.u8(23);
+                self.u64(island.content_hash);
+                self.node(of);
+            }
+            SdfNode::Texture { tex, of } => {
+                self.u8(20);
+                self.u64(tex.kernel.key);
+                match tex.project {
+                    crate::texture::TexProject::Axis(a) => self.u8(a),
+                    crate::texture::TexProject::Triplanar => self.u8(3),
+                }
+                for v in [tex.kscale, tex.depth, tex.lipschitz, tex.step] {
+                    self.f(v);
+                }
+                for m in [tex.top, tex.bottom] {
+                    let (lo, hi) = m.unwrap_or((2.0, 2.0));
+                    self.f(lo);
+                    self.f(hi);
+                }
+                self.node(of);
             }
         }
     }
@@ -449,18 +555,294 @@ impl SdfShape {
 
     /// The shape as a field.
     pub fn field(&self) -> Arc<dyn Sdf3 + Send + Sync> {
-        Arc::new(Eval(self.root.clone()))
+        self.root.field()
+    }
+
+    /// Apply the model-frame log under the placement's stretch. Legacy Raise, Lower and Crease
+    /// logs retain their analytic tubes, including their GPU lowering and slicing bounds.
+    /// The first grid brush switches the whole log to ordered clay replay.
+    pub fn sculpted(self, strokes: Arc<crate::strokes::Strokes>) -> SdfShape {
+        use crate::strokes::StrokeOp;
+        if strokes.applied().any(|(_, s)| matches!(s.op, StrokeOp::ClayAdd | StrokeOp::ClayCarve | StrokeOp::Smooth | StrokeOp::Flatten)) {
+            return self.clay_sculpted(strokes, crate::clay::DEFAULT_PITCH_MM);
+        }
+        self.map_sculpt(|root| {
+            let of = match root {
+                SdfNode::Sculpt { of, .. } | SdfNode::Clay { of, .. } => of,
+                root => Box::new(root),
+            };
+            let bounds = strokes.raised_bounds();
+            (SdfNode::Sculpt { strokes, of }, bounds)
+        })
+    }
+
+    /// Replace the shape strokes on the base, in the model frame before placement stretch.
+    pub fn clay_sculpted(self, strokes: Arc<crate::strokes::Strokes>, pitch: f32) -> SdfShape {
+        self.map_sculpt(|root| {
+            let of = match root {
+                SdfNode::Clay { of, .. } | SdfNode::Sculpt { of, .. } => of,
+                root => Box::new(root),
+            };
+            let island = crate::clay::ClayIsland::from_strokes(pitch, &strokes, &|p| distance(&of, v3(p)));
+            if island.bricks.is_empty() {
+                return (*of, None);
+            }
+            let bounds = island.bounds;
+            (SdfNode::Clay { island: Arc::new(island), of }, bounds)
+        })
+    }
+
+    /// The log including pending gestures. A committed clay snapshot already contains its
+    /// prefix, so only replay the draft on a copy-on-write island.
+    pub fn sculpt_preview(self, strokes: Arc<crate::strokes::Strokes>, first_draft: usize) -> SdfShape {
+        if !matches!(self.sculpt_root(), SdfNode::Clay { .. }) {
+            return self.sculpted(strokes);
+        }
+        self.map_sculpt(|root| {
+            let SdfNode::Clay { mut island, of } = root else { unreachable!() };
+            for i in first_draft..strokes.len() {
+                Arc::make_mut(&mut island).apply_stroke(strokes.stroke(i), strokes.stroke_points(i), &|p| distance(&of, v3(p)));
+            }
+            let bounds = island.bounds;
+            (SdfNode::Clay { island, of }, bounds)
+        })
+    }
+
+    /// The root in the brush's model frame, before any placement stretch.
+    pub fn sculpt_root(&self) -> &SdfNode {
+        match &self.root {
+            SdfNode::Deform { deform: SdfDeform::Stretch { .. }, of, .. } => of,
+            root => root,
+        }
+    }
+
+    fn map_sculpt(self, build: impl FnOnce(SdfNode) -> (SdfNode, Option<(P3, P3)>)) -> SdfShape {
+        let (stretch, root) = match self.root {
+            SdfNode::Deform { deform: SdfDeform::Stretch { scale }, lipschitz, of } => (Some((scale, lipschitz)), *of),
+            root => (None, root),
+        };
+        let (root, bounds) = build(root);
+        let (mut min, mut max) = (self.min, self.max);
+        if let Some((lo, hi)) = bounds {
+            let s = stretch.map_or([1.0; 3], |(s, _)| s);
+            for k in 0..3 {
+                min[k] = min[k].min(lo[k] * s[k]);
+                max[k] = max[k].max(hi[k] * s[k]);
+            }
+        }
+        let root = match stretch {
+            Some((scale, lipschitz)) => SdfNode::Deform { deform: SdfDeform::Stretch { scale }, lipschitz, of: Box::new(root) },
+            None => root,
+        };
+        SdfShape { root, min, max, materials: self.materials }
     }
 }
 
-struct Eval(SdfNode);
-
-impl Sdf3 for Eval {
-    fn distance(&self, p: Vec3d) -> f64 {
-        distance(&self.0, p)
+/// `shape` under the affine `m` (row-major, `out = m * p`) split so that its value stays a
+/// distance in the outer frame: (the shape the split leaves, the rest of `m`). A turn, a move
+/// and one uniform scale keep a distance, so under them the shape stays as it is (None). A map
+/// that also stretches the shape along its own axes (its columns at right angles, of unequal
+/// lengths: a part scaled by axis, then turned) takes the stretch over the smallest scale into
+/// the shape, as a [`SdfDeform::Stretch`] at its root, whose value is a lower bound on the
+/// distance; what is left of `m` turns, moves and scales by that smallest scale. A shape with a
+/// stretch at its root already (split before) takes the two as one. None: a map that shears or
+/// flattens.
+pub fn stretched(shape: &SdfShape, m: &[[f64; 4]; 3]) -> Option<(Option<SdfShape>, [[f64; 4]; 3])> {
+    let col = |c: usize| [m[0][c], m[1][c], m[2][c]];
+    let dot = |a: P3, b: P3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let l: P3 = std::array::from_fn(|c| dot(col(c), col(c)).sqrt());
+    let (least, most) = (l[0].min(l[1]).min(l[2]), l[0].max(l[1]).max(l[2]));
+    if !(least > 1e-12 * most.max(1.0)) || !least.is_finite() || !most.is_finite() {
+        return None;
     }
+    if (0..3).any(|i| (i + 1..3).any(|j| dot(col(i), col(j)).abs() > 1e-9 * l[i] * l[j])) {
+        return None;
+    }
+    if most - least <= 1e-9 * most {
+        return Some((None, *m));
+    }
+    let scale: P3 = std::array::from_fn(|c| l[c] / least);
+    let rest = std::array::from_fn(|r| [m[r][0] / scale[0], m[r][1] / scale[1], m[r][2] / scale[2], m[r][3]]);
+    let (min, max) = crate::bounds::deform_bounds(&SdfDeform::Stretch { scale }, &(shape.min, shape.max));
+    let (of, total) = match &shape.root {
+        SdfNode::Deform { deform: SdfDeform::Stretch { scale: before }, of, .. } => (of.clone(), std::array::from_fn(|k| before[k] * scale[k])),
+        root => (Box::new(root.clone()), scale),
+    };
+    let deform = SdfDeform::Stretch { scale: total };
+    let root = SdfNode::Deform { deform, lipschitz: deform.lipschitz(None), of };
+    Some((Some(SdfShape { root, min, max, materials: shape.materials.clone() }), rest))
+}
+
+/// The field evaluator owns its matrices. The public tree remains editable and its
+/// canonical encoding unchanged; constructing another field compiles its current tree.
+/// Batched kernels keep their vectorized path. The leaves read under bounds are their own
+/// ([`crate::bounded`]): a mesh, numbered for its hints ([`Hints::part`]), and tubes with no
+/// fillet; a combination knows which of its operands read under bounds.
+pub(crate) enum Compiled {
+    Leaf(SdfNode),
+    Mesh(Arc<crate::mesh_field::MeshField>, usize),
+    Tubes(Arc<crate::tubes::Tubes>),
+    Combine(SdfOp, f64, Vec<Compiled>, Vec<bool>),
+    Shell(f64, Box<Compiled>),
+    Round(f64, Box<Compiled>),
+    Transform { at: P3, rotation: [[f64; 3]; 3], scale: f64, of: Box<Compiled> },
+    Instance(Vec<SdfPlace>, Box<Compiled>),
+    Deform(SdfDeform, f64, Box<Compiled>),
+    Sculpt(Arc<crate::strokes::Strokes>, Box<Compiled>),
+    Texture(Arc<crate::texture::SdfTexture>, Box<Compiled>),
+}
+
+impl Compiled {
+    pub(crate) fn new(node: &SdfNode) -> Self {
+        Self::of(node, &mut 0)
+    }
+
+    /// `node`, its meshes numbered from `meshes` on.
+    fn of(node: &SdfNode, meshes: &mut usize) -> Self {
+        match node {
+            SdfNode::Combine { op, blend, of } => {
+                let of: Vec<Compiled> = of.iter().map(|c| Self::of(c, meshes)).collect();
+                let bounded = of.iter().map(Compiled::reads_bounded).collect();
+                Self::Combine(*op, *blend, of, bounded)
+            }
+            SdfNode::Shell { thickness, of } => Self::Shell(*thickness, Box::new(Self::of(of, meshes))),
+            SdfNode::Round { radius, of } => Self::Round(*radius, Box::new(Self::of(of, meshes))),
+            SdfNode::Transform { at, rotate, scale, of } => Self::Transform { at: *at, rotation: rot(*rotate), scale: *scale, of: Box::new(Self::of(of, meshes)) },
+            SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Id { of, .. } => Self::of(of, meshes),
+            SdfNode::Instance { places, of } => Self::Instance(places.clone(), Box::new(Self::of(of, meshes))),
+            SdfNode::Deform { deform, lipschitz, of } => Self::Deform(*deform, *lipschitz, Box::new(Self::of(of, meshes))),
+            SdfNode::Sculpt { strokes, of } => Self::Sculpt(strokes.clone(), Box::new(Self::of(of, meshes))),
+            SdfNode::Texture { tex, of } => Self::Texture(tex.clone(), Box::new(Self::of(of, meshes))),
+            SdfNode::Mesh(m) => {
+                *meshes += 1;
+                Self::Mesh(m.clone(), *meshes - 1)
+            }
+            SdfNode::Tubes(t) if t.blend == 0.0 => Self::Tubes(t.clone()),
+            SdfNode::Sphere { .. } | SdfNode::Box { .. } | SdfNode::Cylinder { .. }
+            | SdfNode::Torus { .. } | SdfNode::Capsule { .. } | SdfNode::Ellipsoid { .. }
+            | SdfNode::Gyroid { .. } | SdfNode::Kernel(_) | SdfNode::Links(_) | SdfNode::Tubes(_) | SdfNode::Sketch(_) | SdfNode::Clay { .. } => Self::Leaf(node.clone()),
+        }
+    }
+
+    /// A leaf read under bounds is in it, through no sculpt or texture (they read theirs in full).
+    fn reads_bounded(&self) -> bool {
+        match self {
+            Self::Mesh(..) | Self::Tubes(_) => true,
+            Self::Combine(_, _, _, bounded) => bounded.contains(&true),
+            Self::Shell(_, of) | Self::Round(_, of) | Self::Transform { of, .. } | Self::Instance(_, of) | Self::Deform(_, _, of) => of.reads_bounded(),
+            Self::Leaf(_) | Self::Sculpt(..) | Self::Texture(..) => false,
+        }
+    }
+}
+
+/// A point of a [`Compiled::Transform`]'s parent into its frame: the subtraction, transpose
+/// multiply, reciprocal and scale in precisely the order of [`transform_into`].
+pub(crate) fn framed(at: &P3, r: &[[f64; 3]; 3], scale: f64, p: Vec3d) -> Vec3d {
+    let d = p - Vec3d::new(at[0], at[1], at[2]);
+    Vec3d::new(r[0][0] * d.x + r[1][0] * d.y + r[2][0] * d.z, r[0][1] * d.x + r[1][1] * d.y + r[2][1] * d.z, r[0][2] * d.x + r[1][2] * d.y + r[2][2] * d.z) * (1.0 / scale)
+}
+
+impl Sdf3 for Compiled {
+    /// Read only as far as the bounds need ([`crate::bounded`]).
+    fn distance_bounded(&self, p: Vec3d, lower: f64, upper: f64, hints: &mut Hints) -> f64 {
+        self.bounded(p, lower, upper, hints)
+    }
+
+    fn distance_many_bounded(&self, ps: &[Vec3d], lower: f64, upper: f64, out: &mut [f64], hints: &mut Hints) {
+        self.bounded_many(ps, lower, upper, out, hints)
+    }
+
+    fn distance(&self, p: Vec3d) -> f64 {
+        match self {
+            Self::Leaf(node) => distance(node, p),
+            Self::Mesh(m, _) => m.signed64(p),
+            Self::Tubes(t) => t.distance(p),
+            Self::Combine(op, blend, of, _) => {
+                let mut d = of[0].distance(p);
+                for child in &of[1..] {
+                    let e = child.distance(p);
+                    d = match op {
+                        SdfOp::Union => smin(d, e, *blend),
+                        SdfOp::Intersection => -smin(-d, -e, *blend),
+                        SdfOp::Difference => -smin(-d, e, *blend),
+                    };
+                }
+                d
+            }
+            Self::Shell(thickness, of) => of.distance(p).abs() - thickness,
+            Self::Round(radius, of) => of.distance(p) - radius,
+            Self::Transform { at, rotation, scale, of } => of.distance(framed(at, rotation, *scale, p)) * scale,
+            Self::Instance(places, of) => places.iter().map(|pl| of.distance(v3(pl.into([p.x, p.y, p.z]))) * pl.scale).fold(f64::INFINITY, f64::min),
+            Self::Deform(deform, lipschitz, of) => of.distance(deform.warp(p)) / lipschitz,
+            Self::Sculpt(strokes, of) => strokes.sculpt([p.x, p.y, p.z], of.distance(p), smin),
+            Self::Texture(tex, of) => tex.eval(p, |q| of.distance(q)),
+        }
+    }
+
     fn distance_many(&self, ps: &[Vec3d], out: &mut [f64]) {
-        distance_many(&self.0, ps, out)
+        match self {
+            Self::Leaf(n) => distance_many(n, ps, out),
+            Self::Mesh(m, _) => {
+                for (p, o) in ps.iter().zip(out.iter_mut()) {
+                    *o = m.signed64(*p);
+                }
+            }
+            Self::Tubes(t) => {
+                for (p, o) in ps.iter().zip(out.iter_mut()) {
+                    *o = t.distance(*p);
+                }
+            }
+            Self::Combine(op, blend, of, _) => {
+                of[0].distance_many(ps, out);
+                let mut e = vec![0.0; ps.len()];
+                for c in &of[1..] {
+                    c.distance_many(ps, &mut e);
+                    for (d, x) in out.iter_mut().zip(&e) {
+                        *d = match op {
+                            SdfOp::Union => smin(*d, *x, *blend),
+                            SdfOp::Intersection => -smin(-*d, -*x, *blend),
+                            SdfOp::Difference => -smin(-*d, *x, *blend),
+                        };
+                    }
+                }
+            }
+            Self::Shell(thickness, of) => {
+                of.distance_many(ps, out);
+                out.iter_mut().for_each(|d| *d = d.abs() - thickness);
+            }
+            Self::Round(radius, of) => {
+                of.distance_many(ps, out);
+                out.iter_mut().for_each(|d| *d -= radius);
+            }
+            Self::Transform { at, rotation, scale, of } => {
+                let q: Vec<Vec3d> = ps.iter().map(|p| framed(at, rotation, *scale, *p)).collect();
+                of.distance_many(&q, out);
+                out.iter_mut().for_each(|d| *d *= scale);
+            }
+            Self::Instance(places, of) => {
+                out.iter_mut().for_each(|d| *d = f64::INFINITY);
+                let mut e = vec![0.0; ps.len()];
+                for pl in places {
+                    let q: Vec<Vec3d> = ps.iter().map(|p| v3(pl.into([p.x, p.y, p.z]))).collect();
+                    of.distance_many(&q, &mut e);
+                    for (d, x) in out.iter_mut().zip(&e) {
+                        *d = d.min(x * pl.scale);
+                    }
+                }
+            }
+            Self::Deform(deform, lipschitz, of) => {
+                let q: Vec<Vec3d> = ps.iter().map(|p| deform.warp(*p)).collect();
+                of.distance_many(&q, out);
+                out.iter_mut().for_each(|d| *d /= lipschitz);
+            }
+            Self::Sculpt(strokes, of) => {
+                of.distance_many(ps, out);
+                for (p, d) in ps.iter().zip(out.iter_mut()) {
+                    *d = strokes.sculpt([p.x, p.y, p.z], *d, smin);
+                }
+            }
+            Self::Texture(tex, of) => tex.eval_many(ps, out, |q, o| of.distance_many(q, o)),
+        }
     }
 }
 
@@ -519,6 +901,13 @@ pub fn distance_many(n: &SdfNode, ps: &[Vec3d], out: &mut [f64]) {
             distance_many(of, &q, out);
             out.iter_mut().for_each(|d| *d /= lipschitz);
         }
+        SdfNode::Sculpt { strokes, of } => {
+            distance_many(of, ps, out);
+            for (p, d) in ps.iter().zip(out.iter_mut()) {
+                *d = strokes.sculpt([p.x, p.y, p.z], *d, smin);
+            }
+        }
+        SdfNode::Texture { tex, of } => tex.eval_many(ps, out, |q, o| distance_many(of, q, o)),
         other => {
             for (p, o) in ps.iter().zip(out.iter_mut()) {
                 *o = distance(other, *p);
@@ -527,7 +916,7 @@ pub fn distance_many(n: &SdfNode, ps: &[Vec3d], out: &mut [f64]) {
     }
 }
 
-fn v3(p: P3) -> Vec3d {
+pub(crate) fn v3(p: P3) -> Vec3d {
     Vec3d::new(p[0], p[1], p[2])
 }
 
@@ -606,6 +995,15 @@ fn id_in(n: &SdfNode, p: Vec3d, inherit: Option<u32>) -> (f64, Option<u32>) {
             let (d, i) = id_in(of, deform.warp(p), inherit);
             (d / lipschitz, i)
         }
+        SdfNode::Sculpt { strokes, of } => {
+            let (d, i) = id_in(of, p, inherit);
+            (strokes.sculpt([p.x, p.y, p.z], d, smin), i)
+        }
+        SdfNode::Clay { island, of } => {
+            let (base, tag) = id_in(of, p, inherit);
+            (island.sample([p.x, p.y, p.z], &|_| base), tag)
+        }
+        SdfNode::Texture { tex, of } => (tex.eval(p, |q| distance(of, q)), id_in(of, p, inherit).1),
         SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } => id_in(of, p, inherit),
         leaf => (distance(leaf, p), inherit),
     }
@@ -666,23 +1064,43 @@ fn slot_in(n: &SdfNode, p: Vec3d, inherit: u8) -> (f64, u8) {
             let (d, s) = slot_in(of, deform.warp(p), inherit);
             (d / lipschitz, s)
         }
+        SdfNode::Sculpt { strokes, of } => {
+            let (d, s) = slot_in(of, p, inherit);
+            (strokes.sculpt([p.x, p.y, p.z], d, smin), s)
+        }
+        SdfNode::Clay { island, of } => {
+            let (base, tag) = slot_in(of, p, inherit);
+            (island.sample([p.x, p.y, p.z], &|_| base), tag)
+        }
+        SdfNode::Texture { tex, of } => (tex.eval(p, |q| distance(of, q)), slot_in(of, p, inherit).1),
         SdfNode::Bone { of, .. } | SdfNode::Id { of, .. } => slot_in(of, p, inherit),
         SdfNode::Links(l) => {
             let (d, s) = l.distance_slot(p);
+            (d, if s == 0 { inherit } else { s })
+        }
+        SdfNode::Tubes(t) => {
+            let (d, s) = t.distance_slot(p);
             (d, if s == 0 { inherit } else { s })
         }
         leaf => (distance(leaf, p), inherit),
     }
 }
 
-fn transform_into(at: P3, rotate: P3, scale: f64, p: Vec3d) -> Vec3d {
+/// A point of the outer frame into a [`SdfNode::Transform`] (rotation in degrees).
+pub fn transform_into(at: P3, rotate: P3, scale: f64, p: Vec3d) -> Vec3d {
     let r = rot(rotate);
     let d = p - Vec3d::new(at[0], at[1], at[2]);
     // The inverse rotation is the transpose.
     Vec3d::new(r[0][0] * d.x + r[1][0] * d.y + r[2][0] * d.z, r[0][1] * d.x + r[1][1] * d.y + r[2][1] * d.z, r[0][2] * d.x + r[1][2] * d.y + r[2][2] * d.z) * (1.0 / scale)
 }
 
-fn smin(a: f64, b: f64, k: f64) -> f64 {
+/// A point of a [`SdfNode::Transform`]'s frame into its parent's: [`transform_into`] undone.
+pub fn transform_out_of(at: P3, rotate: P3, scale: f64, q: P3) -> P3 {
+    let r = rot(rotate);
+    std::array::from_fn(|i| (r[i][0] * q[0] + r[i][1] * q[1] + r[i][2] * q[2]) * scale + at[i])
+}
+
+pub(crate) fn smin(a: f64, b: f64, k: f64) -> f64 {
     if k <= 0.0 {
         return a.min(b);
     }
@@ -738,10 +1156,7 @@ pub fn distance(n: &SdfNode, p: Vec3d) -> f64 {
             (q * q + p.y * p.y).sqrt() - tube
         }
         SdfNode::Capsule { a, b, radius } => {
-            let (a, b) = (Vec3d::new(a[0], a[1], a[2]), Vec3d::new(b[0], b[1], b[2]));
-            let (pa, ba) = (p - a, b - a);
-            let h = (pa.dot(ba) / ba.dot(ba)).clamp(0.0, 1.0);
-            (pa - ba * h).length() - radius
+            crate::strokes::capsule([p.x, p.y, p.z], *a, *b) - radius
         }
         SdfNode::Ellipsoid { radii: r } => {
             let k0 = Vec3d::new(p.x / r[0], p.y / r[1], p.z / r[2]).length();
@@ -771,9 +1186,14 @@ pub fn distance(n: &SdfNode, p: Vec3d) -> f64 {
         SdfNode::Kernel(k) => k.field.distance(p),
         SdfNode::Mesh(m) => m.signed64(p),
         SdfNode::Links(l) => l.distance(p),
+        SdfNode::Tubes(t) => t.distance(p),
+        SdfNode::Sketch(s) => s.distance(p),
         SdfNode::Material { of, .. } | SdfNode::Bone { of, .. } | SdfNode::Id { of, .. } => distance(of, p),
         SdfNode::Instance { places, of } => places.iter().map(|pl| distance(of, v3(pl.into([p.x, p.y, p.z]))) * pl.scale).fold(f64::INFINITY, f64::min),
         SdfNode::Deform { deform, lipschitz, of } => distance(of, deform.warp(p)) / lipschitz,
+        SdfNode::Sculpt { strokes, of } => strokes.sculpt([p.x, p.y, p.z], distance(of, p), smin),
+        SdfNode::Clay { island, of } => island.sample([p.x, p.y, p.z], &|q| distance(of, v3(q))),
+        SdfNode::Texture { tex, of } => tex.eval(p, |q| distance(of, q)),
     }
 }
 
@@ -784,6 +1204,20 @@ mod tests {
 
     fn ball(r: f64, at: P3) -> SdfNode {
         SdfNode::Transform { at, rotate: [0.0; 3], scale: 1.0, of: Box::new(SdfNode::Sphere { radius: r }) }
+    }
+
+    /// A capsule with no length is the sphere at its point, anywhere, in `distance` and `distance_many`.
+    #[test]
+    fn a_capsule_with_no_length_is_a_sphere() {
+        let at = [1.0, 2.0, 3.0];
+        let (capsule, sphere) = (SdfNode::Capsule { a: at, b: at, radius: 1.5 }, ball(1.5, at));
+        let ps = lattice(&([-4.0; 3], [6.0; 3]), 5);
+        let mut many = vec![0.0; ps.len()];
+        distance_many(&capsule, &ps, &mut many);
+        for (p, m) in ps.iter().zip(&many) {
+            let want = distance(&sphere, *p);
+            assert_eq!((distance(&capsule, *p), *m), (want, want), "at {p:?}");
+        }
     }
 
     /// Points on a lattice through `b`, grown a little.
@@ -808,8 +1242,129 @@ mod tests {
             SdfNode::deform(SdfDeform::Bend { rate: 0.05 }, SdfNode::Box { size: [30.0, 4.0, 4.0], radius: 0.0 }),
             SdfNode::deform(SdfDeform::Taper { rate: -0.03 }, bar.clone()),
             SdfNode::deform(SdfDeform::Mirror { axis: 0 }, ball(3.0, [4.0, 1.0, 0.0])),
+            SdfNode::deform(SdfDeform::Stretch { scale: [1.0, 0.5, 2.0] }, bar.clone()),
             SdfNode::Material { slot: 2, within: None, of: Box::new(SdfNode::Bone { id: 7, rest: SdfPlace::IDENTITY, of: Box::new(SdfNode::Id { id: part_id("arm"), of: Box::new(bar) }) }) },
         ]
+    }
+
+    // An exhaustive match makes adding a node a compile error until its fixture is considered.
+    fn variant(n: &SdfNode) -> usize {
+        match n {
+            SdfNode::Sphere { .. } => 0, SdfNode::Box { .. } => 1,
+            SdfNode::Cylinder { .. } => 2, SdfNode::Torus { .. } => 3,
+            SdfNode::Capsule { .. } => 4, SdfNode::Ellipsoid { .. } => 5,
+            SdfNode::Gyroid { .. } => 6, SdfNode::Combine { .. } => 7,
+            SdfNode::Shell { .. } => 8, SdfNode::Round { .. } => 9,
+            SdfNode::Transform { .. } => 10, SdfNode::Kernel(_) => 11,
+            SdfNode::Mesh(_) => 12, SdfNode::Links(_) => 13,
+            SdfNode::Material { .. } => 14, SdfNode::Instance { .. } => 15,
+            SdfNode::Bone { .. } => 16, SdfNode::Deform { .. } => 17,
+            SdfNode::Id { .. } => 18, SdfNode::Sculpt { .. } => 19,
+            SdfNode::Texture { .. } => 20, SdfNode::Tubes(_) => 21,
+            SdfNode::Sketch(_) => 22, SdfNode::Clay { .. } => 23,
+        }
+    }
+
+    fn compiled_fixtures() -> Vec<SdfNode> {
+        use crate::{links::{LinkLoop, Links}, mesh_field::{MeshData, MeshField}, strokes::{StrokeOp, Strokes}, texture::{SdfTexture, TexProject}};
+        let sphere = SdfNode::Sphere { radius: 2.0 };
+        let child = || Box::new(ball(2.0, [0.2, -0.3, 0.4]));
+        // A real leaf kernel, with independently exercised scalar and batch dispatch.
+        let kernel = SdfKernel { key: 1, field: Arc::new(Compiled::Leaf(sphere.clone())), splash: None, bounds: None, solid: None };
+        let mut strokes = Strokes::new();
+        strokes.push(StrokeOp::Raise, 0.8, 0.6, &[[1.5, -1.0, 0.0], [1.5, 1.0, 0.0]]);
+        strokes.push(StrokeOp::Lower, 0.5, 0.7, &[[0.0, 1.8, -1.0], [0.0, 1.8, 1.0]]);
+        let mut out = vec![
+            sphere, SdfNode::Box { size: [3.0, 4.0, 2.0], radius: 0.2 },
+            SdfNode::Cylinder { radius: 1.0, top_radius: 0.7, height: 3.0 },
+            SdfNode::Cylinder { radius: 1.0, top_radius: 1.0, height: 3.0 },
+            SdfNode::Torus { radius: 2.0, tube: 0.6 },
+            SdfNode::Capsule { a: [-1.0, 0.0, 0.0], b: [1.0, 2.0, 0.0], radius: 0.7 },
+            SdfNode::Ellipsoid { radii: [1.5, 2.0, 0.7] },
+            SdfNode::Gyroid { period: 3.0, wall: 0.3 },
+            SdfNode::Combine { op: SdfOp::Union, blend: 0.4, of: vec![*child(), ball(1.5, [1.0, 0.0, 0.0])] },
+            SdfNode::Shell { thickness: 0.3, of: child() },
+            SdfNode::Round { radius: 0.3, of: child() },
+            *child(), SdfNode::Kernel(kernel.clone()),
+            SdfNode::Mesh(Arc::new(MeshField::new(MeshData {
+                positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+                triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+            }))),
+            SdfNode::Links(Arc::new(Links::new(vec![LinkLoop { pts: vec![[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]], slot: 1 }], 0.3, None))),
+            SdfNode::Material { slot: 2, within: Some(Box::new(SdfNode::Sphere { radius: 1.0 })), of: child() },
+            SdfNode::Instance { places: vec![SdfPlace::IDENTITY, SdfPlace { at: [1.0, 0.0, 0.0], rotate: quat_from_degrees([10.0, 30.0, -5.0]), scale: 0.7 }], of: child() },
+            SdfNode::Bone { id: 2, rest: SdfPlace { at: [2.0; 3], ..SdfPlace::IDENTITY }, of: child() },
+            SdfNode::deform(SdfDeform::Twist { rate: 0.2 }, *child()),
+            SdfNode::deform(SdfDeform::Stretch { scale: [1.0, 0.5, 2.0] }, *child()),
+            SdfNode::Id { id: 3, of: child() },
+            SdfNode::Sculpt { strokes: Arc::new(strokes), of: child() },
+            SdfNode::Clay { island: Arc::new(crate::clay::ClayIsland::new(0.2)), of: child() },
+            SdfNode::Tubes(Arc::new(crate::tubes::Tubes::new(vec![crate::tubes::TubeCurve { pts: vec![[-1.5, 0.0, 0.0, 0.5], [0.0, 1.0, 0.5, 0.7], [1.5, 0.5, -0.5, 0.3]], slot: 1 }], 0.0))),
+            SdfNode::Sketch(Arc::new(crate::sketches::SketchSolid::new(&[vec![vec![[0.5, -1.0], [2.0, -1.0], [1.5, 1.5]]]], crate::sketches::Form::Revolve { angle: 270.0 }).unwrap())),
+        ];
+        for project in [TexProject::Axis(0), TexProject::Triplanar] {
+            out.push(SdfNode::Texture { tex: Arc::new(SdfTexture::new(kernel.clone(), project, 0.8, 0.2, 0.01, Some((-0.5, 0.5)), Some((-0.3, 0.7)), 1.0, 0.2)), of: child() });
+        }
+        let mut covered = [false; 24];
+        for n in &out { covered[variant(n)] = true; }
+        assert!(covered.into_iter().all(|v| v), "every node needs an independent fixture");
+        out
+    }
+
+    fn assert_compiled_bits(root: SdfNode, points: &[Vec3d]) {
+        let field = Compiled::new(&root);
+        let old = Compiled::Leaf(root.clone());
+        let mut batch = vec![0.0; points.len()];
+        let mut reference = vec![0.0; points.len()];
+        field.distance_many(points, &mut batch);
+        distance_many(&root, points, &mut reference);
+        for ((&p, a), b) in points.iter().zip(batch).zip(reference) {
+            assert_eq!(a.to_bits(), b.to_bits(), "variant {} batch at {p:?}", variant(&root));
+            assert_eq!(field.distance(p).to_bits(), distance(&root, p).to_bits(), "variant {} scalar at {p:?}", variant(&root));
+            let (a, b) = (field.normal(p), old.normal(p));
+            assert_eq!([a.x.to_bits(), a.y.to_bits(), a.z.to_bits()], [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()], "variant {} normal at {p:?}", variant(&root));
+        }
+    }
+
+    #[test]
+    fn compiled_transforms_preserve_every_distance_bit() {
+        // Test each node alone so a combine cannot hide a changed operand's distance.
+        let small = lattice(&([-2.5; 3], [2.5; 3]), 5);
+        for root in compiled_fixtures() {
+            assert_compiled_bits(root.clone(), &small);
+            for scale in [0.7, -1.5] {
+                assert_compiled_bits(SdfNode::Transform { at: [0.2, -0.4, 0.1], rotate: [31.0, -57.0, 109.0], scale, of: Box::new(root.clone()) }, &small);
+            }
+        }
+        let wrap = |of, rotate, scale| SdfNode::Transform { at: [1.25, -3.7, 0.125], rotate, scale, of: Box::new(of) };
+        let points = lattice(&([-17.0; 3], [19.0; 3]), 9);
+        for op in [SdfOp::Union, SdfOp::Difference, SdfOp::Intersection] {
+            for blend in [0.0, 1.3] {
+                for scale in [0.125, 1.0, 2.7, -1.5] {
+                    let mut children = nodes();
+                    children.push(SdfNode::Cylinder { radius: 3.0, top_radius: 1.25, height: 7.0 });
+                    children.push(SdfNode::Shell { thickness: 0.3, of: Box::new(SdfNode::Round { radius: 0.15, of: Box::new(SdfNode::Torus { radius: 4.0, tube: 0.8 }) }) });
+                    let root = wrap(SdfNode::Combine {
+                        op, blend,
+                        of: children.into_iter().enumerate().map(|(i, n)| wrap(wrap(n, [30.0, -50.0, 110.0], 0.7), [i as f64 * 17.3, -90.0, 0.01], scale)).collect(),
+                    }, [-21.25, 68.75, 180.0], 1.125);
+                    let shape = SdfShape { root, min: [-20.0; 3], max: [20.0; 3], materials: Vec::new() };
+                    let field = shape.field();
+                    let old = Compiled::Leaf(shape.root.clone());
+                    let mut batch = vec![0.0; points.len()];
+                    let mut reference = vec![0.0; points.len()];
+                    field.distance_many(&points, &mut batch);
+                    distance_many(&shape.root, &points, &mut reference);
+                    assert_eq!(batch.iter().map(|d| d.to_bits()).collect::<Vec<_>>(), reference.iter().map(|d| d.to_bits()).collect::<Vec<_>>(), "batch distance bits");
+                    for &p in &points {
+                        assert_eq!(field.distance(p).to_bits(), distance(&shape.root, p).to_bits(), "{op:?}, blend {blend}, scale {scale}, point {p:?}");
+                        let a = field.normal(p);
+                        let b = old.normal(p);
+                        assert_eq!([a.x.to_bits(), a.y.to_bits(), a.z.to_bits()], [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()], "normal at {p:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -842,6 +1397,106 @@ mod tests {
                     assert!((d - distance(&n, q)).abs() <= (*p - q).length() * (1.0 + 1e-6), "{n:?} at {p:?}");
                 }
             }
+        }
+    }
+
+    /// A turn of `deg` about z, then the per-axis `scale`, then a move: row-major `out = m * p`.
+    fn turned_stretch(deg: f64, scale: P3, at: P3) -> [[f64; 4]; 3] {
+        let (s, c) = deg.to_radians().sin_cos();
+        let r = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+        std::array::from_fn(|i| [r[i][0] * scale[0], r[i][1] * scale[1], r[i][2] * scale[2], at[i]])
+    }
+
+    /// The outer frame's point `q` into the frame the split leaves: the inverse of the similar
+    /// rest of the map (a turn times one scale, then a move), and that scale.
+    fn into_rest(rest: &[[f64; 4]; 3], q: Vec3d) -> (Vec3d, f64) {
+        let k = (0..3).map(|r| rest[r][0] * rest[r][0]).sum::<f64>().sqrt();
+        let d = [q.x - rest[0][3], q.y - rest[1][3], q.z - rest[2][3]];
+        let p: P3 = std::array::from_fn(|c| (0..3).map(|r| rest[r][c] * d[r]).sum::<f64>() / (k * k));
+        (Vec3d::new(p[0], p[1], p[2]), k)
+    }
+
+    /// A part scaled by axis (1 x 0.5 x 2, then turned 30° and moved) splits into its shape with
+    /// a stretch at the root and a turn, a move and the smallest scale. Its value in the outer
+    /// frame is a lower bound on the distance to the stretched surface (a ball becomes an
+    /// ellipsoid: its surface sampled densely is never nearer), zero on that surface, negative
+    /// inside, and its box holds the ellipsoid.
+    #[test]
+    fn a_stretched_ball_reads_a_lower_bound_on_the_distance_to_its_ellipsoid() {
+        let shape = SdfShape { root: SdfNode::Sphere { radius: 2.0 }, min: [-2.0; 3], max: [2.0; 3], materials: Default::default() };
+        let (scale, at) = ([1.0, 0.5, 2.0], [5.0, -3.0, 1.0]);
+        let m = turned_stretch(30.0, scale, at);
+        let (split, rest) = stretched(&shape, &m).expect("columns at right angles");
+        let split = split.expect("a stretch");
+        let SdfNode::Deform { deform: SdfDeform::Stretch { scale: s }, .. } = &split.root else { panic!("{:?}", split.root) };
+        assert_eq!(*s, [2.0, 1.0, 4.0]);
+        let value = |q: Vec3d| {
+            let (p, k) = into_rest(&rest, q);
+            distance(&split.root, p) * k
+        };
+        // the ellipsoid in the outer frame: semi-axes 2, 1, 4 along the turned axes
+        let semi = [2.0 * scale[0], 2.0 * scale[1], 2.0 * scale[2]];
+        let on = |u: f64, v: f64| {
+            let e = [semi[0] * v.sin() * u.cos(), semi[1] * v.sin() * u.sin(), semi[2] * v.cos()];
+            let (s, c) = 30f64.to_radians().sin_cos();
+            Vec3d::new(c * e[0] - s * e[1] + at[0], s * e[0] + c * e[1] + at[1], e[2] + at[2])
+        };
+        let n = 160;
+        let surface: Vec<Vec3d> = (0..n).flat_map(|i| (0..=n).map(move |j| (i, j))).map(|(i, j)| on(i as f64 * std::f64::consts::TAU / n as f64, j as f64 * std::f64::consts::PI / n as f64)).collect();
+        for p in surface.iter().step_by(97) {
+            assert!(value(*p).abs() < 1e-9, "on the surface at {p:?}: {}", value(*p));
+        }
+        let c = Vec3d::new(at[0], at[1], at[2]);
+        assert!(value(c) < -0.9, "inside: {}", value(c));
+        for q in lattice(&([-1.0, -9.0, -8.0], [11.0, 3.0, 10.0]), 9) {
+            let v = value(q);
+            let near = surface.iter().map(|p| (*p - q).length()).fold(f64::MAX, f64::min);
+            if v > 0.0 {
+                assert!(v <= near + 1e-9, "at {q:?}: {v} past the surface {near} away");
+            }
+        }
+        // its box, through the rest of the map, holds the ellipsoid
+        let (lo, hi) = (split.min, split.max);
+        for p in &surface {
+            let (q, _) = into_rest(&rest, *p);
+            assert!((0..3).all(|k| [q.x, q.y, q.z][k] >= lo[k] - 1e-9 && [q.x, q.y, q.z][k] <= hi[k] + 1e-9), "{q:?} outside {lo:?}..{hi:?}");
+        }
+    }
+
+    /// A map that turns, moves and scales evenly keeps a distance: the shape stays as it is. One
+    /// that shears has no split. A shape split once and then stretched again takes the two
+    /// stretches as one, the same field as the one split of the two maps together.
+    #[test]
+    fn a_stretch_splits_once_uniform_keeps_the_shape_and_a_shear_has_none() {
+        let shape = SdfShape { root: SdfNode::Box { size: [4.0, 6.0, 2.0], radius: 0.0 }, min: [-2.0, -3.0, -1.0], max: [2.0, 3.0, 1.0], materials: Default::default() };
+        let even = turned_stretch(40.0, [1.5; 3], [1.0, 2.0, 3.0]);
+        let (none, rest) = stretched(&shape, &even).unwrap();
+        assert!(none.is_none());
+        assert_eq!(rest, even);
+        let mut shear = even;
+        shear[0][1] += 0.3;
+        assert!(stretched(&shape, &shear).is_none());
+        // twice: 1 x 0.5 x 2, then 3 x 1 x 1 along the same axes
+        let first = turned_stretch(30.0, [1.0, 0.5, 2.0], [0.0; 3]);
+        let (once, rest) = stretched(&shape, &first).unwrap();
+        let once = once.unwrap();
+        let again: [[f64; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| if c < 3 { rest[r][c] * [3.0, 1.0, 1.0][c] } else { rest[r][3] }));
+        let (twice, rest2) = stretched(&once, &again).unwrap();
+        let twice = twice.unwrap();
+        let SdfNode::Deform { deform: SdfDeform::Stretch { scale }, of, .. } = &twice.root else { panic!("{:?}", twice.root) };
+        assert!(matches!(**of, SdfNode::Box { .. }), "one stretch over the box: {:?}", twice.root);
+        let both = turned_stretch(30.0, [3.0, 0.5, 2.0], [0.0; 3]);
+        let (one, rest1) = stretched(&shape, &both).unwrap();
+        let one = one.unwrap();
+        let SdfNode::Deform { deform: SdfDeform::Stretch { scale: s1 }, .. } = &one.root else { panic!() };
+        for k in 0..3 {
+            assert!((scale[k] - s1[k]).abs() < 1e-12, "{scale:?} {s1:?}");
+            assert!((twice.min[k] - one.min[k]).abs() < 1e-9 && (twice.max[k] - one.max[k]).abs() < 1e-9);
+        }
+        for q in lattice(&([-6.0; 3], [6.0; 3]), 7) {
+            let (p2, k2) = into_rest(&rest2, q);
+            let (p1, k1) = into_rest(&rest1, q);
+            assert!((distance(&twice.root, p2) * k2 - distance(&one.root, p1) * k1).abs() < 1e-9, "at {q:?}");
         }
     }
 

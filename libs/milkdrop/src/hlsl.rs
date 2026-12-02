@@ -1254,6 +1254,15 @@ impl Emitter {
             "mid_att" => ("self.u_audio_att.y".into(), f1),
             "treb_att" => ("self.u_audio_att.z".into(), f1),
             "vol_att" => ("self.u_audio_att.w".into(), f1),
+            "beat_pulse" => ("self.u_beat.x".into(), f1),
+            "bar_pulse" => ("self.u_beat.y".into(), f1),
+            "beat_pos" => ("self.u_beat.z".into(), f1),
+            "bar_pos" => ("self.u_beat.w".into(), f1),
+            "beat_phase" => ("fract(self.u_beat.z)".into(), f1),
+            "bar_phase" => ("fract(self.u_beat.w)".into(), f1),
+            "tempo" => ("self.u_tempo.x".into(), f1),
+            "beat_conf" => ("self.u_tempo.y".into(), f1),
+            "onset" => ("self.u_tempo.z".into(), f1),
             "aspect" => ("self.u_aspect".into(), Ty::F(4)),
             "texsize" => ("self.texsize_main()".into(), Ty::F(4)),
             "rand_frame" => ("self.u_rand_frame".into(), Ty::F(4)),
@@ -2672,40 +2681,6 @@ mod tests {
         assert!(m.contains("var l_m_0 = vec3(0.0, 0.0, 0.0)"), "{m}");
         assert!(m.contains("let t_1 = self.get_main(uv)\n        l_m_0 = t_1"), "{m}");
         assert!(m.contains("if abs(l_k - 1.0) < 0.5 { t_"), "{m}");
-    }
-
-    /// Print up to 3 corpus shaders failing with `MILKDROP_CAUSE`, from the
-    /// preset directory `MILKDROP_CORPUS`. A development aid; does nothing
-    /// without the variables.
-    #[test]
-    fn dump_failures_by_cause() {
-        let (Some(dir), Ok(cause)) = (std::env::var_os("MILKDROP_CORPUS"), std::env::var("MILKDROP_CAUSE")) else {
-            return;
-        };
-        let mut n = 0;
-        let mut stack = vec![std::path::PathBuf::from(dir)];
-        while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                    continue;
-                }
-                if !p.extension().is_some_and(|x| x == "milk") {
-                    continue;
-                }
-                let preset = crate::Preset::parse(&std::fs::read(&p).unwrap());
-                for (src, kind) in [(&preset.warp_shader, ShaderKind::Warp), (&preset.comp_shader, ShaderKind::Comp)] {
-                    let Some(src) = src else { continue };
-                    if let Err(e) = translate(src, kind) {
-                        if e.message.contains(&cause) && n < 3 {
-                            n += 1;
-                            println!("=== {}\n{}\n--- {}", p.display(), src, e.message);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     #[test]

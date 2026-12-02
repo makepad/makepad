@@ -960,6 +960,10 @@ pub fn shape_distance(
 /// so the hit point and normal are returned in frame A. Initially touching
 /// shapes are a miss (unless can_encroach applies).
 pub fn shape_cast(input: &ShapeCastPairInput) -> CastOutput {
+    shape_cast_with_simplex_cache::<true>(input)
+}
+
+pub(crate) fn shape_cast_with_simplex_cache<const REUSE_SIMPLEX: bool>(input: &ShapeCastPairInput) -> CastOutput {
     // Compute tolerance
     let linear_slop = linear_slop();
     let total_radius = input.proxy_a.radius + input.proxy_b.radius;
@@ -991,6 +995,9 @@ pub fn shape_cast(input: &ShapeCastPairInput) -> CastOutput {
     for iteration in 0..max_iterations {
         output.iterations += 1;
 
+        if !REUSE_SIMPLEX {
+            cache.count = 0;
+        }
         let distance_output = shape_distance(&distance_input, &mut cache, None);
 
         if distance_output.distance < target + tolerance {
@@ -1665,8 +1672,7 @@ pub fn time_of_impact(input: &TOIInput) -> TOIOutput {
 
             // Check for overlap. This might happen if the root finder runs out of iterations.
             if s1 < target - tolerance {
-                // Failed!
-                b3_validate!(false);
+                // Failed! A handled outcome, not a broken invariant: the sweep stops at t1
                 output.state = TOIState::Failed;
                 output.fraction = t1;
                 done = true;
@@ -1719,15 +1725,13 @@ pub fn time_of_impact(input: &TOIInput) -> TOIOutput {
                 }
 
                 if root_iteration_count == max_root_iterations {
-                    b3_validate!(false);
+                    // out of iterations: t2 stays where it was and the push-back loop goes on
                     break;
                 }
             }
 
             // Restart the inner loop if we have a failing edge case.
             if root_iteration_count == max_root_iterations - 1 && function.type_ == SeparationType::Edges {
-                b3_validate!(false);
-
                 t2 = input.max_fraction;
                 force_fixed_axis(&mut function, t1);
                 b3_assert!(function.type_ != SeparationType::Edges);

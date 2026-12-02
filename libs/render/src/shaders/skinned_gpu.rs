@@ -25,9 +25,10 @@ script_mod! {
     // below).
     mod.draw.DrawSceneSkinnedGpu = mod.std.set_type_default() do #(DrawSceneSkinnedGpu::script_shader(vm)){
         ..mod.draw.SceneFurSurface,
+        ..mod.draw.SceneMsdfText,
         ..mod.draw.SceneColorAdjust,
         alpha_blend: false
-        backface_culling: true
+        cull_mode: @Back
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
         draw_call: uniform_buffer(draw.DrawCallUniforms)
@@ -139,6 +140,7 @@ script_mod! {
         // straight down), empty slots rejected on radius.
         ..mod.draw.ClusteredLighting,
         ..mod.draw.FastGiSampling,
+        ..mod.draw.SceneOutputDither,
 
         dl_term: fn(wp: vec3, n: vec3, lp: vec4, lc: vec4) -> vec3 {
             if lp.w <= 0.0 {
@@ -336,8 +338,8 @@ script_mod! {
         // lane's scale on the map (1 under HDR output, the map's exposure
         // in the legacy lane, so the lookups carry the exposure the rig's
         // fill carries), and the fill from the map only while ibl_ctl.z is
-        // set (cleared, the fill stays what it was: an authored ambient,
-        // the gathered GI; renderer/stock_ibl.rs `ibl_lane_ctl`). Declared
+        // set (cleared, the fill stays what it was: an authored ambient;
+        // renderer/stock_ibl.rs `ibl_lane_ctl`). Declared
         // after the surface maps so every numbered slot keeps its number;
         // morph_map stays the last texture.
         detail_map: texture_2d(float)
@@ -345,16 +347,17 @@ script_mod! {
         mat_ibl_meta: mod.draw.mat_ibl_meta
         mat_ibl_dir: mod.draw.mat_ibl_dir
         mat_ibl_level: mod.draw.mat_ibl_level
+        mat_ibl_lookup: mod.draw.mat_ibl_lookup
         mat_ibl_sky_env: mod.draw.mat_ibl_sky_env
         mat_ibl_ambient: mod.draw.mat_ibl_ambient
-        mat_ibl_lane_sky_env: mod.draw.mat_ibl_lane_sky_env
+        mat_ibl_lane_sky_env_lit: mod.draw.mat_ibl_lane_sky_env_lit
         mat_ibl_lane_ambient: mod.draw.mat_ibl_lane_ambient
 
         // Toy gloss on a character (fur_layer.y packs rim * 255 * 65536 +
         // clearcoat * 255 * 256 + flake * 255, the PBR lane's layout): a
         // clear lacquer that reflects the sky gradient with a tight sun
         // glint, and the soft studio rim that separates a silhouette.
-        toy_coat: fn(base: vec3, n: vec3, v: vec3, l: vec3, sun: vec3, amb_occ: float) -> vec3 {
+        toy_coat: fn(base: vec3, n: vec3, v: vec3, l: vec3, sun: vec3, amb_occ: float, spec_occ: float, sun_vis: float) -> vec3 {
             let packed = floor(self.fur_layer.y + 0.5)
             let rim = floor(packed / 65536.0)
             let coat = floor((packed - rim * 65536.0) / 256.0) / 255.0
@@ -363,7 +366,7 @@ script_mod! {
             let fc = (0.04 + 0.96 * pow(1.0 - ndv, 5.0)) * coat
             var env = mix(self.sun_ground, self.sun_sky * 1.6, smoothstep(-0.2, 0.4, r.y))
             // Under an environment the lacquer reflects it, as the PBR lane's coat does through sky_env.
-            if self.ibl_ctl.x > 0.5 { env = self.mat_ibl_lane_sky_env(normalize(r), 0.03) }
+            if self.ibl_ctl.x > 0.5 { env = self.mat_ibl_lane_sky_env_lit(normalize(r), 0.03, sun_vis) }
             let h = normalize(l + v)
             let ndh = max(dot(n, h), 0.0)
             let den = ndh * ndh * (0.0016 - 1.0) + 1.0
@@ -371,7 +374,7 @@ script_mod! {
             let e = 1.0 - ndv
             let back = 0.35 + 0.65 * max(0.0 - dot(l, v), 0.0)
             let edge = (self.sun_color * (back * mix(1.0, 3.14159265, self.lin_ctl.x) * 0.45) + self.sun_sky * 0.8) * (e * e * e * amb_occ * rim / 255.0)
-            return base * (1.0 - fc) + env * (fc * amb_occ) + sun * (glint * fc) + edge
+            return base * (1.0 - fc) + env * (fc * amb_occ * spec_occ) + sun * (glint * fc) * self.key_lobe_gain(0.03) + edge
         }
         // Every discard of this shader goes through here, as in
         // DrawSceneSkinned: a pipeline that can discard costs a tile GPU its
@@ -381,10 +384,21 @@ script_mod! {
         clip: fn() { discard() }
         pixel: fn() {
             if self.fur_mask() < 0.5 { self.clip() }
-            let tex = self.tex.sample_repeat(self.v_uv)
+            var tex = vec4(1.0, 1.0, 1.0, 1.0)
+            var tint_color = self.v_color.xyz
+            if self.msdf_ctl.y > 0.0 {
+                tex = self.msdf_texel(self.v_uv, self.v_color.xyz, self.color_adjust_ctl.w, step(0.000001, self.msdf_plate_cells.y))
+                tint_color = vec3(1.0, 1.0, 1.0)
+            } else { tex = self.tex.sample_repeat(self.v_uv) }
             let alpha=tex.w*self.v_color.w*self.material_alpha
-            if self.surface_on>0.5 && self.alpha_mode>0.5 && self.alpha_mode<1.5 && alpha<self.alpha_cutoff{self.clip()}
-            let albedo = self.color_adjust(self.to_lin(tex.xyz)*self.to_lin(self.v_color.xyz), self.tint, self.color_adjust_ctl)
+            var text_coverage = 1.0
+            if self.msdf_ctl.y > 0.0 && self.alpha_mode>0.5 && self.alpha_mode<1.5 && self.draw_pass.msaa_samples > 1.5 {
+                text_coverage = clamp((alpha - self.alpha_cutoff) / max(abs(dFdx(alpha)) + abs(dFdy(alpha)), 0.0001) + 0.5, 0.0, 1.0)
+                if text_coverage <= 0.0 { self.clip() }
+            } else {
+                if self.surface_on>0.5 && self.alpha_mode>0.5 && self.alpha_mode<1.5 && alpha<self.alpha_cutoff{self.clip()}
+            }
+            let albedo = self.color_adjust(self.to_lin(tex.xyz)*self.to_lin(tint_color), self.tint, self.color_adjust_ctl)
             // Same occlusion idiom as DrawSceneSkinned: per-fragment atlas
             // sample, world-anchored hash dither against 8-bit banding,
             // ambient scaled fully and direct partially — a crease should
@@ -409,27 +423,10 @@ script_mod! {
             let top_g = self.lm_top_decode.x
                 + self.top_map.sample(self.v_lmg.xy).x * self.lm_top_decode.y
             let occ_g = 1.0 - smoothstep(top_g - 0.15, top_g + 0.15, self.v_lmg.w)
-            // Realtime: the per-frame cascades replace the ground path
-            // entirely — characters receive (and cast) through the same
-            // maps as every other surface.
-            let sun_vis = mix(
-                mix(1.0, smoothstep(0.2, 0.8, lmg.w), self.v_lmg.z * occ_g),
-                self.csm_vis(self.v_csm.xyz, self.v_csm_n, self.v_csm.w),
-                self.csm_p.x
-            )
-            // A character standing in a lamp pool inside a building's shadow
-            // gets the same fill the ground under its feet does, or it would
-            // read as the one thing in the pool the lamp failed to light —
-            // lightmap::lamp_shadow_fill.
-            var local = self.v_dl
-            if self.cluster_on > 0.5 { local = self.cluster_sum(self.v_csm.xyz, self.v_csm_n) }
-            let lit = albedo * (
-                self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient) * ao
-                    + (self.v_direct * self.sun_filled(sun_vis, local) + local)
-                        * ao_direct
-            )
+            let field = mix(1.0, smoothstep(0.2, 0.8, lmg.w), self.v_lmg.z * occ_g)
+            let sun_vis = self.csm_ground_vis(field, self.csm_vis(self.v_csm.xyz, self.v_csm_n, self.v_csm.w))
             if self.surface_on>0.5 {
-                let base=self.color_adjust(srgb_to_linear(tex.xyz)*self.v_color.xyz,self.tint,self.color_adjust_ctl)
+                let base=self.color_adjust(srgb_to_linear(tex.xyz)*tint_color,self.tint,self.color_adjust_ctl)
                 var n=normalize(self.v_csm_n)
                 let view=normalize(self.eye-self.v_csm.xyz)
                 if self.double_sided>0.5 && dot(n,view)<0.0{n=n*(-1.0)}
@@ -463,7 +460,7 @@ script_mod! {
                 let distribution=a2/max(3.14159265*denominator*denominator,0.000001)
                 let k=(rough+1.0)*(rough+1.0)*0.125
                 let geometry=(ndv/max(ndv*(1.0-k)+k,0.0001))*(ndl/max(ndl*(1.0-k)+k,0.0001))
-                let spec=f*(distribution*geometry/max(4.0*ndv*ndl,0.0001))
+                let spec=f*(distribution*geometry/max(4.0*ndv*ndl,0.0001))*self.key_lobe_gain(rough)
                 let diffuse=(vec3(1.0,1.0,1.0)-f)*base*((1.0-metal)/3.14159265)
                 // Sun and fill arrive as irradiance/pi units: the HDR lane
                 // restores the pi the 1/pi BRDF divides out.
@@ -471,29 +468,49 @@ script_mod! {
                 let reflection=n*(2.0*ndv)-view
                 let hemi_n=mix(self.sun_ground,self.sun_sky,clamp(n.y*0.5+0.5,0.0,1.0))
                 var environment=mix(self.sun_ground,self.sun_sky,clamp(reflection.y*0.5+0.5,0.0,1.0))
-                var fill=self.gi_ambient(self.v_csm.xyz,n,hemi_n)
+                var fill=hemi_n
                 // An environment (ibl_ctl.x, bound by the renderer) replaces the
                 // hemisphere reflection and the ambient fill with the lookups the
                 // PBR lane takes through Builtin::Ibl: prefiltered radiance along
                 // the reflection at this roughness, SH9 irradiance over pi along
                 // the normal (the lane's fill units), both at the lane's scale
-                // (ibl_ctl.y); the fill stays the one above while the world
-                // authors it or GI gathers it (ibl_ctl.z 0). Off, the two values
-                // above are the lane's old expressions, unchanged.
+                // (ibl_ctl.y); the fill stays the hemisphere while the world
+                // authors it (ibl_ctl.z 0). Off, the two values above are the
+                // lane's old expressions, unchanged.
                 if self.ibl_ctl.x>0.5 {
-                    environment=self.mat_ibl_lane_sky_env(normalize(reflection),rough)
+                    environment=self.mat_ibl_lane_sky_env_lit(normalize(reflection),rough,sun_vis)
                     fill=self.mat_ibl_lane_ambient(n,fill)
                 }
+                // GI occludes that fill and adds its bounce.
+                let gi_fill=self.gi_ambient(self.v_csm.xyz,n,fill)
+                let spec_occ=self.gi_specular_occlusion(gi_fill,fill)
                 let fresnel=f0+(max(vec3(1.0-rough,1.0-rough,1.0-rough),f0)-f0)*pow(1.0-ndv,5.0)
-                let ambient=(base*(1.0-metal)*fill+environment*fresnel)*ao
+                let ambient=(base*(1.0-metal)*gi_fill+environment*fresnel*spec_occ)*ao
                 let occlusion=mix(1.0,self.occlusion_map.sample_repeat(self.v_uv).x,self.occlusion_strength)
                 let emission=srgb_to_linear(self.emissive_map.sample_repeat(self.v_uv).xyz)*self.emissive
                 let punctual=self.cluster_pbr(self.v_csm.xyz,n,self.eye,base,rough,metal)
                 var result=self.fur_shade(direct+ambient*occlusion+punctual*ao_direct,n,self.eye-self.v_csm.xyz)+emission
-                if self.fur_layer.y>0.5{result=self.toy_coat(result,n,view,light,self.sun_color*(ndl*sun_vis*ao_direct*mix(1.0,3.14159265,self.lin_ctl.x)),ao)}
-                let coverage=mix(1.0,alpha,step(1.5,self.alpha_mode))
-                return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(mix(linear_to_srgb(result),result,self.lin_ctl.x),self.v_fog,self.v_csm.xyz,self.fog_density)*coverage,coverage),self.v_csm.xyz,n),self.v_csm.xyz,n)
+                if self.fur_layer.y>0.5{result=self.toy_coat(result,n,view,light,self.sun_color*(ndl*sun_vis*ao_direct*mix(1.0,3.14159265,self.lin_ctl.x)),ao,spec_occ,sun_vis)}
+                let coverage=mix(1.0,alpha,step(1.5,self.alpha_mode)) * text_coverage
+                var colour_coverage = coverage
+                if self.msdf_ctl.y > 0.0 && self.alpha_mode < 1.5 { colour_coverage = 1.0 }
+                return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(mix(linear_to_srgb(result),result,self.lin_ctl.x),self.v_fog,self.v_csm.xyz,self.fog_density)*colour_coverage,coverage),self.v_csm.xyz,n),self.v_csm.xyz,n)
             }
+            // The rest is the path for a rig with no materials. Its GI gather
+            // and lamp walk stay below the surface branch: computed above it,
+            // every material pixel paid for a second gather and walk it never
+            // used.
+            // A character standing in a lamp pool inside a building's shadow
+            // gets the same fill the ground under its feet does, or it would
+            // read as the one thing in the pool the lamp failed to light —
+            // lightmap::lamp_shadow_fill.
+            var local = self.v_dl
+            if self.cluster_on > 0.5 { local = self.cluster_sum(self.v_csm.xyz, self.v_csm_n) }
+            let lit = albedo * (
+                self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient) * ao
+                    + (self.v_direct * self.sun_filled(sun_vis, local) + local)
+                        * ao_direct
+            )
             return self.csm_debug_view(self.gi_display(vec4(self.scene_fogged(lit, self.v_fog, self.v_csm.xyz, self.fog_density), 1.0),self.v_csm.xyz,self.v_csm_n),self.v_csm.xyz,self.v_csm_n)
         }
 

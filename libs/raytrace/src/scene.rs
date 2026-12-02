@@ -11,25 +11,47 @@
 
 use makepad_draw::*;
 
-/// One physically based material. Roughness/metal follow glTF; `transmission`
-/// turns the surface into THIN glass (a window pane: Fresnel reflection off
-/// the front, the rest passes straight through tinted by `albedo`) — the
-/// right model for a building's glazing, which is never a closed solid.
+/// Thin sheets are fully hazy at this perceptual roughness.
+pub const THIN_GLASS_FULL_HAZE_ROUGHNESS: f32 = 0.5;
+
+/// Smooth window-to-rough-sheet mixture weight; zero roughness is an exact window.
+pub fn thin_glass_haze(roughness: f32) -> f32 {
+    let s = (roughness / THIN_GLASS_FULL_HAZE_ROUGHNESS).clamp(0.0, 1.0);
+    s * s * (3.0 - 2.0 * s)
+}
+
+/// One physically based material. Roughness/metal follow glTF. With
+/// `transmission > 0`, the default is thin glass: roughness mixes a Fresnel
+/// window with a rough sheet; `albedo` tints transmission and diffuse scattering.
+/// `solid` describes a closed, outward-wound dielectric boundary, with air
+/// outside and this material inside. Solids must not overlap. Solid interfaces are smooth: roughness,
+/// metal and the albedo/texture tint are ignored for their transport.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
-    /// Linear-space base colour (the tint for glass).
+    /// Linear-space base colour (the tint for thin glass).
     pub albedo: [f32; 3],
-    /// Perceptual roughness 0..1 (GGX alpha = r*r).
+    /// Perceptual roughness 0..1 (GGX alpha = r*r); also drives thin-sheet haze.
     pub roughness: f32,
     /// 0 dielectric, 1 metal.
     pub metal: f32,
     /// Emitted radiance (linear RGB). Non-zero makes every triangle of the
     /// material a light the integrator samples explicitly.
     pub emission: [f32; 3],
-    /// Index of refraction for the Fresnel term (1.5 = glass).
+    /// One run-time level shared by all materials in the group; 0 means none.
+    /// `emission` is the reference emission at gain 1 and is never rewritten.
+    /// Grouped materials reserve light records even while dark.
+    pub light_group: u32,
+    /// Index of refraction for the Fresnel term (1.5 = glass); an opaque dielectric's
+    /// reflectance at normal incidence is ((ior - 1) / (ior + 1))^2 (0.04 at 1.5).
     pub ior: f32,
-    /// 0 opaque .. 1 thin glass.
+    /// 0 opaque .. 1 dielectric; scales each transmitted interface's weight.
     pub transmission: f32,
+    /// Closed solid dielectric when transmitting; false preserves thin sheets.
+    pub solid: bool,
+    /// Linear RGB fraction retained after ONE scene unit inside a solid.
+    /// Clamped to 0..1; Beer-Lambert transmittance is `absorption^distance`.
+    /// `[1.0; 3]` is clear. Thin sheets ignore this field.
+    pub absorption: [f32; 3],
     /// Base-colour image (index into `SceneInput::images`), multiplied with `albedo`.
     pub texture: Option<usize>,
     /// Explicit sidedness. Opaque architectural faces are front-facing;
@@ -44,8 +66,11 @@ impl Default for Material {
             roughness: 0.6,
             metal: 0.0,
             emission: [0.0; 3],
+            light_group: 0,
             ior: 1.5,
             transmission: 0.0,
+            solid: false,
+            absorption: [1.0; 3],
             texture: None,
             two_sided: false,
         }

@@ -12,7 +12,14 @@ impl Renderer {
             .and_then(|t| t.floor_under(e.pos, e.half));
         let feet = e.pos.y - e.half.y;
         for s in world.entities.iter() {
-            if s.alpha_primitive || s.hidden || !matches!(s.kind, BodyKind::Static | BodyKind::Kinematic) {
+            // The same tops that receive (`refresh_shadow_receivers`): a
+            // hidden solid whose faces are drawn is ground at any thickness,
+            // so a caster on a merged brush platform still casts; any other
+            // hidden collider's top may be an invisible lid and is not.
+            if s.alpha_primitive
+                || !Self::top_is_drawn(s)
+                || !matches!(s.kind, BodyKind::Static | BodyKind::Kinematic)
+            {
                 continue;
             }
             let top = s.pos.y + s.half.y;
@@ -24,6 +31,15 @@ impl Renderer {
             }
         }
         ground
+    }
+
+    /// Whether an entity's top is a drawn surface: it is visible, or it is a
+    /// hidden solid its creator declared drawn by another mesh
+    /// ([`Entity::faces_drawn`]: a level brush, a merged floor). The one rule
+    /// for both a caster's ground and the receivers, so a draped shadow never
+    /// lies on a top that a body's own shadow cannot reach, or the reverse.
+    pub(super) fn top_is_drawn(e: &Entity) -> bool {
+        !e.hidden || e.faces_drawn
     }
 
     /// Casters for this frame, tagged with which shadow tier they get.
@@ -311,26 +327,29 @@ impl Renderer {
             chunk.max.y.max(center.y + r),
             chunk.max.z.max(center.z + r),
         );
+        // (the caller rebuilds slabs only for a host with both draws)
         if bucket == PrimitiveBucket::Alpha {
-            draws.alpha.cube.cube.transform = transform;
-            draws.alpha.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-            draws.alpha.cube.cube.cube_size = size;
-            draws.alpha.cube.cube.color = color;
-            draws.alpha.cube.cube.depth_clip = 1.0;
-            draws.alpha.cube.glow = glow;
-            draws.alpha.cube.color_adjust_ctl = color_adjust;
-            let slice = draws.alpha.cube.cube.draw_vars.as_slice();
+            let Some(draw) = draws.alpha.as_deref_mut() else { return };
+            draw.cube.cube.transform = transform;
+            draw.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+            draw.cube.cube.cube_size = size;
+            draw.cube.cube.color = color;
+            draw.cube.cube.depth_clip = 1.0;
+            draw.cube.glow = glow;
+            draw.cube.color_adjust_ctl = color_adjust;
+            let slice = draw.cube.cube.draw_vars.as_slice();
             chunk.slab_alpha[out_index].extend_from_slice(slice);
             self.slab_instance_count += 1;
         } else {
-            draws.cube.cube.transform = transform;
-            draws.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-            draws.cube.cube.cube_size = size;
-            draws.cube.cube.color = color;
-            draws.cube.cube.depth_clip = 1.0;
-            draws.cube.glow = glow;
-            draws.cube.color_adjust_ctl = color_adjust;
-            let slice = draws.cube.cube.draw_vars.as_slice();
+            let Some(draw) = draws.cube.as_deref_mut() else { return };
+            draw.cube.transform = transform;
+            draw.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+            draw.cube.cube_size = size;
+            draw.cube.color = color;
+            draw.cube.depth_clip = 1.0;
+            draw.glow = glow;
+            draw.color_adjust_ctl = color_adjust;
+            let slice = draw.cube.draw_vars.as_slice();
             match bucket {
                 PrimitiveBucket::Opaque => chunk.slab[out_index].extend_from_slice(slice),
                 PrimitiveBucket::Alpha => unreachable!(),
@@ -429,13 +448,13 @@ impl Renderer {
     /// of them and was deleted.
     pub(super) fn refresh_shadow_receivers(&mut self, world: &World) {
         // Tops that can catch a draped shadow: visible, solid static boxes —
-        // road slabs, platforms, crate lids. TALL hidden colliders stay
-        // excluded (their tops are the invisible lids the roof surfaces
-        // replaced; draping onto those floats shadows mid-air), but THIN
-        // hidden slabs are floor stand-ins for visible model floors — a
-        // generated dungeon's tiles. Without them shadows draped onto the
-        // terrain UNDER the floors and surfaced coplanar with the visible
-        // ground: the arena's floor-wide z-fighting sheets.
+        // road slabs, platforms, crate lids — and hidden solids whose faces
+        // are drawn by another mesh (`top_is_drawn`). Other hidden colliders
+        // stay excluded: their tops may be the invisible lids the roof
+        // surfaces replaced, and draping onto those floats shadows mid-air.
+        // Without the drawn floors, shadows draped onto the terrain UNDER
+        // them and surfaced coplanar with the visible ground: the arena's
+        // floor-wide z-fighting sheets.
         self.occluder_boxes = world
             .entities
             .iter()
@@ -463,22 +482,16 @@ impl Renderer {
             .iter()
             .filter(|e| {
                 // Receivers: what a draped shadow may land on. Visible solid
-                // statics, PLUS the mesh voxel boxes that are genuinely
-                // FLOORS — wide flat slabs (a generated dungeon's walkable
-                // surface lives in the mesh at its true height; the old
-                // mask stand-ins sat 10cm below the drawn floor and every
-                // draped shadow was buried under it). Curbs, decks and
-                // braces stay excluded: wide+flat only.
-                let h = (
-                    e.half.x * e.scale.x,
-                    e.half.y * e.scale.y,
-                    e.half.z * e.scale.z,
-                );
-                let flat_slab = h.1 <= 0.25 && h.0 >= 0.8 && h.2 >= 0.8;
+                // statics, PLUS hidden solids whose faces are drawn (a level
+                // brush, a merged mesh's floor slab: the walkable surface
+                // lives in the mesh at the collider's height). Other hidden
+                // colliders stay out: their tops may be invisible lids, and a
+                // shadow on one floats. Roofs stay out by
+                // `RECEIVER_TOP_MAX` (shadow_mesh.rs).
                 e.kind == BodyKind::Static
                     && !e.alpha_primitive
                     && e.shape == Shape::Box
-                    && (!e.hidden || flat_slab)
+                    && Self::top_is_drawn(e)
             })
             .map(|e| {
                 let h = vec3f(

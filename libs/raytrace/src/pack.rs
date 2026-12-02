@@ -8,29 +8,35 @@
 //!
 //! ```text
 //! tri   (3/tri):  (v0.xyz, material) (v1.xyz, original id)
-//!                 (v2.xyz, emissive-selection pdf)
+//!                 (v2.xyz, light group; 0 = none)
 //! attr  (4/tri):  (n0.xyz, u0) (n1.xyz, v0) (n2.xyz, u1)
 //!                 (v1, u2, v2, coplanar-group/priority code)
 //! bvh   (2/node): see bvh.rs (threaded skip-link layout)
-//! mat   (4/mat):  (albedo.rgb, roughness) (emission.rgb, metal)
-//!                 (ior, transmission, texture, 0) (atlas rect x, y, w, h)
-//! light (1/emissive tri, then 6 normal-conditioned sky CDFs/cell):
+//! mat   (5/mat):  (albedo.rgb, roughness) (emission.rgb, metal)
+//!                 (ior, transmission, texture, two_sided)
+//!                 (atlas rect x, y, w, h) (absorption.rgb, solid)
+//!                 Booleans are 0/1; absorption is clamped to [0,1].
+//! light (1/emissive or grouped tri): (triangle, area, selection pdf, cdf)
+//!       (then 6 normal-conditioned sky CDFs/cell):
 //!                 (direction bin, solid angle, selection pdf, cdf)
 //! ```
 //!
 //! Triangles are in BVH order; `tri_material`/attributes follow.
 
 use crate::bvh::{Bvh, Tri};
-use crate::scene::{Image, SceneInput};
+use crate::scene::{thin_glass_haze, Image, SceneInput};
 use makepad_draw::*;
 
 pub const DATA_W: usize = 2048;
 pub const DATA_SHIFT: u32 = 11;
+pub(crate) const MATERIAL_ROWS: usize = 5;
 pub const ATLAS_MAX: usize = 4096;
 const ATLAS_GUTTER: usize = 1;
 pub const ENV_THETA_BINS: usize = 8;
 pub const ENV_PHI_BINS: usize = 16;
 pub const ENV_DIR_BINS: usize = ENV_THETA_BINS * ENV_PHI_BINS;
+/// Eight interfaces allow four solid walls (two interfaces each). The ninth
+/// trace may only prove escape; a ninth boundary is conservatively occluded.
 pub(crate) const MAX_SHADOW_GLASS_HITS: usize = 8;
 
 #[derive(Clone, Debug, Default)]
@@ -41,7 +47,7 @@ pub struct DataTex {
 }
 
 impl DataTex {
-    fn from_texels(mut data: Vec<f32>) -> Self {
+    pub(crate) fn from_texels(mut data: Vec<f32>) -> Self {
         let texels = (data.len() + 3) / 4;
         let height = ((texels + DATA_W - 1) / DATA_W).max(1);
         data.resize(height * DATA_W * 4, 0.0);
@@ -59,7 +65,12 @@ pub struct PackedScene {
     pub bvh: DataTex,
     pub mat: DataTex,
     pub light: DataTex,
+    /// Emissive and reserved grouped triangles, including dark ones.
     pub n_lights: usize,
+    /// Scene ids in material-table order. Triangle group k names entry k - 1.
+    pub light_groups: Vec<u32>,
+    /// At least one thin-glass material has a rough-sheet lobe.
+    pub rough_thin_glass: bool,
     /// Number of decoded transmissive triangles (environment-guide evidence,
     /// not a light-record count).
     pub n_portals: usize,
@@ -76,35 +87,50 @@ pub struct PackedScene {
     pub tri_material: Vec<u32>,
     pub tri_priority: Vec<u16>,
     pub tri_coplanar_group: Vec<u32>,
+    /// BVH order: an opaque triangle in no coplanar group, or in one whose members are all
+    /// opaque. A shadow ray may end at the first one it meets (`Bvh::trace_shadow`); the ray
+    /// shader reads the same bit as the sign of the attribute's coplanar code.
+    pub tri_certain_blocker: Vec<bool>,
     pub tri_count: usize,
     pub bounds: (Vec3f, Vec3f),
+    /// Bounds diagonal in scene units, computed once before rebasing.
+    pub scene_scale: f32,
+    /// Cached square of `scene_scale` for area-valued numerical guards.
+    pub scene_area: f32,
     /// World-space origin subtracted from all ray-traced geometry. Keeping
     /// traversal near zero preserves f32 precision in georeferenced models.
     pub origin: Vec3f,
     pub light_power: f32,
+    /// Zero when every light is dark; shared by light selection and hit MIS.
+    pub inv_light_power: f32,
 }
 
 impl PackedScene {
     /// Shadow-ray self-occlusion skin, scaled to the scene: a next-event
     /// (shadow) ray ignores blockers closer than this to the surface it
-    /// leaves. Building models stack coincident construction layers a few
-    /// millimetres apart; those layers black out each other's sun/sky rays
+    /// leaves. Building models stack nearly coincident construction layers;
+    /// those layers black out each other's sun/sky rays
     /// (measured on the woodside roof: 99% of all sun blockers on roof
     /// pixels sat within 5 cm of the surface) which converges to a dirty,
     /// half-shadowed surface where a rasterizer shows a clean one. A real
-    /// shadow caster (dormer, eave, furniture) is centimetres-to-metres
-    /// away and is unaffected. Deliberate, documented bias; the CPU twin
+    /// shadow caster (dormer, eave, furniture) lies beyond that band
+    /// and is unaffected. Deliberate, documented bias; the CPU twin
     /// applies the identical value.
     pub fn auto_shadow_skin(&self) -> f32 {
-        let d = self.bounds.1 - self.bounds.0;
-        let diag = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
-        (diag * 3.0e-4).clamp(0.002, 0.08)
+        self.scene_scale * 3.0e-4
+    }
+
+    /// Finite sky/continuation ray sentinel, matching PtTrace's far limit.
+    pub fn ray_tmax(&self) -> f32 {
+        self.scene_scale * 5.0e6
     }
 
     pub fn pack(scene: &SceneInput) -> PackedScene {
         let tri_count = scene.tri_count();
         assert!(tri_count < (1 << 24), "path tracer supports fewer than 2^24 triangles (f32 exact-index limit)");
         let bounds = scene.bounds();
+        let scene_scale = (bounds.1 - bounds.0).length();
+        let scene_area = scene_scale * scene_scale;
         let origin = bounds.0 + (bounds.1 - bounds.0) * 0.5;
         let p = |i: u32| {
             let v = scene.positions[i as usize];
@@ -115,14 +141,26 @@ impl PackedScene {
             .chunks_exact(3)
             .map(|t| Tri { v0: p(t[0]), v1: p(t[1]), v2: p(t[2]) })
             .collect();
-        let accel = Bvh::build_with_coplanar(
+        let accel = Bvh::build_with_scene_scale(
             &tris,
             &scene.tri_priority,
             &scene.tri_coplanar_group,
+            Some(scene_scale),
         );
         let has_n = scene.normals.len() == scene.positions.len();
         let has_uv = scene.uvs.len() == scene.positions.len();
 
+        // First occurrence determines the dense id, independent of BVH reordering.
+        let mut light_groups = Vec::new();
+        let mut dense_ids = std::collections::HashMap::new();
+        let material_groups: Vec<u32> = scene.materials.iter().map(|material| {
+            let id = material.light_group;
+            if id == 0 { return 0; }
+            *dense_ids.entry(id).or_insert_with(|| {
+                light_groups.push(id);
+                light_groups.len() as u32
+            })
+        }).collect();
         let light_weights: Vec<f32> = accel
             .tri_order
             .iter()
@@ -130,13 +168,13 @@ impl PackedScene {
             .map(|(new_i, &old_i)| {
                 let mat_id = scene.tri_material.get(old_i as usize).copied().unwrap_or(0) as usize;
                 let e = scene.materials.get(mat_id).map(|m| m.emission).unwrap_or([0.0; 3]);
-                let lum = 0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2];
                 let t = &accel.tris[new_i];
                 let area = Vec3f::cross(t.v1 - t.v0, t.v2 - t.v0).length() * 0.5;
-                (lum * area).max(0.0)
+                emission_pdf(e, area, 1.0)
             })
             .collect();
         let light_power: f32 = light_weights.iter().sum();
+        let inv_light_power = if light_power > 0.0 { light_power.recip() } else { 0.0 };
         let portal_weights: Vec<f32> = accel
             .tri_order
             .iter()
@@ -151,6 +189,28 @@ impl PackedScene {
                 Vec3f::cross(t.v1 - t.v0, t.v2 - t.v0).length() * 0.5
             })
             .collect();
+        // Certain blockers: opaque in every member of their coplanar group, whether the group is
+        // keyed as the CPU walk keys it or clamped as the ray shader's code holds it.
+        let opaque = |m: u32| scene.materials.get(m as usize).is_some_and(|mm| !(mm.transmission.clamp(0.0, 1.0) > 0.0));
+        let mut mixed_groups = std::collections::HashSet::new();
+        for (old_i, &group) in scene.tri_coplanar_group.iter().enumerate() {
+            if group != 0 && !opaque(scene.tri_material.get(old_i).copied().unwrap_or(0)) {
+                mixed_groups.insert((false, group));
+                mixed_groups.insert((true, group.min(4095)));
+            }
+        }
+        // ...and no glass within 32 ray errors (by bounding boxes): a walk's hop off glass starts
+        // a ray error or two past it, so it never meets a face that close behind the glass.
+        let glass = |k: usize| !opaque(scene.tri_material.get(accel.tri_order[k] as usize).copied().unwrap_or(0));
+        let near_glass = |k: usize| {
+            let t = &accel.tris[k];
+            let lo = vec3f(t.v0.x.min(t.v1.x).min(t.v2.x), t.v0.y.min(t.v1.y).min(t.v2.y), t.v0.z.min(t.v1.z).min(t.v2.z));
+            let hi = vec3f(t.v0.x.max(t.v1.x).max(t.v2.x), t.v0.y.max(t.v1.y).max(t.v2.y), t.v0.z.max(t.v1.z).max(t.v2.z));
+            let far = vec3f(lo.x.abs().max(hi.x.abs()), lo.y.abs().max(hi.y.abs()), lo.z.abs().max(hi.z.abs()));
+            let pad = 32.0 * crate::bvh::ray_error(far, scene_scale);
+            accel.any_tri_in_box(lo - vec3f(pad, pad, pad), hi + vec3f(pad, pad, pad), glass)
+        };
+        let mut tri_certain_blocker = Vec::with_capacity(tri_count);
         let mut light_cdf = 0.0f32;
         let mut tri = Vec::with_capacity(tri_count * 12);
         let mut attr = Vec::with_capacity(tri_count * 16);
@@ -173,10 +233,11 @@ impl PackedScene {
             tri_priority.push(priority);
             tri_coplanar_group.push(coplanar_group);
             let t = &accel.tris[new_i];
-            let select_pdf = if light_power > 0.0 { light_weights[new_i] / light_power } else { 0.0 };
+            let select_pdf = light_weights[new_i] * inv_light_power;
             tri.extend([t.v0.x, t.v0.y, t.v0.z, m as f32]);
             tri.extend([t.v1.x, t.v1.y, t.v1.z, old_i as f32]);
-            tri.extend([t.v2.x, t.v2.y, t.v2.z, select_pdf]);
+            let light_group = material_groups.get(m as usize).copied().unwrap_or(0);
+            tri.extend([t.v2.x, t.v2.y, t.v2.z, light_group as f32]);
             let ng = Vec3f::cross(t.v1 - t.v0, t.v2 - t.v0);
             let ngl = ng.length();
             let ng = if ngl > 0.0 { ng / ngl } else { vec3f(0.0, 1.0, 0.0) };
@@ -200,8 +261,14 @@ impl PackedScene {
             // unrelated nearby geometry remains ordinary nearest-hit.
             let coplanar_code = ((coplanar_group.min(4095) << 12)
                 | u32::from(priority.min(4095))) as f32;
-            attr.extend([u1[1], u2[0], u2[1], coplanar_code]);
-            if select_pdf > 0.0 && scene.materials.get(m as usize).map_or(false, |mm| mm.is_emissive()) {
+            let certain = opaque(m)
+                && (coplanar_group == 0
+                    || !(mixed_groups.contains(&(false, coplanar_group)) || mixed_groups.contains(&(true, coplanar_group.min(4095)))))
+                && !near_glass(new_i);
+            tri_certain_blocker.push(certain);
+            // A certain blocker stores -(code + 1): still exact, the sign is the bit.
+            attr.extend([u1[1], u2[0], u2[1], if certain { -1.0 - coplanar_code } else { coplanar_code }]);
+            if scene.materials.get(m as usize).is_some_and(|mm| light_group != 0 || (select_pdf > 0.0 && mm.is_emissive())) {
                 light_cdf += select_pdf;
                 light.extend([new_i as f32, ngl * 0.5, select_pdf, light_cdf]);
             }
@@ -233,7 +300,7 @@ impl PackedScene {
         // ray or bounce to a rendered path.
         let env_grid_dim = if tri_count > 0 { 6 } else { 0 };
         // Grid the occupied glazing bounds, not the full model bounds. Site
-        // meshes often extend tens of metres below the building and would put
+        // meshes often extend far below the building and would put
         // every inhabited point in one high, poorly represented cell.
         let (env_min, env_max) = if n_portals > 0 {
             let mut lo = vec3f(f32::INFINITY, f32::INFINITY, f32::INFINITY);
@@ -254,11 +321,10 @@ impl PackedScene {
             (bounds.0 - origin, bounds.1 - origin)
         };
         let env_extent = env_max - env_min;
-        let env_inv_extent = vec3f(
-            1.0 / env_extent.x.max(1.0e-6),
-            1.0 / env_extent.y.max(1.0e-6),
-            1.0 / env_extent.z.max(1.0e-6),
-        );
+        let inv_extent = |extent: f32| {
+            if scene_scale > 0.0 { 1.0 / extent.max(scene_scale * 5.0e-9) } else { 0.0 }
+        };
+        let env_inv_extent = vec3f(inv_extent(env_extent.x), inv_extent(env_extent.y), inv_extent(env_extent.z));
         if env_grid_dim > 0 {
             let d = env_grid_dim as usize;
             let solid_angle = std::f32::consts::TAU / ENV_DIR_BINS as f32;
@@ -336,19 +402,37 @@ impl PackedScene {
 
         // Atlas + materials.
         let (atlas, rects) = build_atlas(&scene.images);
-        let mut mat = Vec::with_capacity(scene.materials.len() * 16);
+        let mut mat = Vec::with_capacity(scene.materials.len() * MATERIAL_ROWS * 4);
+        let mut rough_thin_glass = false;
         for m in &scene.materials {
-            mat.extend([m.albedo[0], m.albedo[1], m.albedo[2], m.roughness.clamp(0.0, 1.0)]);
-            mat.extend([m.emission[0], m.emission[1], m.emission[2], m.metal.clamp(0.0, 1.0)]);
+            rough_thin_glass |= m.transmission > 0.0 && !m.solid && thin_glass_haze(m.roughness) > 0.0;
             let (tex, rect) = match m.texture.and_then(|t| rects.get(t).copied().flatten()) {
                 Some(r) => (1.0, r),
                 None => (-1.0, [0.0; 4]),
             };
-            mat.extend([m.ior.max(1.0), m.transmission.clamp(0.0, 1.0), tex, if m.two_sided { 1.0 } else { 0.0 }]);
-            mat.extend(rect);
+            let rows: [[f32; 4]; MATERIAL_ROWS] = [
+                [m.albedo[0], m.albedo[1], m.albedo[2], m.roughness.clamp(0.0, 1.0)],
+                [m.emission[0], m.emission[1], m.emission[2], m.metal.clamp(0.0, 1.0)],
+                [m.ior.max(1.0), m.transmission.clamp(0.0, 1.0), tex, if m.two_sided { 1.0 } else { 0.0 }],
+                rect,
+                [
+                    m.absorption[0].clamp(0.0, 1.0),
+                    m.absorption[1].clamp(0.0, 1.0),
+                    m.absorption[2].clamp(0.0, 1.0),
+                    if m.solid { 1.0 } else { 0.0 },
+                ],
+            ];
+            mat.extend(rows.into_iter().flatten());
         }
         if mat.is_empty() {
-            mat.extend([0.8, 0.8, 0.8, 1.0, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            let rows: [[f32; 4]; MATERIAL_ROWS] = [
+                [0.8, 0.8, 0.8, 1.0],
+                [0.0; 4],
+                [1.5, 0.0, -1.0, 0.0],
+                [0.0; 4],
+                [1.0, 1.0, 1.0, 0.0],
+            ];
+            mat.extend(rows.into_iter().flatten());
         }
 
         PackedScene {
@@ -358,6 +442,8 @@ impl PackedScene {
             mat: DataTex::from_texels(mat),
             light: DataTex::from_texels(if light.is_empty() { vec![0.0; 4] } else { light }),
             n_lights,
+            light_groups,
+            rough_thin_glass,
             n_portals,
             env_grid_dim,
             env_min,
@@ -369,12 +455,23 @@ impl PackedScene {
             tri_material,
             tri_priority,
             tri_coplanar_group,
+            tri_certain_blocker,
             tri_count,
             bounds,
+            scene_scale,
+            scene_area,
             origin,
             light_power,
+            inv_light_power,
         }
     }
+}
+
+/// Hit-time selection density, mirrored literally in the GPU shader. A
+/// reciprocal multiply can differ by one rounding from the former division.
+pub(crate) fn emission_pdf(emission: [f32; 3], area: f32, inv_light_power: f32) -> f32 {
+    let lum = 0.2126 * emission[0] + 0.7152 * emission[1] + 0.0722 * emission[2];
+    (lum * area).max(0.0) * inv_light_power
 }
 
 fn environment_bin_direction(up: Vec3f, bin: usize, theta_u: f32, phi_u: f32) -> Vec3f {
@@ -402,7 +499,7 @@ fn ray_reaches_environment(
 ) -> bool {
     // The extra trace proves that the ray escaped after the last allowed hit.
     for _ in 0..=MAX_SHADOW_GLASS_HITS {
-        let hit = accel.trace_skip(origin, direction, 0.0, 1.0e9, false, skip);
+        let hit = accel.trace_skip(origin, direction, 0.0, accel.scene_scale * 5.0e6, false, skip);
         if hit.truncated {
             return false;
         }
@@ -415,7 +512,7 @@ fn ray_reaches_environment(
         if scene.materials.get(material).map_or(0.0, |m| m.transmission) <= 0.0 {
             return false;
         }
-        origin = origin + direction * (hit.t + 1.0e-4);
+        origin = origin + direction * (hit.t + accel.scene_scale * 5.0e-7);
         skip = hit.tri;
     }
     false
@@ -555,6 +652,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hit_pdf_matches_the_former_triangle_lane() {
+        use crate::scene::Material;
+        let mut scene = SceneInput::default();
+        scene.materials = vec![Material::emissive([1.0; 3], 1.0), Material::emissive([0.2, 0.7, 0.4], 3.0)];
+        scene.push_quad([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], 0);
+        scene.push_quad([[0.0, 0.0, 1.0], [2.0, 0.0, 1.0], [2.0, 1.0, 1.0], [0.0, 1.0, 1.0]], 1);
+        for mixed in [false, true] {
+            scene.materials[1].emission = if mixed { [0.6, 2.1, 1.2] } else { [0.5; 3] };
+            let packed = PackedScene::pack(&scene);
+            for row in packed.light.data[..packed.n_lights * 4].chunks_exact(4) {
+                let ti = row[0] as usize;
+                let tri = &packed.accel.tris[ti];
+                let area = Vec3f::cross(tri.v1 - tri.v0, tri.v2 - tri.v0).length() * 0.5;
+                let e = scene.materials[packed.tri_material[ti] as usize].emission;
+                let weight = ((0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]) * area).max(0.0);
+                let old_lane = weight / packed.light_power;
+                let hit_pdf = emission_pdf(e, area, packed.inv_light_power);
+                assert_eq!(hit_pdf, row[2], "triangle {ti}: hit MIS agrees with light selection");
+                assert!(hit_pdf.to_bits().abs_diff(old_lane.to_bits()) <= 1,
+                    "triangle {ti}: reciprocal multiplication is within one rounding of old t2.w");
+                if !mixed {
+                    assert_eq!(hit_pdf.to_bits(), old_lane.to_bits(),
+                        "triangle {ti}: exact reciprocal preserves old t2.w bit for bit");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cornell_packs_with_one_light_and_contiguous_leaves() {
         let s = SceneInput::cornell_box(false);
         let p = PackedScene::pack(&s);
@@ -652,7 +778,8 @@ mod tests {
         assert_eq!(p.tri_coplanar_group, vec![23]);
         assert_eq!(p.accel.priorities, vec![37]);
         assert_eq!(p.accel.coplanar_groups, vec![23]);
-        assert_eq!(p.attr.data[15], (23 * 4096 + 37) as f32, "ray shader group/priority lane");
+        assert_eq!(p.tri_certain_blocker, vec![true], "an opaque triangle in an all-opaque group");
+        assert_eq!(p.attr.data[15], -1.0 - (23 * 4096 + 37) as f32, "ray shader group/priority lane, its sign the blocker bit");
         assert_eq!(p.raster_verts[3], 37.0, "hybrid primary priority lane");
     }
 

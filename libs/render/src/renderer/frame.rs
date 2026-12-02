@@ -3,6 +3,7 @@
 
 use super::ibl::EnvScope;
 use super::*;
+use super::draw_models::LayerPhase;
 
 /// HDR lane: the analytic dome's radiance relative to the lit world. The
 /// Preetham luminance at the legacy 0.1 exposure sits near a sunlit white
@@ -25,7 +26,29 @@ const HDR_FOG_SCALE_HEIGHT: f32 = 40.0;
 const AERIAL_FORWARD: f32 = 0.12;
 const AERIAL_SPREAD: f32 = 1.0;
 
+pub(super) enum DomeDraw<'a> {
+    Gradient(&'a mut DrawSceneSky),
+    Analytic(&'a mut DrawSceneSkyAnalytic, &'a crate::sky::SkyFrame, f32),
+}
+
 impl Renderer {
+    /// Bounds for the contact blob and the optional baked silhouette.
+    /// A whole-model silhouette contains every layer, so it is usable
+    /// only for a model whose entire geometry participates.
+    pub(super) fn dynamic_contact_shadow_input(
+        &mut self, cx: &mut Cx, inst: &ModelInstance, sun: &SunLight,
+    ) -> Option<((Vec3f, Vec3f), Option<SdfMeta>)> {
+        if !inst.dynamic { return None; }
+        let (_, model) = self.static_models.iter().find(|(id, _)| *id == inst.model)?;
+        if let Some(ordinary) = &model.ordinary_shadow_bounds {
+            return ordinary.contact.map(|bounds| (bounds, None));
+        }
+        let bounds = (model.min, model.max);
+        self.seed_model_sdf(cx, &inst.model, sun);
+        let sdf = self.model_sdf_tex.get(&inst.model).and_then(Option::as_ref).map(|(_, meta)| *meta);
+        Some((bounds, sdf))
+    }
+
     /// HDR lane: the fill comes from the sky that is actually drawn. Under
     /// the analytic dome (and no authored `ambient`) the up-hemisphere fill
     /// is the dome's own cosine-weighted radiance — blue at noon, amber at
@@ -62,8 +85,7 @@ impl Renderer {
     ///   environment's light folded in (`env_lamp_rig`), which in the legacy
     ///   lane is the rig the bake snapshots.
     pub(super) fn frame_lamps(&mut self, world: &World, camera_pos: Vec3f) -> (SunLight, Vec3f) {
-        let sun = self.frame_start_sun(world);
-        let daylight = self.daylight_dir(world);
+        let (sun, daylight) = self.frame_sun_and_daylight(world);
         self.light_eye = camera_pos;
         self.light_daylight = daylight;
         self.stream_lights(camera_pos, daylight.y);
@@ -77,13 +99,33 @@ impl Renderer {
         (sun, daylight)
     }
 
+    fn frame_sun_and_daylight(&self, world: &World) -> (SunLight, Vec3f) {
+        (self.frame_start_sun(world), self.daylight_dir(world))
+    }
+
     /// The sun the frame's rig starts from: `resolve_sun`, aimed by a
     /// world's own Sun, which steers every sun-driven system, else by the
     /// environment's key (renderer/env_sun.rs), else the rig's own.
-    fn frame_start_sun(&self, world: &World) -> SunLight {
+    pub(super) fn frame_start_sun(&self, world: &World) -> SunLight {
         let mut sun = crate::sun::resolve_sun(&world.sun);
-        if let Some(dir) = crate::world_lights::world_sun_dir(world).or_else(|| self.env_sun_dir(world)) { sun.dir = dir; }
+        sun.dir = self.sun_disc_centre(world, sun.dir).0;
         sun
+    }
+
+    /// The direction toward the key light's centre that the cascades and
+    /// the bake take, and the cosine of the key's angular radius: a world's
+    /// own Sun, else the environment's key (its radius is that bound key's,
+    /// the one `env_sun_dir` turned), else `analytic_dir`, the caller's
+    /// `resolve_sun` direction. A Sun and `resolve_sun` carry no radius of
+    /// their own: they get the real sun's.
+    pub(super) fn sun_disc_centre(&self, world: &World, analytic_dir: Vec3f) -> (Vec3f, f32) {
+        if let Some(dir) = crate::world_lights::world_sun_dir(world) {
+            (dir, crate::sun::SUN_COS_RADIUS)
+        } else if let Some(dir) = self.env_sun_dir(world) {
+            (dir, self.ibl_sun().map_or(crate::sun::SUN_COS_RADIUS, |key| key.cos_radius))
+        } else {
+            (analytic_dir, crate::sun::SUN_COS_RADIUS)
+        }
     }
 
     /// The direction toward the light the frame draws `world` with (M7):
@@ -98,6 +140,24 @@ impl Renderer {
     /// `resolve_sun`'s, aimed by a world's own Sun.
     pub fn frame_sun_dir(&self, world: &World) -> Vec3f {
         self.frame_sun(world).dir
+    }
+
+    /// The direction the next recording's shadow cascades are drawn
+    /// toward. With a disc sample ([`Self::set_sun_disc_sample`]) it is the
+    /// one they are fitted toward, that point of the key's disc around their
+    /// snapped centre ([`crate::shadow_csm::cascade_light_dir`]); with none
+    /// it is the key's centre itself, bit for bit, which the cascades snap
+    /// to their 0.1 degree grid as they always have. Every other use of the
+    /// sun keeps the centre. A host pass that tests its own receivers or
+    /// casters against the cascades' light (a traced field's shadow, a
+    /// receiver's slope bias) takes this one; one that shades takes
+    /// [`Self::frame_sun_dir`].
+    pub fn frame_shadow_dir(&self, world: &World) -> Vec3f {
+        let (centre, cos_radius) = self.sun_disc_centre(world, crate::sun::resolve_sun(&world.sun).dir);
+        match self.sun_disc_sample {
+            Some(point) => crate::shadow_csm::cascade_light_dir(centre, Some((point, cos_radius))),
+            None => centre,
+        }
     }
 
     /// The whole final rig of [`Self::frame_sun_dir`] (direction, colour,
@@ -123,8 +183,8 @@ impl Renderer {
         self.env_sun_rig(world, sun)
     }
 
-    /// The analytic sky the frame draws and fogs with (`None` where the
-    /// world keeps its painted gradient), given the frame's final rig `sun`
+    /// The sun direction for all backgrounds and the analytic sky the frame
+    /// draws and fogs with (`None` for a gradient), given the frame's final rig `sun`
     /// (the world's own Sun and Sky applied) and its daylight direction.
     /// - When the light is the sun (a world's own Sun, or an environment
     ///   whose key is its own sun: `env_key_is_its_sun`), the sky's sun is
@@ -136,10 +196,25 @@ impl Renderer {
     ///   moonlit map, or between the sun's fade and the moon's rise, the sky
     ///   follows the map's own sun while the moon (or nothing) lights.
     /// Without an environment both are the rig's direction, as before.
-    pub(super) fn frame_sky(&self, world: &World, sun: &SunLight, daylight: Vec3f, shows_environment: bool) -> Option<crate::sky::SkyFrame> {
+    pub(super) fn frame_sky(&self, world: &World, sun: &SunLight, daylight: Vec3f, shows_environment: bool) -> (Vec3f, Option<crate::sky::SkyFrame>) {
         let light_is_the_sun = crate::world_lights::world_sun_dir(world).is_some() || self.env_key_is_its_sun(world);
-        let sky_dir = if light_is_the_sun { sun.dir } else { daylight };
-        analytic_sky_frame(world, sky_dir, shows_environment, self.hdr_output, self.sky_clock)
+        let dir = if light_is_the_sun { sun.dir } else { daylight };
+        (dir, analytic_sky_frame(world, dir, shows_environment, self.hdr_output, self.sky_clock))
+    }
+
+    pub(super) fn dome_draw<'a>(
+        &'a mut self, cx: &mut Cx, frame: Option<&'a crate::sky::SkyFrame>, control: Vec4f,
+        gradient: &'a mut DrawSceneSky, analytic: Option<&'a mut DrawSceneSkyAnalytic>,
+    ) -> DomeDraw<'a> {
+        if let (Some(frame), Some(stock)) = (frame, analytic) {
+            let (stars, gain) = self.star_binding(cx);
+            let draw = self.sky_hook.as_mut().and_then(|h| h.analytic(cx, control)).unwrap_or(stock);
+            draw.cube.draw_vars.set_texture(0, &stars);
+            DomeDraw::Analytic(draw, frame, gain)
+        } else {
+            let draw = self.sky_hook.as_mut().and_then(|h| h.gradient(cx, control)).unwrap_or(gradient);
+            DomeDraw::Gradient(draw)
+        }
     }
 
     /// Encode the whole 3D scene for one view. `draw_list` is the host's
@@ -182,10 +257,10 @@ impl Renderer {
     /// is (a world with the default environment resolved here would drop the
     /// scene's textures and cancel its preparation on every recording, and a
     /// host that waits for `environment_pending` would never see it land),
-    /// and the draw shows whatever the scene's last draw bound. A world that
-    /// is the scene's own with some items taken out (a mirror, the frame
-    /// behind glass) names the scene's environment and goes through
-    /// [`Self::draw_scene_full`], so it sees what the scene sees.
+    /// and the draw shows whatever the scene's last draw bound. It fits and
+    /// binds no sun cascades and takes the last scene's local lights. A
+    /// world that is the scene's own with some items taken out (a mirror,
+    /// the frame behind glass) goes through [`Self::draw_scene_view`].
     pub fn draw_scene_aux(
         &mut self,
         cx: &mut Cx3d,
@@ -196,6 +271,54 @@ impl Renderer {
         models_draw: Option<&mut DrawSceneSkinned>,
     ) -> RenderStats {
         self.draw_scene_scoped(cx, draw_list, draws, world, scene_state, None, models_draw, EnvScope::Aux)
+    }
+
+    /// The frame's scene seen again: a mirror's view, or the frame behind
+    /// glass, from a world that is the scene's with some items taken out.
+    /// Record it after the scene's own draw ([`Self::draw_scene_full`]) in
+    /// the same drawing: it resolves no environment and fits no sun
+    /// cascades, it binds the ones that draw fitted (one sun, one set of
+    /// shadows per frame) and declares that its pass reads their pass, so
+    /// they paint before it whatever the passes' order. It shares the scene's
+    /// local lights and shadow atlas, assigning the lights to its own camera's
+    /// grid. A view recorded before its scene draw keeps the last scene's grid,
+    /// binds no sun cascades and says so once. A renderer's first draw builds
+    /// its initial local light set. Like an aux draw, a view takes no screen
+    /// AO and keeps the GI fill for the scene's next draw.
+    pub fn draw_scene_view(
+        &mut self,
+        cx: &mut Cx3d,
+        draw_list: &mut DrawList,
+        draws: &mut SceneDraws,
+        world: &World,
+        scene_state: SceneState3D,
+        models_draw: Option<&mut DrawSceneSkinned>,
+    ) -> RenderStats {
+        self.draw_scene_scoped(cx, draw_list, draws, world, scene_state, None, models_draw, EnvScope::View)
+    }
+
+    /// A view draw's sun cascades: the ones this drawing's scene draw fitted,
+    /// read from their pass, or none (and one log line per drawing) when no
+    /// scene draw ran before it in this drawing. True when it binds them.
+    pub(super) fn bind_view_cascades(&mut self, cx: &mut CxDraw) -> bool {
+        let drawing = cx.cx.drawing_id();
+        if self.gpu_baker.csm_fitted_in(drawing) {
+            self.gpu_baker.set_csm_unbound(false);
+            if let Some(pass) = self.gpu_baker.cascade_pass() {
+                cx.read_pass_id(pass);
+            }
+            return true;
+        }
+        self.gpu_baker.ensure_csm_fallback(cx.cx);
+        let stale = self.gpu_baker.csm_binding().is_some_and(|(frame, _, _)| frame.on);
+        self.gpu_baker.set_csm_unbound(true);
+        let previous_lights = self.clustered.active(self.clustered_enabled)
+            && self.clustered.drawing != Some(drawing);
+        if (stale || previous_lights) && self.view_unfitted_logged != Some(drawing) {
+            self.view_unfitted_logged = Some(drawing);
+            log!("render: a view drawn before its scene's draw (drawing {drawing}): using the last local light set with no sun cascades; record the scene's draw_scene_full first");
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -219,11 +342,62 @@ impl Renderer {
         // placed models for this frame. An aux draw resolves nothing and a
         // fork's draws resolve nothing (they draw the live renderer's,
         // mirrored); the stock decision then reads the texture that is
-        // bound, the scene's.
+        // bound, the scene's. First, after a live edit, what the renderer
+        // derived from the shaders' defaults is derived again (variants.rs).
+        self.follow_reload(cx.cx);
+        self.apply_pending_sampler_clamp(cx.cx);
+        self.restore_textures(cx.cx);
         self.resolve_ibl_for(cx.cx, &world.environment, scope);
-        self.prepare_stock_ibl(cx.cx);
-        self.push_item_instances(cx.cx, world);
-        let stats = self.draw_scene_inner(cx, draw_list, draws, world, scene_state, skinned, models_draw);
+        let pass_id = cx.current_pass_id();
+        self.prepare_stock_ibl(cx.cx, pass_id);
+        self.push_item_instances(cx.cx, world, pass_id);
+        // The trampled-grass field once per host update, for the scene's
+        // own draw (an aux draw's camera never moves it).
+        if matches!(scope, EnvScope::Scene) {
+            self.record_trample(cx);
+        }
+        // An aux draw (a contact or id map) takes no screen AO: the AO is made from the scene's
+        // depth after these maps draw, so a map that bound it would read a texture written after
+        // it, and be owed a paint in every repaint after a recording.
+        let ssao = if matches!(scope, EnvScope::Aux | EnvScope::View) { self.ssao.take() } else { None };
+        // An aux map reads no GI screen cache, and keeps the scene's fill and render origin for the
+        // scene's next draw.
+        let aux_view = if matches!(scope, EnvScope::Aux | EnvScope::View) {
+            Some((self.gi.last_scene_origin, self.gi.take_screen_view()))
+        } else { None };
+        // The sun cascades are the scene's, fitted once in its own draw. An aux
+        // map shades nothing with the sun: it runs none and binds none, so it
+        // can be recorded before or after the scene's draw. A view runs none
+        // and binds the scene's.
+        let viewed = match scope {
+            EnvScope::Scene => {
+                self.gpu_baker.set_csm_unbound(false);
+                false
+            }
+            EnvScope::Aux => {
+                self.gpu_baker.ensure_csm_fallback(cx.cx);
+                self.gpu_baker.set_csm_unbound(true);
+                false
+            }
+            EnvScope::View => self.bind_view_cascades(cx.cx),
+        };
+        let mut stats = self.draw_scene_inner(cx, draw_list, draws, world, scene_state, skinned, models_draw, scope);
+        self.gpu_baker.set_csm_unbound(false);
+        self.clustered.unbind();
+        if viewed {
+            // the frame's shadows, as its scene draw left them
+            stats.csm_whole = self.gpu_baker.csm_whole;
+        }
+        if let Some((scene_origin, view)) = aux_view {
+            self.gi.last_scene_origin = scene_origin;
+            self.gi.restore_screen_view(view);
+        } else {
+            // A fill answers just the next scene draw.
+            self.gi.restore_screen_view(None);
+        }
+        if let Some(ssao) = ssao {
+            self.ssao = Some(ssao);
+        }
         self.pop_item_instances();
         stats
     }
@@ -238,13 +412,35 @@ impl Renderer {
         scene_state: SceneState3D,
         skinned: Option<SkinnedBatch>,
         mut models_draw: Option<&mut DrawSceneSkinned>,
+        scope: EnvScope,
     ) -> RenderStats {
+        let cascades = matches!(scope, EnvScope::Scene);
+        // The first draw also establishes a light set for secondary draws that
+        // precede the scene.
+        let build_lights = cascades || self.clustered.drawing.is_none();
+        self.blended_models.clear();
         let mut stats = RenderStats::default();
         // The placed list's static blocks for this frame (draw_models.rs):
         // the cascades' mover collection and the model lanes' cull read them.
         self.apply_model_lod_chains();
         self.placed_blocks.refresh(&self.static_models, &self.placed_models, self.placed_scene_signature);
         let camera_pos = scene_state.camera_pos;
+        // Target pixels, including this pass's DPI or offscreen render scale.
+        // XR records one model list for both eyes; like eye_pos below, use
+        // the left eye, with the runtime's actual projection and target size.
+        let pass_id = cx.current_pass_id();
+        let lod_scale = if matches!(cx.passes[pass_id].parent, CxDrawPassParent::Xr) {
+            cx.cx.xr_pass_eyes().map_or(1.0, |([(_, projection), _], size)| {
+                crate::lod_view::lod_projection_scale(&projection, size.y as f32)
+            })
+        } else {
+            // The recording stack may carry display DPI; the pass's own DPI
+            // is the raster density (also handles hosts changing it after begin).
+            let view_height_px = cx.passes[pass_id].dpi_factor.and_then(|dpi| {
+                cx.cx.get_pass_rect(pass_id, dpi).map(|rect| Cx::pass_pixel_size(rect.size, dpi).1 as f32)
+            }).unwrap_or(0.0);
+            crate::lod_view::lod_projection_scale(&scene_state.projection, view_height_px)
+        } * self.lod_bias;
         // The stage the scene draw list carries (identity on an MR box stage, whose stage
         // rides in the XR eye views instead: shaders then see world coordinates).
         let stage_matrix = self.draw_stage_matrix();
@@ -280,8 +476,9 @@ impl Renderer {
         let frustum = frustum_val.as_ref();
         // Where the eye really is in the world: the game camera, except on an MR box stage,
         // whose eye is the headset's, through the stage (far off at a small scale). Levels of
-        // detail, impostors and grass are picked, and shading views from, there; shadows,
-        // lights and streaming stay centred on the game camera (the followed subject).
+        // detail, impostors and grass are picked, and shading views from, there; shadow
+        // scheduling, lights and streaming stay centred on the game camera (the followed
+        // subject), while caster LODs share the drawn models' eye and scale.
         // (The left eye's view of the world: its view in the room times the stage.)
         let eye_view = match (self.stage.mode, cx.cx.xr_eye_matrices()) {
             (StageMode::MrBox, Some([(view, _), _])) => Some(Mat4f::mul(&view, &self.stage.matrix())),
@@ -306,9 +503,15 @@ impl Renderer {
         self.sky_hour = hour;
         // The daylight switches and the lamps (N1, I1c), and the sun the
         // frame's rig starts from (frame_lamps also sets `lamp_level`).
-        let (sun, daylight) = self.frame_lamps(world, camera_pos);
-        stats.stream_lights = self.frame_stream_lights;
-        stats.vehicle_lamps = self.frame_vehicle_lamps;
+        let (sun, daylight) = if build_lights {
+            self.frame_lamps(world, camera_pos)
+        } else {
+            self.frame_sun_and_daylight(world)
+        };
+        if cascades {
+            stats.stream_lights = self.frame_stream_lights;
+            stats.vehicle_lamps = self.frame_vehicle_lamps;
+        }
         // HDR output: every light below (sun, fill, lamps, fog) switches to
         // linear scene-referred values here, once, so shaders, the cluster
         // list and the GI relight all see the same convention.
@@ -318,7 +521,7 @@ impl Renderer {
         // world authors (renderer/stock_ibl.rs).
         self.resolve_ibl_lane(world, env.as_ref());
         let sun = if self.hdr_output {
-            self.scale_frame_lights_hdr();
+            if build_lights { self.scale_frame_lights_hdr(); }
             // The environment's sun and fill (renderer/env_sun.rs; the lane
             // is HDR here, so nothing is exposed in the values).
             let hdr = self.lane_rig(world, sun);
@@ -362,8 +565,15 @@ impl Renderer {
         // in the lane's units already: they join after the rig's HDR gains,
         // and its Sun and Sky replace the rig's key and fill.
         let sun = crate::world_lights::apply_world_sun(world, sun);
-        crate::world_lights::append_world_lights(world, &mut self.frame_lights);
+        if build_lights {
+            crate::world_lights::append_world_lights(world, &mut self.frame_lights);
+            if let Some(lights) = &self.review_lights { self.frame_lights.clone_from(lights); }
+        }
+        self.prepare_volume_fog_lighting(cx.current_pass_id(), sun, camera_pos);
+        self.prepare_ssr_camera(cx.current_pass_id(), camera_pos);
         self.clustered.lin_ctl = self.lin_ctl();
+        self.clustered.key_spec = self.key_spec(world, sun.dir);
+        self.clustered.key_tint = self.ibl_key_tint();
         let local_shadows = self.clustered_enabled && self.frame_lights.iter().any(|l| l.shadows);
         // Character palettes pack BEFORE the cascades encode: the skinned
         // depth passes bind the same texture the visible draw does.
@@ -371,28 +581,33 @@ impl Renderer {
             Some(batch) => self.pack_skin_palettes(cx.cx, &batch.items, &mut stats),
             None => self.skin_joint_bases.clear(),
         }
-        let mut lm_movers = if tiers.csm || local_shadows {
+        // The frame's caster lists reuse the renderer's buffers (taken here, put back below).
+        let mut lm_movers = std::mem::take(&mut self.frame_movers);
+        lm_movers.clear();
+        // Only the scene's own draw fits the sun cascades (and collects their casters).
+        let sun_casters = tiers.csm && cascades;
+        if sun_casters || (local_shadows && build_lights) {
             self.ensure_entity_caster_geometries(cx.cx);
-            self.collect_lm_movers(world, camera_pos, skinned.as_ref().map(|b| b.items.as_slice()))
-        } else {
-            Vec::new()
-        };
-        if tiers.csm && !self.world_atlas_required() {
+            let mut static_movers = std::mem::take(&mut self.frame_static_movers);
+            self.collect_lm_movers(world, eye_pos, lod_scale, skinned.as_ref().map(|b| b.items.as_slice()), &mut static_movers, &mut lm_movers);
+            self.frame_static_movers = static_movers;
+        }
+        if sun_casters && !self.world_atlas_required() {
             self.append_unbaked_world_casters(cx.cx, world, &mut lm_movers);
         }
         // The camera slice the Realtime cascades fit to: the far-plane
-        // corners of THIS view, unprojected (far = clip z +w in every
-        // backend's convention). Flat stage only — in XR the runtime owns
+        // corners of the host's stable projection or this view, unprojected
+        // (far = clip z +w in every backend). Flat stage only — in XR the runtime owns
         // the eye matrices, and the baker falls back to eye-centered rings.
-        let csm_view = (self.stage.mode == StageMode::Flat)
+        let csm_view = (sun_casters && self.stage.mode == StageMode::Flat)
             .then(|| {
                 let clip = Mat4f::mul(
-                    &scene_state.projection,
+                    self.csm_fit_projection.as_ref().unwrap_or(&scene_state.projection),
                     &Mat4f::mul(&scene_state.view, &stage_matrix),
                 );
                 let inv = clip.invert();
-                let corner = |x: f32, y: f32| {
-                    let p = inv.transform_vec4(vec4(x, y, 1.0, 1.0));
+                let corner = |x: f32, y: f32, z: f32| {
+                    let p = inv.transform_vec4(vec4(x, y, z, 1.0));
                     if p.w.abs() < 1.0e-9 {
                         None
                     } else {
@@ -401,11 +616,17 @@ impl Renderer {
                 };
                 Some(crate::shadow_csm::CsmView {
                     cam: camera_pos,
+                    near_corners: [
+                        corner(-1.0, -1.0, 0.0)?,
+                        corner(1.0, -1.0, 0.0)?,
+                        corner(-1.0, 1.0, 0.0)?,
+                        corner(1.0, 1.0, 0.0)?,
+                    ],
                     far_corners: [
-                        corner(-1.0, -1.0)?,
-                        corner(1.0, -1.0)?,
-                        corner(-1.0, 1.0)?,
-                        corner(1.0, 1.0)?,
+                        corner(-1.0, -1.0, 1.0)?,
+                        corner(1.0, -1.0, 1.0)?,
+                        corner(-1.0, 1.0, 1.0)?,
+                        corner(1.0, 1.0, 1.0)?,
                     ],
                     focus_distance: self.csm_focus.unwrap_or(0.0),
                 })
@@ -423,25 +644,49 @@ impl Renderer {
             ));
             self.stream_prepare(cx.cx, camera_pos, clip.as_ref(), frustum);
         }
-        self.run_gpu_lightmap(cx.cx, world, &lm_movers, csm_view.as_ref(), camera_pos);
-        let (csm_statics, csm_movers, csm_us) = self.gpu_baker.csm_frame_stats();
-        stats.csm_static_casters = csm_statics as u64;
-        stats.csm_movers = csm_movers as u64;
-        stats.csm_encode_us = csm_us;
-        stats.csm_draws = self.gpu_baker.csm_draws() as u64;
-        stats.csm_gpu_ms = self.gpu_baker.csm_gpu_ms();
-        if self.clustered_enabled {
+        if cascades {
+            let sun_movers = if tiers.csm { lm_movers.as_slice() } else { &[] };
+            self.run_gpu_lightmap(cx.cx, world, sun_movers, csm_view.as_ref(), camera_pos);
+            let (csm_statics, csm_movers, csm_us) = self.gpu_baker.csm_frame_stats();
+            stats.csm_static_casters = csm_statics as u64;
+            stats.csm_movers = csm_movers as u64;
+            stats.csm_encode_us = csm_us;
+            stats.csm_draws = self.gpu_baker.csm_draws() as u64;
+            stats.csm_kept = self.gpu_baker.csm_kept;
+            stats.csm_whole = self.gpu_baker.csm_whole;
+            stats.csm_gpu_ms = self.gpu_baker.csm_gpu_ms();
+        }
+        if self.clustered_enabled && build_lights {
             self.clustered.update(cx.cx, &self.frame_lights, cluster_view);
-            let statics = if local_shadows {
-                if !(tiers.csm && !self.world_atlas_required()) {
+            let mut statics = std::mem::take(&mut self.frame_local_statics);
+            statics.clear();
+            if local_shadows {
+                if !(sun_casters && !self.world_atlas_required()) {
                     self.append_unbaked_world_casters(cx.cx, world, &mut lm_movers);
                 }
-                self.collect_local_static_casters(cx.cx, world)
-            } else { Vec::new() };
+                self.collect_local_static_casters(cx.cx, world, &mut statics);
+            }
             self.clustered.render_shadows(cx.cx, camera_pos, &statics, &lm_movers);
             stats.clustered = self.clustered.stats();
+            self.frame_local_statics = statics;
+        } else if self.clustered.active(self.clustered_enabled) {
+            if matches!(scope, EnvScope::View) && self.clustered.drawing == Some(cx.drawing_id()) {
+                stats.clustered = self.clustered.view(cx.cx, pass_id, cluster_view);
+                if self.clustered.shadows.has_faces() {
+                    if let Some(atlas) = self.clustered.shadows.pass_id() {
+                        cx.read_pass_id(atlas);
+                    }
+                }
+            } else {
+                stats.clustered = self.clustered.view_stats();
+            }
+        } else if build_lights {
+            // The legacy lane's list: the drawing's later draws take it.
+            self.clustered.drawing = Some(cx.drawing_id());
         }
-        if self.gi.mode()!=crate::GiMode::Off && self.clustered_enabled && cx.gpu_info().float_color_targets {
+        self.frame_movers = lm_movers;
+        if !self.review_gi { self.gi.flush_retired(cx.cx); }
+        if !self.review_gi && self.gi.mode()!=crate::GiMode::Off && self.clustered_enabled && cx.gpu_info().float_color_targets {
             self.run_fast_gi(cx, world, camera_pos, &scene_state, skinned.as_ref().map(|b| b.items.as_slice()), &sun, &mut stats);
         }
         draw_list.begin_always(cx);
@@ -450,14 +695,33 @@ impl Renderer {
         // replaces the dome below once its full-resolution map is up; the
         // legacy lane meters it with the sky's exposure compensation.
         let exposure_ev = world.sky.as_ref().map(|s| s.exposure_ev).filter(|ev| ev.is_finite()).unwrap_or(0.0);
+        // MR puts the game on your real floor: the room supplies the
+        // horizon, so the game's own environment would only paint over the
+        // passthrough feed.
+        let shows_environment = self.stage.shows_environment();
+        // The analytic (Preetham) sky replaces the hand-painted gradient
+        // wherever the script kept the DEFAULT dome colours — a script that
+        // authored its own top/ground colours keeps its gradient. The
+        // horizon colour stays customisable either way: it only ever tinted
+        // the FOG, and in analytic mode the fog instead comes from the
+        // model's own tone-mapped horizon so sky and haze agree.
+        // Its sun sits where the light is when the light is the sun, else
+        // where the daylight switches say (N1: `frame_sky`). A host's sky
+        // hook reads that same direction.
+        let (sky_sun, sky_frame) = self.frame_sky(world, &sun, daylight, shows_environment);
+        let sky_control = self.sky_hook.as_ref().map_or(Vec4f::default(), |_| {
+            let dir = sky_sun.normalize();
+            vec4(dir.x, dir.y, dir.z, if self.hdr_output { 1.0 } else { 0.0 })
+        });
         let owner = cx.enter_draw_name("sky");
-        let env_dome = self.draw_environment_background(cx, &world.environment, &scene_state.projection, exposure_ev);
+        let env_dome = self.draw_environment_background(cx, world, &scene_state.projection, exposure_ev, sky_control);
         cx.exit_draw_label(owner);
         // Camera-relative rendering: world geometry shifts by the render
         // origin on the GPU (the pass view was rebuilt around it by the
         // host's `Renderer::set_pass_camera`); CPU-side culling, cascades
         // and clusters above keep working in true world space.
         let origin = self.render_origin_for(camera_pos);
+        self.gi.last_scene_origin = origin;
         let scene_view_transform = if origin == Vec3f::default() { stage_matrix } else {
             let mut shift = Mat4f::identity();
             shift.v[12] = -origin.x;
@@ -488,11 +752,6 @@ impl Renderer {
                 None => uniforms.xr_clip_on = 0.0,
             }
         }
-        // MR puts the game on your real floor: the room supplies the
-        // horizon, so the game's own environment would only paint over the
-        // passthrough feed.
-        let shows_environment = self.stage.shows_environment();
-
         // One sun for every shader this frame (sun.rs): the frame's rig from
         // above (its lane, the environment's sun, fill and legacy exposure,
         // the world's own lights last), the one the lamps, the cascades and
@@ -517,16 +776,6 @@ impl Renderer {
                 self.model_sdf_tex.clear();
             }
         }
-
-        // The analytic (Preetham) sky replaces the hand-painted gradient
-        // wherever the script kept the DEFAULT dome colours — a script that
-        // authored its own top/ground colours keeps its gradient. The
-        // horizon colour stays customisable either way: it only ever tinted
-        // the FOG, and in analytic mode the fog instead comes from the
-        // model's own tone-mapped horizon so sky and haze agree.
-        // Its sun sits where the light is when the light is the sun, else
-        // where the daylight switches say (N1: `frame_sky`).
-        let sky_frame = self.frame_sky(world, &sun, daylight, shows_environment);
 
         // Fog only exists once the script asked for a sky.
         let (fog_color, fog_density) = match &world.sky {
@@ -560,6 +809,8 @@ impl Renderer {
         // HDR lane: per-pixel exponential height fog (clustered.rs
         // scene_fog) with the game's density at the base height.
         // A world's linear or exp2 fog is fogged with distance as it says.
+        let volume_fog_on = self.volume_fog_active_for(cx.current_pass_id());
+        let fog_density = if volume_fog_on { 0.0 } else { fog_density };
         let fog_on = self.hdr_output && fog_density > 0.0;
         self.clustered.fog_ctl = match (fog_on, &world.environment.fog) {
             (false, _) => [0.0; 4],
@@ -589,6 +840,10 @@ impl Renderer {
             }
             None => (fog_color, fog_density),
         };
+        // One fog model in this frame, including material families that
+        // otherwise pick the underwater analytic override above.
+        let fog_density = if volume_fog_on { 0.0 } else { fog_density };
+        if volume_fog_on { self.clustered.fog_ctl = [0.0; 4]; }
         self.clustered.uw = if shows_environment {
             super::water::water_column(world.water.as_deref(), camera_pos, world.water_time, &sun)
         } else {
@@ -623,9 +878,9 @@ impl Renderer {
                 csm.as_ref().map(|(_, t, _)| t.texture_id())
             );
             for dv in [
-                &mut draws.cube.cube.draw_vars,
-                &mut draws.alpha.cube.cube.draw_vars,
-            ] {
+                draws.cube.as_deref_mut().map(|d| &mut d.cube.draw_vars),
+                draws.alpha.as_deref_mut().map(|d| &mut d.cube.cube.draw_vars),
+            ].into_iter().flatten() {
                 dv.set_texture(0, &lm_tex);
                 dv.set_texture(1, &top_tex);
                 Self::write_csm_uniforms(cx.cx, dv, &csm, &lm_tex, 2, self.shadow_debug);
@@ -676,10 +931,10 @@ impl Renderer {
                 &mut self.light_sel,
             );
             for dv in [
-                &mut draws.cube.cube.draw_vars,
-                &mut draws.alpha.cube.cube.draw_vars,
-                &mut draws.terrain.draw_vars,
-            ] {
+                draws.cube.as_deref_mut().map(|d| &mut d.cube.draw_vars),
+                draws.alpha.as_deref_mut().map(|d| &mut d.cube.cube.draw_vars),
+                draws.terrain.as_deref_mut().map(|d| &mut d.draw_vars),
+            ].into_iter().flatten() {
                 write_light_uniforms(
                     cx.cx,
                     dv,
@@ -689,20 +944,51 @@ impl Renderer {
                 );
             }
         }
-        for dv in [&mut draws.cube.cube.draw_vars, &mut draws.alpha.cube.cube.draw_vars, &mut draws.terrain.draw_vars] {
+        for dv in [
+            draws.cube.as_deref_mut().map(|d| &mut d.cube.draw_vars),
+            draws.alpha.as_deref_mut().map(|d| &mut d.cube.cube.draw_vars),
+            draws.terrain.as_deref_mut().map(|d| &mut d.draw_vars),
+        ].into_iter().flatten() {
             self.clustered.bind(cx.cx, dv, self.clustered_enabled);
             self.gi.bind(cx.cx, dv);
+            self.bind_output_dither(cx.cx, dv);
         }
         // The level draws go through the shader variant for this frame's
         // features while the host keeps their stock programs (variants.rs).
         for (lane, dv) in [
-            (super::variants::ModelLane::Cube, &mut draws.cube.cube.draw_vars),
-            (super::variants::ModelLane::Alpha, &mut draws.alpha.cube.cube.draw_vars),
-            (super::variants::ModelLane::Terrain, &mut draws.terrain.draw_vars),
+            (super::variants::ModelLane::Cube, draws.cube.as_deref_mut().map(|d| &mut d.cube.draw_vars)),
+            (super::variants::ModelLane::Alpha, draws.alpha.as_deref_mut().map(|d| &mut d.cube.cube.draw_vars)),
+            (super::variants::ModelLane::Terrain, draws.terrain.as_deref_mut().map(|d| &mut d.draw_vars)),
         ] {
-            if let Some(id) = self.level_shader(cx.cx, lane, dv.draw_shader_id) {
-                dv.draw_shader_id = Some(id);
+            let Some(dv) = dv else { continue };
+            dv.refresh_after_reload(cx.cx);
+            let held = dv.draw_shader_id;
+            if let Some(full) = self.level_shader(cx.cx, lane, held) {
+                dv.draw_shader_id = self.select_lane_shader(cx.cx, lane, Some(full), held, |id| cx.draw_shader_ready_here(id));
             }
+        }
+        // The screen AO on the level's opaque boxes and its terrain, as on the model lanes
+        // (draw_models.rs), bound by name into the variant each lane draws with. The blended
+        // lane takes none: the AO saw only opaque depth.
+        for (dv, opaque) in [
+            (draws.cube.as_deref_mut().map(|d| &mut d.cube.draw_vars), true),
+            (draws.alpha.as_deref_mut().map(|d| &mut d.cube.cube.draw_vars), false),
+            (draws.terrain.as_deref_mut().map(|d| &mut d.draw_vars), true),
+        ] {
+            let Some(dv) = dv else { continue };
+            let strength = match (&self.ssao, opaque) {
+                (Some((tex, strength)), true) => {
+                    bind_texture_named(cx.cx, dv, live_id!(ssao_map), tex);
+                    *strength
+                }
+                // Not sampled at strength 0, and not bound either: a draw keeps no AO texture
+                // from an earlier frame (or the scene's draw, for an aux one) as an input.
+                _ => {
+                    unbind_texture_named(cx.cx, dv, live_id!(ssao_map));
+                    0.0
+                }
+            };
+            dv.set_uniform(cx.cx, live_id!(ssao_ctl), &[strength, 0.0, 0.0, 0.0]);
         }
 
         // 1. Sky dome around the camera (depth-tested at radius, drawn
@@ -716,8 +1002,10 @@ impl Renderer {
             transform.v[12] = camera_pos.x;
             transform.v[13] = camera_pos.y;
             transform.v[14] = camera_pos.z;
-            match (&sky_frame, &mut draws.sky_analytic) {
-                (Some(f), Some(sa)) => {
+            let hdr = self.hdr_output;
+            let exposure = self.hdr_exposure;
+            match self.dome_draw(cx.cx, sky_frame.as_ref(), sky_control, draws.sky, draws.sky_analytic.as_deref_mut()) {
+                DomeDraw::Analytic(sa, f, gain) => {
                     sa.cube.transform = transform;
                     sa.cube.cube_pos = vec3(0.0, 0.0, 0.0);
                     sa.cube.cube_size = vec3(800.0, 800.0, 800.0);
@@ -733,15 +1021,13 @@ impl Renderer {
                     sa.sun_e = f.sun;
                     sa.sun_true = f.sun_true;
                     // w > 0: the HDR lane's linear radiance dome at this gain.
-                    sa.sun_true.w = if self.hdr_output { HDR_SKY_GAIN } else { 0.0 };
+                    sa.sun_true.w = if hdr { HDR_SKY_GAIN } else { 0.0 };
                     // The star dome: panorama texture (or the 1x1 black
                     // stand-in) plus the celestial rotation, derived from
                     // the SAME hour that placed the sun — no host has to
                     // drive it, so every path that sets a time of day gets
                     // a sky that wheels correctly. A world with no hour
                     // (an authored sun direction) keeps a fixed dome.
-                    let (star_tex, gain) = self.star_binding(cx.cx);
-                    sa.cube.draw_vars.set_texture(0, &star_tex);
                     let rows = match world.sun.time_of_day {
                         Some(hours) => crate::sun::star_rows(hours, world.sun.latitude),
                         None => [
@@ -771,24 +1057,24 @@ impl Renderer {
                     sa.cube.draw_vars.set_uniform(cx.cx, live_id!(sky_fog_color), &[fog_color.x, fog_color.y, fog_color.z]);
                     sa.cube.draw(cx);
                 }
-                _ => {
-                    draws.sky.cube.transform = transform;
-                    draws.sky.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                    draws.sky.cube.cube_size = vec3(800.0, 800.0, 800.0);
-                    draws.sky.cube.color = vec4(1.0, 1.0, 1.0, 1.0);
-                    draws.sky.cube.depth_clip = 1.0;
+                DomeDraw::Gradient(draw) => {
+                    draw.cube.transform = transform;
+                    draw.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                    draw.cube.cube_size = vec3(800.0, 800.0, 800.0);
+                    draw.cube.color = vec4(1.0, 1.0, 1.0, 1.0);
+                    draw.cube.depth_clip = 1.0;
                     // An authored dome is art: the HDR lane shows it at its
                     // authored brightness (linear, pre-divided by exposure).
                     let dome = |c: Vec3f| {
-                        if self.hdr_output { srgb_to_linear(c) * (1.0 / self.hdr_exposure) } else { c }
+                        if hdr { srgb_to_linear(c) * (1.0 / exposure) } else { c }
                     };
-                    draws.sky.sky_top = dome(vec3(sky.top.x, sky.top.y, sky.top.z));
-                    draws.sky.sky_horizon =
+                    draw.sky_top = dome(vec3(sky.top.x, sky.top.y, sky.top.z));
+                    draw.sky_horizon =
                         dome(vec3(sky.horizon.x, sky.horizon.y, sky.horizon.z));
-                    draws.sky.sky_ground = dome(vec3(sky.ground.x, sky.ground.y, sky.ground.z));
-                    draws.sky.sky_bottom =
+                    draw.sky_ground = dome(vec3(sky.ground.x, sky.ground.y, sky.ground.z));
+                    draw.sky_bottom =
                         dome(vec3(sky.ground_bottom.x, sky.ground_bottom.y, sky.ground_bottom.z));
-                    draws.sky.cube.draw(cx);
+                    draw.cube.draw(cx);
                 }
             }
             stats.sky_drawn = true;
@@ -804,22 +1090,22 @@ impl Renderer {
         // Terrain can be megabytes at 257². It is immutable for the whole
         // draw, so borrow it from the world; cloning here turned a steady
         // landscape into frame-rate-scaled memory bandwidth.
-        if let Some(terrain) = world.terrain.as_deref().filter(|_| shows_environment) {
+        if let (Some(terrain), Some(draw_terrain)) = (world.terrain.as_deref().filter(|_| shows_environment), draws.terrain.as_deref_mut()) {
             self.ensure_terrain_tiles(cx.cx, terrain, world.terrain_materials.as_deref());
-            draws.terrain.transform = Mat4f::identity();
-            draws.terrain.depth_clip = 1.0;
-            draws.terrain.fog_color = fog_color;
-            draws.terrain.fog_density = fog_density;
-            draws.terrain.lm_debug = self.lm_debug;
+            draw_terrain.transform = Mat4f::identity();
+            draw_terrain.depth_clip = 1.0;
+            draw_terrain.fog_color = fog_color;
+            draw_terrain.fog_density = fog_density;
+            draw_terrain.lm_debug = self.lm_debug;
             // One planar lightmap region serves every tile: tile uvs derive
             // from world xz, so all tiles share one rect pair.
             let (lm_rect, lm_world) = self.lm_ground.unwrap_or_default();
-            draws.terrain.lm_rect = lm_rect;
-            draws.terrain.lm_world = lm_world;
+            draw_terrain.lm_rect = lm_rect;
+            draw_terrain.lm_world = lm_world;
             let lm_tex = self.lightmap_texture(cx.cx);
-            draws.terrain.draw_vars.set_texture(0, &lm_tex);
+            draw_terrain.draw_vars.set_texture(0, &lm_tex);
             let csm = self.gpu_baker.csm_binding();
-            Self::write_csm_uniforms(cx.cx, &mut draws.terrain.draw_vars, &csm, &lm_tex, 1, self.shadow_debug);
+            Self::write_csm_uniforms(cx.cx, &mut draw_terrain.draw_vars, &csm, &lm_tex, 1, self.shadow_debug);
             for tile in &self.terrain_tiles {
                 if let Some(frustum) = frustum {
                     if !frustum.intersects_aabb(tile.min, tile.max) {
@@ -827,11 +1113,11 @@ impl Renderer {
                         continue;
                     }
                 }
-                draws.terrain.draw_vars.geometry_id = Some(tile.geometry.geometry_id());
-                if draws.terrain.draw_vars.can_instance() {
-                    let new_area = cx.add_instance(&draws.terrain.draw_vars);
-                    draws.terrain.draw_vars.area =
-                        cx.update_area_refs(draws.terrain.draw_vars.area, new_area);
+                draw_terrain.draw_vars.geometry_id = Some(tile.geometry.geometry_id());
+                if draw_terrain.draw_vars.can_instance() {
+                    let new_area = cx.add_instance(&mut draw_terrain.draw_vars);
+                    draw_terrain.draw_vars.area =
+                        cx.update_area_refs(draw_terrain.draw_vars.area, new_area);
                 }
                 stats.terrain_tiles_drawn += 1;
                 stats.terrain_drawn = true;
@@ -843,19 +1129,19 @@ impl Renderer {
         // region as the tiles — the render path the heightfield already
         // earned, reused rather than reinvented. One item per visible chunk.
         self.ensure_voxel_tiles(cx.cx, world.voxel.as_deref());
-        if !self.voxel_tiles.is_empty() && shows_environment {
-            draws.terrain.transform = Mat4f::identity();
-            draws.terrain.depth_clip = 1.0;
-            draws.terrain.fog_color = fog_color;
-            draws.terrain.fog_density = fog_density;
-            draws.terrain.lm_debug = self.lm_debug;
+        if let Some(draw_terrain) = draws.terrain.as_deref_mut().filter(|_| !self.voxel_tiles.is_empty() && shows_environment) {
+            draw_terrain.transform = Mat4f::identity();
+            draw_terrain.depth_clip = 1.0;
+            draw_terrain.fog_color = fog_color;
+            draw_terrain.fog_density = fog_density;
+            draw_terrain.lm_debug = self.lm_debug;
             let (lm_rect, lm_world) = self.lm_ground.unwrap_or_default();
-            draws.terrain.lm_rect = lm_rect;
-            draws.terrain.lm_world = lm_world;
+            draw_terrain.lm_rect = lm_rect;
+            draw_terrain.lm_world = lm_world;
             let lm_tex = self.lightmap_texture(cx.cx);
-            draws.terrain.draw_vars.set_texture(0, &lm_tex);
+            draw_terrain.draw_vars.set_texture(0, &lm_tex);
             let csm = self.gpu_baker.csm_binding();
-            Self::write_csm_uniforms(cx.cx, &mut draws.terrain.draw_vars, &csm, &lm_tex, 1, self.shadow_debug);
+            Self::write_csm_uniforms(cx.cx, &mut draw_terrain.draw_vars, &csm, &lm_tex, 1, self.shadow_debug);
             for tile in &self.voxel_tiles {
                 if let Some(frustum) = frustum {
                     if !frustum.intersects_aabb(tile.min, tile.max) {
@@ -863,11 +1149,11 @@ impl Renderer {
                         continue;
                     }
                 }
-                draws.terrain.draw_vars.geometry_id = Some(tile.geometry.geometry_id());
-                if draws.terrain.draw_vars.can_instance() {
-                    let new_area = cx.add_instance(&draws.terrain.draw_vars);
-                    draws.terrain.draw_vars.area =
-                        cx.update_area_refs(draws.terrain.draw_vars.area, new_area);
+                draw_terrain.draw_vars.geometry_id = Some(tile.geometry.geometry_id());
+                if draw_terrain.draw_vars.can_instance() {
+                    let new_area = cx.add_instance(&mut draw_terrain.draw_vars);
+                    draw_terrain.draw_vars.area =
+                        cx.update_area_refs(draw_terrain.draw_vars.area, new_area);
                 }
                 stats.terrain_tiles_drawn += 1;
                 stats.terrain_drawn = true;
@@ -881,21 +1167,25 @@ impl Renderer {
         // frame. One draw call per shape per pass; empty batches are skipped.
         // fog_color is a uniform now (set in apply_sun); only the density
         // stays per-instance, because shadows switch it off individually.
-        draws.cube.fog_density = fog_density;
-        draws.alpha.cube.fog_density = fog_density;
+        if let Some(draw) = draws.cube.as_deref_mut() {
+            draw.fog_density = fog_density;
+        }
+        if let Some(draw) = draws.alpha.as_deref_mut() {
+            draw.cube.fog_density = fog_density;
+        }
 
         // CPU light bake (bake.rs). Geometry-dependent occlusion is baked
         // once per world edit; the sun term is one ray per target and
         // refreshes whenever the sun swings, so a day cycle moves the baked
         // shadows instead of freezing them at dawn. Both land in the colours
         // packed below — the GPU never learns this happened.
-        if self.world_atlas_required() {
+        if !self.atlas_borrowed && self.world_atlas_required() {
             self.bake.update(world, &sun);
         }
         stats.bake = self.bake.stats();
 
-        let vars_ready = draws.cube.cube.draw_vars.can_instance()
-            && draws.alpha.cube.cube.draw_vars.can_instance();
+        let vars_ready = draws.cube.as_ref().is_some_and(|d| d.cube.draw_vars.can_instance())
+            && draws.alpha.as_ref().is_some_and(|d| d.cube.cube.draw_vars.can_instance());
         let slab_key = static_slab_key(world, self.bake.generation());
         if vars_ready && self.slab_key != Some(slab_key) {
             let t0 = Cx::monotonic_now();
@@ -906,7 +1196,7 @@ impl Renderer {
         }
         stats.static_instances = self.slab_instance_count;
         stats.dyn_instances = 0;
-        stats.instance_floats = draws.cube.cube.draw_vars.as_slice().len() as u32;
+        stats.instance_floats = draws.cube.as_ref().map_or(0, |d| d.cube.draw_vars.as_slice().len() as u32);
 
         // Slab chunk visibility, once per frame — both passes below memcpy
         // only the chunks whose content bounds touch the frustum. The chunks
@@ -948,11 +1238,16 @@ impl Renderer {
             // enough to change it has changed the atlas, not just the shade
             // term. Quantized, so a day cycle pays a bake per 3% of pool —
             // not one per frame.
+            self.sync_csm_custom_casters();
+            self.rekey_lm_remaps();
+            self.gpu_baker.poll_caster_readiness(cx.cx);
             let day_key = self.lamp_daylight_key(&sun);
+            let models = if self.world_atlas_required() { self.bake_models_revision() } else { self.models_rev }
+                ^ self.gpu_baker.caster_bindings.key;
             let key = (
                 world.render_rev,
-                self.bake.generation(),
-                self.models_rev,
+                self.bake.generation().wrapping_add(self.gpu_baker.caster_ready_revision),
+                models,
                 day_key,
             );
             if self
@@ -966,9 +1261,9 @@ impl Renderer {
                 // only a WORLD change (or a sun change that moves the lamps)
                 // re-schedules the whole job; OnChange re-kicks on every
                 // settle, sun changes included.
-                let world_key = lightmap_world_key(world, self.models_rev, day_key);
+                let world_key = lightmap_world_key(world, models, day_key);
                 if self.world_atlas_required() && (self.lm_kick_key != Some(world_key)
-                    || lightmap_sun_changed(self.lm_kick_sun, sun.dir, self.gpu_baker.mode()))
+                    || self.gpu_baker.caster_ready_kick || lightmap_sun_changed(self.lm_kick_sun, sun.dir, self.gpu_baker.mode()))
                 {
                     // Name the cause in the bake's own log line: a blowout
                     // that pops in has to be attributable to the run that
@@ -978,10 +1273,16 @@ impl Renderer {
                         Some((rev, models, _)) if (rev, models) != (world_key.0, world_key.1) => {
                             crate::gpu_lightmap::BakeTrigger::WorldEdit
                         }
+                        Some(_) if self.gpu_baker.caster_ready_kick => crate::gpu_lightmap::BakeTrigger::CasterReady,
                         Some(_) => crate::gpu_lightmap::BakeTrigger::SunChange,
                     };
                     self.lm_kick_key = Some(world_key);
                     self.lm_kick_sun = Some(sun.dir);
+                    // A kick also refreshes the settled sun pass when the
+                    // world has no chart or planar receiver to bake.
+                    if tiers.static_csm {
+                        self.gpu_baker.csm_casters_changed();
+                    }
                     self.kick_lightmap_bake(world, &sun, trigger);
                 }
                 self.shadow_gate.mark_built(key);
@@ -1016,7 +1317,7 @@ impl Renderer {
             }
         }
         let mut dyn_part_shapes = [false; 5];
-        let mut deferred_alpha: [Vec<DeferredAlphaCube>; 5] = Default::default();
+        let mut deferred_alpha = std::mem::take(&mut self.deferred_alpha);
         for (part_index, _) in &dyn_parts {
             dyn_part_shapes[world.parts[*part_index].shape.index()] = true;
         }
@@ -1024,205 +1325,234 @@ impl Renderer {
         // 3. Opaque pass, one batch per shape. Statics stream in from the
         // VISIBLE chunks only — still the same single draw item per shape,
         // the culling just shrinks what gets memcpy'd into it.
-        for shape in Shape::ALL {
-            let shape_index = shape.index();
-            let has_static = self
-                .static_chunks
-                .iter()
-                .zip(&self.chunk_visible)
-                .any(|(c, v)| *v && !c.slab[shape_index].is_empty());
-            let has_dynamic_entity = dyn_entity_shapes[shape_index];
-            let has_dynamic_part = dyn_part_shapes[shape_index];
-            let has_beams = shape == Shape::Box && !world.beams.is_empty();
-            if !has_static && !has_dynamic_entity && !has_dynamic_part && !has_beams {
-                continue;
-            }
-            let geometry_id = self.ensure_shape_geometry(cx.cx, shape);
-            draws.cube.cube.draw_vars.geometry_id = Some(geometry_id);
-            draws.cube.cube.many_instances =
-                cx.begin_many_instances(&draws.cube.cube.draw_vars);
-            if has_static {
-                if let Some(mi) = &mut draws.cube.cube.many_instances {
-                    for (chunk, visible) in self.static_chunks.iter().zip(&self.chunk_visible) {
-                        if *visible {
-                            mi.instances.extend_from_slice(&chunk.slab[shape_index]);
+        if let Some(draw_cube) = draws.cube.as_deref_mut() {
+            for shape in Shape::ALL {
+                let shape_index = shape.index();
+                let has_static = self
+                    .static_chunks
+                    .iter()
+                    .zip(&self.chunk_visible)
+                    .any(|(c, v)| *v && !c.slab[shape_index].is_empty());
+                let has_dynamic_entity = dyn_entity_shapes[shape_index];
+                let has_dynamic_part = dyn_part_shapes[shape_index];
+                let has_beams = shape == Shape::Box && !world.beams.is_empty();
+                let has_loose_boxes = shape == Shape::Box && !self.loose_boxes.is_empty();
+                if !has_static && !has_dynamic_entity && !has_dynamic_part && !has_beams && !has_loose_boxes {
+                    continue;
+                }
+                let geometry_id = self.ensure_shape_geometry(cx.cx, shape);
+                draw_cube.cube.draw_vars.geometry_id = Some(geometry_id);
+                draw_cube.cube.many_instances =
+                    cx.begin_many_instances(&mut draw_cube.cube.draw_vars);
+                if has_static {
+                    if let Some(mi) = &mut draw_cube.cube.many_instances {
+                        for (chunk, visible) in self.static_chunks.iter().zip(&self.chunk_visible) {
+                            if *visible {
+                                mi.instances.extend_from_slice(&chunk.slab[shape_index]);
+                            }
                         }
                     }
                 }
-            }
-            // Dynamic entities: movers/kinematics/projectiles of this shape.
-            for e in world
-                .entities
-                .iter()
-                .filter(|e| {
-                    primitive_bucket(e) == Some(PrimitiveBucket::Opaque)
-                        && !e.hidden
-                        && e.kind != BodyKind::Static
-                        && e.shape == shape
-                })
-            {
-                // Every shape geometry spans [-0.5, 0.5] scaled by cube_size,
-                // so |half*scale| bounds the visual under ANY rotation. The
-                // entity's cast shadow is not tied to this instance — blobs
-                // and silhouettes draw from their own loops below.
-                if let Some(frustum) = frustum {
-                    let r = vec3f(
-                        e.half.x * e.scale.x,
-                        e.half.y * e.scale.y,
-                        e.half.z * e.scale.z,
-                    )
-                    .length();
-                    if !frustum.intersects_sphere(e.pos, r) {
-                        stats.dyn_culled += 1;
-                        continue;
-                    }
-                }
-                let mut transform = Self::entity_rotation(e);
-                transform.v[12] = e.pos.x;
-                transform.v[13] = e.pos.y;
-                transform.v[14] = e.pos.z;
-                let size = vec3(
-                    e.half.x * 2.0 * e.scale.x,
-                    e.half.y * 2.0 * e.scale.y,
-                    e.half.z * 2.0 * e.scale.z,
-                );
-                // Movers sample the baked probe lattice, so a crate rolling
-                // under a bridge darkens without a shadow map or a pass.
-                let color = shade_color(e.color, self.bake.dynamic_shade(e.pos), e.glow);
-                if color.w < 0.999 {
-                    deferred_alpha[shape_index].push(DeferredAlphaCube {
-                        transform,
-                        size,
-                        color,
-                        glow: e.glow,
-                        color_adjust_ctl: e.color_adjust.instance(),
-                    });
-                    continue;
-                }
-                draws.cube.cube.transform = transform;
-                draws.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                draws.cube.cube.cube_size = size;
-                draws.cube.cube.color = color;
-                draws.cube.cube.depth_clip = 1.0;
-                draws.cube.glow = e.glow;
-                draws.cube.color_adjust_ctl = e.color_adjust.instance();
-                draws.cube.cube.draw(cx);
-                stats.dyn_instances += 1;
-            }
-            // Parts that are NOT in the slab: dynamic owner, or mid-animation.
-            for (part_index, owner_index) in dyn_parts.iter().copied() {
-                let part = &world.parts[part_index];
-                if part.shape != shape {
-                    continue;
-                }
-                let owner = &world.entities[owner_index];
-                let transform = Self::part_transform(owner, part);
-                // Both frames are pure rotations, so the composed transform's
-                // translation is the part's world centre and |half*scale|
-                // bounds it, exactly as for the entity above.
-                if let Some(frustum) = frustum {
-                    let center = vec3f(transform.v[12], transform.v[13], transform.v[14]);
-                    let r = vec3f(
-                        part.half.x * owner.scale.x,
-                        part.half.y * owner.scale.y,
-                        part.half.z * owner.scale.z,
-                    )
-                    .length();
-                    if !frustum.intersects_sphere(center, r) {
-                        stats.dyn_culled += 1;
-                        continue;
-                    }
-                }
-                let size = vec3(
-                    part.half.x * 2.0 * owner.scale.x,
-                    part.half.y * 2.0 * owner.scale.y,
-                    part.half.z * 2.0 * owner.scale.z,
-                );
-                let color = shade_color(part.color, self.bake.dynamic_shade(owner.pos), part.glow);
-                if color.w < 0.999 {
-                    deferred_alpha[shape_index].push(DeferredAlphaCube {
-                        transform,
-                        size,
-                        color,
-                        glow: part.glow,
-                        color_adjust_ctl: owner.color_adjust.instance(),
-                    });
-                    continue;
-                }
-                draws.cube.cube.transform = transform;
-                draws.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                draws.cube.cube.cube_size = size;
-                draws.cube.cube.color = color;
-                draws.cube.cube.depth_clip = 1.0;
-                draws.cube.glow = part.glow;
-                draws.cube.color_adjust_ctl = owner.color_adjust.instance();
-                draws.cube.cube.draw(cx);
-                stats.dyn_instances += 1;
-            }
-            // Immediate-mode beams (box batch): a box stretched between two
-            // points (grapple cables, lasers). Cable axis on local z.
-            if has_beams {
-                for beam in &world.beams {
-                    let d = beam.to - beam.from;
-                    let len = d.length();
-                    if len < 1.0e-4 {
-                        continue;
-                    }
-                    // Sphere around the beam's midpoint; the box is size x
-                    // size x len, so half the length plus the full cross
-                    // section covers it under any orientation.
+                // Dynamic entities: movers/kinematics/projectiles of this shape.
+                for e in world
+                    .entities
+                    .iter()
+                    .filter(|e| {
+                        primitive_bucket(e) == Some(PrimitiveBucket::Opaque)
+                            && !e.hidden
+                            && e.kind != BodyKind::Static
+                            && e.shape == shape
+                    })
+                {
+                    // Every shape geometry spans [-0.5, 0.5] scaled by cube_size,
+                    // so |half*scale| bounds the visual under ANY rotation. The
+                    // entity's cast shadow is not tied to this instance — blobs
+                    // and silhouettes draw from their own loops below.
                     if let Some(frustum) = frustum {
-                        let mid = beam.from + d * 0.5;
-                        if !frustum.intersects_sphere(mid, len * 0.5 + beam.size) {
+                        let r = vec3f(
+                            e.half.x * e.scale.x,
+                            e.half.y * e.scale.y,
+                            e.half.z * e.scale.z,
+                        )
+                        .length();
+                        if !frustum.intersects_sphere(e.pos, r) {
                             stats.dyn_culled += 1;
                             continue;
                         }
                     }
-                    let f = d * (1.0 / len);
-                    let upv = if f.y.abs() > 0.99 {
-                        vec3f(1.0, 0.0, 0.0)
-                    } else {
-                        vec3f(0.0, 1.0, 0.0)
-                    };
-                    let r = Vec3f::cross(upv, f).normalize();
-                    let u = Vec3f::cross(f, r);
-                    let mid = beam.from + d * 0.5;
-                    let mut m = Mat4f::identity();
-                    m.v[0] = r.x;
-                    m.v[1] = r.y;
-                    m.v[2] = r.z;
-                    m.v[4] = u.x;
-                    m.v[5] = u.y;
-                    m.v[6] = u.z;
-                    m.v[8] = f.x;
-                    m.v[9] = f.y;
-                    m.v[10] = f.z;
-                    m.v[12] = mid.x;
-                    m.v[13] = mid.y;
-                    m.v[14] = mid.z;
-                    if beam.color.w < 0.999 {
+                    let mut transform = Self::entity_rotation(e);
+                    transform.v[12] = e.pos.x;
+                    transform.v[13] = e.pos.y;
+                    transform.v[14] = e.pos.z;
+                    let size = vec3(
+                        e.half.x * 2.0 * e.scale.x,
+                        e.half.y * 2.0 * e.scale.y,
+                        e.half.z * 2.0 * e.scale.z,
+                    );
+                    // Movers sample the baked probe lattice, so a crate rolling
+                    // under a bridge darkens without a shadow map or a pass.
+                    let color = shade_color(e.color, self.bake.dynamic_shade(e.pos), e.glow);
+                    if color.w < 0.999 {
                         deferred_alpha[shape_index].push(DeferredAlphaCube {
-                            transform: m,
-                            size: vec3(beam.size, beam.size, len),
-                            color: beam.color,
-                            glow: beam.glow,
-                            color_adjust_ctl: vec4(0.0, 1.0, 1.0, 0.0),
+                            transform,
+                            size,
+                            color,
+                            glow: e.glow,
+                            color_adjust_ctl: e.color_adjust.instance(),
                         });
                         continue;
                     }
-                    draws.cube.cube.transform = m;
-                    draws.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                    draws.cube.cube.cube_size = vec3(beam.size, beam.size, len);
-                    draws.cube.cube.color = beam.color;
-                    draws.cube.cube.depth_clip = 1.0;
-                    draws.cube.glow = beam.glow;
-                    draws.cube.color_adjust_ctl = vec4(0.0, 1.0, 1.0, 0.0);
-                    draws.cube.cube.draw(cx);
+                    draw_cube.cube.transform = transform;
+                    draw_cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                    draw_cube.cube.cube_size = size;
+                    draw_cube.cube.color = color;
+                    draw_cube.cube.depth_clip = 1.0;
+                    draw_cube.glow = e.glow;
+                    draw_cube.color_adjust_ctl = e.color_adjust.instance();
+                    draw_cube.cube.draw(cx);
                     stats.dyn_instances += 1;
                 }
-            }
-            if let Some(mi) = draws.cube.cube.many_instances.take() {
-                cx.end_many_instances(mi);
+                // Parts that are NOT in the slab: dynamic owner, or mid-animation.
+                for (part_index, owner_index) in dyn_parts.iter().copied() {
+                    let part = &world.parts[part_index];
+                    if part.shape != shape {
+                        continue;
+                    }
+                    let owner = &world.entities[owner_index];
+                    let transform = Self::part_transform(owner, part);
+                    // Both frames are pure rotations, so the composed transform's
+                    // translation is the part's world centre and |half*scale|
+                    // bounds it, exactly as for the entity above.
+                    if let Some(frustum) = frustum {
+                        let center = vec3f(transform.v[12], transform.v[13], transform.v[14]);
+                        let r = vec3f(
+                            part.half.x * owner.scale.x,
+                            part.half.y * owner.scale.y,
+                            part.half.z * owner.scale.z,
+                        )
+                        .length();
+                        if !frustum.intersects_sphere(center, r) {
+                            stats.dyn_culled += 1;
+                            continue;
+                        }
+                    }
+                    let size = vec3(
+                        part.half.x * 2.0 * owner.scale.x,
+                        part.half.y * 2.0 * owner.scale.y,
+                        part.half.z * 2.0 * owner.scale.z,
+                    );
+                    let color = shade_color(part.color, self.bake.dynamic_shade(owner.pos), part.glow);
+                    if color.w < 0.999 {
+                        deferred_alpha[shape_index].push(DeferredAlphaCube {
+                            transform,
+                            size,
+                            color,
+                            glow: part.glow,
+                            color_adjust_ctl: owner.color_adjust.instance(),
+                        });
+                        continue;
+                    }
+                    draw_cube.cube.transform = transform;
+                    draw_cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                    draw_cube.cube.cube_size = size;
+                    draw_cube.cube.color = color;
+                    draw_cube.cube.depth_clip = 1.0;
+                    draw_cube.glow = part.glow;
+                    draw_cube.color_adjust_ctl = owner.color_adjust.instance();
+                    draw_cube.cube.draw(cx);
+                    stats.dyn_instances += 1;
+                }
+                if has_loose_boxes {
+                    for b in &self.loose_boxes {
+                        let center = vec3f(b.transform.v[12], b.transform.v[13], b.transform.v[14]);
+                        if frustum.is_some_and(|f| !f.intersects_sphere(center, b.size.length() * 0.5)) {
+                            stats.dyn_culled += 1;
+                            continue;
+                        }
+                        let color = shade_color(b.color, self.bake.dynamic_shade(center), 0.);
+                        let neutral = vec4(0., 1., 1., 0.);
+                        if color.w < 0.999 {
+                            deferred_alpha[shape_index].push(DeferredAlphaCube {
+                                transform: b.transform, size: b.size, color, glow: 0., color_adjust_ctl: neutral,
+                            });
+                            continue;
+                        }
+                        draw_cube.cube.transform = b.transform;
+                        draw_cube.cube.cube_pos = vec3(0., 0., 0.);
+                        draw_cube.cube.cube_size = b.size;
+                        draw_cube.cube.color = color;
+                        draw_cube.cube.depth_clip = 1.;
+                        draw_cube.glow = 0.;
+                        draw_cube.color_adjust_ctl = neutral;
+                        draw_cube.cube.draw(cx);
+                        stats.dyn_instances += 1;
+                    }
+                }
+                // Immediate-mode beams (box batch): a box stretched between two
+                // points (grapple cables, lasers). Cable axis on local z.
+                if has_beams {
+                    for beam in &world.beams {
+                        let d = beam.to - beam.from;
+                        let len = d.length();
+                        if len < 1.0e-4 {
+                            continue;
+                        }
+                        // Sphere around the beam's midpoint; the box is size x
+                        // size x len, so half the length plus the full cross
+                        // section covers it under any orientation.
+                        if let Some(frustum) = frustum {
+                            let mid = beam.from + d * 0.5;
+                            if !frustum.intersects_sphere(mid, len * 0.5 + beam.size) {
+                                stats.dyn_culled += 1;
+                                continue;
+                            }
+                        }
+                        let f = d * (1.0 / len);
+                        let upv = if f.y.abs() > 0.99 {
+                            vec3f(1.0, 0.0, 0.0)
+                        } else {
+                            vec3f(0.0, 1.0, 0.0)
+                        };
+                        let r = Vec3f::cross(upv, f).normalize();
+                        let u = Vec3f::cross(f, r);
+                        let mid = beam.from + d * 0.5;
+                        let mut m = Mat4f::identity();
+                        m.v[0] = r.x;
+                        m.v[1] = r.y;
+                        m.v[2] = r.z;
+                        m.v[4] = u.x;
+                        m.v[5] = u.y;
+                        m.v[6] = u.z;
+                        m.v[8] = f.x;
+                        m.v[9] = f.y;
+                        m.v[10] = f.z;
+                        m.v[12] = mid.x;
+                        m.v[13] = mid.y;
+                        m.v[14] = mid.z;
+                        if beam.color.w < 0.999 {
+                            deferred_alpha[shape_index].push(DeferredAlphaCube {
+                                transform: m,
+                                size: vec3(beam.size, beam.size, len),
+                                color: beam.color,
+                                glow: beam.glow,
+                                color_adjust_ctl: vec4(0.0, 1.0, 1.0, 0.0),
+                            });
+                            continue;
+                        }
+                        draw_cube.cube.transform = m;
+                        draw_cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                        draw_cube.cube.cube_size = vec3(beam.size, beam.size, len);
+                        draw_cube.cube.color = beam.color;
+                        draw_cube.cube.depth_clip = 1.0;
+                        draw_cube.glow = beam.glow;
+                        draw_cube.color_adjust_ctl = vec4(0.0, 1.0, 1.0, 0.0);
+                        draw_cube.cube.draw(cx);
+                        stats.dyn_instances += 1;
+                    }
+                }
+                if let Some(mi) = draw_cube.cube.many_instances.take() {
+                    cx.end_many_instances(mi);
+                }
             }
         }
 
@@ -1400,6 +1730,7 @@ impl Renderer {
                 frustum,
                 &mut stats,
                 eye_pos,
+                lod_scale,
             );
         }
 
@@ -1416,21 +1747,11 @@ impl Renderer {
         if shadow_mesh_enabled {
             let t0 = Cx::monotonic_now();
             let instances = std::mem::take(&mut self.placed_models);
-            for inst in &instances {
-                if !inst.dynamic {
-                    continue;
-                }
-                let Some((mmin, mmax)) = self
-                    .static_models
-                    .iter()
-                    .find(|(k, _)| *k == inst.model)
-                    .map(|(_, m)| (m.min, m.max))
+            for (_, inst) in instances.live() {
+                let Some(((mmin, mmax), sdf)) = self.dynamic_contact_shadow_input(cx.cx, inst, &sun)
                 else {
                     continue;
                 };
-                // First sight of this model loads its sidecar (one stat +
-                // read); a miss caches a None so the frame never re-tries.
-                self.seed_model_sdf(cx.cx, &inst.model, &sun);
                 let t = &inst.transform;
                 let mid = vec3f(
                     (mmin.x + mmax.x) * 0.5,
@@ -1462,7 +1783,7 @@ impl Renderer {
                 let air = feet.y - receiver.sample(feet.x, feet.z).0;
                 let mut drawn = false;
                 if draws.shadow_sdf.is_some() && car_sprite_allowed(up_y, air) {
-                    if let Some(Some((_, meta))) = self.model_sdf_tex.get(&inst.model) {
+                    if let Some(meta) = sdf {
                         if let Some(a) = character_shadow_anchor(
                             feet,
                             &receiver,
@@ -1546,9 +1867,9 @@ impl Renderer {
             // Ground plane per DYNAMIC instance (cars), for the sun-ray
             // projected baked-shadow sample; statics never read it.
             self.model_ground.clear();
-            for inst in &self.placed_models {
+            self.model_ground.resize(self.placed_models.len(), 0.0);
+            for (slot, inst) in self.placed_models.live() {
                 if !inst.dynamic {
-                    self.model_ground.push(0.0);
                     continue;
                 }
                 let (x, z) = (inst.transform.v[12], inst.transform.v[14]);
@@ -1562,15 +1883,23 @@ impl Renderer {
                     terrain: world.terrain.as_deref(),
                     statics: &self.receiver_boxes,
                 };
-                self.model_ground.push(receiver.sample(x, z).0);
+                self.model_ground[slot] = receiver.sample(x, z).0;
             }
             let instances = std::mem::take(&mut self.placed_models);
+            // The view's focal length in pixels: the grass's density (and its
+            // far carpet on the terrain) follows the image.
+            let focal_px = 0.5 * scene_state.projection.v[5].abs()
+                * (scene_state.viewport_rect.size.y * cx.current_dpi_factor()).max(1.0) as f32;
             self.prepare_foliage_lane(cx.cx);
             self.prepare_splat_lane(cx.cx);
+            self.prepare_custom_lanes(cx.cx);
+            self.prepare_impostor_lane(cx.cx);
             self.draw_models_inner(
                 cx,
                 ModelDraw::Diffuse(draw),
+                LayerPhase::Opaque,
                 eye_pos,
+                lod_scale,
                 &instances,
                 WorldModelLane::Placed,
                 (fog_color, fog_density),
@@ -1581,6 +1910,7 @@ impl Renderer {
             self.draw_pbr_models(
                 cx,
                 eye_pos,
+                lod_scale,
                 &instances,
                 WorldModelLane::Placed,
                 (fog_color, fog_density),
@@ -1588,22 +1918,22 @@ impl Renderer {
                 frustum,
                 &mut stats,
             );
-            self.draw_splat_models(cx, eye_pos, &instances, WorldModelLane::Placed,
+            self.draw_splat_models(cx, eye_pos, lod_scale, &instances, WorldModelLane::Placed,
+                (fog_color, fog_density), &sun, frustum, focal_px, &mut stats);
+            self.draw_foliage_models(cx, eye_pos, lod_scale, &instances, WorldModelLane::Placed,
                 (fog_color, fog_density), &sun, frustum, &mut stats);
-            self.draw_foliage_models(cx, eye_pos, &instances, WorldModelLane::Placed,
-                (fog_color, fog_density), &sun, frustum, &mut stats);
-            self.draw_custom_models(cx, eye_pos, &instances, WorldModelLane::Placed,
+            self.draw_custom_models(cx, eye_pos, lod_scale, &instances, WorldModelLane::Placed,
                 (fog_color, fog_density), &sun, frustum, &mut stats);
             self.placed_models = instances;
             let owner = cx.enter_draw_name("stream");
             self.draw_stream(cx, draw, camera_pos, (fog_color, fog_density), &sun);
             cx.exit_draw_label(owner);
             let owner = cx.enter_draw_name("grass");
-            self.draw_grass(cx, eye_pos, (fog_color, fog_density), &sun, frustum, &mut stats);
+            self.draw_grass(cx, eye_pos, focal_px, (fog_color, fog_density), &sun, frustum, &mut stats);
             cx.exit_draw_label(owner);
 
-            // Actor-attached props share the world material/depth pass, but
-            // this is their ONLY renderer traversal. In particular they
+            // Actor-attached props share the world material/depth pass;
+            // their blended layers join the deferred model stage. They
             // were absent from the lightmap/CSM mover and shadow-building
             // stages above. A receiver sample gives their shader the same
             // projected baked-shadow lookup as other moving geometry
@@ -1628,7 +1958,9 @@ impl Renderer {
             self.draw_models_inner(
                 cx,
                 ModelDraw::Diffuse(draw),
+                LayerPhase::Opaque,
                 eye_pos,
+                lod_scale,
                 &attachments,
                 WorldModelLane::Attachment,
                 (fog_color, fog_density),
@@ -1639,6 +1971,7 @@ impl Renderer {
             self.draw_pbr_models(
                 cx,
                 eye_pos,
+                lod_scale,
                 &attachments,
                 WorldModelLane::Attachment,
                 (fog_color, fog_density),
@@ -1646,7 +1979,7 @@ impl Renderer {
                 frustum,
                 &mut stats,
             );
-            self.draw_custom_models(cx, eye_pos, &attachments, WorldModelLane::Attachment,
+            self.draw_custom_models(cx, eye_pos, lod_scale, &attachments, WorldModelLane::Attachment,
                 (fog_color, fog_density), &sun, frustum, &mut stats);
             self.world_attachments = attachments;
         }
@@ -1665,190 +1998,204 @@ impl Renderer {
         // 4. Alpha pass, one batch per shape: static sensors from the slab,
         // then blob shadows (box batch) and dynamic sensors — drawn after all
         // opaque geometry so blending sees depth.
-        for shape in Shape::ALL {
-            let shape_index = shape.index();
-            let has_static = self
-                .static_chunks
-                .iter()
-                .zip(&self.chunk_visible)
-                .any(|(c, v)| *v && !c.slab_alpha[shape_index].is_empty());
-            let has_dynamic_sensor = dyn_sensor_shapes[shape_index];
-            // Entity casters (crates, movers): runtime-spawned primitive
-            // bodies with no offline atlas, so in OnChange their ONLY tier
-            // is the hull drape / blob quad below. In Realtime they are in
-            // the tiles (collect_lm_movers) and this tier is off.
-            let has_shadows = shape == Shape::Box
-                && tiers.sdf_quads
-                && world.entities.iter().any(|e| {
-                    matches!(e.kind, BodyKind::Mover | BodyKind::Rigid)
-                        && !e.alpha_primitive
-                        && !e.hidden
-                        && e.parent == 0
-                });
-            let has_deferred = !deferred_alpha[shape_index].is_empty();
-            if !has_static && !has_dynamic_sensor && !has_shadows && !has_deferred {
-                continue;
-            }
-            let geometry_id = self.ensure_shape_geometry(cx.cx, shape);
-            draws.alpha.cube.cube.draw_vars.geometry_id = Some(geometry_id);
-            draws.alpha.cube.cube.many_instances =
-                cx.begin_many_instances(&draws.alpha.cube.cube.draw_vars);
-            if has_static {
-                if let Some(mi) = &mut draws.alpha.cube.cube.many_instances {
-                    for (chunk, visible) in self.static_chunks.iter().zip(&self.chunk_visible) {
-                        if *visible {
-                            mi.instances.extend_from_slice(&chunk.slab_alpha[shape_index]);
+        if let Some(draw_alpha) = draws.alpha.as_deref_mut() {
+            for shape in Shape::ALL {
+                let shape_index = shape.index();
+                let has_static = self
+                    .static_chunks
+                    .iter()
+                    .zip(&self.chunk_visible)
+                    .any(|(c, v)| *v && !c.slab_alpha[shape_index].is_empty());
+                let has_dynamic_sensor = dyn_sensor_shapes[shape_index];
+                // Entity casters (crates, movers): runtime-spawned primitive
+                // bodies with no offline atlas, so in OnChange their ONLY tier
+                // is the hull drape / blob quad below. In Realtime they are in
+                // the tiles (collect_lm_movers) and this tier is off.
+                let has_shadows = shape == Shape::Box
+                    && tiers.sdf_quads
+                    && world.entities.iter().any(|e| {
+                        matches!(e.kind, BodyKind::Mover | BodyKind::Rigid)
+                            && !e.alpha_primitive
+                            && !e.hidden
+                            && e.parent == 0
+                    });
+                let has_deferred = !deferred_alpha[shape_index].is_empty();
+                if !has_static && !has_dynamic_sensor && !has_shadows && !has_deferred {
+                    continue;
+                }
+                let geometry_id = self.ensure_shape_geometry(cx.cx, shape);
+                draw_alpha.cube.cube.draw_vars.geometry_id = Some(geometry_id);
+                draw_alpha.cube.cube.many_instances =
+                    cx.begin_many_instances(&mut draw_alpha.cube.cube.draw_vars);
+                if has_static {
+                    if let Some(mi) = &mut draw_alpha.cube.cube.many_instances {
+                        for (chunk, visible) in self.static_chunks.iter().zip(&self.chunk_visible) {
+                            if *visible {
+                                mi.instances.extend_from_slice(&chunk.slab_alpha[shape_index]);
+                            }
                         }
                     }
                 }
-            }
-            if has_shadows {
-                // Tiered cast shadows: the nearest casters get a real
-                // silhouette MESH (shadow_mesh.rs, accumulated below and
-                // drawn as one geometry); everything else falls back to a
-                // blob quad in this batch. So the budget buys fidelity, and
-                // the whole shadow layer is at most two draw calls.
-                for (e, ground, projected) in
-                    Self::shadow_casters(world, camera_pos, shadow_budget)
-                {
-                    let half = vec3f(
-                        e.half.x * e.scale.x,
-                        e.half.y * e.scale.y,
-                        e.half.z * e.scale.z,
-                    );
-                    if projected && shadow_mesh_enabled {
-                        // Silhouette tier: hull of the caster's own points,
-                        // draped over whatever it lands on.
-                        let mut transform = Self::entity_rotation(e);
-                        transform.v[12] = e.pos.x;
-                        transform.v[13] = e.pos.y;
-                        transform.v[14] = e.pos.z;
-                        caster_points(
-                            e.shape,
-                            &transform,
-                            vec3f(half.x * 2.0, half.y * 2.0, half.z * 2.0),
-                            &mut self.shadow_points,
+                if has_shadows {
+                    // Tiered cast shadows: the nearest casters get a real
+                    // silhouette MESH (shadow_mesh.rs, accumulated below and
+                    // drawn as one geometry); everything else falls back to a
+                    // blob quad in this batch. So the budget buys fidelity, and
+                    // the whole shadow layer is at most two draw calls.
+                    for (e, ground, projected) in
+                        Self::shadow_casters(world, camera_pos, shadow_budget)
+                    {
+                        let half = vec3f(
+                            e.half.x * e.scale.x,
+                            e.half.y * e.scale.y,
+                            e.half.z * e.scale.z,
                         );
-                        let receiver = Receiver {
-                            base_y: ground,
-                            terrain: world.terrain.as_deref(),
-                            statics: &self.receiver_boxes,
-                        };
-                        if crate::shadow_mesh::build_caster_shadow(
-                            &self.shadow_points,
-                            &sun,
-                            &receiver,
-                            &mut self.shadow_mesh,
-                        ) {
-                            stats.shadows += 1;
-                            stats.projected_shadows += 1;
+                        if projected && shadow_mesh_enabled {
+                            // Silhouette tier: hull of the caster's own points,
+                            // draped over whatever it lands on.
+                            let mut transform = Self::entity_rotation(e);
+                            transform.v[12] = e.pos.x;
+                            transform.v[13] = e.pos.y;
+                            transform.v[14] = e.pos.z;
+                            caster_points(
+                                e.shape,
+                                &transform,
+                                vec3f(half.x * 2.0, half.y * 2.0, half.z * 2.0),
+                                &mut self.shadow_points,
+                            );
+                            let receiver = Receiver {
+                                base_y: ground,
+                                terrain: world.terrain.as_deref(),
+                                statics: &self.receiver_boxes,
+                            };
+                            if crate::shadow_mesh::build_caster_shadow(
+                                &self.shadow_points,
+                                &sun,
+                                &receiver,
+                                &mut self.shadow_mesh,
+                            ) {
+                                stats.shadows += 1;
+                                stats.projected_shadows += 1;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    // Blob tier: the soft round contact blob in the shadow
-                    // mesh. The box-batch quad below is a hard dark SQUARE,
-                    // so every caster past the budget (or all of them once
-                    // the thermometer drops projected shadows) cast a cube —
-                    // a marble included. The quad stays only for a host
-                    // with no shadow-mesh draw.
-                    if draws.shadow.is_some() {
-                        let receiver = Receiver {
-                            base_y: ground,
-                            terrain: world.terrain.as_deref(),
-                            statics: &self.receiver_boxes,
-                        };
-                        if crate::shadow_mesh::build_blob_shadow(
-                            vec3f(e.pos.x, e.pos.y - half.y, e.pos.z),
-                            half.x * 1.1,
-                            half.z * 1.1,
-                            &sun,
-                            &receiver,
-                            &mut self.shadow_mesh,
-                        ) {
-                            stats.shadows += 1;
+                        // Blob tier: the soft round contact blob in the shadow
+                        // mesh. The box-batch quad below is a hard dark SQUARE,
+                        // so every caster past the budget (or all of them once
+                        // the thermometer drops projected shadows) cast a cube —
+                        // a marble included. The quad stays only for a host
+                        // with no shadow-mesh draw.
+                        if draws.shadow.is_some() {
+                            let receiver = Receiver {
+                                base_y: ground,
+                                terrain: world.terrain.as_deref(),
+                                statics: &self.receiver_boxes,
+                            };
+                            if crate::shadow_mesh::build_blob_shadow(
+                                vec3f(e.pos.x, e.pos.y - half.y, e.pos.z),
+                                half.x * 1.1,
+                                half.z * 1.1,
+                                &sun,
+                                &receiver,
+                                &mut self.shadow_mesh,
+                            ) {
+                                stats.shadows += 1;
+                            }
+                            continue;
                         }
-                        continue;
+                        let quad = crate::shadow::blob_shadow(e.pos, half, ground, &sun);
+                        let Some(quad) = quad else { continue };
+                        // No fog on a shadow. It lies ON ground that is already
+                        // fogged, so fogging it again mixes its RGB toward the
+                        // bright horizon colour and a distant shadow comes out
+                        // LIGHTER than the surface it darkens.
+                        draw_alpha.cube.fog_density = 0.0;
+                        draw_alpha.cube.cube.transform = quad.transform();
+                        draw_alpha.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                        draw_alpha.cube.cube.cube_size = quad.size();
+                        // The pipeline blends PREMULTIPLIED (src*1 + dst*(1-a)),
+                        // so a shadow must be premultiplied black: RGB 0 leaves
+                        // exactly ground*(1-a) — a true multiplicative shadow.
+                        // Unpremultiplied dark RGB adds light instead of removing
+                        // it, which is why the old blob shadows read as pale.
+                        draw_alpha.cube.cube.color = vec4(0.0, 0.0, 0.0, quad.alpha);
+                        draw_alpha.cube.cube.depth_clip = 1.0;
+                        draw_alpha.cube.glow = 0.0;
+                        draw_alpha.cube.color_adjust_ctl = vec4(0.0, 1.0, 1.0, 0.0);
+                        draw_alpha.cube.cube.draw(cx);
+                        stats.dyn_instances += 1;
+                        stats.shadows += 1;
                     }
-                    let quad = crate::shadow::blob_shadow(e.pos, half, ground, &sun);
-                    let Some(quad) = quad else { continue };
-                    // No fog on a shadow. It lies ON ground that is already
-                    // fogged, so fogging it again mixes its RGB toward the
-                    // bright horizon colour and a distant shadow comes out
-                    // LIGHTER than the surface it darkens.
-                    draws.alpha.cube.fog_density = 0.0;
-                    draws.alpha.cube.cube.transform = quad.transform();
-                    draws.alpha.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                    draws.alpha.cube.cube.cube_size = quad.size();
-                    // The pipeline blends PREMULTIPLIED (src*1 + dst*(1-a)),
-                    // so a shadow must be premultiplied black: RGB 0 leaves
-                    // exactly ground*(1-a) — a true multiplicative shadow.
-                    // Unpremultiplied dark RGB adds light instead of removing
-                    // it, which is why the old blob shadows read as pale.
-                    draws.alpha.cube.cube.color = vec4(0.0, 0.0, 0.0, quad.alpha);
-                    draws.alpha.cube.cube.depth_clip = 1.0;
-                    draws.alpha.cube.glow = 0.0;
-                    draws.alpha.cube.color_adjust_ctl = vec4(0.0, 1.0, 1.0, 0.0);
-                    draws.alpha.cube.cube.draw(cx);
+                    draw_alpha.cube.fog_density = fog_density;
+                }
+                for e in world
+                    .entities
+                    .iter()
+                    .filter(|e| e.alpha_primitive && !e.hidden && e.kind != BodyKind::Static && e.shape == shape)
+                {
+                    if let Some(frustum) = frustum {
+                        let r = vec3f(
+                            e.half.x * e.scale.x,
+                            e.half.y * e.scale.y,
+                            e.half.z * e.scale.z,
+                        )
+                        .length();
+                        if !frustum.intersects_sphere(e.pos, r) {
+                            stats.dyn_culled += 1;
+                            continue;
+                        }
+                    }
+                    let mut transform = Self::entity_rotation(e);
+                    transform.v[12] = e.pos.x;
+                    transform.v[13] = e.pos.y;
+                    transform.v[14] = e.pos.z;
+                    draw_alpha.cube.cube.transform = transform;
+                    draw_alpha.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                    draw_alpha.cube.cube.cube_size = vec3(
+                        e.half.x * 2.0 * e.scale.x,
+                        e.half.y * 2.0 * e.scale.y,
+                        e.half.z * 2.0 * e.scale.z,
+                    );
+                    let mut color = e.color;
+                    if color.w >= 0.99 {
+                        // Sensors are see-through by default; explicit alpha wins.
+                        color.w = 0.35;
+                    }
+                    draw_alpha.cube.cube.color = color;
+                    draw_alpha.cube.cube.depth_clip = 1.0;
+                    draw_alpha.cube.glow = e.glow;
+                    draw_alpha.cube.color_adjust_ctl = e.color_adjust.instance();
+                    draw_alpha.cube.cube.draw(cx);
                     stats.dyn_instances += 1;
-                    stats.shadows += 1;
                 }
-                draws.alpha.cube.fog_density = fog_density;
-            }
-            for e in world
-                .entities
-                .iter()
-                .filter(|e| e.alpha_primitive && !e.hidden && e.kind != BodyKind::Static && e.shape == shape)
-            {
-                if let Some(frustum) = frustum {
-                    let r = vec3f(
-                        e.half.x * e.scale.x,
-                        e.half.y * e.scale.y,
-                        e.half.z * e.scale.z,
-                    )
-                    .length();
-                    if !frustum.intersects_sphere(e.pos, r) {
-                        stats.dyn_culled += 1;
-                        continue;
-                    }
+                // Dynamic entities, parts and beams with fractional alpha, held
+                // back from the opaque batch above.
+                for deferred in deferred_alpha[shape_index].drain(..) {
+                    draw_alpha.cube.cube.transform = deferred.transform;
+                    draw_alpha.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
+                    draw_alpha.cube.cube.cube_size = deferred.size;
+                    draw_alpha.cube.cube.color = deferred.color;
+                    draw_alpha.cube.cube.depth_clip = 1.0;
+                    draw_alpha.cube.glow = deferred.glow;
+                    draw_alpha.cube.color_adjust_ctl = deferred.color_adjust_ctl;
+                    draw_alpha.cube.cube.draw(cx);
+                    stats.dyn_instances += 1;
                 }
-                let mut transform = Self::entity_rotation(e);
-                transform.v[12] = e.pos.x;
-                transform.v[13] = e.pos.y;
-                transform.v[14] = e.pos.z;
-                draws.alpha.cube.cube.transform = transform;
-                draws.alpha.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                draws.alpha.cube.cube.cube_size = vec3(
-                    e.half.x * 2.0 * e.scale.x,
-                    e.half.y * 2.0 * e.scale.y,
-                    e.half.z * 2.0 * e.scale.z,
-                );
-                let mut color = e.color;
-                if color.w >= 0.99 {
-                    // Sensors are see-through by default; explicit alpha wins.
-                    color.w = 0.35;
+                if let Some(mi) = draw_alpha.cube.cube.many_instances.take() {
+                    cx.end_many_instances(mi);
                 }
-                draws.alpha.cube.cube.color = color;
-                draws.alpha.cube.cube.depth_clip = 1.0;
-                draws.alpha.cube.glow = e.glow;
-                draws.alpha.cube.color_adjust_ctl = e.color_adjust.instance();
-                draws.alpha.cube.cube.draw(cx);
-                stats.dyn_instances += 1;
             }
-            // Dynamic entities, parts and beams with fractional alpha, held
-            // back from the opaque batch above.
-            for deferred in deferred_alpha[shape_index].drain(..) {
-                draws.alpha.cube.cube.transform = deferred.transform;
-                draws.alpha.cube.cube.cube_pos = vec3(0.0, 0.0, 0.0);
-                draws.alpha.cube.cube.cube_size = deferred.size;
-                draws.alpha.cube.cube.color = deferred.color;
-                draws.alpha.cube.cube.depth_clip = 1.0;
-                draws.alpha.cube.glow = deferred.glow;
-                draws.alpha.cube.color_adjust_ctl = deferred.color_adjust_ctl;
-                draws.alpha.cube.cube.draw(cx);
-                stats.dyn_instances += 1;
-            }
-            if let Some(mi) = draws.alpha.cube.cube.many_instances.take() {
-                cx.end_many_instances(mi);
+        }
+
+        // Hosts may omit the alpha draw. Release those entries as well.
+        for list in &mut deferred_alpha { list.clear(); }
+        self.deferred_alpha = deferred_alpha;
+
+        if !self.blended_models.is_empty() {
+            if let Some(draw) = models_draw.as_deref_mut() {
+                let owner = cx.enter_draw_name("blended models");
+                self.draw_blended_models(cx, draw, eye_pos, lod_scale, (fog_color, fog_density), &sun, frustum, &mut stats);
+                cx.exit_draw_label(owner);
             }
         }
 
@@ -1894,5 +2241,23 @@ impl Renderer {
         cx.end_scene_3d();
         draw_list.end(cx);
         stats
+    }
+}
+
+/// Binds `texture` to the texture input `name` of the shader `vars` draws with (no slot number:
+/// a lane's inherited textures fix the others).
+fn bind_texture_named(cx: &Cx, vars: &mut DrawVars, name: LiveId, texture: &Texture) {
+    if let Some(id) = vars.draw_shader_id {
+        if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == name) {
+            vars.set_texture(slot, texture);
+        }
+    }
+}
+
+pub(super) fn unbind_texture_named(cx: &Cx, vars: &mut DrawVars, name: LiveId) {
+    if let Some(id) = vars.draw_shader_id {
+        if let Some(slot) = cx.draw_shaders[id.index].mapping.textures.iter().position(|t| t.id == name) {
+            vars.empty_texture(slot);
+        }
     }
 }

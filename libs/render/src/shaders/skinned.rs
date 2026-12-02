@@ -6,17 +6,78 @@ script_mod! {
     use mod.prelude.widgets_internal.*
     use mod.widgets.*
     use mod.geom
+    use mod.shared.*
+
+    // Shared by static/CPU-skinned models and the GPU skin lane. All text
+    // state is per material; no fields are added to the instance stream.
+    mod.draw.SceneMsdfText = {
+        msdf_fill: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        msdf_border: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // Border thickness, encoded distance range (texels), texture size.
+        msdf_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        msdf_plate_cells: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        msdf_ink_alpha: uniform(1.0)
+        msdf_texel: fn(uv: vec2, ink_color: vec3, number: float, plate: float) -> vec4 {
+            var top_uv = uv
+            if plate > 0.5 { top_uv = vec2(uv.x, uv.y * 0.5) }
+            // Derivatives before digit remapping: adjacent digits must
+            // not select a coarse mip at the atlas discontinuity.
+            let dx = dFdx(top_uv)
+            let dy = dFdy(top_uv)
+            var ink_uv = top_uv
+            var ink_dx = dx
+            var ink_dy = dy
+            if plate > 0.5 {
+                let cells = self.msdf_plate_cells
+                let cell = (top_uv.x - cells.x) / cells.y
+                let n = max(0.0 - number - 1.0, 0.0)
+                if cell >= 0.0 && cell < 3.0 && number < -0.5 {
+                    let k = floor(cell)
+                    let digit = floor(n / pow(10.0, 2.0 - k)) - floor(n / pow(10.0, 3.0 - k)) * 10.0
+                    ink_uv = vec2(cells.z + cells.w * (digit + fract(cell)), 0.5 + top_uv.y)
+                    ink_dx = vec2(dx.x * cells.w / cells.y, dx.y)
+                    ink_dy = vec2(dy.x * cells.w / cells.y, dy.y)
+                }
+            }
+            let sample = self.tex.sample_grad(ink_uv, ink_dx, ink_dy)
+            // Badge geometry always comes from the top, including under
+            // remapped digits. It is independent of the RGB lettering.
+            var badge = sample.w
+            if plate > 0.5 { badge = self.tex.sample_grad(top_uv, dx, dy).w }
+            let d = max(min(sample.x, sample.y), min(max(sample.x, sample.y), sample.z))
+            let range = self.msdf_ctl.y
+            var tsz = self.msdf_ctl.zw
+            if tsz.x < 1.0 { tsz = self.tex.size() }
+            let footprint = max(abs(ink_dx) + abs(ink_dy), vec2(0.000001, 0.000001))
+            let screen_range = max(0.5 * dot(vec2(range, range) / tsz, vec2(1.0, 1.0) / footprint), 1.0)
+            let sd = (d - 0.5) * range
+            let w = max(abs(dFdx(sd)) + abs(dFdy(sd)), range / screen_range)
+            let ink = clamp(sd / max(w, 0.00001) + 0.5, 0.0, 1.0) * self.msdf_ink_alpha
+            let shape_sd = (badge - 0.5) * range
+            let shape_w = max(abs(dFdx(shape_sd)) + abs(dFdy(shape_sd)), range / screen_range)
+            let shape = clamp(shape_sd / max(shape_w, 0.00001) + 0.5, 0.0, 1.0)
+            let inner = clamp((shape_sd - self.msdf_ctl.x) / max(shape_w, 0.00001) + 0.5, 0.0, 1.0)
+            let ring = max(shape - inner, 0.0)
+            let bg = mix(self.msdf_fill, self.msdf_border, ring * self.msdf_border.w)
+            let rgb = mix(bg.xyz, ink_color, ink)
+            // base_texel's callers consume encoded colour, and apply
+            // their existing scene transfer and MASK coverage once.
+            return vec4(linear_to_srgb(rgb), max(max(shape * self.msdf_fill.w, ring * self.msdf_border.w), ink))
+        }
+    }
 
     // Skinned character mesh: PbrVertex stream (CPU-skinned per frame, uv in
     // ny_nz_uv.zw), textured, lit and fogged like the terrain.
     mod.draw.DrawSceneSkinned = mod.std.set_type_default() do #(DrawSceneSkinned::script_shader(vm)){
         ..mod.draw.SceneFurSurface,
+        ..mod.draw.SceneMsdfText,
         ..mod.draw.SceneColorAdjust,
+        ..mod.draw.SceneWind,
         alpha_blend: false
         // Imported model layers may be deliberate sheets (roof soffits,
         // glazing, CAD faces). The shadow depth path is already two-sided;
         // the receiver path must show and light the same geometry.
-        backface_culling: false
+        cull_mode: @None
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
         draw_call: uniform_buffer(draw.DrawCallUniforms)
@@ -152,12 +213,24 @@ script_mod! {
         //       nothing); gba = a model-space offset added to the vertex
         //   texels 1..3 (stride 4 only): the rows of a model-space rotation
         //       applied before the offset (rigid moves: a live mechanism),
-        //       and to the normal
+        //       and to the normal; texel 2 `a` over 0.5: casts no shadow
         // `elem_ctl` = (map width, map height, texels per element, enable).
         // The host writes both with `DrawVars::set_texture(6, ..)` /
         // `set_uniform(live_id!(elem_ctl), ..)` on its own draw struct.
         elem_map: texture_2d(float)
         elem_ctl: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // ---- host clip plane (CAD hosts) — OFF by default ----
+        // A world half-space the host keeps (`Renderer::set_clip_plane`):
+        // a fragment where dot(xyz, p) + w < 0 is cut away. The zero plane
+        // (the default) keeps everything.
+        host_clip: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        // A box the model lanes keep (`Renderer::set_host_box`): a fragment past 1 on any of its
+        // three rows, abs(dot(row, (p, 1))), is cut. All zero: nothing reads past 1. An element
+        // whose lookup says so (stride 4, texel 3 `a` below zero) stays whole: what stands around
+        // the box, not in it.
+        host_box0: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        host_box1: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        host_box2: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         // ---- screen-space AO (ssao.rs) — slot 7, OFF by default ----
         // A host that runs `SsaoPass` hands its blurred output to
         // `Renderer::set_ssao`, which binds it here for BOTH model lanes.
@@ -187,15 +260,89 @@ script_mod! {
         display: uniform(vec4(0.0, 0.0, 0.0, 0.0))
         v_csm: varying(vec4f)
         v_csm_n: varying(vec3f),
+        // The model's far stand-in (impostor.rs): xyz its centre in model
+        // space, w 1 when this layer is the model's own and the stand-in
+        // casts for it in the outer cascades (draw_models.rs). v_csm_own is
+        // how far that centre lies past this point along the sun's depth
+        // axis, in world units (every cascade shares the axis; one float, so
+        // the varyings keep their room).
+        csm_own: uniform(vec4(0.0, 0.0, 0.0, 0.0))
+        v_csm_own: varying(float),
 
         ..mod.draw.SunCascades,
+
+        // The stand-in casts at its centre's depth (lm_depth.rs
+        // DrawLmSunDepthImpostor), in every cascade past the first: this
+        // layer compares no deeper than two texels before it there.
+        csm_own_limit: fn(ci: float) -> float {
+            if self.csm_own.w < 0.5 || ci < 0.5 { return 2.0 }
+            return self.csm_proj(ci, self.v_csm.xyz).z + (self.v_csm_own - 2.0 * self.csm_pick(self.csm_texel, ci)) * self.csm_pick(self.csm_zw, ci)
+        }
 
         // One dynamic light at world point `wp`, world normal `n`.
         // Attenuation (1 - d/r)^2; the spot factor mirrors lightmap.rs's
         // lamp pass (SPILL = 0.35, squared, mixed by lc.w) with the
         // emission axis fixed straight DOWN — the street-lamp convention.
         ..mod.draw.ClusteredLighting,
+        // A spread adds only the keys the object lacks, so the screen cache's
+        // reader (gi_ambient_at, gi_screen_hit) goes before the sampling
+        // stubs it replaces.
+        ..mod.draw.FastGiScreen,
         ..mod.draw.FastGiSampling,
+        ..mod.draw.SceneOutputDither,
+        // ---- material paint, OFF by default ----
+        // A CAD host's paint atlas sits in the element lookup's texture, after its table: an
+        // element's texel 1 `.w` is its volume's header texel as the atlas stores texel numbers
+        // (`PaintLookup::paint_number`; 0: unpainted). The vertex
+        // stage keeps the position before the element move and the element index, so paint stays
+        // on a part while it is dragged. Off with the lookup (every game path).
+        v_paint: varying(vec4f),
+        ..mod.draw.PaintLookup,
+
+        // Texel i, its row and column whole numbers to the end (an f32 index stops holding every
+        // texel past 2^24).
+        paint_texel: fn(i: u32) -> vec4 {
+            let ew = u32(max(self.elem_ctl.x, 1.0))
+            let eh = max(self.elem_ctl.y, 1.0)
+            return self.elem_map.sample_nearest(vec2((f32(i % ew) + 0.5) / f32(ew), (f32(i / ew) + 0.5) / eh))
+        }
+
+        // Texel k of the element's entry in the table. `element` comes through a varying
+        // (`v_paint.w`): interpolation can bring a whole number in a hair below itself, and u32()
+        // truncates, so it is rounded to the element it stands for.
+        paint_elem_at: fn(element: float, k: u32) -> vec4 {
+            return self.paint_texel(u32(element + 0.5) * u32(self.elem_ctl.z) + k)
+        }
+        paint_elem: fn(k: u32) -> vec4 {
+            return self.paint_elem_at(self.v_paint.w, k)
+        }
+
+        // The element's paint header, as the atlas stores texel numbers; -1 for none.
+        paint_header: fn() -> f32 {
+            if self.elem_ctl.w < 0.5 || self.elem_ctl.z < 3.5 || self.v_paint.w < 0.0 { return 0.0 - 1.0 }
+            let h = self.paint_elem(1u).w
+            if h <= 0.0 { return 0.0 - 1.0 }
+            return h
+        }
+
+        // `albedo` with the element's paint at this fragment, edges a pixel wide; in w its light
+        // floor (`PaintLookup::paint_shade`: see `paint_floor`).
+        paint_mix: fn(albedo: vec3) -> vec4 {
+            let dx = dFdx(self.v_paint.xyz)
+            let dy = dFdy(self.v_paint.xyz)
+            let dw = length(dx) + length(dy)
+            let hdr = self.paint_header()
+            if hdr < 0.0 { return vec4(albedo, 0.0) }
+            let h = self.paint_number(hdr)
+            let s = length(self.paint_texel(h + 3u).xyz)
+            return self.paint_shade(hdr, self.paint_frame(h, self.v_paint.xyz), self.paint_turn(h + 3u, cross(dx, dy)), dw * s, albedo)
+        }
+
+        // The least light a floored paint shows at, scene-referred: `share` of its colour as the
+        // exposure shows it, whatever the exposure (as a prelit map keeps its brightness).
+        paint_floor: fn(albedo: vec3, share: f32) -> vec3 {
+            return albedo * (share * self.lin_ctl.z)
+        }
 
         dl_term: fn(wp: vec3, n: vec3, lp: vec4, lc: vec4) -> vec3 {
             if lp.w <= 0.0 {
@@ -258,6 +405,40 @@ script_mod! {
                 k = k + 1.0
             }
             return dl
+        }
+
+        model_cascade_at: fn(light_p_ndl: vec4, geo_n: vec3) -> float {
+            return self.csm_vis(light_p_ndl.xyz, geo_n, light_p_ndl.w)
+        }
+
+        // RGB is baked lamp light, A is sun visibility. A chart lives on
+        // the instance, so copies in the same draw can use different sun sources.
+        model_lightmap_at: fn(light_p_ndl: vec4, geo_n: vec3, lm_uv: vec2, ground: vec4) -> vec4 {
+            let has_lm = step(0.000001, self.lm_rect.z)
+            let csm_on = self.csm_p.x >= 0.5
+            let settled = self.csm_p.x >= 1.5
+            var lm = vec4(0.0, 0.0, 0.0, 0.0)
+            if has_lm > 0.5 && (!csm_on || self.cluster_on < 0.5 || settled) {
+                lm = self.light_map.sample(lm_uv)
+            }
+            var sun = mix(1.0, smoothstep(0.2, 0.8, lm.w), has_lm)
+            if csm_on && (!settled || has_lm < 0.5) {
+                sun = self.model_cascade_at(light_p_ndl, geo_n)
+            } else if !csm_on && ground.z > 0.0 {
+                // With cascades off, a dynamic copy reads the ground shadow
+                // only below its blocker. Charted statics have v_lmg.z = 0.
+                let lmg = self.light_map.sample(ground.xy)
+                let top_g = self.lm_top_decode.x
+                    + self.top_map.sample(ground.xy).x * self.lm_top_decode.y
+                let occ_g = 1.0 - smoothstep(top_g - 0.15, top_g + 0.15, ground.w)
+                sun = sun * mix(1.0, smoothstep(0.2, 0.8, lmg.w), ground.z * occ_g)
+            }
+            // 0.9 = lightmap::LM_LAMP_CEIL, the atlas RGB decode.
+            return vec4(lm.xyz * (0.9 * has_lm) * (1.0 - self.cluster_on), sun)
+        }
+
+        model_lightmap: fn() -> vec4 {
+            return self.model_lightmap_at(self.v_csm, self.v_csm_n, self.v_lm_uv, self.v_lmg)
         }
 
         // Sun visibility with a lamp pool's fill of its own shadow folded in.
@@ -331,27 +512,42 @@ script_mod! {
 
         // Foliage wind (a layer with makepadShading.wind). A swaying layer
         // never morphs, so it rides the morph lanes: morph_ctl.w = -1 turns
-        // it on (morph_delta only reads w > 0.5) and morph_weights0 = (sway
-        // metres at the top, 1 / model height, wind clock s, leaf flutter).
-        // No new instance lane: the model stream is at the vertex-attribute
-        // limit. One world-space breeze for the whole forest: a slow sway
-        // plus a faster gust, both phased by the copy's position so
-        // neighbours never move in lockstep, bending more toward the top
-        // (flex = height^2), and a flutter on the leaves. The bend is taken
-        // into model space through the copy's own axes, so a yawed or
-        // scaled tree leans the same way as its neighbours.
+        // it on (morph_delta only reads w > 0.5); morph_weights0 = (sway
+        // metres at the top in a 6 m/s wind, 1 / model height, 0, leaf
+        // flutter metres), morph_weights1 and 2 = the world wind's state and
+        // scroll (SceneWind). No new instance lane: the model stream is at
+        // the vertex-attribute limit.
+        //
+        // The trunk leans with the wind where the copy stands, so a gust
+        // reaches each tree as it crosses the forest, and sways about that
+        // lean (more along the wind than across it); branches bob on a phase
+        // of their own, more toward their tips; leaves flutter along their
+        // card normal. All of it grows toward the top (flex = height^2) and
+        // with the local wind. The bend is taken into model space through
+        // the copy's own axes, so a yawed or scaled tree leans the same way
+        // as its neighbours.
         wind_bend: fn(pos: vec3) -> vec3 {
             let ax = (self.transform * vec4(1.0, 0.0, 0.0, 0.0)).xyz
             let ay = (self.transform * vec4(0.0, 1.0, 0.0, 0.0)).xyz
             let az = (self.transform * vec4(0.0, 0.0, 1.0, 0.0)).xyz
             let origin = (self.transform * vec4(0.0, 0.0, 0.0, 1.0)).xyz
-            let phase = origin.x * 0.11 + origin.z * 0.07
             let w = self.morph_weights0
-            let t = w.z
+            let clock = self.morph_weights1.w
+            let f = self.wind_push(self.scene_wind(origin.xz, self.morph_weights1, self.morph_weights2).xy)
+            let fl = length(f)
+            let fd = f / max(fl, 0.0001)
+            // Neighbours never sway in lockstep: a phase from where the copy
+            // stands (smooth, so a carried copy never jumps).
+            let phase = fract(origin.x * 0.071 + origin.z * 0.113)
             let h = clamp(pos.y * w.y, 0.0, 1.4)
-            let sway = (sin(t * 0.83 + phase) * 0.7 + sin(t * 2.1 + phase * 1.9) * 0.3 + 0.35) * h * h
-            let flutter = sin(t * 6.3 + dot(pos, vec3(3.7, 2.3, 4.1)) + phase) * w.w * h
-            let wd = vec3(0.8, 0.0, 0.6) * (sway * w.x)
+            let along = self.wind_wave(clock, 103.0, phase)
+            let across = self.wind_wave(clock, 79.0, phase + 0.37)
+            let lean = (f * (1.0 + 0.35 * along) + vec2(0.0 - fd.y, fd.x) * (0.15 * fl * across)) * (w.x * h * h)
+            let reach = clamp(length(pos.xz) * w.y * 2.0, 0.0, 1.0)
+            let bob = self.wind_wave(clock, 241.0, phase + dot(pos, vec3(0.19, 0.13, 0.17))) * (0.2 * fl * reach * h * w.x)
+            let wd = vec3(lean.x + fd.x * bob * 0.4, bob, lean.y + fd.y * bob * 0.4)
+            let flutter = self.wind_wave(clock, 523.0, phase + dot(pos, vec3(0.61, 0.37, 0.67))) * (w.w * fl * h)
+            let card = self.oct_decode(unpack2f16(self.geom.nrm))
             // Stepped-through grass and flowers lean away from the feet.
             var pd = vec3(0.0, 0.0, 0.0)
             if self.occ_eye.w > 0.0 {
@@ -362,7 +558,7 @@ script_mod! {
             }
             let s2 = max(dot(ax, ax), 0.000001)
             let bend = vec3(dot(ax, wd + pd), dot(ay, wd + pd), dot(az, wd + pd)) / s2
-            return pos + bend + vec3(flutter * 0.6, flutter * 0.4, flutter * 0.5) - vec3(0.0, abs(sway * w.x) * 0.12, 0.0)
+            return pos + bend + card * flutter - vec3(0.0, length(lean) * 0.12, 0.0)
         }
 
         vertex: fn() {
@@ -382,12 +578,14 @@ script_mod! {
             var er0 = vec3(1.0, 0.0, 0.0)
             var er1 = vec3(0.0, 1.0, 0.0)
             var er2 = vec3(0.0, 0.0, 1.0)
+            self.v_paint = vec4(pos, 0.0 - 1.0)
             if self.elem_ctl.w > 0.5 {
                 let lo = (ao_uv_b.x + ao_uv_b.y * 256.0) * 255.0
                 let hi = (ao_uv_b.z + ao_uv_b.w * 256.0) * 255.0
                 // The lane's low 20 bits are the element; the top 12 a host's render priority
                 // (Fab's coplanar part rank), which must not move the index.
                 let ei = floor(lo + modf(floor(hi + 0.5), 16.0) * 65536.0 + 0.5)
+                self.v_paint = vec4(pos, ei)
                 let stride = max(self.elem_ctl.z, 1.0)
                 let base = ei * stride
                 let f = self.elem_texel(base)
@@ -463,6 +661,8 @@ script_mod! {
             self.v_lmg = vec4(lg_uv.x, lg_uv.y, lg_in, dl_wp.y)
             self.v_csm = vec4(dl_wp.x, dl_wp.y, dl_wp.z, dp)
             self.v_csm_n = dl_n
+            let own_wp = (self.transform * vec4(self.csm_own.x, self.csm_own.y, self.csm_own.z, 1.0)).xyz
+            self.v_csm_own = dot(self.csm_rz0.xyz, own_wp - dl_wp) / max(self.csm_zw.x, 0.000001)
             self.v_uv = unpack2f16(self.geom.uv)
             // RGB is the material tint. Instance tint/hue is applied once the
             // complete texture × vertex albedo exists in the pixel stage.
@@ -502,24 +702,8 @@ script_mod! {
         // branch, so the sampler's own derivatives stay well defined.
         base_texel: fn() -> vec4 {
             var suv = self.v_uv
-            if self.tex_mag.x > 1.5 {
-                // A number plate (libs/model stencil_plate): the top half is
-                // a 7-glyph plate (6-dot glyph pitch from dot 2 of 45), the
-                // last three glyphs left blank for the number; the bottom
-                // half is "0123456789" on the same plate (from dot 2 of 63).
-                // Each copy's number rides color_adjust_ctl.w = -(1 + n); a
-                // blank glyph cell reads its digit from the strip.
-                let pu = clamp(self.v_uv.x, 0.0, 0.9999)
-                let pv = clamp(self.v_uv.y, 0.0, 0.9999)
-                suv = vec2(pu, pv * 0.5)
-                let cell = (pu * 45.0 - 1.5) / 6.0
-                let n = max(0.0 - self.color_adjust_ctl.w - 1.0, 0.0)
-                if cell >= 4.0 && cell < 7.0 && self.color_adjust_ctl.w < -0.5 {
-                    let k = floor(cell) - 4.0
-                    let digit = floor(n / pow(10.0, 2.0 - k)) - floor(n / pow(10.0, 3.0 - k)) * 10.0
-                    suv = vec2((1.5 + 6.0 * digit + 6.0 * fract(cell)) / 63.0, 0.5 + pv * 0.5)
-                }
-                return self.tex.sample(suv)
+            if self.tex_mag.x > 2.5 {
+                return self.msdf_texel(self.v_uv, srgb_to_linear(self.v_tint.xyz), self.color_adjust_ctl.w, self.tex_mag.x - 3.0)
             }
             if self.tex_mag.x > 0.5 {
                 let tsz = self.tex.size()
@@ -532,20 +716,35 @@ script_mod! {
             return self.tex.sample_repeat(suv)
         }
 
+        host_cut_at: fn(wp: vec3, element: float) {
+            if dot(self.host_clip.xyz, wp) + self.host_clip.w < 0.0 { self.clip() }
+            let p = vec4(wp, 1.0)
+            if max(max(abs(dot(self.host_box0, p)), abs(dot(self.host_box1, p))), abs(dot(self.host_box2, p))) > 1.0 {
+                if element < 0.0 || self.paint_elem_at(element, 3u).w > 0.0 - 0.5 { self.clip() }
+            }
+        }
+        host_cut: fn() {
+            self.host_cut_at(self.v_csm.xyz, self.v_paint.w)
+        }
+
+        model_screen_uv: fn(spos: vec4) -> vec2 {
+            let sp = spos.xy / max(spos.w, 0.000001)
+            return vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5)
+        }
+
         // Crossfade windows (stream.rs `Dither`, the model chains' and the
         // stand-ins' dissolves): a screen-space noise window. 0 = no
         // dither; else 1 + lo8 * 256 + hi8 and a pixel shows only while
         // lo <= noise < hi, so the two levels of a transition cover
         // complementary pixels.
-        door_window: fn() {
+        door_window_at: fn(spos: vec4) {
             if self.color_adjust_ctl.w > 0.5 {
-                let dsp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
                 // A cell grid commensurate with no real target: two draws
                 // that must cover complementary pixels read the same cell
                 // (at 1920 cells a 2720-px target put every 17th column's
                 // centre exactly on a cell edge, where the two meshes'
                 // interpolated positions round apart: a hole in both).
-                let dpx = floor(vec2(dsp.x * 0.5 + 0.5, 0.5 - dsp.y * 0.5) * vec2(1913.37, 1071.93))
+                let dpx = floor(self.model_screen_uv(spos) * vec2(1913.37, 1071.93))
                 let dn = fract(52.9829189 * fract(dot(dpx, vec2(0.06711056, 0.00583715))))
                 let dv = self.color_adjust_ctl.w - 1.0
                 let dlo = floor(dv / 256.0)
@@ -553,22 +752,29 @@ script_mod! {
                 if dn < dlo / 255.0 || dn >= dhi / 255.0 { self.clip() }
             }
         }
+        door_window: fn() {
+            self.door_window_at(self.v_spos)
+        }
 
-        pixel: fn() {
-            self.door_window()
+        occluder_fade_at: fn(wp: vec3, spos: vec4) {
             if self.occ_focus.w > 0.0 {
                 let oe = self.occ_eye.xyz
                 let of = self.occ_focus.xyz - oe
                 let ol = max(length(of), 0.001)
-                let op = self.v_csm.xyz - oe
+                let op = wp - oe
                 let ot = clamp(dot(op, of) / ol, 0.0, ol - self.occ_focus.w)
                 let orad = length(op - of * (ot / ol))
                 let ocone = 0.55 + 0.22 * (ol - ot)
                 let ofade = max((1.0 - smoothstep(ocone, ocone + 0.5, orad)) * step(0.0, ol - self.occ_focus.w - dot(op, of) / ol), 1.0 - clamp(length(op) / 1.2, 0.0, 1.0))
-                let osp = self.v_spos.xy / max(self.v_spos.w, 0.000001)
-                let opx = floor(vec2(osp.x * 0.5 + 0.5, 0.5 - osp.y * 0.5) * vec2(1920.0, 1080.0))
+                let opx = floor(self.model_screen_uv(spos) * vec2(1920.0, 1080.0))
                 if fract(52.9829189 * fract(dot(opx, vec2(0.06711056, 0.00583715)))) < ofade * 0.8 { self.clip() }
             }
+        }
+
+        pixel: fn() {
+            self.host_cut()
+            self.door_window()
+            self.occluder_fade_at(self.v_csm.xyz, self.v_spos)
             // Atlas x vertex tint. Kenney ships both conventions — most packs
             // UV-map into one colormap (tint = white), nature-kit and friends
             // carry no texture and colour per material (atlas = white 1x1).
@@ -579,15 +785,20 @@ script_mod! {
             let tex = self.base_texel()
             // BUILD punch-through: palette 255 / magenta is the overlay key.
             let magenta = (tex.x > 0.75) && (tex.z > 0.75) && (tex.y < 0.22)
-            if tex.w < 0.5 || magenta {
+            if tex.w < 0.5 || (magenta && self.tex_mag.x < 2.5) {
                 self.clip()
             }
             let base = self.to_scene(vec3(tex.x, tex.y, tex.z))
+            var material_tint = self.to_scene(self.v_tint.xyz)
+            if self.tex_mag.x > 2.5 { material_tint = vec3(1.0, 1.0, 1.0) }
             var albedo = self.color_adjust(
-                base * self.to_lin(self.v_tint.xyz),
+                // the vertex tint is encoded like a texel: both scene-referred lanes decode it
+                base * material_tint,
                 self.tint,
                 self.color_adjust_ctl
             )
+            let painted = self.paint_mix(albedo)
+            albedo = painted.xyz
             // Detail: blendFunc GL_DST_COLOR GL_SRC_COLOR = 2 * dest * src.
             // Mean-127 overlay is identity; far mips go gray and drop out.
             if self.detail_st.x > 0.001 {
@@ -635,50 +846,16 @@ script_mod! {
                 let suv = vec2(sp.x * 0.5 + 0.5, 0.5 - sp.y * 0.5)
                 sao = 1.0 - (1.0 - self.ssao_map.sample_nearest(suv).x) * self.ssao_ctl.x
             }
-            // Baked light: A gates the analytic sun through a smoothstep over
-            // the signed-distance field — the penumbra width is the decode
-            // WINDOW ([`LM_SUN_SOFT`]), a runtime knob, not a bake product.
-            // RGB adds the lamps (x2: half range stored for overbright).
-            //
-            // Realtime cascades with clustered lamps use none of it: the
-            // cascades replace both sun gates below (mixed in by csm_p.x = 1)
-            // and the atlas lamps are multiplied out by cluster_on, so the
-            // three reads are skipped (a uniform branch).
-            var lm = vec4(0.0, 0.0, 0.0, 0.0)
-            var sun_vis_g = 1.0
-            if self.csm_p.x < 0.5 || self.cluster_on < 0.5 {
-                lm = self.light_map.sample(self.v_lm_uv)
-                // Dynamics gate their sun through the GROUND region instead
-                // (statics have v_lmg.z = 0, dynamics have lm_rect = 0, so the
-                // two gates never both engage). The shadow-top plane rejects
-                // the ground's shadow for vertices ABOVE the blocker along the
-                // sun ray: a fence rail shades shins, never the head over it.
-                let lmg = self.light_map.sample(self.v_lmg.xy)
-                let top_g = self.lm_top_decode.x
-                    + self.top_map.sample(self.v_lmg.xy).x * self.lm_top_decode.y
-                let occ_g = 1.0 - smoothstep(top_g - 0.15, top_g + 0.15, self.v_lmg.w)
-                sun_vis_g = mix(1.0, smoothstep(0.2, 0.8, lmg.w), self.v_lmg.z * occ_g)
-            }
-            let has_lm = step(0.000001, self.lm_rect.z)
-            let sun_vis = mix(1.0, smoothstep(0.2, 0.8, lm.w), has_lm)
-            // Realtime: the cascades replace BOTH baked gates (own chart
-            // and ground projection) — one receive path for every family.
-            let sun_all = mix(
-                sun_vis * sun_vis_g,
-                self.csm_vis(self.v_csm.xyz, self.v_csm_n, self.v_csm.w),
-                self.csm_p.x
-            )
-            // 0.9 = lightmap::LM_LAMP_CEIL — the atlas RGB decode.
-            let lamps = lm.xyz * (0.9 * has_lm) * (1.0 - self.cluster_on)
+            let lm = self.model_lightmap()
             // Local light — baked pools plus the per-frame slots — reaches
             // this fragment WITHOUT the sun's shadow term, because a shadow
             // is the absence of SUN and of nothing else. Over its bright core
             // a pool additionally fills that shadow back in, so a lamp drowns
             // out the streak its own pole throws across its own pool:
             // lightmap::lamp_shadow_fill.
-            var local = lamps + self.v_dl
+            var local = lm.xyz + self.v_dl
             if self.cluster_on > 0.5 { local = self.cluster_sum(self.v_csm.xyz, self.v_csm_n) }
-            let sun_lit = self.sun_filled(sun_all, local)
+            let sun_lit = self.sun_filled(lm.w, local)
             let analytic = self.gi_ambient(self.v_csm.xyz,self.v_csm_n,self.v_ambient) * (ao * sao)
                 + self.v_direct * (ao_direct * sun_lit)
                 + local * ao_direct
@@ -707,6 +884,8 @@ script_mod! {
                 let cap = max(max(lit.x, max(lit.y, lit.z)) * 3.0, 0.12)
                 lit = lit + glow * min(1.0, cap / max(glow.x, 0.0001))
             }
+            // A floored paint (a support tint) reads where the light falls short: under an overhang.
+            lit = max(lit, self.paint_floor(albedo, painted.w))
             // AO DEBUG: show baked occlusion alone, contrast-stretched. AO
             // lives in [AO_FLOOR, 1] (0.52..1), so raw it is a wash of pale
             // greys and judging whether a 90-degree corner actually darkens is
@@ -734,7 +913,7 @@ script_mod! {
             // so a faint lamp or a misplaced shadow reads instantly.
             if self.lm_debug > 0.5 {
                 return vec4(
-                    mix(vec3(0.6, 0.1, 0.1), vec3(0.1, 0.6, 0.1), sun_lit) + lamps,
+                    mix(vec3(0.6, 0.1, 0.1), vec3(0.1, 0.6, 0.1), sun_lit) + lm.xyz,
                     1.0
                 )
             }

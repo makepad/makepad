@@ -459,6 +459,8 @@ pub struct LmLight {
     /// Request a budgeted realtime shadow. Unallocated requests are omitted
     /// rather than silently lighting through walls.
     pub shadows: bool,
+    /// Participates in the optional volume-fog march.
+    pub volumetric: bool,
     /// A rectangular area light (clustered lighting only): `pos` is the
     /// rectangle's centre and `dir` the side it emits from. The atlas bake
     /// and the per-vertex lamp slots treat it as a point at its centre.
@@ -496,9 +498,20 @@ impl Default for LmLight {
 }
 
 impl LmLight {
+    /// Contribution near the view: inverse-square intensity, with a soft
+    /// penalty beyond the light's reach. No eye (XR world grid) ranks by intensity.
+    pub(crate) fn view_contribution(&self, eye: Option<Vec3f>) -> f32 {
+        let intensity = self.color.x.max(self.color.y).max(self.color.z).max(0.0);
+        let Some(eye) = eye else { return intensity };
+        let d2 = (self.pos - eye).length_squared();
+        let r2 = self.radius * self.radius;
+        let reach = r2 / d2.max(r2).max(f32::MIN_POSITIVE);
+        intensity * reach / d2.max(0.0001)
+    }
+
     /// An omnidirectional light.
     pub fn omni(pos: Vec3f, color: Vec3f, radius: f32) -> Self {
-        LmLight { pos, color, radius, dir: Vec3f { x: 0.0, y: -1.0, z: 0.0 }, spot: 0.0, cone: None, shadows: false, area: None }
+        LmLight { pos, color, radius, dir: Vec3f { x: 0.0, y: -1.0, z: 0.0 }, spot: 0.0, cone: None, shadows: false, volumetric: false, area: None }
     }
 }
 
@@ -507,6 +520,7 @@ impl LmLight {
 /// and the chart shape — its "rays" are depth-map compares against the
 /// model's rasterized GPU geometry.
 pub struct LmMeshSource {
+    pub(crate) chart_key: u64,
     /// Triangles + bounds. Positions/indices live inside.
     pub caster: MeshRaycaster,
     /// Per-vertex chart uv into the model's own AO layout, 0..1.
@@ -517,6 +531,33 @@ pub struct LmMeshSource {
     /// scaled by [`LM_MESH_SCALE`].
     pub ao_w: usize,
     pub ao_h: usize,
+}
+
+impl LmMeshSource {
+    pub(crate) fn new(
+        caster: MeshRaycaster,
+        ao_uv: Vec<[f32; 2]>,
+        albedo: Vec<Vec3f>,
+        ao_w: usize,
+        ao_h: usize,
+    ) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut chart = DefaultHasher::new();
+        (ao_w, ao_h, caster.positions().len()).hash(&mut chart);
+        for p in caster.positions() {
+            chart.write_u32(p.x.to_bits());
+            chart.write_u32(p.y.to_bits());
+            chart.write_u32(p.z.to_bits());
+        }
+        caster.indices().hash(&mut chart);
+        ao_uv.len().hash(&mut chart);
+        for &[u, v] in &ao_uv {
+            chart.write_u32(u.to_bits());
+            chart.write_u32(v.to_bits());
+        }
+        Self { chart_key: chart.finish(), caster, ao_uv, albedo, ao_w, ao_h }
+    }
 }
 
 /// One placed copy of a model.
@@ -1138,13 +1179,15 @@ mod tests {
         }
     }
 
-    /// The four shader composites solve the same fill against the same
-    /// constant. The number lives twice — once as [`LM_LAMP_SHADOW_FILL_AT`],
-    /// once as a literal in each `sun_filled`, because a shader function
-    /// cannot read a Rust const — so pin them together: a lamp that fills to a
-    /// different depth on terrain than on a wall is the bug this catches.
+    /// All four implementations of `sun_filled` use [`LM_LAMP_SHADOW_FILL_AT`]
+    /// so the same lamp fills a sun shadow equally on a wall and on terrain.
     #[test]
     fn every_composite_fills_the_sun_shadow_from_the_same_constant() {
+        use crate::renderer::variants::{variant_object, Features};
+        use crate::shaders::{compile_scene_webgl2, lowered_fn_body};
+        use makepad_draw::makepad_platform::makepad_script::script_eval;
+        use makepad_draw::*;
+
         let src = crate::shaders::SHADER_SOURCE;
         let at = format!("/ {LM_LAMP_SHADOW_FILL_AT:.3}, 0.0, 1.0)");
         assert_eq!(
@@ -1157,13 +1200,39 @@ mod tests {
             4,
             "a sun_filled declaration appeared or vanished"
         );
-        // DrawSceneCube, DrawSceneSkinned, DrawScenePbr (inherited),
-        // DrawSceneSkinnedGpu and DrawSceneTerrain each call it once.
+        // DrawSceneCube, DrawSceneSkinned, DrawSceneSkinnedGpu, DrawSceneTerrain
+        // and the shared PBR composition each call sun_filled once. Stock PBR
+        // and its reflections variant both go through shade_mr_surface_at.
         assert_eq!(
             src.matches("self.sun_filled(").count(),
             5,
             "a composite stopped filling the sun shadow, or gained a call"
         );
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            makepad_draw::script_mod(vm);
+            vm.heap_mut().new_module(id!(prelude));
+            script_eval!(vm, { mod.prelude.widgets_internal = {
+                ..mod.std, ..mod.pod, ..mod.math, ..mod.sdf, ..mod.shader, draw:mod.draw
+            } });
+            vm.heap_mut().new_module(id!(widgets));
+            crate::script_mod(vm);
+            let stock = script_eval!(vm, { mod.draw.DrawScenePbr }).as_object().expect("stock PBR");
+            let features = Features { reflections: true, ..Default::default() };
+            let reflections = variant_object(vm, stock, features, true).expect("opaque PBR reflections variant");
+            for (name, program) in [("stock PBR", stock), ("PBR reflections", reflections)] {
+                let shader = compile_scene_webgl2(vm, program, name);
+                let fragment = shader.view().glsl_fragment;
+                for (caller, callee) in [
+                    ("shade_mr_surface", "io_shade_mr_surface_at("),
+                    ("shade_mr_surface_at", "io_sun_filled("),
+                ] {
+                    let body = lowered_fn_body(fragment, caller).unwrap_or_else(|| panic!("{name} lost {caller}"));
+                    assert!(body.contains(callee), "{name}: {caller} lost its call to {callee}");
+                }
+            }
+        });
     }
 
     /// The other half of "a lamp lights its street at any scale": the near
@@ -1308,18 +1377,18 @@ mod tests {
             Vec3f { x: 0.0, y: 0.0, z: 8.0 },
         ];
         let indices = vec![0, 1, 2, 0, 2, 3];
-        let source = std::sync::Arc::new(LmMeshSource {
-            caster: crate::ao::MeshRaycaster::new(
+        let source = std::sync::Arc::new(LmMeshSource::new(
+            crate::ao::MeshRaycaster::new(
                 positions,
                 indices,
                 Vec3f { x: 0.0, y: 0.0, z: 0.0 },
                 Vec3f { x: 8.0, y: 0.0, z: 8.0 },
             ),
-            ao_uv: vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]],
-            albedo: Vec::new(),
-            ao_w: 128,
-            ao_h: 128,
-        });
+            vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]],
+            Vec::new(),
+            128,
+            128,
+        ));
         let inst = LmMeshInstance { source, transform: Mat4f::identity() };
         let d = chart_density(&inst, 64, 64);
         assert!((d - 4.0).abs() < 0.05, "density {d}, expected 4.0");

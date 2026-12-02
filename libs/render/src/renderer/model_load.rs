@@ -2,7 +2,106 @@
 
 use super::*;
 
+impl UploadedStaticPreview {
+    /// Assign a pick id to the geometry of a named layer in this asset and its LODs.
+    /// Copies of the asset share these index ranges just as they share its geometry.
+    pub fn set_layer_pick_id(&self, cx: &mut Cx, layer: &str, id: u32) {
+        let mut assign = |geometry: &Geometry, material: &LayerMaterial| {
+            if material.name.as_ref() == layer {
+                geometry.set_pick_ranges(cx, &mut vec![[0, id]]);
+            }
+        };
+        assign(&self.geometry, &self.material);
+        for (geometry, _, _, _, material) in self.extra_draws.iter()
+            .chain(self.anim_parts.iter().flat_map(|p| p.draws.iter()))
+            .chain(self.driven_parts.iter().flat_map(|p| p.draws.iter()))
+        {
+            assign(geometry, material);
+        }
+        for (_, lod) in &self.lods { lod.set_layer_pick_id(cx, layer, id); }
+    }
+}
+
 impl Renderer {
+    /// Keys held by this renderer's content cache, for host residency reconciliation.
+    pub fn cached_texture_keys(&self) -> impl Iterator<Item = u64> + '_ {
+        self.texture_cache.keys().copied()
+    }
+
+    /// Changes to resident model pictures, including a replacement under the same name.
+    pub fn model_asset_revision(&self) -> u64 { self.model_asset_revision }
+
+    /// Whether this renderer's content cache holds a texture under `key`.
+    pub fn holds_texture(&self, key: u64) -> bool {
+        self.texture_cache.contains_key(&key)
+    }
+
+    /// Write `prepared`, levels `level..` of the chain stored under `stored`, into the cached
+    /// texture under content key `key`, in place: every model sharing it draws the new chain
+    /// (another first mip, size or format) from the next frame. False when this renderer holds
+    /// no texture under `key`.
+    pub fn retune_texture(&mut self, cx: &mut Cx, key: u64, stored: &[u64], level: usize, prepared: crate::material_surface::PreparedTexture) -> bool {
+        let Some(texture) = self.texture_cache.get(&key) else { return false };
+        let compressed = prepared.compressed.is_some();
+        prepared.retune(cx, texture);
+        crate::texture_restore::note(cx, texture, compressed, stored, level, key);
+        self.model_asset_revision = self.model_asset_revision.wrapping_add(1);
+        true
+    }
+
+    /// Every texture this renderer's models draw with (a texture shared by several appears
+    /// once per binding).
+    fn for_each_model_texture(&self, f: &mut dyn FnMut(&Texture)) {
+        fn walk(m: &LoadedModel, f: &mut dyn FnMut(&Texture)) {
+            let mut layer = |t: &Texture, d: &Texture, mat: &LayerMaterial| {
+                f(t);
+                f(d);
+                f(&mat.orm);
+                if let Some(s) = &mat.surface {
+                    for t in [&s.normal, &s.occlusion, &s.emissive] { f(t); }
+                    if let Some(p) = &s.splat {
+                        for t in [&p.albedo, &p.normal, &p.weights] { f(t); }
+                    }
+                }
+            };
+            layer(&m.texture, &m.detail, &m.material);
+            for (_, t, d, _, mat) in m.extra_draws.iter()
+                .chain(m.anim_parts.iter().flat_map(|p| p.draws.iter()))
+                .chain(m.driven_parts.iter().flat_map(|p| p.draws.iter()))
+            {
+                layer(t, d, mat);
+            }
+            for (_, lod) in &m.lods {
+                walk(lod, f);
+            }
+        }
+        for (_, m) in &self.static_models {
+            walk(m, f);
+        }
+    }
+
+    /// Once per scene draw: on the first draw on a replaced GPU device, and after models were
+    /// installed, the textures this renderer's models hold that dropped their CPU chain on an
+    /// earlier device are remade from their stored forms ([`crate::texture_restore`]); finished
+    /// remakes land, and frames keep coming while they run.
+    pub(super) fn restore_textures(&mut self, cx: &mut Cx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let generation = cx.gpu_device_generation();
+            let replaced = self.device_generation.replace(generation) != Some(generation);
+            if (std::mem::take(&mut self.restore_walk) || replaced) && crate::texture_restore::any_held() {
+                let mut textures = Vec::new();
+                self.for_each_model_texture(&mut |t| textures.push(t.clone()));
+                crate::texture_restore::restore_stale(cx, textures.iter());
+            }
+            if crate::texture_restore::poll(cx) {
+                cx.redraw_all();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
+    }
+
     /// Load a stock prop onto the GPU under `id`, idempotent. `png` is the
     /// pack atlas, shared by every model in that pack.
     pub fn load_model(
@@ -108,8 +207,10 @@ impl Renderer {
         let ao=uploaded.ao.clone();
         let model = Self::uploaded_static_model(uploaded);
         self.model_lod_chains_dirty = true;
+        self.restore_walk = true;
         let previous = if let Some(at) = at { Some(std::mem::replace(&mut self.static_models[at].1, model)) }
             else { self.static_models.push((id.to_string(), model)); if transient { self.preview_new.insert(id.to_string()); } None };
+        let previous_layers = previous.as_ref().and_then(|m| m.ordinary_shadow_bounds.clone());
         let old_ao_key = self.model_pack.iter().find(|(key, _)| key == id).map(|(_, key)| key.clone());
         self.model_pack.retain(|(key, _)| key != id);
         if let Some(ao)=ao{self.ao_textures.retain(|(key,_)|key!=id);self.ao_textures.push((id.to_string(),ao));self.model_pack.push((id.to_string(),id.to_string()));}
@@ -120,17 +221,46 @@ impl Renderer {
         } else {
             self.preview_originals.remove(id);
         }
-        self.rebuild_csm_static_casters();
+        self.static_model_changed(id, previous_layers);
         Some(triangles)
     }
 
+    /// The host chooses the first mip to upload per texture content key (0 keeps the whole
+    /// chain). Clamped to `PreparedTexture::deepest_first_level`; asked only on upload,
+    /// never on a texture-cache hit, so changing the hook does not retune resident textures.
+    pub fn set_texture_first_level(&mut self, hook: Option<std::rc::Rc<dyn Fn(u64) -> usize>>) {
+        self.texture_first_level = hook;
+    }
+
     pub fn upload_static_preview(&mut self, cx:&mut Cx, prepared:PreparedStaticPreview)->UploadedStaticPreview {
+        use std::sync::atomic::Ordering::Relaxed;
+        use crate::material_surface::UPLOAD_UI;
+        let started=crate::material_surface::work_clock();
+        let uploaded=self.upload_static_preview_levels(cx,prepared);
+        let micros=crate::material_surface::work_micros(started);
+        UPLOAD_UI[0].fetch_add(1,Relaxed);UPLOAD_UI[1].fetch_add(micros,Relaxed);UPLOAD_UI[2].fetch_max(micros,Relaxed);
+        uploaded
+    }
+
+    /// [`Self::upload_static_preview`] for one model and, recursively, its distance levels.
+    fn upload_static_preview_levels(&mut self, cx:&mut Cx, prepared:PreparedStaticPreview)->UploadedStaticPreview {
         // Identical images (within this model, and across every model and
         // chunk already resident) share one GPU texture.
         let cache=&mut self.texture_cache;
-        fn shared(cx:&mut Cx,cache:&mut std::collections::HashMap<u64,Texture>,prepared:std::sync::Arc<crate::material_surface::PreparedTexture>)->Texture{
+        let first_level: &dyn Fn(u64)->usize=self.texture_first_level.as_deref().unwrap_or(&|_|0);
+        fn shared(cx:&mut Cx,cache:&mut std::collections::HashMap<u64,Texture>,prepared:std::sync::Arc<crate::material_surface::PreparedTexture>,first_level:&dyn Fn(u64)->usize)->Texture{
             if let Some(texture)=cache.get(&prepared.hash){return texture.clone();}
-            std::sync::Arc::try_unwrap(prepared).unwrap_or_else(|arc|(*arc).clone()).upload_cached(cx,cache)
+            let k=first_level(prepared.hash).min(prepared.deepest_first_level());
+            let (hash,stored,compressed)=(prepared.hash,prepared.stored,prepared.compressed.is_some());
+            let texture=if k>0 {
+                let reduced=prepared.from_level(k);
+                crate::material_surface::UPLOAD_UI[3].fetch_add(reduced.bytes(),std::sync::atomic::Ordering::Relaxed);
+                reduced.upload_cached(cx,cache)
+            } else {
+                std::sync::Arc::try_unwrap(prepared).unwrap_or_else(|arc|(*arc).clone()).upload_cached(cx,cache)
+            };
+            crate::texture_restore::note(cx,&texture,compressed,stored.as_slice(),k,hash);
+            texture
         }
         let mut upload=|layer:PreparedStaticLayer| {
             let geometry=Geometry::new(cx);geometry.update(cx,layer.indices,layer.vertices);
@@ -138,13 +268,16 @@ impl Renderer {
             // Surface maps (normal, occlusion, emissive) share by content too:
             // terrain tiles carry the same material maps.
             let surface=layer.surface.map(|s|crate::material_surface::UploadedSurface{definition:std::sync::Arc::new(s.definition),
-                normal:shared(cx,cache,std::sync::Arc::new(s.normal)),occlusion:shared(cx,cache,std::sync::Arc::new(s.occlusion)),emissive:shared(cx,cache,std::sync::Arc::new(s.emissive)),
-                splat:s.splat.map(|p|p.upload(cx,cache))});
-            let material=LayerMaterial{surface,metallic:if shiny{layer.pbr.metallic}else{0.0},roughness:layer.pbr.roughness,
-                orm:shared(cx,cache,layer.orm),orm_on:layer.orm_on,mag_nearest:layer.pbr.mag_nearest,cutout:layer.cutout};
-            (std::rc::Rc::new(geometry),shared(cx,cache,layer.texture),shared(cx,cache,layer.detail),layer.detail_scale,material)
+                normal:shared(cx,cache,std::sync::Arc::new(s.normal),first_level),occlusion:shared(cx,cache,std::sync::Arc::new(s.occlusion),first_level),emissive:shared(cx,cache,std::sync::Arc::new(s.emissive),first_level),
+                splat:s.splat.map(|p|p.upload(cx,cache,first_level))});
+            let material=LayerMaterial{name:layer.name,traced_required:None,surface,metallic:if shiny{layer.pbr.metallic}else{0.0},roughness:layer.pbr.roughness,
+                orm:shared(cx,cache,layer.orm,first_level),orm_on:layer.orm_on,mag_nearest:layer.pbr.mag_nearest,cutout:layer.cutout};
+            (std::rc::Rc::new(geometry),shared(cx,cache,layer.texture,first_level),shared(cx,cache,layer.detail,first_level),layer.detail_scale,material)
         };
         let wants_pbr=!prepared.prelit&&(prepared.main.orm_on||prepared.main.pbr.is_shiny()||prepared.extra.iter().any(|l|l.orm_on||l.pbr.is_shiny())||prepared.anim_parts.iter().flat_map(|p|&p.draws).chain(prepared.driven_parts.iter().flat_map(|p|&p.draws)).any(|l|l.orm_on||l.pbr.is_shiny()));
+        let stand_in=std::iter::once(&prepared.main).chain(&prepared.extra)
+            .filter(|l|l.surface.as_ref().is_some_and(|s|s.definition.impostor>0.0))
+            .find_map(|l|super::prepared::stand_in_centre(&l.vertices));
         let (geometry,texture,detail,detail_scale,material)=upload(prepared.main);
         let extra_draws=prepared.extra.into_iter().map(&mut upload).collect();
         let anim_parts=prepared.anim_parts.into_iter().map(|part|LoadedAnimPart{def:part.def,collider:part.collider,
@@ -159,18 +292,18 @@ impl Renderer {
         let sdf=prepared.sdf.map(|atlas|Self::upload_sdf_atlas(cx,atlas));
         let bake_geometry=prepared.bake_stream.map(|(indices,vertices)|{let g=Geometry::new(cx);g.update(cx,indices,vertices);std::rc::Rc::new(g)});
         let morph=prepared.morph.map(|m|m.upload(cx));
-        let lods=prepared.lods.into_iter().map(|(distance,model)|(distance,self.upload_static_preview(cx,model))).collect();
-        UploadedStaticPreview{lods,morph,ao,sdf,bake_geometry,lm_source:prepared.lm_source,emitters:prepared.emitters,geometry,texture,detail,detail_scale,material,wants_pbr,
-            prelit:prepared.prelit,triangles:prepared.mesh_indices.len()/3,min:prepared.min,max:prepared.max,
+        let lods=prepared.lods.into_iter().map(|(distance,model)|(distance,self.upload_static_preview_levels(cx,model))).collect();
+        UploadedStaticPreview{lods,ordinary_shadow_bounds:None,morph,ao,sdf,bake_geometry,lm_source:prepared.lm_source,emitters:prepared.emitters,geometry,texture,detail,detail_scale,material,wants_pbr,
+            prelit:prepared.prelit,triangles:prepared.mesh_indices.len()/3,min:prepared.min,max:prepared.max,stand_in,
             authored_collisions:prepared.authored_collisions,collider_parts:prepared.collider_parts,occluder_parts:prepared.occluder_parts,positions:prepared.positions,indices:prepared.mesh_indices,
             extra_draws,anim_parts,driven_parts,sky,liquids:prepared.liquids}
     }
     pub(super) fn uploaded_static_model(uploaded:UploadedStaticPreview)->LoadedModel {
         LoadedModel{lods:uploaded.lods.into_iter().map(|(distance,model)|(distance,Self::uploaded_static_model(model))).collect(),morph:uploaded.morph,prepared_sdf:Some(uploaded.sdf),emitters:uploaded.emitters,geometry:uploaded.geometry,texture:uploaded.texture,detail:uploaded.detail,detail_scale:uploaded.detail_scale,
             extra_draws:uploaded.extra_draws,material:uploaded.material,wants_pbr:uploaded.wants_pbr,prelit:uploaded.prelit,triangles:uploaded.triangles,
-            min:uploaded.min,max:uploaded.max,authored_collisions:uploaded.authored_collisions,collider_parts:uploaded.collider_parts,occluder_parts:uploaded.occluder_parts,
+            min:uploaded.min,max:uploaded.max,stand_in:uploaded.stand_in,authored_collisions:uploaded.authored_collisions,collider_parts:uploaded.collider_parts,occluder_parts:uploaded.occluder_parts,
             anim_parts:uploaded.anim_parts,driven_parts:uploaded.driven_parts,sky:uploaded.sky,liquids:uploaded.liquids,mesh_positions:uploaded.positions,mesh_indices:uploaded.indices,
-            lm_source:uploaded.lm_source,bake_geometry:uploaded.bake_geometry}
+            ordinary_shadow_bounds:uploaded.ordinary_shadow_bounds,lm_source:uploaded.lm_source,bake_geometry:uploaded.bake_geometry}
     }
 
     /// Register pre-uploaded generated geometry. Payload clones contain only
@@ -181,15 +314,54 @@ impl Renderer {
         let ao=uploaded.ao.clone();
         let model = Self::uploaded_static_model(uploaded);
         self.model_lod_chains_dirty = true;
-        if let Some((_, old)) = self.static_models.iter_mut().find(|(key, _)| key == id) { *old = model; }
-        else { self.static_models.push((id.to_string(), model)); }
+        self.restore_walk = true;
+        let previous_layers = if let Some((_, old)) = self.static_models.iter_mut().find(|(key, _)| key == id) {
+            std::mem::replace(old, model).ordinary_shadow_bounds
+        } else {
+            self.static_models.push((id.to_string(), model));
+            None
+        };
         self.model_pack.retain(|(key, _)| key != id);
         if let Some(ao)=ao{self.ao_textures.retain(|(key,_)|key!=id);self.ao_textures.push((id.to_string(),ao));self.model_pack.push((id.to_string(),id.to_string()));}
         self.preview_originals.remove(id);
         self.preview_new.remove(id);
-        self.rebuild_csm_static_casters();
+        self.static_model_changed(id, previous_layers);
         self.prune_texture_cache();
         triangles
+    }
+
+    fn static_model_changed(&mut self, id: &str, previous_layers: Option<std::rc::Rc<super::lights::OrdinaryShadowBounds>>) {
+        self.model_asset_revision = self.model_asset_revision.wrapping_add(1);
+        let placed_static = self.placed_models.live().any(|(_, copy)| !copy.dynamic && copy.model == id);
+        if placed_static {
+            self.models_gi_rev = self.models_gi_rev.wrapping_add(1);
+        }
+        let model = self.static_models.iter().find(|(name, _)| name == id);
+        let layers = model.and_then(|(_, m)| m.ordinary_shadow_bounds.as_ref());
+        let layers_changed = previous_layers.as_ref().map(std::rc::Rc::as_ptr) != layers.map(std::rc::Rc::as_ptr);
+        let chart = model
+            .filter(|(_, model)| model.morph.is_none())
+            .and_then(|(_, model)| model.lm_source.as_ref())
+            .map(|source| source.chart_key);
+        let chart_changed = self.lm_model_charts.get(id).copied() != chart;
+        if chart_changed {
+            if let Some(key) = chart {
+                self.lm_model_charts.insert(id.to_owned(), key);
+            } else {
+                self.lm_model_charts.remove(id);
+            }
+        }
+        if placed_static && (chart_changed || layers_changed) {
+            self.models_rev = self.models_rev.wrapping_add(1);
+        }
+        if placed_static && layers_changed {
+            // The old job can still *draw* its casters during the settle
+            // debounce. Rejecting only its eventual delivery is too late.
+            self.gpu_baker.enter_realm();
+            self.clear_delivered_lightmap();
+            self.lm_kick_key = None;
+        }
+        self.rebuild_csm_static_casters();
     }
 
     /// Drop cached textures no loaded model references any more (the cache's
@@ -199,34 +371,14 @@ impl Renderer {
         if self.texture_cache.is_empty() {
             return;
         }
-        fn collect(m: &LoadedModel, out: &mut Vec<TextureId>) {
-            let mut layer = |t: &Texture, d: &Texture, mat: &LayerMaterial| {
-                out.push(t.texture_id());
-                out.push(d.texture_id());
-                out.push(mat.orm.texture_id());
-                if let Some(s) = &mat.surface {
-                    out.extend([s.normal.texture_id(), s.occlusion.texture_id(), s.emissive.texture_id()]);
-                    if let Some(p) = &s.splat {
-                        out.extend([p.albedo.texture_id(), p.normal.texture_id(), p.weights.texture_id()]);
-                    }
-                }
-            };
-            layer(&m.texture, &m.detail, &m.material);
-            for (_, t, d, _, mat) in m.extra_draws.iter()
-                .chain(m.anim_parts.iter().flat_map(|p| p.draws.iter()))
-                .chain(m.driven_parts.iter().flat_map(|p| p.draws.iter()))
-            {
-                layer(t, d, mat);
-            }
-            for (_, lod) in &m.lods {
-                collect(lod, out);
-            }
-        }
         let mut live = Vec::new();
-        for (_, m) in &self.static_models {
-            collect(m, &mut live);
-        }
-        self.texture_cache.retain(|_, t| live.contains(&t.texture_id()));
+        self.for_each_model_texture(&mut |t| live.push(t.texture_id()));
+        self.texture_cache.retain(|_, t| {
+            let keep = live.contains(&t.texture_id());
+            // The cache held the last handle: the texture goes now.
+            if !keep && t.readers() == 1 { crate::texture_restore::forget(t.texture_id()); }
+            keep
+        });
     }
 
     pub fn restore_all_static_previews(&mut self) {
@@ -238,12 +390,13 @@ impl Renderer {
     /// A cleared or unsupported draft restores its resident durable model
     /// without any synchronous network read or GLB/skin parse.
     pub fn restore_static_preview(&mut self, id: &str) {
-        if self.preview_new.remove(id) { self.static_models.retain(|(key, _)| key != id); self.rebuild_csm_static_casters(); }
+        if self.preview_new.remove(id) { self.static_models.retain(|(key, _)| key != id); self.static_model_changed(id, None); }
         if let Some((original, ao_key)) = self.preview_originals.remove(id) {
             if let Some((_, model)) = self.static_models.iter_mut().find(|(key, _)| key == id) {
-                *model = original;
+                let previous_layers = std::mem::replace(model, original).ordinary_shadow_bounds;
+                self.restore_walk = true;
                 if let Some(key) = ao_key { self.model_pack.push((id.to_string(), key)); }
-                self.rebuild_csm_static_casters();
+                self.static_model_changed(id, previous_layers);
             }
         }
     }
@@ -407,13 +560,16 @@ impl Renderer {
         // finished lighting.
         let wants_pbr = !model.prelit
             && (model.pbr.is_shiny() || model.draw_layers.iter().any(|l| l.pbr.is_shiny()));
+        let stand_in = model.draw_layers.iter()
+            .filter(|l| l.pbr.surface.as_ref().is_some_and(|s| s.impostor > 0.0))
+            .find_map(|l| super::prepared::stand_in_centre(&l.vertices));
         let extra_draws = if multi {
             let mut extra = Vec::with_capacity(model.draw_layers.len() - 1);
             for (i, layer) in model.draw_layers.iter().enumerate().skip(1) {
                 if layer.indices.len() < 3 {
                     continue;
                 }
-                let mat = self.upload_material(cx, &layer.pbr);
+                let mat = self.upload_material(cx, &layer.pbr, layer.name.clone());
                 let tex = match layer.texture_png.as_deref() {
                     Some(bytes) => crate::texture_pack::image_buffer(bytes)
                         .map_err(|e| format!("{id}: layer {i} atlas decode failed: {e:?}"))?
@@ -446,9 +602,10 @@ impl Renderer {
             self.upload_detail(cx, model.detail_png.as_deref(), model.detail_scale)
         };
         let main_material = if multi {
-            self.upload_material(cx, &model.draw_layers[0].pbr)
+            let first = &model.draw_layers[0];
+            self.upload_material(cx, &first.pbr, first.name.clone())
         } else {
-            self.upload_material(cx, &model.pbr)
+            self.upload_material(cx, &model.pbr, model.material_name.clone())
         };
         // Anim parts (doors, lifts). Their layers go through the same upload
         // as the model's own, but a part usually re-uses a texture the level
@@ -501,7 +658,7 @@ impl Renderer {
                         self.upload_detail(cx, layer.detail_png.as_deref(), layer.detail_scale);
                     let g = Geometry::new(cx);
                     g.update(cx, layer.indices.clone(), layer.vertices.clone());
-                    let material=self.upload_material(cx,&layer.pbr);
+                    let material = self.upload_material(cx, &layer.pbr, layer.name.clone());
                     draws.push((std::rc::Rc::new(g), tex, det, dscale,material));
                 }
                 if draws.is_empty() {
@@ -558,7 +715,7 @@ impl Renderer {
                         self.upload_detail(cx, layer.detail_png.as_deref(), layer.detail_scale);
                     let g = Geometry::new(cx);
                     g.update(cx, layer.indices.clone(), layer.vertices.clone());
-                    let material=self.upload_material(cx,&layer.pbr);
+                    let material = self.upload_material(cx, &layer.pbr, layer.name.clone());
                     draws.push((std::rc::Rc::new(g), tex, det, dscale,material));
                 }
                 if !draws.is_empty() {
@@ -698,18 +855,18 @@ impl Renderer {
         // pack-shared layout would make every instance's region the size of
         // the whole pack atlas, mostly empty.
         let lm_source = model_ao_dims.map(|(ao_w, ao_h)| {
-            std::sync::Arc::new(crate::lightmap::LmMeshSource {
-                caster: crate::ao::MeshRaycaster::new(
+            std::sync::Arc::new(crate::lightmap::LmMeshSource::new(
+                crate::ao::MeshRaycaster::new(
                     lm_positions.clone(),
                     lm_indices.clone(),
                     min,
                     max,
                 ),
-                ao_uv: lm_ao_uv,
-                albedo: lm_albedo,
+                lm_ao_uv,
+                lm_albedo,
                 ao_w,
                 ao_h,
-            })
+            ))
         });
         // Only models the light baker will see pay for the flat-normal
         // variant (lm_source holders get regions; everything else casts via
@@ -725,6 +882,7 @@ impl Renderer {
             id.to_string(),
             LoadedModel {
                 lods:Vec::new(),
+                ordinary_shadow_bounds:None,
                 morph:None,
                 prepared_sdf:None,
                 emitters: Default::default(),
@@ -739,6 +897,7 @@ impl Renderer {
                 triangles,
                 min,
                 max,
+                stand_in,
                 authored_collisions: Default::default(),
                 collider_parts: super::prepared::Colliders::from_mesh(mesh_positions.clone(), mesh_indices.clone(), min, max, occluder_parts.clone()),
                 occluder_parts,
@@ -752,7 +911,7 @@ impl Renderer {
                 bake_geometry,
             },
         ));
-        self.rebuild_csm_static_casters();
+        self.static_model_changed(id, None);
         Ok(triangles)
     }
 
@@ -784,8 +943,8 @@ impl Renderer {
         // Its doors go with it: a reload re-parses the GLB, and a clock aimed
         // at a state index of the OLD parse has no meaning against the new
         // one.
-        let slots: Vec<usize> = self
-            .placed_models
+        // Unloading forgets the old animation clocks even for slots the host could restore.
+        let slots: Vec<usize> = self.placed_models()
             .iter()
             .enumerate()
             .filter(|(_, m)| m.model == id)
@@ -797,13 +956,8 @@ impl Renderer {
         self.model_sdf_bytes.remove(id);
         self.model_sdf_tex.remove(id);
         if had {
-            // Any placed instance of this id now points at a stale
-            // lightmap chart region (a re-baked AO mesh may lay its
-            // ao_uv out differently) — force the next scene-identity
-            // check to re-kick the bake rather than trusting the old
-            // remap, the same way `set_models` treats any other
-            // placed-scene-relevant change.
-            self.lm_remaps.clear();
+            self.model_asset_revision = self.model_asset_revision.wrapping_add(1);
+            self.lm_model_charts.remove(id);
             self.placed_scene_signature = None;
             self.models_rev = self.models_rev.wrapping_add(1);
             self.rebuild_csm_static_casters();

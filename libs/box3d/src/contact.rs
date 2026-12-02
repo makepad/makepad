@@ -2,6 +2,7 @@
 
 use crate::math_functions::{Quat, Transform, Vec3, AABB};
 use crate::types::{Manifold, SATCache, SimplexCache};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const FORCE_GHOST_COLLISIONS: bool = false;
 
@@ -46,6 +47,17 @@ pub const SIM_MESH_CONTACT: u32 = 0x00400000;
 pub const RELATIVE_TRANSFORM_VALID: u32 = 0x00800000;
 /// A tube contact can hold multiple segment-pair manifolds and uses no mesh cache.
 pub const SIM_TUBE_CONTACT: u32 = 0x01000000;
+/// PORT EXTENSION: a sphere against a distance field, whose manifold is swept along the step's motion.
+pub const SIM_FIELD_CONTACT: u32 = 0x02000000;
+pub const SIM_SET_CONTACT: u32 = 0x04000000;
+/// The patch indices and rolling radii are reusable, but their materials must be mixed again.
+pub(crate) const SET_MATERIALS_DIRTY: u32 = 0x08000000;
+
+/// These contact types require the scalar solver in every graph color.
+#[inline]
+pub(crate) fn contact_requires_scalar_solver(flags: u32) -> bool {
+    flags & (SIM_MESH_CONTACT | SIM_TUBE_CONTACT | SIM_SET_CONTACT) != 0
+}
 
 /// A contact edge is used to connect bodies and contacts together
 /// in a contact graph where each body is a node and each contact
@@ -214,11 +226,15 @@ pub struct Contact {
     pub mesh_contact: MeshContact,
 
     pub restitution: f32,
+    /// Mixed yield force in newtons, 0 is rigid.
+    pub yield_force: f32,
     pub rolling_resistance: f32,
     pub tangent_velocity: Vec3,
 
     /// Monotonically advanced when a contact is allocated in this slot.
     pub generation: u32,
+
+    pub set_contact: Option<Box<crate::set_contact::SetContact>>,
 
     /// The C `b3Manifold* manifolds` block allocation, inline when single
     /// (see `Manifolds`). Kept as the last field on purpose — see the
@@ -226,7 +242,42 @@ pub struct Contact {
     pub manifolds: Manifolds,
 }
 
+/// Manifolds against the same body share the allowance of one yielding material slot.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct YieldKey {
+    bodies: (i32, i32),
+    shape: i32,
+    material: usize,
+}
+
 impl Contact {
+    pub(crate) fn manifold_yield(&self, shapes: &[Shape], manifold: usize, h: f32) -> Option<(YieldKey, f32)> {
+        let indices = match &self.set_contact {
+            Some(set) => set.material_indices(manifold),
+            None if self.yield_force == 0.0 => return None,
+            None => [0, 0],
+        };
+        let a = get_shape_materials(&shapes[self.shape_id_a as usize])[indices[0]].yield_force;
+        let b = get_shape_materials(&shapes[self.shape_id_b as usize])[indices[1]].yield_force;
+        // A recycled patch still names its slots. The owner and its force must both come
+        // from the current table, including when a formerly rigid slot starts yielding.
+        let force = if self.set_contact.is_some() { mix_yield_force(a, b) } else { self.yield_force };
+        if !has_yield_force(force, h) {
+            return None;
+        }
+        let (shape, material) = match (a.to_bits() == force.to_bits(), b.to_bits() == force.to_bits()) {
+            (true, true) if self.shape_id_b < self.shape_id_a => (self.shape_id_b, indices[1]),
+            (true, _) => (self.shape_id_a, indices[0]),
+            (_, true) => (self.shape_id_b, indices[1]),
+            // Ordinary mesh, height-field and compound mesh contacts register the surface
+            // as A. A force mixed from its triangles need not match either material zero.
+            (false, false) => (self.shape_id_a, usize::MAX),
+        };
+        let a = self.edges[0].body_id;
+        let b = self.edges[1].body_id;
+        Some((YieldKey { bodies: (a.min(b), a.max(b)), shape, material }, force))
+    }
+
     #[inline]
     pub fn manifold_count(&self) -> i32 {
         self.manifolds.len() as i32
@@ -239,7 +290,7 @@ pub struct ContactSpec {
 
     /// Start of the global manifold constraint array
     pub manifold_start: i32,
-    pub manifold_count: u16,
+    pub manifold_count: i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -269,8 +320,8 @@ use crate::id::{ContactId, ShapeId};
 use crate::id_pool::{alloc_id, free_id};
 use crate::manifold::make_feature_id;
 use crate::math_functions::{
-    add, inv_mul_world_transforms, make_matrix_from_quat, max_float, mul_mv, mul_world_transforms, neg, offset_pos,
-    rotate_vector, sub, sub_pos, Vec3 as MVec3, WorldTransform,
+    add, cross, inv_mul_world_transforms, inv_rotate_vector, make_matrix_from_quat, max_float, mul_mv, mul_sv, mul_world_transforms, neg, offset_pos,
+    rotate_vector, sub, sub_pos, transform_world_point, Vec3 as MVec3, WorldTransform,
 };
 use crate::physics_world::{World, AWAKE_SET, DISABLED_SET, STATIC_SET};
 use crate::shape::{get_shape_materials, Shape, ShapeGeometry};
@@ -283,6 +334,22 @@ pub(crate) fn get_contact_full_id(world: &World, contact_id: ContactId) -> i32 {
     let contact = &world.contacts[id as usize];
     b3_assert!(contact.contact_id == id && contact.generation == contact_id.generation);
     id
+}
+
+/// Box slots for a live contact point. A non-set side has NULL_INDEX.
+/// Removing or replacing a child invalidates its previous row immediately.
+pub fn contact_point_children(world: &World, contact_id: ContactId, manifold: i32, point: i32) -> Option<(i32, i32)> {
+    if contact_id.index1 <= 0 || !crate::physics_world::contact_is_valid(world, contact_id) {
+        return None;
+    }
+    let contact = &world.contacts[(contact_id.index1 - 1) as usize];
+    let manifold = usize::try_from(manifold).ok()?;
+    if !(0..contact.manifolds.get(manifold)?.point_count).contains(&point) {
+        return None;
+    }
+    contact.set_contact.as_ref()?.point_children(
+        &world.shapes[contact.shape_id_a as usize], &world.shapes[contact.shape_id_b as usize], manifold, point as usize,
+    )
 }
 
 pub fn contact_get_data(world: &World, contact_id: ContactId) -> ContactData<'_> {
@@ -330,11 +397,115 @@ pub(crate) fn mix_restitution(
     }
 }
 
+static BAD_YIELD_FORCE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// The force at which a contact gives: the minimum over the two sides' non-zero values.
+/// Zero when both sides are rigid; an infinite force is rigid too. Comparisons only, never
+/// `f32::min`, so the result is the same on every instruction set. A NaN or negative value is an
+/// input that skipped its check: it counts as rigid and is logged once.
+#[inline]
+pub(crate) fn mix_yield_force(a: f32, b: f32) -> f32 {
+    if !(a >= 0.0 && b >= 0.0) && !BAD_YIELD_FORCE_LOGGED.swap(true, Ordering::Relaxed) {
+        crate::core::log(&format!(
+            "a surface material's yield_force is NaN or negative ({a}, {b}); the contact treats it as rigid"
+        ));
+    }
+    if a > 0.0 && b > 0.0 {
+        crate::math_functions::min_float(a, b)
+    } else if a > 0.0 {
+        a
+    } else if b > 0.0 {
+        b
+    } else {
+        0.0
+    }
+}
+
+/// An unbounded or invalid force is rigid, as is a force too large to bound in this step.
+#[inline]
+pub(crate) fn has_yield_force(force: f32, h: f32) -> bool {
+    force > 0.0 && (force * h).is_finite()
+}
+
+/// Round the manifold share down so even N fully loaded manifolds fit in Fh. A finite
+/// share below the smallest f32 impulse is a zero allowance, distinct from a rigid row.
+pub(crate) fn yield_impulse_share(force: f32, h: f32, count: usize) -> f32 {
+    let budget = f64::from(force) * f64::from(h);
+    floor_equal_share(budget, count)
+}
+
+fn floor_equal_share(budget: f64, count: usize) -> f32 {
+    let share = (budget / count as f64) as f32;
+    if f64::from(share).mul_add(count as f64, -budget) > 0.0 { share.next_down() } else { share }
+}
+
+/// Subtract demand conservatively even when it is smaller than an ulp of the budget.
+fn remaining_budget(room: f64, demand: f64) -> f64 {
+    let left = (room - demand).max(0.0);
+    if left > 0.0 && demand > room - left { left.next_down() } else { left }
+}
+
+/// Give lightly loaded manifolds their demand first. When all demands fit, every
+/// manifold gets equal headroom. Equal demands always receive identical caps.
+pub(crate) fn allocate_yield_shares(force: f32, h: f32, demands: &[f64], order: &mut Vec<usize>, caps: &mut Vec<f32>) {
+    let mut room = f64::from(force) * f64::from(h);
+    order.clear();
+    order.extend(0..demands.len());
+    order.sort_unstable_by(|&a, &b| demands[a].total_cmp(&demands[b]));
+    caps.resize(order.len(), 0.0);
+    if order.is_empty() {
+        return;
+    }
+    let mut spare = room;
+    for &i in order.iter() {
+        spare = remaining_budget(spare, demands[i]);
+        if spare == 0.0 { break; }
+    }
+    let headroom = spare / order.len() as f64;
+    let mut pending = order.as_slice();
+    while let Some(&first) = pending.first() {
+        let request = demands[first] + headroom;
+        let share = floor_equal_share(room, pending.len());
+        if request >= room / pending.len() as f64 {
+            for &i in pending { caps[i] = share; }
+            break;
+        }
+        let cap = request as f32;
+        let cap = if f64::from(cap) > request { cap.next_down() } else { cap };
+        let end = pending.iter().position(|&i| demands[i] != demands[first]).unwrap_or(pending.len());
+        for &i in &pending[..end] {
+            caps[i] = cap.min(share);
+            room = remaining_budget(room, request);
+        }
+        pending = &pending[end..];
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn water_filling_preserves_budget_and_symmetry() {
+    let mut order = Vec::new();
+    let mut caps = Vec::new();
+    let mut allocate = |f, h, demands: &[f64]| {
+        allocate_yield_shares(f, h, demands, &mut order, &mut caps);
+        assert!(caps.iter().map(|&c| f64::from(c)).sum::<f64>() <= f64::from(f) * f64::from(h));
+        caps.clone()
+    };
+    assert_eq!(allocate(20.0, 0.5, &[9.0, 2.0, 9.0, 0.0]), [4.0, 2.0, 4.0, 0.0]);
+    assert_eq!(allocate(20.0, 0.5, &[2.0, 9.0, 0.0, 9.0]), [2.0, 4.0, 0.0, 4.0]);
+    assert_eq!(allocate(20.0, 0.5, &[1.0, 3.0, 0.0]), [3.0, 5.0, 2.0]);
+    for (f, h) in [(1.0, 1.0), (0.73, 0.017), (f32::from_bits(1), 0.5)] {
+        assert_eq!(allocate(f, h, &[0.0; 7]), [yield_impulse_share(f, h, 7); 7]);
+    }
+    let caps = allocate(1.0, 1.0, &[1e-30, 4.0]);
+    assert!(caps[0] > 0.0 && caps[1] < 1.0, "even a tiny load consumes budget");
+}
+
 // The C b3ContactRegister table: (supported, primary). Built from the
 // b3AddType calls in b3InitializeContactRegisters.
 fn contact_register(type_a: ShapeType, type_b: ShapeType) -> (bool, bool) {
     use ShapeType::*;
-    const PAIRS: [(ShapeType, ShapeType); 19] = [
+    const PAIRS: [(ShapeType, ShapeType); 26] = [
         (Sphere, Sphere),
         (Capsule, Sphere),
         (Capsule, Capsule),
@@ -354,6 +525,13 @@ fn contact_register(type_a: ShapeType, type_b: ShapeType) -> (bool, bool) {
         (Tube, Sphere),
         (Tube, Capsule),
         (Tube, Hull),
+        (Field, Sphere),
+        (Mesh, BoxSet),
+        (Height, BoxSet),
+        (BoxSet, Sphere),
+        (BoxSet, Capsule),
+        (BoxSet, Hull),
+        (BoxSet, BoxSet),
     ];
 
     for &(t1, t2) in PAIRS.iter() {
@@ -479,8 +657,14 @@ pub fn create_contact(world: &mut World, shape_id_a: i32, shape_id_b: i32, child
         }
     }
 
-    if type_a == ShapeType::Tube {
+    if type_b == ShapeType::BoxSet || type_a == ShapeType::BoxSet {
+        let contact = &mut world.contacts[contact_id as usize];
+        contact.flags |= SIM_SET_CONTACT;
+        contact.set_contact = Some(world.free_set_contacts.pop().unwrap_or_default());
+    } else if type_a == ShapeType::Tube {
         world.contacts[contact_id as usize].flags |= SIM_TUBE_CONTACT;
+    } else if type_a == ShapeType::Field {
+        world.contacts[contact_id as usize].flags |= SIM_FIELD_CONTACT;
     } else if type_a == ShapeType::Mesh || type_a == ShapeType::Height {
         world.contacts[contact_id as usize].flags |= SIM_MESH_CONTACT;
     } else if type_a == ShapeType::Compound {
@@ -494,7 +678,7 @@ pub fn create_contact(world: &mut World, shape_id_a: i32, shape_id_b: i32, child
     }
 
     // todo impose these restrictions to make life easier
-    b3_assert!(type_b == ShapeType::Sphere || type_b == ShapeType::Capsule || type_b == ShapeType::Hull || type_b == ShapeType::Tube);
+    b3_assert!(matches!(type_b, ShapeType::Sphere | ShapeType::Capsule | ShapeType::Hull | ShapeType::Tube | ShapeType::BoxSet));
 
     // Is either body static?
     // Note: it is possible to have a dynamic mesh collide with a static convex shape.
@@ -595,7 +779,13 @@ pub fn destroy_contact(world: &mut World, contact_id: i32, wake_bodies: bool) {
     let pair_key = crate::table::shape_pair_key(shape_id_a, shape_id_b, child_index);
     crate::table::remove_key(&mut world.broad_phase.pair_set, pair_key);
 
-    world.contacts[contact_id as usize].manifolds = Manifolds::None;
+    let contact = &mut world.contacts[contact_id as usize];
+    if let Some(mut set) = contact.set_contact.take() {
+        set.recycle(&mut contact.manifolds);
+        world.free_set_contacts.push(set);
+    } else {
+        contact.manifolds = Manifolds::None;
+    }
 
     let body_id_a = edge_a.body_id;
     let body_id_b = edge_b.body_id;
@@ -678,7 +868,7 @@ pub fn destroy_contact(world: &mut World, contact_id: i32, wake_bodies: bool) {
     if color_index != NULL_INDEX {
         // contact is an active constraint
         b3_assert!(set_index == AWAKE_SET);
-        let multi_manifold = (flags & (SIM_MESH_CONTACT | SIM_TUBE_CONTACT)) != 0;
+        let multi_manifold = contact_requires_scalar_solver(flags);
         crate::constraint_graph::remove_contact_from_graph(world, body_id_a, body_id_b, color_index, local_index, multi_manifold);
     } else {
         // contact is non-touching or is sleeping or is a sensor
@@ -708,6 +898,25 @@ pub fn destroy_contact(world: &mut World, contact_id: i32, wake_bodies: bool) {
         crate::body::wake_body(world, body_id_a);
         crate::body::wake_body(world, body_id_b);
     }
+}
+
+/// PORT EXTENSION: how far `point_b` of body B goes against body A in a step, in A's frame, from
+/// their velocities as they are.
+pub(crate) fn step_motion_in_a(world: &World, body_a: i32, xf_a: WorldTransform, body_b: i32, xf_b: WorldTransform, point_b: Vec3) -> Vec3 {
+    if world.inv_dt == 0.0 {
+        return Vec3::ZERO;
+    }
+    let at = transform_world_point(xf_b, point_b);
+    let velocity = |id: i32| {
+        let body = &world.bodies[id as usize];
+        if body.set_index != AWAKE_SET {
+            return Vec3::ZERO;
+        }
+        let set = &world.solver_sets[AWAKE_SET as usize];
+        let (state, sim) = (&set.body_states[body.local_index as usize], &set.body_sims[body.local_index as usize]);
+        add(state.linear_velocity, cross(state.angular_velocity, sub_pos(at, sim.center)))
+    };
+    inv_rotate_vector(xf_a.q, mul_sv(1.0 / world.inv_dt, sub(velocity(body_b), velocity(body_a))))
 }
 
 // Standalone like C (see the note on collide_hulls).
@@ -756,6 +965,17 @@ fn compute_convex_manifold(
             shape_a.as_sphere(),
             shape_b.as_sphere(),
             transform_b_to_a,
+            world.speculative_distance,
+        );
+    } else if type_a == ShapeType::Field {
+        b3_assert!(type_b == ShapeType::Sphere);
+        crate::field::collide_field_and_sphere(
+            &mut geom_manifold,
+            point_capacity,
+            shape_a.as_field(),
+            shape_b.as_sphere(),
+            transform_b_to_a,
+            step_motion_in_a(world, shape_a.body_id, xf_a, shape_b.body_id, xf_b, shape_b.as_sphere().center),
             world.speculative_distance,
         );
     } else if type_a == ShapeType::Capsule {
@@ -965,6 +1185,7 @@ fn update_convex_contact(
     );
     contact.friction = friction;
     contact.restitution = restitution;
+    contact.yield_force = mix_yield_force(material_a.yield_force, material_b.yield_force);
 
     if material_a.rolling_resistance > 0.0 || material_b.rolling_resistance > 0.0 {
         let radius_a = match &shape_a.geom {
@@ -1150,21 +1371,14 @@ pub fn update_contact(
         task_context.child_shape_scratch = child_shape_a;
     } else if shape_a.shape_type() == ShapeType::Tube {
         touching = crate::tube_contact::update_tube_contact(world, task_context, contact, shape_a, xf_a, shape_b, xf_b);
-    } else if shape_a.shape_type() == ShapeType::Mesh || shape_a.shape_type() == ShapeType::Height {
-        // Does this contact touch a mesh or height-field?
-
-        // Compute mesh manifolds
-        touching = crate::mesh_contact::compute_mesh_manifolds(
-            world,
-            task_context,
-            contact,
-            shape_a,
-            None,
-            xf_a,
-            shape_b,
-            xf_b,
-            is_fast,
-        );
+    } else if shape_a.shape_type() == ShapeType::Mesh || shape_a.shape_type() == ShapeType::Height
+        || shape_a.shape_type() == ShapeType::BoxSet
+    {
+        touching = if contact.flags & SIM_SET_CONTACT != 0 {
+            crate::set_contact::compute_set_manifolds(world, task_context, contact, shape_a, xf_a, shape_b, xf_b, is_fast)
+        } else {
+            crate::mesh_contact::compute_mesh_manifolds(world, task_context, contact, shape_a, None, xf_a, shape_b, xf_b, is_fast)
+        };
 
         if touching && (shape_a.enable_hit_events || shape_b.enable_hit_events) {
             contact.flags |= SIM_ENABLE_HIT_EVENT;

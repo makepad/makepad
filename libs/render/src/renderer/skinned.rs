@@ -21,6 +21,7 @@ impl Renderer {
 
     pub fn install_uploaded_skin_rig(&mut self, rig: u64, uploaded: UploadedSkinRig) {
         if !self.skin_rig_loaded(rig) {
+            self.model_asset_revision = self.model_asset_revision.wrapping_add(1);
             self.skin_lods.insert(rig,uploaded.lods);
             if let Some(morph)=uploaded.morph{self.skin_morphs.insert(rig,morph);}
             if let Some(sdf)=uploaded.sdf{self.skin_prepared_sdf.insert(rig,sdf);}
@@ -263,9 +264,8 @@ impl Renderer {
     /// The environment's IBL atlas on the skin lane's detail slot (found by
     /// name: the slot follows the mixins), and the control the surface path
     /// branches on (`ibl_lane_ctl`, a stock lane's: x the switch, y the
-    /// lane's scale, z the fill from the map unless the world authors one
-    /// or GI gathers one; it reads the `gi_on` on `vars`, so the GI is
-    /// bound first). No environment: the call binds nothing and writes the
+    /// lane's scale, z the fill from the map unless the world authors one).
+    /// No environment: the call binds nothing and writes the
     /// control all zero, so the lane shades exactly as before. It does not
     /// clear the slot: after an environment is dropped the atlas bound last
     /// stays on it, unread (the switch is off) and alive, until the next
@@ -285,7 +285,7 @@ impl Renderer {
             }
             _ => false,
         };
-        let ctl = if bound { self.ibl_lane_ctl(cx, vars, true) } else { [0.0; 4] };
+        let ctl = if bound { self.ibl_lane_ctl(true) } else { [0.0; 4] };
         vars.set_uniform(cx, live_id!(ibl_ctl), &ctl);
     }
 
@@ -306,14 +306,18 @@ impl Renderer {
         frustum: Option<&Frustum>,
         stats: &mut RenderStats,
         eye:Vec3f,
+        lod_scale:f32,
     ) {
         // The lane draws through the shader variant for this frame's
         // features, and parts that cut no pixel through the one without
         // `clip` (variants.rs): a discarding pipeline costs the tile GPU its
         // hidden-surface removal for every character it draws.
-        let stock = batch.skinned.draw_vars.draw_shader_id;
-        let (full, opaque) = self.lane_shaders(cx.cx, variants::ModelLane::SkinnedGpu, stock);
-        let opaque = opaque.filter(|id| cx.cx.draw_shader_ready(*id, self.hdr_output));
+        batch.skinned.draw_vars.refresh_after_reload(cx.cx);
+        let held = batch.skinned.draw_vars.draw_shader_id;
+        let lane = variants::ModelLane::SkinnedGpu;
+        let (full, opaque) = self.lane_shaders(cx.cx, lane, held);
+        let full = self.select_lane_shader(cx.cx, lane, full, held, |id| cx.draw_shader_ready_here(id));
+        let opaque = opaque.filter(|id| cx.draw_shader_ready_here(*id));
         batch.skinned.draw_vars.draw_shader_id = full;
         // The eye, the sun and the fog are uniforms, written once per call:
         // the vertex stage ran out of D3D11 input registers with them on the
@@ -321,6 +325,7 @@ impl Renderer {
         batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(eye), &[eye.x, eye.y, eye.z]);
         self.clustered.bind(cx.cx, &mut batch.skinned.draw_vars, self.clustered_enabled);
         self.gi.bind(cx.cx, &mut batch.skinned.draw_vars);
+        self.bind_output_dither(cx.cx, &mut batch.skinned.draw_vars);
         self.bind_skin_ibl(cx.cx, &mut batch.skinned.draw_vars);
         sun.write_uniforms(cx.cx, &mut batch.skinned.draw_vars);
         batch.skinned.draw_vars.set_uniform(cx.cx, live_id!(light_dir), &[sun.dir.x, sun.dir.y, sun.dir.z]);
@@ -438,8 +443,9 @@ impl Renderer {
             batch.skinned.ground_y = self.char_ground.get(i).copied().unwrap_or(0.0);
             batch.skinned.joint_base = base;
             let distance=crate::asset_lod::instance_distance(&item.transform,eye);
+            let lod_distance=distance*lod_scale;
             let mut fur_budget = 12_000usize.min(96_000usize.saturating_sub(stats.fur_triangles));
-            let lod=self.skin_lods.get(&item.rig).and_then(|levels|{let n=levels.partition_point(|(threshold,_)|*threshold<=distance);n.checked_sub(1).map(|i|&levels[i].1)});
+            let lod=self.skin_lods.get(&item.rig).and_then(|levels|{let n=levels.partition_point(|(threshold,_)|*threshold<=lod_distance);n.checked_sub(1).map(|i|&levels[i].1)});
             batch.skinned.draw_vars.geometry_id =
                 Some(lod.map_or_else(||self.skin_rig_geometries[at].1.geometry_id(),|lod|lod.geometry.geometry_id()));
             batch.skinned.transform = item.transform;
@@ -479,19 +485,30 @@ impl Renderer {
             if let Some(parts)=materials.filter(|parts|!parts.is_empty()) {
                 for part in parts {
                     let definition=&part.surface.definition;
+                    let vars=&mut batch.skinned.draw_vars;
+                    if let Some(text) = definition.msdf {
+                        let size=part.base.allocated_size(cx.cx).unwrap_or((0,0));
+                        vars.set_uniform(cx.cx,live_id!(msdf_fill),&text.fill);
+                        vars.set_uniform(cx.cx,live_id!(msdf_border),&text.border);
+                        vars.set_uniform(cx.cx,live_id!(msdf_ctl),&[text.border_width,text.range,size.0 as f32,size.1 as f32]);
+                        vars.set_uniform(cx.cx,live_id!(msdf_plate_cells),&text.plate_cells.unwrap_or([0.0;4]));
+                        vars.set_uniform(cx.cx,live_id!(msdf_ink_alpha),&[definition.base_alpha]);
+                    } else { vars.set_uniform(cx.cx,live_id!(msdf_ctl),&[0.0;4]); }
                     batch.skinned.fur = crate::material_surface::fur_params(definition.fur);
                     // The part's material: uniforms, written beside the part's
                     // own geometry and textures, so no two characters sharing a
                     // draw item can disagree about them.
                     let vars=&mut batch.skinned.draw_vars;
                     vars.set_uniform(cx.cx,live_id!(surface_on),&[1.0]);vars.set_uniform(cx.cx,live_id!(metallic),&[part.metallic]);vars.set_uniform(cx.cx,live_id!(roughness),&[part.roughness]);
+                    vars.set_uniform(cx.cx,live_id!(crown),&[if definition.crown{1.0}else{0.0}]);
                     // Toy gloss (clear coat and rim) in the spare lane.
                     batch.skinned.fur_layer.y=definition.packed_shading();
                     let vars=&mut batch.skinned.draw_vars;
-                    vars.set_uniform(cx.cx,live_id!(material_alpha),&[definition.base_alpha]);vars.set_uniform(cx.cx,live_id!(alpha_mode),&[definition.alpha_mode as f32]);vars.set_uniform(cx.cx,live_id!(alpha_cutoff),&[definition.alpha_cutoff]);
+                    vars.set_uniform(cx.cx,live_id!(material_alpha),&[if definition.msdf.is_some(){1.0}else{definition.base_alpha}]);vars.set_uniform(cx.cx,live_id!(alpha_mode),&[definition.alpha_mode as f32]);vars.set_uniform(cx.cx,live_id!(alpha_cutoff),&[definition.alpha_cutoff]);
                     vars.set_uniform(cx.cx,live_id!(normal_scale),&[definition.normal_scale]);vars.set_uniform(cx.cx,live_id!(occlusion_strength),&[definition.occlusion_strength]);
                     vars.set_uniform(cx.cx,live_id!(emissive),&[definition.emissive[0],definition.emissive[1],definition.emissive[2]]);vars.set_uniform(cx.cx,live_id!(double_sided),&[if definition.double_sided{1.0}else{0.0}]);
-                    batch.skinned.draw_vars.options.alpha_blend=definition.alpha_mode==2;batch.skinned.draw_vars.options.depth_write=definition.alpha_mode!=2;batch.skinned.draw_vars.options.backface_culling=!definition.double_sided;
+                    batch.skinned.draw_vars.options.alpha_blend=definition.alpha_mode==2;batch.skinned.draw_vars.options.depth_write=definition.alpha_mode!=2;
+                    batch.skinned.draw_vars.options.cull_mode = if definition.double_sided { CullMode::None } else { CullMode::Back };
                     batch.skinned.draw_vars.geometry_id=Some(part.geometry.geometry_id());
                     batch.skinned.draw_vars.set_texture(0,&part.base);
                     if let Some(shader)=batch.skinned.draw_vars.draw_shader_id {
@@ -509,21 +526,30 @@ impl Renderer {
                         for layer in 0..=shells {
                             batch.skinned.fur_layer.x = layer as f32 / shells.max(1) as f32;
                             batch.skinned.draw_vars.draw_shader_id = if layer == 0 && !cuts { opaque.or(full) } else { full };
-                            let area = cx.add_instance(&batch.skinned.draw_vars);
+                            let area = cx.add_instance(&mut batch.skinned.draw_vars);
+                            stats.skinned_draws += opened_draw(&area);
                             batch.skinned.draw_vars.area = cx.update_area_refs(batch.skinned.draw_vars.area, area);
                         }
+                        stats.skinned_triangles += triangles;
                         batch.skinned.draw_vars.draw_shader_id = full;
                         stats.fur_triangles += shells * triangles;
                         batch.skinned.fur_layer.x = 0.0;
                     }
                 }
             } else {
+                batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(msdf_ctl),&[0.0;4]);
                 batch.skinned.fur = Default::default(); batch.skinned.fur_layer.x = 0.0;
-                batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(surface_on),&[0.0]);batch.skinned.fur_layer.y=0.0;batch.skinned.draw_vars.options.alpha_blend=false;batch.skinned.draw_vars.options.depth_write=true;batch.skinned.draw_vars.options.backface_culling=true;
+                batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(surface_on),&[0.0]);batch.skinned.fur_layer.y=0.0;batch.skinned.draw_vars.options.alpha_blend=false;batch.skinned.draw_vars.options.depth_write=true;
+                batch.skinned.draw_vars.options.cull_mode = CullMode::Back;
+                batch.skinned.draw_vars.set_uniform(cx.cx,live_id!(crown),&[0.0]);
             if batch.skinned.draw_vars.can_instance() {
                 // No material, no fur: nothing cuts a pixel.
                 batch.skinned.draw_vars.draw_shader_id = opaque.or(full);
-                let new_area = cx.add_instance(&batch.skinned.draw_vars);
+                let new_area = cx.add_instance(&mut batch.skinned.draw_vars);
+                stats.skinned_draws += opened_draw(&new_area);
+                if let Some(geometry) = batch.skinned.draw_vars.geometry_id {
+                    stats.skinned_triangles += cx.cx.geometries[geometry].indices.len() / 3;
+                }
                 batch.skinned.draw_vars.area =
                     cx.update_area_refs(batch.skinned.draw_vars.area, new_area);
                 batch.skinned.draw_vars.draw_shader_id = full;
@@ -584,11 +610,19 @@ impl Renderer {
     }
 }
 
+/// A submission's share of `RenderStats::skinned_draws`: one when it opened a
+/// draw item (its instances start the item), none when an open item took it in.
+fn opened_draw(area: &Area) -> u64 {
+    match area {
+        Area::Instance(instance) if instance.instance_offset == 0 => 1,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use makepad_draw::makepad_platform::makepad_script::script_eval;
-    use makepad_draw::makepad_platform::thread::ShutdownMode;
     use makepad_render_material::ibl::EnvMap;
     use makepad_scene::{Environment, Ibl, IblSource, TextureRef};
 
@@ -629,9 +663,9 @@ mod tests {
         assert_eq!(flag(&cx, &skin), [0.0; 4], "no environment: the flag off");
 
         // A closed pool prepares on the spot: the call binds the texture.
-        cx.task_pool().close(ShutdownMode::CancelPending);
+        cx.use_closed_task_pool();
         renderer.register_environment(TextureRef(1), std::sync::Arc::new(EnvMap::constant(16, [0.25; 3])));
-        let env = Environment { ibl: Some(Ibl { source: IblSource::Hdri(TextureRef(1)), intensity: 1.0, rotation_deg: 0.0 }), ..Default::default() };
+        let env = Environment { ibl: Some(Ibl { key_reflection: makepad_scene::KeyReflection::Light, source: IblSource::Hdri(TextureRef(1)), intensity: 1.0, rotation_deg: 0.0 }), ..Default::default() };
         renderer.resolve_ibl(&mut cx, &env);
         let lane = renderer.ibl_texture().expect("premise: the environment is bound").texture_id();
         renderer.bind_skin_ibl(&cx, &mut skin.draw_vars);
