@@ -16,11 +16,11 @@ use crate::protocol::{GenerateRequestJson, RealtimeRequestJson};
 use crate::registry::{FileSpec, ModelSpec};
 use std::path::{Path, PathBuf};
 
-/// Splat-domain gaussian budget bounds, mirrored from
-/// `makepad_ai_splat::{GAUSSIANS_MIN, GAUSSIANS_MAX}` so the wire contract is
-/// enforced in builds without the `splat-native` feature too.
+/// Minimum splat-domain Gaussian budget, enforced without `splat-native` too.
 pub const SPLAT_GAUSSIANS_MIN: u32 = 32_768;
-pub const SPLAT_GAUSSIANS_MAX: u32 = 262_144;
+/// The widest model's maximum (Idol); each model clamps to its own range in
+/// `makepad_ai_splat::resolve_num_gaussians`.
+pub const SPLAT_GAUSSIANS_MAX: u32 = 1_048_576;
 
 /// Normalized generation parameters. Ranges are clamped here; `None` means
 /// "not requested" so each backend can apply its own domain default (image
@@ -89,6 +89,9 @@ pub struct GenerateParams {
     /// rendered prompt (the claude-cli backend). Empty for non-chat jobs.
     pub chat_system: String,
     pub chat_messages: Vec<crate::protocol::ChatMessageJson>,
+    /// The request's `claude_model` (empty when it named none): the Claude model a claude-cli
+    /// turn runs.
+    pub claude_model: String,
     /// Pictures the chat turns carry (`chat_messages[].images`), decoded,
     /// one per distinct key; the rendered prompt holds their markers
     /// (`crate::protocol::chat_image_marker`).
@@ -107,6 +110,8 @@ pub struct GenerateParams {
     pub speed: f32,
     /// Speech: publish each clause as it is rendered (see `ContentBackend::set_chunk_sink`).
     pub stream: bool,
+    /// The results stay in memory, never on disk (`memory_only` on the wire).
+    pub memory_only: bool,
     /// Speech language hint (`language` on the wire); "" = model default.
     pub language: String,
     /// The request's `domain` as given: speech-to-text reads its output mode
@@ -181,8 +186,10 @@ pub enum ModelControl {
     Load,
     Unload,
     /// Give `mb` of GPU memory back to the UI (`crate::gpu_yield`); the chat
-    /// model itself is unloaded only with `unload`.
-    Yield { mb: u64, unload: bool },
+    /// model itself is unloaded only with `unload`. `free_mb`: the device's
+    /// free memory when the UI asked, so what came free before the yield
+    /// runs counts toward it (None: no reading).
+    Yield { mb: u64, unload: bool, free_mb: Option<u64> },
 }
 
 /// One picture of a chat request: its key in the rendered prompt and its
@@ -344,18 +351,14 @@ impl GenerateParams {
                 .as_ref()
                 .is_some_and(|messages| !messages.is_empty());
         let prompt = if is_chat {
-            match request.chat_messages.as_deref() {
-                Some(messages) if !messages.is_empty() => {
-                    crate::protocol::assemble_chat_prompt_with_think(
-                        request.chat_system.as_deref().unwrap_or(""),
-                        messages,
-                        // `thinking: false` on this request closes the think block (3.8
-                        // ignores /no_think); anything else keeps the node's mode.
-                        crate::protocol::think_prefill_for_request(&request.model, request.thinking),
-                    )
-                }
-                _ => request.prompt.clone().unwrap_or_default(),
-            }
+            crate::protocol::render_chat(
+                request.chat_system.as_deref().unwrap_or(""),
+                request.chat_messages.iter().flatten().map(|m| (
+                    m.role.as_str(), m.text.as_str(), m.images.iter().flatten().map(|b64| crate::protocol::chat_image_key(b64)),
+                )),
+                crate::protocol::think_prefill_for_request(&request.model, request.thinking),
+                Some(request.prompt.as_deref().unwrap_or("")), |_| {},
+            )
         } else {
             request.prompt.clone().unwrap_or_default()
         };
@@ -419,6 +422,7 @@ impl GenerateParams {
             chat_session: request.chat_session.clone().unwrap_or_default(),
             chat_system: if is_chat { request.chat_system.clone().unwrap_or_default() } else { String::new() },
             chat_messages: if is_chat { request.chat_messages.clone().unwrap_or_default() } else { Vec::new() },
+            claude_model: request.claude_model.as_deref().unwrap_or_default().trim().to_string(),
             chat_images: if is_chat {
                 decode_chat_images(request.chat_messages.as_deref())?
             } else {
@@ -431,7 +435,7 @@ impl GenerateParams {
             // physics: the LLM lane clamps to its context minus the prompt
             // at admission. The default stays modest for the non-chat
             // domains (captions, expansions) that never asked for a number.
-            max_tokens: request.max_tokens.unwrap_or(512).max(16),
+            max_tokens: crate::llm_backend::requested_tokens(request.max_tokens),
             temperature: if temperature.is_finite() {
                 temperature.clamp(0.0, 2.0) as f32
             } else {
@@ -444,6 +448,7 @@ impl GenerateParams {
             language: request.language.clone().unwrap_or_default(),
             request_domain: request.domain.clone().unwrap_or_default(),
             stream: request.stream.unwrap_or(false),
+            memory_only: request.memory_only.unwrap_or(false),
             speed: if speed.is_finite() && speed > 0.0 {
                 speed.clamp(0.25, 4.0) as f32
             } else {
@@ -585,6 +590,30 @@ impl SeedMode {
             SeedMode::Fixed => "fixed",
             SeedMode::Increment => "increment",
             SeedMode::Random => "random",
+        }
+    }
+}
+
+/// How a live session's model computes. `Stored` (the default): as its
+/// weights are stored, what its jobs run. `Fast`: the faster arithmetic the
+/// backend has for live loops, speed over the last bits (flux2-klein: its
+/// DiT's MLPs in FP8 and its VAE's convs on f16 tensor cores, our own CUDA
+/// both); a backend without one runs as stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Arithmetic {
+    #[default]
+    Stored,
+    Fast,
+}
+
+impl Arithmetic {
+    pub fn parse(text: &str) -> Result<Self, AssetAiError> {
+        match text {
+            "" | "stored" => Ok(Arithmetic::Stored),
+            "fast" => Ok(Arithmetic::Fast),
+            other => Err(AssetAiError::Params(format!(
+                "unknown arithmetic {other:?} (expected \"stored\" or \"fast\")"
+            ))),
         }
     }
 }
@@ -908,6 +937,12 @@ pub struct LiveConfig {
     pub anchor_follow: f32,
     pub noise_mode: NoiseMode,
     pub drift: DriftParams,
+    /// Fixed when the session opens (a control message never changes it).
+    pub arithmetic: Arithmetic,
+    /// The rows of the prompt's text window the model reads (see
+    /// `RealtimeRequestJson::text_rows`); `None`, the whole window. Fixed
+    /// when the session opens.
+    pub text_rows: Option<usize>,
 }
 
 impl Default for LiveConfig {
@@ -928,6 +963,8 @@ impl Default for LiveConfig {
             anchor_follow: 0.0,
             noise_mode: NoiseMode::default(),
             drift: DriftParams::default(),
+            arithmetic: Arithmetic::default(),
+            text_rows: None,
         }
     }
 }
@@ -1068,6 +1105,7 @@ impl LiveParams {
             .filter(|v| v.is_finite())
             .map(|v| v as f32);
         let seed_mode = SeedMode::parse(request.seed_mode.as_deref().unwrap_or(""))?;
+        let arithmetic = Arithmetic::parse(request.arithmetic.as_deref().unwrap_or(""))?;
         let loop_mode = LoopMode::parse(request.loop_mode.as_deref().unwrap_or(""))?;
         let input_encoding = match request.input_encoding.as_deref() {
             None | Some("") => OutputEncoding::default_for_this_build(),
@@ -1117,6 +1155,8 @@ impl LiveParams {
             anchor_follow: 0.0,
             noise_mode: NoiseMode::Auto,
             drift: DriftParams::default(),
+            arithmetic,
+            text_rows: request.text_rows.map(|rows| rows as usize),
         };
         if let Some(text) = request.noise_mode.as_deref().filter(|t| !t.is_empty()) {
             // Unlike a control message, a malformed open request is refused.
@@ -1172,12 +1212,18 @@ pub struct LiveFrameIn<'a> {
 /// own wall-clock cost (surfaced in the `stats` message's `stage_ms.model`)
 /// and, inside that, the share the text encoder took (`stage_ms.text_encode`;
 /// 0 for backends without one, and near 0 on frames where `flux2_backend`
-/// served the prompt embeds from its cache).
+/// served the prompt embeds from its cache), and for a diffusion backend the
+/// shares of encoding the input, denoising and decoding the output
+/// (`stage_ms.encode`, `.denoise`, `.decode`; 0 for backends that do not
+/// split their time so).
 pub struct LiveFrameOut {
     pub image: RgbImage,
     pub aux_json: Option<String>,
     pub model_ms: f64,
     pub text_encode_ms: f64,
+    pub encode_ms: f64,
+    pub denoise_ms: f64,
+    pub decode_ms: f64,
 }
 
 /// Maximum adapters one job may stack. Each one is merged into the resident
@@ -1411,6 +1457,11 @@ impl<'a> BackendCtx<'a> {
         let mut paths = Vec::new();
         for file in &self.spec.files {
             self.cancel.check()?;
+            // A file fetched on demand comes when a job first needs it
+            // (`local::fetch_on_demand`), never with a load.
+            if self.spec.fetched_on_demand(file) {
+                continue;
+            }
             // Legacy converters treated a final converted path as sufficient
             // and often deleted/never retained the upstream. Preserve that
             // behavior. Structured conversions require their strict receipt;
@@ -1485,13 +1536,46 @@ impl<'a> BackendCtx<'a> {
     }
 }
 
+/// Fetch `spec`'s on-demand file of `role` in the background, once, when it isn't in the cache
+/// yet: the first job that needs it starts it, and the jobs after the fetch have it. The job that
+/// starts it runs without it (its backend names the missing role).
+pub(crate) fn fetch_on_demand(spec: &ModelSpec, role: &str, downloader: &Downloader, weights_dir: &Path) {
+    static FETCHING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let Some(file) = spec.file_by_role(role).filter(|file| spec.fetched_on_demand(file)) else { return };
+    if crate::download::source_file_is_verified(file, weights_dir) {
+        return;
+    }
+    {
+        let mut fetching = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
+        if fetching.contains(&file.cache_as) {
+            return;
+        }
+        fetching.push(file.cache_as.clone());
+    }
+    eprintln!("[local] {}: a job needs its {role}: fetching {} in the background", spec.id, file.cache_as);
+    let (id, file, downloader, dir) = (spec.id.clone(), file.clone(), downloader.clone(), weights_dir.to_path_buf());
+    let key = file.cache_as.clone();
+    let spawned = std::thread::Builder::new().name(format!("ai-local-fetch-{id}")).spawn(move || {
+        match downloader.ensure_file(&file, &dir, &mut |_| {}, &CancelToken::new()) {
+            Ok(_) => eprintln!("[local] {id}: {} fetched; the next job that needs it has it", file.cache_as),
+            Err(error) => eprintln!("[local] {id}: fetching {} failed (the next job that needs it tries again): {error}", file.cache_as),
+        }
+        FETCHING.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != file.cache_as);
+    });
+    if let Err(error) = spawned {
+        eprintln!("[local] {}: no thread to fetch {key}: {error}", spec.id);
+        FETCHING.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != key);
+    }
+}
+
 /// A chat serving fact, as it becomes known.
 ///
 /// Separate variants rather than one struct because they arrive at different
 /// moments — warmth at prefill, the think split as the reply grows — and a
 /// whole-struct update would blank whichever half it did not know.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServingUpdate {
+    Measure(crate::protocol::ChatMeasure),
     /// The turn ingested `tokens` at prefill; `resumed` when that was only the
     /// delta because the lane kept this conversation's cache.
     Prefill { tokens: usize, resumed: bool },
@@ -1502,6 +1586,25 @@ pub enum ServingUpdate {
     /// COUNT rather than left to be scraped off the `decode k/n` progress
     /// label, which only exists while that label is the current one.
     Decode { generated: usize },
+}
+
+impl ServingUpdate {
+    pub(crate) fn apply(self, serving: &mut crate::protocol::ServingStatusJson) {
+        match self {
+            Self::Measure(measure) => serving.measure = Some(measure),
+            Self::Prefill { tokens, resumed } => {
+                serving.prefix_ingested = Some(tokens as u64);
+                serving.prefix_resumed = Some(resumed);
+            }
+            Self::Think { think, visible } => {
+                serving.think_tokens = Some(think as u64);
+                serving.visible_tokens = visible.map(|v| v as u64);
+            }
+            Self::Decode { generated } => {
+                serving.gen_tokens = Some(generated as u64);
+            }
+        }
+    }
 }
 
 /// Sink for [`ServingUpdate`]s. `&mut dyn FnMut` like every other sink here.
@@ -1660,6 +1763,13 @@ pub trait ContentBackend: Send {
         false
     }
 
+    /// Whether a live step needs an init or anchor image. Image-driven
+    /// backends wait for a source; generators that can cold-start without
+    /// one override this so feedback can begin with both images absent.
+    fn live_requires_image(&self) -> bool {
+        true
+    }
+
     /// One live-session step: given the (optional) init image and the
     /// current config, produce the next output frame. Called at frame rate
     /// by `crate::realtime::run_live` on the single worker thread — it MUST
@@ -1721,6 +1831,7 @@ pub fn backend_compiled(name: &str) -> bool {
         "paint" | "paint-test" => cfg!(feature = "paint"),
         "matte-native" => cfg!(feature = "matte-native"),
         "depth-native" => cfg!(feature = "depth-native"),
+        "multiview-native" => cfg!(feature = "multiview-native"),
         "segment-native" => cfg!(feature = "segment-native"),
         "body-native" => cfg!(feature = "body-native"),
         "upscale-native" => cfg!(feature = "upscale-native"),
@@ -1787,6 +1898,7 @@ pub fn backend_provisioned(name: &str) -> bool {
         "vision" => crate::vision_backend::vision_provisioned(),
         "ocr" => crate::vision_backend::vision_provisioned(),
         "depth-native" => cfg!(feature = "depth-native"),
+        "multiview-native" => cfg!(feature = "multiview-native"),
         "segment-native" => cfg!(feature = "segment-native"),
         "body-native" => cfg!(feature = "body-native"),
         "upscale-native" => cfg!(feature = "upscale-native"),
@@ -1815,7 +1927,8 @@ pub fn backend_provisioned(name: &str) -> bool {
     }
 }
 
-/// Applies the registry's hard GPU requirements. Unlike the scheduling
+/// Applies the registry's hard GPU requirements (memory is advisory on a
+/// unified device). Unlike the scheduling
 /// estimate, declared minimums fail closed when the corresponding hardware
 /// fact is unavailable: an architecture-specific checkpoint must never be
 /// advertised, pulled, or loaded on a box we cannot prove is compatible.
@@ -1831,7 +1944,7 @@ pub fn check_gpu_requirements(
             gpu.name, gpu.vram_total_mb, gpu.compute_cap
         )
     };
-    if let Some(min_vram_gb) = min_vram_gb {
+    if let Some(min_vram_gb) = min_vram_gb.filter(|_| !gpu.unified) {
         let Some(total_mb) = gpu.vram_total_mb else {
             return Err(format!(
                 "model {model_id} requires >= {min_vram_gb} GB VRAM but the GPU is unknown ({}) — refusing (fail closed)",
@@ -1899,7 +2012,7 @@ pub fn model_availability(
     )?;
 
     let estimate_mb = crate::residency::estimated_peak_mb(spec);
-    if estimate_mb > 0 {
+    if estimate_mb > 0 && !gpu.unified {
         if let Some(total_mb) = gpu.vram_total_mb {
             let required_mb = estimate_mb.saturating_add(vram_reserve_mb);
             if required_mb > total_mb {
@@ -2096,7 +2209,7 @@ pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, Asset
         #[cfg(feature = "splat-native")]
         "triposplat" => Ok(Box::new(crate::splat_backend::SplatBackend::new_native(
             &spec.id,
-        ))),
+        )?)),
         #[cfg(not(feature = "splat-native"))]
         "triposplat" => Err(AssetAiError::Unavailable(format!(
             "model {} needs a CUDA build with the 'splat-native' cargo feature",
@@ -2122,6 +2235,15 @@ pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, Asset
         #[cfg(not(feature = "depth-native"))]
         "depth-native" => Err(AssetAiError::Unavailable(format!(
             "model {} needs a build with the 'depth-native' cargo feature",
+            spec.id
+        ))),
+        #[cfg(feature = "multiview-native")]
+        "multiview-native" => Ok(Box::new(
+            crate::multiview_backend::MultiviewBackend::new_native(&spec.id),
+        )),
+        #[cfg(not(feature = "multiview-native"))]
+        "multiview-native" => Err(AssetAiError::Unavailable(format!(
+            "model {} needs a build with the 'multiview-native' cargo feature",
             spec.id
         ))),
         #[cfg(feature = "segment-native")]
@@ -2214,11 +2336,12 @@ mod tests {
             vram_free_mb: vram_total_mb,
             vram_total_mb,
             compute_cap,
+            unified: false,
         }
     }
 
     fn spec(backend: &str, available: bool, vram_gb: Option<f64>) -> ModelSpec {
-        ModelSpec {
+        ModelSpec { on_demand: Vec::new(), host_load: None,
             id: "fixture".into(),
             domain: Domain::Image,
             backend: backend.into(),
@@ -2231,6 +2354,21 @@ mod tests {
             license: None,
             files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn unified_memory_is_advisory_but_compute_requirements_still_apply() {
+        let mut unified = gpu(Some(1), None);
+        unified.unified = true;
+        let mut model = spec("testpattern", true, Some(90.0));
+        model.min_vram_gb = Some(90.0);
+        assert!(model_availability(&model, &unified, 2048).is_ok());
+        assert!(super::check_gpu_requirements(&model.id, Some(90.0), None, &unified).is_ok());
+        let error = super::check_gpu_requirements(&model.id, Some(90.0), Some(8.9), &unified)
+            .expect_err("unified memory must not bypass a CUDA requirement");
+        assert!(error.contains("compute capability"), "{error}");
+        unified.compute_cap = Some(8.0);
+        assert!(super::check_gpu_requirements(&model.id, None, Some(8.9), &unified).is_err());
     }
 
     #[test]

@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::{ggml_row_size_for_type, TensorType};
 
 use crate::error::{LlamaError, Result};
-use crate::exec::{CompiledHybridDecode, ExecContextBuffers, ExecRuntime};
+use crate::exec::{CompiledHybridDecode, ExecBackendKind, ExecContextBuffers, ExecRuntime, RuntimeScratchInput};
 use crate::draft_vocab::DraftVocab;
 use crate::model::LlamaModel;
 use crate::plan::ModelExecutionPlan;
+use crate::sampler::{self, Distribution, RowOut, RowReadout, RowWeights, WeighSpec};
 use crate::slots::MROPE_COMPONENTS;
 use crate::runtime::{
-    allocate_hybrid_shared_cache_tensors, HybridCacheLayout, HybridCacheShape, HybridCacheTypes,
-    HybridDecodeBatchLayout, HybridDecodeRun, HybridDecodeSpec, HybridLayerSpec,
+    allocate_hybrid_shared_cache_tensors, attention_mask_tensor_type, HybridCacheLayout,
+    HybridCacheShape, HybridCacheTemplate, HybridCacheTypes, HybridDecodeBatchLayout,
+    HybridDecodeRun, HybridDecodeSpec, HybridLayerSpec,
     HybridSharedCacheTensorIds, LogitsProbeInput, ProbeInputKind,
 };
 use crate::vocab::LlamaVocab;
@@ -48,6 +51,10 @@ pub struct LlamaSessionConfig {
     /// Execute logits-producing graphs without copying logits back to the
     /// host. Intended for fixed-token throughput measurements.
     pub skip_logits_readback: bool,
+    /// Weigh sampled rows on the host even where the backend weighs them on
+    /// the device: the reference arm of the sampler gate. The weights are the
+    /// same bits either way, so only the time differs.
+    pub weigh_on_host: bool,
 }
 
 impl Default for LlamaSessionConfig {
@@ -63,6 +70,7 @@ impl Default for LlamaSessionConfig {
             extra_activation_bytes: DEFAULT_EXTRA_ACTIVATION_BYTES,
             spec_draft_max: 0,
             skip_logits_readback: false,
+            weigh_on_host: false,
         }
     }
 }
@@ -203,6 +211,37 @@ impl SessionGraphParams {
     }
 }
 
+fn draft_head_source(plan: &ModelExecutionPlan) -> Result<&crate::GgufTensorInfo> {
+    use crate::qwen35_runtime::{INVENTORY_NEXTN_SHARED_HEAD, INVENTORY_OUTPUT};
+
+    plan.inventory
+        .globals
+        .get(INVENTORY_NEXTN_SHARED_HEAD)
+        .or_else(|| plan.inventory.globals.get(INVENTORY_OUTPUT))
+        .ok_or_else(|| LlamaError::format("execution plan is missing draft head source tensor"))
+}
+
+fn restricted_draft_head_bytes(
+    model_path: &Path,
+    plan: &ModelExecutionPlan,
+) -> Result<Option<usize>> {
+    let source = draft_head_source(plan)?;
+    let [width, rows, ..] = source.dimensions.as_slice() else {
+        return Err(LlamaError::format("draft head source is missing its row dimensions"));
+    };
+    let vocab_size = u32::try_from(*rows)
+        .map_err(|_| LlamaError::format("draft head vocabulary size does not fit in u32"))?;
+    let Some(vocab) = DraftVocab::load_for_model(model_path, vocab_size)? else {
+        return Ok(None);
+    };
+    let width = i64::try_from(*width)
+        .map_err(|_| LlamaError::format("draft head row width does not fit in i64"))?;
+    let row_bytes = ggml_row_size_for_type(source.tensor_type, width).map_err(LlamaError::format)?;
+    let bytes = row_bytes.checked_mul(vocab.len())
+        .ok_or_else(|| LlamaError::format("restricted draft head size overflows"))?;
+    Ok(Some(bytes))
+}
+
 /// Build the row-compacted draft LM head: gather the draft vocabulary's rows
 /// out of the full `output.weight` into a new `[n_embd, draft_vocab]` tensor of
 /// the same quantised type.
@@ -214,18 +253,11 @@ impl SessionGraphParams {
 /// resident prefix of the arena is what gets uploaded.
 fn build_restricted_draft_head(
     weights: &mut LoadedGgufWeights,
-    model: &LlamaModel,
+    plan: &ModelExecutionPlan,
     vocab: &DraftVocab,
 ) -> Result<()> {
-    let tensors = model.qwen35_tensors()?;
-    let source_name = tensors
-        .mtp
-        .as_ref()
-        .and_then(|mtp| mtp.shared_head.as_ref())
-        .unwrap_or(&tensors.globals.output)
-        .name
-        .clone();
-    let source_id = weights.require_tensor_id(&source_name)?;
+    let source_name = &draft_head_source(plan)?.name;
+    let source_id = weights.require_tensor_id(source_name)?;
     let source = weights
         .ctx
         .tensor(source_id)
@@ -311,14 +343,16 @@ fn mtp_carry_ring(prefill_batch_size: usize, draft_max: usize, max_context: usiz
 /// 2048 tokens. That is a wrong-hidden-state feeding the draft head, which
 /// surfaces as the model getting subtly worse rather than as an error. Per-lane
 /// blocks make the collision unrepresentable.
-fn carry_rows_total(carry_ring: usize, lanes: usize) -> usize {
-    (carry_ring + 2) * lanes.max(1)
+fn carry_rows_total(carry_ring: usize, lanes: usize) -> Result<usize> {
+    carry_ring.checked_add(2)
+        .and_then(|rows| rows.checked_mul(lanes.max(1)))
+        .ok_or_else(|| LlamaError::format("mtp carry row count overflows"))
 }
 
 fn carry_ring_bytes(hidden_size: u32, carry_ring: usize, lanes: usize) -> Result<usize> {
     ggml_row_size_for_type(TensorType::F32, i64::from(hidden_size))
         .map_err(LlamaError::format)?
-        .checked_mul(carry_rows_total(carry_ring, lanes))
+        .checked_mul(carry_rows_total(carry_ring, lanes)?)
         .ok_or_else(|| LlamaError::format("overflow sizing the mtp hidden carry"))
 }
 
@@ -341,6 +375,8 @@ struct MtpRuntime {
     draft_nanos: u64,
     verify_nanos: u64,
     catchup_nanos: u64,
+    weighed_rows: u64,
+    wide_rows: u64,
 }
 
 /// Counters for a speculative run: how many draft tokens were proposed, how
@@ -355,6 +391,10 @@ pub struct SpeculativeStats {
     pub draft_nanos: u64,
     pub verify_nanos: u64,
     pub catchup_nanos: u64,
+    /// Sampled rows the forwards weighed, and how many of them had a nucleus
+    /// wider than the weighed candidates, so every weight came back.
+    pub weighed_rows: u64,
+    pub wide_rows: u64,
 }
 
 impl SpeculativeStats {
@@ -378,6 +418,7 @@ impl SpeculativeStats {
 }
 
 struct SessionGraphSet {
+    planned_runtime_scratch: usize,
     shared_runtime: ExecRuntime,
     shared_cache: HybridSharedCacheTensorIds,
     shared_buffers: ExecContextBuffers,
@@ -483,16 +524,42 @@ fn shared_cache_ranges(
 pub struct SessionMemory {
     /// The whole arena: weights + main region.
     pub total: usize,
-    /// The read-only weights region (0 for a single-arena context).
+    /// Page-rounded mapped weight region, or the packed weight bytes for an owned arena.
     pub weights: usize,
     /// Attention K/V caches for every slot at the session's context.
     pub attention_kv: usize,
-    /// What one more token of context costs in `attention_kv`, per slot.
+    /// Bytes per shared attention row, including the active MTP layer.
     pub attention_kv_per_token: usize,
-    /// Recurrent r/s state rows, the draft head's checkpoints and carry.
+    /// Eager causal-mask bytes per attention row at the loaded prompt batch capacity.
+    pub mask_bytes_per_token: usize,
+    /// Native context length declared in the GGUF.
+    pub model_max_context: u32,
+    /// Recurrent rows (including checkpoints), MTP carry and the restricted draft head.
     pub state: usize,
     /// Planned activations and scratch (the rest of the main region).
     pub activations: usize,
+    /// Persistent backend runtime scratch outside the ggml arena.
+    pub runtime_scratch: usize,
+}
+
+/// Pre-load arena sizing from the GGUF header and optional draft vocabulary sidecar.
+/// The native window sets the carry and prompt batch capacities. Shorter sessions
+/// can use fewer state and mask bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionMemoryPlan {
+    pub model_max_context: u32,
+    pub weights: usize,
+    /// Recurrent rows, MTP carry and the restricted draft head.
+    pub state: usize,
+    /// Configured activation budget before the eager causal masks.
+    pub activations_base: usize,
+    /// Persistent backend runtime scratch outside the ggml arena.
+    pub runtime_scratch: usize,
+    /// KV bytes per shared attention row across all active layers.
+    pub attention_kv_per_token: usize,
+    /// Causal-mask bytes per shared attention row at native prompt batch capacity.
+    pub mask_bytes_per_token: usize,
+    pub lanes: u32,
 }
 
 /// A rewind point of a [`LlamaSession`]; see [`LlamaSession::save_state`].
@@ -525,7 +592,7 @@ impl LlamaSessionState {
 
 pub struct LlamaSession {
     model: LlamaModel,
-    vocab: LlamaVocab,
+    vocab: Arc<LlamaVocab>,
     plan: ModelExecutionPlan,
     spec: HybridDecodeSpec,
     spec_embeddings: HybridDecodeSpec,
@@ -554,7 +621,61 @@ pub struct LlamaSession {
     last_run: Option<HybridDecodeRun>,
 }
 
+impl LlamaModel {
+    /// Size a session without mapping weights or allocating device memory.
+    /// The plan uses the model's native context regardless of `config.max_context`.
+    pub fn plan_session_memory(&self, config: LlamaSessionConfig) -> Result<SessionMemoryPlan> {
+        if config.max_sequences == 0 {
+            return Err(LlamaError::format("session max_sequences must be at least 1"));
+        }
+        let load_mtp = config.spec_draft_max > 0 && self.has_mtp_block();
+        let model_max_context = self.context_length()?;
+        let tensors = self.model_tensors(load_mtp)?;
+        let plan = self.execution_plan_with_tensors(&tensors)?;
+        self.validate_plan_layout(&plan)?;
+        let weights = planned_weight_bytes(
+            self.gguf.file_size,
+            crate::MappedRegion::page_size(),
+            plan.full_weights.total_bytes,
+        );
+        let spec = self.hybrid_decode_spec_with_tensors(
+            &tensors,
+            GRAPH_KEY_BUCKET as u32, 1,
+            config.attention_k_type, config.attention_v_type,
+            config.recurrent_r_type, config.recurrent_s_type,
+        )?;
+        let (spec_mtp, head_bytes) = if load_mtp {
+            let head = restricted_draft_head_bytes(&self.gguf.path, &plan)?;
+            let mtp = self.mtp_decode_spec_with_tensors(
+                &tensors,
+                GRAPH_KEY_BUCKET as u32, 1,
+                config.attention_k_type, config.attention_v_type, head.is_some(),
+            )?;
+            (mtp, head.unwrap_or(0))
+        } else {
+            (None, 0)
+        };
+        let recurrent_per_row = match &plan.hybrid_cache {
+            Some(template) => recurrent_bytes_per_row(template, config)?,
+            None => {
+                // Only an attention-only session can load without a cache template.
+                attention_cache_bytes_from_spec(&spec)?;
+                0
+            }
+        };
+        plan_from_parts(
+            config, model_max_context, weights, recurrent_per_row, &spec, spec_mtp.as_ref(),
+            head_bytes, ExecBackendKind::resolve_env()?, &plan.full_weights.tensors,
+        )
+    }
+}
+
 impl LlamaSession {
+    /// Read the GGUF header and size a session before loading any weights.
+    pub fn plan_memory(path: impl AsRef<Path>, config: LlamaSessionConfig) -> Result<SessionMemoryPlan> {
+        LlamaModel::load(path)?.plan_session_memory(config)
+    }
+
     pub fn load(path: impl AsRef<Path>, config: LlamaSessionConfig) -> Result<Self> {
         Self::load_with_progress(path, config, &mut |_, _| {})
     }
@@ -580,6 +701,10 @@ impl LlamaSession {
 
     pub fn model(&self) -> &LlamaModel {
         &self.model
+    }
+
+    pub fn shared_vocab(&self) -> Arc<LlamaVocab> {
+        Arc::clone(&self.vocab)
     }
 
     pub fn vocab(&self) -> &LlamaVocab {
@@ -650,49 +775,7 @@ impl LlamaSession {
     /// a context knob turns into an out-of-memory at load, on the box, after a
     /// swap.
     pub fn attention_cache_bytes(&self) -> Result<usize> {
-        // NOT `attention_cache_bytes_from_spec`: that one REFUSES a spec
-        // containing recurrent layers, because it is the fallback for sizing a
-        // whole cache without a template. Every hybrid model has recurrent
-        // layers, so asking it here returned an error that a caller would
-        // reasonably turn into 0 — and a zero-byte KV report is worse than no
-        // report, because it reads as a fact.
-        let mut total = 0usize;
-        let mut seen = BTreeSet::new();
-        for layer in &self.spec.layers {
-            let HybridLayerSpec::Attention { decode, .. } = layer else {
-                continue;
-            };
-            if !seen.insert(decode.cache_layer_index) {
-                continue;
-            }
-            let rows = u64::from(decode.cache.max_context)
-                .checked_mul(u64::from(decode.cache.max_sequences))
-                .ok_or_else(|| LlamaError::format("attention cache rows overflow"))?;
-            for (width, ty) in [
-                (
-                    u64::from(decode.block.k_head_dim) * u64::from(decode.block.kv_head_count),
-                    decode.cache.k_type,
-                ),
-                (
-                    u64::from(decode.block.v_head_dim) * u64::from(decode.block.kv_head_count),
-                    decode.cache.v_type,
-                ),
-            ] {
-                let elements = width
-                    .checked_mul(rows)
-                    .ok_or_else(|| LlamaError::format("attention cache elements overflow"))?;
-                let bytes = ggml_row_size_for_type(
-                    ty,
-                    i64::try_from(elements)
-                        .map_err(|_| LlamaError::format("attention elements do not fit in i64"))?,
-                )
-                .map_err(LlamaError::format)?;
-                total = total
-                    .checked_add(bytes)
-                    .ok_or_else(|| LlamaError::format("attention cache bytes overflow"))?;
-            }
-        }
-        Ok(total)
+        attention_cache_bytes_for_specs(&self.spec, self.spec_mtp.as_ref())
     }
 
     /// Bytes one more token of context costs, per lane.
@@ -709,18 +792,36 @@ impl LlamaSession {
     /// hub reports and sizes the context from; nothing here is estimated.
     pub fn memory(&self) -> Result<SessionMemory> {
         let total = self.weights.ctx.mem_size();
-        let weights = self.weights.ctx.ro_split();
+        let ro_split = self.weights.ctx.ro_split();
+        let weights = if ro_split > 0 { ro_split } else { self.plan.full_weights.total_bytes };
         let attention_kv = self.attention_cache_bytes()?;
-        let caches = self.context_extra_bytes.saturating_sub(self.config.extra_activation_bytes);
-        let state = caches.saturating_sub(attention_kv);
+        // A reserve can grow on graph retries. Count the allocated state tensors
+        // so scratch space stays in activations and every lane's rows are counted.
+        let state = self.graphs.shared_cache.recurrent.values()
+            .flat_map(|ids| [ids.r_cache, ids.s_cache])
+            .chain(self.graphs.hidden_carry)
+            .chain(self.weights.tensor_id(crate::qwen35_runtime::MTP_DRAFT_HEAD_TENSOR))
+            .try_fold(0usize, |total, id| {
+                let tensor = self.weights.ctx.tensor(id)
+                    .ok_or_else(|| LlamaError::format(format!("invalid state tensor id {id}")))?;
+                total.checked_add(tensor.nbytes())
+                    .ok_or_else(|| LlamaError::format("session state size overflows"))
+            })?;
         let activations = total.saturating_sub(weights + attention_kv + state);
         Ok(SessionMemory {
             total,
             weights,
             attention_kv,
             attention_kv_per_token: attention_kv / self.attention_arena_rows.max(1),
+            mask_bytes_per_token: mask_bytes_per_token_for_spec(
+                &self.spec, prompt_batch_capacity(self.config.prefill_batch_size, self.max_context),
+            )?,
+            model_max_context: self.model.context_length()?,
             state,
             activations,
+            runtime_scratch: self.graphs.shared_runtime.runtime_scratch_bytes(
+                &self.graphs.shared_buffers, self.graphs.planned_runtime_scratch,
+            ),
         })
     }
 
@@ -1090,6 +1191,36 @@ impl LlamaSession {
         plan: &crate::slots::StepPlan,
         tokens: &[i32],
     ) -> Result<Vec<Vec<f32>>> {
+        let run = self.slots_step(plan, tokens, None)?.into_run()?;
+        split_run_logits(run, plan.slots.len())
+    }
+
+    /// [`Self::step_slots`] with each slot's row handed back as `readout`
+    /// asks: weighed for a sampled lane, raw for a greedy one.
+    pub(crate) fn step_slots_rows(
+        &mut self,
+        plan: &crate::slots::StepPlan,
+        tokens: &[i32],
+        readout: &[RowReadout],
+    ) -> Result<Vec<RowOut>> {
+        if readout.len() != plan.slots.len() {
+            return Err(LlamaError::format(format!(
+                "step plan has {} slots but {} row readouts",
+                plan.slots.len(),
+                readout.len()
+            )));
+        }
+        let rows = self.slots_step(plan, tokens, Some(readout))?.into_rows()?;
+        self.count_weighed(&rows);
+        Ok(rows)
+    }
+
+    fn slots_step(
+        &mut self,
+        plan: &crate::slots::StepPlan,
+        tokens: &[i32],
+        readout: Option<&[RowReadout]>,
+    ) -> Result<Forward> {
         if plan.slots.is_empty() {
             return Err(LlamaError::format("a decode step needs at least one slot"));
         }
@@ -1131,17 +1262,21 @@ impl LlamaSession {
                 .collect(),
             None => Vec::new(),
         };
-        let run = {
-            let compiled = self
-                .graphs
-                .graph_for_mut(graph_params)
-                .ok_or_else(|| LlamaError::format("compiled batched graph was not cached"))?;
-            if compiled.decode().input_hidden_write_rows.is_some() {
-                layout.hidden_write_rows = dump_rows;
+        let on_host = self.config.weigh_on_host;
+        let compiled = self
+            .graphs
+            .graph_for_mut(graph_params)
+            .ok_or_else(|| LlamaError::format("compiled batched graph was not cached"))?;
+        if compiled.decode().input_hidden_write_rows.is_some() {
+            layout.hidden_write_rows = dump_rows;
+        }
+        let input = LogitsProbeInput::TokenIds(tokens);
+        Ok(match readout {
+            None => Forward::Run(compiled.execute_logits_only_with_layout(input, &layout)?),
+            Some(readout) => {
+                Forward::Rows(compiled.execute_rows_with_layout(input, &layout, readout, on_host)?)
             }
-            compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(tokens), &layout)?
-        };
-        split_run_logits(run, width)
+        })
     }
 
     pub fn remaining_context(&self) -> usize {
@@ -1523,15 +1658,18 @@ impl LlamaSession {
         Self::from_owned_model_with_progress(model, config, &mut |_, _| {})
     }
 
-    fn from_owned_model_with_progress(
+    pub fn from_owned_model_with_progress(
         mut model: LlamaModel,
         config: LlamaSessionConfig,
         progress: &mut dyn FnMut(&str, f64),
     ) -> Result<Self> {
         // The nextn block only enters the tensor inventory (and therefore
         // VRAM) when speculative decoding will actually use it.
-        model.set_load_mtp(config.spec_draft_max > 0 && model.has_mtp_block());
-        model.validate_layout()?;
+        let load_mtp = config.spec_draft_max > 0 && model.has_mtp_block();
+        model.set_load_mtp(load_mtp);
+        let tensors = model.model_tensors(load_mtp)?;
+        let plan = model.execution_plan_with_tensors(&tensors)?;
+        model.validate_plan_layout(&plan)?;
         if config.max_sequences == 0 {
             return Err(LlamaError::format(
                 "session max_sequences must be at least 1",
@@ -1542,9 +1680,8 @@ impl LlamaSession {
         // rows on Qwen3.8) — seconds, and previously inside the silence
         // between `parse` and `mmap`.
         progress("load llm vocab", 0.115);
-        let vocab = LlamaVocab::from_model(&model)?;
+        let vocab = Arc::new(LlamaVocab::from_model(&model)?);
         progress("load llm plan", 0.120);
-        let plan = model.execution_plan()?;
         let max_context = resolve_max_context(&model, config)?;
         // `max_context` is PER SLOT. Slots share one flat attention arena of
         // `slots * per_slot_context` rows, and the slot index is folded into
@@ -1569,7 +1706,8 @@ impl LlamaSession {
             recurrent_r_type: config.recurrent_r_type,
             recurrent_s_type: config.recurrent_s_type,
         };
-        let mut spec = model.hybrid_decode_spec(
+        let mut spec = model.hybrid_decode_spec_with_tensors(
+            &tensors,
             cache_shape.n_ctx_seq,
             cache_shape.n_seq_max,
             config.attention_k_type,
@@ -1601,11 +1739,7 @@ impl LlamaSession {
         //
         // With speculation each slot owns `draft_max + 2` rows: the live row
         // plus one checkpoint per verify-batch position.
-        let rows_per_slot = if draft_max > 0 { draft_max + 2 } else { 1 };
-        let recurrent_rows = (config.max_sequences as usize)
-            .checked_mul(rows_per_slot)
-            .and_then(|rows| u32::try_from(rows).ok())
-            .ok_or_else(|| LlamaError::format("recurrent row count is too large"))?;
+        let recurrent_rows = recurrent_row_count(config.max_sequences, draft_max)?;
         for spec in [&mut spec, &mut spec_embeddings] {
             for layer in spec.layers.iter_mut() {
                 if let HybridLayerSpec::Recurrent { decode, .. } = layer {
@@ -1631,7 +1765,8 @@ impl LlamaSession {
             );
         }
         let mut spec_mtp = if draft_max > 0 {
-            model.mtp_decode_spec(
+            model.mtp_decode_spec_with_tensors(
+                &tensors,
                 cache_shape.n_ctx_seq,
                 cache_shape.n_seq_max,
                 config.attention_k_type,
@@ -1641,6 +1776,7 @@ impl LlamaSession {
         } else {
             None
         };
+        drop(tensors);
         if spec_mtp.is_none() {
             // No draft head: drop the hidden carry the main spec asked for.
             spec.hidden_carry = None;
@@ -1668,26 +1804,12 @@ impl LlamaSession {
         // The template sizes every cache at `config.max_sequences`; the extra
         // recurrent checkpoint rows and the hidden carry are on top of that.
         if let (Some(template), true) = (plan.hybrid_cache.as_ref(), draft_max > 0) {
-            let extra_rows = u64::from(recurrent_rows.saturating_sub(cache_shape.n_seq_max));
-            let per_row = ggml_row_size_for_type(
-                config.recurrent_r_type,
-                i64::try_from(template.recurrent_r_width).map_err(|_| {
-                    LlamaError::format("recurrent r width does not fit in i64")
-                })?,
-            )
-            .map_err(LlamaError::format)?
-                + ggml_row_size_for_type(
-                    config.recurrent_s_type,
-                    i64::try_from(template.recurrent_s_width).map_err(|_| {
-                        LlamaError::format("recurrent s width does not fit in i64")
-                    })?,
-                )
-                .map_err(LlamaError::format)?;
+            let extra_rows = recurrent_rows.saturating_sub(cache_shape.n_seq_max) as usize;
+            let per_row = recurrent_bytes_per_row(template, config)?;
             cache_bytes = cache_bytes
                 .checked_add(
                     per_row
-                        .checked_mul(template.recurrent_layers.len())
-                        .and_then(|v| usize::try_from(extra_rows).ok().and_then(|r| v.checked_mul(r)))
+                        .checked_mul(extra_rows)
                         .ok_or_else(|| {
                             LlamaError::format("overflow sizing recurrent checkpoint rows")
                         })?,
@@ -1716,6 +1838,8 @@ impl LlamaSession {
             config.max_sequences as usize,
             context_extra_bytes,
             prompt_batch_capacity(config.prefill_batch_size, max_context_usize),
+            native_scratch_bounds(config, model.context_length()?, draft_max)?,
+            attention_arena_rows as usize,
             progress,
         )?;
 
@@ -1730,6 +1854,8 @@ impl LlamaSession {
             draft_nanos: 0,
             verify_nanos: 0,
             catchup_nanos: 0,
+            weighed_rows: 0,
+            wide_rows: 0,
         });
 
         Ok(Self {
@@ -2118,6 +2244,8 @@ impl LlamaSession {
                         self.config.max_sequences as usize,
                         self.context_extra_bytes,
                         prompt_batch_capacity(self.config.prefill_batch_size, self.max_context),
+                        native_scratch_bounds(self.config, self.model.context_length()?, self.speculation_depth())?,
+                        self.attention_arena_rows,
                         &mut |_, _| {},
                     )?;
                     self.weights = weights;
@@ -2139,33 +2267,6 @@ fn speculative_acceptance(target: f32, draft: f32) -> f32 {
         (target / draft).min(1.0)
     } else {
         0.0
-    }
-}
-
-/// The normalised residual `max(0, p - q)` a rejected draft is replaced from,
-/// with the proposal `q` given sparsely as `(token, probability)` over real
-/// token ids — the draft head may cover only part of the vocabulary.
-/// Together with `speculative_acceptance` this makes the emitted token exactly
-/// `p`-distributed (Leviathan et al. / Chen et al. speculative sampling).
-/// Degenerate case: when `q == p` everywhere the residual is empty, and the
-/// only way to get there is `p(x)/q(x) == 1` for the drafted token, i.e. the
-/// draft was already accepted — so falling back to `p` is unreachable in
-/// practice and merely keeps the function total.
-fn speculative_residual(target: &[f32], draft: &[(u32, f32)]) -> Vec<f32> {
-    let mut residual: Vec<f32> = target.to_vec();
-    for &(token, q) in draft {
-        if let Some(slot) = residual.get_mut(token as usize) {
-            *slot = (*slot - q).max(0.0);
-        }
-    }
-    let total: f32 = residual.iter().sum();
-    if total > 0.0 {
-        for value in residual.iter_mut() {
-            *value /= total;
-        }
-        residual
-    } else {
-        target.to_vec()
     }
 }
 
@@ -2223,8 +2324,7 @@ impl LlamaSamplingParams {
 
     /// Whether the penalties can change any logit. Both a zero window and two
     /// zero strengths mean "not configured", and the sampler then skips the
-    /// whole path rather than copying a 248320-entry row to subtract nothing
-    /// from it.
+    /// whole path.
     fn penalises(&self) -> bool {
         self.penalty_last_n > 0
             && (self.presence_penalty != 0.0 || self.frequency_penalty != 0.0)
@@ -2315,11 +2415,39 @@ impl LlamaSamplerState {
                 None => argmax_token_id(logits)?,
             }
         } else {
-            let probs = sampling_probabilities(logits, params, self.recent())?;
-            sample_from(&probs, &mut self.rng)?
+            let distribution = host_distribution(logits, params, self.recent())?;
+            draw(&distribution, &mut self.rng)?
         };
         self.remember(token, params);
         Ok(token)
+    }
+
+    /// How a forward hands back the row this stream samples next: raw for a
+    /// greedy stream, which takes an argmax, otherwise weighed.
+    pub(crate) fn readout(&self, params: LlamaSamplingParams) -> RowReadout {
+        if params.is_greedy() {
+            RowReadout::Logits
+        } else {
+            RowReadout::Weights(weigh_spec(params, self.recent()))
+        }
+    }
+
+    /// Draw one token from a row read back as [`Self::readout`] asked,
+    /// advancing this stream: the token [`Self::sample_logits`] draws from
+    /// that row's logits.
+    pub(crate) fn sample_row(&mut self, row: RowOut, params: LlamaSamplingParams) -> Result<i32> {
+        match row {
+            RowOut::Logits(logits) => self.sample_logits(&logits, params),
+            RowOut::Weights(_) if params.is_greedy() => {
+                Err(LlamaError::format("a greedy row came back weighed"))
+            }
+            RowOut::Weights(weights) => {
+                let distribution = sampler::finish(&weights, &weigh_spec(params, self.recent()))?;
+                let token = draw(&distribution, &mut self.rng)?;
+                self.remember(token, params);
+                Ok(token)
+            }
+        }
     }
 }
 
@@ -2347,110 +2475,61 @@ impl Xorshift64 {
     }
 }
 
-/// Turn logits into the probability vector the sampler actually draws from:
-/// temperature, then top-k, then top-p, then renormalise. Entries outside the
-/// kept set are exactly zero, which is what makes the speculative residual
-/// `max(0, p - q)` well defined over the whole vocabulary.
-fn sampling_probabilities(
+/// The sampler's row spec for `params` under the penalty window `recent`.
+/// See [`crate::sampler`] for what it defines.
+fn weigh_spec(params: LlamaSamplingParams, recent: &[i32]) -> WeighSpec {
+    let penalties = penalty_window(params, recent)
+        .map(|window| {
+            window
+                .into_iter()
+                .filter_map(|(token, penalty)| u32::try_from(token).ok().map(|token| (token, penalty)))
+                .collect()
+        })
+        .unwrap_or_default();
+    WeighSpec::new(params.temperature, params.top_k, params.top_p, penalties)
+}
+
+/// The specs of one lane's verify rows: row `i` is shaped by the window
+/// `recent ++ [first] ++ drafts[..i]`, the tokens it follows.
+fn round_specs(
+    params: LlamaSamplingParams,
+    recent: &[i32],
+    first: i32,
+    drafts: &[i32],
+) -> Vec<WeighSpec> {
+    let mut window: Vec<i32> = recent.to_vec();
+    window.push(first);
+    let mut specs = Vec::with_capacity(drafts.len() + 1);
+    for index in 0..=drafts.len() {
+        specs.push(weigh_spec(params, &window));
+        if let Some(&drafted) = drafts.get(index) {
+            window.push(drafted);
+        }
+    }
+    specs
+}
+
+/// The distribution a host logit row samples from.
+fn host_distribution(
     logits: &[f32],
     params: LlamaSamplingParams,
     recent: &[i32],
-) -> Result<Vec<f32>> {
-    if logits.is_empty() {
-        return Err(LlamaError::format("cannot sample from empty logits"));
-    }
-    let temperature = params.temperature.max(1e-6);
-    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if !max_logit.is_finite() {
-        return Err(LlamaError::format("logits contain no finite value"));
-    }
-    let mut probs: Vec<f32> = logits
-        .iter()
-        .map(|logit| ((logit - max_logit) / temperature).exp())
-        .collect();
-    // The penalties fold in here as a rescale rather than as a second pass over
-    // a copied logit row: `exp((l - p - max) / T) == exp((l - max) / T) *
-    // exp(-p / T)`, exactly, so touching the handful of penalised entries is
-    // the same arithmetic as penalising the whole row would have been. Using
-    // the UNPENALISED max as the stability offset stays valid because a penalty
-    // only ever subtracts — nothing can exceed the offset and overflow.
-    if let Some(penalties) = penalty_window(params, recent) {
-        for (index, penalty) in penalties {
-            if let Some(value) = probs.get_mut(index) {
-                *value *= (-penalty / temperature).exp();
-            }
-        }
-    }
-    let sum: f32 = probs.iter().sum();
-    if !(sum > 0.0) {
-        return Err(LlamaError::format("logit softmax underflowed to zero"));
-    }
-    for value in probs.iter_mut() {
-        *value /= sum;
-    }
+) -> Result<Distribution> {
+    sampler::distribution(logits, &weigh_spec(params, recent))
+}
 
-    // Rank once, then apply top-k and top-p on the same ordering. Sorting the
-    // whole vocabulary is not affordable here: it is 248320 entries on
-    // Qwen3.8 and the speculative path ranks `n_draft + n_verify` rows per
-    // round, which costs more than the forward passes themselves. A nucleus
-    // wide enough to matter is tiny, so partition to a candidate cap first
-    // (O(V)) and sort only that; if the nucleus genuinely needs more than the
-    // cap, fall back to the exact full ranking.
-    const CANDIDATE_CAP: usize = 1024;
-    let mut order: Vec<u32> = (0..probs.len() as u32).collect();
-    let by_prob = |probs: &[f32], a: &u32, b: &u32| probs[*b as usize].total_cmp(&probs[*a as usize]);
-    let mut keep = if params.top_k > 0 {
-        params.top_k.min(probs.len())
-    } else {
-        probs.len()
-    };
-    let top_p = params.top_p.clamp(0.0, 1.0);
-    let mut capped = false;
-    if top_p < 1.0 {
-        let cap = keep.min(CANDIDATE_CAP);
-        if cap < keep {
-            capped = true;
-            keep = cap;
-        }
-    }
-    if keep < probs.len() {
-        order.select_nth_unstable_by(keep - 1, |a, b| by_prob(&probs, a, b));
-        order.truncate(keep);
-    }
-    order.sort_unstable_by(|a, b| by_prob(&probs, a, b));
-    if capped && order.iter().map(|token| probs[*token as usize]).sum::<f32>() < top_p {
-        // The nucleus is wider than the cap — redo exactly.
-        order = (0..probs.len() as u32).collect();
-        order.sort_unstable_by(|a, b| by_prob(&probs, a, b));
-    }
+/// One draw from `distribution`, advancing `rng`.
+fn draw(distribution: &Distribution, rng: &mut Xorshift64) -> Result<i32> {
+    let token = distribution.draw(rng.next_f32())?;
+    i32::try_from(token).map_err(|_| LlamaError::format("sampled token does not fit in i32"))
+}
 
-    let mut cumulative = 0.0f32;
-    let mut cut = order.len();
-    if top_p < 1.0 {
-        for (index, token) in order.iter().enumerate() {
-            cumulative += probs[*token as usize];
-            if cumulative >= top_p {
-                cut = index + 1;
-                break;
-            }
-        }
+/// The weights of a row that was read back weighed.
+fn weighed(out: RowOut) -> Result<RowWeights> {
+    match out {
+        RowOut::Weights(weights) => Ok(weights),
+        RowOut::Logits(_) => Err(LlamaError::format("a sampled row came back as raw logits")),
     }
-    let kept: BTreeSet<u32> = order[..cut.min(order.len())].iter().copied().collect();
-    let mut total = 0.0f32;
-    for (token, value) in probs.iter_mut().enumerate() {
-        if kept.contains(&(token as u32)) {
-            total += *value;
-        } else {
-            *value = 0.0;
-        }
-    }
-    if !(total > 0.0) {
-        return Err(LlamaError::format("sampling kept no probability mass"));
-    }
-    for value in probs.iter_mut() {
-        *value /= total;
-    }
-    Ok(probs)
 }
 
 /// Push the tokens a generation keeps returning to back down the logit row.
@@ -2471,13 +2550,9 @@ fn sampling_probabilities(
 /// frequency — subtracted from the raw logit before temperature, so the
 /// strength means the same thing whatever the temperature is.
 ///
-/// It never copies the logit row. `sampling_probabilities` already allocates
-/// two vocabulary-sized vectors per call, and the runbook records that ranking
-/// this vocabulary "costs more than the forward passes themselves" — so a third
-/// 1 MB copy per sampled token per lane is not a cost this path can absorb for
-/// a feature that is about to be on by default. At most `penalty_last_n`
-/// entries change, so the caller is handed those and applies them where it is
-/// already touching the data.
+/// It never copies the logit row. At most `penalty_last_n` entries change, so
+/// the sampler is handed those and subtracts them where it already reads the
+/// row, on the host or on the device.
 ///
 /// Returns `None` when nothing is configured, which is the whole feature
 /// switched off with no work done at all.
@@ -2530,27 +2605,6 @@ fn argmax_penalized(logits: &[f32], penalties: &BTreeMap<usize, f32>) -> Result<
     i32::try_from(index).map_err(|_| LlamaError::format("sampled token does not fit in i32"))
 }
 
-/// Inverse-CDF draw from a normalised probability vector.
-fn sample_from(probs: &[f32], rng: &mut Xorshift64) -> Result<i32> {
-    let target = rng.next_f32();
-    let mut cumulative = 0.0f32;
-    let mut last = None;
-    for (token, &value) in probs.iter().enumerate() {
-        if value <= 0.0 {
-            continue;
-        }
-        last = Some(token);
-        cumulative += value;
-        if cumulative >= target {
-            return i32::try_from(token)
-                .map_err(|_| LlamaError::format("sampled token does not fit in i32"));
-        }
-    }
-    // Rounding can leave the cumulative just short of 1.0.
-    let token = last.ok_or_else(|| LlamaError::format("probability vector is all zeros"))?;
-    i32::try_from(token).map_err(|_| LlamaError::format("sampled token does not fit in i32"))
-}
-
 /// MTP speculative decoding: draft with the `blk.N` nextn head, verify the
 /// whole draft in one batched forward, keep the longest matching prefix.
 ///
@@ -2572,6 +2626,8 @@ impl LlamaSession {
             draft_nanos: mtp.draft_nanos,
             verify_nanos: mtp.verify_nanos,
             catchup_nanos: mtp.catchup_nanos,
+            weighed_rows: mtp.weighed_rows,
+            wide_rows: mtp.wide_rows,
         })
     }
 
@@ -2591,8 +2647,8 @@ impl LlamaSession {
     }
 
     /// The driver's name for the device this session decodes on
-    /// (`"NVIDIA GPU-C"`,
-    /// `"NVIDIA GeForce GPU-B"`), or `"metal"`.
+    /// (`"NVIDIA RTX PRO <n> Blackwell Workstation Edition"`,
+    /// `"NVIDIA GeForce RTX <n>"`), or `"metal"`.
     ///
     /// The allocator's step-cost curve is a per-card measurement, and the two
     /// cards in service differ by ~1.8x on the term that decides draft depth;
@@ -2678,8 +2734,8 @@ impl LlamaSession {
             let logits = self.last_logits().ok_or_else(|| {
                 LlamaError::format("session has no logits yet; append context tokens first")
             })?;
-            let probs = sampling_probabilities(logits, params, state.recent())?;
-            let next_token = sample_from(&probs, &mut state.rng)?;
+            let distribution = host_distribution(logits, params, state.recent())?;
+            let next_token = draw(&distribution, &mut state.rng)?;
             if let Some(reason) = self.stop_reason_for(next_token) {
                 stop_reason = reason;
                 break;
@@ -2737,8 +2793,8 @@ impl LlamaSession {
             let logits = self.last_logits().ok_or_else(|| {
                 LlamaError::format("session has no logits yet; append context tokens first")
             })?;
-            let probs = sampling_probabilities(logits, params, state.recent())?;
-            sample_from(&probs, &mut state.rng)?
+            let distribution = host_distribution(logits, params, state.recent())?;
+            draw(&distribution, &mut state.rng)?
         };
         if let Some(reason) = self.stop_reason_for(first) {
             return Ok(Some(reason));
@@ -2768,11 +2824,21 @@ impl LlamaSession {
                 self.carry_scratch_row(&mtp)
             };
             let started = std::time::Instant::now();
-            let logits = self.run_mtp_draft_logits(token, position, read_row)?;
+            let draft_spec = weigh_spec(params, &[]);
+            let mut rows = self.run_mtp_draft_rows(
+                token,
+                position,
+                read_row,
+                &[RowReadout::Weights(draft_spec.clone())],
+            )?;
             if let Some(mtp) = self.mtp.as_mut() {
                 mtp.draft_nanos += started.elapsed().as_nanos() as u64;
             }
-            let (drafted, proposal) = self.draft_proposal(&logits, params, &mut state.rng)?;
+            let weights = weighed(rows.pop().ok_or_else(|| {
+                LlamaError::format("a draft step returned no row")
+            })?)?;
+            let distribution = sampler::finish(&weights, &draft_spec)?;
+            let (drafted, proposal) = self.draft_proposal(&distribution, &mut state.rng)?;
             token = drafted;
             drafts.push(token);
             draft_probs.push(proposal);
@@ -2781,68 +2847,50 @@ impl LlamaSession {
         let mut batch = Vec::with_capacity(drafts.len() + 1);
         batch.push(first);
         batch.extend_from_slice(&drafts);
-        let started = std::time::Instant::now();
-        let run = self.run_verify_batch(&batch)?;
-        if let Some(mtp) = self.mtp.as_mut() {
-            mtp.verify_nanos += started.elapsed().as_nanos() as u64;
-        }
-
-        let vocab_size = run.vocab_size;
-        if vocab_size == 0 || run.logits.len() != vocab_size * batch.len() {
-            return Err(LlamaError::format(format!(
-                "speculative verify produced {} logits for {} rows of vocab {}",
-                run.logits.len(),
-                batch.len(),
-                vocab_size
-            )));
-        }
-
         // The penalty window advances WITHIN the round. The target row at
         // position `i` is the distribution for the token that follows `first`
         // and `drafts[..i]`, so those tokens belong in the window that shapes
         // it — exactly as they would if the round had been i+1 separate decode
         // steps. Speculation is not allowed to change the distribution it
         // samples from, and the part of that distribution the penalty owns is
-        // no exception.
-        let mut window: Vec<i32> = state.recent().to_vec();
-        window.push(first);
+        // no exception. Row `i` is only read once `drafts[..i]` were all
+        // accepted, so its window is known before the verify runs.
+        let specs = round_specs(params, state.recent(), first, &drafts);
+        let readout: Vec<RowReadout> = specs.iter().cloned().map(RowReadout::Weights).collect();
+        let started = std::time::Instant::now();
+        let rows = self.run_verify_rows(&batch, &readout)?;
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.verify_nanos += started.elapsed().as_nanos() as u64;
+        }
+        let rows = rows.into_iter().map(weighed).collect::<Result<Vec<_>>>()?;
+        let vocab_size = rows.first().map(|row| row.vocab).unwrap_or(0);
 
         let mut accepted = 0usize;
         let mut bonus = None;
         for index in 0..drafts.len() {
-            let target = sampling_probabilities(
-                &run.logits[index * vocab_size..(index + 1) * vocab_size],
-                params,
-                &window,
-            )?;
-            let drafted = drafts[index] as usize;
+            let target = sampler::finish(&rows[index], &specs[index])?;
+            let drafted = drafts[index] as u32;
             let q = draft_probs[index]
                 .iter()
-                .find(|(token, _)| *token as usize == drafted)
+                .find(|(token, _)| *token == drafted)
                 .map(|(_, probability)| *probability)
                 .unwrap_or(0.0);
-            let p = target[drafted];
-            let ratio = speculative_acceptance(p, q);
+            let ratio = speculative_acceptance(target.prob(drafted), q);
             if state.rng.next_f32() < ratio {
                 accepted += 1;
-                window.push(drafts[index]);
                 continue;
             }
             // Rejected: draw the replacement from the normalised residual so
             // the overall distribution stays exactly `p`.
-            let residual = speculative_residual(&target, &draft_probs[index]);
-            bonus = Some(sample_from(&residual, &mut state.rng)?);
+            let residual = target.residual(&draft_probs[index]);
+            bonus = Some(draw(&residual, &mut state.rng)?);
             break;
         }
         let bonus = match bonus {
             Some(token) => token,
             None => {
-                let target = sampling_probabilities(
-                    &run.logits[accepted * vocab_size..(accepted + 1) * vocab_size],
-                    params,
-                    &window,
-                )?;
-                sample_from(&target, &mut state.rng)?
+                let target = sampler::finish(&rows[accepted], &specs[accepted])?;
+                draw(&target, &mut state.rng)?
             }
         };
 
@@ -2873,7 +2921,7 @@ impl LlamaSession {
             hidden: Vec::new(),
             logits: one_hot_logits(bonus, vocab_size)?,
             n_tokens: 1,
-            hidden_size: run.hidden_size,
+            hidden_size: 0,
             vocab_size,
             selected_experts: Vec::new(),
         });
@@ -3067,20 +3115,29 @@ impl LlamaSession {
     /// correctly.
     fn draft_proposal(
         &self,
-        logits: &[f32],
-        params: LlamaSamplingParams,
+        distribution: &Distribution,
         rng: &mut Xorshift64,
     ) -> Result<(i32, Vec<(u32, f32)>)> {
-        let probs = sampling_probabilities(logits, params, &[])?;
-        let drafted = sample_from(&probs, rng)?;
-        let mut sparse = Vec::new();
-        for (index, &probability) in probs.iter().enumerate() {
-            if probability > 0.0 {
-                let token = self.draft_token(index as i32)?;
-                sparse.push((token as u32, probability));
-            }
+        let drafted = draw(distribution, rng)?;
+        let mut sparse = Vec::with_capacity(distribution.entries().len());
+        for &(index, probability) in distribution.entries() {
+            let token = self.draft_token(index as i32)?;
+            sparse.push((token as u32, probability));
         }
         Ok((self.draft_token(drafted)?, sparse))
+    }
+
+    /// Count rows a forward had weighed, and how many of them came back with
+    /// every weight because their nucleus was wider than the candidates.
+    fn count_weighed(&mut self, rows: &[RowOut]) {
+        if let Some(mtp) = self.mtp.as_mut() {
+            for row in rows {
+                if let RowOut::Weights(weights) = row {
+                    mtp.weighed_rows += 1;
+                    mtp.wide_rows += u64::from(weights.all.is_some());
+                }
+            }
+        }
     }
 
     /// One autoregressive draft step, returning the draft head's logits.
@@ -3090,44 +3147,81 @@ impl LlamaSession {
         position: usize,
         read_row: i32,
     ) -> Result<Vec<f32>> {
-        let mtp = self
-            .mtp
-            .ok_or_else(|| LlamaError::format("draft step without an MTP head"))?;
-        let cache_tokens = position + 1;
-        let params = SessionGraphParams::mtp_draft(1, self.graph_key_count(cache_tokens));
-        self.ensure_compiled_graph(params)?;
-        let scratch_row = self.carry_scratch_row(&mtp);
+        let params = self.mtp_draft_graph(position)?;
+        let layout = self.mtp_draft_layout(position, read_row)?;
         let compiled = self
             .graphs
             .graph_for_mut(params)
             .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
-        let positions = [i32::try_from(position)
-            .map_err(|_| LlamaError::format("draft position does not fit in i32"))?];
-        let mut layout =
-            HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
-                &positions,
-                cache_tokens,
-                &[0],
-            )?;
-        layout.recurrent_state_rows.clear();
-        layout.hidden_read_rows = vec![read_row];
-        layout.hidden_write_rows = vec![scratch_row];
         let run =
             compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(&[token]), &layout)?;
         Ok(run.logits)
     }
 
+    /// One autoregressive draft step, its row read back as `readout` asks.
+    fn run_mtp_draft_rows(
+        &mut self,
+        token: i32,
+        position: usize,
+        read_row: i32,
+        readout: &[RowReadout],
+    ) -> Result<Vec<RowOut>> {
+        let params = self.mtp_draft_graph(position)?;
+        let layout = self.mtp_draft_layout(position, read_row)?;
+        let on_host = self.config.weigh_on_host;
+        let compiled = self
+            .graphs
+            .graph_for_mut(params)
+            .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
+        let rows = compiled.execute_rows_with_layout(
+            LogitsProbeInput::TokenIds(&[token]),
+            &layout,
+            readout,
+            on_host,
+        )?;
+        self.count_weighed(&rows);
+        Ok(rows)
+    }
+
+    /// The draft graph a step at `position` runs, compiled.
+    fn mtp_draft_graph(&mut self, position: usize) -> Result<SessionGraphParams> {
+        let params = SessionGraphParams::mtp_draft(1, self.graph_key_count(position + 1));
+        self.ensure_compiled_graph(params)?;
+        Ok(params)
+    }
+
+    fn mtp_draft_layout(&self, position: usize, read_row: i32) -> Result<HybridDecodeBatchLayout> {
+        let mtp = self
+            .mtp
+            .ok_or_else(|| LlamaError::format("draft step without an MTP head"))?;
+        let positions = [i32::try_from(position)
+            .map_err(|_| LlamaError::format("draft position does not fit in i32"))?];
+        let mut layout = HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
+            &positions,
+            position + 1,
+            &[0],
+        )?;
+        layout.recurrent_state_rows.clear();
+        layout.hidden_read_rows = vec![read_row];
+        layout.hidden_write_rows = vec![self.carry_scratch_row(&mtp)];
+        Ok(layout)
+    }
+
+
+    /// The verify forward with its rows read back as `readout` asks.
+    fn run_verify_rows(&mut self, tokens: &[i32], readout: &[RowReadout]) -> Result<Vec<RowOut>> {
+        let tokens_owned = self.token_ids.clone();
+        let lane = self.solo_verify_lane(tokens, &tokens_owned)?;
+        let rows = self
+            .slot_verify(&[lane], tokens, tokens.len(), Some(readout))?
+            .into_rows()?;
+        self.count_weighed(&rows);
+        Ok(rows)
+    }
 
     /// The verify forward: `tokens.len()` positions, logits for every one.
     fn run_verify_batch(&mut self, tokens: &[i32]) -> Result<HybridDecodeRun> {
-        let mtp = self
-            .mtp
-            .ok_or_else(|| LlamaError::format("verify batch without an MTP head"))?;
         let batch_size = tokens.len();
-        if batch_size == 0 {
-            return Err(LlamaError::format("a verify batch needs at least one token"));
-        }
-        self.ensure_capacity(batch_size)?;
         // ONE verify implementation, driven here as a single lane.
         //
         // The single-stream path used to build its own layout beside the
@@ -3144,7 +3238,20 @@ impl LlamaSession {
         // `[resume, 0..n-1]`, and the hidden rows are lane 0's ring. Same
         // graph key, same layout, same bytes.
         let tokens_owned = self.token_ids.clone();
-        let lane = SpecLane {
+        let lane = self.solo_verify_lane(tokens, &tokens_owned)?;
+        self.run_slot_verify_batch(&[lane], tokens, batch_size)
+    }
+
+    /// The session's own sequence as lane 0 of a verify batch.
+    fn solo_verify_lane<'a>(&self, tokens: &[i32], history: &'a [i32]) -> Result<SpecLane<'a>> {
+        let mtp = self
+            .mtp
+            .ok_or_else(|| LlamaError::format("verify batch without an MTP head"))?;
+        let first = *tokens
+            .first()
+            .ok_or_else(|| LlamaError::format("a verify batch needs at least one token"))?;
+        self.ensure_capacity(tokens.len())?;
+        Ok(SpecLane {
             lane: 0,
             kv_base: 0,
             state_base: 0,
@@ -3152,10 +3259,9 @@ impl LlamaSession {
                 .map_err(|_| LlamaError::format("committed checkpoint row is negative"))?,
             fill: self.token_ids.len(),
             mtp_filled: mtp.mtp_filled,
-            tokens: &tokens_owned,
-            first: tokens[0],
-        };
-        self.run_slot_verify_batch(&[lane], tokens, batch_size)
+            tokens: history,
+            first,
+        })
     }
 
     /// Run the draft head over the tokens the main model has already consumed
@@ -3253,6 +3359,28 @@ impl LlamaSession {
 /// Tokens per MTP catch-up call. Large enough that a long prompt costs only a
 /// handful of the draft head's ~1 GB LM-head reads.
 const MTP_PREFILL_CHUNK: usize = 512;
+
+/// What a step or verify forward handed back.
+enum Forward {
+    Run(HybridDecodeRun),
+    Rows(Vec<RowOut>),
+}
+
+impl Forward {
+    fn into_run(self) -> Result<HybridDecodeRun> {
+        match self {
+            Self::Run(run) => Ok(run),
+            Self::Rows(_) => Err(LlamaError::format("a logits forward came back as rows")),
+        }
+    }
+
+    fn into_rows(self) -> Result<Vec<RowOut>> {
+        match self {
+            Self::Rows(rows) => Ok(rows),
+            Self::Run(_) => Err(LlamaError::format("a row forward came back as one run")),
+        }
+    }
+}
 
 /// One lane's facts for a batched speculative round.
 ///
@@ -3420,14 +3548,19 @@ impl LlamaSession {
                     }
                 })
                 .collect();
+            let draft_specs: Vec<WeighSpec> =
+                params.iter().map(|&params| weigh_spec(params, &[])).collect();
+            let readout: Vec<RowReadout> =
+                draft_specs.iter().cloned().map(RowReadout::Weights).collect();
             let started = std::time::Instant::now();
-            let rows = self.run_slot_draft_step(lanes, &fed, step, &read_rows)?;
+            let rows = self.run_slot_draft_step(lanes, &fed, step, &read_rows, &readout)?;
             if let Some(mtp) = self.mtp.as_mut() {
                 mtp.draft_nanos += started.elapsed().as_nanos() as u64;
             }
-            for (index, row) in rows.iter().enumerate() {
+            for (index, row) in rows.into_iter().enumerate() {
+                let distribution = sampler::finish(&weighed(row)?, &draft_specs[index])?;
                 let (drafted, proposal) =
-                    self.draft_proposal(row, params[index], &mut samplers[index].rng)?;
+                    self.draft_proposal(&distribution, &mut samplers[index].rng)?;
                 fed[index] = drafted;
                 drafts[index].push(drafted);
                 draft_probs[index].push(proposal);
@@ -3443,24 +3576,38 @@ impl LlamaSession {
             batch.push(lane.first);
             batch.extend_from_slice(&drafts[index]);
         }
+        let mut specs: Vec<WeighSpec> = Vec::with_capacity(width * per_lane);
+        for (index, lane) in lanes.iter().enumerate() {
+            specs.extend(round_specs(
+                params[index],
+                samplers[index].recent(),
+                lane.first,
+                &drafts[index],
+            ));
+        }
+        let readout: Vec<RowReadout> = specs.iter().cloned().map(RowReadout::Weights).collect();
         let started = std::time::Instant::now();
-        let run = self.run_slot_verify_batch(lanes, &batch, per_lane)?;
+        let rows = self
+            .slot_verify(lanes, &batch, per_lane, Some(&readout))?
+            .into_rows()?;
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.verify_nanos += started.elapsed().as_nanos() as u64;
         }
-        let rows = split_run_logits(run, width * per_lane)?;
+        self.count_weighed(&rows);
+        let rows = rows.into_iter().map(weighed).collect::<Result<Vec<_>>>()?;
 
         let mut outcomes = Vec::with_capacity(width);
         for (index, lane) in lanes.iter().enumerate() {
-            let rows = &rows[index * per_lane..(index + 1) * per_lane];
+            let span = index * per_lane..(index + 1) * per_lane;
             outcomes.push(self.commit_slot_round(
                 lane,
-                &batch[index * per_lane..(index + 1) * per_lane],
+                &batch[span.clone()],
                 &drafts[index],
                 &draft_probs[index],
-                rows,
-                params[index],
+                &rows[span.clone()],
+                &specs[span],
                 &mut samplers[index],
+                params[index],
             )?);
         }
         if let Some(mtp) = self.mtp.as_mut() {
@@ -3493,43 +3640,37 @@ impl LlamaSession {
         batch: &[i32],
         drafts: &[i32],
         draft_probs: &[Vec<(u32, f32)>],
-        rows: &[Vec<f32>],
-        params: LlamaSamplingParams,
+        rows: &[RowWeights],
+        specs: &[WeighSpec],
         sampler: &mut LlamaSamplerState,
+        params: LlamaSamplingParams,
     ) -> Result<SpecRoundOutcome> {
-        // This lane's window, advanced within the round exactly as the
-        // single-stream path advances its own — `batch[0]` is the token the
-        // round starts from, and each accepted draft joins the window before
-        // the next target row is shaped.
-        let mut window: Vec<i32> = sampler.recent().to_vec();
-        if let Some(&first) = batch.first() {
-            window.push(first);
-        }
+        // Row `i` was weighed under this lane's window advanced by `batch[0]`
+        // (the token the round starts from) and `drafts[..i]`, exactly as the
+        // single-stream path shapes its own.
         let mut accepted = 0usize;
         let mut bonus = None;
         for index in 0..drafts.len() {
-            let target = sampling_probabilities(&rows[index], params, &window)?;
-            let drafted = drafts[index] as usize;
+            let target = sampler::finish(&rows[index], &specs[index])?;
+            let drafted = drafts[index] as u32;
             let q = draft_probs[index]
                 .iter()
-                .find(|(token, _)| *token as usize == drafted)
+                .find(|(token, _)| *token == drafted)
                 .map(|(_, probability)| *probability)
                 .unwrap_or(0.0);
-            let p = target.get(drafted).copied().unwrap_or(0.0);
-            if sampler.rng.next_f32() < speculative_acceptance(p, q) {
+            if sampler.rng.next_f32() < speculative_acceptance(target.prob(drafted), q) {
                 accepted += 1;
-                window.push(drafts[index]);
                 continue;
             }
-            let residual = speculative_residual(&target, &draft_probs[index]);
-            bonus = Some(sample_from(&residual, &mut sampler.rng)?);
+            let residual = target.residual(&draft_probs[index]);
+            bonus = Some(draw(&residual, &mut sampler.rng)?);
             break;
         }
         let bonus = match bonus {
             Some(token) => token,
             None => {
-                let target = sampling_probabilities(&rows[accepted], params, &window)?;
-                sample_from(&target, &mut sampler.rng)?
+                let target = sampler::finish(&rows[accepted], &specs[accepted])?;
+                draw(&target, &mut sampler.rng)?
             }
         };
 
@@ -3682,7 +3823,8 @@ impl LlamaSession {
         fed: &[i32],
         step: usize,
         read_rows: &[i32],
-    ) -> Result<Vec<Vec<f32>>> {
+        readout: &[RowReadout],
+    ) -> Result<Vec<RowOut>> {
         let mtp = self
             .mtp
             .ok_or_else(|| LlamaError::format("draft step without an MTP head"))?;
@@ -3708,6 +3850,7 @@ impl LlamaSession {
             .unwrap_or(1);
         let key_count = self.slot_key_count(span)?;
         let graph_params = SessionGraphParams::mtp_draft_batched(width, key_count);
+        let on_host = self.config.weigh_on_host;
         self.ensure_compiled_graph(graph_params)?;
         let scratch_rows: Vec<i32> = lanes
             .iter()
@@ -3734,9 +3877,14 @@ impl LlamaSession {
         layout.recurrent_state_rows.clear();
         layout.hidden_read_rows = read_rows.to_vec();
         layout.hidden_write_rows = scratch_rows;
-        let run =
-            compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(fed), &layout)?;
-        split_run_logits(run, width)
+        let rows = compiled.execute_rows_with_layout(
+            LogitsProbeInput::TokenIds(fed),
+            &layout,
+            readout,
+            on_host,
+        )?;
+        self.count_weighed(&rows);
+        Ok(rows)
     }
 
     /// The verify forward across every lane: `per_lane` positions each, logits
@@ -3752,6 +3900,18 @@ impl LlamaSession {
         batch: &[i32],
         per_lane: usize,
     ) -> Result<HybridDecodeRun> {
+        self.slot_verify(lanes, batch, per_lane, None)?.into_run()
+    }
+
+    /// The batched verify forward, its rows read back as `readout` asks, or
+    /// as one logits run when `readout` is `None`.
+    fn slot_verify(
+        &mut self,
+        lanes: &[SpecLane<'_>],
+        batch: &[i32],
+        per_lane: usize,
+        readout: Option<&[RowReadout]>,
+    ) -> Result<Forward> {
         // Guard only: a verify graph exists only alongside a draft head, and
         // the hidden rows below are the draft head's to read.
         self.mtp
@@ -3822,6 +3982,7 @@ impl LlamaSession {
             })
             .collect::<Result<Vec<_>>>()?;
         let lower_bounds = slot_lower_bounds_per_token(lanes, per_lane)?;
+        let on_host = self.config.weigh_on_host;
         let compiled = self
             .graphs
             .graph_for_mut(graph_params)
@@ -3835,7 +3996,14 @@ impl LlamaSession {
         layout.attention_key_lower_bounds = lower_bounds;
         layout.recurrent_state_rows = state_rows;
         layout.hidden_write_rows = hidden_write_rows;
-        compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(batch), &layout)
+        match readout {
+            None => compiled
+                .execute_logits_only_with_layout(LogitsProbeInput::TokenIds(batch), &layout)
+                .map(Forward::Run),
+            Some(readout) => compiled
+                .execute_rows_with_layout(LogitsProbeInput::TokenIds(batch), &layout, readout, on_host)
+                .map(Forward::Rows),
+        }
     }
 
     /// Bucket an absolute arena span into a compiled graph's key count.
@@ -3936,6 +4104,8 @@ fn build_runtime_state(
     carry_lanes: usize,
     context_extra_bytes: usize,
     prompt_batch_capacity: usize,
+    scratch_bounds: (usize, usize),
+    attention_arena_rows: usize,
     progress: &mut dyn FnMut(&str, f64),
 ) -> Result<(LoadedGgufWeights, SessionGraphSet)> {
     // Weights come from a read-only mmap of the gguf (clean file-backed
@@ -3988,7 +4158,7 @@ fn build_runtime_state(
                     2,
                     &[
                         i64::from(carry_spec.hidden_size),
-                        i64::try_from(carry_rows_total(carry_ring, carry_lanes)).map_err(
+                        i64::try_from(carry_rows_total(carry_ring, carry_lanes)?).map_err(
                             |_| LlamaError::format("mtp carry ring does not fit in i64"),
                         )?,
                     ],
@@ -4000,7 +4170,7 @@ fn build_runtime_state(
                 .insert(carry_spec.tensor_name.clone(), carry);
             hidden_carry = Some(carry);
             if let Some(vocab) = draft_vocab {
-                build_restricted_draft_head(&mut weights, model, vocab)?;
+                build_restricted_draft_head(&mut weights, plan, vocab)?;
             }
         }
         let prompt_batch_capacity = prompt_batch_capacity.max(1);
@@ -4042,6 +4212,13 @@ fn build_runtime_state(
         progress("load llm upload", 0.18);
         let weight_bytes = weights.ctx.ro_split().max(weights.ctx.used_mem());
         let gb = weight_bytes as f64 / 1e9;
+        let scratch_input = RuntimeScratchInput {
+            spec, spec_mtp, weights: &plan.full_weights.tensors,
+            max_batch: scratch_bounds.0.max(prompt_batch_capacity),
+            max_kv_rows: scratch_bounds.1.max(attention_arena_rows),
+        };
+        let planned_runtime_scratch = shared_runtime.planned_scratch_bytes(&scratch_input)?;
+        shared_runtime.reserve_runtime_scratch(&scratch_input)?;
         let shared_buffers = shared_runtime.create_context_buffers_with_progress(
             &weights.ctx,
             &mut |done, total| {
@@ -4094,6 +4271,7 @@ fn build_runtime_state(
                 return Ok((
                     weights,
                     SessionGraphSet {
+                        planned_runtime_scratch,
                         shared_runtime,
                         shared_cache,
                         shared_buffers,
@@ -4129,6 +4307,159 @@ fn should_retry_graph_reserve(err: &LlamaError) -> bool {
 
 fn prompt_batch_capacity(prefill_batch_size: usize, max_context: usize) -> usize {
     prefill_batch_size.max(1).min(max_context.max(1))
+}
+
+fn native_scratch_bounds(
+    config: LlamaSessionConfig, model_max_context: u32, draft_max: usize,
+) -> Result<(usize, usize)> {
+    let native_context = (model_max_context as usize).checked_next_multiple_of(GRAPH_KEY_BUCKET)
+        .ok_or_else(|| LlamaError::format("native context bucket overflows"))?;
+    let lanes = config.max_sequences.max(1) as usize;
+    let verify_batch = draft_max.checked_add(1).and_then(|n| n.checked_mul(lanes))
+        .ok_or_else(|| LlamaError::format("native verification batch overflows"))?;
+    let max_kv_rows = native_context.checked_mul(lanes)
+        .ok_or_else(|| LlamaError::format("native attention arena rows overflow"))?;
+    Ok((prompt_batch_capacity(config.prefill_batch_size, native_context).max(verify_batch), max_kv_rows))
+}
+
+fn planned_weight_bytes(file_size: u64, page_size: Option<usize>, tensor_sum: usize) -> usize {
+    page_size
+        .and_then(|page| crate::MappedRegion::mapped_len_with_page(file_size, page))
+        .unwrap_or(tensor_sum)
+}
+
+fn recurrent_row_count(lanes: u32, draft_max: usize) -> Result<u32> {
+    let rows = if draft_max == 0 {
+        Some(1)
+    } else {
+        draft_max.checked_add(2).and_then(|rows| u32::try_from(rows).ok())
+    };
+    rows.and_then(|rows| lanes.checked_mul(rows))
+        .ok_or_else(|| LlamaError::format("recurrent row count is too large"))
+}
+
+fn recurrent_bytes_per_row(template: &HybridCacheTemplate, config: LlamaSessionConfig) -> Result<usize> {
+    let row_bytes = |ty, width| {
+        let width = i64::try_from(width)
+            .map_err(|_| LlamaError::format("recurrent row width does not fit in i64"))?;
+        ggml_row_size_for_type(ty, width).map_err(LlamaError::format)
+    };
+    let r = row_bytes(config.recurrent_r_type, template.recurrent_r_width)?;
+    let s = row_bytes(config.recurrent_s_type, template.recurrent_s_width)?;
+    r.checked_add(s)
+        .and_then(|size| size.checked_mul(template.recurrent_layers.len()))
+        .ok_or_else(|| LlamaError::format("recurrent row size overflows"))
+}
+
+fn plan_from_parts(
+    config: LlamaSessionConfig,
+    model_max_context: u32,
+    weights: usize,
+    recurrent_per_row: usize,
+    spec: &HybridDecodeSpec,
+    spec_mtp: Option<&HybridDecodeSpec>,
+    head_bytes: usize,
+    backend: ExecBackendKind,
+    weight_tensors: &[crate::gguf::GgufTensorInfo],
+) -> Result<SessionMemoryPlan> {
+    let draft_max = if spec_mtp.is_some() { config.spec_draft_max } else { 0 };
+    let rows = recurrent_row_count(config.max_sequences, draft_max)?;
+    let mut state = recurrent_per_row.checked_mul(rows as usize)
+        .ok_or_else(|| LlamaError::format("recurrent state size overflows"))?;
+    if let Some(mtp) = spec_mtp {
+        let hidden = mtp.hidden_carry.as_ref()
+            .ok_or_else(|| LlamaError::format("mtp decode spec is missing its hidden carry"))?;
+        let ring = mtp_carry_ring(config.prefill_batch_size, draft_max, model_max_context as usize);
+        let carry = carry_ring_bytes(hidden.hidden_size, ring, config.max_sequences as usize)?;
+        state = state.checked_add(carry).and_then(|n| n.checked_add(head_bytes))
+            .ok_or_else(|| LlamaError::format("session state size overflows"))?;
+    }
+    let batch = prompt_batch_capacity(config.prefill_batch_size, model_max_context as usize);
+    let (max_batch, max_kv_rows) = native_scratch_bounds(config, model_max_context, draft_max)?;
+    let scratch_input = RuntimeScratchInput {
+        spec, spec_mtp, weights: weight_tensors, max_batch, max_kv_rows,
+    };
+    Ok(SessionMemoryPlan {
+        runtime_scratch: backend.planned_scratch_bytes(&scratch_input)?,
+        model_max_context,
+        weights,
+        state,
+        activations_base: config.extra_activation_bytes,
+        attention_kv_per_token: attention_cache_bytes_for_specs(spec, spec_mtp)? / GRAPH_KEY_BUCKET,
+        mask_bytes_per_token: mask_bytes_per_token_for_spec(spec, batch)?,
+        lanes: config.max_sequences,
+    })
+}
+
+fn attention_cache_bytes_for_specs(
+    spec: &HybridDecodeSpec,
+    spec_mtp: Option<&HybridDecodeSpec>,
+) -> Result<usize> {
+    // NOT `attention_cache_bytes_from_spec`: that one REFUSES a spec
+    // containing recurrent layers, because it is the fallback for sizing a
+    // whole cache without a template. Every hybrid model has recurrent
+    // layers, so asking it here returned an error that a caller would
+    // reasonably turn into 0 — and a zero-byte KV report is worse than no
+    // report, because it reads as a fact.
+    let mut total = 0usize;
+    let mut seen = BTreeSet::new();
+    for layer in spec.layers.iter().chain(spec_mtp.into_iter().flat_map(|mtp| &mtp.layers)) {
+        let HybridLayerSpec::Attention { decode, .. } = layer else {
+            continue;
+        };
+        if !seen.insert(decode.cache_layer_index) {
+            continue;
+        }
+        let rows = u64::from(decode.cache.max_context)
+            .checked_mul(u64::from(decode.cache.max_sequences))
+            .ok_or_else(|| LlamaError::format("attention cache rows overflow"))?;
+        for (width, ty) in [
+            (
+                u64::from(decode.block.k_head_dim) * u64::from(decode.block.kv_head_count),
+                decode.cache.k_type,
+            ),
+            (
+                u64::from(decode.block.v_head_dim) * u64::from(decode.block.kv_head_count),
+                decode.cache.v_type,
+            ),
+        ] {
+            let elements = width
+                .checked_mul(rows)
+                .ok_or_else(|| LlamaError::format("attention cache elements overflow"))?;
+            let bytes = ggml_row_size_for_type(
+                ty,
+                i64::try_from(elements)
+                    .map_err(|_| LlamaError::format("attention elements do not fit in i64"))?,
+            )
+            .map_err(LlamaError::format)?;
+            total = total
+                .checked_add(bytes)
+                .ok_or_else(|| LlamaError::format("attention cache bytes overflow"))?;
+        }
+    }
+    Ok(total)
+}
+
+fn mask_bytes_per_token_for_spec(spec: &HybridDecodeSpec, n_tokens: usize) -> Result<usize> {
+    let mut masks = BTreeSet::new();
+    let mut total = 0usize;
+    for layer in &spec.layers {
+        let HybridLayerSpec::Attention { decode, .. } = layer else {
+            continue;
+        };
+        if !decode.block.causal {
+            continue;
+        }
+        let ty = attention_mask_tensor_type(decode.block.q_head_dim, n_tokens);
+        if masks.insert((ty as u32, decode.block.causal_window)) {
+            let width = i64::try_from(n_tokens)
+                .map_err(|_| LlamaError::format("mask batch size does not fit in i64"))?;
+            let bytes = ggml_row_size_for_type(ty, width).map_err(LlamaError::format)?;
+            total = total.checked_add(bytes)
+                .ok_or_else(|| LlamaError::format("attention mask bytes per token overflow"))?;
+        }
+    }
+    Ok(total)
 }
 
 fn attention_cache_bytes_from_spec(spec: &HybridDecodeSpec) -> Result<usize> {
@@ -4212,7 +4543,7 @@ fn session_attention_key_count(spec: &HybridDecodeSpec) -> Result<usize> {
 ///
 /// This runs once per generated token over a 248320-entry vocabulary and is
 /// several ms with an `Iterator::max_by(total_cmp)` — comparable to a whole
-/// decode step on a GPU-B, and the speculative path pays it once per verify
+/// decode step on a 32 GB card, and the speculative path pays it once per verify
 /// row. A plain loop over `f32` with a NaN guard is ~20x faster and picks the
 /// same token.
 pub(crate) fn argmax_token_id(logits: &[f32]) -> Result<i32> {
@@ -4326,13 +4657,762 @@ pub(crate) fn collapse_last_token_run(run: HybridDecodeRun) -> Result<HybridDeco
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
-        argmax_penalized, argmax_token_id, draft_head_fill_after, mtp_carry_ring, penalty_window,
-        sample_from, sampling_probabilities, slot_lower_bounds, slot_lower_bounds_per_token,
-        speculative_acceptance, speculative_residual, LlamaSamplerState, LlamaSamplingParams,
-        LlamaSession, SpecLane, Xorshift64,
+        argmax_penalized, argmax_token_id, draft_head_fill_after, draw, host_distribution,
+        mtp_carry_ring, penalty_window, slot_lower_bounds, slot_lower_bounds_per_token,
+        speculative_acceptance, LlamaSamplerState, LlamaSamplingParams, LlamaSession, SpecLane,
+        Xorshift64,
     };
+    use crate::sampler::Distribution;
+    use crate::Result;
+
+    struct TempGguf(std::path::PathBuf);
+
+    impl Drop for TempGguf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(crate::DraftVocab::sidecar_path(&self.0));
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn inventory_fixture(architecture: crate::LlamaArchitecture) -> Result<TempGguf> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        fn string(buf: &mut Vec<u8>, text: &str) {
+            buf.extend_from_slice(&(text.len() as u64).to_le_bytes());
+            buf.extend_from_slice(text.as_bytes());
+        }
+
+        let arch = architecture.name();
+        let moe = architecture == crate::LlamaArchitecture::Qwen35Moe;
+        let blocks = if moe { 8 } else { 9 };
+        let mut integers = vec![
+            ("block_count", blocks),
+            ("context_length", 4096),
+            ("embedding_length", 64),
+            ("attention.head_count", 2),
+            ("attention.head_count_kv", 1),
+            ("attention.key_length", 32),
+            ("attention.value_length", 32),
+            ("rope.dimension_count", 32),
+            ("ssm.conv_kernel", 4),
+            ("ssm.state_size", 32),
+            ("ssm.group_count", 1),
+            ("ssm.time_step_rank", 2),
+            ("ssm.inner_size", 64),
+            ("full_attention_interval", 4),
+        ];
+        if moe {
+            integers.extend([
+                ("expert_count", 4u32),
+                ("expert_used_count", 2),
+                ("expert_feed_forward_length", 32),
+                ("expert_shared_feed_forward_length", 32),
+            ]);
+        } else {
+            integers.extend([("feed_forward_length", 128), ("nextn_predict_layers", 1)]);
+        }
+        let floats = [
+            ("rope.freq_base", 10000f32),
+            ("attention.layer_norm_rms_epsilon", 1e-6),
+        ];
+        let mut names = vec![
+            "token_embd.weight".to_owned(),
+            "output.weight".to_owned(),
+            "output_norm.weight".to_owned(),
+        ];
+        for layer in 0..blocks {
+            let mut suffixes = vec!["attn_norm.weight", "post_attention_norm.weight"];
+            if moe {
+                suffixes.extend([
+                    "ffn_gate_inp.weight",
+                    "ffn_gate_up_exps.weight",
+                    "ffn_down_exps.weight",
+                    "ffn_gate_inp_shexp.weight",
+                    "ffn_gate_shexp.weight",
+                    "ffn_up_shexp.weight",
+                    "ffn_down_shexp.weight",
+                ]);
+            } else {
+                suffixes.extend(["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]);
+            }
+            if (layer + 1) % 4 == 0 || layer == 8 {
+                suffixes.extend([
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "attn_output.weight",
+                    "attn_q_norm.weight",
+                    "attn_k_norm.weight",
+                ]);
+            } else {
+                suffixes.extend([
+                    "attn_qkv.weight",
+                    "attn_gate.weight",
+                    "ssm_conv1d.weight",
+                    "ssm_dt.bias",
+                    "ssm_a",
+                    "ssm_beta.weight",
+                    "ssm_alpha.weight",
+                    "ssm_norm.weight",
+                    "ssm_out.weight",
+                ]);
+            }
+            if layer == 8 {
+                suffixes.extend([
+                    "nextn.enorm.weight",
+                    "nextn.hnorm.weight",
+                    "nextn.eh_proj.weight",
+                    "nextn.shared_head_head.weight",
+                ]);
+            }
+            names.extend(suffixes.into_iter().map(|s| format!("blk.{layer}.{s}")));
+        }
+        let mut buf = b"GGUF".to_vec();
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(names.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&((integers.len() + floats.len() + 2) as u64).to_le_bytes());
+        string(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        string(&mut buf, arch);
+        for (key, value) in integers {
+            string(&mut buf, &format!("{arch}.{key}"));
+            buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        for (key, value) in floats {
+            string(&mut buf, &format!("{arch}.{key}"));
+            buf.extend_from_slice(&6u32.to_le_bytes()); // FLOAT32
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        string(&mut buf, &format!("{arch}.rope.dimension_sections"));
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY of UINT32
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        for value in [8u32; 4] {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        // All tensors alias a single body. Only their GGUF shapes enter the graph planner.
+        for name in names {
+            let suffix = name.strip_prefix("blk.").and_then(|s| s.split_once('.'))
+                .map_or(name.as_str(), |(_, suffix)| suffix);
+            let dims: &[u64] = match suffix {
+                "token_embd.weight" | "output.weight" | "nextn.shared_head_head.weight" => &[64, 32],
+                "output_norm.weight" | "attn_norm.weight" | "post_attention_norm.weight"
+                | "nextn.enorm.weight" | "nextn.hnorm.weight" => &[64],
+                "attn_q_norm.weight" | "attn_k_norm.weight" | "ssm_norm.weight" => &[32],
+                "attn_q.weight" | "attn_qkv.weight" | "ffn_gate.weight" | "ffn_up.weight" => &[64, 128],
+                "attn_k.weight" | "attn_v.weight" | "ffn_gate_shexp.weight" | "ffn_up_shexp.weight" => &[64, 32],
+                "attn_output.weight" | "attn_gate.weight" | "ssm_out.weight" => &[64, 64],
+                "nextn.eh_proj.weight" | "ffn_down.weight" => &[128, 64],
+                "ssm_conv1d.weight" => &[4, 128],
+                "ssm_dt.bias" | "ssm_a" => &[2],
+                "ssm_beta.weight" | "ssm_alpha.weight" => &[64, 2],
+                "ffn_gate_inp.weight" => &[64, 4],
+                "ffn_gate_up_exps.weight" => &[64, 64, 4],
+                "ffn_down_exps.weight" => &[32, 64, 4],
+                "ffn_gate_inp_shexp.weight" => &[64, 1],
+                "ffn_down_shexp.weight" => &[32, 64],
+                _ => panic!("missing inventory fixture shape for {suffix}"),
+            };
+            string(&mut buf, &name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for dim in dims {
+                buf.extend_from_slice(&dim.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+        buf.resize(buf.len().next_multiple_of(32) + (64 << 10), 0);
+        let temp = TempGguf(std::env::temp_dir().join(format!(
+            "makepad-inventory-{arch}-{}-{}.gguf",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        )));
+        std::fs::write(&temp.0, buf)?;
+        Ok(temp)
+    }
+
+    fn check_inventory_layers(
+        model: &crate::LlamaModel,
+        spec: &crate::HybridDecodeSpec,
+    ) -> Result<()> {
+        use crate::runtime::{HybridLayerFfnSpec, HybridLayerSpec};
+        use crate::TensorType::{F16, F32, Q8_0};
+
+        let moe = model.architecture == crate::LlamaArchitecture::Qwen35Moe;
+        assert_eq!(spec.layers.len(), 8);
+        for (index, layer) in spec.layers.iter().enumerate() {
+            let i = index as u32;
+            let ffn = match layer {
+                HybridLayerSpec::Attention {
+                    layer_index,
+                    decode,
+                    ffn,
+                    ..
+                } => {
+                    assert_eq!(*layer_index, i);
+                    assert_eq!((i + 1) % 4, 0);
+                    let expected = if moe {
+                        crate::qwen35moe_attention_decode_spec(model, i, 256, 1, Q8_0, Q8_0)?
+                    } else {
+                        crate::qwen35_attention_decode_spec(model, i, 256, 1, Q8_0, Q8_0)?
+                    };
+                    assert_eq!(
+                        format!("{decode:?}"),
+                        format!("{expected:?}"),
+                        "attention {i}"
+                    );
+                    ffn
+                }
+                HybridLayerSpec::Recurrent {
+                    layer_index,
+                    decode,
+                    ffn,
+                } => {
+                    assert_eq!(*layer_index, i);
+                    assert_ne!((i + 1) % 4, 0);
+                    let expected = if moe {
+                        crate::qwen35moe_delta_net_recurrent_decode_spec(model, i, 1, F16, F32)?
+                    } else {
+                        crate::qwen35_delta_net_recurrent_decode_spec(model, i, 1, F16, F32)?
+                    };
+                    assert_eq!(
+                        format!("{decode:?}"),
+                        format!("{expected:?}"),
+                        "recurrent {i}"
+                    );
+                    ffn
+                }
+            };
+            let expected = if moe {
+                HybridLayerFfnSpec::Moe(crate::qwen35moe_moe_ffn_spec(model, i)?)
+            } else {
+                HybridLayerFfnSpec::Dense(crate::qwen35_dense_ffn_spec(model, i)?)
+            };
+            assert_eq!(format!("{ffn:?}"), format!("{expected:?}"), "FFN {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_spec_and_memory_plan_build_inventory_once() -> Result<()> {
+        use crate::TensorType::{F16, F32, Q8_0};
+        macro_rules! builds {
+            ($arch:ident, $count:literal, $call:expr) => {{
+                crate::$arch::reset_inventory_build_count();
+                let value = $call?;
+                assert_eq!(
+                    crate::$arch::inventory_build_count(),
+                    $count,
+                    "{}",
+                    stringify!($call)
+                );
+                value
+            }};
+        }
+
+        let dense_file = inventory_fixture(crate::LlamaArchitecture::Qwen35)?;
+        let model = crate::LlamaModel::load(&dense_file.0)?;
+        let main_plan = builds!(qwen35, 1, model.execution_plan());
+        assert_eq!(super::draft_head_source(&main_plan)?.name, "output.weight");
+        let spec = builds!(
+            qwen35,
+            1,
+            model.hybrid_decode_spec(256, 1, Q8_0, Q8_0, F16, F32)
+        );
+        check_inventory_layers(&model, &spec)?;
+        assert_eq!(
+            builds!(qwen35, 1, crate::qwen35_first_attention_block_spec(&model)).0,
+            3
+        );
+        assert_eq!(
+            builds!(qwen35, 1, crate::qwen35_first_recurrent_block_spec(&model)).0,
+            0
+        );
+        assert_eq!(
+            builds!(qwen35, 1, crate::qwen35_first_dense_ffn_spec(&model)).0,
+            0
+        );
+
+        let mut enabled = model.clone();
+        enabled.set_load_mtp(true);
+        let mtp = builds!(
+            qwen35,
+            1,
+            enabled.mtp_decode_spec(256, 1, Q8_0, Q8_0, false)
+        );
+        assert!(mtp.is_some());
+
+        let no_draft = crate::LlamaSessionConfig::default();
+        let draft = crate::LlamaSessionConfig {
+            spec_draft_max: 4,
+            ..no_draft
+        };
+        assert!(!model.load_mtp());
+        let main_memory = builds!(qwen35, 1, model.plan_session_memory(no_draft));
+        assert!(!model.load_mtp());
+        let draft_memory = builds!(qwen35, 1, model.plan_session_memory(draft));
+        assert!(!model.load_mtp());
+        assert!(main_memory.attention_kv_per_token > 0);
+        assert_eq!(
+            draft_memory.attention_kv_per_token * 2,
+            main_memory.attention_kv_per_token * 3
+        );
+
+        let vocab = crate::DraftVocab::select(&[1; 32], 0.25, &[], 1)?;
+        vocab.write(&crate::DraftVocab::sidecar_path(&dense_file.0))?;
+        let head_bytes = 64 * 4 * vocab.len();
+        let restricted = builds!(qwen35, 1, model.plan_session_memory(draft));
+        assert!(!model.load_mtp());
+        assert_eq!(restricted.state, draft_memory.state + head_bytes);
+        assert_eq!(
+            builds!(qwen35, 1, enabled.plan_session_memory(no_draft)),
+            main_memory
+        );
+        assert!(enabled.load_mtp());
+
+        let plan = builds!(qwen35, 1, enabled.execution_plan());
+        assert_eq!(
+            super::draft_head_source(&plan)?.name,
+            "blk.8.nextn.shared_head_head.weight"
+        );
+        let mut weights = plan.full_weights.allocate_context_with_extra(64 << 10)?;
+        assert_eq!(
+            builds!(
+                qwen35,
+                0,
+                super::restricted_draft_head_bytes(&dense_file.0, &plan)
+            ),
+            Some(head_bytes)
+        );
+        builds!(
+            qwen35,
+            0,
+            super::build_restricted_draft_head(&mut weights, &plan, &vocab)
+        );
+        assert!(weights
+            .tensor_id(crate::qwen35_runtime::MTP_DRAFT_HEAD_TENSOR)
+            .is_some());
+
+        let moe_file = inventory_fixture(crate::LlamaArchitecture::Qwen35Moe)?;
+        let moe = crate::LlamaModel::load(&moe_file.0)?;
+        builds!(qwen35moe, 1, moe.execution_plan());
+        let spec = builds!(
+            qwen35moe,
+            1,
+            moe.hybrid_decode_spec(256, 1, Q8_0, Q8_0, F16, F32)
+        );
+        check_inventory_layers(&moe, &spec)?;
+        assert_eq!(
+            builds!(
+                qwen35moe,
+                1,
+                crate::qwen35moe_first_attention_block_spec(&moe)
+            )
+            .0,
+            3
+        );
+        assert_eq!(
+            builds!(
+                qwen35moe,
+                1,
+                crate::qwen35moe_first_recurrent_block_spec(&moe)
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            builds!(qwen35moe, 1, crate::qwen35moe_first_moe_ffn_spec(&moe)).0,
+            0
+        );
+        assert!(builds!(qwen35moe, 0, moe.mtp_decode_spec(256, 1, Q8_0, Q8_0, false)).is_none());
+        let tensors = moe.model_tensors(false)?;
+        assert!(builds!(
+            qwen35moe,
+            0,
+            moe.mtp_decode_spec_with_tensors(&tensors, 256, 1, Q8_0, Q8_0, false)
+        )
+        .is_none());
+        builds!(qwen35moe, 1, moe.plan_session_memory(no_draft));
+        Ok(())
+    }
+
+    fn attention_memory_spec(indices: &[u32], head_dim: u32, max_context: u32) -> super::HybridDecodeSpec {
+        use crate::runtime::{
+            AttentionBlockSpec, AttentionDecodeSpec, AttentionKvCacheSpec, AttentionQueryLayout,
+            DenseGatedFfnSpec, DenseLayerFfnSpec, HybridDecodeSpec, HybridLayerFfnSpec,
+            HybridLayerSpec, ProbeInputKind,
+        };
+        use crate::{TensorType, UnaryOp};
+
+        let input = ProbeInputKind::Embeddings {
+            hidden_size: 4 * head_dim,
+            input_type: TensorType::F32,
+        };
+        let layers = indices.iter().map(|&index| HybridLayerSpec::Attention {
+            layer_index: index,
+            decode: AttentionDecodeSpec {
+                block: AttentionBlockSpec {
+                    input: input.clone(),
+                    input_norm_name: String::new(),
+                    q_proj_name: String::new(),
+                    q_proj_scale_name: None,
+                    q_layout: AttentionQueryLayout::Plain,
+                    k_proj_name: String::new(),
+                    k_proj_scale_name: None,
+                    v_proj_name: None,
+                    v_proj_scale_name: None,
+                    output_proj_name: String::new(),
+                    output_proj_scale_name: None,
+                    q_norm_name: None,
+                    k_norm_name: None,
+                    v_norm_epsilon: None,
+                    q_head_dim: head_dim,
+                    q_head_count: 4,
+                    k_head_dim: head_dim,
+                    kv_head_count: 4,
+                    v_head_dim: head_dim,
+                    rms_epsilon: 1e-6,
+                    rope: None,
+                    rope_factors_name: None,
+                    attention_scale: 1.0,
+                    causal: true,
+                    causal_window: None,
+                    residual: true,
+                },
+                cache: AttentionKvCacheSpec {
+                    max_context,
+                    max_sequences: 1,
+                    k_type: TensorType::Q8_0,
+                    v_type: TensorType::Q8_0,
+                },
+                cache_layer_index: index,
+                write_kv: true,
+            },
+            ffn: HybridLayerFfnSpec::Dense(DenseLayerFfnSpec {
+                input_norm: None,
+                ffn: DenseGatedFfnSpec {
+                    gate_proj_name: String::new(),
+                    up_proj_name: String::new(),
+                    down_proj_name: String::new(),
+                    gate_proj_scale_name: None,
+                    up_proj_scale_name: None,
+                    down_proj_scale_name: None,
+                    gate_activation: UnaryOp::Silu,
+                },
+            }),
+            post_attention_norm: None,
+            post_ffn_norm: None,
+            per_layer_input: None,
+            output_scale_name: None,
+        }).collect();
+        HybridDecodeSpec {
+            input,
+            output_norm_name: String::new(),
+            output_name: String::new(),
+            rms_epsilon: 1e-6,
+            final_logit_softcap: None,
+            per_layer_input: None,
+            layers,
+            hidden_carry: None,
+            mtp_prologue: None,
+            recurrent_checkpoints: false,
+        }
+    }
+
+    /// GGUF shapes only. Layers can reuse the same weight IDs, as each produces its own graph nodes.
+    pub(crate) fn scratch_fixture(
+        attention_layers: u32, q_heads: u32, dim: u32, cache_rows: u32, kv: crate::TensorType, moe: bool,
+    ) -> (super::HybridDecodeSpec, Vec<crate::gguf::GgufTensorInfo>) {
+        use crate::runtime::*;
+        use crate::{TensorType::F32, UnaryOp::Silu};
+        let mut weights = Vec::new();
+        let mut weight = |name: &str, dims: &[u64]| {
+            weights.push(crate::gguf::GgufTensorInfo {
+                name: name.into(), tensor_type: F32, dimensions: dims.to_vec(),
+                offset: 0, size_bytes: 4 * dims.iter().product::<u64>(),
+            });
+            name.to_owned()
+        };
+        let input = ProbeInputKind::Embeddings { hidden_size: 64, input_type: F32 };
+        let indices: Vec<_> = (1..=attention_layers).collect();
+        let mut spec = attention_memory_spec(&indices, dim, cache_rows);
+        spec.input = input.clone();
+        spec.output_name = weight("output", &[64, 32]);
+        spec.output_norm_name = weight("norm", &[64]);
+        let dense = HybridLayerFfnSpec::Dense(DenseLayerFfnSpec {
+            input_norm: None,
+            ffn: DenseGatedFfnSpec {
+                gate_proj_name: weight("gate", &[64, 64]), up_proj_name: weight("up", &[64, 64]),
+                down_proj_name: weight("down", &[64, 64]), gate_activation: Silu,
+                gate_proj_scale_name: None, up_proj_scale_name: None, down_proj_scale_name: None,
+            },
+        });
+        let q_dim = u64::from(q_heads) * u64::from(dim);
+        let kv_dim = 4 * u64::from(dim);
+        let q_proj = weight("q", &[64, q_dim]);
+        let k_proj = weight("k", &[64, kv_dim]);
+        let v_proj = weight("v", &[64, kv_dim]);
+        let out_proj = weight("attn_out", &[q_dim, 64]);
+        for layer in &mut spec.layers {
+            if let HybridLayerSpec::Attention { decode, ffn, .. } = layer {
+                let block = &mut decode.block;
+                block.input = input.clone();
+                block.input_norm_name = spec.output_norm_name.clone();
+                block.q_head_count = q_heads;
+                block.q_proj_name = q_proj.clone();
+                block.k_proj_name = k_proj.clone();
+                block.v_proj_name = Some(v_proj.clone());
+                block.output_proj_name = out_proj.clone();
+                decode.cache.k_type = kv;
+                decode.cache.v_type = kv;
+                *ffn = dense.clone();
+            }
+        }
+        let ffn = if moe {
+            HybridLayerFfnSpec::Moe(MoeFfnSpec {
+                input: input.clone(), input_norm: None, router_proj_name: weight("router", &[64, 128]),
+                expert_count: 128, expert_used_count: 8, gating_func: ExpertGatingFunc::SoftMax,
+                normalize_selected_weights: true, weight_scale: 1.0,
+                merged_gate_up_proj_name: Some(weight("experts", &[64, 128, 128])),
+                gate_proj_name: None, gate_proj_scale_name: None, up_proj_name: String::new(),
+                up_proj_scale_name: None, down_proj_name: weight("experts_down", &[64, 64, 128]),
+                down_proj_scale_name: None, activation: Silu, shared_expert: None,
+            })
+        } else { dense };
+        let recurrent = DeltaNetRecurrentBlockSpec {
+            input, embedding_length: 64, input_norm_name: spec.output_norm_name.clone(),
+            merged_input_proj_name: None, qkv_proj_name: weight("qkv", &[64, 128]),
+            qkv_proj_scale_name: None, z_proj_name: weight("z", &[64, 64]), z_proj_scale_name: None,
+            beta_proj_name: weight("beta", &[64, 2]), beta_proj_scale_name: None,
+            alpha_proj_name: weight("alpha", &[64, 2]), alpha_proj_scale_name: None,
+            dt_bias_name: weight("dt", &[2]), a_name: weight("a", &[2]),
+            conv_kernel_name: weight("conv", &[4, 128]), norm_name: weight("ssm_norm", &[32]),
+            output_proj_name: weight("ssm_out", &[64, 64]), output_proj_scale_name: None,
+            key_head_dim: 32, key_head_count: 1, value_head_dim: 32, value_head_count: 2,
+            rms_epsilon: 1e-6, residual: true,
+        };
+        spec.layers.insert(0, HybridLayerSpec::Recurrent {
+            layer_index: 0, ffn, decode: DeltaNetRecurrentDecodeSpec {
+                block: recurrent, cache: DeltaNetRecurrentStateSpec {
+                    max_sequences: 1, r_type: F32, s_type: F32,
+                },
+            },
+        });
+        (spec, weights)
+    }
+
+    #[test]
+    fn cuda_and_metal_runtime_scratch_match_backend_formulas() -> Result<()> {
+        use crate::cuda_exec::{self as cuda, CudaScratchSpec};
+        use crate::exec::{ExecBackendKind as Backend, RuntimeScratchInput};
+        use crate::runtime::HybridLayerSpec;
+        use crate::TensorType::{F16, F32, Q8_0};
+        let default = CudaScratchSpec { max_weight_k: 17_408, max_batch: 512, ..Default::default() };
+        assert_eq!(cuda::planned_scratch_bytes(default), 320 << 20);
+        for (sm, bytes) in [(0, 64 << 20), (80, 64 << 20), (128, 68_157_440), (170, 90_521_600)] {
+            assert_eq!(cuda::act_scratch_bytes(sm, default), bytes);
+        }
+        let wide = CudaScratchSpec { max_weight_k: 16_384, max_batch: 3_073, ..default };
+        assert_eq!(cuda::act_scratch_bytes(128, wide), 100_696_064);
+        assert_eq!(cuda::planned_scratch_bytes(wide), 369_131_520);
+        let half = CudaScratchSpec { max_batch: 2_048, max_f16_weight_k: 16_384, ..wide };
+        assert_eq!(cuda::act_scratch_bytes(128, half), 128 << 20);
+
+        let native = 262_144;
+        for (heads, kv_heads, expected) in [(64, 16, 68_157_440), (24, 4, 798_720)] {
+            let mut spec = attention_memory_spec(&[0], 256, 256);
+            if let HybridLayerSpec::Attention { decode, .. } = &mut spec.layers[0] {
+                decode.block.q_head_count = heads;
+                decode.block.kv_head_count = kv_heads;
+            }
+            for window in [4096, 69_632, native] {
+                let config = super::LlamaSessionConfig { max_context: Some(window), prefill_batch_size: 512, ..Default::default() };
+                let bounds = super::native_scratch_bounds(config, native, 0)?;
+                assert_eq!(bounds, (512, native as usize));
+                let tmp = cuda::fattn_vec_scratch_bytes(&spec, None, bounds.1);
+                assert_eq!(tmp, expected);
+                let shape = CudaScratchSpec { max_fattn_vec_tmp_bytes: tmp, ..default };
+                for sm in [0, 80] {
+                    assert_eq!(cuda::act_scratch_bytes(sm, shape), expected.max(64 << 20));
+                }
+            }
+        }
+
+        let metal = |layers, heads, dim, cache_rows, kv, moe, batch, rows| {
+            let (spec, weights) = scratch_fixture(layers, heads, dim, cache_rows, kv, moe);
+            Backend::Metal.planned_scratch_bytes(&RuntimeScratchInput {
+                spec: &spec, spec_mtp: None, weights: &weights, max_batch: batch, max_kv_rows: rows,
+            })
+        };
+        for (layers, heads, batch, expected) in [
+            (8, 16, 512, 142_344_192), (8, 16, 32, 139_886_592), (8, 16, 1, 8_750_080),
+            (16, 24, 512, 419_954_688), (16, 24, 32, 415_039_488),
+        ] {
+            assert_eq!(metal(layers, heads, 256, 256, Q8_0, false, batch, native as usize)?, expected);
+        }
+        for rows in [69_632, native] {
+            assert_eq!(metal(8, 16, 256, rows, Q8_0, false, 512, native as usize)?, 142_344_192);
+        }
+        assert_eq!(metal(1, 16, 256, 256, F32, false, 32, 256)?, 17_174_560);
+        let vec_tail = metal(1, 16, 128, 256, Q8_0, false, 19, 256)?;
+        assert!(vec_tail > 0);
+        assert_eq!(metal(1, 16, 128, 256, Q8_0, false, 512, 256)?, vec_tail);
+        assert_eq!(metal(0, 16, 256, 256, Q8_0, false, 512, 256)?, 0);
+        assert_eq!(metal(0, 16, 256, 256, Q8_0, true, 512, 256)?, 787_456);
+        assert_eq!(metal(0, 16, 256, 256, Q8_0, true, 1, 256)?, 512);
+
+        let (spec, mut weights) = scratch_fixture(8, 16, 256, 256, Q8_0, false);
+        weights.extend([(17_408, Q8_0), (64, F16)].map(|(k, ty)| crate::gguf::GgufTensorInfo {
+            name: format!("unused-{k}"), dimensions: vec![k, 2], tensor_type: ty,
+            offset: 0, size_bytes: 2 * crate::ggml_row_size_for_type(ty, k as i64).unwrap() as u64,
+        }));
+        assert_eq!(cuda::weight_k_bounds(&weights), (17_408, 64));
+        let input = RuntimeScratchInput { spec: &spec, spec_mtp: None, weights: &weights, max_batch: 512, max_kv_rows: native as usize };
+        assert_eq!(Backend::Cuda.planned_scratch_bytes(&input)?, 320 << 20);
+        assert_eq!(Backend::Vulkan.planned_scratch_bytes(&input)?, 0);
+        for (backend, expected) in [(Backend::Cuda, 320 << 20), (Backend::Metal, 142_344_192)] {
+            for window in [4096, native] {
+                let config = super::LlamaSessionConfig { max_context: Some(window), prefill_batch_size: 512, ..Default::default() };
+                let plan = super::plan_from_parts(config, native, 0, 0, &spec, None, 0, backend, &weights)?;
+                assert_eq!(plan.attention_kv_per_token, 17_408);
+                assert_eq!(plan.runtime_scratch, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attention_cache_bytes_includes_mtp_layer_without_double_counting() -> Result<()> {
+        use super::attention_cache_bytes_for_specs;
+
+        let indices = (3..64).step_by(4).collect::<Vec<_>>();
+        let main = attention_memory_spec(&indices, 256, 4096);
+        let mut mtp = attention_memory_spec(&[64], 256, 4096);
+        assert_eq!(attention_cache_bytes_for_specs(&main, None)?, 4096 * 34_816);
+        assert_eq!(attention_cache_bytes_for_specs(&main, Some(&mtp))?, 4096 * 36_992);
+        mtp.layers.push(main.layers[0].clone());
+        assert_eq!(attention_cache_bytes_for_specs(&main, Some(&mtp))?, 4096 * 36_992);
+        Ok(())
+    }
+
+    #[test]
+    fn mask_bytes_per_token_scales_with_prefill_batch_and_mask_dtype() -> Result<()> {
+        use super::{mask_bytes_per_token_for_spec, HybridLayerSpec};
+
+        let mut flash = attention_memory_spec(&[3, 7], 256, 4096);
+        assert_eq!(mask_bytes_per_token_for_spec(&flash, 512)?, 1024);
+        assert_eq!(mask_bytes_per_token_for_spec(&flash, 1024)?, 2048);
+        if let HybridLayerSpec::Attention { decode, .. } = &mut flash.layers[1] {
+            decode.block.causal_window = Some(128);
+        }
+        assert_eq!(mask_bytes_per_token_for_spec(&flash, 512)?, 2048);
+
+        let mut non_flash = attention_memory_spec(&[3], 96, 4096);
+        assert_eq!(mask_bytes_per_token_for_spec(&non_flash, 512)?, 2048);
+        if let HybridLayerSpec::Attention { decode, .. } = &mut non_flash.layers[0] {
+            decode.block.causal = false;
+        }
+        assert_eq!(mask_bytes_per_token_for_spec(&non_flash, 512)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn session_memory_plan_state_is_independent_of_context_length() -> Result<()> {
+        use super::{plan_from_parts, prompt_batch_capacity, recurrent_bytes_per_row,
+            HybridCacheTemplate, LlamaSessionConfig, GRAPH_KEY_BUCKET};
+        use crate::runtime::HybridHiddenCarrySpec;
+        use crate::TensorType;
+
+        let native_context = 262_144;
+        let main = attention_memory_spec(&[3], 256, GRAPH_KEY_BUCKET as u32);
+        let mut mtp = attention_memory_spec(&[4], 256, GRAPH_KEY_BUCKET as u32);
+        mtp.hidden_carry = Some(HybridHiddenCarrySpec { tensor_name: "carry".into(), hidden_size: 128 });
+        let template = HybridCacheTemplate {
+            attention_layers: vec![3, 4],
+            recurrent_layers: vec![0, 1],
+            attention_k_width: 1024, attention_v_width: 1024,
+            recurrent_r_width: 32, recurrent_s_width: 64,
+        };
+        // Two layers, each with 32 F16 conv elements and 64 F32 state elements per row.
+        let recurrent_row = 2 * (32 * 2 + 64 * 4);
+        for lanes in [1, 2] {
+            let config = LlamaSessionConfig {
+                prefill_batch_size: 512, spec_draft_max: 4, max_sequences: lanes,
+                recurrent_r_type: TensorType::F16, recurrent_s_type: TensorType::F32,
+                ..Default::default()
+            };
+            let per_row = recurrent_bytes_per_row(&template, config)?;
+            assert_eq!(per_row, recurrent_row);
+            let plan = |context, draft, head_bytes| {
+                plan_from_parts(
+                    LlamaSessionConfig { max_context: Some(context), ..config },
+                    native_context, 8192, per_row, &main, draft, head_bytes, super::ExecBackendKind::Cuda, &[],
+                )
+            };
+            let expected = plan(4096, Some(&mtp), 0)?;
+            assert_eq!(expected.state, (6 * recurrent_row + (2048 + 2) * 128 * 4) * lanes as usize);
+            assert_eq!(expected.attention_kv_per_token, 2 * 2176);
+            assert_eq!(expected.lanes, lanes);
+            assert_eq!(expected.model_max_context, native_context);
+            assert_eq!(expected.activations_base, config.extra_activation_bytes);
+            for window in [4096, 32768, 256] {
+                let planned = plan(window, Some(&mtp), 0)?;
+                assert_eq!(planned, expected, "requested context changed the plan");
+                let ring = mtp_carry_ring(512, 4, window as usize);
+                let loaded_state = (6 * recurrent_row + (ring + 2) * 128 * 4) * lanes as usize;
+                let loaded_mask = prompt_batch_capacity(512, window as usize) * 2;
+                if window == 256 {
+                    assert!(planned.state >= loaded_state);
+                    assert!(planned.mask_bytes_per_token >= loaded_mask);
+                } else {
+                    assert_eq!(planned.state, loaded_state);
+                    assert_eq!(planned.mask_bytes_per_token, loaded_mask);
+                }
+            }
+            assert_eq!(plan(4096, None, 0)?.state, recurrent_row * lanes as usize);
+            assert_eq!(plan(4096, Some(&mtp), 512)?.state, expected.state + 512);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn planned_weight_bytes_matches_mapped_and_copied_paths() {
+        use super::planned_weight_bytes;
+
+        let file_size = 17_001;
+        for (page, mapped) in [(4096, 20_480), (16_384, 32_768)] {
+            assert_eq!(planned_weight_bytes(file_size, Some(page), 15_000), mapped);
+            assert_eq!(planned_weight_bytes(file_size, Some(page), 12_000), mapped);
+        }
+        assert_eq!(planned_weight_bytes(file_size, None, 12_000), 12_000);
+        assert_eq!(planned_weight_bytes(0, Some(4096), 12_000), 12_000);
+        assert_eq!(planned_weight_bytes(u64::MAX, Some(4096), 12_000), 12_000);
+    }
+
+    /// The production sampler's distribution, densely over the row.
+    fn dense_probabilities(
+        logits: &[f32],
+        params: LlamaSamplingParams,
+        recent: &[i32],
+    ) -> Result<Vec<f32>> {
+        Ok(host_distribution(logits, params, recent)?.to_dense(logits.len()))
+    }
+
+    /// One production draw from a distribution given densely.
+    fn draw_dense(probs: &[f32], rng: &mut Xorshift64) -> Result<i32> {
+        draw(&Distribution::from_dense(probs), rng)
+    }
+
+    /// The production residual of a dense target against a sparse draft.
+    fn dense_residual(target: &[f32], draft: &[(u32, f32)]) -> Vec<f32> {
+        Distribution::from_dense(target)
+            .residual(draft)
+            .to_dense(target.len())
+    }
 
     fn params(temperature: f32, top_p: f32, top_k: usize) -> LlamaSamplingParams {
         LlamaSamplingParams {
@@ -4345,9 +5425,9 @@ mod tests {
     }
 
     #[test]
-    fn sampling_probabilities_normalise_and_respect_top_k() {
+    fn probabilities_normalise_and_respect_top_k() {
         let logits = [1.0f32, 2.0, 3.0, 4.0];
-        let probs = sampling_probabilities(&logits, params(1.0, 1.0, 2), &[]).unwrap();
+        let probs = dense_probabilities(&logits, params(1.0, 1.0, 2), &[]).unwrap();
         assert_eq!(probs.len(), 4);
         assert!(probs[0] == 0.0 && probs[1] == 0.0, "{probs:?}");
         assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-5, "{probs:?}");
@@ -4359,7 +5439,7 @@ mod tests {
     #[test]
     fn top_p_keeps_the_smallest_prefix_reaching_the_mass() {
         let logits = [0.0f32, 10.0, 0.0, 0.0];
-        let probs = sampling_probabilities(&logits, params(1.0, 0.9, 0), &[]).unwrap();
+        let probs = dense_probabilities(&logits, params(1.0, 0.9, 0), &[]).unwrap();
         assert_eq!(probs[1], 1.0);
         assert!(probs.iter().enumerate().all(|(i, p)| i == 1 || *p == 0.0));
     }
@@ -4367,7 +5447,7 @@ mod tests {
     #[test]
     fn low_temperature_collapses_onto_the_argmax() {
         let logits = [0.0f32, 1.0, 0.5];
-        let probs = sampling_probabilities(&logits, params(0.01, 1.0, 0), &[]).unwrap();
+        let probs = dense_probabilities(&logits, params(0.01, 1.0, 0), &[]).unwrap();
         assert!(probs[1] > 0.999, "{probs:?}");
     }
 
@@ -4377,9 +5457,9 @@ mod tests {
     #[test]
     fn an_unconfigured_penalty_changes_nothing() {
         let logits = [1.0f32, 2.0, 3.0, 4.0];
-        let plain = sampling_probabilities(&logits, params(1.0, 1.0, 0), &[]).unwrap();
+        let plain = dense_probabilities(&logits, params(1.0, 1.0, 0), &[]).unwrap();
         let with_history =
-            sampling_probabilities(&logits, params(1.0, 1.0, 0), &[3, 3, 3, 2]).unwrap();
+            dense_probabilities(&logits, params(1.0, 1.0, 0), &[3, 3, 3, 2]).unwrap();
         assert_eq!(plain, with_history, "no window configured, so no penalty");
 
         // Configured strength but a zero window is still off, and so is a
@@ -4391,7 +5471,7 @@ mod tests {
             ..params(1.0, 1.0, 0)
         };
         assert_eq!(
-            sampling_probabilities(&logits, no_window, &[3, 3, 3]).unwrap(),
+            dense_probabilities(&logits, no_window, &[3, 3, 3]).unwrap(),
             plain
         );
         let no_strength = LlamaSamplingParams {
@@ -4401,7 +5481,7 @@ mod tests {
             ..params(1.0, 1.0, 0)
         };
         assert_eq!(
-            sampling_probabilities(&logits, no_strength, &[3, 3, 3]).unwrap(),
+            dense_probabilities(&logits, no_strength, &[3, 3, 3]).unwrap(),
             plain
         );
     }
@@ -4417,12 +5497,12 @@ mod tests {
             penalty_last_n: 64,
             ..params(1.0, 1.0, 0)
         };
-        let plain = sampling_probabilities(&logits, penalised, &[]).unwrap();
+        let plain = dense_probabilities(&logits, penalised, &[]).unwrap();
         assert!(plain[3] > 0.85, "token 3 dominates before any penalty: {plain:?}");
 
         // Token 3 five times over: presence once, frequency five times.
         let looped = [3i32, 3, 3, 3, 3];
-        let after = sampling_probabilities(&logits, penalised, &looped).unwrap();
+        let after = dense_probabilities(&logits, penalised, &looped).unwrap();
         assert!(after[3] < plain[3], "the loop's token must lose mass");
         assert!(after[0] > plain[0], "the mass has to go somewhere");
         // 3.0 - (1.0 + 0.5 * 5) = -0.5, now BELOW the untouched entries, so
@@ -4442,8 +5522,8 @@ mod tests {
             penalty_last_n: 64,
             ..params(1.0, 1.0, 0)
         };
-        let once = sampling_probabilities(&logits, presence_only, &[1]).unwrap();
-        let twenty = sampling_probabilities(&logits, presence_only, &[1; 20]).unwrap();
+        let once = dense_probabilities(&logits, presence_only, &[1]).unwrap();
+        let twenty = dense_probabilities(&logits, presence_only, &[1; 20]).unwrap();
         assert_eq!(once, twenty, "presence is flat by definition");
 
         let frequency_only = LlamaSamplingParams {
@@ -4452,8 +5532,8 @@ mod tests {
             penalty_last_n: 64,
             ..params(1.0, 1.0, 0)
         };
-        let once = sampling_probabilities(&logits, frequency_only, &[1]).unwrap();
-        let twenty = sampling_probabilities(&logits, frequency_only, &[1; 20]).unwrap();
+        let once = dense_probabilities(&logits, frequency_only, &[1]).unwrap();
+        let twenty = dense_probabilities(&logits, frequency_only, &[1; 20]).unwrap();
         assert!(twenty[1] < once[1], "frequency has to keep counting");
     }
 
@@ -4472,11 +5552,11 @@ mod tests {
             penalty_last_n: 3,
             ..params(1.0, 1.0, 0)
         };
-        let plain = sampling_probabilities(&logits, short_window, &[]).unwrap();
+        let plain = dense_probabilities(&logits, short_window, &[]).unwrap();
 
         // Token 1 is old news: three newer tokens have pushed it out.
         let stale = [1i32, 2, 2, 2];
-        let after = sampling_probabilities(&logits, short_window, &stale).unwrap();
+        let after = dense_probabilities(&logits, short_window, &stale).unwrap();
         assert!(
             after[1] >= plain[1],
             "token 1 left the window and must not be penalised: {after:?}"
@@ -4484,20 +5564,18 @@ mod tests {
 
         // Inside the window it is penalised, so the test is not vacuous.
         let fresh = [2i32, 2, 1];
-        let inside = sampling_probabilities(&logits, short_window, &fresh).unwrap();
+        let inside = dense_probabilities(&logits, short_window, &fresh).unwrap();
         assert!(inside[1] < plain[1] * 0.5, "{inside:?}");
     }
 
-    /// The rescale IS the penalty, to floating-point tolerance.
+    /// The window's penalties ARE penalising the row, bit for bit.
     ///
-    /// `sampling_probabilities` never builds a penalised logit row — it folds
-    /// the penalty in as `exp(-p / T)` on the handful of affected entries,
-    /// because copying a 248320-entry row per sampled token per lane is a cost
-    /// this path cannot absorb. That identity is the one thing holding the
-    /// optimisation up, so it is asserted against the obvious implementation
-    /// rather than trusted.
+    /// The sampler never copies the logit row: it is handed the window's few
+    /// penalties and subtracts each where it reads that logit. That has to be
+    /// exactly the obvious implementation — subtract from a copy, then sample
+    /// it unpenalised — so it is asserted against it rather than trusted.
     #[test]
-    fn the_rescale_equals_penalising_the_row() {
+    fn the_window_equals_penalising_the_row() {
         let logits = [0.5f32, 3.0, -1.0, 2.25, 0.0, 4.5];
         let recent = [1i32, 3, 1, 5, 1];
         for temperature in [0.2f32, 0.7, 1.0, 1.8] {
@@ -4513,14 +5591,9 @@ mod tests {
                 by_hand[index] -= penalty;
             }
             let expected =
-                sampling_probabilities(&by_hand, params(temperature, 1.0, 0), &[]).unwrap();
-            let actual = sampling_probabilities(&logits, penalised, &recent).unwrap();
-            for (index, (a, b)) in actual.iter().zip(expected.iter()).enumerate() {
-                assert!(
-                    (a - b).abs() < 1e-5,
-                    "T={temperature} entry {index}: rescale {a} vs penalised row {b}"
-                );
-            }
+                dense_probabilities(&by_hand, params(temperature, 1.0, 0), &[]).unwrap();
+            let actual = dense_probabilities(&logits, penalised, &recent).unwrap();
+            assert_eq!(actual, expected, "T={temperature}");
         }
     }
 
@@ -4609,8 +5682,8 @@ mod tests {
             penalty_last_n: 8,
             ..params(1.0, 1.0, 0)
         };
-        let plain = sampling_probabilities(&logits, penalised, &[]).unwrap();
-        let junk = sampling_probabilities(&logits, penalised, &[-1, 9999, i32::MIN]).unwrap();
+        let plain = dense_probabilities(&logits, penalised, &[]).unwrap();
+        let junk = dense_probabilities(&logits, penalised, &[-1, 9999, i32::MIN]).unwrap();
         assert_eq!(plain, junk);
     }
 
@@ -4634,7 +5707,7 @@ mod tests {
         let single: Vec<i32> = {
             let mut state = LlamaSamplerState::new(7);
             (0..TOTAL)
-                .map(|_| sample_from(&probs, &mut state.rng).unwrap())
+                .map(|_| draw_dense(&probs, &mut state.rng).unwrap())
                 .collect()
         };
 
@@ -4644,7 +5717,7 @@ mod tests {
             while out.len() < TOTAL {
                 let want = CHUNK.min(TOTAL - out.len());
                 for _ in 0..want {
-                    out.push(sample_from(&probs, &mut state.rng).unwrap());
+                    out.push(draw_dense(&probs, &mut state.rng).unwrap());
                 }
             }
             out
@@ -4661,7 +5734,7 @@ mod tests {
                 let mut state = LlamaSamplerState::new(7);
                 let want = CHUNK.min(TOTAL - out.len());
                 for _ in 0..want {
-                    out.push(sample_from(&probs, &mut state.rng).unwrap());
+                    out.push(draw_dense(&probs, &mut state.rng).unwrap());
                 }
             }
             out
@@ -4678,12 +5751,12 @@ mod tests {
     }
 
     #[test]
-    fn sample_from_follows_the_distribution() {
+    fn a_draw_follows_the_distribution() {
         let probs = [0.25f32, 0.0, 0.75];
         let mut rng = Xorshift64::new(11);
         let mut counts = [0u32; 3];
         for _ in 0..20_000 {
-            counts[sample_from(&probs, &mut rng).unwrap() as usize] += 1;
+            counts[draw_dense(&probs, &mut rng).unwrap() as usize] += 1;
         }
         assert_eq!(counts[1], 0);
         let share = counts[2] as f32 / 20_000.0;
@@ -4706,7 +5779,7 @@ mod tests {
                 .enumerate()
                 .map(|(token, probability)| (token as u32, *probability))
                 .collect();
-            let residual = speculative_residual(&target, &sparse);
+            let residual = dense_residual(&target, &sparse);
             let accept_total: f32 = (0..4)
                 .map(|token| draft[token] * speculative_acceptance(target[token], draft[token]))
                 .sum();
@@ -4735,7 +5808,7 @@ mod tests {
             vec![(0u32, 1.0f32)],
             vec![(1u32, 0.9f32), (0, 0.1)],
         ] {
-            let residual = speculative_residual(&target, &draft);
+            let residual = dense_residual(&target, &draft);
             let accept_total: f32 = draft
                 .iter()
                 .map(|(token, q)| q * speculative_acceptance(target[*token as usize], *q))
@@ -4887,7 +5960,7 @@ mod argmax_tests {
 
 #[cfg(test)]
 mod nucleus_tests {
-    use super::{sampling_probabilities, LlamaSamplingParams};
+    use super::{host_distribution, LlamaSamplingParams};
 
     fn params(top_p: f32) -> LlamaSamplingParams {
         LlamaSamplingParams {
@@ -4899,14 +5972,22 @@ mod nucleus_tests {
         }
     }
 
+    fn dense_probabilities(
+        logits: &[f32],
+        params: LlamaSamplingParams,
+        recent: &[i32],
+    ) -> crate::Result<Vec<f32>> {
+        Ok(host_distribution(logits, params, recent)?.to_dense(logits.len()))
+    }
+
     /// The candidate cap must not change the answer: a nucleus wider than the
     /// cap has to fall back to the exact ranking. A near-uniform vocabulary
-    /// larger than CANDIDATE_CAP with top_p 0.99 is exactly that case.
+    /// larger than the sampler's candidates with top_p 0.99 is exactly that case.
     #[test]
     fn wide_nucleus_falls_back_to_the_exact_ranking() {
         let vocab = 4096;
         let logits: Vec<f32> = (0..vocab).map(|i| (i % 7) as f32 * 1e-3).collect();
-        let probs = sampling_probabilities(&logits, params(0.99), &[]).unwrap();
+        let probs = dense_probabilities(&logits, params(0.99), &[]).unwrap();
         let kept = probs.iter().filter(|p| **p > 0.0).count();
         assert!(kept > 1024, "kept {kept}, expected the full nucleus");
         assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-4);
@@ -4918,7 +5999,7 @@ mod nucleus_tests {
         logits[10] = 24.0;
         logits[20] = 23.0;
         logits[30] = 22.0;
-        let probs = sampling_probabilities(&logits, params(0.9), &[]).unwrap();
+        let probs = dense_probabilities(&logits, params(0.9), &[]).unwrap();
         // The three peaks carry all the mass, so the nucleus is just them and
         // it fits well inside the candidate cap.
         assert!(probs[10] > 0.0 && probs[20] > 0.0);

@@ -9,9 +9,9 @@ use crate::tensor::{
 };
 
 use crate::metal_selector::FC_SSM_CONV;
-use crate::metal_selector::{build_graph_plan, MetalGraphNodePlan, MetalStageKind};
+use crate::metal_selector::{build_graph_plan, MetalGraphPlan, MetalGraphNodePlan, MetalStageKind};
 use makepad_ai_metal::{
-    BufferStorageMode, FunctionConstantValue, MetalBufferBindingRef, MetalDeviceFeatures,
+    BufferStorageMode, FunctionConstantValue, MetalBuffer, MetalBufferBindingRef, MetalDeviceFeatures,
     MetalPipeline, MetalRuntime, MetalSize,
 };
 
@@ -995,7 +995,8 @@ pub struct MetalCompiledGraph {
     pub main_buffer_size: usize,
     pub tail_buffer_size: usize,
     pub main_buffer: makepad_ai_metal::MetalBuffer,
-    pub tail_buffer: Option<makepad_ai_metal::MetalBuffer>,
+    pub tail_buffer: Option<MetalBuffer>,
+    shared_tail: Option<MetalSharedTail>,
     /// Read-only weight buffer serving logical offsets [0, ro_split);
     /// offsets at or above ro_split resolve into main_buffer at
     /// offset - ro_split. ro_split == 0 (no ro_buffer) keeps today's
@@ -1016,6 +1017,47 @@ pub struct MetalContextBuffers {
     pub ro_buffer: Option<makepad_ai_metal::MetalBuffer>,
     pub ro_split: usize,
     pub main_buffer: makepad_ai_metal::MetalBuffer,
+}
+
+/// One grow-only tail buffer shared by the compiled shapes of a session.
+#[derive(Clone, Debug, Default)]
+pub struct MetalSharedTail(std::rc::Rc<std::cell::RefCell<Option<MetalBuffer>>>);
+
+impl MetalSharedTail {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn size_bytes(&self) -> usize {
+        self.0.borrow().as_ref().map_or(0, MetalBuffer::size_bytes)
+    }
+
+    pub(crate) fn needs_alloc(
+        current: Option<(usize, BufferStorageMode)>,
+        required_bytes: usize,
+        storage: BufferStorageMode,
+    ) -> bool {
+        required_bytes > 0 && current.is_none_or(|(size, mode)| size < required_bytes || mode != storage)
+    }
+
+    pub(crate) fn ensure(
+        &self, runtime: &MetalRuntime, required_bytes: usize, storage: BufferStorageMode,
+    ) -> Result<(), String> {
+        let mut slot = self.0.borrow_mut();
+        let current = slot.as_ref().map(|buffer| (buffer.size_bytes(), buffer.storage()));
+        if Self::needs_alloc(current, required_bytes, storage) {
+            if slot.is_some() {
+                runtime.wait_idle()?;
+            }
+            let size = required_bytes.max(current.map_or(0, |(bytes, _)| bytes));
+            *slot = Some(runtime.create_buffer(size, storage)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn buffer(&self) -> Option<MetalBuffer> {
+        self.0.borrow().clone()
+    }
 }
 
 pub struct MetalGraphSession {
@@ -1048,8 +1090,24 @@ pub fn prepare_graph_with_reuse_cooldown(
     let graph_plan = build_graph_plan(ctx, graph, features)?;
     let (bindings, main_buffer_size, reclaimed) =
         collect_tensor_bindings(ctx, graph, &graph_plan, reuse_delay)?;
+    let (offsets, tail_buffer_size) = layout_graph_tail(&graph_plan)?;
+    let nodes = graph_plan.nodes.iter().zip(offsets)
+        .map(|(plan, offset)| prepared_node_from_plan(plan, offset))
+        .collect();
+
+    Ok(MetalPreparedGraph {
+        features,
+        nodes,
+        bindings,
+        main_buffer_size,
+        tail_buffer_size,
+        reclaimed,
+    })
+}
+
+pub(crate) fn layout_graph_tail(graph_plan: &MetalGraphPlan) -> Result<(Vec<usize>, usize), String> {
     let mut tail_cursor = 0usize;
-    let mut nodes = Vec::with_capacity(graph_plan.nodes.len());
+    let mut offsets = Vec::with_capacity(graph_plan.nodes.len());
     for plan in &graph_plan.nodes {
         let tail_offset_bytes = if plan.program.resources.output_tail_bytes == 0 {
             0
@@ -1059,7 +1117,7 @@ pub fn prepare_graph_with_reuse_cooldown(
         tail_cursor = tail_offset_bytes
             .checked_add(plan.program.resources.output_tail_bytes)
             .ok_or_else(|| "Metal graph tail offset overflow".to_string())?;
-        nodes.push(prepared_node_from_plan(plan, tail_offset_bytes));
+        offsets.push(tail_offset_bytes);
     }
     let tail_buffer_size = if graph_plan.total_output_tail_bytes == 0 {
         ggml_pad(tail_cursor, GGML_MEM_ALIGN)
@@ -1070,14 +1128,14 @@ pub fn prepare_graph_with_reuse_cooldown(
         )
     };
 
-    Ok(MetalPreparedGraph {
-        features,
-        nodes,
-        bindings,
-        main_buffer_size,
-        tail_buffer_size,
-        reclaimed,
-    })
+    Ok((offsets, tail_buffer_size))
+}
+
+pub(crate) fn planned_tail_buffer_size(
+    ctx: &Context, graph: &Graph, features: MetalDeviceFeatures,
+) -> Result<usize, String> {
+    let plan = build_graph_plan(ctx, graph, features)?;
+    Ok(layout_graph_tail(&plan)?.1)
 }
 
 pub fn create_context_main_buffer(
@@ -1267,6 +1325,7 @@ fn compile_prepared_graph_from_buffers(
         tail_buffer_size: prepared.tail_buffer_size,
         main_buffer,
         tail_buffer,
+        shared_tail: None,
         ro_buffer,
         ro_split,
         reclaimed: prepared.reclaimed.clone(),
@@ -1323,6 +1382,21 @@ pub fn compile_prepared_graph_with_context_buffers(
         buffers.ro_buffer.clone(),
         buffers.ro_split,
     )
+}
+
+pub(crate) fn compile_prepared_graph_with_context_buffers_and_shared_tail(
+    runtime: &MetalRuntime,
+    prepared: &MetalPreparedGraph,
+    buffers: &MetalContextBuffers,
+    shared_tail: &MetalSharedTail,
+    tail_storage: BufferStorageMode,
+) -> Result<MetalCompiledGraph, String> {
+    shared_tail.ensure(runtime, prepared.tail_buffer_size, tail_storage)?;
+    let mut compiled = compile_prepared_graph_from_buffers(
+        runtime, prepared, buffers.main_buffer.clone(), None, buffers.ro_buffer.clone(), buffers.ro_split,
+    )?;
+    compiled.shared_tail = Some(shared_tail.clone());
+    Ok(compiled)
 }
 
 pub fn compile_graph_session(
@@ -1403,6 +1477,16 @@ impl MetalGraphSession {
     ) -> Result<Self, String> {
         let compiled =
             compile_prepared_graph_with_context_buffers(&runtime, prepared, buffers, tail_storage)?;
+        Ok(Self { runtime, compiled })
+    }
+
+    pub(crate) fn from_runtime_with_context_buffers_and_shared_tail(
+        runtime: MetalRuntime, prepared: &MetalPreparedGraph, buffers: &MetalContextBuffers,
+        shared_tail: &MetalSharedTail, tail_storage: BufferStorageMode,
+    ) -> Result<Self, String> {
+        let compiled = compile_prepared_graph_with_context_buffers_and_shared_tail(
+            &runtime, prepared, buffers, shared_tail, tail_storage,
+        )?;
         Ok(Self { runtime, compiled })
     }
 
@@ -2929,8 +3013,9 @@ fn dispatch_cumsum(
     let nbt3 = u64::try_from(net2).map_err(|_| "cumsum net2 exceeds u64".to_string())? * nbt2;
     let smem = ggml_pad(32 * std::mem::size_of::<f32>(), 16);
 
+    let tail_buf = resolve_tail_buffer(compiled)?;
     let dst_ref = buffer_ref(compiled, 3, tensor.id);
-    let tmp_ref = tail_node_buffer_ref(compiled, node, 2, 0)?;
+    let tmp_ref = tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 2, 0)?;
     let blk_args = KArgsCumsumBlk {
         ne00: src0_layout.ne[0],
         ne01: src0_layout.ne[1],
@@ -4467,6 +4552,7 @@ fn dispatch_mul_mat_id(
     let base = stage.descriptor.base_name.as_str();
 
     if base.starts_with("kernel_mul_mm_id_") {
+        let tail_buf = resolve_tail_buffer(compiled)?;
         let map_stage = stage_kind(node, MetalStageKind::Aux, tensor.op)?;
         let tpe_bytes = mul_mat_id_extra_tpe_bytes(src0)?;
         let args_map0 = KArgsMulMmIdMap0 {
@@ -4488,8 +4574,8 @@ fn dispatch_mul_mat_id(
             bytes_of(&args_map0),
             &[
                 buffer_ref(compiled, 1, src2_id),
-                tail_node_buffer_ref(compiled, node, 2, 0)?,
-                tail_node_buffer_ref(compiled, node, 3, tpe_bytes)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 2, 0)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 3, tpe_bytes)?,
             ],
             &[(0, map_stage.pipeline.smem_bytes)],
             MetalSize {
@@ -4536,8 +4622,8 @@ fn dispatch_mul_mat_id(
             &[
                 buffer_ref(compiled, 1, src0_id),
                 buffer_ref(compiled, 2, src1_id),
-                tail_node_buffer_ref(compiled, node, 3, 0)?,
-                tail_node_buffer_ref(compiled, node, 4, tpe_bytes)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 3, 0)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 4, tpe_bytes)?,
                 buffer_ref(compiled, 5, tensor.id),
             ],
             &[(0, stage.pipeline.smem_bytes)],
@@ -4685,6 +4771,7 @@ fn dispatch_argsort_like(
     let tmp_row_bytes = ggml_type_size_for_type(TensorType::I32)
         * usize::try_from(src0.ne[0]).map_err(|_| "argsort temp row bytes overflow".to_string())?;
 
+    let tail_buf = resolve_tail_buffer(compiled)?;
     for i03 in 0..src0.ne[3] {
         for i02 in 0..src0.ne[2] {
             for i01 in 0..src0.ne[1] {
@@ -4706,7 +4793,7 @@ fn dispatch_argsort_like(
 
                 let mut dst_binding =
                     buffer_ref_with_offset(compiled, 2, tensor.id, dst_row_offset)?;
-                let mut tmp_binding = tail_node_buffer_ref(compiled, node, 3, tmp_row_offset)?;
+                let mut tmp_binding = tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 3, tmp_row_offset)?;
                 let mut merge_passes = 0usize;
                 let mut parity_len = block_top_k;
                 while parity_len < effective_ne0 {
@@ -5173,6 +5260,7 @@ fn dispatch_flash_attn_ext(
     let has_bias = max_bias != 0.0;
     let has_scap = logit_softcap != 0.0;
 
+    let tail_buf = resolve_tail_buffer(compiled)?;
     let pad_bytes = flash_attn_ext_extra_pad_bytes(q, k, v, mask)?;
     let blk_bytes = flash_attn_ext_extra_blk_bytes(q, mask)?;
     let tmp_bytes = flash_attn_ext_extra_tmp_bytes(q, v)?;
@@ -5252,7 +5340,7 @@ fn dispatch_flash_attn_ext(
                     mask_id
                         .map(|id| buffer_ref(compiled, 3, id))
                         .unwrap_or_else(|| buffer_ref(compiled, 3, q_id)),
-                    tail_node_buffer_ref(compiled, node, 4, 0)?,
+                    tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 4, 0)?,
                 ],
                 &[],
                 MetalSize {
@@ -5317,8 +5405,8 @@ fn dispatch_flash_attn_ext(
                 sinks_id
                     .map(|id| buffer_ref(compiled, 5, id))
                     .unwrap_or_else(|| buffer_ref(compiled, 5, q_id)),
-                tail_node_buffer_ref(compiled, node, 6, 0)?,
-                tail_node_buffer_ref(compiled, node, 7, pad_bytes + blk_bytes)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 6, 0)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 7, pad_bytes + blk_bytes)?,
             ],
             &[(0, stage_main.pipeline.smem_bytes)],
             MetalSize {
@@ -5355,7 +5443,7 @@ fn dispatch_flash_attn_ext(
             &stage_reduce.pipeline,
             bytes_of(&args_reduce),
             &[
-                tail_node_buffer_ref(compiled, node, 1, pad_bytes + blk_bytes)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 1, pad_bytes + blk_bytes)?,
                 buffer_ref(compiled, 2, tensor.id),
             ],
             &[],
@@ -5419,7 +5507,7 @@ fn dispatch_flash_attn_ext(
                 mask_id
                     .map(|id| buffer_ref(compiled, 3, id))
                     .unwrap_or_else(|| buffer_ref(compiled, 3, q_id)),
-                tail_node_buffer_ref(compiled, node, 4, 0)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 4, 0)?,
             ],
             &[],
             MetalSize {
@@ -5457,7 +5545,7 @@ fn dispatch_flash_attn_ext(
                 mask_id
                     .map(|id| buffer_ref(compiled, 1, id))
                     .unwrap_or_else(|| buffer_ref(compiled, 1, q_id)),
-                tail_node_buffer_ref(compiled, node, 2, pad_bytes)?,
+                tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 2, pad_bytes)?,
             ],
             &[],
             MetalSize {
@@ -5528,8 +5616,8 @@ fn dispatch_flash_attn_ext(
             sinks_id
                 .map(|id| buffer_ref(compiled, 5, id))
                 .unwrap_or_else(|| buffer_ref(compiled, 5, q_id)),
-            tail_node_buffer_ref(compiled, node, 6, 0)?,
-            tail_node_buffer_ref(compiled, node, 7, pad_bytes)?,
+            tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 6, 0)?,
+            tail_node_buffer_ref(&tail_buf, compiled.tail_buffer_size, node, 7, pad_bytes)?,
             buffer_ref(compiled, 8, tensor.id),
         ],
         &[(0, stage_main.pipeline.smem_bytes)],
@@ -5890,41 +5978,29 @@ fn buffer_ref_with_offset<'a>(
     })
 }
 
-fn tail_buffer_ref<'a>(
-    compiled: &'a MetalCompiledGraph,
-    index: u64,
-    offset_bytes: usize,
-) -> Result<MetalBufferBindingRef<'a>, String> {
-    let buffer = compiled
-        .tail_buffer
-        .as_ref()
+fn resolve_tail_buffer(compiled: &MetalCompiledGraph) -> Result<MetalBuffer, String> {
+    let buffer = compiled.shared_tail.as_ref().and_then(MetalSharedTail::buffer)
+        .or_else(|| compiled.tail_buffer.clone())
         .ok_or_else(|| "compiled graph is missing a tail buffer".to_string())?;
-    if offset_bytes > compiled.tail_buffer_size {
-        return Err(format!(
-            "tail buffer offset {} exceeds size {}",
-            offset_bytes, compiled.tail_buffer_size
-        ));
+    if buffer.size_bytes() < compiled.tail_buffer_size {
+        return Err(format!("Metal tail buffer has {} bytes, needs {}", buffer.size_bytes(), compiled.tail_buffer_size));
     }
-    Ok(MetalBufferBindingRef {
-        index,
-        buffer,
-        offset_bytes,
-    })
+    Ok(buffer)
 }
 
 fn tail_node_buffer_ref<'a>(
-    compiled: &'a MetalCompiledGraph,
+    buffer: &'a MetalBuffer,
+    tail_buffer_size: usize,
     node: &MetalCompiledNode,
     index: u64,
     local_offset: usize,
 ) -> Result<MetalBufferBindingRef<'a>, String> {
-    tail_buffer_ref(
-        compiled,
-        index,
-        node.tail_offset_bytes
-            .checked_add(local_offset)
-            .ok_or_else(|| "tail node buffer offset overflow".to_string())?,
-    )
+    let offset_bytes = node.tail_offset_bytes.checked_add(local_offset)
+        .ok_or_else(|| "tail node buffer offset overflow".to_string())?;
+    if offset_bytes > tail_buffer_size {
+        return Err(format!("tail buffer offset {} exceeds size {}", offset_bytes, tail_buffer_size));
+    }
+    Ok(MetalBufferBindingRef { index, buffer, offset_bytes })
 }
 
 #[allow(dead_code)]
@@ -6125,12 +6201,58 @@ fn bytes_of<T>(value: &T) -> &[u8] {
 mod tests {
     use super::*;
     use crate::context::Context;
-    use crate::core::{InitParams, ScaleMode, SortOrder};
+    use crate::core::InitParams;
+    #[cfg(target_os = "macos")]
+    use crate::core::{ScaleMode, SortOrder};
+    #[cfg(target_os = "macos")]
     use makepad_ai_loader::quant::f16_to_f32;
+    #[cfg(target_os = "macos")]
     use makepad_ai_loader::quant::f32_to_f16;
     use crate::graph::Graph;
-    use crate::op::{GluOp, Op, UnaryOp};
-    use crate::tensor::{ggml_row_size_for_type, BufferUsage, TensorType};
+    use crate::op::{Op, UnaryOp};
+    #[cfg(target_os = "macos")]
+    use crate::op::GluOp;
+    use crate::tensor::{BufferUsage, TensorType};
+    #[cfg(target_os = "macos")]
+    use crate::tensor::ggml_row_size_for_type;
+
+    #[test]
+    fn shared_tail_policy_and_graph_tail_parity() -> crate::Result<()> {
+        use crate::runtime::{build_hybrid_decode_graph_with_attention_key_count, plan_hybrid_decode_metal_tail_bytes};
+        use BufferStorageMode::{Private, Shared};
+        assert!(!MetalSharedTail::needs_alloc(None, 0, Private));
+        assert!(MetalSharedTail::needs_alloc(None, 128, Private));
+        assert!(!MetalSharedTail::needs_alloc(Some((128, Private)), 64, Private));
+        assert!(MetalSharedTail::needs_alloc(Some((128, Private)), 256, Private));
+        assert!(MetalSharedTail::needs_alloc(Some((128, Private)), 64, Shared));
+
+        let features = MetalDeviceFeatures { has_bfloat: false, has_tensor: false, has_simdgroup_mm: true };
+        for (kv, layers, moe, batch) in [
+            (TensorType::Q8_0, 1, false, 32), (TensorType::F32, 1, false, 32),
+            (TensorType::F16, 0, true, 64),
+        ] {
+            let (mut spec, weights) = crate::session::tests::scratch_fixture(layers, 16, 256, 256, kv, moe);
+            if !moe {
+                spec.layers.retain(|layer| matches!(layer, crate::runtime::HybridLayerSpec::Attention { .. }));
+            }
+            let planned = plan_hybrid_decode_metal_tail_bytes(&weights, &spec, batch, batch, 256, features)?;
+            let mut ctx = Context::new(InitParams { mem_size: 0, mem_buffer: None, no_alloc: true });
+            let mut ids = BTreeMap::new();
+            for weight in weights {
+                let dims: Vec<_> = weight.dimensions.iter().map(|&n| n as i64).collect();
+                let id = ctx.new_named_tensor(&weight.name, weight.tensor_type, dims.len(), &dims, BufferUsage::Weights)
+                    .map_err(crate::LlamaError::format)?;
+                ids.insert(weight.name, id);
+            }
+            let decode = build_hybrid_decode_graph_with_attention_key_count(
+                &mut ctx, &ids, &spec, None, batch, batch, 0, 256,
+            )?;
+            let prepared = prepare_graph(&ctx, &decode.graph, features).map_err(crate::LlamaError::format)?;
+            assert!(prepared.tail_buffer_size > 0);
+            assert_eq!(planned, prepared.tail_buffer_size, "tail parity for {kv:?}, moe={moe}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn prepare_graph_collects_bindings_and_tail_bytes() {
@@ -6303,6 +6425,7 @@ mod tests {
         assert!(prepared.main_buffer_size > resident_used_mem);
     }
 
+    #[cfg(target_os = "macos")]
     fn scale_chain_ctx(
         leaf_view_of_mid: bool,
     ) -> (Context, TensorId, TensorId, TensorId, Option<TensorId>, Graph) {
@@ -6336,11 +6459,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn reclaimed_midgraph_readback_errors_instead_of_returning_clobbered_bytes() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let (ctx, input, mid, cur, _, graph) = scale_chain_ctx(false);
         let prepared = prepare_graph(&ctx, &graph, runtime.features()).unwrap();
         assert!(
@@ -6375,11 +6496,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn leaf_view_pins_its_root_for_readback_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let (ctx, input, mid, cur, view, graph) = scale_chain_ctx(true);
         let view = view.unwrap();
         let prepared = prepare_graph(&ctx, &graph, runtime.features()).unwrap();
@@ -6417,11 +6536,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn host_read_leaf_inside_fusible_add_chain_is_not_fused_away() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
             mem_buffer: None,
@@ -6498,11 +6615,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_rope_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -6554,11 +6669,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_rope_multi_single_token_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut full_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -6628,10 +6741,7 @@ mod tests {
         let token_width = (d * n_head) as usize;
         let full_last_token = full_values[full_values.len() - token_width..].to_vec();
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut step_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
             mem_buffer: None,
@@ -6706,11 +6816,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_rope_multi_kv_head_shape_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut full_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -6780,10 +6888,7 @@ mod tests {
         let token_width = (d * n_head) as usize;
         let full_last_token = full_values[full_values.len() - token_width..].to_vec();
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut step_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
             mem_buffer: None,
@@ -6858,11 +6963,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_rope_multi_on_interleaved_query_view_matches_contiguous_equivalent() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 8 << 20,
@@ -6993,11 +7096,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_cont_on_interleaved_query_view_matches_contiguous_equivalent() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 4 << 20,
@@ -7086,11 +7187,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_flash_attn_vec_on_interleaved_query_rope_matches_contiguous_equivalent() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 16 << 20,
@@ -7285,11 +7384,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_rms_norm_mul_single_token_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut full_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -7351,10 +7448,7 @@ mod tests {
         let token_width = (d * n_head) as usize;
         let full_last_token = full_values[full_values.len() - token_width..].to_vec();
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut step_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
             mem_buffer: None,
@@ -7419,11 +7513,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_rms_norm_mul_on_interleaved_query_view_single_token_consistently() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let d = 128_i64;
         let n_head = 8_i64;
@@ -7558,10 +7650,7 @@ mod tests {
         }
         let full_last_token = full_interleaved[full_interleaved.len() - token_width..].to_vec();
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut step_ctx = Context::new(InitParams {
             mem_size: 4 << 20,
             mem_buffer: None,
@@ -7725,12 +7814,10 @@ mod tests {
     /// unwritten — which corrupted qwen35 batched prefill at n_tokens >= 4
     /// (silu over [8192, n] crosses 32768 elements exactly at n = 4).
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_unary_large_rows_on_metal_when_available() {
         for (ne0, ne1) in [(8192_i64, 4_i64), (8192, 5), (4096, 16), (511, 65)] {
-            let runtime = match MetalRuntime::new() {
-                Ok(runtime) => runtime,
-                Err(_) => return,
-            };
+            let runtime = MetalRuntime::new().expect("a working Metal device is required");
             let mut ctx = Context::new(InitParams {
                 mem_size: 16 << 20,
                 mem_buffer: None,
@@ -7773,15 +7860,13 @@ mod tests {
     /// states with the transposed projection, then ssm_conv — for a range of
     /// token counts, checked against a direct CPU convolution.
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_ssm_conv_concat_token_counts_on_metal_when_available() {
         let d_conv = 4_i64;
         let d_inner = 8192_i64;
         let n_seqs = 1_i64;
         for n_tokens in 1..=8_i64 {
-            let runtime = match MetalRuntime::new() {
-                Ok(runtime) => runtime,
-                Err(_) => return,
-            };
+            let runtime = MetalRuntime::new().expect("a working Metal device is required");
             let mut ctx = Context::new(InitParams {
                 mem_size: 64 << 20,
                 mem_buffer: None,
@@ -7891,6 +7976,7 @@ mod tests {
     /// buffer with the read, so ordering and aliasing must hold up at every
     /// token count.
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_ssm_conv_cache_chain_token_counts_on_metal_when_available() {
         let d_conv = 4_i64;
         let d_inner = 8192_i64;
@@ -7898,10 +7984,7 @@ mod tests {
         let conv_prefix = d_conv - 1;
         let r_width = conv_prefix * d_inner;
         for n_tokens in 1..=8_i64 {
-            let runtime = match MetalRuntime::new() {
-                Ok(runtime) => runtime,
-                Err(_) => return,
-            };
+            let runtime = MetalRuntime::new().expect("a working Metal device is required");
             let mut ctx = Context::new(InitParams {
                 mem_size: 64 << 20,
                 mem_buffer: None,
@@ -8057,11 +8140,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_ssm_conv_multi_token_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let d_conv = 4_i64;
         let d_inner = 4096_i64;
@@ -8126,10 +8207,7 @@ mod tests {
         let full_conv_values = bytes_to_f32s(full_execution.outputs.get(&conv_full).unwrap());
         let full_silu_values = bytes_to_f32s(full_execution.outputs.get(&silu_full).unwrap());
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut step_ctx = Context::new(InitParams {
             mem_size: 32 << 20,
             mem_buffer: None,
@@ -8231,11 +8309,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_concat_with_transposed_source_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let prefix_rows = 3_i64;
         let qkv_dim = 512_i64;
@@ -8337,11 +8413,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_get_rows_multi_row_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let width = 128_i64;
         let source_rows = 6_i64;
@@ -8396,11 +8470,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_get_rows_multi_row_f16_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let width = 128_i64;
         let source_rows = 6_i64;
@@ -8449,10 +8521,7 @@ mod tests {
             .unwrap();
         let full_values = bytes_to_f32s(full_execution.outputs.get(&gathered_full).unwrap());
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut step_ctx = Context::new(InitParams {
             mem_size: 16 << 20,
             mem_buffer: None,
@@ -8517,11 +8586,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_get_rows_multi_row_q5k_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let width = 2048_i64;
         let source_rows = 6_i64;
@@ -8598,10 +8665,7 @@ mod tests {
             &row_values,
         );
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut step_ctx = Context::new(InitParams {
             mem_size: 16 << 20,
             mem_buffer: None,
@@ -8707,11 +8771,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_get_rows_3d_with_noncontiguous_topk_ids_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 22,
@@ -8809,11 +8871,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_mul_mat_q5k_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let width = 2048_i64;
         let rows = 128_i64;
@@ -8878,11 +8938,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_mul_mat_f32_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let width = 2048_i64;
         let rows = 256_i64;
@@ -8948,11 +9006,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_mul_mat_f32_graph_with_high_variance_values_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let width = 2048_i64;
         let rows = 256_i64;
@@ -9025,11 +9081,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_set_inplace_chunk_output_view_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let s_v = 32_i64;
         let chunk_size = 16_i64;
@@ -9157,11 +9211,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_solve_tri_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let n = 64_i64;
         let k = 64_i64;
@@ -9235,11 +9287,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_broadcast_mul_chunking_shapes_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let s = 64_i64;
         let cs = 64_i64;
@@ -9337,11 +9387,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_flash_attn_vec_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -9418,11 +9466,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_flash_attn_vec_from_strided_cache_view_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -9561,11 +9607,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_flash_attn_vec_from_strided_gqa_cache_view_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut full_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -9790,10 +9834,7 @@ mod tests {
             .build_forward_expand(&decode_ctx, decode_attn)
             .unwrap();
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let decode_prepared =
             prepare_graph(&decode_ctx, &decode_graph, runtime.features()).unwrap();
         let decode_session = MetalGraphSession::from_runtime(
@@ -9821,11 +9862,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_flash_attn_vec_with_causal_mask_matches_last_token_decode() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut full_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10061,10 +10100,7 @@ mod tests {
             .build_forward_expand(&decode_ctx, decode_attn)
             .unwrap();
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let decode_prepared =
             prepare_graph(&decode_ctx, &decode_graph, runtime.features()).unwrap();
         let decode_session = MetalGraphSession::from_runtime(
@@ -10092,11 +10128,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_set_rows_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10155,11 +10189,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_add_sigmoid_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10218,11 +10250,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_swiglu_split_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10283,11 +10313,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_swiglu_split_single_token_consistently_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let width = 128_i64;
         let n_tokens = 2_i64;
@@ -10334,10 +10362,7 @@ mod tests {
         let full_values = bytes_to_f32s(full_execution.outputs.get(&out_full).unwrap());
         let full_last_token = full_values[full_values.len() - token_width..].to_vec();
 
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let mut step_ctx = Context::new(InitParams {
             mem_size: 1 << 20,
             mem_buffer: None,
@@ -10390,11 +10415,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_softmax_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10441,11 +10464,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_sum_rows_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10493,11 +10514,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_top_k_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10535,11 +10554,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_argsort_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10577,11 +10594,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_add_id_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -10651,11 +10666,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_mul_mat_id_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 22,
@@ -10719,11 +10732,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_mul_mat_id_with_noncontiguous_topk_ids_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 22,
@@ -10836,11 +10847,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_gated_delta_net_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 22,
@@ -10963,6 +10972,9 @@ mod tests {
         let mut graph = Graph::new();
         graph.build_forward_expand(&ctx, output).unwrap();
         graph.build_forward_expand(&ctx, new_state).unwrap();
+        // Views are metadata-only (no plan node, no binding of their own): leaf them to read them back.
+        graph.add_leaf(output);
+        graph.add_leaf(new_state);
 
         let prepared = prepare_graph(&ctx, &graph, runtime.features()).unwrap();
         let session = MetalGraphSession::from_runtime(
@@ -11016,6 +11028,7 @@ mod tests {
     /// as views of a packed `[qkv_dim, n_tokens, n_seqs]` tensor, the same
     /// shape the qwen35 runtime carves out of its conv output — the kernel
     /// must honor the per-token strides, not assume contiguity.
+    #[cfg(target_os = "macos")]
     fn run_gated_delta_net_metal_case(
         s_v: i64,
         h_k: i64,
@@ -11024,10 +11037,7 @@ mod tests {
         n_seqs: i64,
         strided_qkv: bool,
     ) {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
         let label = format!(
             "s_v={s_v} h_k={h_k} h_v={h_v} n_tokens={n_tokens} n_seqs={n_seqs} strided={strided_qkv}"
         );
@@ -11244,6 +11254,9 @@ mod tests {
         let mut graph = Graph::new();
         graph.build_forward_expand(&ctx, output).unwrap();
         graph.build_forward_expand(&ctx, new_state).unwrap();
+        // Views are metadata-only (no plan node, no binding of their own): leaf them to read them back.
+        graph.add_leaf(output);
+        graph.add_leaf(new_state);
 
         let prepared = prepare_graph(&ctx, &graph, runtime.features()).unwrap();
         let session = MetalGraphSession::from_runtime(
@@ -11295,6 +11308,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_gated_delta_net_multi_token_on_metal_when_available() {
         for n_tokens in [1, 2, 3, 4, 5, 8] {
             run_gated_delta_net_metal_case(32, 1, 2, n_tokens, 1, false);
@@ -11302,6 +11316,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_gated_delta_net_strided_views_on_metal_when_available() {
         for n_tokens in [1, 3, 4, 8] {
             run_gated_delta_net_metal_case(32, 2, 4, n_tokens, 1, true);
@@ -11311,11 +11326,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_conv_2d_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -11385,11 +11398,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_group_norm_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -11436,11 +11447,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_upscale_nearest_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -11494,11 +11503,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_repeat_channel_vector_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -11550,11 +11557,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_channel_affine_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 1 << 20,
@@ -11632,11 +11637,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_large_upscale_conv_bias_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 32 << 20,
@@ -11747,11 +11750,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn executes_large_group_norm_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 96 << 20,
@@ -11816,12 +11817,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Metal unary backend still skips large tensor regions; FLUX routes activations via GLU instead"]
+    #[cfg(target_os = "macos")]
     fn executes_large_silu_graph_on_metal_when_available() {
-        let runtime = match MetalRuntime::new() {
-            Ok(runtime) => runtime,
-            Err(_) => return,
-        };
+        let runtime = MetalRuntime::new().expect("a working Metal device is required");
 
         let mut ctx = Context::new(InitParams {
             mem_size: 96 << 20,
@@ -11891,6 +11889,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_rope_norm_f32(
         src: &[f32],
         positions: &[i32],
@@ -11920,6 +11919,7 @@ mod tests {
         dst
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_conv_2d_f32(
         weights: &[f32],
         input: &[f32],
@@ -11978,6 +11978,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_group_norm_f32(
         input: &[f32],
         width: usize,
@@ -12035,6 +12036,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_upscale_nearest_f32(
         input: &[f32],
         width: usize,
@@ -12064,6 +12066,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_repeat_f32(
         input: &[f32],
         src_width: usize,
@@ -12096,6 +12099,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_silu_f32(input: &[f32]) -> Vec<f32> {
         input
             .iter()
@@ -12103,6 +12107,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
     fn f32s_to_bytes(values: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(values.len() * std::mem::size_of::<f32>());
         for value in values {
@@ -12111,6 +12116,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn interleave_query_gate_values(
         query_values: &[f32],
         gate_values: &[f32],
@@ -12135,6 +12141,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cast_tensor_to_type(
         ctx: &mut Context,
         src: TensorId,
@@ -12156,6 +12163,7 @@ mod tests {
         ctx.cpy(src, dst, BufferUsage::Activations)
     }
 
+    #[cfg(target_os = "macos")]
     fn build_flash_attn_like_mha(
         ctx: &mut Context,
         q: TensorId,
@@ -12197,6 +12205,7 @@ mod tests {
         Ok(attn)
     }
 
+    #[cfg(target_os = "macos")]
     fn i32s_to_bytes(values: &[i32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(values.len() * std::mem::size_of::<i32>());
         for value in values {
@@ -12205,6 +12214,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn bytes_to_i32s(bytes: &[u8]) -> Vec<i32> {
         bytes
             .chunks_exact(std::mem::size_of::<i32>())
@@ -12212,6 +12222,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
     fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
         bytes
             .chunks_exact(std::mem::size_of::<f32>())
@@ -12219,10 +12230,12 @@ mod tests {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
     fn patterned_f32s(len: usize, base: f32, step: f32) -> Vec<f32> {
         (0..len).map(|i| base + step * (i as f32)).collect()
     }
 
+    #[cfg(target_os = "macos")]
     fn hashed_f32s(len: usize, seed: u32, scale: f32, bias: f32, harmonic: f32) -> Vec<f32> {
         let mut state = seed;
         let mut out = Vec::with_capacity(len);
@@ -12236,6 +12249,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn patterned_q5k_tensor_bytes(rows: usize, width: usize) -> Vec<u8> {
         assert_eq!(width % 256, 0);
         let row_bytes = ggml_row_size_for_type(TensorType::Q5K, width as i64).unwrap();
@@ -12263,6 +12277,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_softmax_rows_f32(values: &[f32], row_len: usize) -> Vec<f32> {
         let mut out = vec![0.0; values.len()];
         for row in 0..(values.len() / row_len) {
@@ -12284,6 +12299,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_get_rows_f32(values: &[f32], width: usize, rows: &[i32]) -> Vec<f32> {
         let mut out = Vec::with_capacity(width * rows.len());
         for &row in rows {
@@ -12295,6 +12311,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_mul_mat_f32(
         weights: &[f32],
         input: &[f32],
@@ -12317,6 +12334,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_get_rows_q5k(src: &[u8], width: usize, n_rows: usize, rows: &[i32]) -> Vec<f32> {
         assert_eq!(width % 256, 0);
         let row_bytes = ggml_row_size_for_type(TensorType::Q5K, width as i64).unwrap();
@@ -12331,6 +12349,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn dequantize_row_q5k_bytes(row_src: &[u8], width: usize, out: &mut Vec<f32>) {
         assert_eq!(width % 256, 0);
         let block_bytes = ggml_row_size_for_type(TensorType::Q5K, 256).unwrap();
@@ -12375,6 +12394,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
         if j < 4 {
             (q[j] & 63, q[j + 4] & 63)
@@ -12386,6 +12406,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_sum_rows_f32(values: &[f32], row_len: usize) -> Vec<f32> {
         let mut out = vec![0.0; values.len() / row_len];
         for row in 0..out.len() {
@@ -12397,6 +12418,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_top_k_rows_i32(values: &[f32], row_len: usize, k: usize) -> Vec<i32> {
         let mut out = Vec::with_capacity((values.len() / row_len) * k);
         for row in 0..(values.len() / row_len) {
@@ -12408,6 +12430,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_argsort_rows_i32(values: &[f32], row_len: usize) -> Vec<i32> {
         let mut out = Vec::with_capacity(values.len());
         for row in 0..(values.len() / row_len) {
@@ -12419,6 +12442,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_add_id_f32(
         src0: &[f32],
         bias: &[f32],
@@ -12442,6 +12466,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_mul_mat_id_f32(
         experts: &[f32],
         input: &[f32],
@@ -12471,6 +12496,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_mul_mat_q5k_f32(
         weights: &[u8],
         input: &[f32],
@@ -12495,6 +12521,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_get_rows_3d_f32(
         values: &[f32],
         width: usize,
@@ -12517,6 +12544,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_gated_delta_net_f32(
         q: &[f32],
         k: &[f32],
@@ -12606,6 +12634,7 @@ mod tests {
         (attn_out, state_out)
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_solve_tri_f32(a: &[f32], b: &[f32], n: usize, k: usize, batches: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; b.len()];
         for batch in 0..batches {
@@ -12626,6 +12655,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_broadcast_mul_dim1(a: &[f32], b: &[f32], cs: usize, s: usize, h: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; a.len()];
         for head in 0..h {
@@ -12640,6 +12670,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_broadcast_mul_dim0(a: &[f32], b: &[f32], s: usize, cs: usize, h: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; a.len()];
         for head in 0..h {
@@ -12654,6 +12685,7 @@ mod tests {
         out
     }
 
+    #[cfg(target_os = "macos")]
     fn cpu_flash_attn_f32(
         q: &[f32],
         k: &[f32],

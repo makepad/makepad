@@ -5,8 +5,7 @@
 //!
 //! The snapshot itself is assembled in `server.rs` (it needs the service
 //! state); this module holds only the process-wide pieces, so the job store
-//! and the backends can report into it without a handle. Contract:
-//! local/agent_state/fast-rust/hub-vision/CONTROL_API.md.
+//! and the backends can report into it without a handle.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -267,8 +266,8 @@ pub fn vision_mode_name() -> &'static str {
     if mode == "start" { "start" } else { "lazy" }
 }
 
-/// GPU memory this process holds (nvidia-smi per-process figure), cached
-/// for a second; `None` without NVIDIA tools.
+/// GPU memory this process holds (Metal allocations or nvidia-smi's
+/// per-process figure), cached for a second; `None` without a device probe.
 pub fn process_gpu_mb() -> Option<u64> {
     static CACHE: OnceLock<Mutex<Option<(Instant, Option<u64>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
@@ -278,19 +277,28 @@ pub fn process_gpu_mb() -> Option<u64> {
             return value;
         }
     }
-    let pid = std::process::id().to_string();
-    let value = crate::child_process::output(
-        std::process::Command::new("nvidia-smi")
-            .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]),
-    )
-    .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| {
-            String::from_utf8_lossy(&out.stdout).lines().find_map(|line| {
-                let (p, mb) = line.split_once(',')?;
-                (p.trim() == pid).then(|| mb.trim().parse::<u64>().ok()).flatten()
+    #[cfg(all(target_os = "macos", feature = "ai-common"))]
+    let value = makepad_ai_common::backend::device_memory()
+        .ok()
+        .map(|(current, _)| current / (1 << 20));
+    // nvidia-smi only while the GPU facts' probe finds it there and working (never on a Mac): a
+    // Mac's hub ran it twice a second for days, each try a refused exec per PATH dir (11-24)
+    #[cfg(not(all(target_os = "macos", feature = "ai-common")))]
+    let value = crate::gpu::nvidia_smi_usable().then(|| {
+        let pid = std::process::id().to_string();
+        crate::child_process::output(
+            std::process::Command::new("nvidia-smi")
+                .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]),
+        )
+        .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stdout).lines().find_map(|line| {
+                    let (p, mb) = line.split_once(',')?;
+                    (p.trim() == pid).then(|| mb.trim().parse::<u64>().ok()).flatten()
+                })
             })
-        });
+    }).flatten();
     *guard = Some((Instant::now(), value));
     value
 }
@@ -320,7 +328,7 @@ pub fn model_kind(domain: &str) -> &'static str {
         "image" | "edit" | "inpaint" | "control" | "upscale" | "matte" | "depth" | "segment"
         | "enhance" | "paint" | "garment" => "image",
         "video" => "video",
-        "mesh" | "splat" | "rig" | "motion" | "world" | "body" => "mesh",
+        "mesh" | "splat" | "rig" | "motion" | "world" | "body" | "multiview" => "mesh",
         _ => "other",
     }
 }

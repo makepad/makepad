@@ -5,6 +5,7 @@
 //!
 //! - [`registry`] — the connected services: issues endpoints, keeps the
 //!   manifests and where each instance lives, pumps their up-frames;
+//! - [`pictures`] — the pictures the person sent, kept with the conversation;
 //! - [`core`] — the conversation: builds the system prompt from the
 //!   registry, runs the model, routes each tool call to the instance that
 //!   owns it (risk gate, deadlines, dispositions), and keeps the
@@ -21,6 +22,7 @@
 
 pub mod core;
 pub mod no_model;
+pub mod pictures;
 pub mod registry;
 
 #[cfg(feature = "engine")]
@@ -31,10 +33,11 @@ pub mod local_model;
 pub mod models;
 
 pub use core::{
-    EngineCore, EngineEvent, DOCTRINE, MAX_SUBSCRIPTIONS, MAX_SUBSCRIPTION_QUEUE,
+    EngineCore, EngineEvent, ReturnedPicture, DOCTRINE, MAX_SUBSCRIPTIONS, MAX_SUBSCRIPTION_QUEUE,
     WAKE_INTERVAL_SECS,
 };
 pub use no_model::{ClaudeDesktopModel, NoModel, NoModelWithReason};
+pub use pictures::{picture_file, NewPicture, PictureWrite, SentPicture};
 pub use registry::{RegistryUp, ServiceRegistry, MAX_INSTANCES};
 
 /// One tool as the model is told about it: the canonical dotted name, a
@@ -46,14 +49,40 @@ pub struct ToolDefinition {
     pub parameters: String,
 }
 
+impl ToolDefinition {
+    /// The argument schema as a model request carries it, read at the tool depth.
+    /// Admission refuses a schema that does not read, so this fails only for a tool
+    /// that skipped admission: the model then gets an object schema saying why and
+    /// the log names the tool, never a silent empty schema.
+    pub fn schema_value(&self) -> makepad_strict_json::Value {
+        use makepad_strict_json::Value;
+        crate::wire::parse_tool_json(&self.parameters).unwrap_or_else(|error| {
+            let why = format!(
+                "the schema of tool '{}' could not be read ({error}; it nests {} levels deep, the limit is {})",
+                self.name, makepad_strict_json::nesting_depth(self.parameters.as_bytes()), makepad_strict_json::TOOL_JSON_DEPTH,
+            );
+            makepad_platform::error!("{why}");
+            Value::Obj(vec![("type".into(), Value::Str("object".into())), ("description".into(), Value::Str(why))])
+        })
+    }
+}
+
 /// A picture for the model to look at with its next input: a reference
 /// image the person dropped into the chat, or a capture a tool made.
-/// Always PNG, normalised by whoever attaches it (at most 1024 px a side).
+/// PNG or JPEG, normalised by whoever attaches it (at most 1024 px a side).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelImage {
     /// What it is, in a few words (`reference: keys.webp`, `screenshot`).
     pub label: String,
     pub png: std::sync::Arc<[u8]>,
+}
+
+/// How many of the person's pictures the model takes with one line, by its own report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureRoom {
+    NoPictures,
+    Fits(usize),
+    Unknown,
 }
 
 /// What a model reports back, in order.
@@ -63,6 +92,8 @@ pub enum ModelEvent {
     Loading { phase: String, fraction: f64 },
     /// Ready to take a turn.
     Ready,
+    /// A note from the model to the person, shown in the transcript.
+    Note(String),
     /// A piece of the visible answer.
     Delta(String),
     /// A piece of the model's reasoning, when the provider shows it.
@@ -118,6 +149,15 @@ pub trait Model {
     /// engine only rebinds mid-turn when this is true.
     fn can_rebind_mid_turn(&self) -> bool {
         false
+    }
+
+    fn picture_room(&self) -> PictureRoom {
+        PictureRoom::NoPictures
+    }
+
+    /// Check whether these pictures can go with an input, without staging them.
+    fn admit_images(&self, images: &[ModelImage]) -> Result<(), String> {
+        if images.is_empty() { Ok(()) } else { Err("this model cannot look at images".into()) }
     }
 
     /// Images the model sees with its next input (a user line or the

@@ -18,8 +18,9 @@
 //!               Needs --host <private LAN IP>, the fleet key in
 //!               <cache-dir>/fleet, and this Mac's Claude Code login (the
 //!               person's own, from the login keychain; the hub hands the
-//!               child only its access token). Model:
-//!               MAKEPAD_AI_HUB_CLAUDE_MODEL (default sonnet).
+//!               child only its access token). Each turn runs the Claude
+//!               model its request names (`claude_model`, one of
+//!               claude_cli::CLAUDE_MODELS); the hub refuses any other.
 //!   --claude-cli-selftest  enable as --claude-cli, run hostile probe turns
 //!               (shell, file read, fetch) through it plus a sandbox read
 //!               probe with the real binary, print PASS/FAIL, exit.
@@ -229,6 +230,9 @@ fn run() -> Result<(), AssetAiError> {
         peer: Default::default(),
         fleet: fleet.clone(),
     })?;
+    // `--claude-cli` serves the fleet's claude-cli use (the LAN switch); PR reviews go to the
+    // AI Hub app's own switch, never to a headless hub
+    handle.shared.claude.set(claude_cli, false);
 
     println!("{SERVICE_NAME} {SERVICE_VERSION}");
     let scheme = if handle.addr.ip().is_loopback() { "http" } else { "https (fleet TLS front)" };
@@ -243,7 +247,7 @@ fn run() -> Result<(), AssetAiError> {
     }
     println!("  lora dir  {}", cache_dir.join("loras").display());
     println!(
-        "  endpoints: /health /models /jobs /loras POST:/generate /job/<id> POST:/job/<id>/cancel /artifact/<id> /v1/model_inventory /v1/model_blob/<sha256> POST:/realtime GET(ws):/realtime/<id> /kernel POST:/kernel/jobs /kernel/job/<id>/tiles POST:/kernel/job/<id>/cancel"
+        "  endpoints: /health /models /jobs /loras POST:/generate /job/<id> POST:/job/<id>/cancel /artifact/<id> /v1/model_inventory /v1/model_blob/<sha256> POST:/realtime GET(ws):/realtime/<id> /kernel GET(ws):/kernel/stream"
     );
 
     if machine {
@@ -300,22 +304,17 @@ mod stop_signal {
 /// machine find it, then idle down and exit once nothing has needed it for
 /// the TTL — it reads as a cache, not a daemon (aicore §3). Visible in any
 /// process list as makepad-app-ai-hub.
-fn run_machine_node(handle: makepad_ai_hub::server::ServiceHandle) -> Result<(), AssetAiError> {
-    use makepad_ai_hub::machine::{write_node_entry, NodeEntry};
+fn run_machine_node(mut handle: makepad_ai_hub::server::ServiceHandle) -> Result<(), AssetAiError> {
     use std::time::{Duration, Instant};
 
     let ttl_min: u64 = std::env::var("MAKEPAD_AI_HUB_MACHINE_TTL_MIN")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(15);
-    let entry = NodeEntry {
-        pid: std::process::id() as u64,
-        port: handle.addr.port(),
-        pipes_hash: 0,
-    };
-    let entry_path = write_node_entry(&handle.shared.node_key, &entry)
+    handle
+        .register_on_machine()
         .map_err(|e| AssetAiError::Io(format!("write node entry: {e}")))?;
-    println!("  machine node: registered {} (ttl {ttl_min}m idle)", entry_path.display());
+    println!("  machine node: registered on port {} (ttl {ttl_min}m idle)", handle.local_addr.port());
 
     let mut idle_since = Instant::now();
     loop {
@@ -333,7 +332,7 @@ fn run_machine_node(handle: makepad_ai_hub::server::ServiceHandle) -> Result<(),
             idle_since = Instant::now();
         } else if idle_since.elapsed() > Duration::from_secs(ttl_min * 60) {
             println!("{SERVICE_NAME}: machine node idle for {ttl_min}m — exiting");
-            let _ = std::fs::remove_file(&entry_path);
+            handle.stop();
             return Ok(());
         }
     }

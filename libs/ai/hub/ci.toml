@@ -1,0 +1,16 @@
+# CI (devhub ci): [ci] is hand-written settings; the other sections are proofs devhub writes.
+
+[ci]
+test_features = "claude-stub,flux,paint,tts,indextts,video,interpolate,audio,mesh,matte-native,depth-native,segment-native,body-native,upscale-native,motion-native,splat-native,rig-native,beats-native,stems-native,notes-native"
+
+[job.jit_01.linux]
+date = "2026-11-04"
+digest = "5b677f2030670bad9d8092144709962c1eb227792a15dc6be252cd2887766dbd"
+main = "5f4597d2fb65f354696542829214d4c6b99c39ab"
+work = "7d8695372c6cd232c174a43ee12e1ee51ba72023"
+
+[tests.linux]
+date = "2026-12-01"
+digest = "adbcbe2d167421b9dbfe195b02a7bcb6f0e7b0d3d24890c4b35bd0a571f24f3f"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"

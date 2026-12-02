@@ -218,6 +218,7 @@ pub struct HubSnapshot {
     pub recent: Vec<Request>,
     pub gpu_used_mb: u32,
     pub gpu_total_mb: u32,
+    /// Zero when the hub reports a null context in auto mode.
     pub context: u32,
     /// The chat model the context setting applies to.
     pub chat_model: Option<String>,
@@ -321,9 +322,8 @@ pub enum HubCommand {
     Yield { mb: u64, unload: bool, reserve_mb: u64 },
     /// This node's compute mode (the panel's picker): saved by the app, and sent to its hub.
     SetCompute(ComputeMode),
-    /// What the WM tells its node's hub about this machine: whether a game is being played
-    /// (`POST /control/local-use` `use`; the mode is the app's and stays as it is).
-    LocalUse { gaming: bool },
+    /// The game state and UI reserve the WM reports to its hub over `/control/local-use`.
+    LocalUse { gaming: bool, ui_reserve_mb: Option<u64> },
     /// Fetch a catalogue model; `confirmed`: the person said yes to its licence.
     Download { id: String, confirmed: bool },
     /// Stop a download (the partial file stays; Download resumes it).
@@ -336,6 +336,10 @@ pub enum HubCommand {
 #[derive(Default)]
 struct Shared {
     admission: Option<Admission>,
+    /// Its jobs running or queued, as `/control` last said (None: it does not answer).
+    jobs: Option<u64>,
+    /// What the last [`FleetHub::stop_when_idle`] read decided, until taken.
+    idle_stop: Option<IdleStop>,
     report: Option<String>,
     /// The last failure logged: a command that keeps failing the same way (a refused
     /// local-use, re-sent every poll) is one line, not one every 3 s.
@@ -349,13 +353,41 @@ struct Shared {
 /// reads what the worker published: it never waits on the net.
 pub struct FleetHub {
     shared: std::sync::Arc<std::sync::Mutex<Shared>>,
-    tx: std::sync::mpsc::Sender<HubCommand>,
+    tx: std::sync::mpsc::Sender<Msg>,
+}
+
+/// What the worker takes: a command for the hub, or a stop that waits on a fresh read.
+enum Msg {
+    Command(HubCommand),
+    StopWhenIdle(Box<dyn FnOnce() + Send>),
+}
+
+/// What a fresh `/control` read decided for [`FleetHub::stop_when_idle`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IdleStop {
+    /// No job: the stop ran.
+    Stopped,
+    /// This many jobs run or queue: the stop did not run.
+    Busy(u64),
+    /// No answer (or an answer without a queue): the stop did not run; the swap waits.
+    Silent,
+}
+
+impl IdleStop {
+    /// No job lets the stop run; a read with no answer does not stop the hub.
+    pub fn of(jobs: Option<u64>) -> IdleStop {
+        match jobs {
+            Some(0) => IdleStop::Stopped,
+            Some(n) => IdleStop::Busy(n),
+            None => IdleStop::Silent,
+        }
+    }
 }
 
 impl FleetHub {
     pub fn start(base: String) -> FleetHub {
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Shared::default()));
-        let (tx, rx) = std::sync::mpsc::channel::<HubCommand>();
+        let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         let s2 = shared.clone();
         std::thread::Builder::new()
             .name("wm-hub-control".into())
@@ -365,7 +397,20 @@ impl FleetHub {
     }
 
     pub fn send(&self, command: HubCommand) {
-        let _ = self.tx.send(command);
+        let _ = self.tx.send(Msg::Command(command));
+    }
+
+    /// Runs `stop` on the worker right after a fresh `/control` read says the hub holds no job;
+    /// a read with no answer does not stop it. A swap's stop decided on the last poll's count, up to 3 s old,
+    /// could stop a job that came in since. [`Self::take_idle_stop`] says what it decided; the
+    /// outcome is published before `stop` runs.
+    pub fn stop_when_idle(&self, stop: Box<dyn FnOnce() + Send>) {
+        let _ = self.tx.send(Msg::StopWhenIdle(stop));
+    }
+
+    /// What the last [`Self::stop_when_idle`] decided, once.
+    pub fn take_idle_stop(&self) -> Option<IdleStop> {
+        self.shared.lock().ok().and_then(|mut s| s.idle_stop.take())
     }
 
     /// The hub's report of the last finished yield, once.
@@ -377,6 +422,18 @@ impl FleetHub {
     pub fn admission(&self) -> Option<Admission> {
         self.shared.lock().ok().and_then(|s| s.admission.clone())
     }
+
+    /// The hub's jobs running or queued, as last read (None: it does not answer): a WM swaps
+    /// its hub for a new build only when it holds none.
+    pub fn jobs(&self) -> Option<u64> {
+        self.shared.lock().ok().and_then(|s| s.jobs)
+    }
+}
+
+/// The jobs `/control` says a hub runs or queues.
+fn jobs_of(v: &makepad_strict_json::Value) -> Option<u64> {
+    let q = v.get("queue")?;
+    Some(q.get("running").and_then(|n| n.as_u64()).unwrap_or(0) + q.get("queued").and_then(|n| n.as_u64()).unwrap_or(0))
 }
 
 /// Sends one command. A yield is followed to its end (`GET /job/<id>`), and the hub's
@@ -442,7 +499,33 @@ fn take_command(
     }
 }
 
-fn worker(base: String, shared: std::sync::Arc<std::sync::Mutex<Shared>>, rx: std::sync::mpsc::Receiver<HubCommand>) {
+/// Takes one message: a command, or a stop that a fresh read lets run ([`FleetHub::stop_when_idle`]).
+fn take_msg(
+    t: &mut makepad_ai_hub::providers::qwen::HttpFleetTransport,
+    base: &str,
+    msg: Msg,
+    shared: &std::sync::Mutex<Shared>,
+    local: &mut Option<HubCommand>,
+    local_sent: &mut bool,
+) {
+    use makepad_ai_hub::providers::qwen::FleetTransport;
+    match msg {
+        Msg::Command(cmd) => take_command(t, base, cmd, shared, local, local_sent),
+        Msg::StopWhenIdle(stop) => {
+            let jobs = t.get_json(&format!("{base}/control")).ok().and_then(|v| jobs_of(&v));
+            let outcome = IdleStop::of(jobs);
+            if let Ok(mut s) = shared.lock() {
+                s.jobs = jobs;
+                s.idle_stop = Some(outcome);
+            }
+            if outcome == IdleStop::Stopped {
+                stop();
+            }
+        }
+    }
+}
+
+fn worker(base: String, shared: std::sync::Arc<std::sync::Mutex<Shared>>, rx: std::sync::mpsc::Receiver<Msg>) {
     use makepad_ai_hub::providers::qwen::{FleetTransport, HttpFleetTransport};
     use std::time::Duration;
     // The WM's last local-use report: sent again to a hub that does not hold it (a restarted
@@ -455,29 +538,32 @@ fn worker(base: String, shared: std::sync::Arc<std::sync::Mutex<Shared>>, rx: st
     makepad_network::fleet::id::mark_fleet_endpoint(base.trim_start_matches("https://").trim_start_matches("http://"));
     let mut t = HttpFleetTransport;
     loop {
-        while let Ok(cmd) = rx.try_recv() {
-            take_command(&mut t, &base, cmd, &shared, &mut local, &mut local_sent);
+        while let Ok(msg) = rx.try_recv() {
+            take_msg(&mut t, &base, msg, &shared, &mut local, &mut local_sent);
         }
         match t.get_json(&format!("{base}/control")) {
             Ok(v) => {
                 let admission = parse_snapshot(&v).admission;
-                if let Some(cmd @ HubCommand::LocalUse { gaming }) = &local {
+                if let Some(cmd @ HubCommand::LocalUse { gaming, ui_reserve_mb }) = &local {
+                    let reported = v.get("gpu").and_then(|g| g.get("ui_reserve_mb")).and_then(|n| n.as_u64());
                     // Not taken yet, or a hub that lost it (restarted between two polls).
-                    if !local_sent || admission.as_ref().is_some_and(|a| lost_local_use(a, *gaming)) {
+                    if !local_sent || admission.as_ref().is_some_and(|a| lost_local_use(a, reported, *gaming, *ui_reserve_mb)) {
                         local_sent = run_command(&mut t, &base, cmd, &shared);
                     }
                 }
                 if let Ok(mut s) = shared.lock() {
                     s.admission = admission;
+                    s.jobs = jobs_of(&v);
                 }
                 // Look again in a few seconds, or at once for a command.
-                if let Ok(cmd) = rx.recv_timeout(Duration::from_secs(3)) {
-                    take_command(&mut t, &base, cmd, &shared, &mut local, &mut local_sent);
+                if let Ok(msg) = rx.recv_timeout(Duration::from_secs(3)) {
+                    take_msg(&mut t, &base, msg, &shared, &mut local, &mut local_sent);
                 }
             }
             Err(_) => {
                 if let Ok(mut s) = shared.lock() {
                     s.admission = None;
+                    s.jobs = None;
                 }
                 local_sent = false;
                 std::thread::sleep(Duration::from_secs(3));
@@ -488,9 +574,11 @@ fn worker(base: String, shared: std::sync::Arc<std::sync::Mutex<Shared>>, rx: st
 
 /// Whether the hub's admission says it does not hold the WM's report: a game it pauses for
 /// (Automatic) that it takes jobs through, or a pause for a game that ended.
-fn lost_local_use(a: &Admission, gaming: bool) -> bool {
+fn lost_local_use(a: &Admission, reported_ui_reserve_mb: Option<u64>, gaming: bool, want_ui_reserve_mb: Option<u64>) -> bool {
     let paused_for_game = !a.open && a.reason == "gaming";
-    (a.mode == ComputeMode::Automatic && gaming && a.open) || (!gaming && paused_for_game)
+    let lost_game = (a.mode == ComputeMode::Automatic && gaming && a.open) || (!gaming && paused_for_game);
+    lost_game || (a.mode != ComputeMode::AiFirst
+        && want_ui_reserve_mb.is_some_and(|want| want > 0 && reported_ui_reserve_mb.is_some_and(|got| got < want)))
 }
 
 /// The control API request for `cmd`; None for the picker's compute mode (the app saves it
@@ -506,7 +594,13 @@ pub fn command_request(base: &str, cmd: &HubCommand) -> Option<(String, makepad_
             format!("{base}/control/yield"),
             obj(vec![("mb", Value::Int(*mb as i64)), ("unload", Value::Bool(*unload)), ("reserve_mb", Value::Int(*reserve_mb as i64))]),
         ),
-        HubCommand::LocalUse { gaming } => (format!("{base}/control/local-use"), obj(vec![("use", s(if *gaming { "gaming" } else { "" }))])),
+        HubCommand::LocalUse { gaming, ui_reserve_mb } => {
+            let mut fields = vec![("use", s(if *gaming { "gaming" } else { "" }))];
+            if let Some(mb) = ui_reserve_mb {
+                fields.push(("ui_reserve_mb", Value::Int(*mb as i64)));
+            }
+            (format!("{base}/control/local-use"), obj(fields))
+        }
         // The AI Hub app takes these itself.
         HubCommand::SetCompute(_) | HubCommand::Download { .. } | HubCommand::CancelDownload(_) | HubCommand::Delete(_) => return None,
     })
@@ -620,6 +714,8 @@ mod tests {
         assert_eq!(s.chat_model.as_deref(), Some("q"));
         assert_eq!(s.policy.as_deref(), Some("ran flux1-schnell-q4 for flux1-schnell: too big"));
         assert_eq!((s.activity.len(), s.queue), (1, 2), "queued jobs are not working");
+        assert_eq!(jobs_of(&v), Some(3), "a hub's jobs are the running and the queued ones");
+        assert_eq!((IdleStop::of(Some(3)), IdleStop::of(Some(0)), IdleStop::of(None)), (IdleStop::Busy(3), IdleStop::Stopped, IdleStop::Silent), "a swap's stop runs on no job; no answer holds it");
         assert_eq!(s.activity[0].app, "translator");
         assert_eq!(s.activity[0].tokens_per_s, Some(31.5));
         assert_eq!((s.context, s.kv, s.context_options.clone()), (16384, KvPrecision::Q8, vec![16384, 32768]));
@@ -639,13 +735,21 @@ mod tests {
     #[test]
     fn the_wm_tells_a_hub_that_lost_its_game_again_and_never_sets_the_mode() {
         let a = |open, reason: &str, mode| Admission { open, reason: reason.into(), mode };
-        assert!(lost_local_use(&a(true, "unsupported", ComputeMode::Automatic), true), "a restarted hub takes jobs through the game");
-        assert!(!lost_local_use(&a(false, "gaming", ComputeMode::Automatic), true));
-        assert!(lost_local_use(&a(false, "gaming", ComputeMode::Automatic), false), "it still pauses for a game that ended");
-        assert!(!lost_local_use(&a(true, "ai-first", ComputeMode::AiFirst), true), "AI First takes jobs through a game");
-        assert!(!lost_local_use(&a(false, "operator-unavailable", ComputeMode::Unavailable), false));
-        let (url, body) = command_request("https://192.0.2.89:8123", &HubCommand::LocalUse { gaming: true }).unwrap();
+        assert!(lost_local_use(&a(true, "unsupported", ComputeMode::Automatic), None, true, None), "a restarted hub takes jobs through the game");
+        assert!(!lost_local_use(&a(false, "gaming", ComputeMode::Automatic), None, true, None));
+        assert!(lost_local_use(&a(false, "gaming", ComputeMode::Automatic), None, false, None), "it still pauses for a game that ended");
+        assert!(!lost_local_use(&a(true, "ai-first", ComputeMode::AiFirst), None, true, None), "AI First takes jobs through a game");
+        assert!(!lost_local_use(&a(false, "operator-unavailable", ComputeMode::Unavailable), None, false, None));
+        let auto = a(true, "unsupported", ComputeMode::Automatic);
+        assert!(lost_local_use(&auto, Some(0), false, Some(1536)));
+        assert!(!lost_local_use(&a(true, "ai-first", ComputeMode::AiFirst), Some(0), false, Some(1536)));
+        for reported in [Some(1536), Some(2048), None] {
+            assert!(!lost_local_use(&auto, reported, false, Some(1536)));
+        }
+        let (url, body) = command_request("https://192.0.2.89:8123", &HubCommand::LocalUse { gaming: true, ui_reserve_mb: Some(1536) }).unwrap();
         assert_eq!(url, "https://192.0.2.89:8123/control/local-use");
+        assert_eq!(body.to_json(), r#"{"use":"gaming","ui_reserve_mb":1536}"#);
+        let (_, body) = command_request("", &HubCommand::LocalUse { gaming: true, ui_reserve_mb: None }).unwrap();
         assert_eq!(body.to_json(), r#"{"use":"gaming"}"#);
         assert!(command_request("", &HubCommand::SetCompute(ComputeMode::UiFirst)).is_none());
     }

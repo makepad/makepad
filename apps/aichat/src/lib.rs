@@ -19,16 +19,19 @@ use makepad_widgets::*;
 
 pub mod attach;
 pub mod bus;
+mod chat_store;
 #[cfg(feature = "gen")]
 pub mod gen;
 pub mod feedback;
 pub mod overlay;
 pub mod panel;
+pub mod pictures;
 pub mod settings;
 
 pub use bus::ServiceBus;
 pub use overlay::{AiChatOverlay, AiTranscript};
-pub use panel::{AiChatPanel, AiChatPanelAction};
+pub use panel::{AiChatPanel, AiChatPanelAction, MarksUi, TurnActions, TurnButton, VoiceUi};
+pub use pictures::{ChatPictures, PictureKept};
 pub use settings::AiSettings;
 
 /// Register the panel and the overlay, and give the bridge its `/ai`
@@ -91,6 +94,7 @@ fn ai_callback(cx: &mut Cx, op: &str, args: &[(String, String)]) -> Result<Strin
             if !matches!(how.as_str(), "run" | "always" | "cancel") {
                 return Err("need confirm=run|always|cancel".into());
             }
+            panel::remote_answer_allowed(&how)?;
             cx.global::<AiSlotRequests>().confirm.push(how);
             cx.new_next_frame();
             cx.redraw_all();

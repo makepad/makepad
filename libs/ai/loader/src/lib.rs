@@ -13,6 +13,7 @@
 pub mod accel;
 pub mod bulk_read;
 pub mod formats;
+pub mod host_floor;
 pub mod mmap;
 pub mod prof;
 pub mod quant;
@@ -20,6 +21,10 @@ pub mod quant_encode;
 pub mod qwen35_convert;
 pub mod quant_iq;
 pub mod quant_iq_tables;
+pub mod weight_owner;
+pub use weight_owner::{DeadOwnerInbox, WeightKey, WeightOwner, WeightOwnerTrace};
+pub mod f32_weight;
+pub use f32_weight::{F32Weight, PageF32};
 
 // The safetensors slice is the only format lane T2 re-points consumers to;
 // re-export its types at the crate root so `use makepad_ai_loader::X`

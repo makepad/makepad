@@ -15,6 +15,7 @@ use crate::ace::{
     ACE_IN_CHANNELS, ACE_LATENT_DIM, ACE_LYRIC_LAYERS, ACE_PATCH_SIZE, ACE_RMS_EPS,
     ACE_SLIDING_WINDOW, ACE_TE_HIDDEN, ACE_TEXT_HIDDEN, ACE_TIME_FREQ_DIM, ACE_TIMBRE_LAYERS,
 };
+use crate::backend::WeightOwner;
 use crate::error::{DiffusionError, Result};
 use makepad_ai_h3::h3::H3ShardedWeights;
 use makepad_ai_sfx::sa3::{linear, par_rows, rms_norm_rows, silu};
@@ -220,6 +221,9 @@ pub struct AceConditionEncoder {
     pub null_condition_emb: Option<Vec<f32>>,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
+    /// The matrices went to the device copy ([`Self::prepare_device`]): only
+    /// [`Self::encode_device`] encodes.
+    device_only: bool,
 }
 
 pub struct AceDit {
@@ -236,6 +240,9 @@ pub struct AceDit {
     scale_shift: Vec<f32>, // (2, dim)
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
+    /// The matrices went to the device copy ([`Self::load_device`], [`Self::prepare_device`]):
+    /// only the device forward runs.
+    device_only: bool,
 }
 
 #[derive(Clone)]
@@ -516,6 +523,7 @@ impl AceConditionEncoder {
             null_condition_emb,
             rope_cos,
             rope_sin,
+            device_only: false,
         })
     }
 
@@ -546,6 +554,9 @@ impl AceConditionEncoder {
         refer_audio: &[f32],
         refer_frames: usize,
     ) -> Result<AceConditioning> {
+        if self.device_only {
+            return Err(DiffusionError::model("ace condition encoder: its matrices are on the device; encode there".to_string()));
+        }
         let h = ACE_COND_DIM;
         let text = linear(
             text_hidden,
@@ -614,34 +625,40 @@ impl AceConditionEncoder {
         })
     }
 
-    pub fn prepare_device(&self) -> AceCondDevice {
+    /// The device copy of the matrices, which move there: their f32 host copies are freed one by
+    /// one as they are converted, and from then on only [`Self::encode_device`] encodes. Called
+    /// once.
+    pub fn prepare_device(&mut self) -> AceCondDevice {
+        debug_assert!(!self.device_only, "the condition encoder's matrices went to the device already");
+        self.device_only = true;
         let h = ACE_COND_DIM;
         let q = ACE_COND_HEADS * ACE_DIT_HEAD_DIM;
         let kv = ACE_COND_KV_HEADS * ACE_DIT_HEAD_DIM;
-        let pack = |prefix: &str, layers: &[EncLayer]| {
+        let pack = |prefix: &str, layers: &mut [EncLayer]| {
             layers
-                .iter()
+                .iter_mut()
                 .enumerate()
                 .map(|(i, layer)| EncDevLayer {
-                    q: Bf16Weight::new(format!("{prefix}.{i}.q"), &layer.q_proj, q, h),
-                    k: Bf16Weight::new(format!("{prefix}.{i}.k"), &layer.k_proj, kv, h),
-                    v: Bf16Weight::new(format!("{prefix}.{i}.v"), &layer.v_proj, kv, h),
-                    o: Bf16Weight::new(format!("{prefix}.{i}.o"), &layer.o_proj, h, q),
-                    gate: Bf16Weight::new(format!("{prefix}.{i}.gate"), &layer.gate, ACE_COND_FFN, h),
-                    up: Bf16Weight::new(format!("{prefix}.{i}.up"), &layer.up, ACE_COND_FFN, h),
-                    down: Bf16Weight::new(format!("{prefix}.{i}.dn"), &layer.down, h, ACE_COND_FFN),
+                    q: Bf16Weight::take(format!("{prefix}.{i}.q"), &mut layer.q_proj, q, h),
+                    k: Bf16Weight::take(format!("{prefix}.{i}.k"), &mut layer.k_proj, kv, h),
+                    v: Bf16Weight::take(format!("{prefix}.{i}.v"), &mut layer.v_proj, kv, h),
+                    o: Bf16Weight::take(format!("{prefix}.{i}.o"), &mut layer.o_proj, h, q),
+                    gate: Bf16Weight::take(format!("{prefix}.{i}.gate"), &mut layer.gate, ACE_COND_FFN, h),
+                    up: Bf16Weight::take(format!("{prefix}.{i}.up"), &mut layer.up, ACE_COND_FFN, h),
+                    down: Bf16Weight::take(format!("{prefix}.{i}.dn"), &mut layer.down, h, ACE_COND_FFN),
                     sliding: layer.sliding,
                 })
                 .collect()
         };
         AceCondDevice {
-            text_proj: Bf16Weight::new("acecond.tp", &self.text_proj, h, ACE_TE_HIDDEN),
-            lyric_embed: Bf16Weight::new("acecond.ly", &self.lyric_embed, h, ACE_TEXT_HIDDEN),
+            owner: WeightOwner::new("ace-cond"),
+            text_proj: Bf16Weight::take("acecond.tp", &mut self.text_proj, h, ACE_TE_HIDDEN),
+            lyric_embed: Bf16Weight::take("acecond.ly", &mut self.lyric_embed, h, ACE_TEXT_HIDDEN),
             lyric_embed_b: self.lyric_embed_b.clone().unwrap_or_else(|| vec![0f32; h]),
-            timbre_embed: Bf16Weight::new("acecond.tb", &self.timbre_embed, h, ACE_LATENT_DIM),
+            timbre_embed: Bf16Weight::take("acecond.tb", &mut self.timbre_embed, h, ACE_LATENT_DIM),
             timbre_embed_b: self.timbre_embed_b.clone().unwrap_or_else(|| vec![0f32; h]),
-            lyric_layers: pack("acecond.lyr", &self.lyric_layers),
-            timbre_layers: pack("acecond.tbr", &self.timbre_layers),
+            lyric_layers: pack("acecond.lyr", &mut self.lyric_layers),
+            timbre_layers: pack("acecond.tbr", &mut self.timbre_layers),
         }
     }
 
@@ -669,10 +686,10 @@ impl AceConditionEncoder {
         let scale = 1.0 / (hd as f32).sqrt();
         let half = hd / 2;
         let lin = |x: &makepad_ai_common::backend::cuda::GpuTensor, w: &Bf16Weight| {
-            gpu_linear_nt_cached_bf16_mm(x, "acecond", &[w.part()])
+            gpu_linear_nt_cached_bf16_mm(x, &device.owner, &[w.part()])
         };
         let lin_b = |x: &makepad_ai_common::backend::cuda::GpuTensor, w: &Bf16Weight, bias: &[f32]| {
-            gpu_linear_nt_cached_bf16_bias_epilogue(x, "acecond", &[w.part()], bias)
+            gpu_linear_nt_cached_bf16_bias_epilogue(x, &device.owner, &[w.part()], bias)
         };
 
         let text_up = gpu_upload(text_hidden, text_len, ACE_TE_HIDDEN)
@@ -688,11 +705,12 @@ impl AceConditionEncoder {
         let ly_sin = gpu_upload(&ly_sin_h, lyric_len, half).map_err(|e| dev_err("ace cond ly sin", e))?;
         for (i, (layer, devb)) in self.lyric_layers.iter().zip(&device.lyric_layers).enumerate() {
             lyrics = cond_enc_layer_dev(
+                &device.owner,
                 &lyrics, layer, devb, lyric_len, h, q_heads, kv_heads, hd, qdim, group, scale, half,
                 &ly_cos, &ly_sin, i, lin,
             )?;
         }
-        lyrics = ace_rms_two_store(&lyrics, &self.lyric_norm, h, "acecond.ly.norm", ACE_RMS_EPS)?;
+        lyrics = ace_rms_two_store(&device.owner, &lyrics, &self.lyric_norm, h, "acecond.ly.norm", ACE_RMS_EPS)?;
 
         let tb_up = gpu_upload(refer_audio, refer_frames, ACE_LATENT_DIM)
             .map_err(|e| dev_err("ace cond tb up", e))?;
@@ -703,11 +721,12 @@ impl AceConditionEncoder {
         let tb_sin = gpu_upload(&tb_sin_h, refer_frames, half).map_err(|e| dev_err("ace cond tb sin", e))?;
         for (i, (layer, devb)) in self.timbre_layers.iter().zip(&device.timbre_layers).enumerate() {
             timbre = cond_enc_layer_dev(
+                &device.owner,
                 &timbre, layer, devb, refer_frames, h, q_heads, kv_heads, hd, qdim, group, scale,
                 half, &tb_cos, &tb_sin, i + 100, lin,
             )?;
         }
-        timbre = ace_rms_two_store(&timbre, &self.timbre_norm, h, "acecond.tb.norm", ACE_RMS_EPS)?;
+        timbre = ace_rms_two_store(&device.owner, &timbre, &self.timbre_norm, h, "acecond.tb.norm", ACE_RMS_EPS)?;
 
         let text_h = gpu_download(&text).map_err(|e| dev_err("ace cond text dl", e))?;
         let lyrics_h = gpu_download(&lyrics).map_err(|e| dev_err("ace cond ly dl", e))?;
@@ -729,6 +748,7 @@ impl AceConditionEncoder {
 }
 
 fn cond_enc_layer_dev(
+    owner: &makepad_ai_common::backend::WeightOwner,
     x: &makepad_ai_common::backend::cuda::GpuTensor,
     layer: &EncLayer,
     devb: &EncDevLayer,
@@ -755,12 +775,12 @@ fn cond_enc_layer_dev(
         gpu_bf16_round, gpu_mul, gpu_rope_half, gpu_silu,
     };
     let _ = (seq, qdim);
-    let normed = ace_rms_two_store(x, &layer.input_ln, dim, &format!("acecond.l{idx}.in"), ACE_RMS_EPS)?;
+    let normed = ace_rms_two_store(owner, x, &layer.input_ln, dim, &format!("acecond.l{idx}.in"), ACE_RMS_EPS)?;
     let q = lin(&normed, &devb.q).map_err(|e| dev_err("ace cond q", e))?;
     let k = lin(&normed, &devb.k).map_err(|e| dev_err("ace cond k", e))?;
     let v = lin(&normed, &devb.v).map_err(|e| dev_err("ace cond v", e))?;
-    let q = ace_rms_two_store(&q, &layer.q_norm, hd, &format!("acecond.l{idx}.qn"), ACE_RMS_EPS)?;
-    let k = ace_rms_two_store(&k, &layer.k_norm, hd, &format!("acecond.l{idx}.kn"), ACE_RMS_EPS)?;
+    let q = ace_rms_two_store(owner, &q, &layer.q_norm, hd, &format!("acecond.l{idx}.qn"), ACE_RMS_EPS)?;
+    let k = ace_rms_two_store(owner, &k, &layer.k_norm, hd, &format!("acecond.l{idx}.kn"), ACE_RMS_EPS)?;
     let q = gpu_rope_half(&q, q_heads, half, rope_cos, rope_sin).map_err(|e| dev_err("ace cond rq", e))?;
     let k = gpu_rope_half(&k, kv_heads, half, rope_cos, rope_sin).map_err(|e| dev_err("ace cond rk", e))?;
     let q = gpu_bf16_round(&q).map_err(|e| dev_err("ace cond rq rnd", e))?;
@@ -778,7 +798,7 @@ fn cond_enc_layer_dev(
     let mut h = gpu_add(x, &proj).map_err(|e| dev_err("ace cond attn add", e))?;
     h = gpu_bf16_round(&h).map_err(|e| dev_err("ace cond attn add rnd", e))?;
 
-    let fnorm = ace_rms_two_store(&h, &layer.post_ln, dim, &format!("acecond.l{idx}.pn"), ACE_RMS_EPS)?;
+    let fnorm = ace_rms_two_store(owner, &h, &layer.post_ln, dim, &format!("acecond.l{idx}.pn"), ACE_RMS_EPS)?;
     let gate = lin(&fnorm, &devb.gate).map_err(|e| dev_err("ace cond gate", e))?;
     let up = lin(&fnorm, &devb.up).map_err(|e| dev_err("ace cond up", e))?;
     let act = gpu_silu(&gate).map_err(|e| dev_err("ace cond silu", e))?;
@@ -839,6 +859,7 @@ fn apply_time_embed(embed: &TimeEmbed, t: f32, dim: usize) -> (Vec<f32>, Vec<f32
 }
 
 fn apply_time_embed_dev(
+    owner: &makepad_ai_common::backend::WeightOwner,
     embed: &TimeEmbed,
     dev: &TimeEmbedDev,
     t: f32,
@@ -855,7 +876,7 @@ fn apply_time_embed_dev(
     let freq = gpu_bf16_round(&freq).map_err(|e| dev_err("ace time freq rnd", e))?;
     let temb = gpu_linear_nt_cached_bf16_bias_epilogue(
         &freq,
-        "acedit",
+        owner,
         &[dev.linear1.part()],
         &embed.linear1_b,
     )
@@ -864,7 +885,7 @@ fn apply_time_embed_dev(
     let act1 = gpu_bf16_round(&act1).map_err(|e| dev_err("ace time silu1 rnd", e))?;
     let temb = gpu_linear_nt_cached_bf16_bias_epilogue(
         &act1,
-        "acedit",
+        owner,
         &[dev.linear2.part()],
         &embed.linear2_b,
     )
@@ -873,7 +894,7 @@ fn apply_time_embed_dev(
     let act2 = gpu_bf16_round(&act2).map_err(|e| dev_err("ace time silu2 rnd", e))?;
     let proj = gpu_linear_nt_cached_bf16_bias_epilogue(
         &act2,
-        "acedit",
+        owner,
         &[dev.time_proj.part()],
         &embed.time_proj_b,
     )
@@ -882,6 +903,7 @@ fn apply_time_embed_dev(
 }
 
 fn ace_rms_two_store(
+    owner: &makepad_ai_common::backend::WeightOwner,
     x: &makepad_ai_common::backend::cuda::GpuTensor,
     weight: &[f32],
     group_cols: usize,
@@ -893,7 +915,7 @@ fn ace_rms_two_store(
     if group_cols == 0 || x.cols() % group_cols != 0 || weight.len() != group_cols {
         return Err(DiffusionError::model("ace rms weight broadcast mismatch"));
     }
-    gpu_rms_norm_mul_round_bf16(x, group_cols, "acedit", cache_key, weight, eps)
+    gpu_rms_norm_mul_round_bf16(x, group_cols, owner, cache_key, weight, eps)
         .map_err(|e| dev_err("ace rms1 fused", e))
 }
 
@@ -1047,8 +1069,29 @@ impl AceDit {
 
     pub fn load_with_progress(
         dir: impl AsRef<Path>,
-        mut progress: Option<ProgressHook>,
+        progress: Option<ProgressHook>,
     ) -> Result<Self> {
+        Ok(Self::load_blocks(dir, progress, false)?.0)
+    }
+
+    /// Loads the DiT to run on the device: each block's matrices become their bf16 device copy
+    /// as soon as they are read and their f32 is freed, so the host never holds the whole model
+    /// in f32 (about 17 GB) beside the device copy. The DiT then runs on the device only.
+    pub fn load_device(
+        dir: impl AsRef<Path>,
+        progress: Option<ProgressHook>,
+    ) -> Result<(Self, AceDitDevice)> {
+        let (mut dit, blocks) = Self::load_blocks(dir, progress, true)?;
+        let device = dit.finish_device(blocks);
+        Ok((dit, device))
+    }
+
+    /// The DiT, and with `device` each block's device copy made as it was read.
+    fn load_blocks(
+        dir: impl AsRef<Path>,
+        mut progress: Option<ProgressHook>,
+        device: bool,
+    ) -> Result<(Self, Vec<DitDevBlock>)> {
         let weights = ace_open_shards(dir)?;
         let d = ACE_DIT_DIM;
         emit_byte_progress(&mut progress, "load ace dit", 0, weights.total_disk_bytes() as usize)?;
@@ -1071,6 +1114,7 @@ impl AceDit {
         )?;
         let cond_embed_b = ace_tensor_shaped(&weights, &["condition_embedder.bias"], d)?;
         let mut blocks = Vec::with_capacity(ACE_DIT_LAYERS);
+        let mut dev_blocks = Vec::with_capacity(if device { ACE_DIT_LAYERS } else { 0 });
         for i in 0..ACE_DIT_LAYERS {
             if i % 4 == 0 {
                 emit_progress(
@@ -1079,7 +1123,11 @@ impl AceDit {
                     i as f64 / ACE_DIT_LAYERS as f64,
                 )?;
             }
-            blocks.push(load_dit_block(&weights, i)?);
+            let mut block = load_dit_block(&weights, i)?;
+            if device {
+                dev_blocks.push(dit_device_block(i, &mut block));
+            }
+            blocks.push(block);
         }
         let norm_out = ace_tensor_shaped(&weights, &["norm_out.weight"], d)?;
         let proj_out_w = ace_tensor_shaped(
@@ -1095,7 +1143,7 @@ impl AceDit {
         let scale_shift = ace_tensor_shaped(&weights, &["scale_shift_table"], 2 * d)?;
         let (rope_cos, rope_sin) = ace_rope_tables(16_384);
         emit_progress(&mut progress, "load ace dit", 1.0)?;
-        Ok(Self {
+        Ok((Self {
             proj_in_w,
             proj_in_b,
             time,
@@ -1109,7 +1157,8 @@ impl AceDit {
             scale_shift,
             rope_cos,
             rope_sin,
-        })
+            device_only: false,
+        }, dev_blocks))
     }
 
     /// One velocity prediction. `x` and `context` are token-major `[T, 64]`
@@ -1124,6 +1173,9 @@ impl AceDit {
         t_r: f32,
         mut progress: Option<ProgressHook>,
     ) -> Result<Vec<f32>> {
+        if self.device_only {
+            return Err(DiffusionError::model("ace dit: its matrices are on the device; run the device forward".to_string()));
+        }
         let d = ACE_DIT_DIM;
         if x.len() != frames * ACE_LATENT_DIM {
             return Err(DiffusionError::model(format!(
@@ -1273,10 +1325,19 @@ impl AceDit {
         Ok(y)
     }
 
-    pub fn prepare_device(&self) -> AceDitDevice {
+    /// The device copy of an already loaded DiT, whose matrices move there (their f32 host
+    /// copies freed one by one as they are converted); from then on only the device forward
+    /// runs. [`Self::load_device`] does the same while it reads. Called once.
+    pub fn prepare_device(&mut self) -> AceDitDevice {
+        let blocks = self.blocks.iter_mut().enumerate().map(|(i, block)| dit_device_block(i, block)).collect();
+        self.finish_device(blocks)
+    }
+
+    /// The device copy of the matrices outside the blocks, with the blocks' copies.
+    fn finish_device(&mut self, blocks: Vec<DitDevBlock>) -> AceDitDevice {
+        debug_assert!(!self.device_only, "the DiT's matrices went to the device already");
+        self.device_only = true;
         let d = ACE_DIT_DIM;
-        let q = ACE_DIT_HEADS * ACE_DIT_HEAD_DIM;
-        let kv = ACE_DIT_KV_HEADS * ACE_DIT_HEAD_DIM;
         let in_ch = ACE_IN_CHANNELS;
         let k = ACE_PATCH_SIZE;
         let in_k = in_ch * k;
@@ -1288,6 +1349,7 @@ impl AceDit {
                 }
             }
         }
+        self.proj_in_w = Vec::new();
         let out_ch = ACE_LATENT_DIM;
         let mut pout0 = vec![0f32; out_ch * d];
         let mut pout1 = vec![0f32; out_ch * d];
@@ -1297,34 +1359,15 @@ impl AceDit {
                 pout1[o * d + c] = self.proj_out_w[(c * out_ch + o) * k + 1];
             }
         }
-        let blocks = self
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, block)| {
-                DitDevBlock {
-                    q: Bf16Weight::new(format!("acedit.b{i}.q"), &block.self_q, q, d),
-                    k: Bf16Weight::new(format!("acedit.b{i}.k"), &block.self_k, kv, d),
-                    v: Bf16Weight::new(format!("acedit.b{i}.v"), &block.self_v, kv, d),
-                    o: Bf16Weight::new(format!("acedit.b{i}.o"), &block.self_o, d, q),
-                    cross_q: Bf16Weight::new(format!("acedit.b{i}.cq"), &block.cross_q, q, d),
-                    cross_k: Bf16Weight::new(format!("acedit.b{i}.ck"), &block.cross_k, kv, d),
-                    cross_v: Bf16Weight::new(format!("acedit.b{i}.cv"), &block.cross_v, kv, d),
-                    cross_o: Bf16Weight::new(format!("acedit.b{i}.co"), &block.cross_o, d, q),
-                    gate: Bf16Weight::new(format!("acedit.b{i}.gate"), &block.gate, ACE_DIT_FFN, d),
-                    up: Bf16Weight::new(format!("acedit.b{i}.up"), &block.up, ACE_DIT_FFN, d),
-                    down: Bf16Weight::new(format!("acedit.b{i}.dn"), &block.down, d, ACE_DIT_FFN),
-                    sliding: block.sliding,
-                }
-            })
-            .collect();
+        self.proj_out_w = Vec::new();
         AceDitDevice {
+            owner: WeightOwner::new("ace-dit"),
             proj_in: Bf16Weight::new("acedit.pin", &pin, d, in_k),
-            cond_embed: Bf16Weight::new("acedit.cond", &self.cond_embed_w, d, ACE_DIT_ENCODER_DIM),
+            cond_embed: Bf16Weight::take("acedit.cond", &mut self.cond_embed_w, d, ACE_DIT_ENCODER_DIM),
             proj_out0: Bf16Weight::new("acedit.pout0", &pout0, out_ch, d),
             proj_out1: Bf16Weight::new("acedit.pout1", &pout1, out_ch, d),
-            time: time_embed_dev("acedit.time", &self.time, d),
-            time_r: time_embed_dev("acedit.time_r", &self.time_r, d),
+            time: time_embed_dev("acedit.time", &mut self.time, d),
+            time_r: time_embed_dev("acedit.time_r", &mut self.time_r, d),
             blocks,
             cache_id: ACE_DEVICE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
@@ -1349,7 +1392,7 @@ impl AceDit {
             .map_err(|e| dev_err("ace kv enc up", e))?;
         let enc = gpu_linear_nt_cached_bf16_bias_epilogue(
             &enc_host,
-            "acedit",
+            &device.owner,
             &[device.cond_embed.part()],
             &self.cond_embed_b,
         )
@@ -1358,6 +1401,7 @@ impl AceDit {
         let mut layers = Vec::with_capacity(self.blocks.len());
         for (bi, (block, devb)) in self.blocks.iter().zip(&device.blocks).enumerate() {
             layers.push(ace_layer_cross_kv(
+                &device.owner,
                 &enc, block, devb, bi, q_heads, kv_heads, hd, group,
             )?);
         }
@@ -1426,10 +1470,10 @@ impl AceDit {
             gpu_upload_u32,
         };
         let lin = |x: &makepad_ai_common::backend::cuda::GpuTensor, w: &Bf16Weight| {
-            gpu_linear_nt_cached_bf16_mm(x, "acedit", &[w.part()])
+            gpu_linear_nt_cached_bf16_mm(x, &device.owner, &[w.part()])
         };
         let lin_b = |x: &makepad_ai_common::backend::cuda::GpuTensor, w: &Bf16Weight, bias: &[f32]| {
-            gpu_linear_nt_cached_bf16_bias_epilogue(x, "acedit", &[w.part()], bias)
+            gpu_linear_nt_cached_bf16_bias_epilogue(x, &device.owner, &[w.part()], bias)
         };
         let d = ACE_DIT_DIM;
         let q_heads = ACE_DIT_HEADS;
@@ -1456,9 +1500,9 @@ impl AceDit {
             (t.to_bits(), (t - t_r).to_bits()),
         );
         let (temb, tproj) = ace_fwd_temb(|| {
-            let (temb_t, proj_t) = apply_time_embed_dev(&self.time, &device.time, t)?;
+            let (temb_t, proj_t) = apply_time_embed_dev(&device.owner, &self.time, &device.time, t)?;
             let (temb_r, proj_r) =
-                apply_time_embed_dev(&self.time_r, &device.time_r, t - t_r)?;
+                apply_time_embed_dev(&device.owner, &self.time_r, &device.time_r, t - t_r)?;
             let temb = gpu_add(&temb_t, &temb_r).map_err(|e| dev_err("ace time temb add", e))?;
             let temb = gpu_bf16_round(&temb).map_err(|e| dev_err("ace time temb rnd", e))?;
             let tproj = gpu_add(&proj_t, &proj_r).map_err(|e| dev_err("ace time tproj add", e))?;
@@ -1531,13 +1575,13 @@ impl AceDit {
                     gpu_bf16_round(&mods_g).map_err(|e| dev_err("ace dit mods rnd", e))
                 },
             )?;
-            let rms_self = ace_rms_two_store(&h, &block.self_norm, d, &format!("b{bi}.sn"), ACE_RMS_EPS)?;
+            let rms_self = ace_rms_two_store(&device.owner, &h, &block.self_norm, d, &format!("b{bi}.sn"), ACE_RMS_EPS)?;
             let normed = ace_adaln_stores(&rms_self, &mods_g, d, 0)?;
             let q = lin(&normed, &devb.q).map_err(|e| dev_err("ace dit q", e))?;
             let k = lin(&normed, &devb.k).map_err(|e| dev_err("ace dit k", e))?;
             let v = lin(&normed, &devb.v).map_err(|e| dev_err("ace dit v", e))?;
-            let q = ace_rms_two_store(&q, &block.self_qn, hd, &format!("b{bi}.qn"), ACE_RMS_EPS)?;
-            let k = ace_rms_two_store(&k, &block.self_kn, hd, &format!("b{bi}.kn"), ACE_RMS_EPS)?;
+            let q = ace_rms_two_store(&device.owner, &q, &block.self_qn, hd, &format!("b{bi}.qn"), ACE_RMS_EPS)?;
+            let k = ace_rms_two_store(&device.owner, &k, &block.self_kn, hd, &format!("b{bi}.kn"), ACE_RMS_EPS)?;
             let q = gpu_rope_half_round_bf16(&q, q_heads, half, &rope_cos, &rope_sin)
                 .map_err(|e| dev_err("ace dit rq", e))?;
             let k = gpu_rope_half_round_bf16(&k, kv_heads, half, &rope_cos, &rope_sin)
@@ -1548,9 +1592,9 @@ impl AceDit {
             h = gpu_gated_residual_round_add_bf16(&h, &proj, &mods_g, 2 * d)
                 .map_err(|e| dev_err("ace dit sgate fused", e))?;
 
-            let cn = ace_rms_two_store(&h, &block.cross_norm, d, &format!("b{bi}.cn"), ACE_RMS_EPS)?;
+            let cn = ace_rms_two_store(&device.owner, &h, &block.cross_norm, d, &format!("b{bi}.cn"), ACE_RMS_EPS)?;
             let cq = lin(&cn, &devb.cross_q).map_err(|e| dev_err("ace dit cq", e))?;
-            let cq = ace_rms_two_store(&cq, &block.cross_qn, hd, &format!("b{bi}.cqn"), ACE_RMS_EPS)?;
+            let cq = ace_rms_two_store(&device.owner, &cq, &block.cross_qn, hd, &format!("b{bi}.cqn"), ACE_RMS_EPS)?;
             let computed_kv;
             let (ck, cv) = if let Some(cache) = cross_kv {
                 (&cache.layers[bi].0, &cache.layers[bi].1)
@@ -1560,7 +1604,7 @@ impl AceDit {
                 })?;
                 let ck = lin(enc, &devb.cross_k).map_err(|e| dev_err("ace dit ck", e))?;
                 let cv = lin(enc, &devb.cross_v).map_err(|e| dev_err("ace dit cv", e))?;
-                let ck = ace_rms_two_store(&ck, &block.cross_kn, hd, &format!("b{bi}.ckn"), ACE_RMS_EPS)?;
+                let ck = ace_rms_two_store(&device.owner, &ck, &block.cross_kn, hd, &format!("b{bi}.ckn"), ACE_RMS_EPS)?;
                 computed_kv = expand_gqa_dev(ck, cv, q_heads, kv_heads, hd, group)?;
                 (&computed_kv.0, &computed_kv.1)
             };
@@ -1568,7 +1612,7 @@ impl AceDit {
             let cproj = lin(&cattn, &devb.cross_o).map_err(|e| dev_err("ace dit co", e))?;
             h = gpu_add_bf16(&h, &cproj).map_err(|e| dev_err("ace dit cadd", e))?;
 
-            let rms_mlp = ace_rms_two_store(&h, &block.mlp_norm, d, &format!("b{bi}.mn"), ACE_RMS_EPS)?;
+            let rms_mlp = ace_rms_two_store(&device.owner, &h, &block.mlp_norm, d, &format!("b{bi}.mn"), ACE_RMS_EPS)?;
             let fnorm = ace_adaln_stores(&rms_mlp, &mods_g, 4 * d, 3 * d)?;
             let gate = lin(&fnorm, &devb.gate).map_err(|e| dev_err("ace dit gate", e))?;
             let up = lin(&fnorm, &devb.up).map_err(|e| dev_err("ace dit up", e))?;
@@ -1640,6 +1684,12 @@ fn f32_to_bf16_word(v: f32) -> u16 {
 }
 
 impl Bf16Weight {
+    /// The bf16 copy of host matrix `w`, which it replaces (the f32 is freed here).
+    fn take(key: impl Into<String>, w: &mut Vec<f32>, n: usize, k: usize) -> Self {
+        let w = std::mem::take(w);
+        Self::new(key, &w, n, k)
+    }
+
     fn new(key: impl Into<String>, w: &[f32], n: usize, k: usize) -> Self {
         debug_assert_eq!(w.len(), n * k);
         let mut bytes = Vec::with_capacity(w.len() * 2);
@@ -1675,6 +1725,7 @@ struct EncDevLayer {
 }
 
 pub struct AceCondDevice {
+    owner: WeightOwner,
     text_proj: Bf16Weight,
     lyric_embed: Bf16Weight,
     lyric_embed_b: Vec<f32>,
@@ -1705,20 +1756,39 @@ struct TimeEmbedDev {
     time_proj: Bf16Weight,
 }
 
-fn time_embed_dev(prefix: &str, embed: &TimeEmbed, dim: usize) -> TimeEmbedDev {
+/// The time embedding's device copy; its matrices move there (the biases stay on the host).
+fn time_embed_dev(prefix: &str, embed: &mut TimeEmbed, dim: usize) -> TimeEmbedDev {
     TimeEmbedDev {
-        linear1: Bf16Weight::new(
-            format!("{prefix}.l1"),
-            &embed.linear1_w,
-            dim,
-            ACE_TIME_FREQ_DIM,
-        ),
-        linear2: Bf16Weight::new(format!("{prefix}.l2"), &embed.linear2_w, dim, dim),
-        time_proj: Bf16Weight::new(format!("{prefix}.tp"), &embed.time_proj_w, 6 * dim, dim),
+        linear1: Bf16Weight::take(format!("{prefix}.l1"), &mut embed.linear1_w, dim, ACE_TIME_FREQ_DIM),
+        linear2: Bf16Weight::take(format!("{prefix}.l2"), &mut embed.linear2_w, dim, dim),
+        time_proj: Bf16Weight::take(format!("{prefix}.tp"), &mut embed.time_proj_w, 6 * dim, dim),
+    }
+}
+
+/// A DiT block's device copy; its matrices move there (the norms and the scale-shift table stay
+/// on the host, where the device forward reads them).
+fn dit_device_block(i: usize, block: &mut DitBlock) -> DitDevBlock {
+    let d = ACE_DIT_DIM;
+    let q = ACE_DIT_HEADS * ACE_DIT_HEAD_DIM;
+    let kv = ACE_DIT_KV_HEADS * ACE_DIT_HEAD_DIM;
+    DitDevBlock {
+        q: Bf16Weight::take(format!("acedit.b{i}.q"), &mut block.self_q, q, d),
+        k: Bf16Weight::take(format!("acedit.b{i}.k"), &mut block.self_k, kv, d),
+        v: Bf16Weight::take(format!("acedit.b{i}.v"), &mut block.self_v, kv, d),
+        o: Bf16Weight::take(format!("acedit.b{i}.o"), &mut block.self_o, d, q),
+        cross_q: Bf16Weight::take(format!("acedit.b{i}.cq"), &mut block.cross_q, q, d),
+        cross_k: Bf16Weight::take(format!("acedit.b{i}.ck"), &mut block.cross_k, kv, d),
+        cross_v: Bf16Weight::take(format!("acedit.b{i}.cv"), &mut block.cross_v, kv, d),
+        cross_o: Bf16Weight::take(format!("acedit.b{i}.co"), &mut block.cross_o, d, q),
+        gate: Bf16Weight::take(format!("acedit.b{i}.gate"), &mut block.gate, ACE_DIT_FFN, d),
+        up: Bf16Weight::take(format!("acedit.b{i}.up"), &mut block.up, ACE_DIT_FFN, d),
+        down: Bf16Weight::take(format!("acedit.b{i}.dn"), &mut block.down, d, ACE_DIT_FFN),
+        sliding: block.sliding,
     }
 }
 
 pub struct AceDitDevice {
+    owner: WeightOwner,
     proj_in: Bf16Weight,
     cond_embed: Bf16Weight,
     proj_out0: Bf16Weight,
@@ -1740,6 +1810,7 @@ pub struct AceCrossKvCache {
 }
 
 fn ace_layer_cross_kv(
+    owner: &makepad_ai_common::backend::WeightOwner,
     enc: &makepad_ai_common::backend::cuda::GpuTensor,
     block: &DitBlock,
     devb: &DitDevBlock,
@@ -1754,11 +1825,11 @@ fn ace_layer_cross_kv(
 )> {
     use makepad_ai_sfx::sa3::dev_err;
     use makepad_ai_common::backend::cuda::gpu_linear_nt_cached_bf16_mm;
-    let ck = gpu_linear_nt_cached_bf16_mm(enc, "acedit", &[devb.cross_k.part()])
+    let ck = gpu_linear_nt_cached_bf16_mm(enc, owner, &[devb.cross_k.part()])
         .map_err(|e| dev_err("ace kv ck", e))?;
-    let cv = gpu_linear_nt_cached_bf16_mm(enc, "acedit", &[devb.cross_v.part()])
+    let cv = gpu_linear_nt_cached_bf16_mm(enc, owner, &[devb.cross_v.part()])
         .map_err(|e| dev_err("ace kv cv", e))?;
-    let ck = ace_rms_two_store(&ck, &block.cross_kn, hd, &format!("b{bi}.ckn"), ACE_RMS_EPS)?;
+    let ck = ace_rms_two_store(owner, &ck, &block.cross_kn, hd, &format!("b{bi}.ckn"), ACE_RMS_EPS)?;
     expand_gqa_dev(ck, cv, q_heads, kv_heads, hd, group)
 }
 

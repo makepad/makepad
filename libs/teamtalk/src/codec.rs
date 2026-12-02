@@ -197,6 +197,21 @@ pub fn adpcm_encode_into(state: &mut AdpcmState, bits: u8, samples: &[f32], out:
 /// Decode a payload produced by [`adpcm_encode`]. Total: malformed input is
 /// `None`, never a panic.
 pub fn adpcm_decode(payload: &[u8]) -> Option<Vec<f32>> {
+    let n = adpcm_sample_count(payload)?;
+    // Transport frames fit on the stack. The standalone codec also accepts larger u16 counts.
+    let mut frame = [0; crate::wire::MAX_FRAME];
+    let mut large;
+    let pcm = if n <= frame.len() {
+        &mut frame[..n]
+    } else {
+        large = vec![0; n];
+        &mut large[..]
+    };
+    adpcm_decode_into(payload, pcm)?;
+    Some(pcm.iter().map(|&s| s as f32 / 32768.0).collect())
+}
+
+fn adpcm_sample_count(payload: &[u8]) -> Option<usize> {
     if payload.len() < 8 || payload[0] != b'V' {
         return None;
     }
@@ -204,19 +219,26 @@ pub fn adpcm_decode(payload: &[u8]) -> Option<Vec<f32>> {
     if !(2..=4).contains(&bits) {
         return None;
     }
+    let n = u16::from_le_bytes([payload[6], payload[7]]) as usize;
+    (payload.len() >= 8 + (n * bits as usize).div_ceil(8)).then_some(n)
+}
+
+/// [`adpcm_decode`] into caller-owned storage. Returns the number of dequantised i16 samples,
+/// or None for malformed input or insufficient space. Never allocates. (teamtalk addition)
+pub fn adpcm_decode_into(payload: &[u8], out: &mut [i16]) -> Option<usize> {
+    let n = adpcm_sample_count(payload)?;
+    let out = out.get_mut(..n)?;
+    let bits = payload[1];
     let mut state = AdpcmState {
         predictor: i16::from_le_bytes([payload[2], payload[3]]),
         index: payload[4].min(88),
     };
-    let n = u16::from_le_bytes([payload[6], payload[7]]) as usize;
-    let need = (n * bits as usize + 7) / 8;
-    let codes = payload.get(8..8 + need)?;
-    let mut out = Vec::with_capacity(n);
+    let codes = &payload[8..];
     let mut acc = 0u32;
     let mut acc_bits = 0u32;
     let mut at = 0usize;
     let mask = (1u32 << bits) - 1;
-    for _ in 0..n {
+    for sample in out {
         while acc_bits < bits as u32 {
             acc = (acc << 8) | codes[at] as u32;
             at += 1;
@@ -224,9 +246,9 @@ pub fn adpcm_decode(payload: &[u8]) -> Option<Vec<f32>> {
         }
         acc_bits -= bits as u32;
         let code = (acc >> acc_bits) & mask;
-        out.push(dequantise(&mut state, bits, code) as f32 / 32768.0);
+        *sample = dequantise(&mut state, bits, code);
     }
-    Some(out)
+    Some(n)
 }
 
 // ── Ogg pages ───────────────────────────────────────────────────────────────
@@ -450,6 +472,20 @@ mod tests {
         for (seq, frame) in signal.chunks(FRAME_SAMPLES).enumerate() {
             let page = enc.encode(seq as u32, frame);
             out.extend(voice_decode(VoiceCodec::Ogg, &page).expect("decodes"));
+            if seq == 0 {
+                let (_, _, _, packet) = ogg_page_open(&page).expect("the first page carries an ADPCM block");
+                let mut pcm = [0; FRAME_SAMPLES];
+                assert_eq!(adpcm_decode_into(packet, &mut pcm), Some(frame.len()), "{bits}-bit sample count");
+                assert!(pcm.iter().zip(&out).all(|(&x, &s)| x == (s * 32768.0) as i16),
+                    "{bits}-bit integer samples match the float decode exactly");
+                assert_eq!(adpcm_decode_into(&packet[..packet.len() - 1], &mut pcm), None,
+                    "{bits}-bit block needs its last code byte");
+                assert_eq!(adpcm_decode_into(packet, &mut pcm[..frame.len() - 1]), None,
+                    "{bits}-bit decode needs room for every sample");
+                let mut bad = packet.to_vec();
+                bad[0] = 0;
+                assert_eq!(adpcm_decode_into(&bad, &mut pcm), None, "{bits}-bit decode checks the magic");
+            }
         }
         snr_db(&signal, &out)
     }

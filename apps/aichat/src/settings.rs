@@ -59,18 +59,46 @@ impl AiSettings {
         if cfg!(target_arch = "wasm32") {
             return None;
         }
-        // A hidden test instance keeps its settings and saved chats apart.
-        if let Some(dir) = std::env::var_os("MAKEPAD_AICHAT_DIR").filter(|d| !d.is_empty()) {
-            return Some(PathBuf::from(dir).join("settings"));
+        let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        Self::path_from(var("MAKEPAD_AICHAT_DIR"), var("MAKEPAD_TEST_HOME"), var("HOME").or_else(|| var("USERPROFILE")))
+    }
+
+    /// A hidden test instance keeps its settings and saved chats apart: in its
+    /// `MAKEPAD_AICHAT_DIR`, else below an absolute `MAKEPAD_TEST_HOME`, as
+    /// `makepad_platform::home::app_state_home` keeps an app's own state. Fab's
+    /// chats went to a box's own `~/.makepad` from a lane's run (11-27).
+    fn path_from(dir: Option<PathBuf>, test_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+        if let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            return Some(dir.join("settings"));
         }
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-        Some(PathBuf::from(home).join(".makepad").join("aichat").join("settings"))
+        let home = test_home.filter(|h| h.is_absolute()).or(home)?;
+        Some(home.join(".makepad").join("aichat").join("settings"))
     }
 
     pub fn load() -> AiSettings {
-        match Self::path().and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(text) => Self::parse(&text),
-            None => AiSettings::default(),
+        Self::load_with_provider("")
+    }
+
+    /// A host supplies the first provider; an explicit saved pick survives relaunch.
+    pub fn load_with_provider(provider: &str) -> AiSettings {
+        let saved = Self::path().and_then(|p| std::fs::read_to_string(p).ok());
+        Self::saved_or_provider(saved.as_deref(), provider)
+    }
+
+    /// The settings a named provider implies: a cloud model lifts the lock.
+    pub fn for_provider(slug: &str) -> AiSettings {
+        let provider = ProviderChoice::from_slug(slug);
+        let local_only = !provider.is_cloud();
+        AiSettings { provider, local_only }
+    }
+
+    fn saved_or_provider(saved: Option<&str>, provider: &str) -> AiSettings {
+        if let Some(text) = saved {
+            Self::parse(text)
+        } else if !provider.trim().is_empty() {
+            Self::for_provider(provider)
+        } else {
+            Self::default()
         }
     }
 
@@ -99,6 +127,27 @@ mod tests {
         let open = AiSettings::parse("provider=claude-api\nlocal_only=false\n");
         assert_eq!(open.provider, ProviderChoice::Cloud("claude-api".into()));
         assert_eq!(AiSettings::parse(&open.render()), open);
+        #[cfg(feature = "engine")]
+        for &(id, _) in makepad_ai_services::engine::models::CLAUDE_MODELS {
+            for base in ["claude-cli", "claude-api"] {
+                let choice = ProviderChoice::from_slug(&format!("{base}:{id}"));
+                let picked = AiSettings { provider: choice.clone(), local_only: false };
+                assert_eq!(AiSettings::saved_or_provider(Some(&picked.render()), "claude-cli"), picked, "saved model beats host default");
+                assert!(s.allows(&choice).is_err(), "model suffix cannot bypass local-only lock");
+            }
+        }
+        assert_eq!(AiSettings::saved_or_provider(None, "claude-cli").provider.slug(), "claude-cli");
         assert_eq!(AiSettings::parse("garbage"), AiSettings::default());
+    }
+
+    #[test]
+    fn a_test_instance_keeps_its_settings_and_chats_below_its_test_home() {
+        let (home, test) = (PathBuf::from("person-home"), std::env::temp_dir().join("test-home"));
+        let path = |dir: Option<&str>, test_home: Option<PathBuf>| AiSettings::path_from(dir.map(PathBuf::from), test_home, Some(home.clone()));
+        assert_eq!(path(None, None), Some(home.join(".makepad/aichat/settings")), "no test home: the person's own, as before");
+        assert_eq!(path(None, Some(test.clone())), Some(test.join(".makepad/aichat/settings")), "an absolute test home holds a test instance's");
+        assert_eq!(path(None, Some(PathBuf::from("rel"))), Some(home.join(".makepad/aichat/settings")), "a relative test home is no test home");
+        assert_eq!(path(Some("chat-dir"), Some(test)), Some(PathBuf::from("chat-dir").join("settings")), "MAKEPAD_AICHAT_DIR comes first");
+        assert_eq!(path(Some(""), None), Some(home.join(".makepad/aichat/settings")), "an empty MAKEPAD_AICHAT_DIR counts as unset");
     }
 }

@@ -25,6 +25,9 @@ pub struct Plan {
     /// A WM node's hub: every local model of the node's registry is served (prefetch and
     /// downloads follow the node's settings), and this chat model (empty: none) loads at start.
     pub node_model: Option<String>,
+    /// Compute programs (the hub's `kernel` domain, Fab's Force studies): served whenever the
+    /// hub is enabled, to this machine's apps over loopback, and to the fleet when networked.
+    pub programs: bool,
 }
 
 impl Plan {
@@ -37,14 +40,27 @@ impl Plan {
                 cache_dir: n.cache_dir(),
                 compute: n.compute,
                 node_model: Some(n.model.clone()),
+                programs: settings.enabled,
             },
-            None => Plan { offered: settings.offered(), host: settings.host.clone(), port: settings.port, cache_dir: settings.cache_dir(), compute: settings.compute, node_model: None },
+            None => Plan { offered: settings.offered(), host: settings.host.clone(), port: settings.port, cache_dir: settings.cache_dir(), compute: settings.compute, node_model: None, programs: settings.enabled },
         }
     }
 
-    /// Whether the hub `self` describes serves the same as `other` (all but the compute mode).
+    /// Whether the hub runs at all: a backend offered, or programs.
+    fn serves(&self) -> bool {
+        !self.offered.is_empty() || self.programs
+    }
+
+    /// The two Claude switches as the hub holds them: (LAN, PR reviews).
+    pub fn claude(&self) -> (bool, bool) {
+        (self.offered.contains(&Backend::ClaudeLan), self.offered.contains(&Backend::ClaudeIntake))
+    }
+
+    /// Whether the hub `self` describes serves the same as `other` (all but the compute mode
+    /// and which Claude switches are on: both are sent to the running hub, no restart).
     fn same_service(&self, other: &Plan) -> bool {
-        (&self.offered, &self.host, self.port, &self.cache_dir, &self.node_model) == (&other.offered, &other.host, other.port, &other.cache_dir, &other.node_model)
+        let shape = |p: &Plan| (p.offered.contains(&Backend::Local), p.offered.iter().any(|b| b.is_claude()));
+        (shape(self), &self.host, self.port, &self.cache_dir, &self.node_model, self.programs) == (shape(other), &other.host, other.port, &other.cache_dir, &other.node_model, other.programs)
     }
 
     /// Whether the hub serves exactly the local models on disk (not a WM node, whose hub
@@ -127,6 +143,12 @@ impl Published {
     pub fn last_used_ms(&self, model: &str) -> Option<u64> {
         let models = self.control.as_ref()?.get("models")?.as_arr()?;
         models.iter().find(|m| m.get("id").and_then(|i| i.as_str()) == Some(model))?.get("last_used_ms")?.as_u64()
+    }
+
+    /// Unix ms a Claude switch last let a request in (`GET /control` `claude`; `intake`: the
+    /// PR-review switch, else the LAN's).
+    pub fn claude_used_ms(&self, intake: bool) -> Option<u64> {
+        self.control.as_ref()?.get("claude")?.get(if intake { "intake" } else { "lan" })?.get("last_used_ms")?.as_u64()
     }
 
     /// Whether a job of `model` runs now.
@@ -454,6 +476,24 @@ fn owner(rx: Receiver<Msg>, published: Arc<Mutex<Published>>) {
                     local_use(&r.handle, plan.compute);
                     r.plan.compute = plan.compute;
                 }
+                if r.plan.claude() != plan.claude() {
+                    // a Claude switch flipped while the other stays on: the hub's flags, no restart
+                    let (lan, intake) = plan.claude();
+                    r.handle.shared.claude.set(lan, intake);
+                    r.plan.offered = plan.offered.clone();
+                    let claude: Vec<Backend> = plan.offered.iter().copied().filter(|b| b.is_claude()).collect();
+                    publish(&mut |p| {
+                        let note = p.notes.iter().find(|(b, _)| b.is_claude()).map(|(_, n)| n.clone());
+                        let serving = p.serving.iter().any(|b| b.is_claude());
+                        p.serving.retain(|b| !b.is_claude());
+                        p.notes.retain(|(b, _)| !b.is_claude());
+                        if serving {
+                            p.serving.extend(claude.iter().copied());
+                        } else if let Some(note) = &note {
+                            p.notes.extend(claude.iter().map(|b| (*b, note.clone())));
+                        }
+                    });
+                }
             } else if running.as_ref().is_some_and(|r| r.plan.same_service(&plan)) && working(control.as_ref()) {
                 // Only the on-disk set changed and a job runs: later.
                 wanted = Some(plan);
@@ -469,9 +509,9 @@ fn owner(rx: Receiver<Msg>, published: Arc<Mutex<Published>>) {
                     p.control = None;
                     p.addr = None;
                     p.serving.clear();
-                    p.phase = if plan.offered.is_empty() { Phase::Off } else { Phase::Starting };
+                    p.phase = if plan.serves() { Phase::Starting } else { Phase::Off };
                 });
-                if !plan.offered.is_empty() {
+                if plan.serves() {
                     match start(&plan, local) {
                         Ok((handle, serving, notes)) => {
                             let addr = handle.addr;
@@ -576,29 +616,40 @@ pub fn node_registry(cache_dir: &std::path::Path) -> Vec<makepad_ai_hub::registr
 /// the reason ("" when nothing could serve at all, which reads as Off with its notes).
 fn start(plan: &Plan, local: Vec<ModelSpec>) -> Result<(ServiceHandle, Vec<Backend>, Vec<(Backend, String)>), (String, Vec<(Backend, String)>)> {
     let mut notes = Vec::new();
-    // The setting, else this machine's first private IPv4 address.
-    let Some(host) = makepad_ai_hub::node_conf::lan_host(&plan.host) else {
-        return Err(("this machine has no private LAN address to serve on".to_string(), notes));
+    let networked = makepad_network::lan::hub_bind_ok(SocketAddr::from(([0, 0, 0, 0], plan.port)));
+    let host = if networked {
+        let Some(host) = makepad_ai_hub::node_conf::lan_host(&plan.host) else {
+            return Err(("this machine has no private LAN address to serve on".to_string(), notes));
+        };
+        host
+    } else {
+        "127.0.0.1".to_string()
     };
     let bind: SocketAddr = match format!("{host}:{}", plan.port).parse() {
         Ok(bind) => bind,
         Err(_) => return Err((format!("{host}:{} is not an address", plan.port), notes)),
     };
-    // LAN only: never a public, wildcard or loopback address (the same rule the claude-cli backend applies).
-    if let Err(e) = makepad_network::fleet::lan::check_lan_bind("the AI Hub", bind) {
-        return Err((e, notes));
+    if networked {
+        if let Err(e) = makepad_network::fleet::lan::check_lan_bind("the AI Hub", bind) {
+            return Err((e, notes));
+        }
     }
     let mut models = Vec::new();
     let mut serving = Vec::new();
+    // claude-cli once for both switches; each request checks its own switch in the hub
+    let claude: Vec<Backend> = plan.offered.iter().copied().filter(|b| b.is_claude()).collect();
+    if !claude.is_empty() {
+        match enable_claude(bind) {
+            Ok(spec) => {
+                models.push(spec);
+                serving.extend(claude.iter().copied());
+            }
+            Err(e) => notes.extend(claude.iter().map(|b| (*b, e.clone()))),
+        }
+    }
     for backend in &plan.offered {
         match backend {
-            Backend::Claude => match enable_claude(bind) {
-                Ok(spec) => {
-                    models.push(spec);
-                    serving.push(Backend::Claude);
-                }
-                Err(e) => notes.push((Backend::Claude, e)),
-            },
+            Backend::ClaudeLan | Backend::ClaudeIntake => {}
             Backend::Local => {
                 let local = if plan.node_model.is_some() { node_registry(&plan.cache_dir) } else { local.clone() };
                 if local.is_empty() {
@@ -610,14 +661,14 @@ fn start(plan: &Plan, local: Vec<ModelSpec>) -> Result<(ServiceHandle, Vec<Backe
             }
         }
     }
-    if models.is_empty() {
+    if models.is_empty() && !plan.programs {
         return Err((String::new(), notes));
     }
     let downloader = match makepad_ai_hub::download::Downloader::from_env() {
         Ok(d) => d,
         Err(e) => return Err((e.to_string(), notes)),
     };
-    let handle = start_service(ServiceConfig {
+    let mut handle = start_service(ServiceConfig {
         host,
         port: plan.port,
         cache_dir: plan.cache_dir.clone(),
@@ -627,6 +678,12 @@ fn start(plan: &Plan, local: Vec<ModelSpec>) -> Result<(ServiceHandle, Vec<Backe
         fleet: makepad_ai_hub::discovery::normalize_fleet(&makepad_ai_hub::discovery::fleet_from_env()),
     })
     .map_err(|e| (e.to_string(), notes.clone()))?;
+    let (lan, intake) = plan.claude();
+    handle.shared.claude.set(lan, intake);
+    // this machine's apps find it in ~/.makepad/run and reach it on loopback with the machine token
+    if let Err(e) = handle.register_on_machine() {
+        eprintln!("aihub: this machine's apps cannot find the hub: {e}");
+    }
     Ok((handle, serving, notes))
 }
 

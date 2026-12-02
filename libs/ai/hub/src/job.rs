@@ -18,7 +18,7 @@ use crate::client::{verify_artifact_bytes, ArtifactBytes, ContentProvider, Local
 use crate::error::AssetAiError;
 use crate::protocol::{
     GenerateRequestJson, HealthJson, JobStatusJson, JOB_STATE_CANCELLED, JOB_STATE_DONE,
-    JOB_STATE_ERROR, JOB_STATE_LIVE, JOB_STATE_QUEUED, JOB_STATE_RUNNING, MODEL_STATE_ABSENT,
+    JOB_STATE_ERROR, JOB_STATE_LIVE, JOB_STATE_QUEUED, JOB_STATE_RUNNING, MODEL_STATE_ABSENT, ModelInfoJson,
 };
 use crate::registry::Domain;
 use crate::{discovery, fleet};
@@ -54,7 +54,7 @@ impl GenPick {
 pub trait GenRouter: Send + Sync {
     fn route(&self, domain: &str, request: &GenerateRequestJson, excluded: &[String]) -> Result<GenPick, String>;
 
-    /// Fleet images prefer immediate admission on an idle GPU. Fixed-node
+    /// Fleet images and videos prefer immediate admission on an idle GPU. Fixed-node
     /// and custom routers keep the request's own queue policy.
     fn use_idle_admission(&self, _domain: &str, _request: &GenerateRequestJson) -> bool { false }
 }
@@ -131,24 +131,43 @@ impl FleetRouter {
     /// Route over snapshots the caller already probed.
     pub fn route_snapshots(
         &self,
+        snapshots: Vec<fleet::BoxSnapshot>,
+        domain: &str,
+        request: &GenerateRequestJson,
+    ) -> Result<GenPick, String> {
+        self.route_snapshots_with_diagnosis(snapshots, domain, request, |snapshots, model| {
+            crate::fleet_report::diagnose(model, domain, snapshots, &discovery::start_listener())
+                .render(&if model.is_empty() { format!("a {domain} model") } else { model.to_string() })
+        })
+    }
+
+    fn route_snapshots_with_diagnosis(
+        &self,
         mut snapshots: Vec<fleet::BoxSnapshot>,
         domain: &str,
         request: &GenerateRequestJson,
+        diagnosis: impl FnOnce(&[fleet::BoxSnapshot], &str) -> String,
     ) -> Result<GenPick, String> {
         let domain_id = Domain::parse(domain).ok_or_else(|| format!("unknown generation domain `{domain}`"))?;
         if let Some(problem) = crate::registry::request_problem(domain_id, request) {
             return Err(problem);
         }
+        let heard = snapshots.clone();
         let mut routed = request.clone();
-        if self.installed_only {
-            let (model, without) = fleet::installed_model(&snapshots, domain, &request.model).ok_or_else(|| {
-                if request.model.is_empty() { format!("no LAN AI Hub node has a {domain} model installed") }
-                else { format!("no LAN AI Hub node has {} installed", request.model) }
-            })?;
+        if self.installed_only && request.model.is_empty() && request.any_model == Some(true) {
+            snapshots = fleet::retain_installed_for_domain(snapshots, domain, "");
+            if snapshots.is_empty() {
+                return Err(diagnosis(&heard, &request.model));
+            }
+        } else if self.installed_only {
+            let Some((model, without)) = fleet::installed_model(&snapshots, domain, &request.model) else {
+                return Err(diagnosis(&heard, &request.model));
+            };
             snapshots.retain(|snapshot| !without.contains(&snapshot.base_url));
             routed.model = model;
         }
-        let (snapshot, model) = route_generation(snapshots, domain, &routed)?;
+        let (snapshot, model) = route_generation(snapshots, domain, &routed)
+            .map_err(|reason| format!("{}\nRouting reason: {reason}", diagnosis(&heard, &routed.model)))?;
         let model_state = snapshot.models.iter().find(|candidate| candidate.id == model).map(|candidate| candidate.state.clone());
         let base_url = snapshot.base_url;
         Ok(GenPick { provider: Box::new(LocalService::new(&base_url)), base_url, model, model_state })
@@ -157,7 +176,7 @@ impl FleetRouter {
 
 impl GenRouter for FleetRouter {
     fn use_idle_admission(&self, domain: &str, request: &GenerateRequestJson) -> bool {
-        domain == "image" && request.queue_policy.is_none()
+        matches!(domain, "image" | "video") && request.queue_policy.is_none()
     }
 
     fn route(&self, domain: &str, request: &GenerateRequestJson, excluded: &[String]) -> Result<GenPick, String> {
@@ -166,10 +185,94 @@ impl GenRouter for FleetRouter {
     }
 }
 
-/// ETA pick over probed snapshots. Leased requests skip nodes too old to
-/// hold a lease; an image without an explicit queue policy prefers an idle
-/// GPU that can serve it over a busy one with the model loaded.
+/// The model a request that names none takes on a hub, from its `/models`: its ordinary first
+/// available model of the domain ([`HubRouter`], so `/talk`'s stages). A client that keeps the
+/// models of its turns resident asks with this.
+pub fn ordinary_model<'a>(models: &'a [ModelInfoJson], domain: &str) -> Option<&'a ModelInfoJson> {
+    models.iter().find(|model| model.available && model.domain == domain && !crate::fleet::is_explicit_only(model))
+}
+
+/// A hub's routing for the jobs it runs for its clients (`/talk`'s stages): this hub first, then
+/// the pinned hubs and the LAN fleet, by ETA. An empty model takes this hub's ordinary first
+/// available model of the domain when it has one, unless the caller opts into model mixing.
+/// `stop` ends routing between probes.
+pub struct HubRouter {
+    pub home: String,
+    pub stop: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl GenRouter for HubRouter {
+    fn route(&self, domain: &str, request: &GenerateRequestJson, excluded: &[String]) -> Result<GenPick, String> {
+        let started = Instant::now();
+        let mut nodes = fleet_snapshots(excluded);
+        for base in std::iter::once(self.home.clone()).chain(crate::hub_order::pinned_bases()) {
+            if (self.stop)() { return Err("cancelled".into()); }
+            if !excluded.contains(&base) && !nodes.iter().any(|node| node.base_url == base) {
+                if let Ok(node) = probe_node(&base) { nodes.push(node); }
+            }
+        }
+        // Use the serving hub's ordinary first available model for this domain when it has one.
+        let mut request = request.clone();
+        if request.model.is_empty() && request.any_model != Some(true) {
+            let local = nodes.iter().find(|node| node.base_url == self.home);
+            if let Some(model) = local.and_then(|node| ordinary_model(&node.models, domain)) {
+                request.model = model.id.clone();
+            }
+        }
+        if (self.stop)() { return Err("cancelled".into()); }
+        let boxes = nodes.len();
+        let picked = FleetRouter::default().route_snapshots(nodes, domain, &request);
+        if let Ok(picked) = &picked {
+            eprintln!(
+                "routing: a {domain} job to {} ({}): {boxes} boxes probed, {} ms",
+                fleet::node_label(&picked.base_url), picked.model, started.elapsed().as_millis()
+            );
+        }
+        picked
+    }
+
+    /// As the fleet router: images and videos without a queue policy try an idle GPU first.
+    fn use_idle_admission(&self, domain: &str, request: &GenerateRequestJson) -> bool {
+        FleetRouter::default().use_idle_admission(domain, request)
+    }
+}
+
+/// ETA pick over probed snapshots, by host memory first (`crate::ram`): among the boxes where
+/// the model fits the free memory now, else where it fits once that box's hub unloads its idle
+/// models, else as if host memory did not count (no box holds it by its estimate: the target
+/// tries it, and its admission or its loads' floor refuses it there if it doesn't fit, and the job
+/// moves on). A model's peak measured on any of the boxes counts on every one of them with the
+/// same OS ([`fleet::adopt_host_peaks`]).
 pub fn route_generation(
+    snapshots: Vec<fleet::BoxSnapshot>,
+    domain: &str,
+    request: &GenerateRequestJson,
+) -> Result<(fleet::BoxSnapshot, String), String> {
+    fleet::adopt_host_peaks(&snapshots);
+    for tier in [fleet::HostTier::Now, fleet::HostTier::Freed] {
+        if let Ok((snapshot, model)) = route_by_eta(fleet::host_tier(&snapshots, tier), domain, request) {
+            if tier == fleet::HostTier::Freed {
+                eprintln!(
+                    "routing: {model} fits no box's free host memory now; {} holds it once its hub unloads idle models",
+                    fleet::node_label(&snapshot.base_url)
+                );
+            }
+            return Ok((snapshot, model));
+        }
+    }
+    let picked = route_by_eta(snapshots, domain, request)?;
+    eprintln!(
+        "routing: no box holds {} in host memory by its estimate; {} tries it (a refusal there moves the job on)",
+        picked.1,
+        fleet::node_label(&picked.0.base_url)
+    );
+    Ok(picked)
+}
+
+/// ETA pick over probed snapshots. Leased requests skip nodes too old to
+/// hold a lease; an image or video without an explicit queue policy prefers an idle
+/// GPU that can serve it over a busy one with the model loaded.
+fn route_by_eta(
     mut snapshots: Vec<fleet::BoxSnapshot>,
     domain: &str,
     request: &GenerateRequestJson,
@@ -181,8 +284,8 @@ pub fn route_generation(
             Err(reason) => { incompatible.push(reason); false },
         });
     }
-    if domain == "image" && request.queue_policy.is_none() {
-        // Loaded-model affinity must not serialize a parallel image batch
+    if matches!(domain, "image" | "video") && request.queue_policy.is_none() {
+        // Loaded-model affinity must not serialize a parallel batch
         // on one busy GPU while another eligible GPU is idle. Score only
         // idle candidates when at least one can actually serve the model.
         let idle: Vec<_> = snapshots.iter().filter(|snapshot| snapshot.jobs_pending() == 0).cloned().collect();
@@ -217,7 +320,7 @@ impl GenRouter for FixedRouter {
     fn route(&self, domain: &str, request: &GenerateRequestJson, excluded: &[String]) -> Result<GenPick, String> {
         let domain_id = Domain::parse(domain).ok_or_else(|| format!("unknown generation domain `{domain}`"))?;
         if excluded.iter().any(|url| url == &self.0) {
-            return Err(format!("fixed generation node {} was excluded", fleet::node_label(&self.0)));
+            return Err(format!("{} was excluded from fixed generation", fleet::node_label(&self.0)));
         }
         if let Some(problem) = crate::registry::request_problem(domain_id, request) {
             return Err(problem);
@@ -302,6 +405,8 @@ pub enum JobPoll {
     Failed(String),
 }
 
+const INITIAL_ADMISSION_DELAY: Duration = Duration::from_millis(100);
+// Recovery after an accepted execution is separate from waiting for admission.
 const MAX_GENERATION_ATTEMPTS: usize = 3;
 const QUEUED_PAUSE_GRACE: Duration = Duration::from_secs(3);
 const QUEUED_CANCEL_WINDOW: Duration = Duration::from_secs(6);
@@ -352,7 +457,7 @@ impl TransportRecovery {
 
 /// A 502/503/504, timeout or reset while talking to an accepted job.
 pub fn transient_transport_error(error: &AssetAiError) -> bool {
-    let (AssetAiError::Http(message) | AssetAiError::Io(message)) = error else { return false; };
+    let (AssetAiError::Http(message) | AssetAiError::HttpTransport(message) | AssetAiError::Io(message)) = error else { return false; };
     let message = message.to_ascii_lowercase();
     // Parsing/encoding failures are not transport interruptions, even when
     // the bad response text happens to mention a retryable status or timeout.
@@ -372,10 +477,8 @@ pub fn transient_transport_error(error: &AssetAiError) -> bool {
 fn lease_origin(origin: (String, u64)) -> (String, u64) {
     use crate::sha256::{to_hex, Sha256};
     static NEXT_LEASE: AtomicU64 = AtomicU64::new(0);
-    // Keep fetch_update for older stable toolchains without try_update.
-    #[allow(deprecated)]
     let nonce = NEXT_LEASE
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
         .expect("generation lease identity exhausted");
     let mut digest = Sha256::new();
     digest.update(b"makepad-flow-generation-lease-v1\0");
@@ -396,8 +499,12 @@ pub fn process_origin(host: &str) -> (String, u64) {
     (format!("{host}:{}", std::process::id()), epoch)
 }
 
+/// A job a node refused for want of room there (VRAM, disk, or host memory: `server::admit_host`),
+/// which another node may have: the job moves on.
 fn is_admission_refusal(error: &str) -> bool {
-    error.contains("insufficient VRAM") || error.starts_with("model unavailable: disk-space:")
+    error.contains("insufficient VRAM")
+        || error.starts_with("model unavailable: disk-space:")
+        || error.starts_with("model unavailable: host-memory:")
 }
 
 fn admission_refusal_summary(error: &str) -> &str {
@@ -415,10 +522,15 @@ pub struct GenJob {
     want: Want,
     job_id: Option<String>,
     request: Option<GenerateRequestJson>,
+    auto_any_model: bool,
+    submitted_model: String,
     seed_used: Option<u64>,
     provider_url: Option<String>,
     refusals: Vec<(String, String)>,
     attempts: usize,
+    admission_retry: Option<(Instant, GenPick)>,
+    queued: bool,
+    admission_delay: Duration,
     pending_stage: Option<String>,
     partial_text: String,
     /// How many `partial_artifacts` of the status have been handed out.
@@ -454,10 +566,15 @@ impl GenJob {
             want: Want::All,
             job_id: None,
             request: None,
+            auto_any_model: false,
+            submitted_model: String::new(),
             seed_used: None,
             provider_url: None,
             refusals: Vec::new(),
             attempts: 0,
+            admission_retry: None,
+            queued: false,
+            admission_delay: INITIAL_ADMISSION_DELAY,
             pending_stage: None,
             partial_text: String::new(),
             chunks_seen: 0,
@@ -478,6 +595,21 @@ impl GenJob {
         &self.origin
     }
 
+    /// The node the job was submitted to (its label), once it is.
+    pub fn node(&self) -> Option<String> {
+        self.provider_url().map(fleet::node_label)
+    }
+
+    /// The provider that accepted the job.
+    pub fn provider_url(&self) -> Option<&str> {
+        self.provider_url.as_deref()
+    }
+
+    /// The model named on the accepted submission, when the route has one.
+    pub fn model(&self) -> Option<&str> {
+        (!self.submitted_model.is_empty()).then_some(self.submitted_model.as_str())
+    }
+
     /// Route and submit. The request's origin becomes this job's lease.
     pub fn start(&mut self, domain: Domain, mut request: GenerateRequestJson, want: Want) -> Result<(), String> {
         request.origin_key = Some(self.origin.0.clone());
@@ -485,18 +617,24 @@ impl GenJob {
         self.seed_used = request.seed;
         self.domain = Some(domain);
         self.want = want;
+        self.auto_any_model = request.model.is_empty() && request.any_model == Some(true);
+        self.submitted_model.clear();
         self.request = Some(request);
         self.provider = None;
         self.provider_url = None;
         self.job_id = None;
         self.refusals.clear();
         self.attempts = 0;
+        self.admission_retry = None;
+        self.queued = false;
+        self.admission_delay = INITIAL_ADMISSION_DELAY;
         self.pending_stage = None;
-        self.submit_picked(None)
+        self.submit_picked(None, Instant::now())
     }
 
-    fn submit_picked(&mut self, mut next: Option<GenPick>) -> Result<(), String> {
-        const MAX_IDLE_PROBES: usize = 16;
+    fn submit_picked(&mut self, mut next: Option<GenPick>, now: Instant) -> Result<(), String> {
+        let previous_refusals = self.refusals.len();
+        let mut retry_pick = None;
         let mut busy_nodes = Vec::new();
         let mut queue_fallback = false;
         loop {
@@ -511,11 +649,22 @@ impl GenJob {
             let mut routing_request = request.clone();
             if queue_fallback { routing_request.queue_policy = Some("queue".into()); }
             let picked = match next.take().map(Ok).unwrap_or_else(|| self.router.route(domain.as_str(), &routing_request, &excluded)) {
-                Ok(picked) => picked,
-                Err(_) if automatic && !queue_fallback && !busy_nodes.is_empty() => {
+                Ok(picked) if !excluded.contains(&picked.base_url) => picked,
+                _ if automatic && !queue_fallback && !busy_nodes.is_empty() => {
                     queue_fallback = true;
                     continue;
                 }
+                _ if retry_pick.is_some() => {
+                    let (picked, reason) = retry_pick.take().unwrap();
+                    let stage = format!("waiting for generation admission: {reason}");
+                    if self.admission_delay == INITIAL_ADMISSION_DELAY { eprintln!("{stage}"); }
+                    self.pending_stage = Some(stage);
+                    self.admission_retry = Some((now + self.admission_delay, picked));
+                    self.admission_delay = (self.admission_delay * 2).min(Duration::from_secs(8));
+                    self.refusals.truncate(previous_refusals);
+                    return Ok(());
+                }
+                Ok(_) => return Err(self.refusals_error()),
                 Err(error) if !self.refusals.is_empty() => return Err(format!("{}; {error}", self.refusals_error())),
                 Err(error) => return Err(error),
             };
@@ -523,25 +672,26 @@ impl GenJob {
             if submitted.model.is_empty() {
                 submitted.model = picked.model.clone();
             }
-            // Keep the caller's policy (None) for later retries. The wire
-            // override only controls this admission attempt; seed, model,
-            // prompt and media remain unchanged.
-            let accepted_request = submitted.clone();
             if automatic { submitted.queue_policy = Some(if queue_fallback { "queue" } else { "reject" }.into()); }
-            let admitted = picked.provider.request(domain, &submitted);
-            if automatic && !queue_fallback && matches!(admitted, Err(AssetAiError::Busy | AssetAiError::QueueFull(_))) {
+            let admitted = picked.provider.try_request(domain, &submitted);
+            if automatic && !queue_fallback && matches!(admitted, Err(AssetAiError::Busy)) {
                 // AIHub's actor checks reject atomically. No job exists on
                 // a 409, so trying another node cannot duplicate work.
-                if !busy_nodes.contains(&picked.base_url) { busy_nodes.push(picked.base_url); }
-                else { queue_fallback = true; }
-                if busy_nodes.len() >= MAX_IDLE_PROBES { queue_fallback = true; }
+                busy_nodes.push(picked.base_url.clone());
+                retry_pick = Some((picked, AssetAiError::Busy.to_string()));
                 continue;
             }
-            self.attempts += 1;
             match admitted {
                 Ok(job_id) => {
-                    // A retry moves the accepted request to another machine,
-                    // preserving the model the user already started with.
+                    self.attempts += 1;
+                    self.queued = false;
+                    self.admission_delay = INITIAL_ADMISSION_DELAY;
+                    self.submitted_model = submitted.model.clone();
+                    let mut accepted_request = submitted;
+                    // The wire policy applies to one attempt. A mixed-model
+                    // retry also gets a fresh choice of tier.
+                    accepted_request.queue_policy = request.queue_policy.clone();
+                    if self.auto_any_model { accepted_request.model.clear(); }
                     self.request = Some(accepted_request);
                     let retry_stage = (!self.refusals.is_empty()).then(|| {
                         let refused = self.refusals.iter()
@@ -562,6 +712,7 @@ impl GenJob {
                         let queued = format!("all eligible GPUs busy; queued on {}", fleet::node_label(&picked.base_url));
                         self.pending_stage = Some(self.pending_stage.take().map_or(queued.clone(), |stage| format!("{queued}; {stage}")));
                     }
+                    self.refusals.truncate(previous_refusals);
                     self.provider_url = Some(picked.base_url);
                     self.job_id = Some(job_id);
                     self.provider = Some(self.used_providers.track(picked.provider));
@@ -581,12 +732,13 @@ impl GenJob {
                     // Only typed, proven no-job refusals permit another
                     // POST. Transport prose mentioning VRAM is not proof
                     // that the first submission was rejected.
-                    if !matches!(&error, AssetAiError::Unavailable(reason)
-                        if reason.starts_with("disk-space:") || reason.starts_with("local-use:")
-                            || reason.starts_with("admission-overloaded:")) {
+                    if request.queue_policy.as_deref() == Some("reject")
+                        || !matches!(error, AssetAiError::Busy | AssetAiError::Unavailable(_)) {
                         return Err(error.to_string());
                     }
-                    self.refusals.push((picked.base_url, error.to_string()));
+                    let reason = error.to_string();
+                    self.refusals.push((picked.base_url.clone(), reason.clone()));
+                    retry_pick = Some((picked, reason));
                 }
             }
         }
@@ -594,6 +746,7 @@ impl GenJob {
 
     fn retry_on(&mut self, error: String, picked: Option<GenPick>) -> JobPoll {
         let url = self.provider_url.take().unwrap_or_else(|| "unknown node".to_string());
+        self.submitted_model.clear();
         if let Some(provider) = self.provider.take() {
             provider.bye();
         }
@@ -601,7 +754,7 @@ impl GenJob {
         self.last_keepalive = None;
         self.partial_text.clear();
         self.refusals.push((url, error));
-        match self.submit_picked(picked) {
+        match self.submit_picked(picked, Instant::now()) {
             Ok(()) => JobPoll::Progress {
                 permille: 0,
                 stage: self.pending_stage.take().unwrap_or_else(|| "retrying generation".to_string()),
@@ -624,6 +777,14 @@ impl GenJob {
     pub fn poll_at(&mut self, now: Instant) -> JobPoll {
         if let Some(stage) = self.pending_stage.take() {
             return JobPoll::Progress { permille: 0, stage };
+        }
+        if let Some((retry_at, _)) = &self.admission_retry {
+            if now < *retry_at { return JobPoll::Pending; }
+            let (_, picked) = self.admission_retry.take().unwrap();
+            if let Err(error) = self.submit_picked(Some(picked), now) { return JobPoll::Failed(error); }
+            if let Some(stage) = self.pending_stage.take() {
+                return JobPoll::Progress { permille: 0, stage };
+            }
         }
         let (Some(provider), Some(job_id)) = (self.provider.clone(), self.job_id.clone()) else {
             return JobPoll::Pending;
@@ -648,6 +809,7 @@ impl GenJob {
                 return JobPoll::Failed(error.to_string());
             }
         };
+        self.queued = status.state == JOB_STATE_QUEUED;
         if let Some(result) = self.reroute_paused_queue(&provider, &job_id, &mut status, now) {
             return result;
         }
@@ -735,7 +897,7 @@ impl GenJob {
             self.artifacts.push(artifact);
         }
         self.artifact_recovery = TransportRecovery::default();
-        let model = status.model.clone().or_else(|| self.request.as_ref().map(|request| request.model.clone())).unwrap_or_default();
+        let model = status.model.filter(|model| !model.is_empty()).unwrap_or_else(|| self.submitted_model.clone());
         JobPoll::Done(GenOutput {
             text: status.text,
             artifacts: std::mem::take(&mut self.artifacts),
@@ -846,15 +1008,44 @@ impl GenJob {
         }
     }
 
+    /// Confirmed waiting, either for admission or for an admitted job's worker.
+    pub(crate) fn waiting_for_worker(&self) -> bool {
+        self.admission_retry.is_some() || self.queued
+    }
+
+    /// The job's id on its node, once submitted.
+    pub fn job_id(&self) -> Option<&str> {
+        self.job_id.as_deref()
+    }
+
+    /// The output is in hand: the node deletes the finished job's record and artifacts now.
+    /// An error says the node did not (an older node keeps them to its retention).
+    pub fn discard(&mut self) -> Result<(), String> {
+        let (Some(provider), Some(job_id)) = (self.provider.as_ref(), self.job_id.as_deref()) else { return Ok(()) };
+        provider.provider.discard(job_id).map_err(|e| e.to_string())
+    }
+
     /// Stop the job on its node and release its lease. Later polls are
-    /// `Pending`.
+    /// `Pending`. The node keeps the model warm for the next job.
     pub fn cancel(&mut self) {
+        self.stop(false);
+    }
+
+    /// A person's cancel: the job stops and its model leaves the node's
+    /// device once it has unwound, unless other work wants it.
+    pub fn cancel_freeing(&mut self) {
+        self.stop(true);
+    }
+
+    fn stop(&mut self, free: bool) {
         if let (Some(provider), Some(job_id)) = (self.provider.as_ref(), self.job_id.as_deref()) {
-            let _ = provider.provider.cancel(job_id);
+            let _ = if free { provider.provider.cancel_freeing(job_id) } else { provider.provider.cancel(job_id) };
             provider.bye();
         }
         self.provider = None;
         self.job_id = None;
+        self.admission_retry = None;
+        self.queued = false;
         self.pending_stage = None;
         self.last_keepalive = None;
         self.artifacts.clear();

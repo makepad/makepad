@@ -21,19 +21,32 @@
 
 pub use makepad_widgets;
 
+/// Large blocks (a solve's matrices and node vectors) straight from the OS on macOS, so that a
+/// freed one leaves the process (`makepad_large_alloc`).
+#[global_allocator]
+static ALLOC: makepad_large_alloc::LargeDirect<std::alloc::System> = makepad_large_alloc::LargeDirect(std::alloc::System);
+
 mod login;
 mod serve;
 mod settings;
 mod tray;
+mod usage;
+mod usage_claude;
+mod usage_codex;
+mod usage_agy;
+mod usage_history;
 mod view;
 
 use makepad_ai_hub::node_conf::{NodeConf, NODE_CONF_ENV};
 use makepad_ai_hub_panel::hub_control::{parse_snapshot, HubCommand};
+use makepad_compute_program_gpu::GpuDevice;
 use std::path::PathBuf;
 use makepad_shell_kit::tray_app::TrayDropdown;
 use makepad_widgets::*;
 use serve::{Phase, Plan, Published, Serve};
 use settings::{apply_idle_offs, Backend, Settings};
+use std::sync::Arc;
+use usage::{ProviderState, UsageWorker};
 use view::{HubAppAction, HubAppView, ViewState};
 
 app_main!(App);
@@ -79,6 +92,10 @@ pub struct App {
     /// the regular window shows (no tray on this desktop, or "Open in window")
     #[rust]
     window_shown: bool,
+    /// The GPU device compute programs use (where this GPU has compute): it runs on this Cx,
+    /// on each signal.
+    #[rust]
+    gpu: Option<GpuDevice>,
 }
 
 /// The dropdown's width.
@@ -90,12 +107,40 @@ struct Hub {
     serve: Serve,
     timer: Timer,
     /// Unix ms each backend came on (or the app launched with it on).
-    on_since: [(Backend, u64); 2],
+    on_since: [(Backend, u64); 3],
     last_seq: u64,
-    pulse: bool,
     tray_key: String,
     /// A WM node's hub: its `ai-hub.conf` (path and what it said at start).
     node: Option<(PathBuf, NodeConf)>,
+    /// The coding CLIs' usage readers while the Usage switch is on, and what each last said.
+    usage: Option<UsageWorker>,
+    usage_states: Vec<Arc<ProviderState>>,
+    /// The minute the panel last drew its reset countdowns in.
+    usage_minute: u64,
+}
+
+/// A node's LaunchAgent that runs its hub (`tools/devhub/install-node-mac.sh --ai-hub`), under
+/// `~/Library/LaunchAgents`.
+const NODE_AGENT: &str = "nl.makepad.ai-hub";
+
+/// Whether this Mac's hub is its node's LaunchAgent's ([`NODE_AGENT`]).
+fn node_agent_installed() -> bool {
+    cfg!(target_os = "macos") && std::env::var_os("HOME").is_some_and(|home| PathBuf::from(home).join("Library/LaunchAgents").join(format!("{NODE_AGENT}.plist")).is_file())
+}
+
+/// Started by the app's own "Open at login" item (launchd names its job in `XPC_SERVICE_NAME`).
+fn login_launch() -> bool {
+    std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == login::LABEL)
+}
+
+/// The node settings a launch of the app hands the hub's start to: on a Mac whose hub is a
+/// LaunchAgent's, unless this is that agent's own start ([`NODE_CONF_ENV`]) or a launch that runs
+/// on its own (an agent's, a test's, a host's). None elsewhere: there the app is the hub.
+fn node_agent_conf() -> Option<PathBuf> {
+    if std::env::var_os(NODE_CONF_ENV).is_some() || makepad_widgets::makepad_platform::app_open::launch_runs_on_its_own() {
+        return None;
+    }
+    node_agent_installed().then(NodeConf::path)
 }
 
 /// What the dropdown does, for a tray selftest (`MAKEPAD_TRAY_SELFTEST`) to read.
@@ -115,10 +160,41 @@ impl Hub {
             (path, conf)
         });
         let settings = Settings::load(node.is_some());
+        makepad_ai_hub::gpu_yield::set_log_sink(|line| log!("{line}"));
         let serve = Serve::start();
         serve.plan(Plan::of(&settings, node.as_ref().map(|(_, c)| c)));
         let now = now_ms();
-        Hub { settings, serve, timer: cx.start_interval(0.5), on_since: [(Backend::Claude, now), (Backend::Local, now)], last_seq: u64::MAX, pulse: false, tray_key: String::new(), node }
+        let usage = settings.usage.then(|| UsageWorker::start(cx, &Settings::dir()));
+        Hub { settings, serve, timer: cx.start_interval(0.5), on_since: Backend::ALL.map(|b| (b, now)), last_seq: u64::MAX, tray_key: String::new(), node, usage, usage_states: Vec::new(), usage_minute: 0 }
+    }
+
+    /// The Usage switch: on starts the readers (one warm CLI per tool), off ends them.
+    fn set_usage(&mut self, cx: &mut Cx, on: bool) {
+        self.settings.usage = on;
+        self.usage = on.then(|| UsageWorker::start(cx, &Settings::dir()));
+        self.usage_states.clear();
+        if let Err(e) = self.settings.save() {
+            log!("aihub: settings not saved: {e}");
+        }
+    }
+
+    /// The usage workers' new states; true when one changed, or a minute passed (the panel's
+    /// countdowns).
+    fn poll_usage(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(worker) = self.usage.as_mut() {
+            for state in worker.poll() {
+                self.usage_states.retain(|s| s.provider != state.provider);
+                self.usage_states.push(state);
+                changed = true;
+            }
+        }
+        let minute = now_ms() / 60_000;
+        if self.usage.is_some() && minute != self.usage_minute {
+            self.usage_minute = minute;
+            changed = true;
+        }
+        changed
     }
 
     fn plan(&self) -> Plan {
@@ -183,17 +259,16 @@ impl Hub {
         self.on_since.iter().find(|(b, _)| *b == backend).map_or(0, |(_, at)| *at)
     }
 
-    /// The models a backend serves, for its inactivity clock.
-    fn models_of(p: &Published, backend: Backend) -> Vec<String> {
-        match backend {
-            Backend::Claude => vec![makepad_ai_hub::claude_cli::MODEL_ID.to_string()],
-            Backend::Local => p.local_models.clone(),
-        }
-    }
-
+    /// A backend's last request, for its inactivity clock: each Claude switch its own (the
+    /// hub's clock of that switch; a running fleet turn counts as now for the LAN), the local
+    /// models their jobs.
     fn last_used(p: &Published, backend: Backend) -> Option<u64> {
         let now = now_ms();
-        Self::models_of(p, backend).iter().filter_map(|m| if p.working(m) { Some(now) } else { p.last_used_ms(m) }).max()
+        match backend {
+            Backend::ClaudeLan => p.working(makepad_ai_hub::claude_cli::MODEL_ID).then_some(now).or(p.claude_used_ms(false)),
+            Backend::ClaudeIntake => p.claude_used_ms(true),
+            Backend::Local => p.local_models.iter().filter_map(|m| if p.working(m) { Some(now) } else { p.last_used_ms(m) }).max(),
+        }
     }
 
     /// The inactivity turn-offs: a service idle past its limit switches off exactly like
@@ -224,10 +299,16 @@ impl Hub {
 
     fn status(&self, p: &Published) -> (tray::Glyph, String) {
         let problem = !p.notes.is_empty();
+        // While something serves, a local backend with no runnable model on disk is not a
+        // problem of the icon (its note stays in the panel).
+        let serving_problem = p.notes.iter().any(|(b, _)| *b != Backend::Local);
         let working = p.control.as_ref().and_then(|c| c.get("active")).and_then(|a| a.as_arr()).is_some_and(|a| !a.is_empty());
         match &p.phase {
-            Phase::Serving if working => (if self.pulse { tray::Glyph::Working } else { tray::Glyph::Serving }, "Serving a request".to_string()),
-            Phase::Serving if problem => (tray::Glyph::Problem, format!("Serving, {}", p.notes[0].1.lines().next().unwrap_or(""))),
+            Phase::Serving if working => (tray::Glyph::Working, "Serving a request".to_string()),
+            Phase::Serving if serving_problem => {
+                let note = p.notes.iter().find(|(b, _)| *b != Backend::Local).map_or("", |n| n.1.as_str());
+                (tray::Glyph::Problem, format!("Serving, {}", note.lines().next().unwrap_or("")))
+            }
             Phase::Serving => (tray::Glyph::Serving, p.addr.map_or("Serving".to_string(), |a| format!("Serving on {a}"))),
             Phase::Starting => (tray::Glyph::Serving, "Starting".to_string()),
             Phase::Stopping => (tray::Glyph::Off, "Stopping".to_string()),
@@ -244,7 +325,7 @@ impl App {
         let Some(hub) = self.hub.as_mut() else { return };
         let p = hub.serve.published();
         let turned_off = hub.idle_check(&p);
-        hub.pulse = !hub.pulse;
+        let usage_changed = hub.poll_usage();
         // The tray: set only when what it shows changed.
         let (glyph, status) = hub.status(&p);
         let key = format!("{glyph:?}|{status}|{}", hub.settings.render());
@@ -252,7 +333,7 @@ impl App {
             hub.tray_key = key;
             cx.set_tray(tray::icon(&hub.settings, glyph, &status, !(cfg!(target_os = "linux") && cx.desktop_has_tray_dropdown())));
         }
-        if !(force || turned_off || p.seq != hub.last_seq || glyph == tray::Glyph::Working) {
+        if !(force || turned_off || usage_changed || p.seq != hub.last_seq || glyph == tray::Glyph::Working) {
             return;
         }
         hub.last_seq = p.seq;
@@ -264,7 +345,7 @@ impl App {
         if let Some((_, conf)) = &hub.node {
             settings.compute = conf.compute;
         }
-        let state = ViewState { settings, off_at: hub.off_at(&p), published: p, snapshot, now_ms: now_ms(), login: login::state() };
+        let state = ViewState { settings, off_at: hub.off_at(&p), published: p, snapshot, now_ms: now_ms(), login: login::state(), usage: hub.usage_states.clone() };
         // only what shows draws; opening either refreshes it first
         if self.dropdown.is_open() {
             if let Some(mut v) = self.ui.widget(cx, ids!(drop_view)).borrow_mut::<HubAppView>() {
@@ -339,7 +420,36 @@ impl App {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        if let Some(conf) = node_agent_conf() {
+            // On a box whose hub is its LaunchAgent's, this app serves nothing: one hub per box,
+            // the node's. Its login item leaves the hub to that agent, which starts it at login
+            // unless a Quit said off.
+            if login_launch() {
+                log!("aihub: this box's hub is its LaunchAgent's ({NODE_AGENT}): the login item leaves it to it");
+                cx.quit();
+                return;
+            }
+            // A person's launch: with that hub running, the launch went to it (the single
+            // instance). It is not running, so the person starts it its owner's way, as the WM's
+            // launcher does: `enabled = on` in the node's settings, which launchd watches.
+            let mut node = NodeConf::load_from(&conf);
+            node.enabled = true;
+            match node.save_to(&conf) {
+                Ok(()) => log!("aihub: this box's hub is its LaunchAgent's ({NODE_AGENT}): {} says on, and launchd starts it", conf.display()),
+                Err(e) => log!("aihub: this box's hub is its LaunchAgent's ({NODE_AGENT}), but {e}"),
+            }
+            cx.quit();
+            return;
+        }
         login::write_pid();
+        // compute programs' GPU work runs on this Cx: the sessions the hub opens get it
+        match GpuDevice::new(cx) {
+            Ok((device, link)) => {
+                makepad_ai_hub::program_serve::service().set_gpu(link);
+                self.gpu = Some(device);
+            }
+            Err(e) => log!("aihub: compute programs run on the CPU alone: {e}"),
+        }
         let hub = Hub::start(cx);
         self.hub = Some(hub);
         // sets the tray
@@ -353,6 +463,11 @@ impl MatchEvent for App {
             self.window_shown = true;
             self.ui.window(cx, ids!(main_window)).show(cx);
             self.refresh(cx, true);
+        }
+        // `MAKEPAD_AI_HUB_OPEN=1`: the panel opens as a window at start (a frame grab, a check
+        // by hand), as devhub's `MAKEPAD_DEVHUB_OPEN`
+        if !self.window_shown && std::env::var_os("MAKEPAD_AI_HUB_OPEN").is_some_and(|v| v == "1") {
+            self.open_window(cx);
         }
     }
 
@@ -371,6 +486,17 @@ impl MatchEvent for App {
                     Ok(()) => selftest_note(&format!("open at login {}", if on { "on" } else { "off" })),
                     Err(e) => log!("aihub: open at login: {e}"),
                 },
+                HubAppAction::SetUsage(on) => hub.set_usage(cx, on),
+                HubAppAction::Reconnect(provider) => {
+                    if let Some(worker) = hub.usage.as_mut() {
+                        worker.reconnect(provider);
+                    }
+                }
+                HubAppAction::ResetLimits(provider, account) => {
+                    if let Some(worker) = hub.usage.as_mut() {
+                        worker.reset_limits(provider, account);
+                    }
+                }
                 HubAppAction::Hub(command) => self.hub_command(command),
                 HubAppAction::None => continue,
             }
@@ -386,6 +512,19 @@ impl AppMain for App {
         true
     }
 
+    /// One hub per box: a later launch of any build (a Dock entry's, while the node's LaunchAgent
+    /// runs its kept copy) opens the running hub's panel and exits, rather than serve beside it.
+    /// A second hub ran beside a node's, and the update roll read the wrong one's pid (11-24).
+    /// (Not the login item's launch on a node's box: the node's hub then needs no panel opened
+    /// at login, and that launch only ends, [`App::handle_startup`].)
+    fn single_instance() -> bool {
+        !(login_launch() && node_agent_installed())
+    }
+
+    fn single_instance_across_builds() -> bool {
+        true
+    }
+
     fn script_mod(vm: &mut ScriptVm) -> ScriptValue {
         crate::makepad_widgets::script_mod(vm);
         makepad_shell_kit::eval_default_theme(vm);
@@ -395,6 +534,13 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if let (Event::Signal, Some(gpu)) = (event, self.gpu.as_mut()) {
+            gpu.handle(cx);
+        }
+        // a usage worker published: show it now rather than at the next tick
+        if matches!(event, Event::Signal) && self.hub.as_mut().is_some_and(|h| h.poll_usage()) {
+            self.refresh(cx, true);
+        }
         match event {
             Event::Timer(t) if self.hub.as_ref().is_some_and(|h| h.timer.is_timer(t).is_some()) => self.refresh(cx, false),
             Event::TrayMenu(e) if e.tray == tray::TRAY => {
@@ -402,7 +548,8 @@ impl AppMain for App {
                 match e.item {
                     id if id == tray::OPEN => self.open_window(cx),
                     id if id == tray::ENABLED => hub.set_enabled(!hub.settings.enabled),
-                    id if id == tray::CLAUDE => hub.set_service(Backend::Claude, !hub.settings.claude.on),
+                    id if id == tray::CLAUDE_LAN => hub.set_service(Backend::ClaudeLan, !hub.settings.claude_lan.on),
+                    id if id == tray::CLAUDE_INTAKE => hub.set_service(Backend::ClaudeIntake, !hub.settings.claude_intake.on),
                     id if id == tray::LOCAL => hub.set_service(Backend::Local, !hub.settings.local.on),
                     id if id == tray::QUIT => return self.quit(cx),
                     _ => {}

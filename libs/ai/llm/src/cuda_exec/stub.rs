@@ -32,6 +32,14 @@ pub(super) enum Compiled {}
 pub(super) enum RawSession {}
 
 impl Runtime {
+    pub(super) fn reserve_graph_scratch(&self, _shape: super::CudaScratchSpec) -> Result<()> {
+        Err(LlamaError::unsupported(unavailable_reason()))
+    }
+
+    pub(super) fn scratch_bytes(&self) -> usize {
+        0
+    }
+
     pub(super) fn create_raw_sessions(
         &self,
         _ctx: &Context,
@@ -174,6 +182,15 @@ impl Compiled {
         _capture_hidden: bool,
         _skip_logits_readback: bool,
     ) -> Result<HybridDecodeRun> {
+        match *self {}
+    }
+
+    pub(super) fn execute_rows(
+        &mut self,
+        _input: LogitsProbeInput<'_>,
+        _layout: &HybridDecodeBatchLayout,
+        _readout: &[crate::sampler::RowReadout],
+    ) -> Result<Vec<crate::sampler::RowOut>> {
         match *self {}
     }
 }

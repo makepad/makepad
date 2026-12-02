@@ -31,7 +31,7 @@ path = "src/main.rs"
 [features]
 default = ["tweaker", "engine", "gen"]
 # The design overlay (Shift+F10 with the dev overlays on). On for development
-# builds; the Builder's releases build without it (--no-default-features).
+# builds; the Runner's releases build without it (--no-default-features).
 tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
 # The chat backends: the person's own Claude Code / Codex CLIs, Claude
 # Desktop over MCP, the Claude API. No model runtime. Off for a build
@@ -54,5 +54,7 @@ makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = 
 makepad-wm-api = { path = "../../libs/wm_api" }
 makepad-ai-services = { path = "../../libs/ai/services", default-features = false, features = ["platform"] }
 makepad-strict-json = { path = "../../libs/strict_json" }
+# The pictures the person drops, decoded (the app's one decoder).
+makepad-image-decode = { path = "../../libs/image_decode" }
 # The fleet client behind `gen`. Native only.
 makepad-ai-hub = { path = "../../libs/ai/hub", default-features = false, optional = true }

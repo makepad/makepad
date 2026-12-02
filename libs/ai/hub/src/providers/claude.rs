@@ -28,8 +28,8 @@
 //! history, as a fresh conversation does.
 
 use crate::chat_wire::{ChatRole, ProviderAvailability, ProviderKind};
-use crate::providers::cli::{categorize_cli_error, cli_command, turn_dir, CliTurn};
-use crate::providers::provider::{validate_tool_images, ChatProvider, ProviderEvent, ToolImage, TurnInput};
+use crate::providers::cli::{categorize_cli_failure, cli_command, turn_dir, CliTurn};
+use crate::providers::provider::{tool_image_media_type, validate_tool_image_payloads, ChatProvider, ProviderEvent, ToolImage, TurnInput};
 use makepad_strict_json::{self as json, Value};
 use std::path::PathBuf;
 
@@ -42,11 +42,43 @@ pub struct ParseState {
     pub collected: String,
     /// The CLI's own conversation id, captured for `--resume`.
     pub session_id: Option<String>,
+    /// The failure kind the CLI named in an assistant message's top-level `error` field for this turn.
+    pub error_kind: Option<String>,
     /// A `<think>` marker has been emitted and not closed yet: the CLI is
     /// streaming reasoning (`thinking_delta`). It is forwarded inside the
     /// same textual think block the fleet Qwen lane emits, so every client
     /// renders reasoning one way and none of it lands in the history.
     pub thinking_open: bool,
+    /// Stream lines this turn that did not read as JSON (see [`read_line`]).
+    pub unread_lines: u32,
+}
+
+/// One stream line, read at the tool depth: a tool call sits several levels below the
+/// line's envelope, deeper than the strict parser's default. A line that still does not
+/// read is counted and the first one's error logged (its size and depth, not its text),
+/// so a dropped tool call is never silent.
+fn read_line(line: &str, parse: &mut ParseState, what: &str) -> Option<Value> {
+    match json::parse_depth(line.as_bytes(), json::TOOL_JSON_DEPTH) {
+        Ok(v) => Some(v),
+        Err(error) => {
+            parse.unread_lines += 1;
+            if parse.unread_lines == 1 {
+                eprintln!(
+                    "chat {what}: a stream line could not be read ({error}; {} bytes, {} levels deep, the limit is {}); it was skipped",
+                    line.len(), json::nesting_depth(line.as_bytes()), json::TOOL_JSON_DEPTH,
+                );
+            }
+            None
+        }
+    }
+}
+
+/// At a turn's end: how many of its stream lines were skipped, when more than the one
+/// [`read_line`] already logged.
+fn log_unread(parse: &ParseState, what: &str) {
+    if parse.unread_lines > 1 {
+        eprintln!("chat {what}: {} stream lines of this turn could not be read and were skipped", parse.unread_lines);
+    }
 }
 
 pub struct ClaudeCodeChatProvider {
@@ -89,6 +121,11 @@ impl ClaudeCodeChatProvider {
         ClaudeCodeChatProvider { cli: find_cli(), model, mcp: None, resume: None, turn: None, images: Vec::new(), live: false, effort: None, session: None }
     }
 
+    /// The arguments used for a turn, without starting the CLI.
+    pub fn arguments(&self, system: &str) -> Vec<String> {
+        build_args_with_mcp(&self.model, &self.resume, system, self.mcp.as_ref())
+    }
+
     /// One process for the whole conversation (see the module doc).
     pub fn live(mut self) -> Self {
         self.live = true;
@@ -100,6 +137,10 @@ impl ClaudeCodeChatProvider {
     pub fn effort(mut self, level: &str) -> Self {
         self.effort = Some(level.to_string());
         self
+    }
+
+    fn take_image_message(&mut self, prompt: &str) -> String {
+        image_message(prompt, &std::mem::take(&mut self.images))
     }
 
     fn begin_live(&mut self, cli: PathBuf, input: &TurnInput) -> Result<(), String> {
@@ -115,7 +156,7 @@ impl ClaudeCodeChatProvider {
             // per turn goes in the turn.
             prompt = format!("[context]\n{}\n{prompt}", input.dynamic_context);
         }
-        let line = image_message(&prompt, &std::mem::take(&mut self.images));
+        let line = self.take_image_message(&prompt);
         if self.session.is_none() {
             let mut args = build_args_with_mcp(&self.model, &None, &input.system, self.mcp.as_ref());
             args.insert(1, "--input-format".into());
@@ -151,7 +192,7 @@ impl ClaudeCodeChatProvider {
         let mut events = Vec::new();
         if let Some(parse) = session.parse.as_mut() {
             for line in drained.lines {
-                let Ok(v) = json::parse(line.as_bytes()) else { continue };
+                let Some(v) = read_line(&line, parse, "Claude Code") else { continue };
                 if v.get("type").and_then(Value::as_str) == Some("result") {
                     if let Some(usage) = usage_note(&v) {
                         eprintln!("chat Claude Code turn: {usage}");
@@ -160,7 +201,8 @@ impl ClaudeCodeChatProvider {
                 let (mut evs, done) = parse_stream_line(&v, parse);
                 for ev in &mut evs {
                     if let ProviderEvent::Error(raw) = ev {
-                        *ev = ProviderEvent::Error(categorize_cli_error("Claude Code", raw, false));
+                        let public = categorize_cli_failure("Claude Code", parse.error_kind.as_deref(), raw, false);
+                        *ev = ProviderEvent::Error(public);
                     }
                 }
                 events.append(&mut evs);
@@ -173,6 +215,7 @@ impl ClaudeCodeChatProvider {
                 events.push(ProviderEvent::Error(session.cli.exit_error("Claude Code")));
             }
             if session.cli.finished || drained.exited {
+                log_unread(parse, "Claude Code");
                 session.parse = None;
             }
         }
@@ -248,7 +291,7 @@ pub fn build_args_with_mcp(model: &Option<String>, resume: &Option<String>, syst
 
 /// The stdin line for a turn that carries images: one stream-json user
 /// message (`--input-format stream-json`) with the prompt as a text block
-/// and each PNG as a base64 image block.
+/// and each PNG or JPEG as a base64 image block.
 pub fn image_message(prompt: &str, images: &[ToolImage]) -> String {
     let mut content = vec![json::obj(vec![("type", json::s("text")), ("text", json::s(prompt))])];
     for image in images {
@@ -256,7 +299,7 @@ pub fn image_message(prompt: &str, images: &[ToolImage]) -> String {
         content.push(json::obj(vec![("type", json::s("text")), ("text", json::s(format!("[image: {}]", image.label)))]));
         content.push(json::obj(vec![
             ("type", json::s("image")),
-            ("source", json::obj(vec![("type", json::s("base64")), ("media_type", json::s("image/png")), ("data", json::s(data))])),
+            ("source", json::obj(vec![("type", json::s("base64")), ("media_type", json::s(tool_image_media_type(&image.png).expect("validated tool image"))), ("data", json::s(data))])),
         ]));
     }
     let message = json::obj(vec![
@@ -380,6 +423,9 @@ pub fn parse_stream_line(v: &Value, state: &mut ParseState) -> (Vec<ProviderEven
             }
         }
         Some("assistant") => {
+            if let Some(kind) = v.get("error").and_then(Value::as_str) {
+                state.error_kind = Some(kind.to_string());
+            }
             // A full assistant message may repeat already-streamed text;
             // deliver only the unseen suffix.
             close_think(state, &mut events);
@@ -466,11 +512,11 @@ pub fn poll_messages_turn(
         if cli.finished {
             break;
         }
-        if let Ok(v) = json::parse(line.as_bytes()) {
+        if let Some(v) = read_line(&line, parse, what) {
             let (mut evs, done) = parse_stream_line(&v, parse);
             for ev in &mut evs {
                 if let ProviderEvent::Error(raw) = ev {
-                    let public = categorize_cli_error(what, raw, false);
+                    let public = categorize_cli_failure(what, parse.error_kind.as_deref(), raw, false);
                     *ev = ProviderEvent::Error(public);
                 }
             }
@@ -486,6 +532,7 @@ pub fn poll_messages_turn(
     }
     if cli.finished && (drained.exited || events.iter().any(|e| matches!(e, ProviderEvent::Done { .. } | ProviderEvent::Error(_)))) {
         if let Some((cli, mut parse)) = turn.take() {
+            log_unread(&parse, what);
             if let Some(sid) = parse.session_id.take() {
                 *resume = Some(sid);
             }
@@ -507,8 +554,7 @@ impl ChatProvider for ClaudeCodeChatProvider {
                 detail: p.display().to_string(),
             },
             None => ProviderAvailability::Unavailable {
-                reason: "Claude Code CLI not found on this host (set CLAUDE_CODE_PATH or install claude)"
-                    .to_string(),
+                reason: super::unavailable_reason("Claude Code CLI not found on this host (set CLAUDE_CODE_PATH or install claude)"),
             },
         }
     }
@@ -518,24 +564,23 @@ impl ChatProvider for ClaudeCodeChatProvider {
             return Err("a turn is already in flight".to_string());
         }
         let Some(cli) = self.cli.clone() else {
-            return Err("Claude Code CLI not found".to_string());
+            return Err(super::unavailable_reason("Claude Code CLI not found"));
         };
         if self.live {
             return self.begin_live(cli, input);
         }
         let mut prompt = render_prompt(input, self.resume.is_some());
-        let mut args = build_args_with_mcp(&self.model, &self.resume, &input.system_with_dynamic(), self.mcp.as_ref());
+        let mut args = self.arguments(&input.system_with_dynamic());
         if let Some(effort) = &self.effort {
             args.push("--effort".into());
             args.push(effort.clone());
         }
-        let images = std::mem::take(&mut self.images);
-        if !images.is_empty() {
+        if !self.images.is_empty() {
             // Images need the structured input: one user message whose
             // content is the prompt plus the image blocks.
             args.insert(1, "--input-format".into());
             args.insert(2, "stream-json".into());
-            prompt = image_message(&prompt, &images);
+            prompt = self.take_image_message(&prompt);
         }
         let dir = turn_dir("claude");
         let mut command = cli_command(&cli, &dir);
@@ -562,7 +607,7 @@ impl ChatProvider for ClaudeCodeChatProvider {
     }
 
     fn attach_tool_images(&mut self, images: Vec<ToolImage>) -> Result<(), String> {
-        validate_tool_images(&images)?;
+        validate_tool_image_payloads(&images)?;
         if self.turn.is_some() || self.session.as_ref().is_some_and(|s| s.parse.is_some()) {
             return Err("images must be attached between turns".into());
         }
@@ -609,6 +654,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_six_picture_line_reaches_claude_stdin_in_order() {
+        let pictures = super::super::provider::six_cli_pictures();
+        let mut provider = ClaudeCodeChatProvider::new(None);
+        provider.attach_tool_images(pictures.clone()).expect("Claude must accept all six pictures");
+        let line = provider.take_image_message("compare");
+        let user = json::parse(line.as_bytes()).expect("Claude stdin must be stream JSON");
+        let blocks = user.get("message").and_then(|m| m.get("content")).and_then(Value::as_arr)
+            .expect("the user message must carry content blocks");
+        assert_eq!(blocks.len(), 1 + 2 * pictures.len(), "each picture must follow the prompt with a label and an image");
+        for (pair, picture) in blocks[1..].chunks_exact(2).zip(&pictures) {
+            assert_eq!(pair[0].get("text").and_then(Value::as_str), Some(format!("[image: {}]", picture.label).as_str()),
+                "each Claude label must appear in selection order");
+            let data = pair[1].get("source").and_then(|s| s.get("data")).and_then(Value::as_str)
+                .expect("each Claude label must be followed by image data");
+            assert_eq!(makepad_base64::base64_decode(data.as_bytes()).unwrap().as_slice(), &*picture.png,
+                "Claude must receive the original picture bytes after the corresponding label");
+        }
+    }
+
+    #[test]
     fn the_prompt_is_not_in_argv() {
         let args = build_args(&None, &Some("sid".into()), "be brief");
         assert_eq!(args[0], "-p");
@@ -650,6 +715,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()));
         assert!(args.windows(2).any(|w| w[0] == "--model" && w[1] == "claude-opus-5-5"));
         let provider = ClaudeCodeChatProvider::new(None);
+        assert!(!provider.arguments("sys").iter().any(|arg| arg == "--model"));
         assert!(!provider.tools_over_mcp());
         assert!(provider.with_mcp(mcp.0.clone(), mcp.1.clone()).tools_over_mcp());
     }
@@ -689,6 +755,7 @@ mod tests {
             r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}}"#,
             r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
             r#"{"type":"tool_progress"}"#,
+            r#"{"type":"assistant","message":{"content":[]},"error":"authentication_failed"}"#,
         ] {
             let (events, _) = parse_stream_line(&json::parse(line.as_bytes()).unwrap(), &mut state);
             notes.extend(events.into_iter().filter_map(|e| match e {
@@ -697,5 +764,6 @@ mod tests {
             }));
         }
         assert_eq!(notes, ["Using Read…", "Writing tool arguments…", "Tool result received", "Tool is running…"]);
+        assert_eq!(state.error_kind.as_deref(), Some("authentication_failed"));
     }
 }

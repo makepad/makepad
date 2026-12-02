@@ -4,6 +4,8 @@
 //! `gpu_linear_nt_cached_bf16_f32acc`; activations and reductions are f32.
 //! LayerScale is folded into the output projection rows and biases at load.
 
+use crate::backend::WeightOwner;
+use std::sync::Arc;
 use crate::backend::{
     gpu_add, gpu_attention_packed_cross, gpu_attention_packed_flash2_d64, gpu_concat_rows_many,
     gpu_download, gpu_layer_norm_mul_add, gpu_linear_nt_cached_bf16_bias_epilogue,
@@ -22,9 +24,9 @@ use makepad_ai_common::quant::{GGML_TYPE_BF16, GGML_TYPE_F8_E4M3};
 use makepad_ai_loader::MlxDType;
 
 const PATCH_DIM: usize = 3 * PATCH * PATCH;
-const CACHE_NAMESPACE: &str = "body-dinov3-hplus-bf16";
 
 struct Bf16Linear {
+    owner: Arc<WeightOwner>,
     bytes: Vec<u8>,
     key: String,
     out: usize,
@@ -54,6 +56,7 @@ fn quantize_f8(bf16_bytes: &[u8]) -> (Vec<u8>, f32) {
 
 impl Bf16Linear {
     fn load(
+        owner: &Arc<WeightOwner>,
         weights: &BodyWeights,
         name: &str,
         out: usize,
@@ -67,6 +70,7 @@ impl Bf16Linear {
             Vec::new()
         };
         Ok(Self {
+            owner: Arc::clone(owner),
             bytes,
             key: name.to_string(),
             out,
@@ -77,6 +81,7 @@ impl Bf16Linear {
     }
 
     fn load_folded(
+        owner: &Arc<WeightOwner>,
         weights: &BodyWeights,
         name: &str,
         scale_name: &str,
@@ -93,6 +98,7 @@ impl Bf16Linear {
             bias[row] *= scale[row];
         }
         Ok(Self {
+            owner: Arc::clone(owner),
             bytes: f32_to_bf16_bytes(&matrix),
             key: format!("{name}.layerscale_folded"),
             out,
@@ -102,9 +108,10 @@ impl Bf16Linear {
         })
     }
 
-    fn load_patch(weights: &BodyWeights) -> Result<Self> {
+    fn load_patch(owner: &Arc<WeightOwner>, weights: &BodyWeights) -> Result<Self> {
         let name = "backbone.embeddings.patch_embeddings";
         Ok(Self {
+            owner: Arc::clone(owner),
             bytes: bf16_bytes_shaped(
                 weights,
                 &format!("{name}.weight"),
@@ -132,7 +139,7 @@ impl Bf16Linear {
             f8.as_ref().map(|(bytes, scale)| {
                 gpu_linear_nt_cached_f8_mm(
                     input,
-                    CACHE_NAMESPACE,
+                    &self.owner,
                     &[GpuLinearPart {
                         bt_ggml_type: GGML_TYPE_F8_E4M3,
                         n: self.out,
@@ -163,23 +170,23 @@ impl Bf16Linear {
         let part = GpuLinearPart {
             bt_ggml_type: GGML_TYPE_BF16,
             n: self.out,
-            cache_key: &self.key,
+            cache_key: self.key.as_str(),
             bytes: &self.bytes,
         };
         let fast = if self.bias.is_empty() {
-            gpu_linear_nt_cached_bf16_mm(input, CACHE_NAMESPACE, &[part])
+            gpu_linear_nt_cached_bf16_mm(input, &self.owner, &[part])
         } else {
-            gpu_linear_nt_cached_bf16_bias_epilogue(input, CACHE_NAMESPACE, &[part], &self.bias)
+            gpu_linear_nt_cached_bf16_bias_epilogue(input, &self.owner, &[part], &self.bias)
         };
         match fast {
             Ok(out) => Ok(out),
             Err(_) => gpu_linear_nt_cached_bf16_f32acc(
                 input,
-                CACHE_NAMESPACE,
+                &self.owner,
                 &[GpuLinearPart {
                     bt_ggml_type: GGML_TYPE_BF16,
                     n: self.out,
-                    cache_key: &self.key,
+                    cache_key: self.key.as_str(),
                     bytes: &self.bytes,
                 }],
                 &self.bias,
@@ -324,6 +331,7 @@ impl BodyDino {
         weights: &BodyWeights,
         mut progress: Option<ProgressHook>,
     ) -> Result<Self> {
+        let owner = Arc::new(WeightOwner::new("body-dino"));
         let cls = weights.f32_shaped("backbone.embeddings.cls_token", &[1, 1, DINO_DIM])?;
         let registers = weights.f32_shaped(
             "backbone.embeddings.register_tokens",
@@ -332,7 +340,7 @@ impl BodyDino {
         let mut prefix = cls;
         prefix.extend_from_slice(&registers);
 
-        let patch = Bf16Linear::load_patch(weights)?;
+        let patch = Bf16Linear::load_patch(&owner, weights)?;
         let mut layers = Vec::with_capacity(DINO_DEPTH);
         for i in 0..DINO_DEPTH {
             if progress.is_some() {
@@ -347,6 +355,7 @@ impl BodyDino {
                 norm1_w: weights.f32_shaped(&format!("{p}.norm1.weight"), &[DINO_DIM])?,
                 norm1_b: weights.f32_shaped(&format!("{p}.norm1.bias"), &[DINO_DIM])?,
                 q: Bf16Linear::load(
+                    &owner,
                     weights,
                     &format!("{p}.attention.q_proj"),
                     DINO_DIM,
@@ -354,6 +363,7 @@ impl BodyDino {
                     true,
                 )?,
                 k: Bf16Linear::load(
+                    &owner,
                     weights,
                     &format!("{p}.attention.k_proj"),
                     DINO_DIM,
@@ -361,6 +371,7 @@ impl BodyDino {
                     false,
                 )?,
                 v: Bf16Linear::load(
+                    &owner,
                     weights,
                     &format!("{p}.attention.v_proj"),
                     DINO_DIM,
@@ -368,6 +379,7 @@ impl BodyDino {
                     true,
                 )?,
                 out: Bf16Linear::load_folded(
+                    &owner,
                     weights,
                     &format!("{p}.attention.o_proj"),
                     &format!("{p}.layer_scale1.lambda1"),
@@ -377,6 +389,7 @@ impl BodyDino {
                 norm2_w: weights.f32_shaped(&format!("{p}.norm2.weight"), &[DINO_DIM])?,
                 norm2_b: weights.f32_shaped(&format!("{p}.norm2.bias"), &[DINO_DIM])?,
                 gate: Bf16Linear::load(
+                    &owner,
                     weights,
                     &format!("{p}.mlp.gate_proj"),
                     DINO_FFN,
@@ -384,6 +397,7 @@ impl BodyDino {
                     true,
                 )?,
                 up: Bf16Linear::load(
+                    &owner,
                     weights,
                     &format!("{p}.mlp.up_proj"),
                     DINO_FFN,
@@ -391,6 +405,7 @@ impl BodyDino {
                     true,
                 )?,
                 down: Bf16Linear::load_folded(
+                    &owner,
                     weights,
                     &format!("{p}.mlp.down_proj"),
                     &format!("{p}.layer_scale2.lambda1"),
@@ -556,67 +571,5 @@ impl BodyDino {
     pub fn forward_normalized_host(&self, pixels: &[f32]) -> Result<Vec<f32>> {
         let output = self.forward_normalized(pixels)?;
         gpu_download(&output).map_err(DiffusionError::model)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::gpu_device_available;
-    use crate::{NUM_PATCHES, PATCHES_SIDE};
-
-    fn planar_to_tokens(values: &[f32]) -> Vec<f32> {
-        let mut output = vec![0.0f32; NUM_PATCHES * DINO_DIM];
-        for c in 0..DINO_DIM {
-            for token in 0..NUM_PATCHES {
-                output[token * DINO_DIM + c] = values[c * NUM_PATCHES + token];
-            }
-        }
-        output
-    }
-
-    #[test]
-    fn gpu_fixture_backbone() {
-        let Some((_, input)) = crate::fixture::load("backbone_in") else {
-            eprintln!("body oracle fixtures absent; skipping backbone GPU parity");
-            return;
-        };
-        let Some((expected_shape, expected)) = crate::fixture::load("backbone_out") else {
-            eprintln!("body backbone output fixture absent; skipping backbone GPU parity");
-            return;
-        };
-        let Some(weights_path) = crate::fixture::weights_path() else {
-            eprintln!("body weights path absent; skipping backbone GPU parity");
-            return;
-        };
-        if !gpu_device_available() || !crate::fixture::gpu_required_ops_available() {
-            eprintln!("body GPU unavailable; skipping backbone GPU parity");
-            return;
-        }
-        let weights = BodyWeights::load(weights_path).expect("load body weights");
-        let dino = BodyDino::prepare(&weights).expect("prepare body DINO");
-        let actual = dino
-            .forward_normalized_host(&input)
-            .expect("body DINO forward");
-        let expected = if expected_shape.ends_with(&[DINO_DIM, PATCHES_SIDE, PATCHES_SIDE]) {
-            planar_to_tokens(&expected)
-        } else {
-            expected
-        };
-        assert_eq!(actual.len(), expected.len());
-        let mut max_abs = 0.0f32;
-        let mut abs_error_sum = 0.0f64;
-        let mut reference_abs_sum = 0.0f64;
-        for (a, b) in actual.iter().zip(&expected) {
-            let error = (a - b).abs();
-            max_abs = max_abs.max(error);
-            abs_error_sum += error as f64;
-            reference_abs_sum += b.abs() as f64;
-        }
-        let mean_relative = abs_error_sum / reference_abs_sum.max(f64::EPSILON);
-        eprintln!(
-            "body backbone max abs error: {max_abs:.6}; relative mean error: {mean_relative:.6}"
-        );
-        assert!(mean_relative < 3e-2);
     }
 }

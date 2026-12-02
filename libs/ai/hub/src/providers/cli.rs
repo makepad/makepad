@@ -1,5 +1,5 @@
 //! Shared plumbing for the headless-CLI providers (`claude`, `codex`,
-//! `grok`): find the executable, spawn ONE process per turn in its own
+//! `grok`, `agy`): find the executable, spawn ONE process per turn in its own
 //! process group with an empty working directory, stream its stdout and
 //! stderr lines back without ever blocking the caller, and kill the whole
 //! group on cancel.
@@ -11,12 +11,13 @@
 //! reports that provider `Unavailable` and nothing else changes; a game
 //! client never learns more than "available" or the reason it is not.
 //!
-//! The three providers differ only in argv and in the line protocol they
+//! The providers differ only in argv and in the line protocol they
 //! print; `claude` and `grok` both speak the Anthropic Messages stream
 //! format ([`crate::providers::claude::parse_stream_line`]), `codex` speaks
-//! its own item/turn events ([`crate::providers::codex_cli`]).
+//! its own item/turn events ([`crate::providers::codex_cli`]) and `agy` its
+//! own step events ([`crate::providers::agy_cli`]).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -29,18 +30,29 @@ enum IoLine {
     Exit,
 }
 
-/// Resolve a CLI executable. An explicit `env_override` path wins and, when
-/// it is not a file, nothing else is tried — a wrong override must fail
-/// loudly, not fall back to whatever is on `$PATH`. Otherwise `$PATH`, then
-/// the vendors' usual install dirs (`extra` may use a leading `~`).
+/// Resolve a CLI executable. A launch with no model
+/// ([`super::no_model`]) finds none, wherever one is. An explicit
+/// `env_override` path wins and, when it is not a file, nothing else is
+/// tried — a wrong override must fail loudly, not fall back to whatever is
+/// on `$PATH`. Otherwise `$PATH`, then the vendors' usual install dirs
+/// (`extra` may use a leading `~`).
 pub fn find_cli(env_override: &str, name: &str, extra: &[&str]) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var(env_override) {
+    // USERPROFILE on Windows (HOME is usually unset there), HOME elsewhere.
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
+    let provider = std::env::var_os(super::PROVIDER_ENV);
+    find_cli_from(provider.as_deref(), std::env::var_os(env_override), std::env::var_os("PATH").as_deref(), Path::new(&home), name, extra)
+}
+
+/// [`find_cli`] with the provider, the override, `PATH` and the home dir given.
+fn find_cli_from(provider: Option<&OsStr>, override_path: Option<OsString>, path: Option<&OsStr>, home: &Path, name: &str, extra: &[&str]) -> Option<PathBuf> {
+    if super::no_model_in(provider).is_some() {
+        return None;
+    }
+    if let Some(p) = override_path {
         let p = PathBuf::from(p);
         return p.is_file().then_some(p);
     }
-    // USERPROFILE on Windows (HOME is usually unset there), HOME elsewhere.
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
-    find_cli_in(std::env::var_os("PATH").as_deref(), Path::new(&home), name, extra)
+    find_cli_in(path, home, name, extra)
 }
 
 /// [`find_cli`] past the override, with `PATH` and the home dir given.
@@ -111,7 +123,8 @@ pub fn turn_dir(name: &str) -> PathBuf {
 /// The command for one CLI turn: `env_clear` plus the minimal allowlist
 /// each vendor CLI was VERIFIED to need (2026-08-26, macOS: claude needs
 /// HOME + USER/LOGNAME for its keychain credentials; codex and grok need
-/// only HOME for `~/.codex` / `~/.grok`; all need PATH). Everything else —
+/// only HOME for `~/.codex` / `~/.grok`; all need PATH; agy runs with this
+/// set, 2026-11-30). Everything else —
 /// tokens, cloud credentials, proxy settings, our own MAKEPAD_* config —
 /// never reaches the child. TERM is pinned to `dumb` so no CLI tries to
 /// render.
@@ -140,17 +153,8 @@ pub fn cli_command(exe: &std::path::Path, cwd: &std::path::Path) -> Command {
 /// How much CLI stderr / vendor error text is kept in the SERVER log.
 const LOG_DETAIL_BYTES: usize = 500;
 
-/// Map a CLI failure to one of three FIXED public categories and log the
-/// bounded raw detail server-side. Raw CLI stderr and vendor `result`
-/// strings never cross the wire: they can carry env fragments, tokens,
-/// paths, or prompt text, and no denylist proves they do not.
-///
-/// - auth-smelling detail → `authentication required` (the operator must
-///   log the CLI in on the broker host);
-/// - a process that died without a protocol result → `<what> CLI exited`;
-/// - anything else the vendor reported → `provider unavailable`.
-pub fn categorize_cli_error(what: &str, detail: &str, exited_without_result: bool) -> String {
-    let detail = detail.trim();
+/// Log a bounded copy of the trimmed CLI error detail on the broker host.
+fn log_cli_error(what: &str, detail: &str) {
     if !detail.is_empty() {
         let mut bounded = String::new();
         for c in detail.chars() {
@@ -165,8 +169,22 @@ pub fn categorize_cli_error(what: &str, detail: &str, exited_without_result: boo
         // Server-side only: the broker host's log, never a wire payload.
         eprintln!("chat {what} CLI error: {bounded}");
     }
+}
+
+/// Map a CLI failure to one of three FIXED public categories and log the
+/// bounded raw detail server-side. Raw CLI stderr and vendor `result`
+/// strings never cross the wire: they can carry env fragments, tokens,
+/// paths, or prompt text, and no denylist proves they do not.
+///
+/// - auth-smelling detail → `authentication required` (the operator must
+///   log the CLI in on the broker host);
+/// - a process that died without a protocol result → `<what> CLI exited`;
+/// - anything else the vendor reported → `provider unavailable`.
+pub fn categorize_cli_error(what: &str, detail: &str, exited_without_result: bool) -> String {
+    let detail = detail.trim();
+    log_cli_error(what, detail);
     let lower = detail.to_ascii_lowercase();
-    let auth = ["not logged in", "logged out", "login", "log in", "auth", "credential",
+    let auth = ["not logged in", "logged out", "login", "log in", "sign in", "access token", "auth", "credential",
         "api key", "api_key", "unauthorized", "401", "forbidden"]
         .iter()
         .any(|m| lower.contains(m));
@@ -176,6 +194,18 @@ pub fn categorize_cli_error(what: &str, detail: &str, exited_without_result: boo
         format!("{what} CLI exited")
     } else {
         "provider unavailable".to_string()
+    }
+}
+
+/// Trust a CLI's authentication failure kind over its wording. Fall back to
+/// the phrase list for other kinds and for CLIs such as Codex, whose
+/// `exec --json` errors carry only a message.
+pub fn categorize_cli_failure(what: &str, kind: Option<&str>, detail: &str, exited_without_result: bool) -> String {
+    if matches!(kind, Some("authentication_failed" | "oauth_org_not_allowed" | "cloud_credential_error")) {
+        log_cli_error(what, detail.trim());
+        "authentication required".to_string()
+    } else {
+        categorize_cli_error(what, detail, exited_without_result)
     }
 }
 
@@ -456,11 +486,13 @@ mod tests {
 
     #[test]
     fn cli_errors_map_to_fixed_public_categories() {
+        let expired_token = "Your access token could not be refreshed. Please log out and sign in again.";
         // Auth-smelling detail, however spelled, is the auth category.
         for detail in [
             "Not logged in · Please run /login",
             "error: 401 Unauthorized",
             "missing API key",
+            expired_token,
         ] {
             assert_eq!(categorize_cli_error("grok", detail, false), "authentication required");
             assert_eq!(categorize_cli_error("grok", detail, true), "authentication required");
@@ -475,6 +507,18 @@ mod tests {
             "provider unavailable"
         );
         assert_eq!(categorize_cli_error("codex", "", true), "codex CLI exited");
+        assert_eq!(
+            categorize_cli_failure("Claude Code", Some("authentication_failed"), "Failed to authenticate: your login expired", false),
+            "authentication required"
+        );
+        for kind in ["authentication_failed", "oauth_org_not_allowed", "cloud_credential_error"] {
+            assert_eq!(categorize_cli_failure("Claude Code", Some(kind), "", false), "authentication required");
+        }
+        assert_eq!(
+            categorize_cli_failure("Claude Code", Some("rate_limit"), "quota exceeded for org acme", false),
+            "provider unavailable"
+        );
+        assert_eq!(categorize_cli_failure("codex", None, expired_token, false), "authentication required");
     }
 
     #[test]
@@ -494,14 +538,35 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_override_never_falls_back() {
-        // The override names a directory, not a file: nothing on PATH may
-        // be substituted for it.
-        std::env::set_var("MAKEPAD_TEST_CLI_OVERRIDE", std::env::temp_dir());
-        assert!(find_cli("MAKEPAD_TEST_CLI_OVERRIDE", "sh", &[]).is_none());
-        std::env::remove_var("MAKEPAD_TEST_CLI_OVERRIDE");
-        // Without it, a PATH binary is found.
-        assert!(find_cli("MAKEPAD_TEST_CLI_OVERRIDE_UNSET", "sh", &[]).is_some());
+    fn a_wrong_override_never_falls_back_and_none_finds_nothing() {
+        let root = std::env::temp_dir().join(format!("makepad-find-cli-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (bin, nowhere) = (root.join("bin"), root.join("nowhere"));
+        std::fs::create_dir_all(&bin).unwrap();
+        // The CLI on PATH: a file the test writes (on Windows a command is a
+        // file named with a PATHEXT extension).
+        let cli = bin.join(if cfg!(windows) { "fake-cli.exe" } else { "fake-cli" });
+        std::fs::write(&cli, b"").unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        // The override names a directory, not a file: the PATH binary may
+        // not be substituted for it.
+        assert_eq!(find_cli_from(None, Some(root.clone().into_os_string()), Some(&path), &nowhere, "fake-cli", &[]), None);
+        // Without it, the PATH binary is found, also under a named provider.
+        assert_eq!(find_cli_from(None, None, Some(&path), &nowhere, "fake-cli", &[]), Some(cli.clone()));
+        assert_eq!(find_cli_from(Some(OsStr::new("claude-cli")), None, Some(&path), &nowhere, "fake-cli", &[]), Some(cli.clone()));
+        // agy's own place under the home is covered by the same rule.
+        let agy = nowhere.join(".local/bin").join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+        std::fs::write(&agy, b"").unwrap();
+        assert_eq!(find_cli_from(None, None, None, &nowhere, "agy", &["~/.local/bin/agy"]).as_deref(), Some(agy.as_path()));
+        assert_eq!(find_cli_from(Some(OsStr::new("none")), None, None, &nowhere, "agy", &["~/.local/bin/agy"]), None, "none finds no agy");
+        // A launch with no model (MAKEPAD_AI_PROVIDER=none) finds no CLI: not
+        // on PATH, and not at an override that names the file itself.
+        for none in ["none", " none\n"] {
+            assert_eq!(find_cli_from(Some(OsStr::new(none)), None, Some(&path), &nowhere, "fake-cli", &[]), None, "{none:?} finds no CLI on PATH");
+            assert_eq!(find_cli_from(Some(OsStr::new(none)), Some(cli.clone().into_os_string()), Some(&path), &nowhere, "fake-cli", &[]), None, "{none:?} ignores the override");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

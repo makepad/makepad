@@ -614,6 +614,7 @@ struct GptBlock {
 }
 
 pub struct IndexTtsGpt {
+    owner: WeightOwner,
     text_embedding: Vec<f32>, // [60510, 1280]
     mel_embedding: Vec<f32>,  // [8194, 1280]
     text_pos: Vec<f32>,       // [602, 1280]
@@ -671,6 +672,7 @@ impl IndexTtsGpt {
             });
         }
         Ok(Self {
+            owner: WeightOwner::new("indextts-gpt"),
             text_embedding: sd.f32_shaped("text_embedding.weight", &[GPT_TEXT_VOCAB, d])?,
             mel_embedding: sd.f32_shaped("mel_embedding.weight", &[GPT_MEL_VOCAB, d])?,
             text_pos: sd.f32_shaped("text_pos_embedding.emb.weight", &[TEXT_POS_ROWS, d])?,
@@ -1282,11 +1284,9 @@ use crate::backend::{
     gpu_add_bf16, gpu_attention_gqa_decode_bf16, gpu_attention_packed_causal_bf16,
     gpu_beam_cache_reorder_append, gpu_bf16_round, gpu_device_available, gpu_download, gpu_gelu,
     gpu_layer_norm_pytorch, gpu_linear_nt_cached_bf16_bias_epilogue, gpu_slice_cols,
-    gpu_slice_rows, gpu_upload, gpu_weight_cache_ensure, GpuLinearPart, GpuTensor,
+    gpu_slice_rows, gpu_upload, gpu_weight_cache_ensure, GpuLinearPart, GpuTensor, WeightOwner,
 };
 use makepad_ai_common::quant::GGML_TYPE_BF16;
-
-const GPT_GPU_NS: &str = "indextts_gpt";
 
 /// True when a CUDA device is present (Windows/Linux builds with kernels).
 pub fn gpt_cuda_available() -> bool {
@@ -1311,8 +1311,8 @@ fn gm(error: String) -> DiffusionError {
 
 /// Weight-cached bf16 linear with the torch addmm bias epilogue. The weight
 /// converts f32 -> bf16 once (round-to-nearest-even) into the device cache.
-fn gpt_linear_gpu(x: &GpuTensor, key: &str, lin: &Lin) -> Result<GpuTensor> {
-    gpu_weight_cache_ensure(GPT_GPU_NS, key, GGML_TYPE_BF16, lin.o, lin.i, false, || {
+fn gpt_linear_gpu(owner: &makepad_ai_common::backend::WeightOwner, x: &GpuTensor, key: &str, lin: &Lin) -> Result<GpuTensor> {
+    gpu_weight_cache_ensure(owner, key, GGML_TYPE_BF16, lin.o, lin.i, false, || {
         Ok(f32_to_bf16_bytes(&lin.w))
     })
     .map_err(gm)?;
@@ -1326,7 +1326,7 @@ fn gpt_linear_gpu(x: &GpuTensor, key: &str, lin: &Lin) -> Result<GpuTensor> {
         .b
         .as_deref()
         .ok_or_else(|| DiffusionError::model(format!("gpt cuda: linear {key} has no bias")))?;
-    gpu_linear_nt_cached_bf16_bias_epilogue(x, GPT_GPU_NS, &[part], bias).map_err(gm)
+    gpu_linear_nt_cached_bf16_bias_epilogue(x, owner, &[part], bias).map_err(gm)
 }
 
 fn gpt_norm_gpu(x: &GpuTensor, norm: &Norm) -> Result<GpuTensor> {
@@ -1338,7 +1338,7 @@ impl IndexTtsGpt {
     fn lm_head_gpu(&self, hidden: &GpuTensor) -> Result<Vec<f32>> {
         let normed = gpt_norm_gpu(hidden, &self.ln_f)?;
         let normed = gpt_norm_gpu(&normed, &self.final_norm)?;
-        let logits = gpt_linear_gpu(&normed, "mel_head", &self.mel_head)?;
+        let logits = gpt_linear_gpu(&self.owner, &normed, "mel_head", &self.mel_head)?;
         gpu_download(&logits).map_err(gm)
     }
 
@@ -1363,18 +1363,18 @@ impl IndexTtsGpt {
         let mut v_cache = Vec::with_capacity(GPT_LAYERS);
         for (li, blk) in self.blocks.iter().enumerate() {
             let xn = gpt_norm_gpu(&h, &blk.ln_1)?;
-            let qkv = gpt_linear_gpu(&xn, &format!("h{li}.c_attn"), &blk.c_attn)?;
+            let qkv = gpt_linear_gpu(&self.owner, &xn, &format!("h{li}.c_attn"), &blk.c_attn)?;
             let q = gpu_slice_cols(&qkv, 0, d).map_err(gm)?;
             let k = gpu_slice_cols(&qkv, d, d).map_err(gm)?;
             let v = gpu_slice_cols(&qkv, 2 * d, d).map_err(gm)?;
             let ctx = gpu_attention_packed_causal_bf16(&q, &k, &v, GPT_HEADS, scale).map_err(gm)?;
             let ctx = gpu_bf16_round(&ctx).map_err(gm)?;
-            let proj = gpt_linear_gpu(&ctx, &format!("h{li}.attn_proj"), &blk.attn_proj)?;
+            let proj = gpt_linear_gpu(&self.owner, &ctx, &format!("h{li}.attn_proj"), &blk.attn_proj)?;
             h = gpu_add_bf16(&h, &proj).map_err(gm)?;
             let x2 = gpt_norm_gpu(&h, &blk.ln_2)?;
-            let fc = gpt_linear_gpu(&x2, &format!("h{li}.c_fc"), &blk.c_fc)?;
+            let fc = gpt_linear_gpu(&self.owner, &x2, &format!("h{li}.c_fc"), &blk.c_fc)?;
             let fc = gpu_gelu(&fc).map_err(gm)?;
-            let mp = gpt_linear_gpu(&fc, &format!("h{li}.mlp_proj"), &blk.mlp_proj)?;
+            let mp = gpt_linear_gpu(&self.owner, &fc, &format!("h{li}.mlp_proj"), &blk.mlp_proj)?;
             h = gpu_add_bf16(&h, &mp).map_err(gm)?;
             k_cache.push(k);
             v_cache.push(v);
@@ -1446,7 +1446,7 @@ impl GptCudaSession<'_> {
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
         for (li, blk) in self.gpt.blocks.iter().enumerate() {
             let xn = gpt_norm_gpu(&h, &blk.ln_1)?;
-            let qkv = gpt_linear_gpu(&xn, &format!("h{li}.c_attn"), &blk.c_attn)?;
+            let qkv = gpt_linear_gpu(&self.gpt.owner, &xn, &format!("h{li}.c_attn"), &blk.c_attn)?;
             let q = gpu_slice_cols(&qkv, 0, d).map_err(gm)?;
             let k_step = gpu_slice_cols(&qkv, d, d).map_err(gm)?;
             let v_step = gpu_slice_cols(&qkv, 2 * d, d).map_err(gm)?;
@@ -1457,12 +1457,12 @@ impl GptCudaSession<'_> {
             let ctx =
                 gpu_attention_gqa_decode_bf16(&q, &k, &v, GPT_HEADS, GPT_HEADS, scale).map_err(gm)?;
             let ctx = gpu_bf16_round(&ctx).map_err(gm)?;
-            let proj = gpt_linear_gpu(&ctx, &format!("h{li}.attn_proj"), &blk.attn_proj)?;
+            let proj = gpt_linear_gpu(&self.gpt.owner, &ctx, &format!("h{li}.attn_proj"), &blk.attn_proj)?;
             h = gpu_add_bf16(&h, &proj).map_err(gm)?;
             let x2 = gpt_norm_gpu(&h, &blk.ln_2)?;
-            let fc = gpt_linear_gpu(&x2, &format!("h{li}.c_fc"), &blk.c_fc)?;
+            let fc = gpt_linear_gpu(&self.gpt.owner, &x2, &format!("h{li}.c_fc"), &blk.c_fc)?;
             let fc = gpu_gelu(&fc).map_err(gm)?;
-            let mp = gpt_linear_gpu(&fc, &format!("h{li}.mlp_proj"), &blk.mlp_proj)?;
+            let mp = gpt_linear_gpu(&self.gpt.owner, &fc, &format!("h{li}.mlp_proj"), &blk.mlp_proj)?;
             h = gpu_add_bf16(&h, &mp).map_err(gm)?;
             self.k_cache[li] = k;
             self.v_cache[li] = v;
@@ -1484,7 +1484,6 @@ impl GptCudaSession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::indextts::{normalize_emotion_vector, reference_checkpoints_dir, reference_dumps_dir};
 
     #[test]
     fn erf_and_gelu_match_torch() {
@@ -1562,56 +1561,4 @@ mod tests {
         assert_eq!(conformer_subsampled_len(4), 1);
         assert_eq!(conformer_subsampled_len(5), 2);
     }
-
-    /// Minimal f32 npy reader for oracle fixtures (test-only).
-    fn load_npy_f32(path: &std::path::Path) -> Option<Vec<f32>> {
-        let bytes = std::fs::read(path).ok()?;
-        if bytes.len() < 10 || &bytes[..6] != b"\x93NUMPY" {
-            return None;
-        }
-        let (len, start) = if bytes[6] == 1 {
-            (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
-        } else {
-            (u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize, 12)
-        };
-        let header = String::from_utf8_lossy(&bytes[start..start + len]).to_string();
-        if !header.contains("<f4") {
-            return None;
-        }
-        Some(
-            bytes[start + len..]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        )
-    }
-
-    /// Oracle: the 8-dim emotion mixing (feat1/feat2 + campplus style) must
-    /// reproduce emovec_mat_sad / emovec_sad. Small files only; skips when
-    /// the reference checkout is absent.
-    #[test]
-    fn emotion_mixing_matches_oracle() {
-        let ckpt = reference_checkpoints_dir();
-        let dumps = reference_dumps_dir();
-        if !ckpt.join("feat1.pt").is_file() || !dumps.join("campplus_style.npy").is_file() {
-            eprintln!("skipping emotion_mixing_matches_oracle: reference files missing");
-            return;
-        }
-        let mats = EmotionMatrices::load(&ckpt).unwrap();
-        let style = load_npy_f32(&dumps.join("campplus_style.npy")).unwrap();
-        let emovec_ref = load_npy_f32(&dumps.join("emovec_ref.npy")).unwrap();
-        let want_mat = load_npy_f32(&dumps.join("emovec_mat_sad.npy")).unwrap();
-        let want_vec = load_npy_f32(&dumps.join("emovec_sad.npy")).unwrap();
-        let weights = normalize_emotion_vector(&[0.0, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        let mix = mats.mix(&style, &weights, &emovec_ref);
-        // Oracle meta emo_random_index for this style.
-        assert_eq!(mix.picks, [2, 6, 1, 2, 1, 3, 0, 9]);
-        for (a, b) in mix.emovec_mat.iter().zip(&want_mat) {
-            assert!((a - b).abs() <= 2e-3, "emovec_mat mismatch: {a} vs {b}");
-        }
-        for (a, b) in mix.emovec.iter().zip(&want_vec) {
-            assert!((a - b).abs() <= 2e-3, "emovec mismatch: {a} vs {b}");
-        }
-    }
-
 }

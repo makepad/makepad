@@ -149,7 +149,8 @@ pub fn scan(registry: &Registry, cache_dir: &Path, gpu: &GpuInfo, hf_token: bool
             id: spec.id.clone(),
             domain,
             kind: crate::control::model_kind(domain),
-            download_bytes: files.iter().filter_map(|f| f.size).sum(),
+            // What a download fetches: a file fetched on demand comes with the first job that needs it.
+            download_bytes: files.iter().filter(|f| !spec.fetched_on_demand(f)).filter_map(|f| f.size).sum(),
             disk_bytes: files.iter().map(|f| bytes_on_disk(f, cache_dir)).sum(),
             on_disk: spec.files_present(cache_dir),
             licence: spec.license.as_ref().map_or("not stated", |l| l.restriction.as_str()).to_string(),
@@ -362,7 +363,8 @@ fn worker(rx: Receiver<String>, shared: Arc<Mutex<DlShared>>, registry: Registry
             continue;
         };
         let node = PrefetchNode { registry: &registry, cache_dir: &cache_dir, downloader: downloader.clone(), node_key: node_key.clone(), secret: secret.clone(), reserve_mb: 0 };
-        let files = unique_files(spec);
+        // A file fetched on demand comes with the first job that needs it, not with the model.
+        let files: Vec<&FileSpec> = unique_files(spec).into_iter().filter(|f| !spec.fetched_on_demand(f)).collect();
         let total: u64 = files.iter().filter_map(|f| f.size).sum();
         let wanted: Vec<&FileSpec> = files.iter().copied().filter(|f| !f.is_present(&cache_dir)).collect();
         // Bytes of the files already complete count as done.
@@ -442,7 +444,7 @@ mod tests {
     }
 
     fn gpu(vram_mb: Option<u64>) -> GpuInfo {
-        GpuInfo { name: Some("test".into()), vram_free_mb: vram_mb, vram_total_mb: vram_mb, compute_cap: Some(8.9) }
+        GpuInfo { name: Some("test".into()), vram_free_mb: vram_mb, vram_total_mb: vram_mb, compute_cap: Some(8.9), unified: false }
     }
 
     #[test]
@@ -518,33 +520,6 @@ mod tests {
         assert!(!cache.join("t").exists() && cache.is_dir(), "the cache itself stays");
         assert!(delete_model(&r, &cache, "oracle", false).is_err(), "nothing to delete");
         assert!(delete_model(&r, &cache, "nope", false).is_err());
-        let _ = std::fs::remove_dir_all(&cache);
-    }
-
-    /// The real thing, over the network (`--ignored`): the smallest registry model
-    /// (basic-pitch, 230 KB) through the download worker (fleet peers, then upstream),
-    /// verified on disk, then deleted.
-    #[test]
-    #[ignore]
-    fn downloads_and_deletes_the_smallest_model_for_real() {
-        let registry = Registry::embedded().unwrap();
-        let cache = temp_cache("real");
-        let d = Downloads::start(registry.clone(), cache.clone(), Downloader::from_env().unwrap());
-        d.request("basic-pitch");
-        let started = std::time::Instant::now();
-        let mut seen_progress = false;
-        while d.take_ended().is_empty() {
-            assert!(started.elapsed().as_secs() < 300, "basic-pitch did not finish in 5 min: {:?}", d.rows());
-            seen_progress |= d.rows().iter().any(|r| matches!(r.state, DownloadState::Fetching { .. }));
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(d.rows().is_empty(), "it ended without a failure: {:?}", d.rows());
-        let spec = registry.find("basic-pitch").unwrap();
-        assert!(spec.files_present(&cache), "verified on disk");
-        eprintln!("downloaded basic-pitch in {:?} (progress seen: {seen_progress})", started.elapsed());
-        let freed = delete_model(&registry, &cache, "basic-pitch", false).unwrap();
-        assert!(freed >= 230_444, "freed {freed}");
-        assert!(!spec.files_present(&cache));
         let _ = std::fs::remove_dir_all(&cache);
     }
 

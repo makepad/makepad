@@ -25,6 +25,7 @@ enum CancelMode {
 
 #[derive(Default)]
 struct Hub {
+    model: Option<&'static str>,
     attempts: Vec<GenerateRequestJson>,
     requests: Vec<GenerateRequestJson>,
     jobs: BTreeMap<String, JobStatusJson>,
@@ -54,7 +55,7 @@ impl Default for Farm {
 }
 impl GenRouter for Farm {
     fn use_idle_admission(&self, domain: &str, request: &GenerateRequestJson) -> bool {
-        self.0.lock().unwrap().automatic && domain == "image" && request.queue_policy.is_none()
+        self.0.lock().unwrap().automatic && FleetRouter::default().use_idle_admission(domain, request)
     }
     fn route(
         &self,
@@ -64,8 +65,9 @@ impl GenRouter for Farm {
     ) -> Result<GenPick, String> {
         let mut state = self.0.lock().unwrap();
         state.routes += 1;
-        let index = (0..state.available)
-            .find(|i| !excluded.contains(&format!("http://hub-{i}")))
+        let (index, hub) = state.hubs[..state.available].iter().enumerate()
+            .find(|(i, hub)| !excluded.contains(&format!("http://hub-{i}"))
+                && (request.model.is_empty() || hub.model.is_none_or(|id| id == request.model)))
             .ok_or("no alternate provider")?;
         Ok(GenPick {
             provider: Box::new(Provider {
@@ -74,7 +76,7 @@ impl GenRouter for Farm {
                 origin: Mutex::new(None),
             }),
             base_url: format!("http://hub-{index}"),
-            model: request.model.clone(),
+            model: hub.model.unwrap_or(&request.model).to_string(),
             model_state: Some("ready".into()),
         })
     }
@@ -451,6 +453,97 @@ fn one_busy_healthy_node_deliberately_queues_after_idle_admission_refusal() {
 }
 
 #[test]
+fn video_batch_uses_idle_admission_and_falls_back_to_queue() {
+    fn policies(hub: &Hub) -> Vec<&str> {
+        hub.attempts.iter().map(|attempt| attempt.queue_policy.as_deref().unwrap()).collect()
+    }
+
+    let farm = Farm::default();
+    {
+        let mut state = farm.0.lock().unwrap();
+        state.available = 2;
+        state.automatic = true;
+    }
+    let start = || {
+        let mut job = GenJob::new(Arc::new(farm.clone()), ("batch".into(), 1));
+        let request = GenerateRequestJson { model: "fasth3-4step".into(), ..Default::default() };
+        job.start(Domain::Video, request, Want::All).unwrap();
+        job
+    };
+    let active = vec![start(), start()];
+    assert_eq!(active[0].provider_url(), Some("http://hub-0"));
+    assert_eq!(active[1].provider_url(), Some("http://hub-1"));
+    let mut queued = start();
+    assert!(matches!(queued.poll(), JobPoll::Progress { stage, permille: 0 } if stage.contains("all eligible GPUs busy; queued")));
+    assert_eq!(queued.provider_url(), Some("http://hub-0"), "queue on the router's first choice");
+    assert!(queued.request.as_ref().unwrap().queue_policy.is_none(), "preserve caller policy for retries");
+
+    let state = farm.0.lock().unwrap();
+    assert_eq!(policies(&state.hubs[0]), ["reject", "reject", "reject", "queue"]);
+    assert_eq!(state.hubs[0].requests.len(), 2, "only the first and queued jobs were accepted");
+    assert_eq!(policies(&state.hubs[1]), ["reject", "reject"]);
+    assert_eq!(state.hubs[1].requests.len(), 1, "second clip obtained the other idle GPU");
+}
+
+#[test]
+fn explicit_model_survives_a_custom_router_pick() {
+    struct Router(Farm, &'static str);
+    impl GenRouter for Router {
+        fn route(&self, domain: &str, request: &GenerateRequestJson, excluded: &[String]) -> Result<GenPick, String> {
+            let mut pick = self.0.route(domain, request, excluded)?;
+            pick.model = self.1.into();
+            Ok(pick)
+        }
+    }
+
+    for picked_model in ["", "flux1-dev"] {
+        let farm = Farm::default();
+        let mut job = GenJob::new(Arc::new(Router(farm.clone(), picked_model)), ("model-pin".into(), 1));
+        job.start(Domain::Image, image(None, None), Want::All).unwrap();
+        assert_eq!(farm.0.lock().unwrap().hubs[0].requests[0].model, "flux1-schnell");
+        assert_eq!(job.model(), Some("flux1-schnell"));
+    }
+}
+
+#[test]
+fn video_auto_retry_does_not_lock_tier_model() {
+    let full = "fasth3-4step";
+    let q4 = "fasth3-4step-q4-24g";
+    for (any_model, target, expected_model) in [(Some(true), 1, q4), (None, 2, full)] {
+        let farm = Farm::default();
+        {
+            let mut state = farm.0.lock().unwrap();
+            state.automatic = true;
+            for (hub, model) in state.hubs.iter_mut().zip([full, q4, full]) { hub.model = Some(model); }
+        }
+        let mut job = GenJob::new(Arc::new(farm.clone()), ("video-retry".into(), 1));
+        job.start(Domain::Video, GenerateRequestJson { any_model, ..Default::default() }, Want::All).unwrap();
+        assert_eq!(job.provider_url(), Some("http://hub-0"));
+        assert_eq!(job.model(), Some(full));
+        {
+            let mut state = farm.0.lock().unwrap();
+            assert_eq!(state.hubs[0].requests[0].model, full);
+            let status = state.hubs[0].jobs.get_mut("job-0").unwrap();
+            status.state = JOB_STATE_ERROR.into();
+            status.error = Some("insufficient VRAM".into());
+        }
+        assert!(matches!(job.poll(), JobPoll::Progress { stage, .. } if stage.contains("retrying on")));
+        let url = format!("http://hub-{target}");
+        assert_eq!(job.provider_url(), Some(url.as_str()));
+        assert_eq!(job.model(), Some(expected_model));
+        {
+            let mut state = farm.0.lock().unwrap();
+            let hub = &mut state.hubs[target];
+            assert_eq!(hub.requests[0].model, expected_model);
+            let status = hub.jobs.get_mut("job-0").unwrap();
+            status.state = JOB_STATE_DONE.into();
+            status.model = any_model.is_none().then(String::new);
+        }
+        assert!(matches!(job.poll(), JobPoll::Done(output) if output.model == expected_model && output.node == url));
+    }
+}
+
+#[test]
 fn explicit_policy_and_ambiguous_post_failure_do_not_gain_automatic_retries() {
     for policy in ["queue", "reject"] {
         let farm = Farm::default();
@@ -517,6 +610,32 @@ fn proven_local_use_refusal_is_excluded_even_from_busy_queue_fallback() {
 }
 
 #[test]
+fn admission_wait_survives_repeated_fleet_refusals_and_can_be_cancelled() {
+    let farm = Farm::default();
+    {
+        let mut state = farm.0.lock().unwrap();
+        for hub in &mut state.hubs { hub.submit_error = Some(AssetAiError::Unavailable("local-use: quiet".into())); }
+    }
+    let mut job = GenJob::new(Arc::new(farm.clone()), ("admission".into(), 1));
+    job.start(Domain::Image, image(Some("same prompt"), Some(7)), Want::All).unwrap();
+    let now = Instant::now();
+    for i in 1..12 {
+        assert!(matches!(job.poll_at(now + Duration::from_secs(10 * i)), JobPoll::Progress { .. }));
+        assert!(job.job_id().is_none());
+    }
+    farm.0.lock().unwrap().hubs[1].submit_error = None;
+    job.poll_at(now + Duration::from_secs(120));
+    assert!(job.job_id().is_some());
+    job.cancel();
+    farm.0.lock().unwrap().hubs[1].submit_error = Some(AssetAiError::Busy);
+    job.start(Domain::Image, image(None, None), Want::All).unwrap();
+    job.cancel();
+    let routes = farm.0.lock().unwrap().routes;
+    assert!(matches!(job.poll_at(now + Duration::from_secs(240)), JobPoll::Pending));
+    assert_eq!(farm.0.lock().unwrap().routes, routes);
+}
+
+#[test]
 fn proven_pre_admission_overload_reroutes_but_similar_http_prose_does_not() {
     const REASON: &str = "admission-overloaded: HTTP server overloaded before job admission";
     for proven in [true, false] {
@@ -539,7 +658,7 @@ fn proven_pre_admission_overload_reroutes_but_similar_http_prose_does_not() {
         assert_eq!(state.hubs[1].requests.len(), usize::from(proven));
         if proven {
             assert_eq!(state.hubs[0].attempts[0].serialize_json(), state.hubs[1].requests[0].serialize_json());
-            assert!(executor.refusals[0].1.contains("admission-overloaded:"));
+            assert!(executor.pending_stage.as_deref().unwrap().contains("admission-overloaded:"));
         }
     }
 }
@@ -611,6 +730,42 @@ mod lease_protocol_tests {
     }
 
     #[test]
+    fn installed_only_auto_video_keeps_all_vram_tiers() {
+        let tiers = [
+            ("large", "fasth3-4step", 96, "loaded"),
+            ("small", "fasth3-4step-q4-24g", 24, "ready"),
+            ("medium", "minimax-h3-nvfp4-32g", 32, "ready"),
+        ];
+        let mut nodes: Vec<_> = tiers.iter().map(|&(host, id, gib, state)| {
+            let mut node = snapshot(host, "0.3.0", state);
+            let health = node.health.as_mut().unwrap();
+            health.vram_free_mb = Some(gib * 1024);
+            health.vram_total_mb = health.vram_free_mb;
+            let spec = crate::registry::embedded_registry().find(id).unwrap();
+            let model = &mut node.models[0];
+            model.id = id.into();
+            model.domain = "video".into();
+            model.backend = spec.backend.clone();
+            model.vram_gb = spec.vram_gb;
+            node
+        }).collect();
+        let route = |nodes: &[fleet::BoxSnapshot], any_model, expected: usize| {
+            let request = GenerateRequestJson { any_model, ..leased_request("") };
+            let pick = FleetRouter { installed_only: true }.route_snapshots_with_diagnosis(
+                nodes.to_vec(), "video", &request, |_, _| "no installed tier".into(),
+            ).unwrap();
+            assert_eq!(pick.base_url, nodes[expected].base_url);
+            assert_eq!(pick.model, tiers[expected].1);
+        };
+        route(&nodes, Some(true), 0);
+        nodes[0].health.as_mut().unwrap().jobs_pending = Some(1);
+        route(&nodes, Some(true), 1);
+        route(&nodes, None, 0);
+        nodes[1].health.as_mut().unwrap().jobs_pending = Some(1);
+        route(&nodes, Some(true), 2);
+    }
+
+    #[test]
     fn leased_routes_skip_a_loaded_old_node_for_a_compatible_ready_node() {
         let nodes = vec![snapshot("192.0.2.93", "0.2.0", "loaded"), snapshot("192.0.2.59", "0.3.0", "ready")];
         // The old node would otherwise win on loaded-model affinity.
@@ -628,7 +783,7 @@ mod lease_protocol_tests {
     #[test]
     fn an_old_only_fleet_reports_the_node_and_required_upgrade() {
         let error = route_generation(vec![snapshot("192.0.2.93", "0.2.0", "loaded")], "image", &leased_request("flux1-schnell")).unwrap_err();
-        assert!(error.contains("192.0.2.93"), "{error}");
+        assert!(error.contains("node 93"), "{error}");
         assert!(error.contains("0.2.0"), "{error}");
         assert!(error.contains("upgrade AIHub to 0.3.0 or newer"), "{error}");
         assert!(error.contains("keepalive"), "{error}");
@@ -642,7 +797,7 @@ mod lease_protocol_tests {
         let mut wrong_service = snapshot("192.0.2.12", "0.3.0", "loaded");
         wrong_service.health.as_mut().unwrap().service = "other-service".into();
         let error = route_generation(vec![absent, unknown, wrong_service], "image", &leased_request("flux1-schnell")).unwrap_err();
-        assert!(error.contains("192.0.2.10:8123: cannot verify job leases") || error.contains("192.0.2.10: cannot verify job leases"), "{error}");
+        assert!(error.contains("node 10: cannot verify job leases"), "{error}");
         assert!(error.contains("/health is unavailable"), "{error}");
         assert!(error.contains("development"), "{error}");
         assert!(error.contains("does not identify an AIHub service"), "{error}");
@@ -874,6 +1029,113 @@ mod transport_tests {
     }
 }
 
+mod fleet_diagnostics {
+    use super::*;
+    use crate::fleet_report::{diagnose_with, parse_known_nodes, FleetReport, NodeReport, NodeStatus, NETWORKING_OFF};
+
+    fn models(state: &str) -> Vec<ModelInfoJson> {
+        vec![ModelInfoJson::deserialize_json(&format!(
+            r#"{{"id":"trellis-2","domain":"mesh","backend":"mesh","available":true,"gated":false,"state":"{state}"}}"#
+        )).unwrap()]
+    }
+
+    #[test]
+    fn roster_keeps_disabled_build_nodes_and_applies_explicit_skips() {
+        let nodes = parse_known_nodes(
+            "# roster\nalpha addr=192.0.2.1 dev=off # still an AI node\n\
+             beta arch=x64 addr=192.0.2.2\nmissing dev=on\nskipped addr=192.0.2.3\n\
+             duplicate addr=192.0.2.1\n",
+            "192.0.2.2:8123, 192.0.2.4:9000, worker.example:8123, skipped.example",
+            "skipped,skipped.example",
+        );
+        assert_eq!(nodes.iter().map(|n| (n.label.as_str(), n.base_url_or_addr.as_str())).collect::<Vec<_>>(), vec![
+            ("alpha", "192.0.2.1"), ("beta", "192.0.2.2"),
+            ("192.0.2.4:9000", "192.0.2.4:9000"), ("worker.example:8123", "worker.example:8123"),
+        ]);
+        assert!(parse_known_nodes("alpha addr=192.0.2.1", "192.0.2.1:8123", "alpha").is_empty());
+    }
+
+    #[test]
+    fn routing_diagnosis_names_every_missing_node_and_its_remedy() {
+        let roster = parse_known_nodes("heard addr=192.0.2.1\nrefused addr=192.0.2.2\noffline addr=192.0.2.3\ndenied addr=192.0.2.4", "", "");
+        let mut heard = fleet::BoxSnapshot::new("https://192.0.2.1:8123");
+        heard.models = models("absent");
+        let mut probed = Vec::new();
+        let report = diagnose_with("trellis-2", "mesh", &[heard], &roster, None, |node| {
+            probed.push(node.label.clone());
+            Err(match node.label.as_str() {
+                "refused" => NodeStatus::Refusing,
+                "offline" => NodeStatus::Unreachable,
+                "denied" => NodeStatus::NotAuthorised("HTTP 403".into()),
+                _ => panic!("already heard node must not be probed"),
+            })
+        });
+        assert_eq!(probed, ["refused", "offline", "denied"]);
+        let text = report.render("trellis-2");
+        assert!(text.starts_with("no LAN AI Hub node has trellis-2 installed\nHeard 1 of 4 known fleet nodes."), "{text}");
+        for (label, reason, fix) in [
+            ("heard", "not installed", "Install trellis-2 in that node's AI Hub models"),
+            ("refused", "TCP refused", "ai_hub_role = server"),
+            ("offline", "unreachable", "Check the machine is on"),
+            ("denied", "HTTP 403", "fleet credential"),
+        ] {
+            let line = text.lines().find(|line| line.contains(&format!("{label} ("))).unwrap();
+            assert!(line.contains(reason) && line.contains(fix), "{line}");
+            if label != "heard" { assert!(line.starts_with("NOT heard:")); }
+        }
+        assert!(text.contains("networked_ai_hub = on"));
+        assert!(text.contains("restart its hub"));
+        assert!(text.contains("What to do:"));
+    }
+
+    #[test]
+    fn discovery_off_is_the_first_line_and_no_node_is_truncated() {
+        let report = FleetReport {
+            discovery_off: Some(NETWORKING_OFF.into()),
+            unheard: (1..=8).map(|i| NodeReport {
+                label: format!("node-{i}"), base_url_or_addr: format!("192.0.2.{i}"),
+                status: NodeStatus::NoAnswer("/models did not answer".into()), models: vec![],
+            }).collect(),
+            ..Default::default()
+        };
+        let text = report.render("trellis-2");
+        assert_eq!(text.lines().next(), Some(NETWORKING_OFF));
+        assert!(text.contains("Heard 0 of 8 known fleet nodes."));
+        for i in 1..=8 {
+            let line = text.lines().find(|line| line.contains(&format!("node-{i} ("))).unwrap();
+            assert!(line.contains("/models did not answer") && line.contains("restart its hub"), "{line}");
+        }
+    }
+
+    #[test]
+    fn direct_answers_count_as_heard_and_installing_nodes_say_to_wait() {
+        let roster = parse_known_nodes("ready addr=192.0.2.1\ninstalling addr=192.0.2.2", "", "");
+        let report = diagnose_with("trellis-2", "mesh", &[], &roster, None, |node| {
+            Ok(models(if node.label == "ready" { "loaded" } else { "downloading" }))
+        });
+        assert!(report.unheard.is_empty());
+        assert_eq!(report.heard[0].status, NodeStatus::Ready);
+        assert_eq!(report.heard[1].status, NodeStatus::Installing("downloading".into()));
+        let text = report.render("trellis-2");
+        assert!(text.contains("Heard 2 of 2 known fleet nodes."));
+        assert!(text.contains("Wait for trellis-2 to finish installing"));
+        assert!(text.contains("Retry routing"));
+    }
+
+    #[test]
+    fn a_failed_generation_route_keeps_its_reason_and_full_diagnosis() {
+        let mut snapshot = fleet::BoxSnapshot::new("https://192.0.2.1:8123");
+        snapshot.models = models("absent");
+        let request = GenerateRequestJson { model: "trellis-2".into(), input_b64: Some("image".into()), ..Default::default() };
+        let error = FleetRouter::default().route_snapshots_with_diagnosis(vec![snapshot], "mesh", &request,
+            |heard, model| diagnose_with(model, "mesh", heard, &[], None, |_| panic!("no probe needed")).render(model)
+        ).err().unwrap();
+        assert!(error.starts_with("no LAN AI Hub node has trellis-2 installed"), "{error}");
+        assert!(error.contains("Heard 1 of 1 known fleet nodes."), "{error}");
+        assert!(error.contains("Routing reason:"), "{error}");
+    }
+}
+
 mod tables {
     use super::*;
     use crate::registry::request_problem;
@@ -899,8 +1161,10 @@ mod tables {
         assert_eq!(fleet::installed_model(&offers, "image", "kokoro"), None);
         assert_eq!(fleet::installed_model(&[], "image", ""), None);
         // Nothing installed is not routed, and the reason names the model.
-        let error = FleetRouter { installed_only: true }.route_snapshots(offers.clone(), "image",
-            &GenerateRequestJson { model: "flux1-dev".into(), ..Default::default() }).err().unwrap();
+        let error = FleetRouter { installed_only: true }.route_snapshots_with_diagnosis(offers.clone(), "image",
+            &GenerateRequestJson { model: "flux1-dev".into(), ..Default::default() },
+            |snapshots, model| crate::fleet_report::diagnose_with(model, "image", snapshots, &[], None,
+                |_| unreachable!("the supplied snapshots contain model lists")).render(model)).err().unwrap();
         assert!(error.contains("no LAN AI Hub node has flux1-dev installed"), "{error}");
     }
 

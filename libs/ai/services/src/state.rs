@@ -5,7 +5,7 @@
 //! panel a reference to its state each frame.
 
 use crate::card::Card;
-use crate::wire::ToolOutcome;
+use crate::wire::{TaskCard, ToolOutcome};
 
 /// Where the conversation is right now.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -49,6 +49,16 @@ pub enum ProviderChoice {
 /// `claude_cli::MODEL_ID`): a cloud model, whichever hub relays it.
 pub const HUB_CLAUDE_MODEL: &str = "claude-cli";
 
+/// A `Hub` model id that is the hub's Claude: `claude-cli` (`Some(None)`, the default Claude
+/// model) or `claude-cli:<id>` (`Some(Some(id))`, that Claude model, as the CLI rows name theirs).
+/// `None` for every other hub model.
+pub fn hub_claude_pick(model: &str) -> Option<Option<&str>> {
+    match model.strip_prefix(HUB_CLAUDE_MODEL)? {
+        "" => Some(None),
+        rest => rest.strip_prefix(':').map(Some),
+    }
+}
+
 impl ProviderChoice {
     pub fn slug(&self) -> String {
         match self {
@@ -83,7 +93,7 @@ impl ProviderChoice {
     pub fn is_cloud(&self) -> bool {
         match self {
             ProviderChoice::Local => false,
-            ProviderChoice::Hub(model) => model == HUB_CLAUDE_MODEL,
+            ProviderChoice::Hub(model) => hub_claude_pick(model).is_some(),
             ProviderChoice::Cloud(slug) => slug != "none",
         }
     }
@@ -158,6 +168,9 @@ pub struct ToolEntry {
     /// The settings card of a parked request: its fields, filled from the
     /// call's arguments. `None` for every other call.
     pub card: Option<Card>,
+    /// The call's task card (an AI hub job's picture, stage, host and, once done, what
+    /// came of it): drawn in place of the one-line row. `None` for a plain call.
+    pub task: Option<TaskCard>,
 }
 
 /// A one-click starting point in the empty conversation: clicking it opens
@@ -198,11 +211,27 @@ pub struct Target {
     /// One or a few lines the host keeps current: the page, the document,
     /// the selection.
     pub context: String,
-    /// The element the person picked on the page, as the panel shows it
-    /// under the context line ("title text · slides/stack.splash:206");
-    /// its details go in `context`. The panel's clear button asks the host
-    /// to deselect it (`AiChatPanelAction::SelectionCleared`).
-    pub selection: Option<String>,
+    /// What the person picked on the page to point the model at, as chips on
+    /// the composer. Each line sent while they are there carries them in the
+    /// transcript, and their details go to the model with it. The host keeps
+    /// the list; the panel tells it when the person removes or hovers a chip
+    /// (`AiChatPanelAction::AttachmentRemoved` / `AttachmentHovered`).
+    pub attachments: Vec<Attachment>,
+}
+
+/// One thing the person pointed at on the page: a chip on the composer.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Attachment {
+    /// The host's own name for it: what the panel says back when the chip is
+    /// removed or hovered.
+    pub id: String,
+    /// What the chip shows ("knob", "crease body + knob").
+    pub label: String,
+    /// What kind of thing it is, the chip's first word ("edit", "crease").
+    pub kind: String,
+    /// What the model is told about it with the person's line: what to write,
+    /// what it is, where. Empty: the label alone.
+    pub detail: String,
 }
 
 /// One asynchronous service publication shown as its own card. It is sent
@@ -219,10 +248,24 @@ pub struct EventEntry {
     pub final_: bool,
 }
 
+/// Whether this visible line belongs to the model's conversation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LineDelivery {
+    Sent,
+    Stopped,
+    /// The line reached the model (it answered or called tools), then the turn ended on an error.
+    Failed,
+    /// The line never took effect (rejected before any reply or tool call).
+    /// The note includes any pictures that could not be returned to the composer.
+    NotSent(String),
+}
+
 /// One line of the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
-    User { text: String },
+    /// A line the person sent, with the pictures it carried and what it pointed at
+    /// (the composer's attachments when it was sent).
+    User { text: String, pictures: Vec<crate::pictures::PictureRef>, attachments: Vec<Attachment>, delivery: LineDelivery },
     Event(EventEntry),
     /// `streaming` while deltas still arrive; the panel draws the landed
     /// text with markup and the streaming text plain.
@@ -230,6 +273,23 @@ pub enum Entry {
     Tool(ToolEntry),
     /// The engine talking: "Route connected", an error, a refusal.
     System { text: String },
+}
+
+/// The label of a chat no model answers.
+pub const NO_MODEL_LABEL: &str = "No model";
+
+/// What became of one of the person's lines, by its id (the engine's `send`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineFate {
+    /// The model got the line: its turn starts, at once or when the turn it waited behind ended.
+    Started(u64),
+    /// The line never reached the model: a stop dropped it while it waited, or its pictures
+    /// could not be delivered.
+    Dropped(u64),
+    /// The person stopped the running turn (Stop, Escape, New chat, or model swap) after it started.
+    Stopped(u64),
+    /// The running turn ended on a model error after it started.
+    Failed(u64),
 }
 
 /// Everything the panel draws. `generation` bumps on every change so a
@@ -258,6 +318,11 @@ pub struct EngineState {
     pub suggestions: Vec<Suggestion>,
     /// The composer's target chip.
     pub target: Option<Target>,
+    /// Each line's fate, in the order they happened: one entry per line that reached the model
+    /// or was dropped (a started line may later append `Stopped` or `Failed`), none for a console line or a restored one. Append-only for the engine's
+    /// whole life, across new conversations (16 bytes a line), so a reader that keeps its own
+    /// index never misses one, however many happen between two reads.
+    pub line_log: Vec<LineFate>,
     pub generation: u64,
 }
 
@@ -312,6 +377,11 @@ impl EngineState {
     pub fn service(&self, id: &str) -> Option<&ServiceInfo> {
         self.services.iter().find(|s| s.id == id)
     }
+
+    /// Whether a model answers this chat (a line to none fails at once).
+    pub fn has_model(&self) -> bool {
+        self.provider_label != NO_MODEL_LABEL
+    }
 }
 
 #[cfg(test)]
@@ -322,11 +392,11 @@ mod tests {
     fn the_transcript_is_bounded_and_generation_moves() {
         let mut s = EngineState::default();
         for i in 0..(MAX_ENTRIES + 5) {
-            s.push(Entry::User { text: i.to_string() });
+            s.push(Entry::User { text: i.to_string(), pictures: Vec::new(), attachments: Vec::new(), delivery: LineDelivery::Sent });
         }
         assert_eq!(s.entries.len(), MAX_ENTRIES);
         assert_eq!(s.generation, (MAX_ENTRIES + 5) as u64);
-        assert!(matches!(&s.entries[0], Entry::User { text } if text == "5"));
+        assert!(matches!(&s.entries[0], Entry::User { text, .. } if text == "5"));
     }
 
     #[test]
@@ -344,6 +414,7 @@ mod tests {
                 preview: true,
                 expanded: false,
                 card: None,
+                task: None,
             })
         };
         s.push(card("a"));
@@ -366,6 +437,13 @@ mod tests {
         assert_eq!(ProviderChoice::from_slug("hub:"), ProviderChoice::Local);
         assert!(ProviderChoice::Hub("claude-cli".into()).is_cloud() && ProviderChoice::Hub("claude-cli".into()).is_hub());
         assert!(!ProviderChoice::Hub("qwen3.5-4b".into()).is_cloud());
+        // The hub's Claude with its model picked, as the CLI rows name theirs: still a cloud model.
+        let fable = ProviderChoice::from_slug("hub:claude-cli:claude-fable-5-2");
+        assert_eq!(fable, ProviderChoice::Hub("claude-cli:claude-fable-5-2".into()));
+        assert!(fable.is_cloud() && fable.is_hub());
+        assert_eq!(hub_claude_pick("claude-cli:claude-fable-5-2"), Some(Some("claude-fable-5-2")));
+        assert_eq!(hub_claude_pick("claude-cli"), Some(None));
+        assert_eq!(hub_claude_pick("claude-clix"), None);
         assert!(!ProviderChoice::Cloud("none".into()).is_cloud() && ProviderChoice::Cloud("claude-cli".into()).is_cloud());
     }
 }

@@ -302,6 +302,10 @@ fn stage_arith(dump: &Path) -> Result<(), String> {
 // --- main ---------------------------------------------------------------------
 
 fn main() {
+    makepad_diffusion::backend::metal::run_model_worker("h3_vae_encode_validate", model_main)
+}
+
+fn model_main() {
     let args: Vec<String> = std::env::args().collect();
     let mut opts: HashMap<String, String> = HashMap::new();
     let mut key: Option<String> = None;
@@ -329,13 +333,10 @@ fn main() {
         .get("image")
         .map(PathBuf::from)
         .or_else(|| {
-            [
-                r"C:\ai\i2v_input_960x544.png",
-                "local/agent_state/minimax-h3-files/i2v_input_960x544.png",
-            ]
-            .iter()
-            .map(PathBuf::from)
-            .find(|path| path.exists())
+            [r"C:\ai\i2v_input_960x544.png"]
+                .iter()
+                .map(PathBuf::from)
+                .find(|path| path.exists())
         });
 
     let run_stage = |name: &str| stage == "all" || stage == name;

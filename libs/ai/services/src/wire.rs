@@ -41,11 +41,6 @@ use makepad_micro_serde::*;
 
 /// Bytes a service brief may occupy in the system prompt.
 pub const MAX_BRIEF_BYTES: usize = 4 * 1024;
-/// Bytes of a tool description. A tool with many options says what each does
-/// and when to use it; the longest of a large service runs to about a kilobyte.
-pub const MAX_DESCRIPTION_BYTES: usize = 1536;
-/// Bytes of one tool's JSON-schema text.
-pub const MAX_PARAMETERS_BYTES: usize = 8 * 1024;
 /// Tools one service may declare. Studio's F10 service alone carries its
 /// tab, canvas, code, iteration and architecture tools; 128 leaves room for
 /// the architecture view's later waves without folding tools into
@@ -58,18 +53,91 @@ pub const MAX_TOPICS: usize = 16;
 pub const MAX_FILTER_BYTES: usize = 1024;
 /// Bytes of a message's model-facing text.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024;
-/// Bytes of a result's model-facing text; the router truncates past this.
+/// Recommended text budget per page for paginating tools. The combined
+/// wire ceiling for result text and data is [`MAX_RESULT_WIRE_BYTES`].
 pub const MAX_RESULT_BYTES: usize = 16 * 1024;
-/// Combined base64 bytes of a result's PNG images, separate from its text.
+/// Combined base64 bytes of a result's PNG or JPEG images, separate from its text.
 pub const MAX_RESULT_IMAGE_BYTES: usize = 900 * 1024;
-/// Bytes of a result's structured data (JSON).
+/// Recommended structured-data budget per page for [`ToolResult::data`],
+/// which shares [`MAX_RESULT_WIRE_BYTES`] with the text. Hard cap for [`Message::data`].
 pub const MAX_DATA_BYTES: usize = 16 * 1024;
 /// Bytes of a result's transcript note.
 pub const MAX_NOTE_BYTES: usize = 256;
+/// Bytes of a task card's text together ([`TaskCard::bytes`]).
+pub const MAX_TASK_BYTES: usize = 4 * 1024;
 /// Bytes of a service's volatile per-turn context.
 pub const MAX_CONTEXT_BYTES: usize = 2 * 1024;
-/// Bytes of a call's argument JSON.
-pub const MAX_ARGS_BYTES: usize = 16 * 1024;
+/// Bytes of a call's argument JSON: the existing remote OPEN payload capacity
+/// (`libs/remote/src/frame.rs`: 1 MiB minus chan/kind/flags). This is a sanity
+/// check, not a buffer allocation. The remote sender also checks the actual
+/// OPEN payload, including its variable service/routing header, before queueing.
+/// Mirrored by ai-hub's chat_wire::MAX_TOOL_JSON_BYTES (neither data-only
+/// crate depends on the remote transport).
+pub const MAX_ARGS_BYTES: usize = (1 << 20) - 4;
+/// Real wire ceiling for a result's `text` + `data` together, matching
+/// [`MAX_ARGS_BYTES`]. [`ToolResult::bound`] also checks the hosted frame size.
+pub const MAX_RESULT_WIRE_BYTES: usize = MAX_ARGS_BYTES;
+
+// Printable text and valid JSON at most double when quoted. Other text can
+// contain control bytes that take six bytes each, checked by ToolResult::bound.
+const _: () = assert!(
+    MAX_FRAME_BYTES >= 2 * MAX_RESULT_WIRE_BYTES + MAX_RESULT_IMAGE_BYTES + 256 * 1024,
+    "MAX_FRAME_BYTES must hold maximal printable text or JSON at 2x, plus base64 images and envelope"
+);
+
+pub fn arguments_too_large(bytes: usize) -> String {
+    format!("the encoded call is {bytes} bytes; one call carries {MAX_ARGS_BYTES} (including routing fields). Send a smaller first part, then append the rest with the service's edit tool.")
+}
+
+pub fn result_too_large(bytes: usize) -> String {
+    format!("the tool reply is {bytes} bytes; one reply carries {MAX_RESULT_WIRE_BYTES}. Ask for a smaller range or page.")
+}
+
+pub fn result_frame_too_large(bytes: usize) -> String {
+    format!("the JSON-encoded tool reply is {bytes} bytes; one hosted frame carries {MAX_FRAME_BYTES}. Ask for a smaller range or page.")
+}
+
+fn looks_like_json(text: &str) -> bool {
+    let trimmed = text.trim();
+    match trimmed.as_bytes().first() {
+        Some(b'{' | b'[') => true,
+        Some(b'"') => {
+            trimmed.len() >= 2
+                && trimmed.ends_with('"')
+                && makepad_strict_json::parse_picked(
+                    trimmed.as_bytes(),
+                    0,
+                    true,
+                    &|_| makepad_strict_json::Pick::Skip,
+                ).is_ok()
+        }
+        Some(b'-' | b'0'..=b'9' | b't' | b'f' | b'n') => {
+            makepad_strict_json::parse_picked(
+                trimmed.as_bytes(),
+                0,
+                true,
+                &|_| makepad_strict_json::Pick::Skip,
+            ).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Serialized byte length of a JSON string body (excluding quotes) under
+/// `makepad_micro_serde::SerJson for str`: `\n`/`\r`/`\t`/`\`/`"` take 2
+/// bytes and all other ASCII control bytes (`< 0x20`) take 6 (`\u00XX`).
+fn json_escaped_len(s: &str) -> usize {
+    let mut len = s.len();
+    for b in s.bytes() {
+        match b {
+            b'\n' | b'\r' | b'\t' | b'\\' | b'"' => len += 1,
+            0x00..=0x1f => len += 5,
+            _ => {}
+        }
+    }
+    len
+}
+
 /// Longest service id.
 pub const MAX_SERVICE_ID: usize = 24;
 /// Longest tool short name.
@@ -77,33 +145,34 @@ pub const MAX_TOOL_NAME: usize = 32;
 /// Longest call id or endpoint id.
 pub const MAX_ID_BYTES: usize = 64;
 /// Bytes of a whole manifest's text fields together: brief, label and every
-/// tool's and topic's name, description and schema. Sized so a manifest at
-/// every per-field cap still fits ([`MAX_TOOLS`] tools and [`MAX_TOPICS`]
-/// topics, each at [`MAX_DESCRIPTION_BYTES`] + [`MAX_PARAMETERS_BYTES`] +
-/// [`MAX_TOOL_NAME`] + [`MAX_LAYOUT_BYTES`], plus [`MAX_BRIEF_BYTES`] and the
-/// label): about 1.7 million bytes, rounded up to 7 × 256 KiB. The compile-time check below keeps it
-/// consistent with the per-field caps.
+/// tool's and topic's name, description, schema and card layout. This is a
+/// separate raw-text budget in addition to the encoded registration frame cap.
 pub const MAX_MANIFEST_BYTES: usize = 1792 * 1024;
-/// Bytes of one hosted frame. Anything larger is dropped unread. A
-/// `Register` frame carries a whole manifest as JSON, and JSON escaping can
-/// at worst double a text field (every byte a quote or a backslash), so the
-/// frame cap is at least twice [`MAX_MANIFEST_BYTES`] plus envelope room:
-/// a manifest the validator accepts always transports.
+/// Bytes of one hosted frame. The receiver drops larger frames before decoding.
+/// Printable text and valid JSON (including tab, newline and carriage return
+/// whitespace) at most double when escaped. Other control bytes below 0x20
+/// take six bytes. [`ServiceManifest::validate`], [`ServiceManifest::admit`]
+/// and [`ToolResult::bound`] budget for them before the host stamps the frame.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Exact JSON byte overhead of an unstamped `HostedUp { from: None, msg: ServiceUp::Result(_) }`
+/// (`micro_serde` omits `Option::None` struct fields).
+const HOSTED_RESULT_WRAPPER_BYTES: usize = r#"{"wm_ai":{"msg":{"Result":[]}}}"#.len();
+/// Exact worst-case byte growth when the WM stamps `from: Some(EndpointId(...))`
+/// onto an unstamped [`HostedUp`] (adding `"from":["..."],` — 12 bytes plus up to
+/// `2 * MAX_ID_BYTES` for a printable-ASCII opaque id escaped as JSON).
+const MAX_HOSTED_STAMP_BYTES: usize = r#""from":[""],"#.len() + 2 * MAX_ID_BYTES;
+/// Serialized byte ceiling for an unstamped [`HostedUp`] frame so both the WM
+/// and `aichat` (after the WM stamps `from`) stay within [`MAX_FRAME_BYTES`].
+pub(crate) const MAX_UNSTAMPED_FRAME_BYTES: usize = MAX_FRAME_BYTES - MAX_HOSTED_STAMP_BYTES;
 
 /// Bytes the label may occupy (checked in [`ServiceManifest::validate`]).
 const MAX_LABEL_BYTES: usize = 48;
 /// Bytes of one tool's card layout text.
 pub const MAX_LAYOUT_BYTES: usize = 2 * 1024;
-/// Worst-case text bytes of one tool or topic at every per-field cap.
-const MAX_ENTRY_BYTES: usize = MAX_DESCRIPTION_BYTES + MAX_PARAMETERS_BYTES + MAX_TOOL_NAME + MAX_LAYOUT_BYTES;
-const _: () = assert!(
-    MAX_MANIFEST_BYTES >= MAX_TOOLS * MAX_ENTRY_BYTES + MAX_TOPICS * MAX_ENTRY_BYTES + MAX_BRIEF_BYTES + MAX_LABEL_BYTES,
-    "MAX_MANIFEST_BYTES must hold a manifest at every per-field cap"
-);
 const _: () = assert!(
     MAX_FRAME_BYTES >= 2 * MAX_MANIFEST_BYTES + 64 * 1024,
-    "MAX_FRAME_BYTES must hold a JSON-escaped maximal manifest plus its envelope"
+    "MAX_FRAME_BYTES must hold maximal printable manifest text or JSON at 2x plus its envelope"
 );
 /// Bytes of an instance's display name or location line.
 pub const MAX_META_BYTES: usize = 128;
@@ -112,6 +181,9 @@ pub const MAX_META_BYTES: usize = 128;
 /// distinct from the window manager's own `"wm"` key. A protocol
 /// namespace, versioned with the wire — not a product string.
 pub const HOSTED_KEY: &str = "wm_ai";
+
+/// The reason returned to a call whose hosted frame could not be decoded.
+pub const HOSTED_BUILD_MISMATCH: &str = "the app and its host come from different builds, so they cannot read each other's calls: rebuild them together";
 
 /// How much a tool can break.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, SerJson, DeJson)]
@@ -191,6 +263,13 @@ impl CardLayout {
             + self.order.iter().map(|f| f.arg.len() + f.label.len()).sum::<usize>()
             + self.hide.iter().map(String::len).sum::<usize>()
     }
+
+    fn encoded_bytes(&self) -> usize {
+        48 + json_escaped_len(&self.title)
+            + json_escaped_len(&self.confirm)
+            + self.order.iter().map(|f| 24 + json_escaped_len(&f.arg) + json_escaped_len(&f.label)).sum::<usize>()
+            + self.hide.iter().map(|h| 3 + json_escaped_len(h)).sum::<usize>()
+    }
 }
 
 /// One named stream a service may publish.
@@ -212,6 +291,37 @@ impl TopicDef {
     pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
         self.schema = Some(schema.into());
         self
+    }
+
+    fn bytes(&self) -> usize {
+        self.name.len() + self.description.len() + self.schema.as_ref().map_or(0, String::len)
+    }
+
+    fn encoded_bytes(&self) -> usize {
+        44 + json_escaped_len(&self.name)
+            + json_escaped_len(&self.description)
+            + self.schema.as_deref().map_or(0, json_escaped_len)
+    }
+
+    fn problem(&self, service: &str, earlier: &[TopicDef]) -> Option<String> {
+        if !is_ident(&self.name, MAX_TOOL_NAME) {
+            return Some(format!("service '{}' topic '{}' is not [a-z0-9_]{{1,{}}}", service, self.name, MAX_TOOL_NAME));
+        }
+        if earlier.iter().any(|topic| topic.name == self.name) {
+            return Some(format!("service '{}' declares topic '{}' twice", service, self.name));
+        }
+        if self.description.trim().is_empty() {
+            return Some(format!("topic '{}.{}' description is empty after trimming ({} bytes)", service, self.name, self.description.len()));
+        }
+        if let Some(schema) = &self.schema {
+            if let Some(deep) = too_deep(schema) {
+                return Some(format!("topic '{}.{}' schema {deep}", service, self.name));
+            }
+            if !matches!(parse_tool_json(schema), Ok(makepad_strict_json::Value::Obj(_))) {
+                return Some(format!("topic '{}.{}' schema is not a JSON object", service, self.name));
+            }
+        }
+        None
     }
 }
 
@@ -243,6 +353,65 @@ impl ToolDef {
         self.preview = true;
         self
     }
+
+    fn bytes(&self) -> usize {
+        self.name.len() + self.description.len() + self.parameters.len()
+            + self.layout.as_ref().map_or(0, CardLayout::bytes)
+    }
+
+    fn encoded_bytes(&self) -> usize {
+        104 + json_escaped_len(&self.name)
+            + json_escaped_len(&self.description)
+            + json_escaped_len(&self.parameters)
+            + self.layout.as_ref().map_or(0, CardLayout::encoded_bytes)
+    }
+
+    fn problem(&self, service: &str, earlier: &[ToolDef]) -> Option<String> {
+        if !is_ident(&self.name, MAX_TOOL_NAME) {
+            return Some(format!("service '{}' tool '{}' is not [a-z0-9_]{{1,{}}}", service, self.name, MAX_TOOL_NAME));
+        }
+        if earlier.iter().any(|tool| tool.name == self.name) {
+            return Some(format!("service '{}' declares '{}' twice", service, self.name));
+        }
+        if self.description.trim().is_empty() {
+            return Some(format!("tool '{}.{}' description is empty after trimming ({} bytes)", service, self.name, self.description.len()));
+        }
+        if let Some(deep) = too_deep(&self.parameters) {
+            return Some(format!("tool '{}.{}' schema {deep}", service, self.name));
+        }
+        match parse_tool_json(&self.parameters) {
+            Ok(makepad_strict_json::Value::Obj(fields)) => {
+                let is_object = fields
+                    .iter()
+                    .any(|(k, v)| k == "type" && v.as_str() == Some("object"));
+                if !is_object {
+                    return Some(format!("tool '{}.{}' schema must be an argument object (\"type\":\"object\")", service, self.name));
+                }
+            }
+            Ok(_) => return Some(format!("tool '{}.{}' schema is not a JSON object", service, self.name)),
+            Err(e) => return Some(format!("tool '{}.{}' schema does not parse: {e}", service, self.name)),
+        }
+        if let Some(layout) = &self.layout {
+            if layout.bytes() > MAX_LAYOUT_BYTES {
+                return Some(format!("tool '{}.{}' card layout is {} bytes; the cap is {}", service, self.name, layout.bytes(), MAX_LAYOUT_BYTES));
+            }
+        }
+        None
+    }
+}
+
+/// A tool schema (or a call's arguments) as admission, the model adapters and
+/// the providers' tool-call streams read it: `TOOL_JSON_DEPTH` deep, not the
+/// strict parser's default, which real schemas outgrow.
+pub fn parse_tool_json(text: &str) -> Result<makepad_strict_json::Value, &'static str> {
+    makepad_strict_json::parse_depth(text.as_bytes(), makepad_strict_json::TOOL_JSON_DEPTH)
+}
+
+/// Why a schema is refused for its depth, naming the depth and the limit.
+fn too_deep(schema: &str) -> Option<String> {
+    let depth = makepad_strict_json::nesting_depth(schema.as_bytes());
+    (depth > makepad_strict_json::TOOL_JSON_DEPTH)
+        .then(|| format!("nests {depth} levels deep; the limit is {}", makepad_strict_json::TOOL_JSON_DEPTH))
 }
 
 /// Who a service is and what it will do.
@@ -309,77 +478,108 @@ impl ServiceManifest {
                 MAX_TOPICS
             ));
         }
-        let mut total = self.brief.len() + self.label.len();
         for (i, tool) in self.tools.iter().enumerate() {
-            if !is_ident(&tool.name, MAX_TOOL_NAME) {
-                return Err(format!("service '{}' tool '{}' is not [a-z0-9_]{{1,{}}}", self.id, tool.name, MAX_TOOL_NAME));
+            if let Some(problem) = tool.problem(&self.id, &self.tools[..i]) {
+                return Err(problem);
             }
-            if self.tools[..i].iter().any(|t| t.name == tool.name) {
-                return Err(format!("service '{}' declares '{}' twice", self.id, tool.name));
-            }
-            if tool.description.trim().is_empty() || tool.description.len() > MAX_DESCRIPTION_BYTES {
-                return Err(format!("tool '{}.{}' description must be 1..{} bytes", self.id, tool.name, MAX_DESCRIPTION_BYTES));
-            }
-            if tool.parameters.len() > MAX_PARAMETERS_BYTES {
-                return Err(format!("tool '{}.{}' schema is {} bytes; the cap is {}", self.id, tool.name, tool.parameters.len(), MAX_PARAMETERS_BYTES));
-            }
-            match makepad_strict_json::parse(tool.parameters.as_bytes()) {
-                Ok(makepad_strict_json::Value::Obj(fields)) => {
-                    let is_object = fields
-                        .iter()
-                        .any(|(k, v)| k == "type" && v.as_str() == Some("object"));
-                    if !is_object {
-                        return Err(format!("tool '{}.{}' schema must be an argument object (\"type\":\"object\")", self.id, tool.name));
-                    }
-                }
-                Ok(_) => return Err(format!("tool '{}.{}' schema is not a JSON object", self.id, tool.name)),
-                Err(e) => return Err(format!("tool '{}.{}' schema does not parse: {e}", self.id, tool.name)),
-            }
-            if let Some(layout) = &tool.layout {
-                if layout.bytes() > MAX_LAYOUT_BYTES {
-                    return Err(format!("tool '{}.{}' card layout is {} bytes; the cap is {}", self.id, tool.name, layout.bytes(), MAX_LAYOUT_BYTES));
-                }
-                total += layout.bytes();
-            }
-            total += tool.description.len() + tool.parameters.len() + tool.name.len();
         }
         for (i, topic) in self.topics.iter().enumerate() {
-            if !is_ident(&topic.name, MAX_TOOL_NAME) {
-                return Err(format!(
-                    "service '{}' topic '{}' is not [a-z0-9_]{{1,{}}}",
-                    self.id, topic.name, MAX_TOOL_NAME
-                ));
+            if let Some(problem) = topic.problem(&self.id, &self.topics[..i]) {
+                return Err(problem);
             }
-            if self.topics[..i].iter().any(|t| t.name == topic.name) {
-                return Err(format!("service '{}' declares topic '{}' twice", self.id, topic.name));
-            }
-            if topic.description.trim().is_empty() || topic.description.len() > MAX_DESCRIPTION_BYTES {
-                return Err(format!(
-                    "topic '{}.{}' description must be 1..{} bytes",
-                    self.id, topic.name, MAX_DESCRIPTION_BYTES
-                ));
-            }
-            if let Some(schema) = &topic.schema {
-                if schema.len() > MAX_PARAMETERS_BYTES {
-                    return Err(format!(
-                        "topic '{}.{}' schema is {} bytes; the cap is {}",
-                        self.id,
-                        topic.name,
-                        schema.len(),
-                        MAX_PARAMETERS_BYTES
-                    ));
-                }
-                if !matches!(makepad_strict_json::parse(schema.as_bytes()), Ok(makepad_strict_json::Value::Obj(_))) {
-                    return Err(format!("topic '{}.{}' schema is not a JSON object", self.id, topic.name));
-                }
-                total += schema.len();
-            }
-            total += topic.description.len() + topic.name.len();
         }
+        let total = self.bytes();
         if total > MAX_MANIFEST_BYTES {
             return Err(format!("service '{}' manifest is {} bytes; the cap is {}", self.id, total, MAX_MANIFEST_BYTES));
         }
+        let encoded = self.encoded_frame_bytes();
+        if encoded > MAX_UNSTAMPED_FRAME_BYTES {
+            return Err(format!("service '{}' manifest encodes to {} bytes; the frame cap is {}", self.id, encoded, MAX_FRAME_BYTES));
+        }
         Ok(())
+    }
+
+    /// Drop entries with bad names, later duplicates, empty descriptions,
+    /// invalid or too-deep schemas, or oversized layouts. Then drop tools
+    /// and topics past their count caps, then the largest entries until the
+    /// text fits both the manifest cap and the encoded hosted-frame cap. Ties
+    /// drop the later entry, with topics after tools. Remaining entries keep
+    /// their original order. Each removal returns a diagnostic. Only the id,
+    /// label and brief can still fail `validate()`.
+    pub fn admit(&mut self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for tool in std::mem::take(&mut self.tools) {
+            if let Some(problem) = tool.problem(&self.id, &self.tools) {
+                problems.push(format!("ai service '{}': tool '{}' not served: {problem} (entry is {} bytes)", self.id, tool.name, tool.bytes()));
+            } else {
+                self.tools.push(tool);
+            }
+        }
+        for topic in std::mem::take(&mut self.topics) {
+            if let Some(problem) = topic.problem(&self.id, &self.topics) {
+                problems.push(format!("ai service '{}': topic '{}' not served: {problem} (entry is {} bytes)", self.id, topic.name, topic.bytes()));
+            } else {
+                self.topics.push(topic);
+            }
+        }
+        let tool_count = self.tools.len();
+        if tool_count > MAX_TOOLS {
+            for tool in self.tools.drain(MAX_TOOLS..) {
+                problems.push(format!("ai service '{}': tool '{}' not served: {tool_count} tools; the cap is {MAX_TOOLS} (entry is {} bytes)", self.id, tool.name, tool.bytes()));
+            }
+        }
+        let topic_count = self.topics.len();
+        if topic_count > MAX_TOPICS {
+            for topic in self.topics.drain(MAX_TOPICS..) {
+                problems.push(format!("ai service '{}': topic '{}' not served: {topic_count} topics; the cap is {MAX_TOPICS} (entry is {} bytes)", self.id, topic.name, topic.bytes()));
+            }
+        }
+        let mut total = self.bytes();
+        while total > MAX_MANIFEST_BYTES {
+            let largest = self.tools.iter().enumerate()
+                .map(|(index, tool)| (tool.bytes(), false, index))
+                .chain(self.topics.iter().enumerate().map(|(index, topic)| (topic.bytes(), true, index)))
+                .max_by_key(|(bytes, _, _)| *bytes);
+            let Some((bytes, is_topic, index)) = largest else { break };
+            let (kind, name) = if is_topic {
+                ("topic", self.topics.remove(index).name)
+            } else {
+                ("tool", self.tools.remove(index).name)
+            };
+            problems.push(format!("ai service '{}': {kind} '{name}' not served: manifest is {total} bytes; the cap is {MAX_MANIFEST_BYTES} (entry is {bytes} bytes)", self.id));
+            total -= bytes;
+        }
+        let mut encoded = self.encoded_frame_bytes();
+        while encoded > MAX_UNSTAMPED_FRAME_BYTES {
+            let largest = self.tools.iter().enumerate()
+                .map(|(index, tool)| (tool.encoded_bytes(), false, index))
+                .chain(self.topics.iter().enumerate().map(|(index, topic)| (topic.encoded_bytes(), true, index)))
+                .max_by_key(|(bytes, _, _)| *bytes);
+            let Some((bytes, is_topic, index)) = largest else { break };
+            let (kind, name) = if is_topic {
+                ("topic", self.topics.remove(index).name)
+            } else {
+                ("tool", self.tools.remove(index).name)
+            };
+            problems.push(format!("ai service '{}': {kind} '{name}' not served: encoded manifest is {encoded} bytes; the frame cap is {MAX_FRAME_BYTES} (entry encodes to {bytes} bytes)", self.id));
+            encoded -= bytes;
+        }
+        problems
+    }
+
+    fn bytes(&self) -> usize {
+        self.brief.len() + self.label.len()
+            + self.tools.iter().map(ToolDef::bytes).sum::<usize>()
+            + self.topics.iter().map(TopicDef::bytes).sum::<usize>()
+    }
+
+    // Includes the registration envelope and fixed JSON syntax for each entry.
+    fn encoded_frame_bytes(&self) -> usize {
+        160 + json_escaped_len(&self.id)
+            + json_escaped_len(&self.label)
+            + json_escaped_len(&self.brief)
+            + self.tools.iter().map(ToolDef::encoded_bytes).sum::<usize>()
+            + self.topics.iter().map(TopicDef::encoded_bytes).sum::<usize>()
     }
 }
 
@@ -515,6 +715,15 @@ pub struct InstanceMeta {
     pub pid: u32,
 }
 
+/// Where a call came from: the conversation's engine (the model, or the person's console
+/// line), or a request to the app from outside the conversation (`makepad-remote app <pid>
+/// call`, an MCP client), with or without a `caller` token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, SerJson, DeJson)]
+pub enum CallOrigin {
+    Conversation,
+    Remote,
+}
+
 /// One call, as the service receives it.
 #[derive(Clone, Debug, PartialEq, SerJson, DeJson)]
 pub struct ServiceCall {
@@ -527,8 +736,10 @@ pub struct ServiceCall {
     pub args: String,
     /// A capability the remote caller presented (`makepad-remote mcp --caller-env`): an app
     /// that scopes what its callers may do (Scope's per-lane token) checks it; others ignore it.
-    /// `None` for the conversation's own calls.
+    /// `None` means no token was presented.
     pub caller: Option<String>,
+    /// Where the call originated, regardless of whether a token was presented.
+    pub origin: CallOrigin,
 }
 
 /// How a call ended.
@@ -589,14 +800,15 @@ pub enum Disposition {
 pub struct ToolResult {
     pub call_id: String,
     pub outcome: ToolOutcome,
-    /// What the model reads. Bounded at [`MAX_RESULT_BYTES`].
+    /// What the model reads. Page at [`MAX_RESULT_BYTES`]. The combined wire
+    /// cap for text and data is [`MAX_RESULT_WIRE_BYTES`].
     pub text: String,
-    /// Structured data for the model or the panel, as JSON text; empty when
-    /// there is none. Bounded at [`MAX_DATA_BYTES`].
+    /// Structured JSON data for the model or panel, empty when absent. Page at
+    /// [`MAX_DATA_BYTES`]. Shares the [`MAX_RESULT_WIRE_BYTES`] wire cap with `text`.
     pub data: String,
     /// One dim transcript line: "planned Dam → Utrecht, 41 min".
     pub note: String,
-    /// PNG images encoded as base64. The app sizes them before replying;
+    /// PNG or JPEG images encoded as base64. The app sizes them before replying;
     /// their combined size is bounded at [`MAX_RESULT_IMAGE_BYTES`].
     pub images: Vec<String>,
     /// Show the service's live preview under this call's card.
@@ -604,6 +816,78 @@ pub struct ToolResult {
     pub disposition: Disposition,
     /// Streams this successful result asks the conversation to join.
     pub subscribe: Vec<SubscriptionRequest>,
+    /// The call's task card as it ended (what was made, its picture, what to do
+    /// with it); `None` for a call that showed none.
+    pub task: Option<TaskCard>,
+}
+
+/// A long task a tool runs (an AI hub job: a picture made into a part, a picture, a song),
+/// as the chat draws it: one card per call with the input picture, a bar, the stage and
+/// Stop, instead of status lines. The service sends it with its progress
+/// ([`ServiceUp::Progress`]) and its result ([`ToolResult::task`]); the share and the
+/// time left come from the progress itself. Bounded at [`MAX_TASK_BYTES`].
+#[derive(Clone, Debug, PartialEq, Default, SerJson, DeJson)]
+pub struct TaskCard {
+    /// What is made, short: "Making a part".
+    pub title: String,
+    /// What it is made from (a file or picture name); the card shortens it, never widens.
+    pub source: String,
+    /// The input picture: the name of a picture sent in this chat, or a PNG file on this
+    /// machine; empty for none.
+    pub picture: String,
+    /// The stage now, in plain words ("shape · 0/21", "meshing").
+    pub stage: String,
+    /// Where it runs, as a machine name ("a node"); never an address.
+    pub host: String,
+    /// The stages so far, oldest first, for the card's tooltip.
+    pub stages: Vec<String>,
+    /// Once done: one line on what came of it ("on the plate as figure").
+    pub result: String,
+    /// Once done: a PNG file of what was made, on this machine; empty for none.
+    pub result_picture: String,
+    /// Once done: what the person can do with it. A click comes back to the panel's host
+    /// with the action's id.
+    pub actions: Vec<TaskAction>,
+}
+
+/// A button on a finished task card.
+#[derive(Clone, Debug, PartialEq, Default, SerJson, DeJson)]
+pub struct TaskAction {
+    /// The service's own id for it, handed back on a click.
+    pub id: String,
+    pub label: String,
+}
+
+impl TaskCard {
+    /// Its text bytes together.
+    pub fn bytes(&self) -> usize {
+        [&self.title, &self.source, &self.picture, &self.stage, &self.host, &self.result, &self.result_picture].iter().map(|t| t.len()).sum::<usize>()
+            + self.stages.iter().map(String::len).sum::<usize>()
+            + self.actions.iter().map(|a| a.id.len() + a.label.len()).sum::<usize>()
+    }
+
+    fn escaped_bytes(&self) -> usize {
+        [&self.title, &self.source, &self.picture, &self.stage, &self.host, &self.result, &self.result_picture]
+            .iter().map(|t| json_escaped_len(t)).sum::<usize>()
+            + self.stages.iter().map(|s| json_escaped_len(s) + 3).sum::<usize>()
+            + self.actions.iter().map(|a| json_escaped_len(&a.id) + json_escaped_len(&a.label) + 24).sum::<usize>()
+    }
+
+    /// Keep it within [`MAX_TASK_BYTES`]: the oldest stages go first, then the actions.
+    pub fn bound(&mut self) {
+        while self.bytes() > MAX_TASK_BYTES && !self.stages.is_empty() {
+            self.stages.remove(0);
+        }
+        if self.bytes() > MAX_TASK_BYTES {
+            self.actions.clear();
+        }
+        for text in [&mut self.title, &mut self.source, &mut self.picture, &mut self.stage, &mut self.host, &mut self.result, &mut self.result_picture] {
+            if text.len() > MAX_NOTE_BYTES * 2 {
+                truncate_to_char_boundary(text, MAX_NOTE_BYTES * 2 - 3);
+                text.push('…');
+            }
+        }
+    }
 }
 
 impl ToolResult {
@@ -618,6 +902,7 @@ impl ToolResult {
             preview: false,
             disposition: Disposition::Continue,
             subscribe: Vec::new(),
+            task: None,
         }
     }
 
@@ -674,10 +959,89 @@ impl ToolResult {
         self
     }
 
-    /// Enforce the caps in place. Truncated text says so at its end, so the
-    /// model knows it is reading a head, not the whole. Data that does not
-    /// fit is dropped whole — a truncated JSON is worse than none.
+    fn bound_note(note: &mut String) {
+        if note.len() > MAX_NOTE_BYTES {
+            truncate_to_char_boundary(note, MAX_NOTE_BYTES - 3);
+            note.push('…');
+        }
+    }
+
+    fn append_images_truncated_note(note: &mut String) {
+        const MARKER: &str = "[images truncated by the router]";
+        if note.len() <= MAX_NOTE_BYTES && note.ends_with(MARKER) {
+            return;
+        }
+        if note.is_empty() {
+            note.push_str(MARKER);
+            return;
+        }
+        if note.len().saturating_add(1 + MARKER.len()) > MAX_NOTE_BYTES {
+            truncate_to_char_boundary(note, MAX_NOTE_BYTES - MARKER.len() - "… ".len());
+            if !note.is_empty() {
+                note.push_str("… ");
+            }
+        } else {
+            note.push(' ');
+        }
+        note.push_str(MARKER);
+    }
+
+    fn may_exceed_frame_cap(&self) -> bool {
+        // Lengths alone usually suffice even at six encoded bytes per input byte.
+        let images_raw: usize = self.images.iter().map(String::len).sum();
+        let subs_raw: usize = self.subscribe.iter()
+            .map(|s| s.topic.len() + s.filter.as_ref().map_or(0, String::len))
+            .sum();
+        let task_raw = self.task.as_ref().map_or(0, TaskCard::bytes);
+        let raw = self.call_id.len() + self.text.len() + self.data.len() + self.note.len() + images_raw + task_raw + subs_raw;
+        let elems = self.images.len().saturating_mul(3)
+            .saturating_add(self.subscribe.len().saturating_mul(64))
+            .saturating_add(self.task.as_ref().map_or(0, |t| {
+                t.stages.len().saturating_mul(3).saturating_add(t.actions.len().saturating_mul(32))
+            }));
+        if raw.saturating_mul(6).saturating_add(elems).saturating_add(512) <= MAX_UNSTAMPED_FRAME_BYTES {
+            return false;
+        }
+        // Count actual escapes before allocating a serialized frame. The 512
+        // bytes cover the fixed wrapper, result and task fields in both estimates.
+        let escaped = json_escaped_len(&self.call_id)
+            .saturating_add(json_escaped_len(&self.text))
+            .saturating_add(json_escaped_len(&self.data))
+            .saturating_add(json_escaped_len(&self.note))
+            .saturating_add(self.images.iter().map(|i| json_escaped_len(i).saturating_add(3)).sum::<usize>())
+            .saturating_add(self.task.as_ref().map_or(0, TaskCard::escaped_bytes))
+            .saturating_add(self.subscribe.iter().map(|s| {
+                json_escaped_len(&s.topic)
+                    .saturating_add(s.filter.as_deref().map_or(0, json_escaped_len))
+                    .saturating_add(64)
+            }).sum::<usize>())
+            .saturating_add(512);
+        escaped > MAX_UNSTAMPED_FRAME_BYTES
+    }
+
+    fn hosted_frame_bytes(&self) -> usize {
+        self.serialize_json().len().saturating_add(HOSTED_RESULT_WRAPPER_BYTES)
+    }
+
+    /// Enforce the wire and hosted-frame caps in place without truncating
+    /// `text` mid-payload. If `text` exceeds [`MAX_RESULT_WIRE_BYTES`], the
+    /// result becomes [`ToolOutcome::Failed`] carrying [`result_too_large`].
+    /// Otherwise excess images are dropped (recording the marker in `note`
+    /// when `text` looks like JSON or is within the marker length of the wire
+    /// cap), `data` pushing `text + data` past [`MAX_RESULT_WIRE_BYTES`] is
+    /// dropped whole, `note` is bounded at [`MAX_NOTE_BYTES`], and any `task`
+    /// is bounded in place. Finally, if JSON escaping (up to 6x for control
+    /// bytes `< 0x20`) would push the unstamped [`HostedUp`] frame past
+    /// `MAX_UNSTAMPED_FRAME_BYTES`, `data` and then trailing `images` are
+    /// shed; if still over, the result becomes [`ToolOutcome::Failed`]
+    /// carrying [`result_frame_too_large`].
     pub fn bound(&mut self) {
+        if self.text.len() > MAX_RESULT_WIRE_BYTES {
+            let bytes = self.text.len();
+            let call_id = std::mem::take(&mut self.call_id);
+            *self = ToolResult::failed(call_id, result_too_large(bytes));
+            return;
+        }
         let count = self.images.len();
         let mut remaining = MAX_RESULT_IMAGE_BYTES;
         self.images.retain(|image| {
@@ -687,19 +1051,50 @@ impl ToolResult {
             remaining -= image.len();
             true
         });
-        if self.images.len() != count {
-            self.text.push_str("\n…[images truncated by the router]");
+        let images_dropped = self.images.len() != count;
+        if images_dropped {
+            const MARKER: &str = "\n…[images truncated by the router]";
+            if looks_like_json(&self.text)
+                || self.text.len().saturating_add(MARKER.len()) > MAX_RESULT_WIRE_BYTES
+            {
+                Self::append_images_truncated_note(&mut self.note);
+            } else {
+                self.text.push_str(MARKER);
+            }
         }
-        if self.text.len() > MAX_RESULT_BYTES {
-            truncate_to_char_boundary(&mut self.text, MAX_RESULT_BYTES - 32);
-            self.text.push_str("\n…[truncated by the router]");
-        }
-        if self.data.len() > MAX_DATA_BYTES {
+        if self.text.len().saturating_add(self.data.len()) > MAX_RESULT_WIRE_BYTES {
             self.data.clear();
         }
-        if self.note.len() > MAX_NOTE_BYTES {
-            truncate_to_char_boundary(&mut self.note, MAX_NOTE_BYTES - 3);
-            self.note.push('…');
+        Self::bound_note(&mut self.note);
+        if let Some(task) = &mut self.task {
+            task.bound();
+        }
+        if self.may_exceed_frame_cap() {
+            let mut encoded = self.hosted_frame_bytes();
+            if encoded > MAX_UNSTAMPED_FRAME_BYTES && !self.data.is_empty() {
+                self.data.clear();
+                encoded = self.hosted_frame_bytes();
+            }
+            if encoded > MAX_UNSTAMPED_FRAME_BYTES && !self.images.is_empty() {
+                let mut marked = images_dropped;
+                while encoded > MAX_UNSTAMPED_FRAME_BYTES {
+                    let Some(img) = self.images.last() else { break };
+                    let saved = json_escaped_len(img) + 2 + usize::from(self.images.len() > 1);
+                    self.images.pop();
+                    encoded -= saved;
+                    if !marked {
+                        let before_note = json_escaped_len(&self.note);
+                        Self::append_images_truncated_note(&mut self.note);
+                        encoded = encoded - before_note + json_escaped_len(&self.note);
+                        marked = true;
+                    }
+                }
+                encoded = self.hosted_frame_bytes();
+            }
+            if encoded > MAX_UNSTAMPED_FRAME_BYTES {
+                let call_id = std::mem::take(&mut self.call_id);
+                *self = ToolResult::failed(call_id, result_frame_too_large(encoded));
+            }
         }
     }
 }
@@ -720,8 +1115,11 @@ pub enum ServiceUp {
     /// after a reload is fine).
     Register { manifest: ServiceManifest, port_tag: u32 },
     Result(ToolResult),
-    /// A long call is still alive. Resets the router's deadline.
-    Progress { call_id: String, note: String, permille: u16 },
+    /// A long call is still alive. Resets the router's deadline. `task`: the
+    /// call's task card now (the chat draws it in place of the note). It is not
+    /// the variant's last field: the JSON writer leaves a comma after a last
+    /// absent Option of an enum variant.
+    Progress { call_id: String, task: Option<TaskCard>, note: String, permille: u16 },
     Context(ServiceContext),
     /// A publication for a subscription the engine created.
     Message {
@@ -735,6 +1133,7 @@ pub enum ServiceUp {
     /// Going away on purpose (the host also forgets a service whose
     /// transport dies).
     Unregister,
+    ConfirmAnswer { call_id: String, allow: bool },
 }
 
 /// Engine → service.
@@ -752,6 +1151,7 @@ pub enum ServiceDown {
     /// The host's chat pane is showing (or not). Informational: an
     /// embedded panel may hide itself while the desktop one is up.
     ChatOpen { open: bool },
+    Confirm { call_id: String, tool: String, args: String },
 }
 
 impl ServiceUp {
@@ -765,17 +1165,17 @@ impl ServiceUp {
                 if !is_opaque_id(&r.call_id) {
                     return Err("result: bad call id".into());
                 }
-                if r.text.len() > MAX_RESULT_BYTES + 64 {
-                    return Err("result: text over cap".into());
-                }
-                if r.data.len() > MAX_DATA_BYTES {
-                    return Err("result: data over cap".into());
+                if r.text.len().saturating_add(r.data.len()) > MAX_RESULT_WIRE_BYTES {
+                    return Err("result: payload over wire cap".into());
                 }
                 if r.images.iter().fold(0usize, |bytes, image| bytes.saturating_add(image.len())) > MAX_RESULT_IMAGE_BYTES {
                     return Err("result: images over cap".into());
                 }
                 if r.note.len() > MAX_NOTE_BYTES + 4 {
                     return Err("result: note over cap".into());
+                }
+                if r.task.as_ref().is_some_and(|t| t.bytes() > MAX_TASK_BYTES + 64) {
+                    return Err("result: task over cap".into());
                 }
                 if r.subscribe.len() > MAX_TOPICS {
                     return Err("result: subscriptions over cap".into());
@@ -785,11 +1185,11 @@ impl ServiceUp {
                 }
                 Ok(())
             }
-            ServiceUp::Progress { call_id, note, permille } => {
+            ServiceUp::Progress { call_id, note, permille, task } => {
                 if !is_opaque_id(call_id) {
                     return Err("progress: bad call id".into());
                 }
-                if note.len() > MAX_NOTE_BYTES + 4 || *permille > 1000 {
+                if note.len() > MAX_NOTE_BYTES + 4 || *permille > 1000 || task.as_ref().is_some_and(|t| t.bytes() > MAX_TASK_BYTES + 64) {
                     return Err("progress: over cap".into());
                 }
                 Ok(())
@@ -820,7 +1220,8 @@ impl ServiceUp {
                 }
                 Ok(())
             }
-            ServiceUp::Unregister => Ok(()),
+            ServiceUp::ConfirmAnswer { call_id, .. } if !is_opaque_id(call_id) => Err("confirm answer: bad call id".into()),
+            ServiceUp::ConfirmAnswer { .. } | ServiceUp::Unregister => Ok(()),
         }
     }
 }
@@ -835,15 +1236,15 @@ impl ServiceDown {
                 }
                 Ok(())
             }
-            ServiceDown::Call(c) => {
-                if !is_opaque_id(&c.call_id) {
+            ServiceDown::Call(ServiceCall { call_id, tool, args, .. }) | ServiceDown::Confirm { call_id, tool, args } => {
+                if !is_opaque_id(call_id) {
                     return Err("call: bad call id".into());
                 }
-                if !is_ident(&c.tool, MAX_TOOL_NAME) {
+                if !is_ident(tool, MAX_TOOL_NAME) {
                     return Err("call: bad tool name".into());
                 }
-                if c.args.len() > MAX_ARGS_BYTES {
-                    return Err("call: args over cap".into());
+                if args.len() > MAX_ARGS_BYTES {
+                    return Err(arguments_too_large(args.len()));
                 }
                 Ok(())
             }
@@ -912,6 +1313,86 @@ struct DownEnvelope {
     wm_ai: HostedDown,
 }
 
+/// Which frame shape a [`RejectedFrame`] carried, read only to decide whether
+/// a caller is waiting for an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectedKind {
+    Call,
+    Result,
+    Progress,
+    Other,
+}
+
+/// A refused hosted frame. Only a typed decode failure is a wire mismatch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RejectedFrame {
+    pub error: String,
+    pub mismatch: bool,
+    pub kind: RejectedKind,
+    pub endpoint: Option<String>,
+    pub call_id: Option<String>,
+}
+
+enum Direction {
+    Up,
+    Down,
+}
+
+fn parse_hosted<T>(
+    json: &str,
+    direction: Direction,
+    decode: impl FnOnce() -> Result<T, DeJsonErr>,
+    validate: impl FnOnce(&T) -> Result<(), String>,
+) -> Option<Result<T, RejectedFrame>> {
+    if !json.contains("\"wm_ai\"") {
+        return None;
+    }
+    if json.len() > MAX_FRAME_BYTES {
+        return Some(Err(RejectedFrame {
+            error: format!("hosted frame is {} bytes; the cap is {MAX_FRAME_BYTES}", json.len()),
+            mismatch: false,
+            kind: RejectedKind::Other,
+            endpoint: None,
+            call_id: None,
+        }));
+    }
+    let (error, mismatch) = match decode() {
+        Ok(frame) => match validate(&frame) {
+            Ok(()) => return Some(Ok(frame)),
+            Err(error) => (error, false),
+        },
+        Err(error) => (error.to_string(), true),
+    };
+
+    // Only the address, frame kind and call id can be used from a rejected frame.
+    let root = makepad_strict_json::parse(json.as_bytes()).ok();
+    let envelope = root.as_ref().and_then(|root| root.get(HOSTED_KEY));
+    let msg = envelope.and_then(|frame| frame.get("msg"));
+    let tuple_arg = |variant: &str| msg?.get(variant)?.as_arr()?.first();
+    let (address, kind, payload) = match direction {
+        Direction::Down => match tuple_arg("Call") {
+            Some(payload) => ("to", RejectedKind::Call, Some(payload)),
+            None => ("to", RejectedKind::Other, None),
+        },
+        Direction::Up => match tuple_arg("Result") {
+            Some(payload) => ("from", RejectedKind::Result, Some(payload)),
+            None => match msg.and_then(|msg| msg.get("Progress")) {
+                Some(payload) => ("from", RejectedKind::Progress, Some(payload)),
+                None => ("from", RejectedKind::Other, None),
+            },
+        },
+    };
+    let endpoint = envelope.and_then(|frame| frame.get(address)?.as_arr()?.first()?.as_str());
+    let call_id = payload.and_then(|payload| payload.get("call_id")?.as_str());
+    Some(Err(RejectedFrame {
+        error,
+        mismatch,
+        kind,
+        endpoint: endpoint.map(str::to_owned),
+        call_id: call_id.map(str::to_owned),
+    }))
+}
+
 impl HostedUp {
     /// The hosted frame: `{"wm_ai": {"from": …, "msg": …}}`.
     pub fn to_json(&self) -> String {
@@ -921,12 +1402,17 @@ impl HostedUp {
     /// `None` for frames that are not ours (the window manager's own
     /// `"wm"` envelope, anything else), over the size cap, or invalid.
     pub fn parse(json: &str) -> Option<HostedUp> {
-        if json.len() > MAX_FRAME_BYTES || !json.contains("\"wm_ai\"") {
-            return None;
-        }
-        let up = UpEnvelope::deserialize_json(json).ok()?.wm_ai;
-        up.msg.validate().ok()?;
-        Some(up)
+        Self::parse_checked(json)?.ok()
+    }
+
+    /// `None` for a foreign frame, otherwise the accepted frame or its refusal.
+    pub fn parse_checked(json: &str) -> Option<Result<HostedUp, RejectedFrame>> {
+        parse_hosted(
+            json,
+            Direction::Up,
+            || UpEnvelope::deserialize_json(json).map(|envelope| envelope.wm_ai),
+            |up| up.msg.validate(),
+        )
     }
 }
 
@@ -936,12 +1422,17 @@ impl HostedDown {
     }
 
     pub fn parse(json: &str) -> Option<HostedDown> {
-        if json.len() > MAX_FRAME_BYTES || !json.contains("\"wm_ai\"") {
-            return None;
-        }
-        let down = DownEnvelope::deserialize_json(json).ok()?.wm_ai;
-        down.msg.validate().ok()?;
-        Some(down)
+        Self::parse_checked(json)?.ok()
+    }
+
+    /// `None` for a foreign frame, otherwise the accepted frame or its refusal.
+    pub fn parse_checked(json: &str) -> Option<Result<HostedDown, RejectedFrame>> {
+        parse_hosted(
+            json,
+            Direction::Down,
+            || DownEnvelope::deserialize_json(json).map(|envelope| envelope.wm_ai),
+            |down| down.msg.validate(),
+        )
     }
 }
 
@@ -1001,7 +1492,7 @@ impl AppRequest {
                     .join(" ");
                 let args = if body.trim().is_empty() { "{}".to_string() } else { body.trim().to_string() };
                 if args.len() > MAX_ARGS_BYTES {
-                    return Err("call: the arguments are over the cap".into());
+                    return Err(arguments_too_large(args.len()));
                 }
                 Ok(AppRequest::Call {
                     service: service.to_string(),
@@ -1099,7 +1590,7 @@ mod tests {
             ServiceUp::Result(ToolResult::unavailable("c5", "loading")),
             ServiceUp::Result(ToolResult::cancelled("c6")),
             ServiceUp::Result(ToolResult::timed_out("c7", "60 s").with_disposition(Disposition::EndTurn)),
-            ServiceUp::Progress { call_id: "c1".into(), note: "routing".into(), permille: 500 },
+            ServiceUp::Progress { call_id: "c1".into(), note: "routing".into(), permille: 500, task: None },
             ServiceUp::Context(ServiceContext { text: "[route] gps=…".into() }),
             ServiceUp::Message {
                 sub_id: "s1".into(),
@@ -1128,7 +1619,7 @@ mod tests {
         }
         let downs = vec![
             ServiceDown::Registered { port_tag: 1, endpoint: ep("e9") },
-            ServiceDown::Call(ServiceCall { call_id: "c1".into(), tool: "plan".into(), args: r#"{"to":"Utrecht"}"#.into(), caller: None }),
+            ServiceDown::Call(ServiceCall { call_id: "c1".into(), tool: "plan".into(), args: r#"{"to":"Utrecht"}"#.into(), caller: None, origin: CallOrigin::Conversation }),
             ServiceDown::Cancel { call_id: "c1".into() },
             ServiceDown::Subscribe {
                 sub_id: "s1".into(),
@@ -1151,19 +1642,65 @@ mod tests {
     fn foreign_oversized_and_invalid_frames_are_refused_before_use() {
         assert_eq!(HostedUp::parse(r#"{"wm":{"Close":{}}}"#), None);
         assert_eq!(HostedDown::parse(r#"{"wm":{"Adopted":{}}}"#), None);
+        assert!(HostedUp::parse_checked(r#"{"wm":{"Close":{}}}"#).is_none());
+        assert!(HostedDown::parse_checked(r#"{"wm":{"Adopted":{}}}"#).is_none());
         assert_eq!(HostedUp::parse("not json"), None);
         let huge = format!(
             "{{\"wm_ai\":{{\"from\":null,\"msg\":{{\"Unregister\":{{}}}}}},\"pad\":\"{}\"}}",
             "x".repeat(MAX_FRAME_BYTES)
         );
         assert_eq!(HostedUp::parse(&huge), None);
-        let call = HostedDown {
-            to: Some(ep("e1")),
-            msg: ServiceDown::Call(ServiceCall { call_id: "c1".into(), tool: "plan".into(), args: "x".repeat(MAX_ARGS_BYTES + 1), caller: None }),
+        assert!(!HostedUp::parse_checked(&huge).unwrap().unwrap_err().mismatch);
+        let call = ServiceCall {
+            call_id: "c1".into(), tool: "plan".into(), args: "{}".into(),
+            caller: None, origin: CallOrigin::Conversation,
         };
-        assert_eq!(HostedDown::parse(&call.to_json()), None, "oversized args are dropped, not truncated");
-        let bad = HostedDown { to: None, msg: ServiceDown::Call(ServiceCall { call_id: "c 1".into(), tool: "Plan".into(), args: "{}".into(), caller: None }) };
+        let down = |call| HostedDown { to: Some(ep("e1")), msg: ServiceDown::Call(call) };
+        let missing_origin = down(call).to_json().replace(r#","origin":{"Conversation":[]}"#, "");
+        let rejected = HostedDown::parse_checked(&missing_origin).unwrap().unwrap_err();
+        assert!(rejected.mismatch && rejected.error.contains("origin"), "{rejected:?}");
+        assert_eq!(rejected.endpoint.as_deref(), Some("e1"));
+        assert_eq!(rejected.call_id.as_deref(), Some("c1"));
+        let bad = HostedDown { to: None, msg: ServiceDown::Call(ServiceCall { call_id: "c 1".into(), tool: "Plan".into(), args: "{}".into(), caller: None, origin: CallOrigin::Conversation }) };
         assert_eq!(HostedDown::parse(&bad.to_json()), None);
+    }
+
+    #[test]
+    fn validate_accepts_results_up_to_wire_cap_and_classifies_rejected_kinds() {
+        let json_string = |bytes: usize| format!(r#""{}""#, "x".repeat(bytes - 2));
+        let up = |msg| HostedUp { from: Some(ep("e1")), msg };
+        let result = ToolResult::ok("c1", json_string(64 * 1024), "").with_data(json_string(32 * 1024));
+        let frame = up(ServiceUp::Result(result));
+        assert_eq!(HostedUp::parse(&frame.to_json()), Some(frame), "large JSON text and data round-trip intact");
+
+        let result = ToolResult::ok("c1", "x".repeat(MAX_RESULT_WIRE_BYTES - 2), "").with_data("{}");
+        let mut frame = up(ServiceUp::Result(result));
+        assert_eq!(frame.msg.validate(), Ok(()), "the combined payload can fill the wire cap exactly");
+        let ServiceUp::Result(result) = &mut frame.msg else { unreachable!() };
+        result.text.push('x');
+        let rejected = HostedUp::parse_checked(&frame.to_json()).unwrap().unwrap_err();
+        assert!(!rejected.mismatch, "oversized results are validation failures");
+        assert_eq!(rejected.kind, RejectedKind::Result, "oversized results remain identifiable");
+        assert_eq!(rejected.call_id.as_deref(), Some("c1"), "oversized results retain the call id");
+        assert_eq!(rejected.error, "result: payload over wire cap", "the refusal names the combined cap");
+
+        let progress = up(ServiceUp::Progress { call_id: "c1".into(), note: String::new(), permille: 1001, task: None });
+        let rejected = HostedUp::parse_checked(&progress.to_json()).unwrap().unwrap_err();
+        assert!(!rejected.mismatch, "invalid progress is a validation failure");
+        assert_eq!(rejected.kind, RejectedKind::Progress, "invalid progress remains non-terminal");
+        assert_eq!(rejected.call_id.as_deref(), Some("c1"), "invalid progress retains the call id");
+
+        let call = ServiceCall {
+            call_id: "c1".into(), tool: "plan".into(), args: "x".repeat(MAX_ARGS_BYTES + 1),
+            caller: None, origin: CallOrigin::Conversation,
+        };
+        let oversized = HostedDown { to: Some(ep("e1")), msg: ServiceDown::Call(call) }.to_json();
+        assert_eq!(HostedDown::parse(&oversized), None, "oversized arguments are refused in full");
+        let rejected = HostedDown::parse_checked(&oversized).unwrap().unwrap_err();
+        assert!(!rejected.mismatch, "oversized calls are validation failures");
+        assert_eq!(rejected.kind, RejectedKind::Call, "oversized calls remain identifiable");
+        assert_eq!(rejected.call_id.as_deref(), Some("c1"), "oversized calls retain the call id");
+        assert_eq!(rejected.error, arguments_too_large(MAX_ARGS_BYTES + 1), "the refusal gives the encoded argument size");
     }
 
     #[test]
@@ -1184,12 +1721,33 @@ mod tests {
         let mut dup = route();
         dup.tools.push(dup.tools[0].clone());
         assert!(dup.validate().unwrap_err().contains("twice"));
+        assert_eq!(dup.admit().len(), 1);
+        assert_eq!(dup, route(), "the first tool survives a duplicate");
+        dup.topics.push(dup.topics[0].clone());
+        assert_eq!(dup.admit().len(), 1);
+        assert_eq!(dup, route(), "the first topic survives a duplicate");
         let mut schema = route();
         schema.tools[0].parameters = "[]".into();
         assert!(schema.validate().unwrap_err().contains("not a JSON object"));
         let mut not_object = route();
         not_object.tools[0].parameters = r#"{"type":"string"}"#.into();
         assert!(not_object.validate().unwrap_err().contains("argument object"));
+        // Schemas nest past the strict parser's default: a dozen levels are served as declared;
+        // past the tool depth the tool is refused, saying how deep it went and the limit.
+        let nest = |levels: usize| format!(r#"{{"type":"object","properties":{}{{"type":"string"}}{}}}"#,
+            r#"{"a":{"type":"object","properties":"#.repeat(levels), "}}".repeat(levels));
+        let mut deep = route();
+        deep.tools[0].parameters = nest(6);
+        assert_eq!(makepad_strict_json::nesting_depth(deep.tools[0].parameters.as_bytes()), 14);
+        deep.validate().expect("a 14-level schema is served");
+        assert!(deep.clone().admit().is_empty());
+        let mut too_deep = route();
+        too_deep.tools[0].parameters = nest(35);
+        let depth = makepad_strict_json::nesting_depth(too_deep.tools[0].parameters.as_bytes());
+        let why = format!("schema nests {depth} levels deep; the limit is {}", makepad_strict_json::TOOL_JSON_DEPTH);
+        assert!(too_deep.validate().unwrap_err().contains(&why), "{why}");
+        let problems = too_deep.admit();
+        assert!(problems.len() == 1 && problems[0].contains(&why) && problems[0].contains("not served"), "{problems:?}");
         let mut brief = route();
         brief.brief = "x".repeat(MAX_BRIEF_BYTES + 1);
         assert!(brief.validate().unwrap_err().contains("brief"));
@@ -1198,29 +1756,71 @@ mod tests {
             .map(|index| TopicDef::new(format!("topic_{index}"), "Updates."))
             .collect();
         assert!(topics.validate().unwrap_err().contains("17 topics"));
+        let problems = topics.admit();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("topic 'topic_16' not served: 17 topics; the cap is 16"));
+        assert_eq!(topics.topics.len(), MAX_TOPICS);
+        topics.validate().unwrap();
         let mut topic_schema = route();
         topic_schema.topics[0].schema = Some("[]".into());
         assert!(topic_schema.validate().unwrap_err().contains("schema is not a JSON object"));
+
+        let big_tool = sized_tool(0, 16 * 1024);
+        let big_topic = sized_topic(0, 16 * 1024);
+        let mut admitted = route()
+            .with_tool(ToolDef::new("verbose", "d".repeat(4 * 1024), r#"{"type":"object"}"#, Risk::Read))
+            .with_tool(big_tool)
+            .with_topic(big_topic);
+        admitted.topics[0].description = "d".repeat(4 * 1024);
+        admitted.validate().expect("4 KiB descriptions and 16 KiB schemas are valid for tools and topics");
+        let good = admitted.clone();
+        assert!(admitted.admit().is_empty(), "admission keeps large valid schemas");
+        assert_eq!(admitted, good, "good tools, long descriptions and topics stay unchanged");
+
+        let mut empty = route();
+        empty.tools[0].description = " \t\n".into();
+        empty.topics[0].description.clear();
+        assert!(empty.validate().unwrap_err().contains("description is empty after trimming"));
+        let mut names = route();
+        names.tools[0].name = "Bad".into();
+        names.topics[0].name = "long".repeat(MAX_TOOL_NAME);
+        let mut layout = route();
+        layout.tools[0].layout = Some(CardLayout::new("x".repeat(MAX_LAYOUT_BYTES + 1), ""));
+        let mut topic_deep = route();
+        topic_deep.topics[0].schema = Some(nest(35));
+        for mut invalid in [schema, not_object, topic_schema, empty, names, layout, topic_deep] {
+            assert!(!invalid.admit().is_empty());
+            invalid.validate().unwrap();
+            assert!(invalid.admit().is_empty(), "admission is idempotent");
+        }
+        let mut label = route();
+        label.label.clear();
+        for mut invalid in [bad, brief, label] {
+            let original = invalid.clone();
+            assert!(invalid.admit().is_empty(), "service fields are not entries");
+            assert_eq!(invalid, original, "admission leaves service fields alone");
+            assert!(invalid.validate().is_err());
+        }
     }
 
-    /// A tool at every per-field cap: a 32-byte name, a 1536-byte
-    /// description and an 8 KiB schema that is still a valid argument object.
-    fn maximal_tool(index: usize) -> ToolDef {
+    /// A tool at the name and layout caps with a valid argument object of `schema_bytes`.
+    fn sized_tool(index: usize, schema_bytes: usize) -> ToolDef {
         let name = format!("{:_<width$}", format!("t{index}"), width = MAX_TOOL_NAME);
         let head = r#"{"type":"object","properties":{"p":{"type":"string","description":""#;
         let tail = r#""}},"additionalProperties":false}"#;
-        let schema = format!("{head}{}{tail}", "s".repeat(MAX_PARAMETERS_BYTES - head.len() - tail.len()));
-        assert_eq!(schema.len(), MAX_PARAMETERS_BYTES);
-        ToolDef::new(name, "d".repeat(MAX_DESCRIPTION_BYTES), &schema, Risk::Act)
+        let schema = format!("{head}{}{tail}", "s".repeat(schema_bytes - head.len() - tail.len()));
+        assert_eq!(schema.len(), schema_bytes);
+        ToolDef::new(name, "d", &schema, Risk::Act)
             .with_layout(CardLayout::new("c".repeat(MAX_LAYOUT_BYTES), ""))
     }
 
-    fn maximal_topic(index: usize) -> TopicDef {
+    fn sized_topic(index: usize, schema_bytes: usize) -> TopicDef {
         let name = format!("{:_<width$}", format!("p{index}"), width = MAX_TOOL_NAME);
         let head = r#"{"type":"object","properties":{"v":{"type":"string","description":""#;
         let tail = r#""}}}"#;
-        let schema = format!("{head}{}{tail}", "s".repeat(MAX_PARAMETERS_BYTES - head.len() - tail.len()));
-        TopicDef::new(name, "d".repeat(MAX_DESCRIPTION_BYTES)).with_schema(schema)
+        let schema = format!("{head}{}{tail}", "s".repeat(schema_bytes - head.len() - tail.len()));
+        assert_eq!(schema.len(), schema_bytes);
+        TopicDef::new(name, "d").with_schema(schema)
     }
 
     #[test]
@@ -1231,31 +1831,33 @@ mod tests {
         }
         assert_eq!(m.tools.len(), 128);
         assert!(m.validate().is_ok(), "{:?}", m.validate());
-        let over = m.with_tool(ToolDef::new("tool_129", "One too many.", r#"{"type":"object","properties":{}}"#, Risk::Read));
+        let mut over = m.clone().with_tool(ToolDef::new("tool_129", "One too many.", r#"{"type":"object","properties":{}}"#, Risk::Read));
         let err = over.validate().unwrap_err();
         assert!(err.contains("129 tools; the cap is 128"), "{err}");
+        let problems = over.admit();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("tool 'tool_129' not served: 129 tools; the cap is 128"));
+        assert_eq!(over, m, "the earlier tools stay in order");
+        over.validate().unwrap();
     }
 
     #[test]
-    fn a_manifest_at_every_cap_validates_and_transports() {
+    fn a_manifest_at_the_text_cap_validates_and_transports() {
         let mut m = ServiceManifest::new(
             &"s".repeat(MAX_SERVICE_ID),
             &"l".repeat(MAX_LABEL_BYTES),
             &"b".repeat(MAX_BRIEF_BYTES),
         );
         for i in 0..MAX_TOOLS {
-            m = m.with_tool(maximal_tool(i));
+            m = m.with_tool(sized_tool(i, 10 * 1024));
         }
         for i in 0..MAX_TOPICS {
-            m = m.with_topic(maximal_topic(i));
+            m = m.with_topic(sized_topic(i, 10 * 1024));
         }
+        let padding = MAX_MANIFEST_BYTES - m.bytes();
+        m.tools[0].description.push_str(&"\"".repeat(padding));
+        assert_eq!(m.bytes(), MAX_MANIFEST_BYTES);
         assert!(m.validate().is_ok(), "{:?}", m.validate());
-        let text_bytes = m.brief.len()
-            + m.label.len()
-            + m.tools.iter().map(|t| t.name.len() + t.description.len() + t.parameters.len() + t.layout.as_ref().map_or(0, CardLayout::bytes)).sum::<usize>()
-            + m.topics.iter().map(|t| t.name.len() + t.description.len() + t.schema.as_ref().map_or(0, |s| s.len())).sum::<usize>();
-        assert!(text_bytes <= MAX_MANIFEST_BYTES, "{text_bytes} > {MAX_MANIFEST_BYTES}");
-        assert!(text_bytes > MAX_MANIFEST_BYTES * 9 / 10, "the cap is not slack: {text_bytes}");
         // The registration frame of that manifest must survive the frame cap
         // with every quote escaped.
         let up = HostedUp { from: None, msg: ServiceUp::Register { manifest: m.clone(), port_tag: 1 } };
@@ -1265,8 +1867,42 @@ mod tests {
         assert_eq!(parsed.msg, up.msg);
         // One more byte of text and the byte cap, not the tool cap, says no.
         let mut fat = m;
-        fat.brief.push('b');
-        assert!(fat.validate().unwrap_err().contains("brief"));
+        fat.tools[0].description.push('d');
+        assert!(fat.validate().unwrap_err().contains("manifest"));
+        let largest = fat.tools[0].clone();
+        let problems = fat.admit();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains(&format!("tool '{}' not served: manifest is {} bytes", largest.name, MAX_MANIFEST_BYTES + 1)));
+        assert!(problems[0].contains(&format!("entry is {} bytes", largest.bytes())));
+        assert!(fat.tool(&largest.name).is_none());
+        assert_eq!((fat.tools.len(), fat.topics.len()), (MAX_TOOLS - 1, MAX_TOPICS));
+        fat.validate().unwrap();
+
+        // Equal-size entries are removed from the end, across both kinds,
+        // until the total fits. Names, schemas and layouts all count.
+        let mut tied = ServiceManifest::new("service", "Service", "")
+            .with_tool(ToolDef::new("first", "d", r#"{"type":"object"}"#, Risk::Read))
+            .with_tool(ToolDef::new("later", "d", r#"{"type":"object"}"#, Risk::Read)
+                .with_layout(CardLayout::new("Card", "Run")))
+            .with_topic(TopicDef::new("topic", "d").with_schema("{}"));
+        for tool in &mut tied.tools {
+            tool.description = "d".repeat(MAX_MANIFEST_BYTES / 2 - tool.bytes() + 1);
+        }
+        let topic = &mut tied.topics[0];
+        topic.description = "d".repeat(MAX_MANIFEST_BYTES / 2 - topic.bytes() + 1);
+        let problems = tied.admit();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("topic 'topic' not served:"));
+        assert!(problems[1].contains("tool 'later' not served:"));
+        assert_eq!(tied.tools.len(), 1);
+        assert_eq!(tied.tools[0].name, "first");
+        assert!(tied.topics.is_empty());
+        tied.validate().unwrap();
+
+        let mut service_only = ServiceManifest::new("service", "Service", "b".repeat(MAX_MANIFEST_BYTES));
+        assert!(service_only.admit().is_empty());
+        assert_eq!(service_only.brief.len(), MAX_MANIFEST_BYTES);
+        assert!(service_only.validate().unwrap_err().contains("brief"));
         // The frame cap still refuses anything larger than it.
         let huge = format!(
             "{{\"wm_ai\":{{\"from\":null,\"msg\":{{\"Unregister\":{{}}}}}},\"pad\":\"{}\"}}",
@@ -1275,16 +1911,246 @@ mod tests {
         assert_eq!(HostedUp::parse(&huge), None);
     }
 
+    fn json_array(bytes: usize) -> String {
+        format!(r#"["{}"]"#, "x".repeat(bytes - 4))
+    }
+
     #[test]
-    fn a_result_is_bounded_without_splitting_characters() {
-        let mut r = ToolResult::ok("c", "é".repeat(MAX_RESULT_BYTES), "n".repeat(MAX_NOTE_BYTES + 10))
-            .with_data("d".repeat(MAX_DATA_BYTES + 1));
+    fn a_large_json_result_passes_intact_up_to_wire_cap() {
+        let text = json_array(64 * 1024);
+        let data = json_array(32 * 1024);
+        let mut r = ToolResult::ok("c1", &text, "é".repeat(MAX_NOTE_BYTES)).with_data(&data);
         r.bound();
-        assert!(r.text.len() <= MAX_RESULT_BYTES);
-        assert!(r.text.ends_with("[truncated by the router]"));
-        assert!(r.note.len() <= MAX_NOTE_BYTES);
-        assert!(r.note.ends_with('…'));
-        assert!(r.data.is_empty(), "oversized data is dropped whole");
+        assert_eq!(r.outcome, ToolOutcome::Ok, "a large JSON reply succeeds");
+        assert!(r.text == text && r.data == data, "both JSON payloads retain every byte");
+        assert!(parse_tool_json(&r.text).is_ok(), "the model receives valid JSON text");
+        assert!(parse_tool_json(&r.data).is_ok(), "the panel receives valid JSON data");
+        assert!(r.note.len() <= MAX_NOTE_BYTES, "the transcript note fits its byte cap");
+        assert!(r.note.ends_with('…'), "the shortened UTF-8 note ends with an ellipsis");
+        let frame = HostedUp { from: None, msg: ServiceUp::Result(r) };
+        assert!(HostedUp::parse(&frame.to_json()) == Some(frame), "the large JSON reply round-trips");
+    }
+
+    #[test]
+    fn a_result_over_wire_cap_fails_cleanly_without_truncating_json() {
+        let oversized = MAX_RESULT_WIRE_BYTES + 1;
+        let large_image = || "A".repeat(MAX_RESULT_IMAGE_BYTES + 1);
+        let mut r = ToolResult::ok("c1", json_array(oversized), "done")
+            .with_data("{}")
+            .with_preview()
+            .with_disposition(Disposition::EndTurn)
+            .with_subscription(SubscriptionRequest::new("trip"));
+        r.images.push(large_image());
+        r.task = Some(TaskCard { title: "t".into(), ..Default::default() });
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Failed, "oversized text fails the call");
+        assert_eq!(r.call_id, "c1", "the failure still identifies the call");
+        assert_eq!(r.text, result_too_large(oversized), "the failure reports the original text size");
+        assert_eq!(r.note, r.text, "the transcript shows the same failure as the model");
+        assert!(r.data.is_empty(), "the failure discards structured data");
+        assert!(r.images.is_empty(), "the failure discards images");
+        assert!(!r.preview, "the failure clears the preview request");
+        assert_eq!(r.disposition, Disposition::Continue, "the failure lets the turn continue");
+        assert!(r.subscribe.is_empty(), "the failure requests no subscriptions");
+        assert!(r.task.is_none(), "the failure clears the task card");
+        assert!(ServiceUp::Result(r).validate().is_ok(), "the receiver accepts the failure");
+
+        let text = json_array(1024);
+        let mut r = ToolResult::ok("c2", &text, "").with_data(json_array(MAX_RESULT_WIRE_BYTES));
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Ok, "excess data leaves the call successful");
+        assert_eq!(r.text, text, "shedding data preserves the JSON text");
+        assert!(r.data.is_empty(), "data over the combined budget is dropped whole");
+
+        r.images.push(large_image());
+        r.bound();
+        assert!(r.images.is_empty(), "the oversized image is removed");
+        assert_eq!(r.text, text, "the image marker leaves the JSON array intact");
+        assert!(parse_tool_json(&r.text).is_ok(), "the JSON array still parses after shedding images");
+        assert!(r.note.contains("[images truncated by the router]"), "the note records the dropped image");
+
+        let text = "x".repeat(MAX_RESULT_WIRE_BYTES - 8);
+        let mut r = ToolResult::ok("c3", &text, "");
+        r.images.push(large_image());
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Ok, "near-cap text succeeds after shedding images");
+        assert!(r.text == text, "near-cap text retains every byte");
+        assert!(r.note.contains("[images truncated by the router]"), "the marker fits in the note");
+        assert!(ServiceUp::Result(r).validate().is_ok(), "the receiver accepts near-cap text");
+
+        // A note already at or past MAX_NOTE_BYTES trims its prefix so the marker survives.
+        for long_note in ["n".repeat(MAX_NOTE_BYTES), format!("a{}", "é".repeat(MAX_NOTE_BYTES))] {
+            let mut r = ToolResult::ok("c4", &text, long_note);
+            r.images.push(large_image());
+            r.bound();
+            assert!(r.note.len() <= MAX_NOTE_BYTES, "a full note stays within MAX_NOTE_BYTES");
+            assert!(
+                r.note.ends_with("… [images truncated by the router]"),
+                "a full note keeps the image-truncation marker after trimming its prefix",
+            );
+            assert!(ServiceUp::Result(r.clone()).validate().is_ok(), "the receiver accepts the trimmed note");
+            // Re-bounding after another dropped image does not duplicate the marker.
+            r.images.push(large_image());
+            r.bound();
+            assert_eq!(
+                r.note.matches("[images truncated by the router]").count(),
+                1,
+                "re-bounding does not duplicate the image-truncation marker",
+            );
+        }
+
+        // Scalar JSON replies keep valid JSON text and move the image marker to note,
+        // while plain prose starting with numbers, quotes or keywords keeps the text marker.
+        for scalar in [r#""text""#, "42", "-3.5", "true", "false", "null"] {
+            let mut r = ToolResult::ok("c5", scalar, "");
+            r.images.push(large_image());
+            r.bound();
+            assert_eq!(r.text, scalar, "shedding images preserves scalar JSON reply {scalar}");
+            assert!(parse_tool_json(&r.text).is_ok(), "scalar JSON reply {scalar} still parses");
+            assert!(r.note.contains("[images truncated by the router]"), "scalar JSON reply {scalar} notes the dropped image");
+        }
+        for plain in ["41 min", "true: saved", r#""hi" there"#, r#""a" and "b""#] {
+            let mut r = ToolResult::ok("c6", plain, "");
+            r.images.push(large_image());
+            r.bound();
+            assert!(
+                r.text.ends_with("\n…[images truncated by the router]"),
+                "plain text {plain:?} still receives the model-visible image marker",
+            );
+            assert!(r.note.is_empty(), "plain text {plain:?} does not move the marker into note");
+        }
+    }
+
+    #[test]
+    fn control_char_heavy_results_and_manifests_stay_within_frame_cap() {
+        for c in (0u8..=127).map(char::from).chain(['é', '—', '🛠']) {
+            let s = c.to_string();
+            assert_eq!(json_escaped_len(&s) + 2, s.serialize_json().len(), "encoded length for {c:?}");
+        }
+        let sample = ToolResult::ok("c1", "ok", "");
+        let unstamped = HostedUp { from: None, msg: ServiceUp::Result(sample.clone()) }.to_json().len();
+        assert_eq!(sample.hosted_frame_bytes(), unstamped, "the wrapper matches real unstamped frames");
+        let stamp = EndpointId("\"".repeat(MAX_ID_BYTES));
+        let stamped = HostedUp { from: Some(stamp.clone()), msg: ServiceUp::Result(sample) }.to_json().len();
+        assert_eq!(stamped - unstamped, MAX_HOSTED_STAMP_BYTES, "the reserve matches worst-case stamp growth");
+
+        let check_transport = |msg, case| {
+            let frame = HostedUp { from: Some(stamp.clone()), msg };
+            let json = frame.to_json();
+            assert!(json.len() <= MAX_FRAME_BYTES, "{case} fits the stamped frame cap");
+            assert!(HostedUp::parse(&json) == Some(frame), "{case} round-trips after stamping");
+        };
+        let mut r = ToolResult::ok("c1", "\x00".repeat(700 * 1024), "");
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Failed, "oversized encoded text fails cleanly");
+        assert_eq!(r.call_id, "c1", "the frame-size failure identifies the original call");
+        assert!(r.text.contains(&MAX_FRAME_BYTES.to_string()), "the failure names the hosted frame cap");
+        let msg = ServiceUp::Result(r);
+        assert!(msg.validate().is_ok(), "the receiver accepts the frame-size failure");
+        check_transport(msg, "the frame-size failure");
+
+        let text = "\x1b".repeat(500 * 1024);
+        let mut r = ToolResult::ok("c2", &text, "").with_data("\x1b".repeat(250 * 1024));
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Ok, "shedding encoded data preserves success");
+        assert!(r.text == text, "shedding encoded data preserves every text byte");
+        assert!(r.data.is_empty(), "excess encoded data is dropped whole");
+        check_transport(ServiceUp::Result(r), "the text without excess data");
+
+        let text = "\x1b".repeat(550 * 1024);
+        let mut r = ToolResult::ok("c3", &text, "");
+        let first_image = "A".repeat(450 * 1024);
+        r.images = vec![first_image.clone(), "B".repeat(450 * 1024)];
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Ok, "shedding trailing images preserves success");
+        assert!(r.text == text, "shedding trailing images preserves every text byte");
+        assert!(r.images == [first_image], "the first image survives while the trailing image is shed");
+        assert!(r.note.contains("[images truncated by the router]"), "the note records the shed image");
+        check_transport(ServiceUp::Result(r), "the reply with its first image");
+
+        // A NUL-filled note trims 180 encoded bytes when making room for the
+        // image-truncation marker; that shrinkage must not suppress shedding
+        // the over-cap image itself, while still avoiding over-shedding once an
+        // image has actually been dropped.
+        let text = "\x00".repeat(698_978 - MAX_NOTE_BYTES);
+        let note = "\x00".repeat(MAX_NOTE_BYTES);
+        let mut r = ToolResult::ok(stamp.as_str(), &text, &note);
+        r.images.push("AAAA".into());
+        assert_eq!(
+            r.hosted_frame_bytes(),
+            MAX_UNSTAMPED_FRAME_BYTES + 6,
+            "one AAAA image puts the NUL-note exact-ceiling frame 6 bytes over",
+        );
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Ok, "shedding the single over-cap image preserves success");
+        assert!(r.text == text, "shedding the single over-cap image preserves every text byte");
+        assert!(r.images.is_empty(), "the over-cap image is actually shed before marking the note");
+        assert!(
+            r.note.ends_with("… [images truncated by the router]"),
+            "the note records the shed image",
+        );
+        assert_eq!(
+            r.hosted_frame_bytes(),
+            MAX_UNSTAMPED_FRAME_BYTES - 180,
+            "shedding AAAA and marking the NUL note saves 6 + 180 encoded bytes",
+        );
+        assert!(ServiceUp::Result(r.clone()).validate().is_ok(), "the receiver accepts the shed reply");
+        check_transport(ServiceUp::Result(r), "the NUL-note reply after shedding AAAA");
+
+        let mut r = ToolResult::ok(stamp.as_str(), &text, &note);
+        r.images = vec!["AAAA".into(), "BBBB".into()];
+        assert_eq!(
+            r.hosted_frame_bytes(),
+            MAX_UNSTAMPED_FRAME_BYTES + 13,
+            "two 4-byte images put the NUL-note exact-ceiling frame 13 bytes over",
+        );
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Ok, "shedding the trailing image preserves success");
+        assert_eq!(r.images, ["AAAA"], "the exact note-marker savings keep the first image");
+        assert!(
+            r.note.ends_with("… [images truncated by the router]"),
+            "the note records the shed trailing image",
+        );
+        assert_eq!(
+            r.hosted_frame_bytes(),
+            MAX_UNSTAMPED_FRAME_BYTES - 174,
+            "shedding BBBB and marking the NUL note leaves the frame 174 bytes under the cap",
+        );
+        assert!(ServiceUp::Result(r).validate().is_ok(), "the receiver accepts the reply keeping AAAA");
+
+        // Conversely, when shedding the first image alone drops below the cap
+        // but appending the marker to an empty note (+32) pushes back over, the
+        // loop keeps shedding until the marked frame fits.
+        let text = "\x00".repeat(698_972);
+        let mut r = ToolResult::ok(stamp.as_str(), &text, "");
+        r.images = vec!["A".repeat(30), "B".repeat(20)];
+        assert_eq!(
+            r.hosted_frame_bytes(),
+            MAX_UNSTAMPED_FRAME_BYTES + 19,
+            "two images put the 36-bytes-under frame 19 bytes over",
+        );
+        r.bound();
+        assert_eq!(r.outcome, ToolOutcome::Ok, "continuing to shed after adding the marker preserves success");
+        assert!(r.images.is_empty(), "the second image is also shed once the +32-byte marker pushes back over");
+        assert_eq!(r.note, "[images truncated by the router]", "the empty note receives the truncation marker");
+        assert_eq!(
+            r.hosted_frame_bytes(),
+            MAX_UNSTAMPED_FRAME_BYTES - 4,
+            "shedding both images (55 bytes) and adding the marker (+32) lands 4 bytes under the cap",
+        );
+        assert!(ServiceUp::Result(r).validate().is_ok(), "the receiver accepts the multi-shed marked reply");
+
+        let tool = |name| ToolDef::new(name, "\x00".repeat(400 * 1024), r#"{"type":"object"}"#, Risk::Read);
+        let mut manifest = ServiceManifest::new("files", "Files", "").with_tool(tool("first")).with_tool(tool("later"));
+        let err = manifest.validate().expect_err("the control-heavy manifest exceeds the frame cap");
+        assert!(err.contains("frame cap"), "the refusal names the encoded frame cap");
+        let problems = manifest.admit();
+        assert_eq!(problems.len(), 1, "one entry removal brings the manifest within budget");
+        assert!(problems[0].contains("tool 'later' not served"), "the diagnostic identifies the later tied tool");
+        assert_eq!(manifest.tools.len(), 1, "admission keeps one tool");
+        assert_eq!(manifest.tools[0].name, "first", "the earlier tied tool survives");
+        assert!(manifest.validate().is_ok(), "the admitted manifest passes wire validation");
+        check_transport(ServiceUp::Register { manifest, port_tag: u32::MAX }, "the admitted manifest");
     }
 
     #[test]

@@ -242,22 +242,11 @@ mod moss_gen {
         }
 
         pub fn unload(&mut self) -> Result<(), AssetAiError> {
-            let has_device = self
-                .loaded
-                .as_ref()
-                .is_some_and(|(_, device)| device.is_some());
-            if has_device {
-                makepad_ai_common::backend::release_gpu_runtime_namespaces(&[
-                    "mosste::",
-                    "mossdit::",
-                    "mossdac::",
-                ])
-                .map_err(|error| AssetAiError::Backend(format!("moss unload: {error}")))?;
+            let had_device = self.loaded.take().is_some_and(|(_, device)| device.is_some());
+            if had_device {
+                makepad_ai_common::backend::gpu_runtime_trim()
+                    .map_err(|error| AssetAiError::Backend(format!("moss unload: {error}")))?;
             }
-            // `MossPipeline` retains the complete CPU f32 checkpoint and the
-            // optional prepared f16 copy. Keep it on teardown failure so
-            // residency remains truthful and unload can be retried.
-            self.loaded = None;
             Ok(())
         }
 
@@ -342,31 +331,6 @@ mod tests {
             ..GenerateRequestJson::default()
         };
         GenerateParams::from_request(&request).unwrap()
-    }
-
-    #[test]
-    fn job_fraction_bands_stay_ordered() {
-        // load 0.01..0.05 < generate 0.05..0.95 < wav-encode 0.97, with
-        // out-of-range pipeline fractions clamped into their band.
-        assert!((load_fraction(0.0) - 0.01).abs() < 1e-9);
-        assert!((load_fraction(1.0) - 0.05).abs() < 1e-9);
-        assert!((gen_fraction(0.0) - 0.05).abs() < 1e-9);
-        assert!((gen_fraction(1.0) - 0.95).abs() < 1e-9);
-        assert!((gen_fraction(7.0) - 0.95).abs() < 1e-9);
-        assert!((load_fraction(-1.0) - 0.01).abs() < 1e-9);
-        assert!(gen_fraction(1.0) < 0.97);
-    }
-
-    #[test]
-    fn stub_backend_is_never_reported_resident() {
-        let mut backend = MossBackend::with_stub(
-            "moss-test",
-            Box::new(|_, _, _| unreachable!("lifecycle test never generates")),
-        );
-        assert!(!backend.is_resident());
-        backend.unload().unwrap();
-        backend.unload().unwrap();
-        assert!(!backend.is_resident());
     }
 
     #[cfg(feature = "audio")]

@@ -28,6 +28,7 @@ script_mod! {
         panel := AiChatPanel{
             width: Fill
             height: Fill
+            in_overlay: true
         }
         studio_feedback := StudioAppFeedback{}
     }
@@ -76,7 +77,7 @@ pub fn transcript_json(state: &EngineState) -> String {
         .entries
         .iter()
         .map(|entry| match entry {
-            Entry::User { text } => TranscriptRow {
+            Entry::User { text, .. } => TranscriptRow {
                 kind: "user".into(),
                 text: text.clone(),
                 title: String::new(),
@@ -203,7 +204,7 @@ mod tests {
             launchable: false,
             tool_count: 1,
         });
-        state.entries.push(Entry::User { text: "/sheets.summary {}".into() });
+        state.entries.push(Entry::User { text: "/sheets.summary {}".into(), pictures: Vec::new(), attachments: Vec::new(), delivery: makepad_ai_services::state::LineDelivery::Sent });
         state.entries.push(Entry::Event(EventEntry {
             sub_id: "s1".into(),
             service_label: "Sheets".into(),
@@ -224,6 +225,7 @@ mod tests {
             preview: false,
             expanded: false,
             card: None,
+            task: None,
         }));
         state.generation = 7;
         let json = transcript_json(&state);

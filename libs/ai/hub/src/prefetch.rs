@@ -138,12 +138,18 @@ pub fn describe(config: &PrefetchConfig) {
 
 /// The hub's prefetcher: a pass a minute after start, then every ten minutes.
 pub fn start(shared: Arc<ServiceShared>, config: PrefetchConfig) {
+    if !makepad_network::lan::hub_service("ai-hub prefetch") {
+        return;
+    }
     describe(&config);
     let spawned = std::thread::Builder::new().name("ai-hub-prefetch".into()).spawn(move || {
         // Beacons first: the roster fills within a few beacon intervals.
         let _ = crate::discovery::start_listener();
         std::thread::sleep(FIRST_PASS_AFTER);
         loop {
+            if !makepad_network::lan::hub_service("ai-hub prefetch") {
+                return;
+            }
             run_pass(&PrefetchNode::of_service(&shared), &config, &mut |id| crate::server::note_model_files_present(&shared, id));
             std::thread::sleep(PASS_INTERVAL);
         }
@@ -169,6 +175,9 @@ pub(crate) struct Peer {
 }
 
 pub(crate) fn peers(node: &PrefetchNode) -> Vec<Peer> {
+    if !makepad_network::lan::hub_service("ai-hub prefetch peers") {
+        return Vec::new();
+    }
     let listed = PeerPlan::env_sources();
     let mut out = Vec::new();
     for found in crate::discovery::start_listener().nodes() {
@@ -237,7 +246,8 @@ pub fn run_pass(node: &PrefetchNode, config: &PrefetchConfig, complete: &mut dyn
         } else if let Some(reason) = config.licence_refusal(spec) {
             Verdict::Skipped(reason)
         } else {
-            for file in &spec.files {
+            // A file fetched on demand comes with the first job that needs it.
+            for file in spec.files.iter().filter(|f| !spec.fetched_on_demand(f)) {
                 if seen.insert(file.cache_as.as_str()) && !file.is_present(node.cache_dir) {
                     wanted.push(file);
                 }
@@ -266,7 +276,7 @@ pub fn run_pass(node: &PrefetchNode, config: &PrefetchConfig, complete: &mut dyn
         let line = match verdict {
             Verdict::Skipped(reason) => format!("{} skipped {gb:.1}GB {reason}", spec.id),
             Verdict::Wanted => {
-                let missing: Vec<&FileSpec> = spec.files.iter().filter(|f| !f.is_present(node.cache_dir)).collect();
+                let missing: Vec<&FileSpec> = spec.files.iter().filter(|f| !spec.fetched_on_demand(f) && !f.is_present(node.cache_dir)).collect();
                 if missing.is_empty() {
                     complete(&spec.id);
                     let licence = spec.license.as_ref().map(|l| l.restriction).unwrap_or(LicenseRestriction::Restricted);

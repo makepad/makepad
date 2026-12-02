@@ -17,7 +17,7 @@ use crate::error::AssetAiError;
 use makepad_network::SocketStream;
 use std::io::{Read, Write};
 #[cfg(not(target_os = "windows"))]
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::time::Duration;
 
 const MAX_REDIRECTS: usize = 8;
@@ -115,7 +115,7 @@ impl HttpClientResponse {
             let n = self
                 .body
                 .read(&mut buf)
-                .map_err(|e| AssetAiError::Http(format!("body read: {e}")))?;
+                .map_err(|e| AssetAiError::HttpTransport(format!("body read: {e}")))?;
             if n == 0 {
                 return Ok(out);
             }
@@ -240,7 +240,7 @@ impl Write for Transport {
 #[cfg(not(target_os = "windows"))]
 fn connect(url: &ParsedUrl) -> Result<Transport, AssetAiError> {
     if url.https {
-        let stream = SocketStream::connect(&url.host, &url.port.to_string(), true, false)
+        let stream = with_hub_connect(|| SocketStream::connect(&url.host, &url.port.to_string(), true, false))
             .map_err(|e| AssetAiError::Http(format!("tls connect {}:{}: {e}", url.host, url.port)))?;
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -252,31 +252,25 @@ fn connect(url: &ParsedUrl) -> Result<Transport, AssetAiError> {
         // probe joining nine boxes went dark for minutes because four of
         // them had stopped answering with a reset. Each resolved address
         // gets CONNECT_TIMEOUT; the last error is the one reported.
-        let addrs = (url.host.as_str(), url.port)
-            .to_socket_addrs()
-            .map_err(|e| AssetAiError::Http(format!("resolve {}:{}: {e}", url.host, url.port)))?;
-        let mut last = None;
-        let mut stream = None;
-        for addr in addrs {
-            match makepad_network::lan::connect_timeout("ai-hub http", &addr, CONNECT_TIMEOUT) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        let stream = match stream {
-            Some(s) => s,
-            None => {
-                let e = last.map_or_else(|| "no address".to_string(), |e| e.to_string());
-                return Err(AssetAiError::Http(format!("connect {}:{}: {e}", url.host, url.port)));
-            }
-        };
+        let stream = makepad_network::lan::hub_connect_host("ai-hub http", &url.host, url.port, Some(CONNECT_TIMEOUT))
+            .map_err(|e| {
+                let message = format!("connect {}:{}: {e}", url.host, url.port);
+                if e.kind() == std::io::ErrorKind::PermissionDenied { AssetAiError::Http(message) }
+                else { AssetAiError::HttpTransport(message) }
+            })?;
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         Ok(Transport::Plain(stream))
     }
+}
+
+/// Keep the hub rule active down to the resolved address in synchronous TLS/WebSocket opens.
+pub fn with_hub_connect<T>(connect: impl FnOnce() -> T) -> T {
+    makepad_network::lan::with_connect_policy(
+        makepad_network::lan::hub_check_host,
+        makepad_network::lan::hub_check,
+        connect,
+    )
 }
 
 // WinRT StreamSocket's synchronous-looking adapter cannot safely issue a
@@ -290,6 +284,8 @@ const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 #[cfg(target_os = "windows")]
 const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
+#[cfg(target_os = "windows")]
+const WINHTTP_OPTION_RESOLUTION_HOSTNAME: u32 = 165;
 #[cfg(target_os = "windows")]
 const WINHTTP_DISABLE_REDIRECTS: u32 = 0x0000_0002;
 #[cfg(target_os = "windows")]
@@ -315,10 +311,12 @@ fn wide_null(value: &str) -> Vec<u16> {
 #[cfg(target_os = "windows")]
 fn winhttp_last_error(operation: &str) -> AssetAiError {
     let code = unsafe { GetLastError_raw().0 };
-    AssetAiError::Http(format!(
-        "{operation}: {} (code {code})",
-        std::io::Error::from_raw_os_error(code as i32)
-    ))
+    let message = format!("{operation}: {} (code {code})", std::io::Error::from_raw_os_error(code as i32));
+    // WinHTTP timeout, name resolution, cannot connect, or connection lost.
+    match code {
+        12002 | 12007 | 12029 | 12030 => AssetAiError::HttpTransport(message),
+        _ => AssetAiError::Http(message),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -430,6 +428,28 @@ fn winhttp_fetch_once(
     body: Option<(&str, &[u8])>,
     send_extra_headers: bool,
 ) -> Result<HttpClientResponse, AssetAiError> {
+    use std::net::ToSocketAddrs;
+    makepad_network::lan::hub_check_host("ai-hub http", &url.host)?;
+    // Pin the DNS result while LAN access is off: WinHTTP must not resolve a second time
+    // to a different, unchecked address. TLS still authenticates the original hostname.
+    let resolution_host = if !makepad_network::netconfig::hub_networked() || !makepad_network::lan::allowed() {
+        let bare = url.host.trim_start_matches('[').trim_end_matches(']');
+        if bare.parse::<std::net::IpAddr>().is_ok() {
+            None
+        } else {
+            let mut last = None;
+            let mut chosen = None;
+            for addr in (bare, url.port).to_socket_addrs()? {
+                match makepad_network::lan::hub_check("ai-hub http", addr) {
+                    Ok(()) => { chosen = Some(wide_null(&addr.ip().to_string())); break; }
+                    Err(e) => last = Some(e),
+                }
+            }
+            Some(chosen.ok_or_else(|| last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no address")))?)
+        }
+    } else {
+        None
+    };
     let user_agent = wide_null(&format!(
         "{}/{}",
         crate::SERVICE_NAME,
@@ -500,6 +520,18 @@ fn winhttp_fetch_once(
     if handles.request.is_null() {
         return Err(winhttp_last_error("WinHttpOpenRequest failed"));
     }
+    if let Some(mut host) = resolution_host {
+        if unsafe {
+            WinHttpSetOption_raw(
+                handles.request,
+                WINHTTP_OPTION_RESOLUTION_HOSTNAME,
+                host.as_mut_ptr().cast::<std::ffi::c_void>(),
+                (host.len() * std::mem::size_of::<u16>()) as u32,
+            ).0
+        } == 0 {
+            return Err(winhttp_last_error("WinHttpSetOption(RESOLUTION_HOSTNAME) failed"));
+        }
+    }
     let mut disabled = WINHTTP_DISABLE_REDIRECTS;
     if unsafe {
         WinHttpSetOption_raw(
@@ -542,6 +574,7 @@ fn winhttp_fetch_once(
             }
             headers.push_str(&format!("{name}: {value}\r\n"));
         }
+        headers.push_str(&machine_token_line(url, req.extra_headers));
     }
     if let Some((content_type, _)) = body {
         headers.push_str(&format!("Content-Type: {content_type}\r\n"));
@@ -671,6 +704,21 @@ pub fn http_fetch_no_redirect(
     fetch_once(&url, req.method, req, req.body, true)
 }
 
+/// The machine token's header line for a hub on this machine's loopback surface, which takes
+/// this machine's apps by it (as the WebSocket client sends it); empty for any other host, when
+/// the caller already set it in `headers`, or when the token cannot be read (the request then
+/// goes as before). Every plain-HTTP path to a hub writes it: this client, job submission and the
+/// fleet chat requests.
+pub(crate) fn machine_token_line(url: &ParsedUrl, headers: &[(String, String)]) -> String {
+    if headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(crate::machine::TOKEN_HEADER)) {
+        return String::new();
+    }
+    match crate::web_socket::machine_token_for(url) {
+        Ok(Some((name, token))) if !token.contains(['\r', '\n']) => format!("{name}: {token}\r\n"),
+        _ => String::new(),
+    }
+}
+
 fn same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
     a.https == b.https && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
 }
@@ -685,7 +733,7 @@ fn fetch_fleet(
     body: Option<(&str, &[u8])>,
     send_extra_headers: bool,
 ) -> Result<HttpClientResponse, AssetAiError> {
-    let (stream, _server, authorization) = makepad_network::fleet::id::connect(&url.host, &url.port.to_string())
+    let (stream, _server, authorization) = with_hub_connect(|| makepad_network::fleet::id::connect(&url.host, &url.port.to_string()))
         .map_err(|e| AssetAiError::Http(format!("fleet tls {}:{}: {e}", url.host, url.port)))?;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -717,6 +765,7 @@ fn fetch_once(
     body: Option<(&str, &[u8])>,
     send_extra_headers: bool,
 ) -> Result<HttpClientResponse, AssetAiError> {
+    makepad_network::lan::hub_check_host("ai-hub http", &url.host)?;
     #[cfg(not(target_arch = "wasm32"))]
     if is_fleet(url) {
         return fetch_fleet(url, method, req, body, send_extra_headers);
@@ -741,6 +790,7 @@ fn fetch_once(
     body: Option<(&str, &[u8])>,
     send_extra_headers: bool,
 ) -> Result<HttpClientResponse, AssetAiError> {
+    makepad_network::lan::hub_check_host("ai-hub http", &url.host)?;
     #[cfg(not(target_arch = "wasm32"))]
     if is_fleet(url) {
         return fetch_fleet(url, method, req, body, send_extra_headers);
@@ -796,6 +846,7 @@ fn write_request(
             }
             head.push_str(&format!("{name}: {value}\r\n"));
         }
+        head.push_str(&machine_token_line(url, req.extra_headers));
     }
     if let Some((content_type, bytes)) = body {
         head.push_str(&format!(
@@ -846,9 +897,9 @@ fn read_response_head(mut transport: Transport) -> Result<HttpClientResponse, As
         }
         let n = transport
             .read(&mut chunk)
-            .map_err(|e| AssetAiError::Http(format!("response read: {e}")))?;
+            .map_err(|e| AssetAiError::HttpTransport(format!("response read: {e}")))?;
         if n == 0 {
-            return Err(AssetAiError::Http("connection closed in headers".into()));
+            return Err(AssetAiError::HttpTransport("connection closed in headers".into()));
         }
         buf.extend_from_slice(&chunk[..n]);
     };

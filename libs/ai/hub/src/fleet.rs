@@ -104,6 +104,7 @@ pub struct FleetRoles {
 /// Env var naming the roles; it wins over the local file. `off` means no rules.
 pub const FLEET_ROLES_ENV: &str = "MAKEPAD_FLEET_ROLES";
 /// The machine's own roles, under the home directory, same text as the env var. No file: no rules.
+#[cfg(not(test))]
 const FLEET_ROLES_FILE: &str = ".makepad/fleet-roles";
 /// What this crate's tests schedule against, whatever the machine they run on has configured.
 #[cfg(test)]
@@ -198,33 +199,11 @@ impl FleetRoles {
     }
 }
 
-/// Host part of a base URL, lowercased and without scheme, port or path.
-fn host_of(base_url: &str) -> String {
-    let rest = base_url
-        .split_once("://")
-        .map_or(base_url, |(_, rest)| rest);
-    let rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    // Credentials belong to transport configuration, never to routing labels
-    // or user-facing errors.
-    let rest = rest.rsplit('@').next().unwrap_or(rest);
-    // IPv6 literals keep their brackets; a trailing :port never does.
-    let host = match rest.strip_prefix('[') {
-        Some(inner) => inner.split(']').next().unwrap_or(inner),
-        None => rest.split(':').next().unwrap_or(rest),
-    };
-    host.trim().to_ascii_lowercase()
-}
-
-/// A credential-, path-, query-, and port-free node label suitable for logs
-/// and actionable routing errors.
-pub fn node_label(base_url: &str) -> String {
-    let host = host_of(base_url);
-    if host.is_empty() {
-        "unknown node".to_string()
-    } else {
-        host
-    }
-}
+// The URL-to-host reading and the people-facing node name are shared with
+// crates that must not link the hub (the flow engine's lineage records the
+// node that made a value): one implementation, in `makepad-core-util`.
+pub use makepad_core_util::node_label::node_label;
+pub(crate) use makepad_core_util::node_label::host_of;
 
 /// Process-wide roles, read once from the environment.
 pub fn fleet_roles() -> &'static FleetRoles {
@@ -276,6 +255,71 @@ fn role_standing(base_url: &str, domain: &str, affinity: u32) -> (bool, bool, bo
 // ---------------------------------------------------------------------------
 // Snapshots: what discovery learned about one box
 // ---------------------------------------------------------------------------
+
+/// Which boxes a model's host memory fits, for routing (`crate::ram`): now (the box's free
+/// memory holds the model's estimate and its reserve), or once memory frees there (its free
+/// memory and what its hub's idle models hold do: the job unloads them there). Never memory other
+/// processes hold: that may not free at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostTier {
+    Now,
+    Freed,
+}
+
+/// Keeps the newest measured host peak of each model that `snapshots` carry (each box's
+/// `/models`) in this process's table under that box's OS (`/health` `os`), so a measurement
+/// made on any box counts on every box of the same OS. A box that does not name its OS (an older
+/// hub) gives none.
+pub fn adopt_host_peaks(snapshots: &[BoxSnapshot]) {
+    for snapshot in snapshots {
+        let Some(os) = snapshot.health.as_ref().and_then(|health| health.os.as_deref()) else { continue };
+        for model in &snapshot.models {
+            if let (Some(mb), Some(measured_ms)) = (model.ram_mb, model.ram_measured_ms) {
+                if crate::ram::peaks().adopt(&model.id, os, crate::ram::Peak { mb, measured_ms }) {
+                    eprintln!("host memory: {} takes {mb} MB at its peak on {os}, as measured on another box", model.id);
+                }
+            }
+        }
+    }
+}
+
+/// `snapshots` with only the models whose host memory fits their box at `tier`. A model's
+/// estimate is the newest peak measured for it on any box of the box's OS ([`adopt_host_peaks`]
+/// first), else the box's own (its declared load path, or its files). Always fitting: a model resident on its
+/// box, one that counts nothing, and every model of a box that does not wait for host memory
+/// (no `ram_reserve_mb`: macOS, older hubs).
+pub fn host_tier(snapshots: &[BoxSnapshot], tier: HostTier) -> Vec<BoxSnapshot> {
+    snapshots
+        .iter()
+        .map(|snapshot| {
+            let mut snapshot = snapshot.clone();
+            if let Some(health) = snapshot.health.as_ref() {
+                if let Some(reserve_mb) = health.ram_reserve_mb {
+                    let health = health.clone();
+                    snapshot.models.retain(|model| host_fits(&health, model, reserve_mb, tier));
+                }
+            }
+            snapshot
+        })
+        .collect()
+}
+
+fn host_fits(health: &HealthJson, model: &ModelInfoJson, reserve_mb: u64, tier: HostTier) -> bool {
+    if model.state == crate::protocol::MODEL_STATE_LOADED || health.models_loaded.iter().any(|id| id == &model.id) {
+        return true;
+    }
+    let measured_mb = health.os.as_deref().and_then(|os| crate::ram::peaks().get(&model.id, os)).map(|peak| peak.mb);
+    let estimate_mb = measured_mb.or(model.ram_mb).unwrap_or(0);
+    if estimate_mb == 0 {
+        return true;
+    }
+    let need_mb = estimate_mb.saturating_add(reserve_mb);
+    let room_mb = match tier {
+        HostTier::Now => health.ram_free_mb,
+        HostTier::Freed => health.ram_free_mb.map(|free_mb| free_mb.saturating_add(health.ram_idle_mb.unwrap_or(0))),
+    };
+    room_mb.is_none_or(|room_mb| need_mb <= room_mb)
+}
 
 /// The latest discovery result for one live box. `health == None` means
 /// the box has not answered this poll yet — it stays while its beacon is
@@ -360,7 +404,7 @@ fn image_request_shape(request: &GenerateRequestJson) -> (u64, u64, u64) {
 }
 
 /// Normalized execution demand for one generation request, in milliseconds
-/// on the baseline GPU-A. Image-like work scales with sampler steps and
+/// on a 24 GB card. Image-like work scales with sampler steps and
 /// the square of its pixel-count ratio; the first cut keeps other domains at
 /// fixed calibrated costs. Missing and zero image fields use the calibration
 /// defaults, and extreme dimensions saturate instead of producing non-finite
@@ -472,13 +516,34 @@ pub fn vram_admission_for_model(snapshot: &BoxSnapshot, model: &ModelInfoJson) -
     vram_admission(snapshot, model, 0)
 }
 
+fn exceeded_video_canvas(model: &ModelInfoJson, request: &GenerateRequestJson) -> Option<(u64, u64)> {
+    use crate::h3_backend::{video_max_pixel_frames, DEFAULT_FRAMES, DEFAULT_HEIGHT, DEFAULT_WIDTH};
+
+    if model.domain != "video" {
+        return None;
+    }
+    let spec = crate::registry::embedded_registry().find(&model.id)?;
+    let limit = video_max_pixel_frames(spec)?;
+    let dimension = |value: Option<u32>, default| u64::from(value.filter(|&n| n > 0).unwrap_or(default));
+    let requested = dimension(request.width, DEFAULT_WIDTH)
+        .saturating_mul(dimension(request.height, DEFAULT_HEIGHT))
+        .saturating_mul(dimension(request.frames, DEFAULT_FRAMES));
+    (requested > limit).then_some((requested, limit))
+}
+
 /// Request-specific admission: model baseline + request workspace + service
-/// reserve must fit the node's usable ceiling.
+/// reserve must fit the node's usable ceiling, and video must fit its tier's canvas.
 pub fn vram_admission_for_request(
     snapshot: &BoxSnapshot,
     model: &ModelInfoJson,
     request: &GenerateRequestJson,
 ) -> VramAdmission {
+    if exceeded_video_canvas(model, request).is_some() {
+        let total_mb = snapshot.health.as_ref()
+            .and_then(|health| health.vram_usable_mb.or(health.vram_total_mb))
+            .unwrap_or(0);
+        return VramAdmission::Incompatible { required_total_mb: total_mb.saturating_add(1), total_mb };
+    }
     vram_admission(snapshot, model, request_workspace_mb(model, request))
 }
 
@@ -495,13 +560,16 @@ fn vram_admission(
         // the advertised memory contract.
         return VramAdmission::Admitted;
     };
+    if health.vram_unified == Some(true) {
+        return VramAdmission::Admitted;
+    }
     // `vram_reserve_mb` doubles as the capability marker for services that
     // actually enforce residency: a v0.2+ node publishes it and retires
     // co-resident models plus byte-gates every load before a job runs. A
     // legacy node publishes nothing and enforces nothing, so routing must
-    // trust only its raw memory facts — never its "loaded" labels. (The .89
+    // trust only its raw memory facts — never its "loaded" labels. (An earlier
     // incident: flux1-schnell 24 GB + moss 7 GB + sa3 3 GB resident on a
-    // 32.6 GB card left 155 MB free; every warm denoise paged over PCIe and
+    // 33 GB card left 155 MB free; every warm denoise paged over PCIe and
     // a 1.6 s FLUX job took 47.2 s. The target being "loaded" was the trap.)
     let enforcing = health.vram_reserve_mb.is_some();
     let reserve_mb = health
@@ -710,73 +778,63 @@ pub fn affinity_reason(score: u32) -> &'static str {
     }
 }
 
-/// Relative speed of the GPUs this fleet runs on, fastest first.
+/// GPU classes by the card's total VRAM, fastest first: (minimum total MiB,
+/// speed rank, ETA throughput relative to a 24 GB card).
 ///
-/// Matched as a lowercase SUBSTRING of the `/health` `gpu` name, first hit
-/// wins — a new card is ONE LINE here and nothing else changes. Unknown
-/// stays 0: a card nobody listed is never preferred, and never excluded
-/// (an unknown GPU still runs everything it is admitted for).
+/// The class is read from the `/health` `vram_total_mb` of a box that names
+/// its GPU, first class the card reaches wins. A card below every class, or a
+/// box that names no GPU, ranks 0: it is never preferred, and never excluded
+/// (an unranked GPU still runs everything it is admitted for).
 ///
-/// This is a TIEBREAK and nothing more. It never moves work to a box that
+/// The rank is a TIEBREAK and nothing more. It never moves work to a box that
 /// would have to download the weights, never past an idle box onto a busy
 /// one, and never past a role: those rules are decided before it is read.
-const GPU_SPEED_RANK: &[(&str, u32)] = &[
-    ("gpu-c", 3),
-    ("gpu-b", 2),
-    ("gpu-a", 1),
+const GPU_CLASSES: &[(u64, u32, f64)] = &[
+    (80_000, 3, 1.6), // a workstation card
+    (28_000, 2, 1.3), // a 32 GB card
+    (20_000, 1, 1.0), // a 24 GB card
 ];
 
-/// Relative execution throughput used by the ETA model, normalized to the
-/// GPU-A. Matching follows [`GPU_SPEED_RANK`]: lowercase substring, first
-/// hit wins. Unknown cards use [`UNKNOWN_GPU_RELATIVE_THROUGHPUT`].
-const GPU_RELATIVE_THROUGHPUT: &[(&str, f64)] = &[
-    ("gpu-c", 1.6),
-    ("gpu-b", 1.3),
-    ("gpu-a", 1.0),
-];
-
-/// Conservative ETA throughput for an unlisted or unreported GPU. It stays
-/// schedulable, but cannot look faster than any card in the table.
+/// Conservative ETA throughput for an unranked or unreported GPU. It stays
+/// schedulable, but cannot look faster than any class in [`GPU_CLASSES`].
 const UNKNOWN_GPU_RELATIVE_THROUGHPUT: f64 = 0.7;
 
-/// Speed rank of a GPU by its reported name (see [`GPU_SPEED_RANK`]).
-pub fn gpu_speed(name: &str) -> u32 {
-    let name = name.to_ascii_lowercase();
-    GPU_SPEED_RANK
-        .iter()
-        .find(|(needle, _)| name.contains(needle))
-        .map(|(_, rank)| *rank)
-        .unwrap_or(0)
+fn gpu_class(total_mb: u64) -> Option<&'static (u64, u32, f64)> {
+    GPU_CLASSES.iter().find(|(min_mb, _, _)| total_mb >= *min_mb)
+}
+
+/// Total VRAM of the GPU a box names, if it names one.
+fn reported_gpu_total_mb(snapshot: &BoxSnapshot) -> Option<u64> {
+    let health = snapshot.health.as_ref()?;
+    if health.vram_unified == Some(true) {
+        return None;
+    }
+    health.gpu.as_ref()?;
+    health.vram_total_mb
+}
+
+/// Speed rank of a GPU by its total VRAM (see [`GPU_CLASSES`]).
+pub fn gpu_speed(total_mb: u64) -> u32 {
+    gpu_class(total_mb).map(|(_, rank, _)| *rank).unwrap_or(0)
 }
 
 /// Speed rank of the GPU a box reports. A box that names no GPU (an older
 /// service, or a machine where the probe is not cheap) ranks 0.
 pub fn gpu_rank(snapshot: &BoxSnapshot) -> u32 {
-    snapshot
-        .health
-        .as_ref()
-        .and_then(|health| health.gpu.as_deref())
-        .map(gpu_speed)
-        .unwrap_or(0)
+    reported_gpu_total_mb(snapshot).map(gpu_speed).unwrap_or(0)
 }
 
-/// Relative ETA throughput of a GPU by its reported name.
-pub fn gpu_throughput(name: &str) -> f64 {
-    let name = name.to_ascii_lowercase();
-    GPU_RELATIVE_THROUGHPUT
-        .iter()
-        .find(|(needle, _)| name.contains(needle))
-        .map(|(_, throughput)| *throughput)
+/// Relative ETA throughput of a GPU by its total VRAM.
+pub fn gpu_throughput(total_mb: u64) -> f64 {
+    gpu_class(total_mb)
+        .map(|(_, _, throughput)| *throughput)
         .unwrap_or(UNKNOWN_GPU_RELATIVE_THROUGHPUT)
 }
 
 /// Relative ETA throughput of the GPU reported by a box. Missing GPU data
-/// uses the same conservative floor as an unlisted card.
+/// uses the same conservative floor as an unranked card.
 pub fn gpu_throughput_of(snapshot: &BoxSnapshot) -> f64 {
-    snapshot
-        .health
-        .as_ref()
-        .and_then(|health| health.gpu.as_deref())
+    reported_gpu_total_mb(snapshot)
         .map(gpu_throughput)
         .unwrap_or(UNKNOWN_GPU_RELATIVE_THROUGHPUT)
 }
@@ -1054,7 +1112,7 @@ fn preferred_on_disk(model: &ModelInfoJson, score: u32) -> bool {
 /// Python/Torch oracle could silently outrank the canonical native runtime.
 /// `pick_box*` remains the explicit model-pin path and does not apply this
 /// filter.
-fn is_explicit_only(model: &ModelInfoJson) -> bool {
+pub(crate) fn is_explicit_only(model: &ModelInfoJson) -> bool {
     // claude-cli runs on someone's own Claude account: only a client that
     // names it gets it (crate::claude_cli).
     model.backend.ends_with("-oracle") || model.backend == crate::claude_cli::BACKEND
@@ -1501,6 +1559,23 @@ pub fn pick_for_domain_eta_request_label(
     })
 }
 
+/// Keep installed offers for a pinned model, or every installed, automatically
+/// routable model in the domain when the caller allows model mixing.
+pub fn retain_installed_for_domain(mut snapshots: Vec<BoxSnapshot>, domain: &str, wanted: &str) -> Vec<BoxSnapshot> {
+    snapshots.retain_mut(|snapshot| {
+        snapshot.models.retain(|info| {
+            info.available && matches!(info.state.as_str(), "ready" | "loaded")
+                && if wanted.is_empty() {
+                    info.domain == domain && !is_synthetic_fallback(info) && !is_explicit_only(info)
+                } else {
+                    info.id == wanted
+                }
+        });
+        !snapshot.models.is_empty()
+    });
+    snapshots
+}
+
 /// The readiness filter: a job goes only to nodes that already have its
 /// model ready or loaded, so it never makes a node download weights.
 /// Returns the model to run and the nodes that do not have it. `wanted`
@@ -1588,6 +1663,13 @@ pub fn unroutable_request_error(
                 reasons.push(format!(
                     "{node}: {} is not available ({}); enable it or choose another model",
                     model.id, model.state
+                ));
+                continue;
+            }
+            if let Some((requested, limit)) = exceeded_video_canvas(model, request) {
+                reasons.push(format!(
+                    "{node}: {} exceeds canvas ceiling ({requested} > {limit} pixel-frames); use draft/standard or a larger GPU",
+                    model.id
                 ));
                 continue;
             }
@@ -1752,6 +1834,9 @@ mod tests {
         let old_json = r#"{"service":"hub","version":"old","models_loaded":[]}"#;
         let old = HealthJson::deserialize_json(old_json).unwrap();
         assert!(old.activity.is_none());
+        assert!(old.serving_fleet.is_none());
+        assert!(old.lan_listening.is_none());
+        assert!(old.role.is_none());
         let mut node = snapshot("http://new", 0, vec![]);
         node.health = Some(old);
         let node = with_activity(node, "unknown", false);
@@ -1798,9 +1883,8 @@ mod tests {
 
     #[test]
     fn the_default_role_list_keeps_the_chat_box_on_chat() {
-        // The ratified fleet end state, as data: chat and text live on the
-        // Blackwell (82 GB free beside the live model) since the GPU-B was
-        // turned over to the live-feed pool on the user's order.
+        // A fleet's end state, as data: chat and text live on one box while the others
+        // serve other pools.
         let roles = FleetRoles::parse(TEST_FLEET_ROLES);
         assert!(roles.allows("http://192.0.2.76:8123", "chat"));
         assert!(roles.allows("http://192.0.2.76:8123", "text"));
@@ -1832,11 +1916,7 @@ mod tests {
         assert!(!roles.is_fallback("http://192.0.2.76:8785", "chat"));
         assert!(!roles.is_fallback("http://192.0.2.59:8123", "audio"));
         assert!(!roles.allows("http://192.0.2.76:8785", "video"));
-        // The process-wide default names .76 as the audio fallback; a
-        // deployment that overrode the roles has nothing to prove here.
-        if std::env::var(FLEET_ROLES_ENV).is_ok() {
-            return;
-        }
+        // The test roles name .76 as the audio fallback.
         let sfx = |url: &str, state: &str| {
             let mut snapshot = snap(url, 24 * 1024, 24 * 1024);
             snapshot.models = vec![m("sa3-sfx", "audio", state, 4.0)];
@@ -1866,11 +1946,7 @@ mod tests {
 
     #[test]
     fn a_role_excluded_box_is_invisible_to_every_picker() {
-        // The process-wide roles come from the environment; a deployment
-        // that overrode them has nothing to prove here.
-        if std::env::var(FLEET_ROLES_ENV).is_ok() {
-            return;
-        }
+        // fleet_roles() uses the fixed test roles, independent of the environment.
         let chat_box = {
             let mut snapshot = snap("http://192.0.2.76:8123", 32 * 1024, 32 * 1024);
             snapshot.models = vec![
@@ -1914,7 +1990,7 @@ mod tests {
             model
         };
         let big = |url: &str, models: Vec<ModelInfoJson>| {
-            let mut snapshot = snap(url, 96 * 1024, 96 * 1024);
+            let mut snapshot = snap(url, 100 * 1024, 100 * 1024);
             snapshot.models = models;
             snapshot
         };
@@ -1987,6 +2063,8 @@ mod tests {
             license_summary: None,
             license_restriction: None,
             license_sha256: None,
+            ram_mb: None,
+            ram_measured_ms: None,
         }
     }
 
@@ -1996,10 +2074,14 @@ mod tests {
             health: Some(HealthJson {
                 service: "makepad-asset-ai".to_string(),
                 version: "test".to_string(),
+                serving_fleet: None,
+                lan_listening: None,
+                role: None,
                 gpu: None,
                 vram_free_mb: Some(free_mb),
                 vram_total_mb: Some(total_mb),
                 vram_usable_mb: None,
+                vram_unified: None,
                 models_loaded: Vec::new(),
                 jobs_pending: Some(0),
                 node_id: None,
@@ -2007,12 +2089,16 @@ mod tests {
                 started_ms: None,
                 capabilities: None,
                 vram_reserve_mb: Some(1024),
+                ram_free_mb: None,
+                ram_total_mb: None,
+                ram_reserve_mb: None,
+                ram_idle_mb: None,
+                os: None,
                 llm_context_configured: None,
                 llm_context_loaded: None,
                 llm_context_max: None,
                 llm_kv: None,
                 llm_kv_loaded: None,
-                queue_limit: Some(8),
                 max_job_body_bytes: None,
                 fleet: None,
                 realtime: None,
@@ -2021,6 +2107,30 @@ mod tests {
             }),
             models: Vec::new(),
         }
+    }
+
+    #[test]
+    fn unified_memory_routes_despite_small_figures_and_has_unknown_speed() {
+        let mut node = snap("http://192.0.2.1", 0, 1);
+        let mut model = m("image-model", "image", MODEL_STATE_READY, 90.0);
+        for reserve in [None, Some(2048)] {
+            let health = node.health.as_mut().unwrap();
+            health.vram_unified = Some(true);
+            health.vram_usable_mb = Some(0);
+            health.vram_reserve_mb = reserve;
+            health.gpu = Some("unified GPU".to_string());
+            for state in [MODEL_STATE_READY, MODEL_STATE_LOADED] {
+                model.state = state.to_string();
+                node.models = vec![model.clone()];
+                assert!(matches!(vram_admission(&node, &model, 4096), VramAdmission::Admitted));
+            }
+        }
+        // A large recommended set must not turn shared RAM into a CUDA speed class.
+        node.health.as_mut().unwrap().vram_total_mb = Some(128 * 1024);
+        assert_eq!(gpu_rank(&node), 0);
+        assert_eq!(gpu_throughput_of(&node), UNKNOWN_GPU_RELATIVE_THROUGHPUT);
+        node.health.as_mut().unwrap().vram_unified = Some(false);
+        assert!(matches!(vram_admission(&node, &model, 4096), VramAdmission::Incompatible { .. }));
     }
 
 
@@ -2045,6 +2155,8 @@ mod tests {
             license_summary: None,
             license_restriction: None,
             license_sha256: None,
+            ram_mb: None,
+            ram_measured_ms: None,
         }
     }
 
@@ -2054,10 +2166,14 @@ mod tests {
             health: Some(HealthJson {
                 service: "makepad-asset-ai".to_string(),
                 version: "0".to_string(),
+                serving_fleet: None,
+                lan_listening: None,
+                role: None,
                 gpu: None,
                 vram_free_mb: None,
                 vram_total_mb: None,
                 vram_usable_mb: None,
+                vram_unified: None,
                 models_loaded: Vec::new(),
                 jobs_pending: Some(pending),
                 node_id: None,
@@ -2065,12 +2181,16 @@ mod tests {
                 started_ms: None,
                 capabilities: None,
                 vram_reserve_mb: None,
+                ram_free_mb: None,
+                ram_total_mb: None,
+                ram_reserve_mb: None,
+                ram_idle_mb: None,
+                os: None,
                 llm_context_configured: None,
                 llm_context_loaded: None,
                 llm_context_max: None,
                 llm_kv: None,
                 llm_kv_loaded: None,
-                queue_limit: None,
                 max_job_body_bytes: None,
                 fleet: None,
                 realtime: None,
@@ -2105,8 +2225,11 @@ mod tests {
         snapshot
     }
 
-    fn with_gpu(mut snapshot: BoxSnapshot, gpu: &str) -> BoxSnapshot {
-        snapshot.health.as_mut().unwrap().gpu = Some(gpu.to_string());
+    /// A box that names its GPU, with the card's total VRAM.
+    fn with_gpu(mut snapshot: BoxSnapshot, gpu: &str, total_mb: u64) -> BoxSnapshot {
+        let health = snapshot.health.as_mut().unwrap();
+        health.gpu = Some(gpu.to_string());
+        health.vram_total_mb = Some(total_mb);
         snapshot
     }
 
@@ -2120,38 +2243,37 @@ mod tests {
     }
 
     /// The GPU rank is a TIEBREAK: same weights, same queue, faster card.
-    /// It is read from the name the box reports, so a new card is one line
-    /// in the table — and a card nobody listed is never PREFERRED, which is
+    /// It is read from the card's total VRAM, so a new card needs no line
+    /// anywhere — and a card below every class is never PREFERRED, which is
     /// a different thing from being excluded.
     #[test]
-    fn a_faster_gpu_breaks_a_tie_and_an_unlisted_card_never_wins_one() {
-        assert_eq!(gpu_speed("NVIDIA GPU-C"), 3);
-        assert_eq!(gpu_speed("NVIDIA GeForce GPU-B"), 2);
-        assert_eq!(gpu_speed("NVIDIA GeForce GPU-A"), 1);
-        // Case is not a signal, and a name that merely LOOKS like one on
-        // the list (a different, older card) is not on the list.
-        assert_eq!(gpu_speed("nvidia geforce gpu-b"), 2);
-        assert_eq!(gpu_speed("NVIDIA RTX 6000 Ada Generation"), 0);
-        assert_eq!(gpu_speed(""), 0);
-        // A box that names no GPU ranks with the unknowns.
+    fn a_faster_gpu_breaks_a_tie_and_an_unranked_card_never_wins_one() {
+        assert_eq!(gpu_speed(100_000), 3);
+        assert_eq!(gpu_speed(33_000), 2);
+        assert_eq!(gpu_speed(25_000), 1);
+        assert_eq!(gpu_speed(12_288), 0);
+        assert_eq!(gpu_speed(0), 0);
+        // A box that names no GPU ranks with the unranked, whatever memory it reports.
         assert_eq!(gpu_rank(&snapshot("http://quiet", 0, Vec::new())), 0);
+        assert_eq!(gpu_rank(&with_vram(snapshot("http://quiet", 0, Vec::new()), 90_000, 100_000, 0)), 0);
 
         let ready = || vec![model("m", "image", MODEL_STATE_READY, true)];
         let fleet = vec![
-            with_gpu(snapshot("http://a", 0, ready()), "NVIDIA GeForce GPU-A"),
-            with_gpu(snapshot("http://b", 0, ready()), "NVIDIA GPU-C"),
-            with_gpu(snapshot("http://c", 0, ready()), "NVIDIA GeForce GPU-B"),
+            with_gpu(snapshot("http://a", 0, ready()), "Test GPU small", 25_000),
+            with_gpu(snapshot("http://b", 0, ready()), "Test GPU large", 100_000),
+            with_gpu(snapshot("http://c", 0, ready()), "Test GPU mid", 33_000),
         ];
-        assert_eq!(pick_box(&fleet, "m"), Some(1), "6000 > GPU-B > GPU-A");
+        assert_eq!(pick_box(&fleet, "m"), Some(1), "large > mid > small");
         assert_eq!(pick_for_domain(&fleet, "image"), Some((1, "m".to_string())));
 
-        // But it never outranks the weights: the GPU-A HOLDS the model and
-        // the 6000 would have to fetch it.
+        // But it never outranks the weights: the small card HOLDS the model
+        // and the large card would have to fetch it.
         let cold_fast = vec![
-            with_gpu(snapshot("http://a", 0, ready()), "NVIDIA GeForce GPU-A"),
+            with_gpu(snapshot("http://a", 0, ready()), "Test GPU small", 25_000),
             with_gpu(
                 snapshot("http://b", 0, vec![model("m", "image", MODEL_STATE_ABSENT, true)]),
-                "NVIDIA GPU-C",
+                "Test GPU large",
+                100_000,
             ),
         ];
         assert_eq!(pick_box(&cold_fast, "m"), Some(0));
@@ -2162,14 +2284,10 @@ mod tests {
 
     #[test]
     fn gpu_eta_throughput_has_a_conservative_unknown_floor() {
-        assert_eq!(
-            gpu_throughput("NVIDIA GPU-C"),
-            1.6
-        );
-        assert_eq!(gpu_throughput("NVIDIA GeForce GPU-B"), 1.3);
-        assert_eq!(gpu_throughput("NVIDIA GeForce GPU-A"), 1.0);
-        assert_eq!(gpu_throughput("NVIDIA RTX 6000 Ada Generation"), 0.7);
-        assert_eq!(gpu_throughput(""), 0.7);
+        assert_eq!(gpu_throughput(100_000), 1.6);
+        assert_eq!(gpu_throughput(33_000), 1.3);
+        assert_eq!(gpu_throughput(25_000), 1.0);
+        assert_eq!(gpu_throughput(12_288), 0.7);
         assert_eq!(
             gpu_throughput_of(&snapshot("http://quiet", 0, Vec::new())),
             0.7
@@ -2177,7 +2295,8 @@ mod tests {
         assert_eq!(
             gpu_throughput_of(&with_gpu(
                 snapshot("http://fast", 0, Vec::new()),
-                "NVIDIA GeForce GPU-B",
+                "Test GPU mid",
+                33_000,
             )),
             1.3
         );
@@ -2375,7 +2494,8 @@ mod tests {
         let fleet = vec![
             with_gpu(
                 snapshot("http://ready-fast", 0, vec![ready]),
-                "NVIDIA GPU-C",
+                "Test GPU large",
+                100_000,
             ),
             with_gpu(
                 snapshot(
@@ -2383,7 +2503,8 @@ mod tests {
                     0,
                     vec![model("m", "image", MODEL_STATE_LOADED, true)],
                 ),
-                "unlisted slow GPU",
+                "Test GPU tiny",
+                16_384,
             ),
         ];
 
@@ -2419,6 +2540,41 @@ mod tests {
     }
 
     #[test]
+    fn video_hd_skips_q4_24g_ceiling() {
+        let nvfp4 = "minimax-h3-nvfp4-32g";
+        let q4 = "fasth3-4step-q4-24g";
+        let mut h3 = model(nvfp4, "video", MODEL_STATE_LOADED, true);
+        h3.backend = "h3".to_string();
+        let mut fast = model(q4, "video", MODEL_STATE_READY, true);
+        fast.backend = "fast".to_string();
+        fast.progress_total = Some(80_000_000_000);
+        let fleet = vec![
+            with_vram(snapshot("http://warm-h3", 0, vec![h3]), 32 * 1024, 32 * 1024, 0),
+            with_vram(snapshot("http://cold-fast", 0, vec![fast]), 24 * 1024, 24 * 1024, 0),
+        ];
+
+        assert_eq!(
+            pick_for_domain_eta_request(&fleet, "video", &GenerateRequestJson::default())
+                .map(|(i, model, _)| (i, model)),
+            Some((1, q4.to_string())),
+            "the preferred on-disk backend wins at the default canvas"
+        );
+        let hd = GenerateRequestJson {
+            width: Some(1280), height: Some(704), frames: Some(124), ..Default::default()
+        };
+        assert!(matches!(model_admission_for_request(&fleet[1], q4, &hd), Some(VramAdmission::Incompatible { .. })));
+        assert!(pick_for_model_eta(&fleet, q4, &hd).is_none());
+        assert_eq!(
+            pick_for_domain_eta_request(&fleet, "video", &hd).map(|(i, model, _)| (i, model)),
+            Some((0, nvfp4.to_string()))
+        );
+        let reason = unroutable_request_error(&fleet[1..], "video", &hd);
+        assert!(reason.contains(&format!("{q4} exceeds canvas ceiling")), "{reason}");
+        let default_frames = GenerateRequestJson { frames: Some(0), ..hd };
+        assert!(pick_for_model_eta(&fleet, q4, &default_frames).is_none(), "zero frames uses the backend default");
+    }
+
+    #[test]
     fn eta_pick_never_returns_a_synthetic_backend() {
         let mut synthetic = model("testpattern", "image", MODEL_STATE_LOADED, true);
         synthetic.backend = "testpattern".to_string();
@@ -2445,7 +2601,6 @@ mod tests {
             lanes_active: 2,
             context_per_slot: 4_096,
             queue_depth: 0,
-            queue_max: 8,
         });
         let idle = snapshot(
             "http://idle",
@@ -2594,17 +2749,17 @@ mod tests {
     }
 
     #[test]
-    fn full_h3_excludes_small_gpus_and_waits_for_free_vram_on_96gb() {
+    fn full_h3_excludes_small_gpus_and_waits_for_free_vram_on_the_largest_card() {
         let mut h3 = model("minimax-h3", "video", MODEL_STATE_READY, true);
         h3.vram_gb = Some(90.0);
         let mut snaps = vec![
             // Required admission = 90 GiB estimate + 2 GiB reserve = 94,208
-            // MiB. The GPU-C can fit it in total, but not while only 24
+            // MiB. The largest card can fit it in total, but not while only 24
             // GiB is free.
             with_vram(
                 snapshot("http://192.0.2.80:8123", 0, vec![h3.clone()]),
                 24 * 1024,
-                96 * 1024,
+                100 * 1024,
                 2 * 1024,
             ),
             with_vram(
@@ -2637,14 +2792,14 @@ mod tests {
             Some(VramAdmission::Incompatible { .. })
         ));
 
-        // Capability selection retains only the 96 GiB node, allowing the
+        // Capability selection retains only the largest node, allowing the
         // app scheduler to classify this as WAIT rather than a service gap.
         assert_eq!(pick_box_scored(&snaps, "minimax-h3"), Some((0, 3)));
         assert_eq!(
             pick_for_domain_scored(&snaps, "video"),
             Some((0, "minimax-h3".to_string(), 3))
         );
-        // Dispatch selection refuses every node until .80 has enough free.
+        // Dispatch selection refuses every node until the largest one has enough free.
         assert_eq!(pick_box_admitted(&snaps, "minimax-h3"), None);
         assert_eq!(pick_for_domain_admitted(&snaps, "video"), None);
 
@@ -2661,36 +2816,36 @@ mod tests {
     }
 
     #[test]
-    fn usable_vram_excludes_gpu_b_for_flux2_but_admits_gpu_c() {
+    fn usable_vram_excludes_a_mid_card_for_flux2_but_admits_a_large_one() {
         let mut flux2 = model("flux2-dev", "image", MODEL_STATE_READY, true);
         flux2.vram_gb = Some(29.0);
-        let mut gpub = with_vram(
+        let mut card_mid = with_vram(
             snapshot("http://192.0.2.89", 0, vec![flux2.clone()]),
-            29_785,
-            32_607,
+            29_500,
+            33_000,
             2_048,
         );
-        gpub.health.as_mut().unwrap().vram_usable_mb = Some(30_603);
-        let mut gpuc = with_vram(
-            snapshot("http://gpu-c", 0, vec![flux2]),
-            36_535,
-            97_887,
+        card_mid.health.as_mut().unwrap().vram_usable_mb = Some(30_000);
+        let mut card_large = with_vram(
+            snapshot("http://card-large", 0, vec![flux2]),
+            36_000,
+            100_000,
             2_048,
         );
-        gpuc.health.as_mut().unwrap().vram_usable_mb = Some(36_535);
+        card_large.health.as_mut().unwrap().vram_usable_mb = Some(36_000);
 
         assert_eq!(
-            model_admission(&gpub, "flux2-dev"),
+            model_admission(&card_mid, "flux2-dev"),
             Some(VramAdmission::Incompatible {
                 required_total_mb: 31_744,
-                total_mb: 30_603,
+                total_mb: 30_000,
             })
         );
         assert_eq!(
-            model_admission(&gpuc, "flux2-dev"),
+            model_admission(&card_large, "flux2-dev"),
             Some(VramAdmission::Admitted)
         );
-        assert_eq!(pick_box_admitted(&[gpub, gpuc], "flux2-dev"), Some(1));
+        assert_eq!(pick_box_admitted(&[card_mid, card_large], "flux2-dev"), Some(1));
     }
 
     #[test]
@@ -2706,8 +2861,8 @@ mod tests {
         );
         let large = with_vram(
             snapshot("http://large.example", 0, vec![flux2]),
-            96 * 1_024,
-            96 * 1_024,
+            100 * 1_024,
+            100 * 1_024,
             2 * 1_024,
         );
         let baseline = image_request(1_024, 1_024, 8);
@@ -2747,7 +2902,7 @@ mod tests {
         let snap = with_vram(
             snapshot("http://loaded.example", 0, vec![flux2]),
             2 * 1_024,
-            96 * 1_024,
+            100 * 1_024,
             2 * 1_024,
         );
 
@@ -2780,7 +2935,8 @@ mod tests {
         let fleet = vec![
             with_gpu(
                 snapshot("http://ready-fast.example", 0, vec![ready]),
-                "NVIDIA GPU-C",
+                "Test GPU large",
+                100_000,
             ),
             with_gpu(
                 snapshot(
@@ -2788,7 +2944,8 @@ mod tests {
                     0,
                     vec![model("same-model", "image", MODEL_STATE_LOADED, true)],
                 ),
-                "unlisted slow GPU",
+                "Test GPU tiny",
+                16_384,
             ),
         ];
 
@@ -2841,7 +2998,7 @@ mod tests {
         let mut snap = with_vram(
             snapshot("http://gpuc", 0, vec![h3]),
             2 * 1024,
-            96 * 1024,
+            100 * 1024,
             2 * 1024,
         );
         snap.health
@@ -2873,7 +3030,7 @@ mod tests {
         let mut sa3 = model("sa3-sfx", "audio", MODEL_STATE_LOADED, true);
         sa3.vram_gb = Some(3.0);
         let snap = with_vram(
-            snapshot("http://gpub", 0, vec![target, flux, moss, sa3]),
+            snapshot("http://card_mid", 0, vec![target, flux, moss, sa3]),
             166,
             32 * 1024,
             2 * 1024,
@@ -2896,7 +3053,7 @@ mod tests {
         let mut resident = model("small", "audio", MODEL_STATE_LOADED, true);
         resident.vram_gb = Some(3.0);
         let snap = with_vram(
-            snapshot("http://gpub", 0, vec![target, resident]),
+            snapshot("http://card_mid", 0, vec![target, resident]),
             512,
             32 * 1024,
             2 * 1024,
@@ -2912,8 +3069,8 @@ mod tests {
         assert_eq!(pick_box_admitted(&[snap], "large"), None);
     }
 
-    /// The exact .89 production incident: flux1-schnell 24 GB + moss 7 GB +
-    /// sa3 3 GB all resident on a 32,607 MB card, 155 MB free. On a legacy
+    /// A production incident: flux1-schnell 24 GB + moss 7 GB +
+    /// sa3 3 GB all resident on a 33,000 MB card, 155 MB free. On a legacy
     /// node nothing will evict the co-residents, so the "loaded" flux target
     /// paged every denoise over PCIe (47.2 s for a warm 1.6 s job). Routing
     /// must not prefer it — and must not lend a legacy node the enforcing
@@ -2932,7 +3089,7 @@ mod tests {
         let legacy = with_legacy_vram(
             snapshot("http://192.0.2.99:8765", 0, models.clone()),
             155,
-            32_607,
+            33_000,
         );
 
         // Resident target: loaded-set estimates (34,816 MB + reserve) exceed
@@ -2958,7 +3115,7 @@ mod tests {
         let enforcing = with_vram(
             snapshot("http://192.0.2.99:8765", 0, models),
             155,
-            32_607,
+            33_000,
             2 * 1024,
         );
         assert_eq!(
@@ -2981,7 +3138,7 @@ mod tests {
         let legacy = with_legacy_vram(
             snapshot("http://gpuc", 0, vec![flux]),
             70 * 1024,
-            96 * 1024,
+            100 * 1024,
         );
         assert_eq!(
             model_admission(&legacy, "flux1-schnell"),
@@ -2999,9 +3156,9 @@ mod tests {
         let mut flux = model("flux1-schnell", "image", MODEL_STATE_LOADED, true);
         flux.vram_gb = Some(24.0);
         let enforcing = with_vram(
-            snapshot("http://gpub", 0, vec![flux.clone()]),
+            snapshot("http://card_mid", 0, vec![flux.clone()]),
             1_500,
-            32_607,
+            33_000,
             2 * 1024,
         );
         assert_eq!(
@@ -3013,7 +3170,7 @@ mod tests {
         // The identical shape on a legacy node fails closed: the set fits by
         // estimate, but 1,500 MB free is under the workspace reserve and no
         // service-side gate exists to defend the job.
-        let legacy = with_legacy_vram(snapshot("http://gpub", 0, vec![flux]), 1_500, 32_607);
+        let legacy = with_legacy_vram(snapshot("http://card_mid", 0, vec![flux]), 1_500, 33_000);
         assert_eq!(
             model_admission(&legacy, "flux1-schnell"),
             Some(VramAdmission::Waiting {
@@ -3040,7 +3197,7 @@ mod tests {
         let legacy = with_legacy_vram(
             snapshot("http://192.0.2.99:8765", 0, vec![flux, moss, sa3, synthetic]),
             155,
-            32_607,
+            33_000,
         );
 
         assert_eq!(pick_for_domain_admitted(&[legacy.clone()], "image"), None);

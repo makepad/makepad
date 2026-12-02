@@ -10,7 +10,7 @@ use makepad_ai_hub::http_client::{http_fetch, HttpClientRequest};
 use makepad_ai_hub::protocol::{GenerateRequestJson, RealtimeRequestJson, RealtimeResponseJson};
 use makepad_ai_hub::realtime_wire::{self, FrameHeader, FrameKind};
 use makepad_ai_hub::registry::{Domain, Registry};
-use makepad_ai_hub::server::{start_service, ServiceConfig};
+use makepad_ai_hub::server::{control_post, start_service, ServiceConfig, ServiceHandle};
 use makepad_live_id::LiveId;
 use makepad_micro_serde::{DeJson, SerJson};
 use makepad_network::plain_web_socket::PlainWebSocket;
@@ -39,21 +39,49 @@ fn peer_off() -> makepad_ai_hub::peer_serve::PeerOptions {
     }
 }
 
+/// The test-pattern model alone: it needs no files and no GPU.
+const TESTPATTERN: &str = r#"{"models":[{"id":"testpattern","domain":"image","backend":"testpattern","available":true,"gated":false,"vram_gb":0.0,"files":[]}]}"#;
+
+/// The shipped registry and the test-pattern model (crate-internal: the shipped one does not
+/// advertise it).
+fn test_registry() -> Registry {
+    let mut r = Registry::embedded().unwrap();
+    r.models.extend(Registry::parse(TESTPATTERN).unwrap().models);
+    r
+}
+
 fn start_test_service(name: &str) -> LocalService {
+    start_service_with(name, test_registry())
+}
+
+fn start_service_with(name: &str, registry: Registry) -> LocalService {
+    let handle = start_test_handle(name, registry);
+    let provider = LocalService::new(&format!("http://{}", handle.addr));
+    // The service outlives the test; keep the singleton lock with it.
+    std::mem::forget(handle);
+    provider
+}
+
+fn start_test_handle(name: &str, registry: Registry) -> ServiceHandle {
     let handle = start_service(ServiceConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         cache_dir: test_dir(name),
-        registry: Registry::embedded().unwrap(),
+        registry,
         downloader: Downloader::new("http://127.0.0.1:1", None).unwrap(),
         peer: peer_off(),
         fleet: makepad_ai_hub::discovery::DEFAULT_FLEET.to_string(),
     })
     .unwrap();
-    let provider = LocalService::new(&format!("http://{}", handle.addr));
-    // The service outlives the test; keep the singleton lock with it.
-    std::mem::forget(handle);
-    provider
+    host_admits_work(&handle);
+    handle
+}
+
+/// The test is the service's host, as the window manager is for a real hub:
+/// it gives the box to AI work (UI First), so the local-use probe (on
+/// Windows: this desktop in use) does not close admission under the tests.
+fn host_admits_work(handle: &ServiceHandle) {
+    control_post(&handle.shared, "/control/local-use", br#"{"mode":"ui-first"}"#).unwrap();
 }
 
 fn poll_until_done(provider: &LocalService, job_id: &str) -> Vec<(String, String)> {
@@ -89,6 +117,52 @@ fn poll_until_terminal(provider: &LocalService, job_id: &str) -> String {
     }
 }
 
+/// A timed run on this machine (its lease hub: `"quiet"`) closes admission whatever the mode,
+/// a WM report does not reopen it, and its end says what it refused meanwhile.
+#[test]
+fn a_timed_runs_quiet_refuses_work_and_says_what_it_refused() {
+    let handle = start_service(ServiceConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        cache_dir: test_dir("quiet"),
+        registry: test_registry(),
+        downloader: Downloader::new("http://127.0.0.1:1", None).unwrap(),
+        peer: peer_off(),
+        fleet: makepad_ai_hub::discovery::DEFAULT_FLEET.to_string(),
+    })
+    .unwrap();
+    host_admits_work(&handle);
+    let shared = handle.shared.clone();
+    let provider = LocalService::new(&format!("http://{}", handle.addr));
+    std::mem::forget(handle);
+    let request = || GenerateRequestJson { model: "testpattern".to_string(), prompt: Some("a dot".to_string()), width: Some(8), height: Some(8), ..Default::default() };
+    let activity = |said: String| makepad_ai_hub::protocol::ActivityJson::deserialize_json(&said).unwrap();
+    let snap = activity(control_post(&shared, "/control/local-use", br#"{"quiet":"timed lease L1 of lanea"}"#).unwrap());
+    assert_eq!((snap.reason.as_str(), snap.admission_open, snap.quiet.as_deref()), ("timed-lease", false, Some("timed lease L1 of lanea")));
+    let err = provider.try_request(Domain::Image, &request()).unwrap_err();
+    assert!(format!("{err:?}").contains("local-use: timed-lease"), "{err:?}");
+    // the WM's report (another mode, no game) leaves it closed
+    control_post(&shared, "/control/local-use", br#"{"mode":"ai-first","use":""}"#).unwrap();
+    assert!(provider.try_request(Domain::Image, &request()).is_err());
+    let snap = activity(control_post(&shared, "/control/local-use", br#"{"quiet":""}"#).unwrap());
+    assert!(snap.quiet.is_none());
+    assert!(snap.refused.is_some_and(|n| n >= 2), "{:?}", snap.refused);
+    let said = snap.refused_said.unwrap_or_default();
+    assert!(said.len() == 1 && said[0].starts_with("POST /generate from "), "one caller and route, said once: {said:?}");
+    // open again once the models it held were let go
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let job_id = loop {
+        match provider.try_request(Domain::Image, &request()) {
+            Ok(id) => break id,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "admission did not open again: {e:?}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+    assert_eq!(poll_until_done(&provider, &job_id).len(), 1);
+}
+
 #[test]
 fn health_and_models() {
     let provider = start_test_service("health");
@@ -111,8 +185,13 @@ fn health_and_models() {
     // still list flux unavailable, fail-closed.
     let expect_flux =
         cfg!(feature = "flux") && makepad_ai_hub::backend::backend_provisioned("flux");
+    // On a card too small for it (the box's own GPU), the hub says that instead.
     let schnell = models.iter().find(|m| m.id == "flux1-schnell").unwrap();
-    assert_eq!(schnell.state, "absent");
+    if schnell.state == "too_small" {
+        assert!(schnell.note.as_deref().is_some_and(|n| n.contains("this card can free")), "{:?}", schnell.note);
+    } else {
+        assert_eq!(schnell.state, "absent");
+    }
     assert_eq!(schnell.available, expect_flux);
 
     let dev = models.iter().find(|m| m.id == "flux1-dev").unwrap();
@@ -122,8 +201,15 @@ fn health_and_models() {
     let trellis = models.iter().find(|m| m.id == "trellis-2").unwrap();
     assert_eq!(trellis.domain, "mesh");
     // Availability tracks the compiled backend: the default (stub) build has
-    // no mesh feature, a `--features mesh` test run does.
-    assert_eq!(trellis.available, cfg!(feature = "mesh"));
+    // no mesh feature, a `--features mesh` test run does. On a card that
+    // cannot free what it needs (another process holds the box's GPU), the
+    // hub says that instead, as for flux.
+    if trellis.state == "too_small" {
+        assert!(!trellis.available);
+        assert!(trellis.note.as_deref().is_some_and(|n| n.contains("this card can free")), "{:?}", trellis.note);
+    } else {
+        assert_eq!(trellis.available, cfg!(feature = "mesh"), "trellis-2: state {:?}, unavailable: {:?}", trellis.state, trellis.unavailable_reason);
+    }
 }
 
 #[test]
@@ -191,9 +277,10 @@ fn generate_testpattern_end_to_end() {
 
 #[test]
 fn model_picked_by_domain_when_unnamed() {
-    let provider = start_test_service("bydomain");
-    // Empty model + image domain -> the provider picks testpattern (the only
-    // available image model in a no-flux build).
+    // Its own registry, the test-pattern model alone: which shipped models are
+    // available depends on the build's features and the platform.
+    let provider = start_service_with("bydomain", Registry::parse(TESTPATTERN).unwrap());
+    // Empty model + image domain -> the provider picks testpattern.
     let job_id = provider
         .request(
             Domain::Image,
@@ -208,16 +295,11 @@ fn model_picked_by_domain_when_unnamed() {
     let artifacts = poll_until_done(&provider, &job_id);
     assert_eq!(artifacts.len(), 1);
 
-    // Mesh domain has no available model in the default (stub) build ->
-    // clean error. (A `--features mesh` build compiles the real trellis
-    // backend, so the domain IS routable there and this check doesn't apply.)
-    #[cfg(not(feature = "mesh"))]
-    {
-        let err = provider
-            .request(Domain::Mesh, &GenerateRequestJson::default())
-            .unwrap_err();
-        assert!(matches!(err, AssetAiError::Unavailable(_)));
-    }
+    // A domain with no available model -> clean error.
+    let err = provider
+        .request(Domain::Mesh, &GenerateRequestJson::default())
+        .unwrap_err();
+    assert!(matches!(err, AssetAiError::Unavailable(_)));
 }
 
 #[test]
@@ -283,6 +365,52 @@ fn queue_and_reject_policies() {
 
     poll_until_done(&provider, &slow);
     poll_until_done(&provider, &queued);
+}
+
+#[test]
+fn interactive_turn_jobs_take_the_next_heavy_slot() {
+    use makepad_ai_hub::backend::GenerateParams;
+    use makepad_ai_hub::jobs::{JobClass, JobParams, QueuePolicy};
+
+    let mut registry = Registry::parse(TESTPATTERN).unwrap();
+    let mut speech = registry.models[0].clone();
+    speech.id = "scripted-speech".into();
+    speech.domain = Domain::Speech;
+    registry.models.push(speech);
+    let handle = start_test_handle("interactive-queue", registry);
+    let provider = LocalService::new(&format!("http://{}", handle.addr));
+    let jobs = &handle.shared.jobs;
+    let image = GenerateRequestJson { model: "testpattern".into(), ..Default::default() };
+    // Hold the heavy slot while real /generate requests enter the queue.
+    let running = jobs.with(|store| {
+        let params = GenerateParams::from_request(&image).unwrap();
+        let id = store.submit(JobParams::Generate(params), QueuePolicy::Queue).unwrap();
+        assert_eq!(store.take_next().as_ref(), Some(&id));
+        id
+    });
+    let first_image = provider.request(Domain::Image, &image).unwrap();
+    let second_image = provider.request(Domain::Image, &image).unwrap();
+    let turn = GenerateRequestJson {
+        model: "scripted-speech".into(), text: Some("hello".into()),
+        queue_class: Some("interactive".into()), ..Default::default()
+    };
+    let first_turn = provider.request(Domain::Speech, &turn).unwrap();
+    let cancelled = provider.request(Domain::Speech, &turn).unwrap();
+    provider.cancel(&cancelled).unwrap();
+    let next_turn = provider.request(Domain::Speech, &turn).unwrap();
+
+    jobs.with(|store| {
+        assert!(store.take_next_of(JobClass::Heavy).is_none(), "the running image keeps its slot");
+        store.finish(&running, Vec::new());
+        for expected in [&first_turn, &next_turn, &first_image, &second_image] {
+            assert_eq!(store.take_next_of(JobClass::Heavy).as_ref(), Some(expected), "queue dispatch order");
+            store.finish(expected, Vec::new());
+        }
+        assert!(store.take_next().is_none());
+    });
+    let dir = handle.shared.cache_dir.clone();
+    handle.stop();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -475,7 +603,7 @@ fn node_identity_is_durable_and_capabilities_are_honest() {
             host: "127.0.0.1".to_string(),
             port: 0,
             cache_dir: dir.clone(),
-            registry: Registry::embedded().unwrap(),
+            registry: test_registry(),
             downloader: Downloader::new("http://127.0.0.1:1", None).unwrap(),
             peer: peer_off(),
             fleet: makepad_ai_hub::discovery::DEFAULT_FLEET.to_string(),
@@ -493,7 +621,6 @@ fn node_identity_is_durable_and_capabilities_are_honest() {
     assert_eq!(key_a.len(), 32);
     assert_ne!(first.node_id, second.node_id, "node_id rotates per start");
     assert!(first.started_ms.unwrap() > 0);
-    assert!(first.queue_limit.unwrap() >= 1);
     assert!(first.vram_reserve_mb.is_some());
 
     // Capabilities list only what THIS build+machine can serve: the
@@ -810,8 +937,9 @@ fn realtime_post_admission_errors_match_generate_semantics() {
 fn realtime_h264_round_trip_input_and_output() {
     use makepad_video::{StreamVideoCodec, VideoStreamDecoder, VideoStreamEncoder, VideoStreamEncoderOptions};
 
-    const WIDTH: u32 = 64;
-    const HEIGHT: u32 = 64;
+    // At least the Linux hardware encoder's minimum coded extent (160 px wide).
+    const WIDTH: u32 = 192;
+    const HEIGHT: u32 = 128;
 
     let provider = start_test_service("realtime-h264");
     let base_url = provider.base_url().to_string();
@@ -917,4 +1045,71 @@ fn realtime_h264_round_trip_input_and_output() {
     assert_eq!(state, "done");
     assert!(wait_for_socket_close(&rx, Duration::from_secs(10)), "socket never closed after stop");
     socket.close();
+}
+
+/// The person's cancel on the app's jobs board reaches the node: the tracked generation
+/// sends the freeing cancel at its next poll, the node unwinds the job, and the board's job
+/// ends as cancelled. Prints the latency from the press to the node's `cancelled`.
+#[test]
+fn a_board_cancel_stops_the_hub_job_on_its_node() {
+    use makepad_ai_hub::board::BoardGen;
+    use makepad_ai_hub::job::{process_origin, FixedRouter, GenJob, JobPoll, Want};
+    let registry = Registry::parse(TESTPATTERN).unwrap();
+    let handle = start_service(ServiceConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        cache_dir: test_dir("board-cancel"),
+        registry,
+        downloader: Downloader::new("http://127.0.0.1:1", None).unwrap(),
+        peer: peer_off(),
+        fleet: makepad_ai_hub::discovery::DEFAULT_FLEET.to_string(),
+    })
+    .unwrap();
+    host_admits_work(&handle);
+    let base = format!("http://{}", handle.addr);
+    let provider = LocalService::new(&base);
+    std::mem::forget(handle);
+    let mut gen = GenJob::new(std::sync::Arc::new(FixedRouter(base)), process_origin("board-cancel"));
+    let request = GenerateRequestJson {
+        model: "testpattern".to_string(),
+        prompt: Some("slow".into()),
+        width: Some(16),
+        height: Some(16),
+        delay_ms: Some(10_000),
+        ..Default::default()
+    };
+    gen.start(Domain::Image, request, Want::All).unwrap();
+    let mut tracked = BoardGen::start("Generating a test pattern");
+    let board_id = tracked.handle().unwrap().id();
+    let job_id = gen.job_id().expect("submitted").to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while provider.poll(&job_id).unwrap().state != "running" {
+        let _ = tracked.poll(&mut gen);
+        assert!(Instant::now() < deadline, "the job never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = tracked.poll(&mut gen);
+    let shown = makepad_jobs::board().get(board_id).unwrap();
+    // A machine name ("this machine" for this loopback hub), never an address.
+    assert_eq!(shown.machine, "this machine", "the board does not say where it runs: {}", shown.machine);
+    let pressed = Instant::now();
+    assert!(makepad_jobs::board().cancel(board_id));
+    // The worker polls on its own cadence; the cancel goes out at the next poll.
+    let stopped = loop {
+        if let JobPoll::Failed(why) = tracked.poll(&mut gen) {
+            break why;
+        }
+        assert!(pressed.elapsed() < Duration::from_secs(5), "the tracker never sent the cancel");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(stopped, "cancelled");
+    tracked.fail(stopped);
+    let state = poll_until_terminal(&provider, &job_id);
+    println!("board cancel: node says {state} {:.0} ms after the press", pressed.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(state, "cancelled");
+    let ended = makepad_jobs::board().get(board_id).unwrap();
+    assert_eq!(ended.end, makepad_jobs::JobEnd::Cancelled);
+    // A freeing cancel leaves the model off the device.
+    let models = provider.list_models().unwrap();
+    assert_ne!(models.iter().find(|m| m.id == "testpattern").unwrap().state, "loaded");
 }

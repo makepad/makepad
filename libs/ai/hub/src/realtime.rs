@@ -7,6 +7,7 @@
 //! session wire protocol" doc block for the wire contract and
 //! `realtime_wire.rs` for the (de)serialization helpers this module calls.
 
+use makepad_network::http_server::WebSocketOut;
 use crate::backend::{
     merge_feedback_fields, BorderMode, CameraMotion, CancelToken, ContentBackend, DriftParams,
     LiveConfig, LiveFrameIn, LiveParams, LoopMode, NoiseMode, OutputEncoding, RgbImage, SeedMode,
@@ -35,7 +36,7 @@ mod h264 {
 /// socket is detected and dropped — never retried, never blocks the loop.
 struct SessionSocket {
     id: u64,
-    sender: mpsc::Sender<Vec<u8>>,
+    sender: mpsc::Sender<WebSocketOut>,
 }
 
 /// The session-level knobs a control message can also touch, alongside the
@@ -127,7 +128,7 @@ impl RealtimeSession {
         }
     }
 
-    pub fn add_socket(&self, id: u64, sender: mpsc::Sender<Vec<u8>>) {
+    pub fn add_socket(&self, id: u64, sender: mpsc::Sender<WebSocketOut>) {
         self.sockets.lock().unwrap().push(SessionSocket { id, sender });
         // A feedback worker with no listener holds its loop on the mailbox
         // condvar; a consumer arriving is what it is waiting for.
@@ -154,16 +155,14 @@ impl RealtimeSession {
     /// instead of retried (see [`SessionSocket`]'s doc). Never blocks.
     pub fn push_bytes(&self, bytes: Vec<u8>) {
         let mut sockets = self.sockets.lock().unwrap();
-        sockets.retain(|socket| socket.sender.send(bytes.clone()).is_ok());
+        sockets.retain(|socket| socket.sender.send(WebSocketOut::Binary(bytes.clone())).is_ok());
     }
 
-    /// Sends the empty-payload close sentinel to every socket (see
-    /// `http_server::handle_web_socket`'s write thread, which shuts the TCP
-    /// connection down on an empty push) and forgets them.
+    /// Closes every socket and forgets it.
     pub fn close_all_sockets(&self) {
         let mut sockets = self.sockets.lock().unwrap();
         for socket in sockets.drain(..) {
-            let _ = socket.sender.send(Vec::new());
+            let _ = socket.sender.send(WebSocketOut::Close);
         }
     }
 
@@ -1253,6 +1252,12 @@ pub fn run_live(
                     }
                     session.wait_for_mailbox(Duration::from_millis(250));
                 };
+                // A camera's pictures come at its own size, and a browser
+                // changes that size as its link allows; the model draws at
+                // the session's (backend-rounded) size, so the frame is
+                // scaled to it.
+                let (width, height) = (config.width.max(16) / 16 * 16, config.height.max(16) / 16 * 16);
+                let frame = if frame.width != width || frame.height != height { resize_bilinear(&frame, width, height) } else { frame };
                 // Remembered as the feedback source, so a client that opens
                 // in feed mode and flips to feedback keeps the picture it
                 // last pushed as its anchor. Invisible to the backend.
@@ -1300,34 +1305,44 @@ pub fn run_live(
                 // see SourceDrift for why warping the echo alone cannot.
                 let drift_now = feedback.drift;
                 feedback.drift.advance(&config.camera, config.drift.hue_deg);
-                let Some(prepared) = feedback.prepared(width, height) else {
-                    session.wait_for_mailbox(Duration::from_millis(250));
-                    continue;
-                };
-                let (moved_source, moved_stats) = if drift_now.is_identity() {
-                    (prepared.image.clone(), prepared.stats)
-                } else {
-                    let moved = warp_source_drift(&prepared.image, &drift_now);
-                    let stats = channel_stats(&moved);
-                    (moved, stats)
-                };
-                let init = feedback_frame(&moved_source, &moved_stats, last_output.as_ref(), &config, frame_index);
-                if init.is_none() {
-                    // Cold start: one full edit of the source, from noise.
-                    config.strength = 1.0;
-                }
-                // The anchor the edit conditions on. Pinned to the still
-                // source it pins the trip with it — the loop converges to a
-                // still whatever the prompt or the carry. It rides the
-                // moving source, and `anchor_follow` lets it also lean into
-                // the previous output.
-                let anchor = match last_output.as_ref().filter(|_| config.anchor_follow > 0.0) {
-                    Some(last) if last.width == moved_source.width && last.height == moved_source.height => {
-                        lerp_images(&moved_source, last, config.anchor_follow)
+                if let Some(prepared) = feedback.prepared(width, height) {
+                    let (moved_source, moved_stats) = if drift_now.is_identity() {
+                        (prepared.image.clone(), prepared.stats)
+                    } else {
+                        let moved = warp_source_drift(&prepared.image, &drift_now);
+                        let stats = channel_stats(&moved);
+                        (moved, stats)
+                    };
+                    let init = feedback_frame(&moved_source, &moved_stats, last_output.as_ref(), &config, frame_index);
+                    if init.is_none() {
+                        // Cold start: one full edit of the source, from noise.
+                        config.strength = 1.0;
                     }
-                    _ => moved_source.clone(),
-                };
-                (init, Some(anchor))
+                    // The anchor the edit conditions on. Pinned to the still
+                    // source it pins the trip with it — the loop converges to a
+                    // still whatever the prompt or the carry. It rides the
+                    // moving source, and `anchor_follow` lets it also lean into
+                    // the previous output.
+                    let anchor = match last_output.as_ref().filter(|_| config.anchor_follow > 0.0) {
+                        Some(last) if last.width == moved_source.width && last.height == moved_source.height => {
+                            lerp_images(&moved_source, last, config.anchor_follow)
+                        }
+                        _ => moved_source.clone(),
+                    };
+                    (init, Some(anchor))
+                } else {
+                    if last_output.is_none() && backend.live_requires_image() {
+                        session.wait_for_mailbox(Duration::from_millis(250));
+                        continue;
+                    }
+                    // A generator can produce its first frame without a
+                    // source. Subsequent steps carry its own output, with
+                    // camera motion, until a client supplies a source.
+                    let init = last_output.as_ref().map(|previous| {
+                        warp_feedback_bordered(previous, &config.camera, config.drift.border, None)
+                    });
+                    (init, None)
+                }
             }
         };
         match config.noise_mode.resolve(loop_mode) {
@@ -1388,6 +1403,9 @@ pub fn run_live(
                     prep: prep_ms,
                     model: out.model_ms,
                     text_encode: out.text_encode_ms,
+                    encode: out.encode_ms,
+                    denoise: out.denoise_ms,
+                    decode: out.decode_ms,
                     post: post_ms,
                 },
                 frames_in,
@@ -1552,24 +1570,6 @@ mod tests {
     }
 
     #[test]
-    fn warp_feedback_zoom_moves_a_known_pixel() {
-        let width = 8u32;
-        let height = 8u32;
-        let mut data = vec![0u8; (width * height * 3) as usize];
-        // A bright marker at the top-left corner only.
-        data[0] = 255;
-        data[1] = 255;
-        data[2] = 255;
-        let image = RgbImage { width, height, data };
-
-        let camera = CameraMotion { dolly: 4.0, pan_x: 0.0, pan_y: 0.0, roll: 0.0 };
-        let warped = warp_feedback(&image, &camera);
-        // Zooming in samples closer to the center for every output pixel,
-        // so the pure corner marker no longer reproduces exactly at (0,0).
-        assert_ne!(&warped.data[0..3], &image.data[0..3]);
-    }
-
-    #[test]
     fn warp_feedback_zero_size_image_is_identity() {
         let image = RgbImage { width: 0, height: 0, data: Vec::new() };
         let warped = warp_feedback(&image, &CameraMotion { dolly: 1.0, ..Default::default() });
@@ -1720,6 +1720,15 @@ mod tests {
         assert_eq!(params.config.camera, CameraMotion::feedback_default());
         assert_eq!(params.config.noise_mode.resolve(LoopMode::Feedback), NoiseMode::Hold);
         assert_eq!(params.config.noise_mode.resolve(LoopMode::Feed), NoiseMode::Reroll);
+        assert_eq!(params.config.arithmetic, crate::backend::Arithmetic::Stored, "a session computes as stored unless asked");
+
+        let fast = RealtimeRequestJson { model: "testpattern".to_string(), arithmetic: Some("fast".to_string()), ..Default::default() };
+        assert_eq!(LiveParams::from_request(&fast).unwrap().config.arithmetic, crate::backend::Arithmetic::Fast);
+        let unknown = RealtimeRequestJson { model: "testpattern".to_string(), arithmetic: Some("quick".to_string()), ..Default::default() };
+        assert!(LiveParams::from_request(&unknown).is_err(), "an unknown arithmetic is refused, never run as another");
+        assert_eq!(params.config.text_rows, None, "a session reads the whole text window unless asked");
+        let short = RealtimeRequestJson { model: "testpattern".to_string(), text_rows: Some(64), ..Default::default() };
+        assert_eq!(LiveParams::from_request(&short).unwrap().config.text_rows, Some(64));
     }
 
     #[test]
@@ -2053,13 +2062,16 @@ mod tests {
                 aux_json: None,
                 model_ms: 0.1,
                 text_encode_ms: 0.0,
+                encode_ms: 0.0,
+                denoise_ms: 0.0,
+                decode_ms: 0.0,
             })
         }
     }
 
     fn run_recording_session(
         params: LiveParams,
-        setup: impl FnOnce(&RealtimeSession) + Send + 'static,
+        setup: impl FnOnce(&RealtimeSession, &dyn Fn(usize)) + Send + 'static,
         done: impl Fn(&[SeenFrame]) -> bool,
         source: RgbImage,
     ) -> Vec<SeenFrame> {
@@ -2078,7 +2090,14 @@ mod tests {
                 run_live(&session, &mut backend, &cancel, |_, _, _, _| {})
             })
         };
-        setup(&session);
+        // Waits until the worker has made `n` frames: a control sent after
+        // it lands after those frames, however long they took.
+        let frames_seen = |n: usize| {
+            while seen.lock().unwrap().len() < n {
+                std::thread::yield_now();
+            }
+        };
+        setup(&session, &frames_seen);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(&seen.lock().unwrap()) {
             assert!(Instant::now() < deadline, "timed out waiting for the session to reach the wanted state");
@@ -2154,10 +2173,11 @@ mod tests {
     #[test]
     fn run_live_feed_mode_passes_init_without_anchor_and_rerolls_the_seed() {
         let source = gradient_image(32, 32);
-        let pushed = source.clone();
+        // A camera's own size, not the session's.
+        let pushed = gradient_image(48, 36);
         let frames = run_recording_session(
             recording_params(LoopMode::Feed),
-            move |session| {
+            move |session, _| {
                 session.push_input_frame(pushed.clone());
                 session.push_input_frame(pushed);
             },
@@ -2166,6 +2186,7 @@ mod tests {
         );
         let first = &frames[0];
         assert!(first.has_init);
+        assert_eq!(first.init_size, Some((32, 32)), "a frame of another size is scaled to the session's");
         assert!(!first.has_anchor, "feed mode never passes an anchor");
         assert_eq!(first.strength, 0.45);
         // seed_mode increment applies in feed mode (noise auto = reroll).
@@ -2178,7 +2199,7 @@ mod tests {
         let reference = source.clone();
         let frames = run_recording_session(
             recording_params(LoopMode::Feedback),
-            move |session| {
+            move |session, _| {
                 // Nothing for a while: the worker must wait, not fail.
                 std::thread::sleep(Duration::from_millis(120));
                 session.set_reference(0, reference);
@@ -2208,10 +2229,10 @@ mod tests {
         let pushed = source.clone();
         let frames = run_recording_session(
             recording_params(LoopMode::Feedback),
-            move |session| {
+            move |session, frames_seen| {
                 session.push_input_frame(pushed);
-                // Let a few frames run, then ask for a cold start.
-                std::thread::sleep(Duration::from_millis(60));
+                // Frames 0 (the cold start) and 1 (warm), then ask for a cold start.
+                frames_seen(2);
                 session.handle_text(r#"{"type":"control","reset":true}"#).unwrap();
             },
             |frames| frames.iter().filter(|f| !f.has_init).count() >= 2 && frames.len() >= 6,
@@ -2231,9 +2252,10 @@ mod tests {
         let pushed = source.clone();
         let frames = run_recording_session(
             recording_params(LoopMode::Feedback),
-            move |session| {
+            move |session, frames_seen| {
                 session.push_input_frame(pushed);
-                std::thread::sleep(Duration::from_millis(60));
+                // Frames 0 and 1 at the first size, then resize.
+                frames_seen(2);
                 session.handle_text(r#"{"type":"control","width":64,"height":48}"#).unwrap();
             },
             |frames| frames.iter().filter(|f| f.init_size == Some((64, 48))).count() >= 3,

@@ -39,7 +39,7 @@ cuda = ["makepad-ai-hub/cuda"]
 node = ["localai", "cuda", "makepad-ai-hub/flux", "makepad-ai-hub/paint", "makepad-ai-hub/paint-cuda", "makepad-ai-hub/llm",
     "makepad-ai-hub/tts", "makepad-ai-hub/indextts", "makepad-ai-hub/speech", "makepad-ai-hub/stt", "makepad-ai-hub/video",
     "makepad-ai-hub/interpolate", "makepad-ai-hub/audio", "makepad-ai-hub/mesh", "makepad-ai-hub/matte-native",
-    "makepad-ai-hub/depth-native", "makepad-ai-hub/segment-native", "makepad-ai-hub/body-native", "makepad-ai-hub/upscale-native",
+    "makepad-ai-hub/depth-native", "makepad-ai-hub/multiview-native", "makepad-ai-hub/segment-native", "makepad-ai-hub/body-native", "makepad-ai-hub/upscale-native",
     "makepad-ai-hub/motion-native", "makepad-ai-hub/rig-native", "makepad-ai-hub/splat-native", "makepad-ai-hub/stems-native",
     "makepad-ai-hub/beats-native", "makepad-ai-hub/notes-native", "makepad-ai-hub/kernel"]
 # TEST BUILDS ONLY: MAKEPAD_AI_HUB_CLAUDE_STUB=<fake claude> serves that fake CLI as the
@@ -48,8 +48,15 @@ claude-stub = ["makepad-ai-hub/claude-stub"]
 
 [dependencies]
 makepad-widgets = { path = "../../widgets", default-features = false }
+makepad-large-alloc = { path = "../../libs/large_alloc" }
 makepad-shell-kit = { path = "../../libs/shell_kit" }
 makepad-ai-hub-panel = { path = "../../libs/ai/hub_panel" }
-makepad-ai-hub = { path = "../../libs/ai/hub", default-features = false }
+makepad-ai-hub = { path = "../../libs/ai/hub", default-features = false, features = ["kernel"] }
+makepad-compute-program-gpu = { path = "../../libs/compute_program_gpu" }
 makepad-network = { path = "../../platform/network" }
 makepad-strict-json = { path = "../../libs/strict_json" }
+makepad-civil-time = { path = "../../libs/civil_time" }
+
+# The usage readers' warm Claude terminal: a PTY and a terminal emulator.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+makepad-agents = { path = "../../tools/agents" }

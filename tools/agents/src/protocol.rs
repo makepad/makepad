@@ -13,6 +13,34 @@ use std::{
 };
 
 pub use crate::wire::*;
+
+#[cfg(target_os = "macos")]
+pub(crate) const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+pub(crate) const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+pub(crate) const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+
 #[derive(Clone, Debug)]
 pub struct SessionLocation {
     pub state_dir: PathBuf,
@@ -115,10 +143,7 @@ pub fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     }
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "macos")]
-    options.custom_flags(0x100 | 0x4);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000 | 0x800);
+    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     let file = options.open(path).map_err(error)?;
     let after = file.metadata().map_err(error)?;
     if after.dev() != before.dev() || after.ino() != before.ino() {
@@ -134,6 +159,9 @@ pub fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 pub fn create_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    create_file(path, bytes, true)
+}
+fn create_file(path: &Path, bytes: &[u8], durable: bool) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -141,10 +169,21 @@ pub fn create_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .open(path)
         .map_err(error)?;
     file.write_all(bytes)
-        .and_then(|_| file.sync_all())
+        .and_then(|_| if durable { file.sync_all() } else { Ok(()) })
         .map_err(error)
 }
+/// Replaces `path` whole and syncs it to disk: a session's identity (its claim at start and end).
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    put_private(path, bytes, true)
+}
+/// Replaces `path` whole (a reader sees the old bytes or the new), not synced to disk: what a
+/// running session says of itself, rewritten as it changes from its I/O loop. Each sync there
+/// held the loop (no input to the shell, no output to a client) while the disk was busy, and a
+/// title change synced four times (a name that never reached its client, 11-21).
+pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    put_private(path, bytes, false)
+}
+fn put_private(path: &Path, bytes: &[u8], durable: bool) -> Result<(), String> {
     if bytes.len() > 16 * 1024 {
         return Err("Screen metadata exceeds 16 KiB".into());
     }
@@ -154,8 +193,11 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("Screen metadata has no parent")?;
     let temporary = parent.join(format!(".screen-{}.tmp", random_token()?));
     let result = (|| {
-        create_private(&temporary, bytes)?;
+        create_file(&temporary, bytes, durable)?;
         fs::rename(&temporary, path).map_err(error)?;
+        if !durable {
+            return Ok(());
+        }
         File::open(parent)
             .and_then(|file| file.sync_all())
             .map_err(error)
@@ -185,10 +227,7 @@ impl SessionLock {
         let path = location.lock_path();
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).mode(0o600);
-        #[cfg(target_os = "macos")]
-        options.custom_flags(0x100 | 0x4);
-        #[cfg(target_os = "linux")]
-        options.custom_flags(0x20000 | 0x800);
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
         let file = options.open(&path).map_err(error)?;
         let metadata = file.metadata().map_err(error)?;
         if !metadata.is_file()

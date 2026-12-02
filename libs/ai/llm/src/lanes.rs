@@ -15,8 +15,6 @@
 //! is slot scheduling, not service logic — and because keeping it here lets the
 //! `llama-slot-probe` gates drive the ACTUAL shipping scheduler on real
 //! hardware instead of replicating its call sequence.
-//!
-//! Design of record: `local/agent_state/qwen-parallel/batched-session-design.md`.
 
 use std::collections::VecDeque;
 
@@ -37,8 +35,8 @@ pub const CHUNK_TOKENS: usize = 24;
 /// 512 rather than a smaller number because a prefill chunk's cost is very
 /// far from proportional to the tokens in it: the attention kernel walks the
 /// lane's whole key span once per chunk, and the FFN of a 27B model at 64
-/// columns is latency-bound rather than compute-bound. Measured on a GPU-B,
-/// 4096 tokens into one lane (.89, `llama-slot-probe --prefill-rate`):
+/// columns is latency-bound rather than compute-bound. Measured on a 32 GB card,
+/// 4096 tokens into one lane (`llama-slot-probe --prefill-rate`):
 ///
 /// | chunk | lane 0 | lane 1 (base 65536) |
 /// |---|---|---|
@@ -63,9 +61,8 @@ pub struct LaneRequest {
     /// sticky affinity a collision would hand two players the same lane and
     /// therefore each other's KV.
     pub session: String,
-    /// Tokens to ingest. With `reset_first` false this is the DELTA the
-    /// session's existing state does not already hold, which is how prefix
-    /// reuse survives: the worker owns that decision, the executor obeys it.
+    /// The full prompt while queued. On a prefix hit, admission keeps only
+    /// the tokens the lane still needs to ingest.
     pub prompt_tokens: Vec<i32>,
     /// Clear the session's single-sequence state before ingesting. False only
     /// for a solo-lane prefix hit.
@@ -115,7 +112,12 @@ enum LanePhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneOutcome {
+    /// The model sampled a stop token.
     Complete,
+    /// The lane reached the requested token budget.
+    LengthLimit,
+    /// A short chunk ended generation without a stop token.
+    Exhausted,
     Cancelled,
 }
 
@@ -188,7 +190,6 @@ pub struct LaneScheduler {
     table: SlotTable,
     lanes: Vec<Option<Lane>>,
     pending: VecDeque<LaneRequest>,
-    queue_max: usize,
     /// Tokens a lane ingests per prefill step.
     ///
     /// The whole reason prefill is chunked at all: a prefill graph's
@@ -222,14 +223,13 @@ pub struct LaneScheduler {
 }
 
 impl LaneScheduler {
-    pub fn new(table: SlotTable, queue_max: usize) -> Self {
+    pub fn new(table: SlotTable) -> Self {
         let slots = table.len();
         let lanes = vec![None; slots];
         Self {
             table,
             lanes,
             pending: VecDeque::new(),
-            queue_max,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             parked: vec![None; slots],
             resumed: vec![false; slots],
@@ -295,14 +295,9 @@ impl LaneScheduler {
         self.slots_claimed() == 0 && self.pending.is_empty()
     }
 
-    /// Offer work. `Err` when the queue is full — the caller must refuse the
-    /// request honestly rather than let it wait unbounded.
-    pub fn submit(&mut self, request: LaneRequest) -> Result<(), LaneRequest> {
-        if self.pending.len() >= self.queue_max {
-            return Err(request);
-        }
+    /// Queue a turn for the next available lane.
+    pub fn submit(&mut self, request: LaneRequest) {
         self.pending.push_back(request);
-        Ok(())
     }
 
     /// Move queued work into free lanes. Called at every step boundary, which
@@ -574,8 +569,10 @@ impl LaneScheduler {
                 token: emitted,
                 produced: lane.produced,
             });
-            if lane.produced >= lane.request.max_new || stop_tokens.contains(&next) {
+            if stop_tokens.contains(&next) {
                 lane.phase = LanePhase::Done(LaneOutcome::Complete);
+            } else if lane.produced >= lane.request.max_new {
+                lane.phase = LanePhase::Done(LaneOutcome::LengthLimit);
             }
         }
         events
@@ -600,14 +597,16 @@ impl LaneScheduler {
     /// An empty chunk ends the lane whatever `stopped` says. A generator that
     /// returned nothing cannot make progress, and looping on it is a spin with
     /// no exit.
-    pub fn on_generated(&mut self, lane: usize, tokens: &[i32], stopped: bool) -> Vec<LaneEvent> {
+    pub fn on_generated(&mut self, lane: usize, tokens: &[i32], mut stopped: bool, exhausted: bool) -> Vec<LaneEvent> {
         let mut events = Vec::new();
         let stop_tokens = &self.stop_tokens;
         let Some(slot) = self.lanes.get_mut(lane).and_then(|l| l.as_mut()) else {
             return events;
         };
+        let before = slot.produced;
         for &token in tokens {
             if stop_tokens.contains(&token) {
+                stopped = true;
                 break;
             }
             slot.produced += 1;
@@ -618,10 +617,14 @@ impl LaneScheduler {
                 produced: slot.produced,
             });
         }
-        if stopped || tokens.is_empty() || slot.produced >= slot.request.max_new {
+        if stopped {
             slot.phase = LanePhase::Done(LaneOutcome::Complete);
+        } else if exhausted || tokens.is_empty() {
+            slot.phase = LanePhase::Done(LaneOutcome::Exhausted);
+        } else if slot.produced >= slot.request.max_new {
+            slot.phase = LanePhase::Done(LaneOutcome::LengthLimit);
         }
-        let _ = self.table.advance(lane, tokens.len());
+        let _ = self.table.advance(lane, slot.produced - before);
         events
     }
 
@@ -770,11 +773,10 @@ impl LaneScheduler {
             table
                 .adopt_state(index, outcome.live_state_offset, outcome.mtp_filled)
                 .map_err(|e| format!("lane {index}: {e}"))?;
-            if outcome.stop_reason.is_some()
-                || lane.produced >= lane.request.max_new
-                || stop_tokens.contains(&outcome.next)
-            {
+            if outcome.stop_reason.is_some() || stop_tokens.contains(&outcome.next) {
                 lane.phase = LanePhase::Done(LaneOutcome::Complete);
+            } else if lane.produced >= lane.request.max_new {
+                lane.phase = LanePhase::Done(LaneOutcome::LengthLimit);
             }
         }
         Ok(events)
@@ -987,7 +989,7 @@ pub struct LaneExecutor {
     /// slot 0 through the slot path — a prefill chunk or a batched step — since
     /// from then on the session's list is a stale copy of someone's past.
     ///
-    /// Without it, LIVE on .76: a cold multi-chunk prompt sent its FIRST chunk
+    /// Without it, LIVE on the chat node: a cold multi-chunk prompt sent its FIRST chunk
     /// through the slot path (the session was dirty from the previous
     /// conversation) and every LATER chunk through the session — appended at
     /// the old conversation's length, onto the old conversation's rows. The
@@ -1088,8 +1090,8 @@ impl LaneExecutor {
         let scheduler = scheduler.with_stop_tokens(session.stop_tokens());
         // Priced for the card this session is on. The verify curve is the term
         // that decides whether a deeper batched round pays, and it is a
-        // per-card measurement: the GPU-C verifies a column for ~3.2 ms
-        // where the GPU-B fit charges 5.7, and an allocator running the GPU-B
+        // per-card measurement: the workstation card verifies a column for ~3.2 ms
+        // where the consumer fit charges 5.7, and an allocator running the consumer
         // numbers there refuses rounds the box would win.
         let costs = crate::slots::StepCostModel::for_device(&session.device_name());
         let costs = if session.has_restricted_draft_head() {
@@ -1124,7 +1126,7 @@ impl LaneExecutor {
     }
 
     /// Which card's step-cost measurements the depth decision is priced with
-    /// (`"GPU-B"`, `"gpu-c"`), for the worker's boot line.
+    /// (`"consumer"`, `"workstation"`), for the worker's boot line.
     pub fn cost_calibration(&self) -> &'static str {
         self.costs.calibration()
     }
@@ -1203,7 +1205,7 @@ impl LaneExecutor {
     /// `plan.draft_depth` is the ladder's wall — what the column budget and the
     /// session's allocation allow at this width. This narrows it to what the
     /// measured cost curve says actually PAYS at this width, which at 3 and 4
-    /// lanes on a GPU-B with the full draft head is nothing: an extra draft
+    /// lanes on a 32 GB card with the full draft head is nothing: an extra draft
     /// column there buys fewer tokens than the wider verify batch costs.
     ///
     /// Clamped by every lane's remaining context too. A round writes
@@ -1447,17 +1449,13 @@ impl LaneExecutor {
                         .continue_sampled_with(want, params, sampler)
                         .map_err(|e| format!("solo decode: {e}"))?
                 };
-                // Two ways the turn is over, and the second is not a stop
-                // reason: a chunk shorter than asked for, with no reason
-                // given, means the session cannot make progress. The
-                // single-lane worker has always broken on both; the lane
-                // worker inherited neither.
-                let stopped = generated.stop_reason != crate::LlamaStopReason::MaxNewTokens
-                    || generated.token_ids.len() < want;
+                let stopped = generated.stop_reason != crate::LlamaStopReason::MaxNewTokens;
+                let exhausted = !stopped && generated.token_ids.len() < want;
                 events.extend(self.scheduler.on_generated(
                     SOLO_LANE,
                     &generated.token_ids,
                     stopped,
+                    exhausted,
                 ));
                 // The chunk moved the session's resume row and its draft-head
                 // fill. Slot 0's copies do not move on their own, and the next
@@ -1482,19 +1480,26 @@ impl LaneExecutor {
                 {
                     events.extend(self.speculative_batch(&plan, depth)?);
                 } else {
+                    let mut readout = Vec::with_capacity(plan.slots.len());
+                    for step in &plan.slots {
+                        let params = self.params_for(step.slot);
+                        let sampler = self.samplers[step.slot]
+                            .get_or_insert_with(|| crate::LlamaSamplerState::new(params.seed));
+                        readout.push(sampler.readout(params));
+                    }
                     let rows = self
                         .session
-                        .step_slots(&plan, &tokens)
+                        .step_slots_rows(&plan, &tokens, &readout)
                         .map_err(|e| format!("batched decode: {e}"))?;
                     let mut sampled = Vec::with_capacity(rows.len());
-                    for (row, step) in rows.iter().zip(&plan.slots) {
+                    for (row, step) in rows.into_iter().zip(&plan.slots) {
                         let lane = step.slot;
                         let params = self.params_for(lane);
                         let sampler = self.samplers[lane]
                             .get_or_insert_with(|| crate::LlamaSamplerState::new(params.seed));
                         sampled.push(
                             sampler
-                                .sample_logits(row, params)
+                                .sample_row(row, params)
                                 .map_err(|e| format!("lane {lane} sample: {e}"))?,
                         );
                     }
@@ -1536,17 +1541,17 @@ mod tests {
     /// The end-of-turn token these tests stand in for `<|im_end|>` with.
     const EOS: i32 = 7;
 
-    fn scheduler(slots: usize, queue_max: usize) -> LaneScheduler {
+    fn scheduler(slots: usize) -> LaneScheduler {
         let table = SlotTable::new(slots, 512, 1, 0).expect("table");
-        LaneScheduler::new(table, queue_max).with_stop_tokens([EOS])
+        LaneScheduler::new(table).with_stop_tokens([EOS])
     }
 
     /// A scheduler whose slots are sized for speculation: `draft_max + 2`
     /// recurrent rows each, so a round has checkpoint planes to commit into.
-    fn spec_scheduler(slots: usize, queue_max: usize) -> LaneScheduler {
+    fn spec_scheduler(slots: usize) -> LaneScheduler {
         let table = SlotTable::new(slots, 512, crate::slots::SOLO_DRAFT_MAX + 2, crate::slots::SOLO_DRAFT_MAX)
             .expect("table");
-        LaneScheduler::new(table, queue_max).with_stop_tokens([EOS])
+        LaneScheduler::new(table).with_stop_tokens([EOS])
     }
 
     /// What a round handed back for one lane.
@@ -1564,7 +1569,7 @@ mod tests {
 
     /// Prefill one job and return the decode plan its lane is part of.
     fn prefilled(sched: &mut LaneScheduler, job: u64, prompt: &[i32], max_new: usize, first: i32) {
-        sched.submit(request(job, prompt, max_new)).expect("submit");
+        sched.submit(request(job, prompt, max_new));
         loop {
             match sched.next_step() {
                 LaneStep::Prefill { lane, tokens, last, .. } => {
@@ -1611,15 +1616,15 @@ mod tests {
 
     #[test]
     fn an_empty_scheduler_asks_the_worker_to_block() {
-        let mut sched = scheduler(4, 8);
+        let mut sched = scheduler(4);
         assert_eq!(sched.next_step(), LaneStep::Idle);
         assert!(sched.is_idle(), "a worker that spins on Idle burns a core");
     }
 
     #[test]
     fn a_submitted_job_prefills_before_it_decodes() {
-        let mut sched = scheduler(4, 8);
-        sched.submit(request(1, &[10, 11, 12], 4)).expect("submit");
+        let mut sched = scheduler(4);
+        sched.submit(request(1, &[10, 11, 12], 4));
         match sched.next_step() {
             LaneStep::Prefill { lane, start, tokens, kv_base, .. } => {
                 assert_eq!(lane, 0, "first job takes the zero-base lane");
@@ -1632,24 +1637,12 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_refuses_rather_than_growing_without_bound() {
-        let mut sched = scheduler(1, 2);
-        sched.submit(request(1, &[1], 1)).expect("first");
-        sched.submit(request(2, &[1], 1)).expect("second");
-        let refused = sched
-            .submit(request(3, &[1], 1))
-            .expect_err("a full queue must refuse");
-        assert_eq!(refused.job, 3, "the refusal must hand the work back");
-        assert_eq!(sched.queue_depth(), 2);
-    }
-
-    #[test]
     fn a_lane_emits_the_token_it_decoded_not_the_one_it_will_decode_next() {
         // Off-by-one here drops the first token of every generation and
         // appends one that was never produced, which reads as the model
         // behaving oddly rather than as a scheduler bug.
-        let mut sched = scheduler(1, 4);
-        sched.submit(request(7, &[1, 2], 2)).expect("submit");
+        let mut sched = scheduler(1);
+        sched.submit(request(7, &[1, 2], 2));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -1668,9 +1661,42 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_distinguishes_stop_token_length_limit_and_exhausted() {
+        let finished = |sched: &mut LaneScheduler, outcome| {
+            assert_eq!(sched.reap(), [LaneEvent::Finished { job: 1, lane: 0, outcome }]);
+        };
+        for (max_new, next, expected) in [
+            (2, EOS, LaneOutcome::Complete), (1, EOS, LaneOutcome::Complete), (1, 101, LaneOutcome::LengthLimit),
+        ] {
+            for spec in [false, true] {
+                let mut sched = spec_scheduler(1);
+                prefilled(&mut sched, 1, &[10], max_new, 100);
+                let LaneStep::Decode { plan, .. } = sched.next_step() else { panic!("expected decode") };
+                if spec {
+                    sched.on_speculated(&plan, &[outcome(&[100], next, 0, 1)]).unwrap();
+                } else {
+                    sched.on_decoded(&plan, &[next]);
+                }
+                finished(&mut sched, expected);
+            }
+        }
+        for (tokens, stopped, exhausted, expected) in [
+            (&[1, 2][..], false, false, LaneOutcome::LengthLimit),
+            (&[1, 2], true, false, LaneOutcome::Complete),
+            (&[1], false, true, LaneOutcome::Exhausted),
+            (&[], false, false, LaneOutcome::Exhausted),
+        ] {
+            let mut sched = scheduler(1);
+            prefilled(&mut sched, 1, &[10], 2, 100);
+            sched.on_generated(0, tokens, stopped, exhausted);
+            finished(&mut sched, expected);
+        }
+    }
+
+    #[test]
     fn a_lane_finishes_at_its_token_budget_and_frees_its_slot() {
-        let mut sched = scheduler(2, 4);
-        sched.submit(request(1, &[1, 2], 3)).expect("submit");
+        let mut sched = scheduler(2);
+        sched.submit(request(1, &[1, 2], 3));
         let events = run_to_completion(&mut sched, 8);
         let tokens: Vec<_> = events
             .iter()
@@ -1680,7 +1706,7 @@ mod tests {
         assert!(events.contains(&LaneEvent::Finished {
             job: 1,
             lane: 0,
-            outcome: LaneOutcome::Complete
+            outcome: LaneOutcome::LengthLimit
         }));
         assert_eq!(sched.slots_claimed(), 0, "a finished lane frees its slot");
         assert_eq!(sched.slots_free(), 2);
@@ -1688,11 +1714,9 @@ mod tests {
 
     #[test]
     fn several_lanes_decode_in_one_step() {
-        let mut sched = scheduler(4, 8);
+        let mut sched = scheduler(4);
         for job in 1..=3 {
-            sched
-                .submit(request(job, &[1, 2, 3], 4))
-                .expect("submit");
+            sched.submit(request(job, &[1, 2, 3], 4));
         }
         // Three prefills, then the decode batches all three at once.
         for _ in 0..3 {
@@ -1711,9 +1735,9 @@ mod tests {
 
     #[test]
     fn a_waiting_job_joins_as_soon_as_a_lane_frees() {
-        let mut sched = scheduler(1, 4);
-        sched.submit(request(1, &[1], 1)).expect("submit");
-        sched.submit(request(2, &[1], 1)).expect("submit");
+        let mut sched = scheduler(1);
+        sched.submit(request(1, &[1], 1));
+        sched.submit(request(2, &[1], 1));
         // Submission only enqueues; admission happens at a step boundary,
         // which is what makes joining cheap and bounded.
         sched.admit_pending();
@@ -1724,13 +1748,13 @@ mod tests {
         assert!(events.contains(&LaneEvent::Finished {
             job: 1,
             lane: 0,
-            outcome: LaneOutcome::Complete
+            outcome: LaneOutcome::LengthLimit
         }));
         assert!(
             events.contains(&LaneEvent::Finished {
                 job: 2,
                 lane: 0,
-                outcome: LaneOutcome::Complete
+                outcome: LaneOutcome::LengthLimit
             }),
             "the queued job must be admitted once lane 0 frees, not stranded"
         );
@@ -1739,8 +1763,8 @@ mod tests {
 
     #[test]
     fn cancelling_retires_at_a_boundary_and_never_mid_step() {
-        let mut sched = scheduler(2, 4);
-        sched.submit(request(1, &[1, 2], 50)).expect("submit");
+        let mut sched = scheduler(2);
+        sched.submit(request(1, &[1, 2], 50));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -1764,9 +1788,9 @@ mod tests {
 
     #[test]
     fn cancelling_queued_work_drops_it_without_ever_claiming_a_lane() {
-        let mut sched = scheduler(1, 4);
-        sched.submit(request(1, &[1], 9)).expect("submit");
-        sched.submit(request(2, &[1], 9)).expect("submit");
+        let mut sched = scheduler(1);
+        sched.submit(request(1, &[1], 9));
+        sched.submit(request(2, &[1], 9));
         sched.admit_pending();
         assert_eq!(sched.queue_depth(), 1, "job 2 is queued behind the one lane");
         sched.cancel(2);
@@ -1780,8 +1804,8 @@ mod tests {
         // The distinction /health exposes: a lane holding KV but not generating
         // costs no speed, and collapsing the two would make the advert useless
         // for choosing between boxes.
-        let mut sched = scheduler(4, 8);
-        sched.submit(request(1, &[1, 2], 1)).expect("submit");
+        let mut sched = scheduler(4);
+        sched.submit(request(1, &[1, 2], 1));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -1807,9 +1831,9 @@ mod tests {
         // index it cannot tell which stream to drop, and the next occupant of
         // the slot silently continues a stranger's RNG sequence — reproducible
         // only for whoever happened to be there before.
-        let mut sched = scheduler(4, 8);
-        sched.submit(request(1, &[1], 1)).expect("submit");
-        sched.submit(request(2, &[1], 1)).expect("submit");
+        let mut sched = scheduler(4);
+        sched.submit(request(1, &[1], 1));
+        sched.submit(request(2, &[1], 1));
         sched.admit_pending();
         sched.cancel(1);
         sched.cancel(2);
@@ -1839,19 +1863,17 @@ mod tests {
     /// decode rate, and there is nobody else on the box to be slowed down.
     #[test]
     fn a_conversation_arriving_alone_lands_where_it_can_speculate() {
-        let mut sched = scheduler(4, 4);
+        let mut sched = scheduler(4);
         // Someone talked, and left their history parked on slot 0.
-        sched.submit(request(1, &[1, 2, 3], 2)).expect("submit");
+        sched.submit(request(1, &[1, 2, 3], 2));
         let _ = run_to_completion(&mut sched, 12);
         assert!(sched.is_idle(), "the first conversation retired");
 
         // A DIFFERENT conversation now arrives, alone.
-        sched
-            .submit(LaneRequest {
-                session: "someone-else".to_string(),
-                ..request(2, &[9, 9, 9], 2)
-            })
-            .expect("submit");
+        sched.submit(LaneRequest {
+            session: "someone-else".to_string(),
+            ..request(2, &[9, 9, 9], 2)
+        });
         sched.admit_pending();
         assert!(
             sched.is_solo(SOLO_LANE),
@@ -1864,20 +1886,16 @@ mod tests {
     /// either way — so the park is left alone and the newcomer goes elsewhere.
     #[test]
     fn a_second_conversation_does_not_evict_a_park_for_nothing() {
-        let mut sched = scheduler(4, 4);
-        sched.submit(request(1, &[1, 2, 3], 2)).expect("submit");
+        let mut sched = scheduler(4);
+        sched.submit(request(1, &[1, 2, 3], 2));
         let _ = run_to_completion(&mut sched, 12);
 
         // One conversation is live...
-        sched
-            .submit(LaneRequest { session: "a".to_string(), ..request(2, &[5, 5], 40) })
-            .expect("submit");
+        sched.submit(LaneRequest { session: "a".to_string(), ..request(2, &[5, 5], 40) });
         sched.admit_pending();
         let first = (0..4).find(|i| sched.is_lane_claimed(*i)).expect("claimed");
         // ...and a second arrives behind it.
-        sched
-            .submit(LaneRequest { session: "b".to_string(), ..request(3, &[7, 7], 40) })
-            .expect("submit");
+        sched.submit(LaneRequest { session: "b".to_string(), ..request(3, &[7, 7], 40) });
         sched.admit_pending();
         let second = (0..4)
             .find(|i| sched.is_lane_claimed(*i) && *i != first)
@@ -1890,12 +1908,12 @@ mod tests {
         // The condition that decides whether a lane may take the speculative
         // path. It has to include the QUEUE: a lane that is alone right now
         // but has work waiting behind it would be joined mid-chunk.
-        let mut sched = scheduler(4, 8);
-        sched.submit(request(1, &[1, 2], 20)).expect("submit");
+        let mut sched = scheduler(4);
+        sched.submit(request(1, &[1, 2], 20));
         sched.admit_pending();
         assert!(sched.is_solo(0), "sole occupant, nothing queued");
 
-        sched.submit(request(2, &[1], 20)).expect("submit");
+        sched.submit(request(2, &[1], 20));
         assert!(
             !sched.is_solo(0),
             "work is queued behind it, so it is about to be joined"
@@ -1909,14 +1927,14 @@ mod tests {
         // The speculative path hands back tokens it already produced, unlike
         // the batched path which emits the token it just consumed. Getting
         // this wrong drops or duplicates a whole chunk, not one token.
-        let mut sched = scheduler(2, 4);
-        sched.submit(request(5, &[1, 2], 10)).expect("submit");
+        let mut sched = scheduler(2);
+        sched.submit(request(5, &[1, 2], 10));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
         sched.on_prefilled(lane, tokens.len(), 0);
 
-        let events = sched.on_generated(0, &[41, 42, 43], false);
+        let events = sched.on_generated(0, &[41, 42, 43], false, false);
         assert_eq!(
             events,
             vec![
@@ -1930,15 +1948,15 @@ mod tests {
 
     #[test]
     fn a_generated_chunk_still_stops_at_the_budget() {
-        let mut sched = scheduler(2, 4);
-        sched.submit(request(6, &[1], 2)).expect("submit");
+        let mut sched = scheduler(2);
+        sched.submit(request(6, &[1], 2));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
         sched.on_prefilled(lane, tokens.len(), 0);
         // A speculative round can overshoot the budget; the lane must still
         // finish rather than run on.
-        sched.on_generated(0, &[1, 2, 3], false);
+        sched.on_generated(0, &[1, 2, 3], false, false);
         assert_eq!(sched.remaining(0), 0);
         assert!(matches!(
             sched.reap().first(),
@@ -1946,7 +1964,7 @@ mod tests {
         ));
     }
 
-    /// REGRESSION, 2026-08-21. Live `.76` chat: a user said "hi" and the
+    /// REGRESSION, 2026-08-21. Live chat: a user said "hi" and the
     /// reply never ended.
     ///
     /// The batched path ended a lane at `max_new` and nowhere else, so a reply
@@ -1958,10 +1976,10 @@ mod tests {
     /// unspeculated batched path at 69 tok/s instead of the ~110 solo one.
     #[test]
     fn a_reply_ends_at_its_stop_token_instead_of_running_to_the_budget() {
-        let mut sched = scheduler(2, 4);
+        let mut sched = scheduler(2);
         // A generous budget, as a chat request has: the budget must NOT be
         // what ends this turn.
-        sched.submit(request(1, &[1, 2], 512)).expect("submit");
+        sched.submit(request(1, &[1, 2], 512));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -2014,14 +2032,14 @@ mod tests {
     /// claimed, and the next turn was no longer solo.
     #[test]
     fn a_solo_chunk_that_stopped_finishes_the_lane_even_when_it_came_up_short() {
-        let mut sched = scheduler(2, 4);
-        sched.submit(request(2, &[1], 512)).expect("submit");
+        let mut sched = scheduler(2);
+        sched.submit(request(2, &[1], 512));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
         sched.on_prefilled(lane, tokens.len(), 100);
 
-        let events = sched.on_generated(0, &[41, 42], true);
+        let events = sched.on_generated(0, &[41, 42], true, false);
         assert_eq!(events.len(), 2, "both tokens are still the lane's output");
         assert!(
             sched
@@ -2040,15 +2058,15 @@ mod tests {
     /// a spin with no exit, and it is what pinned a core on the live box.
     #[test]
     fn a_solo_chunk_that_produced_nothing_ends_the_lane_rather_than_spinning() {
-        let mut sched = scheduler(2, 4);
-        sched.submit(request(3, &[1], 512)).expect("submit");
+        let mut sched = scheduler(2);
+        sched.submit(request(3, &[1], 512));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
         sched.on_prefilled(lane, tokens.len(), 100);
 
-        assert!(sched.on_generated(0, &[], false).is_empty());
-        assert!(!sched.reap().is_empty(), "an empty chunk retires the lane");
+        assert!(sched.on_generated(0, &[], false, false).is_empty());
+        assert!(sched.reap().contains(&LaneEvent::Finished { job: 3, lane: 0, outcome: LaneOutcome::Exhausted }));
         assert!(sched.is_idle(), "and the worker gets to block again");
     }
 
@@ -2056,8 +2074,8 @@ mod tests {
     /// past the end of the turn on token zero.
     #[test]
     fn a_prompt_whose_first_token_is_a_stop_token_yields_an_empty_reply() {
-        let mut sched = scheduler(2, 4);
-        sched.submit(request(4, &[1, 2], 512)).expect("submit");
+        let mut sched = scheduler(2);
+        sched.submit(request(4, &[1, 2], 512));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -2076,16 +2094,16 @@ mod tests {
     /// one. This is the 69-vs-110 tok/s the box measured.
     #[test]
     fn a_finished_turn_leaves_the_next_one_solo() {
-        let mut sched = scheduler(4, 4);
-        sched.submit(request(1, &[1], 512)).expect("submit");
+        let mut sched = scheduler(4);
+        sched.submit(request(1, &[1], 512));
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
         sched.on_prefilled(lane, tokens.len(), 100);
-        sched.on_generated(0, &[41], true);
+        sched.on_generated(0, &[41], true, false);
         sched.reap();
 
-        sched.submit(request(2, &[1], 512)).expect("submit");
+        sched.submit(request(2, &[1], 512));
         let LaneStep::Prefill { lane, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -2111,9 +2129,9 @@ mod tests {
     /// more than the chunk.
     #[test]
     fn a_long_prompt_is_prefilled_in_chunks() {
-        let mut sched = scheduler(2, 4).with_prefill_chunk(8);
+        let mut sched = scheduler(2).with_prefill_chunk(8);
         let prompt: Vec<i32> = (0..20).collect();
-        sched.submit(request(1, &prompt, 4)).expect("submit");
+        sched.submit(request(1, &prompt, 4));
 
         let mut offered = Vec::new();
         let mut starts = Vec::new();
@@ -2147,9 +2165,9 @@ mod tests {
         // and DRAWS FROM THE LANE'S RNG — which would make a conversation's
         // reply depend on how its prompt happened to be split, and a chunk
         // size is not something a chat should be able to feel.
-        let mut sched = scheduler(2, 4).with_prefill_chunk(4);
+        let mut sched = scheduler(2).with_prefill_chunk(4);
         let prompt: Vec<i32> = (0..10).collect();
-        sched.submit(request(1, &prompt, 4)).expect("submit");
+        sched.submit(request(1, &prompt, 4));
         let mut lasts = Vec::new();
         for _ in 0..3 {
             let LaneStep::Prefill { lane, tokens, last, .. } = sched.next_step() else {
@@ -2166,9 +2184,9 @@ mod tests {
         // Chunks after the first are appending to state THIS lane just wrote.
         // Resetting on chunk two would throw away chunk one and prefill the
         // rest at position zero — a prompt with its beginning missing.
-        let mut sched = scheduler(2, 4).with_prefill_chunk(4);
+        let mut sched = scheduler(2).with_prefill_chunk(4);
         let prompt: Vec<i32> = (0..10).collect();
-        sched.submit(request(1, &prompt, 4)).expect("submit");
+        sched.submit(request(1, &prompt, 4));
         let mut resets = Vec::new();
         for _ in 0..3 {
             let LaneStep::Prefill { lane, tokens, resumed, .. } = sched.next_step() else {
@@ -2190,10 +2208,10 @@ mod tests {
         // know what a lane is holding — only the scheduler does — and honouring
         // "do not reset" over an empty or foreign lane decodes on top of
         // whatever was left behind.
-        let mut sched = scheduler(2, 4);
+        let mut sched = scheduler(2);
         let mut hit = request(9, &[7, 8], 4);
         hit.reset_first = false;
-        sched.submit(hit).expect("submit");
+        sched.submit(hit);
         sched.admit_pending();
         assert!(
             sched.reset_requested(0),
@@ -2212,7 +2230,7 @@ mod tests {
     ) -> LaneStep {
         let mut a = request(1, first, 1);
         a.session = session.to_string();
-        sched.submit(a).expect("submit");
+        sched.submit(a);
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -2226,7 +2244,7 @@ mod tests {
         let mut b = request(2, second, 4);
         b.session = session.to_string();
         b.reset_first = false;
-        sched.submit(b).expect("submit");
+        sched.submit(b);
         sched.next_step()
     }
 
@@ -2234,7 +2252,7 @@ mod tests {
     fn a_conversation_that_comes_back_appends_instead_of_re_ingesting() {
         // The user's own words: "the first message is slow cause of the
         // context load but then it should just be an append."
-        let mut sched = scheduler(2, 4);
+        let mut sched = scheduler(2);
         // The lane ends up holding [7, 8] (the prompt) + [100] (the token it
         // emitted). The next prompt extends all three.
         let step = park_then_return(&mut sched, "player-1", &[7, 8], &[7, 8, 100, 55, 66]);
@@ -2260,7 +2278,7 @@ mod tests {
         // full history would decode against a recurrent state belonging to
         // tokens the prompt no longer contains. Fluent output, conversation
         // that never happened.
-        let mut sched = scheduler(2, 4);
+        let mut sched = scheduler(2);
         let step = park_then_return(&mut sched, "player-1", &[7, 8], &[7, 9, 100, 55]);
         match step {
             LaneStep::Prefill { start, tokens, .. } => {
@@ -2276,7 +2294,7 @@ mod tests {
     fn a_prompt_equal_to_its_history_still_ingests_a_token() {
         // A lane must ingest at least one token to have something to decode
         // from. A zero-length delta would be admitted and then stall.
-        let mut sched = scheduler(2, 4);
+        let mut sched = scheduler(2);
         let step = park_then_return(&mut sched, "player-1", &[7, 8], &[7, 8, 100]);
         match step {
             LaneStep::Prefill { start, tokens, .. } => {
@@ -2302,10 +2320,10 @@ mod tests {
         // spoke last, so a second conversation interleaving with a first takes
         // the first's append away — and the user reads that as "it was fast,
         // now it is slow, for no reason".
-        let mut sched = scheduler(2, 4);
+        let mut sched = scheduler(2);
         let mut a = request(1, &[7, 8], 1);
         a.session = "player-1".to_string();
-        sched.submit(a).expect("submit");
+        sched.submit(a);
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -2318,7 +2336,7 @@ mod tests {
         // survive.
         let mut b = request(2, &[40, 41], 1);
         b.session = "player-2".to_string();
-        sched.submit(b).expect("submit");
+        sched.submit(b);
         // ADMITTED while player 1 still holds its lane. That is the whole of
         // "interleaving": the second conversation is admitted next to a live
         // one, so the idle rule does not apply and the park is not a candidate.
@@ -2340,7 +2358,7 @@ mod tests {
         let mut back = request(3, &[7, 8, 100, 55], 4);
         back.session = "player-1".to_string();
         back.reset_first = false;
-        sched.submit(back).expect("submit");
+        sched.submit(back);
         match sched.next_step() {
             LaneStep::Prefill { lane, start, tokens, .. } => {
                 assert_eq!(lane, 0);
@@ -2356,15 +2374,15 @@ mod tests {
         // Temperature and seed belong to the caller. Two chats sharing one
         // setting would silently sample with each other's — the same
         // shared-state class as the recurrent row and the carry ring.
-        let mut sched = scheduler(2, 4);
+        let mut sched = scheduler(2);
         let mut hot = request(1, &[1], 4);
         hot.sampling.temperature = 1.3;
         hot.sampling.seed = 111;
         let mut cold = request(2, &[1], 4);
         cold.sampling.temperature = 0.0;
         cold.sampling.seed = 222;
-        sched.submit(hot).expect("submit");
-        sched.submit(cold).expect("submit");
+        sched.submit(hot);
+        sched.submit(cold);
         sched.admit_pending();
 
         let a = sched.sampling_for(0).expect("lane 0 params");
@@ -2377,14 +2395,27 @@ mod tests {
     }
 
     #[test]
-    fn lanes_never_exceed_the_table() {
-        let mut sched = scheduler(2, 16);
-        for job in 1..=6 {
-            sched.submit(request(job, &[1], 5)).expect("submit");
+    fn all_queued_turns_finish_as_lanes_free() {
+        let mut sched = scheduler(2);
+        let jobs: Vec<_> = (1..=20).collect();
+        for &job in &jobs {
+            sched.submit(request(job, &[1], 1));
         }
+        assert_eq!(sched.queue_depth(), 20);
         sched.admit_pending();
         assert_eq!(sched.slots_claimed(), 2, "only two lanes exist");
-        assert_eq!(sched.queue_depth(), 4, "the rest wait honestly");
+        assert_eq!(sched.queue_depth(), 18, "the remaining turns wait");
+
+        let mut finished: Vec<_> = run_to_completion(&mut sched, 2 * jobs.len())
+            .into_iter()
+            .filter_map(|event| match event {
+                LaneEvent::Finished { job, outcome: LaneOutcome::LengthLimit, .. } => Some(job),
+                _ => None,
+            })
+            .collect();
+        finished.sort_unstable();
+        assert_eq!(finished, jobs, "each submitted turn completes once");
+        assert!(sched.is_idle());
     }
 
     #[test]
@@ -2393,7 +2424,7 @@ mod tests {
         // commits the token the lane was ALREADY decoding first. Emitting the
         // previous one instead — the batched path's contract — would drop the
         // first token of every generation.
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         prefilled(&mut sched, 1, &[10, 11], 16, 100);
         prefilled(&mut sched, 2, &[20, 21], 16, 200);
         let LaneStep::Decode { plan, .. } = sched.next_step() else {
@@ -2446,7 +2477,7 @@ mod tests {
         // Both are per-lane facts the next round reads back. A lane that took
         // its neighbour's resume row would decode against a recurrent state
         // belonging to a different conversation — fluently.
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         prefilled(&mut sched, 1, &[10, 11], 16, 100);
         prefilled(&mut sched, 2, &[20, 21], 16, 200);
         let LaneStep::Decode { plan, .. } = sched.next_step() else {
@@ -2477,10 +2508,10 @@ mod tests {
         // parked lane's history has to describe its caches EXACTLY. One token
         // short and the conversation comes back, appends at the wrong offset,
         // and decodes the rest of its life one position out.
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         let mut req = request(1, &[10, 11], 2);
         req.session = "player-1".to_string();
-        sched.submit(req).expect("submit");
+        sched.submit(req);
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -2511,7 +2542,7 @@ mod tests {
         let mut back = request(2, &[10, 11, 100, 101, 102, 55], 4);
         back.session = "player-1".to_string();
         back.reset_first = false;
-        sched.submit(back).expect("submit");
+        sched.submit(back);
         match sched.next_step() {
             LaneStep::Prefill { lane, start, tokens, .. } => {
                 assert_eq!(lane, 0, "back to the lane holding its tokens");
@@ -2527,7 +2558,7 @@ mod tests {
         // Outcomes are matched to lanes positionally. If they ever slip, every
         // lane below the slip is handed another conversation's tokens — so this
         // fails loudly rather than emitting them.
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         prefilled(&mut sched, 1, &[10, 11], 16, 100);
         let LaneStep::Decode { plan, .. } = sched.next_step() else {
             panic!("expected decode");
@@ -2547,7 +2578,7 @@ mod tests {
         // The turn ends at the token BEFORE its end-of-turn marker; the round
         // is supposed to have dropped it. If one arrives anyway, emitting it
         // would print `<|im_end|>` into a player's chat.
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         prefilled(&mut sched, 1, &[10, 11], 16, 100);
         let LaneStep::Decode { plan, .. } = sched.next_step() else {
             panic!("expected decode");
@@ -2560,7 +2591,7 @@ mod tests {
 
     #[test]
     fn a_round_that_stopped_ends_the_turn_and_frees_the_lane() {
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         prefilled(&mut sched, 1, &[10, 11], 16, 100);
         let LaneStep::Decode { plan, .. } = sched.next_step() else {
             panic!("expected decode");
@@ -2584,10 +2615,10 @@ mod tests {
         // sequence's share of it. A parked lane still believed resumable
         // afterwards appends its next delta onto zeros and answers, fluently,
         // about a conversation that did not happen.
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         let mut first = request(1, &[7, 8], 1);
         first.session = "player-1".to_string();
-        sched.submit(first).expect("submit");
+        sched.submit(first);
         let LaneStep::Prefill { lane, tokens, .. } = sched.next_step() else {
             panic!("expected prefill");
         };
@@ -2603,7 +2634,7 @@ mod tests {
         let mut back = request(2, &[7, 8, 100, 55], 4);
         back.session = "player-1".to_string();
         back.reset_first = false;
-        sched.submit(back).expect("submit");
+        sched.submit(back);
         match sched.next_step() {
             LaneStep::Prefill { start, tokens, .. } => {
                 assert_eq!(start, 0, "the caches it would have resumed are zeros now");
@@ -2617,7 +2648,7 @@ mod tests {
     fn a_lane_cannot_adopt_a_resume_row_from_another_slot() {
         // The solo path hands its resume row over by number. A number past the
         // slot's own block is the neighbour's state, and reading it is silent.
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         prefilled(&mut sched, 1, &[10, 11], 16, 100);
         let rows = crate::slots::SOLO_DRAFT_MAX + 2;
         sched
@@ -2655,7 +2686,7 @@ mod tests {
         // right lane at the wrong position: it writes a token over a token and
         // reads a mask one row short. No error, just a conversation that starts
         // repeating itself.
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         prefilled(&mut sched, 1, &[10, 11], 16, 100);
         let LaneStep::Decode { plan, .. } = sched.next_step() else {
             panic!("expected decode");
@@ -2672,7 +2703,7 @@ mod tests {
 
     #[test]
     fn a_round_reads_each_lanes_own_history_and_geometry() {
-        let mut sched = spec_scheduler(2, 4);
+        let mut sched = spec_scheduler(2);
         prefilled(&mut sched, 1, &[10, 11], 16, 100);
         prefilled(&mut sched, 2, &[20, 21, 22], 16, 200);
         let LaneStep::Decode { plan, .. } = sched.next_step() else {
@@ -2695,7 +2726,7 @@ mod tests {
         }
     }
 
-    /// LIVE on .76, 2026-08-25: every cold turn after the first went through
+    /// LIVE on the chat node, 2026-08-25: every cold turn after the first went through
     /// the slot path because the session still held the previous
     /// conversation, and a lone slot-path lane does not speculate — the box
     /// served single-chunk prompts at the plain 65 tok/s against a solo path

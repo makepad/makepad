@@ -10,9 +10,10 @@
 //! maps to BFL `decoder.up.{3-i}` because construction prepends.
 
 use crate::backend::{
-    gpu_add, gpu_attention_planar_single, gpu_conv2d_planar_cached, gpu_conv2d_planar_strided,
-    gpu_device_available, gpu_download, gpu_group_norm_planar, gpu_pool_cap_override,
-    gpu_pool_clear, gpu_silu, gpu_upload, gpu_upsample_nearest2x, GpuTensor,
+    gpu_add, gpu_attention_planar_single, gpu_conv2d_planar_cached,
+    gpu_conv2d_planar_strided, gpu_conv3x3_planar_f16_mma, gpu_device_available, gpu_download, gpu_mma_available,
+    gpu_group_norm_planar, gpu_pool_cap_override, gpu_pool_phase_end, gpu_silu, gpu_upload,
+    gpu_upsample_nearest2x, GpuTensor, WeightOwner,
 };
 use crate::flux2::{
     flux2_pack_latents, flux2_unpack_latents, Flux2PackedLatents, Flux2VaeConfig, Flux2WeightFile,
@@ -20,14 +21,31 @@ use crate::flux2::{
 use crate::{DiffusionError, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const VAE_GROUP_NORM_EPSILON: f32 = 1.0e-6;
-pub const FLUX2_VAE_NAMESPACE: &str = "flux2-vae";
+
+/// How the VAE's 3x3 convs run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Flux2VaeConvs {
+    /// cuBLAS GEMMs over an f16 im2col slab, and the downsamples in f32:
+    /// any CUDA GPU.
+    #[default]
+    Gemm,
+    /// Our own implicit GEMM on f16 tensor cores (`gpu_conv3x3_planar_f16_mma`):
+    /// every 3x3 conv whose input has channels in sixteens, the
+    /// downsamples' stride-2 ones too, each in one pass with its bias, its
+    /// output f32; no slab. It takes tensor-core mma (an sm_80 or later
+    /// GPU): on a GPU before that the VAE runs `Gemm`, said once.
+    F16Mma,
+}
 
 #[derive(Clone, Debug)]
 pub struct Flux2VaeWeights {
+    owner: Arc<WeightOwner>,
     pub path: PathBuf,
     pub config: Flux2VaeConfig,
+    convs: Flux2VaeConvs,
     tensors: HashMap<String, Vec<f32>>,
     shapes: HashMap<String, Vec<usize>>,
     bn_mean: Vec<f32>,
@@ -49,8 +67,8 @@ struct GpuSpatial {
     channels: usize,
 }
 
-struct ConvKernel {
-    data: Vec<f32>,
+struct ConvKernel<'a> {
+    data: &'a [f32],
     kw: usize,
     kh: usize,
     in_channels: usize,
@@ -59,6 +77,21 @@ struct ConvKernel {
 
 impl Flux2VaeWeights {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load_with(path, Flux2VaeConvs::Gemm)
+    }
+
+    /// The convs the next calls run: those asked for, as this GPU runs them.
+    pub fn convs(&self) -> Flux2VaeConvs {
+        self.convs
+    }
+
+    /// Runs the next calls' convs as `convs`, as this GPU runs them (see
+    /// [`Flux2VaeConvs::F16Mma`]).
+    pub fn set_convs(&mut self, convs: Flux2VaeConvs) {
+        self.convs = runnable_convs(convs, gpu_mma_available);
+    }
+
+    pub fn load_with(path: impl AsRef<Path>, convs: Flux2VaeConvs) -> Result<Self> {
         let path = path.as_ref();
         let file = Flux2WeightFile::load(path)?;
         let mut tensors = HashMap::new();
@@ -92,8 +125,10 @@ impl Flux2VaeWeights {
             )));
         }
         Ok(Self {
+            owner: Arc::new(WeightOwner::new("flux2-vae")),
             path: path.to_path_buf(),
             config: Flux2VaeConfig::flux2_dev(),
+            convs: runnable_convs(convs, gpu_mma_available),
             tensors,
             shapes,
             bn_mean,
@@ -112,8 +147,8 @@ impl Flux2VaeWeights {
             .ok_or_else(|| DiffusionError::model(format!("flux2 vae missing {name}")))
     }
 
-    fn kernel(&self, name: &str) -> Result<ConvKernel> {
-        let data = self.values(name)?.to_vec();
+    fn kernel(&self, name: &str) -> Result<ConvKernel<'_>> {
+        let data = self.values(name)?;
         let shape = self
             .shapes
             .get(name)
@@ -246,10 +281,6 @@ fn map_mid_block(prefix: &str, rest: &str) -> String {
     format!("{prefix}.{rest}")
 }
 
-fn namespace(weights: &Flux2VaeWeights) -> String {
-    format!("{FLUX2_VAE_NAMESPACE}:{}", weights.path.display())
-}
-
 pub fn flux2_vae_bn_normalize(packed: &mut Flux2PackedLatents, weights: &Flux2VaeWeights) {
     let plane = packed.token_count();
     let eps = weights.config.batch_norm_eps;
@@ -318,9 +349,9 @@ fn encode_moments(
             image.data.len()
         )));
     }
-    gpu_pool_clear();
+    gpu_pool_phase_end();
     gpu_pool_cap_override(Some(vae_pool_cap_bytes()));
-    let ns = namespace(weights);
+    let ns = &weights.owner;
     let mut hidden = GpuSpatial {
         tensor: gpu_upload(&image.data, 3, image.width * image.height)
             .map_err(DiffusionError::model)?,
@@ -328,26 +359,48 @@ fn encode_moments(
         height: image.height,
         channels: 3,
     };
-    hidden = conv2d(weights, &ns, &hidden, "encoder.conv_in.weight", "encoder.conv_in.bias", 1, 1)?;
+    hidden = conv2d(
+        weights,
+        ns,
+        &hidden,
+        "encoder.conv_in.weight",
+        "encoder.conv_in.bias",
+        1,
+        1,
+    )?;
     for level in 0..4 {
         let prefix = format!("encoder.down.{level}");
         for block in 0..2 {
-            hidden = resnet(weights, &ns, &hidden, &format!("{prefix}.block.{block}"))?;
+            hidden = resnet(weights, ns, &hidden, &format!("{prefix}.block.{block}"))?;
         }
         if weights.has_tensor(&format!("{prefix}.downsample.conv.weight")) {
-            hidden = downsample(weights, &ns, &hidden, &format!("{prefix}.downsample.conv"))?;
+            hidden = downsample(weights, ns, &hidden, &format!("{prefix}.downsample.conv"))?;
         }
     }
-    hidden = resnet(weights, &ns, &hidden, "encoder.mid.block_1")?;
-    hidden = mid_attn(weights, &ns, &hidden, "encoder.mid.attn_1")?;
-    hidden = resnet(weights, &ns, &hidden, "encoder.mid.block_2")?;
-    hidden = group_norm(weights, &ns, &hidden, "encoder.norm_out.weight", "encoder.norm_out.bias")?;
+    hidden = resnet(weights, ns, &hidden, "encoder.mid.block_1")?;
+    hidden = mid_attn(weights, ns, &hidden, "encoder.mid.attn_1")?;
+    hidden = resnet(weights, ns, &hidden, "encoder.mid.block_2")?;
+    hidden = group_norm(
+        weights,
+        ns,
+        &hidden,
+        "encoder.norm_out.weight",
+        "encoder.norm_out.bias",
+    )?;
     hidden = silu(&hidden)?;
-    hidden = conv2d(weights, &ns, &hidden, "encoder.conv_out.weight", "encoder.conv_out.bias", 1, 1)?;
+    hidden = conv2d(
+        weights,
+        ns,
+        &hidden,
+        "encoder.conv_out.weight",
+        "encoder.conv_out.bias",
+        1,
+        1,
+    )?;
     if weights.has_tensor("encoder.quant_conv.weight") {
         hidden = conv2d(
             weights,
-            &ns,
+            ns,
             &hidden,
             "encoder.quant_conv.weight",
             "encoder.quant_conv.bias",
@@ -366,7 +419,7 @@ fn encode_moments(
     }
     let (width, height) = (hidden.width, hidden.height);
     drop(hidden);
-    gpu_pool_clear();
+    gpu_pool_phase_end();
     gpu_pool_cap_override(None);
     Ok((moments, width, height))
 }
@@ -414,9 +467,9 @@ pub fn flux2_vae_decode(
     let unpacked = flux2_unpack_latents(&denorm, z_channels)?;
     let width = packed.width * 2;
     let height = packed.height * 2;
-    gpu_pool_clear();
+    gpu_pool_phase_end();
     gpu_pool_cap_override(Some(vae_pool_cap_bytes()));
-    let ns = namespace(weights);
+    let ns = &weights.owner;
     let mut hidden = GpuSpatial {
         tensor: gpu_upload(&unpacked, z_channels, width * height).map_err(DiffusionError::model)?,
         width,
@@ -426,7 +479,7 @@ pub fn flux2_vae_decode(
     if weights.has_tensor("decoder.post_quant_conv.weight") {
         hidden = conv2d(
             weights,
-            &ns,
+            ns,
             &hidden,
             "decoder.post_quant_conv.weight",
             "decoder.post_quant_conv.bias",
@@ -434,20 +487,28 @@ pub fn flux2_vae_decode(
             0,
         )?;
     }
-    hidden = conv2d(weights, &ns, &hidden, "decoder.conv_in.weight", "decoder.conv_in.bias", 1, 1)?;
-    hidden = resnet(weights, &ns, &hidden, "decoder.mid.block_1")?;
-    hidden = mid_attn(weights, &ns, &hidden, "decoder.mid.attn_1")?;
-    hidden = resnet(weights, &ns, &hidden, "decoder.mid.block_2")?;
+    hidden = conv2d(
+        weights,
+        ns,
+        &hidden,
+        "decoder.conv_in.weight",
+        "decoder.conv_in.bias",
+        1,
+        1,
+    )?;
+    hidden = resnet(weights, ns, &hidden, "decoder.mid.block_1")?;
+    hidden = mid_attn(weights, ns, &hidden, "decoder.mid.attn_1")?;
+    hidden = resnet(weights, ns, &hidden, "decoder.mid.block_2")?;
     for stage in (0..=3).rev() {
         let prefix = format!("decoder.up.{stage}");
         for block in 0..=2 {
-            hidden = resnet(weights, &ns, &hidden, &format!("{prefix}.block.{block}"))?;
+            hidden = resnet(weights, ns, &hidden, &format!("{prefix}.block.{block}"))?;
         }
         if weights.has_tensor(&format!("{prefix}.upsample.conv.weight")) {
             hidden = upsample(&hidden)?;
             hidden = conv2d(
                 weights,
-                &ns,
+                ns,
                 &hidden,
                 &format!("{prefix}.upsample.conv.weight"),
                 &format!("{prefix}.upsample.conv.bias"),
@@ -456,9 +517,23 @@ pub fn flux2_vae_decode(
             )?;
         }
     }
-    hidden = group_norm(weights, &ns, &hidden, "decoder.norm_out.weight", "decoder.norm_out.bias")?;
+    hidden = group_norm(
+        weights,
+        ns,
+        &hidden,
+        "decoder.norm_out.weight",
+        "decoder.norm_out.bias",
+    )?;
     hidden = silu(&hidden)?;
-    hidden = conv2d(weights, &ns, &hidden, "decoder.conv_out.weight", "decoder.conv_out.bias", 1, 1)?;
+    hidden = conv2d(
+        weights,
+        ns,
+        &hidden,
+        "decoder.conv_out.weight",
+        "decoder.conv_out.bias",
+        1,
+        1,
+    )?;
     let data = gpu_download(&hidden.tensor).map_err(DiffusionError::model)?;
     let image = Flux2VaeImage {
         width: hidden.width,
@@ -466,7 +541,7 @@ pub fn flux2_vae_decode(
         data,
     };
     drop(hidden);
-    gpu_pool_clear();
+    gpu_pool_phase_end();
     gpu_pool_cap_override(None);
     Ok(image)
 }
@@ -531,7 +606,7 @@ fn banker_u8(unit: f32) -> u8 {
 
 fn conv2d(
     weights: &Flux2VaeWeights,
-    ns: &str,
+    ns: &WeightOwner,
     input: &GpuSpatial,
     weight_name: &str,
     bias_name: &str,
@@ -539,9 +614,13 @@ fn conv2d(
     pad_y: usize,
 ) -> Result<GpuSpatial> {
     let kernel = weights.kernel(weight_name)?;
+    let zeros;
     let bias = match weights.values(bias_name) {
-        Ok(values) => values.to_vec(),
-        Err(_) => vec![0.0f32; kernel.out_channels],
+        Ok(values) => values,
+        Err(_) => {
+            zeros = vec![0.0f32; kernel.out_channels];
+            &zeros
+        }
     };
     if kernel.in_channels != input.channels {
         return Err(DiffusionError::model(format!(
@@ -549,14 +628,34 @@ fn conv2d(
             kernel.in_channels, input.channels
         )));
     }
+    let three_same = (kernel.kw, kernel.kh, pad_x, pad_y) == (3, 3, 1, 1);
+    if three_same && weights.convs == Flux2VaeConvs::F16Mma && kernel.in_channels % 16 == 0 {
+        let (tensor, _, _) = gpu_conv3x3_planar_f16_mma(
+            &input.tensor,
+            input.width,
+            input.height,
+            1,
+            &ns.key(weight_name),
+            kernel.data,
+            bias,
+            kernel.out_channels,
+        )
+        .map_err(DiffusionError::model)?;
+        return Ok(GpuSpatial {
+            tensor,
+            width: input.width,
+            height: input.height,
+            channels: kernel.out_channels,
+        });
+    }
     let tensor = gpu_conv2d_planar_cached(
         &input.tensor,
         input.width,
         input.height,
         ns,
         weight_name,
-        &kernel.data,
-        &bias,
+        kernel.data,
+        bias,
         kernel.out_channels,
         kernel.kw,
         kernel.kh,
@@ -574,7 +673,7 @@ fn conv2d(
 
 fn downsample(
     weights: &Flux2VaeWeights,
-    ns: &str,
+    ns: &WeightOwner,
     input: &GpuSpatial,
     prefix: &str,
 ) -> Result<GpuSpatial> {
@@ -582,9 +681,29 @@ fn downsample(
     // strided kernel skips out-of-bounds taps, so running it unpadded with
     // pad 0 IS the right/bottom zero-pad — no host pad round trip needed.
     let kernel = weights.kernel(&format!("{prefix}.weight"))?;
-    let bias = weights.values(&format!("{prefix}.bias"))?.to_vec();
+    let bias = weights.values(&format!("{prefix}.bias"))?;
     let out_w = input.width / 2;
     let out_h = input.height / 2;
+    if weights.convs == Flux2VaeConvs::F16Mma && (kernel.kw, kernel.kh) == (3, 3) && kernel.in_channels % 16 == 0 {
+        let (tensor, width, height) = gpu_conv3x3_planar_f16_mma(
+            &input.tensor,
+            input.width,
+            input.height,
+            2,
+            &ns.key(&format!("{prefix}.weight")),
+            kernel.data,
+            bias,
+            kernel.out_channels,
+        )
+        .map_err(DiffusionError::model)?;
+        if (width, height) != (out_w, out_h) {
+            return Err(DiffusionError::model(format!(
+                "flux2 vae {prefix}: a {}x{} downsample came out {width}x{height}",
+                input.width, input.height
+            )));
+        }
+        return Ok(GpuSpatial { tensor, width, height, channels: kernel.out_channels });
+    }
     let tensor = gpu_conv2d_planar_strided(
         &input.tensor,
         input.width,
@@ -593,8 +712,8 @@ fn downsample(
         out_h,
         ns,
         &format!("{prefix}.weight"),
-        &kernel.data,
-        &bias,
+        kernel.data,
+        bias,
         kernel.out_channels,
         kernel.kw,
         kernel.kh,
@@ -612,9 +731,20 @@ fn downsample(
     })
 }
 
+/// `convs` as a GPU runs them, `mma` saying whether it has tensor-core mma
+/// (asked only for `F16Mma`): without it, `Gemm`, said once.
+fn runnable_convs(convs: Flux2VaeConvs, mma: impl FnOnce() -> bool) -> Flux2VaeConvs {
+    if convs != Flux2VaeConvs::F16Mma || mma() {
+        return convs;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("flux2 vae: this GPU has no tensor-core mma (sm_80 and later); its convs run as GEMMs"));
+    Flux2VaeConvs::Gemm
+}
+
 fn group_norm(
     weights: &Flux2VaeWeights,
-    ns: &str,
+    ns: &WeightOwner,
     input: &GpuSpatial,
     weight_name: &str,
     bias_name: &str,
@@ -671,7 +801,7 @@ fn upsample(input: &GpuSpatial) -> Result<GpuSpatial> {
 
 fn resnet(
     weights: &Flux2VaeWeights,
-    ns: &str,
+    ns: &WeightOwner,
     input: &GpuSpatial,
     prefix: &str,
 ) -> Result<GpuSpatial> {
@@ -733,7 +863,7 @@ fn resnet(
 
 fn mid_attn(
     weights: &Flux2VaeWeights,
-    ns: &str,
+    ns: &WeightOwner,
     input: &GpuSpatial,
     prefix: &str,
 ) -> Result<GpuSpatial> {
@@ -831,27 +961,18 @@ mod tests {
     }
 
     #[test]
+    fn a_vae_runs_its_tensor_core_convs_only_on_a_gpu_with_them() {
+        assert_eq!(runnable_convs(Flux2VaeConvs::F16Mma, || true), Flux2VaeConvs::F16Mma, "with mma, as asked");
+        assert_eq!(runnable_convs(Flux2VaeConvs::F16Mma, || false), Flux2VaeConvs::Gemm, "without, the GEMMs");
+        let never = || -> bool { panic!("the GEMMs ask nothing of the GPU") };
+        assert_eq!(runnable_convs(Flux2VaeConvs::Gemm, never), Flux2VaeConvs::Gemm, "the GEMMs run anywhere");
+    }
+
+    #[test]
     fn banker_round_half_even() {
         assert_eq!(banker_u8(0.5 / 255.0), 0);
         assert_eq!(banker_u8(1.5 / 255.0), 2);
         assert_eq!(banker_u8(2.5 / 255.0), 2);
     }
 
-    #[test]
-    fn local_vae_loads_when_downloaded() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../local/models/flux2/flux2-vae.safetensors");
-        if !path.is_file() {
-            eprintln!("flux2 vae file missing, skip");
-            return;
-        }
-        let weights = Flux2VaeWeights::load(&path).expect("load vae");
-        assert_eq!(weights.bn_mean().len(), 128);
-        assert!(weights.has_tensor("decoder.conv_in.weight"));
-        assert!(weights.has_tensor("decoder.up.3.block.0.conv1.weight"));
-        assert!(weights.has_tensor("decoder.mid.attn_1.q.weight"));
-        assert!(weights.has_tensor("encoder.quant_conv.weight"));
-        assert!(weights.has_tensor("decoder.post_quant_conv.weight"));
-        assert!(weights.has_tensor("encoder.down.0.downsample.conv.weight"));
-    }
 }

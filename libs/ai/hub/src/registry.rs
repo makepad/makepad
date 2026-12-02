@@ -50,6 +50,10 @@ pub struct RegistryModelJson {
     /// registry requires it (see tests).
     pub license: Option<ModelLicenseJson>,
     pub files: Vec<RegistryEntryFileJson>,
+    /// How the model's loader takes its weights into host memory: `maps`, `reads` or
+    /// `converts` ([`HostLoad`]). Every model of the embedded registry declares it; optional on
+    /// the wire, so an older box's override registry still parses.
+    pub host_load: Option<String>,
 }
 
 /// Registry JSON shape of a model-weight license. `restriction` is one of
@@ -97,6 +101,11 @@ pub struct RegistryEntryFileJson {
     /// fail the model, readiness ignores them, and the backend names the
     /// role when a job actually needs the file. Requires `role`.
     pub optional: Option<bool>,
+    /// True for an optional artifact fetched only when a job first needs it
+    /// (a chat model's vision tower, for a turn with a picture): never by a
+    /// pull or a model load, so a model's other users never download it.
+    /// Implies `optional`; its role goes in [`ModelSpec::on_demand`].
+    pub on_demand: Option<bool>,
     /// Cache-relative path ('/'-separated) of the converted form this
     /// download is turned into by the backend (e.g. Kokoro's upstream `.pth`
     /// -> `tts/kokoro-v1_0.mktts`). A file whose converted form exists counts
@@ -208,6 +217,11 @@ pub enum Domain {
     Sections,
     /// Image -> sewing-pattern JSON.
     Garment,
+    /// Views of one scene (images, with poses and intrinsics where known)
+    /// -> per-view metric depth, rays, poses and confidence (MapAnything).
+    /// Its own domain: a job needs every view of the scene at once, so no
+    /// single-image domain can route to it.
+    Multiview,
 }
 
 impl Domain {
@@ -242,6 +256,7 @@ impl Domain {
             "notes" => Some(Domain::Notes),
             "sections" => Some(Domain::Sections),
             "garment" => Some(Domain::Garment),
+            "multiview" => Some(Domain::Multiview),
             _ => None,
         }
     }
@@ -277,15 +292,17 @@ impl Domain {
             Domain::Notes => "notes",
             Domain::Sections => "sections",
             Domain::Garment => "garment",
+            Domain::Multiview => "multiview",
         }
     }
 
-    pub const ALL: [Domain; 29] = [
+    pub const ALL: [Domain; 30] = [
         Domain::Image, Domain::Mesh, Domain::Video, Domain::Audio, Domain::Text, Domain::Speech,
         Domain::World, Domain::Matte, Domain::Depth, Domain::Body, Domain::Segment, Domain::Rig,
         Domain::Motion, Domain::Music, Domain::Paint, Domain::Edit, Domain::Upscale, Domain::Control,
         Domain::Inpaint, Domain::Enhance, Domain::Splat, Domain::Vision, Domain::Ocr, Domain::Stt,
         Domain::Beats, Domain::Stems, Domain::Notes, Domain::Sections, Domain::Garment,
+        Domain::Multiview,
     ];
 
     /// What a job of this domain takes and what it answers with: the one
@@ -318,6 +335,8 @@ impl Domain {
         static VISION: DomainIo = io("image question", IMAGE_IN, false, Answer::Text);
         static OCR: DomainIo = io("text recognition", IMAGE_IN, false, Answer::Text);
         static GARMENT: DomainIo = io("sewing pattern", IMAGE_IN, false, Answer::Json);
+        // The first view is the primary input; the wire for the other views comes with the backend.
+        static MULTIVIEW: DomainIo = io("multi-view geometry", IMAGE_IN, false, Answer::Json);
         static VIDEO: DomainIo = io("text→video or image→video", &[port("image", Image, Primary, false),
             port("last_frame", Image, Named("last_frame"), false)], false, Answer::Video);
         static ENHANCE: DomainIo = io("video→video", &[port("video", Video, Primary, true)], false, Answer::Video);
@@ -347,7 +366,7 @@ impl Domain {
             Domain::Beats => &BEATS, Domain::Stems => &STEMS, Domain::Notes => &NOTES,
             Domain::Sections => &SECTIONS, Domain::Mesh => &MESH, Domain::Paint => &PAINT,
             Domain::Rig => &RIG, Domain::Motion => &MOTION, Domain::Splat => &SPLAT,
-            Domain::World => &WORLD, Domain::Text => &TEXT,
+            Domain::World => &WORLD, Domain::Text => &TEXT, Domain::Multiview => &MULTIVIEW,
         }
     }
 
@@ -570,6 +589,52 @@ pub struct ModelSpec {
     pub note: Option<String>,
     pub license: Option<ModelLicense>,
     pub files: Vec<FileSpec>,
+    /// Roles of optional files fetched when a job first needs them, never with a pull or a load:
+    /// see [`RegistryEntryFileJson::on_demand`].
+    pub on_demand: Vec<String>,
+    /// The registry's `host_load`: the first estimate of its host-memory peak (`crate::ram`).
+    pub host_load: Option<HostLoad>,
+}
+
+/// How a model's loader takes its weights into host memory, as its registry entry declares:
+/// its host-memory estimate until a load measures its peak (`crate::ram::host_estimate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostLoad {
+    /// The weights stay in their files: mapped, or read a tensor at a time onto the device and
+    /// dropped there. A few percent of the files.
+    Maps,
+    /// A host copy of the files.
+    Reads,
+    /// A host copy bigger than the files (bf16 widened to f32, say).
+    Converts,
+}
+
+impl HostLoad {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "maps" => Some(Self::Maps),
+            "reads" => Some(Self::Reads),
+            "converts" => Some(Self::Converts),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Maps => "maps",
+            Self::Reads => "reads",
+            Self::Converts => "converts",
+        }
+    }
+
+    /// The host peak as a share of the files, in percent.
+    pub fn percent_of_files(self) -> u64 {
+        match self {
+            Self::Maps => 5,
+            Self::Reads => 100,
+            Self::Converts => 200,
+        }
+    }
 }
 
 /// Validated weight-license identity. The UI keys acknowledgements on
@@ -642,6 +707,12 @@ impl ModelSpec {
             .all(|file| file.is_present(cache_dir))
     }
 
+    /// Whether `file` is fetched when a job first needs it ([`Self::on_demand`]), and never by a
+    /// pull, a load, a catalogue download or a prefetch pass.
+    pub fn fetched_on_demand(&self, file: &FileSpec) -> bool {
+        file.role.as_deref().is_some_and(|role| self.on_demand.iter().any(|r| r == role))
+    }
+
     pub fn file_by_role(&self, role: &str) -> Option<&FileSpec> {
         self.files
             .iter()
@@ -687,6 +758,7 @@ impl Registry {
                 )));
             }
             let mut files = Vec::new();
+            let mut on_demand = Vec::new();
             let mut roles = HashMap::<String, usize>::new();
             for file in model.files {
                 let local = file.local.unwrap_or(false);
@@ -784,7 +856,13 @@ impl Registry {
                     .conversion
                     .map(|conversion| validate_conversion(&model.id, conversion))
                     .transpose()?;
-                let optional = file.optional.unwrap_or(false);
+                let on_demand_file = file.on_demand.unwrap_or(false);
+                let optional = file.optional.unwrap_or(false) || on_demand_file;
+                if on_demand_file {
+                    if let Some(role) = &file.role {
+                        on_demand.push(role.clone());
+                    }
+                }
                 if optional && file.role.is_none() {
                     return Err(AssetAiError::Registry(format!(
                         "model {}: optional file {} must declare a role",
@@ -855,6 +933,15 @@ impl Registry {
                 None => None,
                 Some(license) => Some(validate_license(&model.id, license)?),
             };
+            let host_load = match model.host_load.as_deref() {
+                None => None,
+                Some(text) => Some(HostLoad::parse(text).ok_or_else(|| {
+                    AssetAiError::Registry(format!(
+                        "model {}: host_load must be \"maps\", \"reads\" or \"converts\", got {text:?}",
+                        model.id
+                    ))
+                })?),
+            };
             models.push(ModelSpec {
                 id: model.id,
                 domain,
@@ -867,13 +954,24 @@ impl Registry {
                 note: model.note,
                 license,
                 files,
+                on_demand,
+                host_load,
             });
         }
         Ok(Registry { models })
     }
 
+    /// The registry built in. Every model declares its `host_load`: a model without it would
+    /// be estimated by its files' size alone.
     pub fn embedded() -> Result<Self, AssetAiError> {
-        Self::parse(EMBEDDED_REGISTRY)
+        let registry = Self::parse(EMBEDDED_REGISTRY)?;
+        if let Some(model) = registry.models.iter().find(|model| model.host_load.is_none()) {
+            return Err(AssetAiError::Registry(format!(
+                "model {}: the embedded registry declares every model's host_load (\"maps\", \"reads\" or \"converts\")",
+                model.id
+            )));
+        }
+        Ok(registry)
     }
 
     pub fn load_file(path: &Path) -> Result<Self, AssetAiError> {
@@ -1753,6 +1851,24 @@ mod tests {
         // The NC license guard lives in the note.
         assert!(woosh.note.as_deref().unwrap().contains("CC-BY-NC-4.0"));
 
+        // Idol shares the conditioning downloads and runs the same splat backend.
+        let idol = registry.find("idol").unwrap();
+        let triposplat = registry.find("triposplat").unwrap();
+        assert_eq!(idol.domain, Domain::Splat);
+        assert_eq!(idol.backend, "triposplat");
+        for role in ["dino-conditioner", "vae", "native-matte"] {
+            let shared = idol.file_by_role(role).unwrap();
+            let original = triposplat.file_by_role(role).unwrap();
+            assert_eq!(shared.repo, original.repo);
+            assert_eq!(shared.path, original.path);
+            assert_eq!(shared.revision, original.revision);
+            assert_eq!(shared.cache_as, original.cache_as);
+            assert_eq!(shared.size, original.size);
+            assert_eq!(shared.sha256, original.sha256);
+        }
+        assert!(idol.file_by_role("octree-decoder").is_some());
+        assert!(idol.file_by_role("splat-decoder").is_some());
+
         // Matte domain: pinned native BiRefNet CUDA artifact, shared at the
         // same cache path as TRELLIS's native matte stage.
         let matte = registry.find("birefnet-hr").unwrap();
@@ -2100,6 +2216,46 @@ mod tests {
     }
 
     #[test]
+    fn multiview_pair_is_pinned_enabled_apache_first_and_nc_behind_its_licence() {
+        use crate::catalogue::{licence_gate, LicenceGate};
+        let registry = Registry::embedded().unwrap();
+        // The Apache checkpoint comes first, so a request that names no model gets it.
+        let pins = [
+            ("mapanything-apache", "facebook/map-anything-apache", "00f9c245bbcb60522d1ed7f9e9d88462c6e3f38a",
+             "fa06c0fdccefc5048e072c85935d5789b1e36b307f3859033c17f9dcb9fd5201", LicenseRestriction::None,
+             LicenceGate::Open),
+            ("mapanything", "facebook/map-anything", "a1d87e9086706fb9974f3be5a3e3a0ca5401c5aa",
+             "981f060c64664dff3272b5f5a823d350abe71a2f144444db4cfc325f3ed5a3a0", LicenseRestriction::NonCommercial,
+             LicenceGate::Confirm("non-commercial".into())),
+        ];
+        let order: Vec<&str> = registry.models.iter().filter(|spec| spec.domain == Domain::Multiview).map(|spec| spec.id.as_str()).collect();
+        assert_eq!(order, ["mapanything-apache", "mapanything"]);
+        let mut caches = Vec::new();
+        for (id, repo, revision, sha256, restriction, gate) in pins {
+            let spec = registry.find(id).unwrap();
+            assert_eq!(spec.domain, Domain::Multiview, "{id}");
+            assert_eq!(spec.backend, "multiview-native", "{id}");
+            // Enabled: the native port matches the reference parity tensors and the backend runs it.
+            assert!(spec.available, "{id}");
+            // The measured peak at the request maximum of 32 views.
+            assert_eq!(spec.vram_gb, Some(14.0), "{id}");
+            assert_eq!(spec.license.as_ref().unwrap().restriction, restriction, "{id}");
+            assert_eq!(licence_gate(spec, false), gate, "{id}");
+            assert_eq!(spec.files.len(), 1, "{id}");
+            let weights = spec.file_by_role("native-multiview").unwrap();
+            assert_eq!(weights.repo, repo);
+            assert_eq!(weights.path, "model.safetensors");
+            assert_eq!(weights.revision.as_deref(), Some(revision));
+            assert_eq!(weights.size, Some(4_914_062_480));
+            assert_eq!(weights.sha256.as_deref(), Some(sha256));
+            assert!(weights.cache_as.starts_with("multiview/"), "{}", weights.cache_as);
+            caches.push(weights.cache_as.clone());
+        }
+        // Different weights, so never one cache file.
+        assert_ne!(caches[0], caches[1]);
+    }
+
+    #[test]
     fn local_app_domains_round_trip() {
         for (text, domain) in [
             ("beats", Domain::Beats),
@@ -2107,6 +2263,7 @@ mod tests {
             ("notes", Domain::Notes),
             ("sections", Domain::Sections),
             ("garment", Domain::Garment),
+            ("multiview", Domain::Multiview),
         ] {
             assert_eq!(Domain::parse(text), Some(domain));
             assert_eq!(domain.as_str(), text);

@@ -4,7 +4,7 @@
 //! offsets 10, 20, … → 4-step distilled Euler denoise → VAE decode.
 //! Fail-closed without CUDA.
 
-use crate::backend::gpu_device_available;
+use crate::backend::{gpu_device_available, gpu_pool_phase_end};
 use crate::flux2::{
     flux2_concat_ref_tokens, flux2_image_ids, flux2_ref_time_offset, flux2_schedule, flux2_text_ids,
     Flux2PackedLatents, Flux2PosId, Flux2WeightFile, Mistral3TextConfig, Qwen3TextConfig,
@@ -12,15 +12,15 @@ use crate::flux2::{
 };
 use crate::flux2_dev_text::{flux2_dev_text_encode, Flux2DevTextPrepared};
 use crate::flux2_klein_text::{
-    flux2_klein_text_encode, flux2_klein_text_release, flux2_klein_tokenize, flux2_klein_tokenizer_load,
+    flux2_klein_text_encode, flux2_klein_tokenize, flux2_klein_tokenizer_load,
     Flux2KleinTextPrepared,
 };
 use crate::flux2_tokenizer::{Flux2Tokenizer, FLUX2_MAX_SEQUENCE_LENGTH};
 use crate::flux2_transformer::{
-    flux2_dit_clear_pool, flux2_euler_step, flux2_transformer_forward, Flux2TransformerWeights,
+    flux2_euler_step, flux2_transformer_forward, Flux2MlpArithmetic, Flux2TransformerWeights,
 };
 use crate::flux2_vae::{
-    flux2_image_to_rgb_u8, flux2_vae_decode, flux2_vae_encode, Flux2VaeImage,
+    flux2_image_to_rgb_u8, flux2_vae_decode, flux2_vae_encode, Flux2VaeConvs, Flux2VaeImage,
     Flux2VaeWeights,
 };
 use crate::flux_pipeline::encode_png_rgb;
@@ -44,6 +44,17 @@ pub struct Flux2KleinPipeline {
     pub text_prepared: Flux2KleinTextPrepared,
     pub tokenizer: makepad_ai_h3::h3_tokenizer::H3Tokenizer,
     pub vae: Flux2VaeWeights,
+    /// See [`Self::set_text_rows`].
+    text_rows: Option<usize>,
+}
+
+/// How many of a prompt's conditioning rows the DiT reads, of a `window`
+/// whose first `real` rows are the prompt's own tokens: those always, then
+/// pad rows up to `asked` (`Some(0)`: the prompt's tokens alone); `None`,
+/// the whole window. The text ids count from 0 and the pad rows only see
+/// the prompt, so a shorter window is the longer one's first rows.
+fn flux2_text_rows(asked: Option<usize>, real: usize, window: usize) -> usize {
+    asked.map_or(window, |rows| rows.max(real).min(window))
 }
 
 /// img2img init for the FLUX.2 samplers (Klein edit, dev generate/edit): the
@@ -60,14 +71,19 @@ pub struct Flux2KleinPipeline {
 pub struct Flux2Img2Img {
     pub image: Flux2VaeImage,
     pub strength: f32,
+    /// The image's encoding when the caller has it: a frame fed back into
+    /// the next is the latents it was decoded from, and is not encoded again.
+    pub latents: Option<Flux2PackedLatents>,
 }
 
 /// Resolve the img2img start: `(start_step, sample)`. `noise` is the full
 /// sigma-1 noise (`[gen_tokens, 128]` token-major); `sigmas` the full
-/// `steps + 1` schedule.
+/// `steps + 1` schedule. `encoded` is the init's latents when the caller
+/// already has them (the init is also the reference): no second encode.
 fn flux2_img2img_start(
     vae: &Flux2VaeWeights,
     init: &Flux2Img2Img,
+    encoded: Option<&Flux2PackedLatents>,
     noise: Vec<f32>,
     sigmas: &[f32],
     steps: usize,
@@ -93,7 +109,14 @@ fn flux2_img2img_start(
     if start == 0 {
         return Ok((0, noise));
     }
-    let packed = flux2_vae_encode(vae, &init.image)?;
+    let fresh;
+    let packed = match encoded {
+        Some(packed) => packed,
+        None => {
+            fresh = flux2_vae_encode(vae, &init.image)?;
+            &fresh
+        }
+    };
     if packed.width != packed_w || packed.height != packed_h || packed.channels != 128 {
         return Err(DiffusionError::workflow(format!(
             "flux2 img2img init encoded to {}x{}x{}, expected {packed_w}x{packed_h}x128",
@@ -144,7 +167,6 @@ pub struct Flux2EditRequest {
 #[derive(Clone, Debug)]
 pub struct Flux2EditResult {
     pub image: Flux2VaeImage,
-    pub png: Vec<u8>,
     pub packed_latents: Flux2PackedLatents,
     pub ref_packed: Flux2PackedLatents,
     pub input_ids: Vec<u32>,
@@ -159,23 +181,70 @@ pub struct Flux2EditResult {
     pub te_ms: f64,
     pub encode_ms: f64,
     pub decode_ms: f64,
-    pub png_ms: f64,
     pub total_ms: f64,
+}
+
+impl Flux2EditResult {
+    /// The image as a PNG, made when asked: a live loop that shows the
+    /// pixels never pays for the encode.
+    pub fn png(&self) -> Result<Vec<u8>> {
+        let rgb = flux2_image_to_rgb_u8(&self.image);
+        encode_png_rgb(
+            &planar_rgb_to_whcb(&rgb, self.image.width, self.image.height),
+            self.image.width,
+            self.image.height,
+        )
+    }
+}
+
+/// How a klein pipeline runs where its arithmetic has a choice: chosen at
+/// load, and again for any later call (`set_arithmetic`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flux2KleinArithmetic {
+    pub mlps: Flux2MlpArithmetic,
+    pub vae_convs: Flux2VaeConvs,
+}
+
+impl Flux2KleinArithmetic {
+    /// The checkpoint's own, on CUDA alone: what `load` runs.
+    pub const AS_STORED: Self = Self { mlps: Flux2MlpArithmetic::AsStored, vae_convs: Flux2VaeConvs::Gemm };
+    /// A live loop's: the DiT's MLPs in FP8 and the VAE's convs on our f16
+    /// tensor-core GEMM, speed over the last bits; nothing beside CUDA (the
+    /// convs as GEMMs on a GPU before sm_80, see `Flux2VaeConvs::F16Mma`).
+    pub const LIVE: Self = Self { mlps: Flux2MlpArithmetic::Fp8, vae_convs: Flux2VaeConvs::F16Mma };
 }
 
 impl Flux2KleinPipeline {
     pub fn load(paths: Flux2KleinPaths) -> Result<Self> {
+        Self::load_with(paths, Flux2KleinArithmetic::AS_STORED)
+    }
+
+    pub fn arithmetic(&self) -> Flux2KleinArithmetic {
+        Flux2KleinArithmetic { mlps: self.transformer.mlps(), vae_convs: self.vae.convs() }
+    }
+
+    /// The next calls run in `arithmetic`, on the weights already loaded:
+    /// each arithmetic's GPU weights sit under their own cache keys, so a
+    /// pipeline that serves both (a live loop beside stored-precision jobs)
+    /// uploads each set once and then holds both.
+    pub fn set_arithmetic(&mut self, arithmetic: Flux2KleinArithmetic) {
+        self.vae.set_convs(arithmetic.vae_convs);
+        self.transformer.set_mlps(arithmetic.mlps);
+    }
+
+    /// `load` with its arithmetic chosen (see `Flux2KleinArithmetic`).
+    pub fn load_with(paths: Flux2KleinPaths, arithmetic: Flux2KleinArithmetic) -> Result<Self> {
         if !gpu_device_available() {
             return Err(DiffusionError::workflow(
                 "flux2-klein-4b requires CUDA (MAKEPAD_GGML_REQUIRE_CUDA=1)",
             ));
         }
+        let vae = Flux2VaeWeights::load_with(&paths.vae, arithmetic.vae_convs)?;
         let tokenizer = flux2_klein_tokenizer_load(&paths.tokenizer)?;
         let text_encoder = Flux2WeightFile::load(&paths.text_encoder)?;
         let text_prepared =
             Flux2KleinTextPrepared::prepare(&text_encoder, Qwen3TextConfig::flux2_klein_4b())?;
-        let vae = Flux2VaeWeights::load(&paths.vae)?;
-        let transformer = Flux2TransformerWeights::load(&paths.transformer)?;
+        let transformer = Flux2TransformerWeights::load_with(&paths.transformer, arithmetic.mlps)?;
         if transformer.config.guidance_embed {
             return Err(DiffusionError::model(
                 "flux2-klein-4b loader received a guidance_embed=true transformer",
@@ -188,7 +257,20 @@ impl Flux2KleinPipeline {
             text_prepared,
             tokenizer,
             vae,
+            text_rows: None,
         })
+    }
+
+    /// The next calls' DiT reads this many of the prompt's 512
+    /// conditioning rows (see `flux2_text_rows`): `None`, all of them, as
+    /// the reference does; fewer is less work every step, the pad rows it
+    /// drops carrying only what the prompt's own rows already say.
+    pub fn set_text_rows(&mut self, rows: Option<usize>) {
+        self.text_rows = rows;
+    }
+
+    pub fn text_rows(&self) -> Option<usize> {
+        self.text_rows
     }
 
     pub fn edit(&mut self, request: &Flux2EditRequest) -> Result<Flux2EditResult> {
@@ -214,7 +296,7 @@ impl Flux2KleinPipeline {
             // per call dominated warm TE). MAKEPAD_FLUX2_TE_RELEASE=1 restores
             // the evict-after-encode behavior for VRAM-constrained flows.
             if std::env::var("MAKEPAD_FLUX2_TE_RELEASE").as_deref() == Ok("1") {
-                let _ = flux2_klein_text_release();
+                let _ = self.text_prepared.release_device();
             }
             embeds
         };
@@ -260,12 +342,22 @@ impl Flux2KleinPipeline {
             .iter()
             .map(|(tokens, ids, _)| (tokens.clone(), ids.clone()))
             .collect();
-        let txt_ids = flux2_text_ids(tokenized.token_ids.len());
+        let window = tokenized.token_ids.len();
+        let rows = flux2_text_rows(self.text_rows, tokenized.real_len, window);
+        let txt_ids = flux2_text_ids(rows);
+        let txt_tokens = &prompt_embeds[..prompt_embeds.len() / window * rows];
         let sigmas = flux2_schedule(request.steps, gen_tokens)?;
         let start_step = match &request.init {
             Some(init) => {
+                // A feed's init is its reference too: that encode serves both.
+                let encoded = match request.references.as_slice() {
+                    _ if init.latents.is_some() => init.latents.as_ref(),
+                    [only] if request.teacher_ref_tokens.is_none() && only.width == init.image.width
+                        && only.height == init.image.height && only.data == init.image.data => Some(&ref_packed[0].2),
+                    _ => None,
+                };
                 let (start, mixed) =
-                    flux2_img2img_start(&self.vae, init, sample, &sigmas, request.steps, packed_w, packed_h)?;
+                    flux2_img2img_start(&self.vae, init, encoded, sample, &sigmas, request.steps, packed_w, packed_h)?;
                 sample = mixed;
                 start
             }
@@ -280,7 +372,7 @@ impl Flux2KleinPipeline {
                 &self.transformer,
                 &img_tokens,
                 &img_ids,
-                &prompt_embeds,
+                txt_tokens,
                 &txt_ids,
                 sigmas[step],
                 None,
@@ -292,23 +384,14 @@ impl Flux2KleinPipeline {
             flux2_euler_step(&mut sample, &run.prediction, sigmas[step], sigmas[step + 1])?;
         }
         let warm_ms = started.elapsed().as_secs_f64() * 1000.0;
-        flux2_dit_clear_pool();
+        gpu_pool_phase_end();
 
         let packed = Flux2PackedLatents::from_tokens(&sample, packed_w, packed_h, channels)?;
         let decode_started = std::time::Instant::now();
         let image = flux2_vae_decode(&self.vae, &packed)?;
         let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-        let png_started = std::time::Instant::now();
-        let rgb = flux2_image_to_rgb_u8(&image);
-        let png = encode_png_rgb(
-            &planar_rgb_to_whcb(&rgb, image.width, image.height),
-            image.width,
-            image.height,
-        )?;
-        let png_ms = png_started.elapsed().as_secs_f64() * 1000.0;
         Ok(Flux2EditResult {
             image,
-            png,
             packed_latents: packed,
             ref_packed: ref_packed[0].2.clone(),
             input_ids: tokenized.token_ids,
@@ -320,7 +403,6 @@ impl Flux2KleinPipeline {
             te_ms,
             encode_ms,
             decode_ms,
-            png_ms,
             total_ms: total_started.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -641,7 +723,7 @@ impl Flux2DevPipeline {
             }
             Some(init) => {
                 let (start, mixed) =
-                    flux2_img2img_start(&self.vae, init, sample, &sigmas, request.steps, packed_w, packed_h)?;
+                    flux2_img2img_start(&self.vae, init, None, sample, &sigmas, request.steps, packed_w, packed_h)?;
                 sample = mixed;
                 start
             }
@@ -692,7 +774,7 @@ impl Flux2DevPipeline {
             flux2_euler_step(&mut sample, &run.prediction, sigmas[step], sigmas[step + 1])?;
         }
         let denoise_ms = denoise_started.elapsed().as_secs_f64() * 1000.0;
-        flux2_dit_clear_pool();
+        gpu_pool_phase_end();
         // Decode transients (~2-3GB at 1024px) plus the resident DiT sit at
         // the 32GB WDDM cliff; the ring slots are the cheapest headroom —
         // freed here, re-primed on the next forward.
@@ -853,7 +935,7 @@ impl Flux2DevPipeline {
         let start_step = match &request.init {
             Some(init) => {
                 let (start, mixed) =
-                    flux2_img2img_start(&self.vae, init, sample, &sigmas, request.steps, packed_w, packed_h)?;
+                    flux2_img2img_start(&self.vae, init, None, sample, &sigmas, request.steps, packed_w, packed_h)?;
                 sample = mixed;
                 start
             }
@@ -886,7 +968,7 @@ impl Flux2DevPipeline {
             flux2_euler_step(&mut sample, &run.prediction, sigmas[step], sigmas[step + 1])?;
         }
         let warm_ms = denoise_started.elapsed().as_secs_f64() * 1000.0;
-        flux2_dit_clear_pool();
+        gpu_pool_phase_end();
         let _ = crate::backend::gpu_stream_ring_release_slots();
 
         let packed = Flux2PackedLatents::from_tokens(&sample, packed_w, packed_h, channels)?;
@@ -896,17 +978,8 @@ impl Flux2DevPipeline {
         }
         let image = flux2_vae_decode(&self.vae, &packed)?;
         let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-        let png_started = std::time::Instant::now();
-        let rgb = flux2_image_to_rgb_u8(&image);
-        let png = encode_png_rgb(
-            &planar_rgb_to_whcb(&rgb, image.width, image.height),
-            image.width,
-            image.height,
-        )?;
-        let png_ms = png_started.elapsed().as_secs_f64() * 1000.0;
         Ok(Flux2EditResult {
             image,
-            png,
             packed_latents: packed,
             ref_packed: ref_packed[0].2.clone(),
             input_ids,
@@ -918,7 +991,6 @@ impl Flux2DevPipeline {
             te_ms,
             encode_ms,
             decode_ms,
-            png_ms,
             total_ms: total_started.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -1016,5 +1088,19 @@ pub fn flux2_require_cuda() -> Result<()> {
         Err(DiffusionError::workflow(
             "flux2-klein-4b is CUDA-only; refusing CPU/Metal fallback",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flux2_text_rows;
+
+    #[test]
+    fn the_text_rows_keep_the_whole_prompt_inside_the_window() {
+        assert_eq!(flux2_text_rows(None, 40, 512), 512, "none asked: the whole window");
+        assert_eq!(flux2_text_rows(Some(128), 40, 512), 128, "pad rows up to the rows asked");
+        assert_eq!(flux2_text_rows(Some(0), 40, 512), 40, "0: the prompt's own tokens alone");
+        assert_eq!(flux2_text_rows(Some(64), 200, 512), 200, "never fewer than the prompt's tokens");
+        assert_eq!(flux2_text_rows(Some(4096), 40, 512), 512, "never past the window");
     }
 }

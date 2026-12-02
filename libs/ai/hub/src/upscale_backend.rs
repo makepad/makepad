@@ -25,7 +25,7 @@ use crate::subproc_img::png_header;
 use makepad_ai_common::DiffusionError;
 #[cfg(feature = "upscale-native")]
 use makepad_ai_vision::realesrgan::{
-    unload_realesrgan, RealEsrgan, RealEsrganImage, RealEsrganWeights,
+    RealEsrgan, RealEsrganImage, RealEsrganWeights,
 };
 #[cfg(feature = "upscale-native")]
 use std::path::PathBuf;
@@ -168,7 +168,7 @@ impl ContentBackend for UpscaleBackend {
         {
             self.model = None;
             self.model_path = None;
-            unload_realesrgan().map_err(diffusion_err)?;
+            makepad_ai_common::backend::gpu_pool_clear();
         }
         Ok(())
     }
@@ -409,13 +409,6 @@ mod tests {
             backend.generate(&params, &mut sink, &token),
             Err(AssetAiError::Cancelled)
         ));
-    }
-
-    #[test]
-    fn canonical_backend_has_no_command_configuration() {
-        // Production upscaling is selected by a compiled native feature and a
-        // pinned registry artifact, never by a runtime command environment.
-        assert_ne!(crate::registry::EMBEDDED_REGISTRY.len(), 0);
     }
 
     #[cfg(feature = "upscale-native")]

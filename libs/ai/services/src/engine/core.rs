@@ -12,13 +12,16 @@
 //! implementation of.
 
 use crate::card::Card;
+use crate::engine::pictures::{self as kept, NewPicture, PictureWrite, SentPicture};
 use crate::engine::registry::{RegistryUp, ServiceRegistry};
-use crate::engine::{Model, ModelEvent, ToolDefinition};
+use crate::pictures::PictureRef;
+use crate::engine::{Model, ModelEvent, ModelImage, PictureRoom, ToolDefinition};
 use crate::state::*;
 use crate::wire::*;
 use makepad_micro_serde::*;
 use makepad_strict_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 /// The base doctrine every conversation starts with.
@@ -33,10 +36,48 @@ pub const MAX_SUBSCRIPTIONS: usize = 16;
 pub const MAX_SUBSCRIPTION_QUEUE: usize = 64;
 /// Minimum time between model wakes for one conversation.
 pub const WAKE_INTERVAL_SECS: f64 = 2.0;
+/// The conversation's own service: the pictures the person sent ([`chat_tools`]).
+pub const CHAT_SERVICE: &str = "chat";
+
+/// The tools every conversation has, whatever app it is about: a turn scoped to an app keeps them.
+fn chat_tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "chat.pictures".into(),
+            description: "The pictures the person sent in this conversation: each one's name, its pixel size and bytes as it was dropped, and the turns (the person's lines, counted from 1) it came with. They stay with the conversation, after a restart too. You saw each only with its own line: look again with chat.picture. A tool that takes a picture takes it by this name.".into(),
+            parameters: r#"{"type":"object","properties":{}}"#.into(),
+        },
+        ToolDefinition {
+            name: "chat.picture".into(),
+            description: "Look at a picture the person sent in this conversation, by its name (chat.pictures lists them): it comes back with this result, scaled to fit. 'rect' [x0 y0 x1 y1] (fractions of its width and height from the top left) looks at that region only, at the whole picture budget: a face or a hand up close.".into(),
+            parameters: r#"{"type":"object","properties":{"name":{"type":"string"},"rect":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"minItems":4,"maxItems":4}},"required":["name"]}"#.into(),
+        },
+    ]
+}
+
+/// `chat.picture`'s `rect`: four fractions [x0 y0 x1 y1] of the picture, x0 < x1 and y0 < y1.
+fn picture_rect(v: &Value) -> Result<[f64; 4], String> {
+    let numbers: Vec<f64> = v.as_arr().unwrap_or(&[]).iter().filter_map(|n| match n {
+        Value::Int(i) => Some(*i as f64),
+        Value::F64(f) => Some(*f),
+        _ => None,
+    }).collect();
+    match numbers[..] {
+        [x0, y0, x1, y1] if numbers.iter().all(|f| (0.0..=1.0).contains(f)) && x0 < x1 && y0 < y1 => Ok([x0, y0, x1, y1]),
+        _ => Err("'rect' is [x0 y0 x1 y1]: fractions of the picture's width and height from its top left, each 0 to 1, x0 < x1 and y0 < y1".into()),
+    }
+}
+
+/// The most the composer's attachments add to a turn's context.
+const ATTACHMENTS_BYTES: usize = 4 * MAX_CONTEXT_BYTES;
 /// A tool result's bytes kept in a saved chat.
 const SAVED_RESULT_BYTES: usize = 2048;
 /// The earlier conversation told to the model after a restart, at most.
 const RESUMED_BYTES: usize = 24 * 1024;
+/// Older readers skip unknown row kinds and reject unknown fields.
+const STOPPED_KIND_PREFIX: &str = "stopped_";
+const UNSENT_KIND_PREFIX: &str = "unsent_";
+const FAILED_KIND_PREFIX: &str = "failed_";
 
 /// A conversation on disk ([`EngineCore::saved_chat`]).
 #[derive(SerJson, DeJson)]
@@ -45,17 +86,42 @@ struct SavedChat {
     rows: Vec<SavedRow>,
 }
 
-#[derive(SerJson, DeJson)]
+#[derive(Clone, SerJson, DeJson)]
 struct SavedRow {
-    /// `user`, `assistant`, `tool`, `tool_failed`.
+    /// `user`, `assistant`, `tool`, or `tool_failed`, prefixed with `stopped_` or `unsent_` when excluded from context, or `failed_` when the line was sent and its turn then ended on an error.
     kind: String,
-    /// A tool's canonical name.
+    /// A tool's canonical name, or a failed user line's picture readback note.
     title: String,
     text: String,
+    /// The pictures a person's line carried.
+    pictures: Option<Vec<PictureRef>>,
+}
+
+/// The user row can precede its actual turn: people can queue more lines
+/// while a reply streams, and console calls can appear between its tool rows.
+enum RowOrigin {
+    Other,
+    UserLine(u64),
+    Stopped,
+    Failed,
+    Unsent(u64),
+    /// A persisted tool is displayed as a system note. Keep its original
+    /// row so a second save preserves its result and Stop mark.
+    RestoredTool(Box<SavedRow>),
+}
+
+/// The line a person's pictures make on their own: the picture is the message.
+const PICTURES_ONLY: &str = "Use the attached picture as the reference.";
+
+/// A failed line's original picture and the exact fitted bytes to use on a retry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReturnedPicture {
+    pub original: SentPicture,
+    pub for_model: std::sync::Arc<[u8]>,
 }
 
 /// What the host should do after a `pump`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EngineEvent {
     /// The state changed; redraw.
     Changed,
@@ -64,6 +130,16 @@ pub enum EngineEvent {
     Confirm { call_id: String },
     /// Preview only: incomplete arguments never enter dispatch or the transcript.
     ToolCallPartial { call_id: String, name: String, partial_json: String },
+    /// `chat.picture` asks for a picture the person sent, or a region of it (`rect`: fractions
+    /// [x0 y0 x1 y1], [`crate::pictures::crop`]): the host reads it, fits it to the model (off
+    /// the UI thread) and answers with [`EngineCore::picture_fitted`].
+    PictureWanted { call_id: String, picture: SentPicture, rect: Option<[f64; 4]> },
+    /// A picture the person sent is to be kept: the host runs the write on its task pool
+    /// ([`PictureWrite::run`]), never on the UI thread. Until it ends the picture is read from
+    /// memory, and what needs its file waits for it ([`SentPicture::kept_path`]).
+    KeepPicture(PictureWrite),
+    /// Return a failed composer submission, including the originals in selection order.
+    ReturnLine { id: u64, text: String, pictures: Vec<ReturnedPicture> },
 }
 
 struct Pending {
@@ -111,8 +187,16 @@ struct Parked {
     proposed: String,
     /// Opened by the person (`propose`), not asked by the model.
     by_person: bool,
-    /// The tool's canonical name (`fab.save`): what "always in this chat" allows.
-    grant: String,
+    app: String,
+    /// Effective risk when the card was opened.
+    risk: Risk,
+}
+
+impl Parked {
+    fn can_allow_for_chat(&self, registry: &ServiceRegistry) -> bool {
+        // The host can raise the floor while the person is looking at the card.
+        self.risk != Risk::Destructive && registry.risk_floor(&self.app) != Risk::Destructive
+    }
 }
 
 /// What the model is told when the person changed a parked call's
@@ -174,10 +258,41 @@ struct Subscription {
     closing: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineStage {
+    /// Queued, or failed synchronously before `model.send_user`.
+    Pending,
+    /// `model.send_user` was called and `LineFate::Started` was logged; no visible output or tool call yet.
+    Sent,
+    /// The model emitted visible text or a tool call.
+    Acted,
+}
+
+/// A line of the person's on its way to the model: at once, or when the turn it waits behind
+/// ends.
+struct PersonLine {
+    id: u64,
+    stage: LineStage,
+    text: String,
+    /// Its own pictures, for the model with it.
+    images: Vec<ModelImage>,
+    /// Only a composer line carries a draft and the composer's target.
+    draft: Option<ComposerDraft>,
+}
+
+struct ComposerDraft {
+    text: String,
+    /// Store indices stay valid for the lifetime of queued and active lines.
+    pictures: Vec<(usize, ModelImage)>,
+}
+
 pub struct EngineCore {
     registry: ServiceRegistry,
     model: Box<dyn Model>,
     state: EngineState,
+    /// One origin per visible entry, including when the transcript rolls over.
+    row_origins: VecDeque<RowOrigin>,
+    active_line: Option<PersonLine>,
     pending: HashMap<String, Pending>,
     parked: HashMap<String, Parked>,
     /// Tools the person allowed for the rest of this conversation (by
@@ -198,7 +313,12 @@ pub struct EngineCore {
     doctrine: String,
     turn_active: bool,
     /// Lines the person typed during the turn, for its end.
-    waiting_lines: VecDeque<String>,
+    waiting_lines: VecDeque<PersonLine>,
+    /// The id the person's next line gets. Ids only grow for the engine's life, across new
+    /// conversations, so the line log never names one twice.
+    next_line: u64,
+    /// The latest context picture offered for the person's next ordinary line.
+    next_line_picture: Option<ModelImage>,
     /// When the model got the turn, while it has it without a word.
     model_since: Option<f64>,
     subscriptions: HashMap<String, Subscription>,
@@ -207,6 +327,20 @@ pub struct EngineCore {
     next_subscription: u64,
     wake_cursor: usize,
     last_wake: Option<f64>,
+    /// The pictures the person sent in this conversation, one per file, oldest first.
+    pictures: Vec<SentPicture>,
+    /// Where this conversation's pictures are kept ([`Self::keep_chat`]); `None` keeps none.
+    pictures_dir: Option<PathBuf>,
+    /// The pictures whose files are being written: one that does not write is noted.
+    writing: Vec<SentPicture>,
+    /// The person's lines so far: the turn a picture came with.
+    lines: usize,
+    /// `chat.picture` calls the host is fitting, by call id: whether each is the console's, the
+    /// picture and the region asked.
+    fitting: HashMap<String, (bool, SentPicture, Option<[f64; 4]>)>,
+    /// Events for the host from outside a pump (a picture asked for at the console), handed
+    /// over by the next pump.
+    queued: Vec<EngineEvent>,
 }
 
 impl EngineCore {
@@ -224,6 +358,8 @@ impl EngineCore {
             registry,
             model,
             state,
+            row_origins: VecDeque::new(),
+            active_line: None,
             pending: HashMap::new(),
             parked: HashMap::new(),
             allowed: std::collections::BTreeSet::new(),
@@ -236,6 +372,8 @@ impl EngineCore {
             doctrine: doctrine.unwrap_or(DOCTRINE).to_string(),
             turn_active: false,
             waiting_lines: VecDeque::new(),
+            next_line: 1,
+            next_line_picture: None,
             model_since: None,
             subscriptions: HashMap::new(),
             subscription_order: Vec::new(),
@@ -243,7 +381,26 @@ impl EngineCore {
             next_subscription: 0,
             wake_cursor: 0,
             last_wake: None,
+            pictures: Vec::new(),
+            pictures_dir: None,
+            writing: Vec::new(),
+            lines: 0,
+            fitting: HashMap::new(),
+            queued: Vec::new(),
         }
+    }
+
+    fn push_entry(&mut self, entry: Entry) {
+        self.push_row(entry, RowOrigin::Other);
+    }
+
+    fn push_row(&mut self, entry: Entry, origin: RowOrigin) {
+        self.state.push(entry);
+        self.row_origins.push_back(origin);
+        while self.row_origins.len() > self.state.entries.len() {
+            self.row_origins.pop_front();
+        }
+        debug_assert_eq!(self.row_origins.len(), self.state.entries.len(), "every transcript row must have an origin");
     }
 
     pub fn state(&self) -> &EngineState {
@@ -275,7 +432,13 @@ impl EngineCore {
     /// Whether the host should keep scheduling pumps even though the model
     /// is idle (normally because a rate-limited publication is waiting).
     pub fn needs_pump(&self) -> bool {
-        self.turn_active || !self.pending.is_empty() || self.awaiting.is_some() || self.queued_message_count() != 0 || !self.waiting_lines.is_empty()
+        self.turn_active
+            || !self.pending.is_empty()
+            || !self.fitting.is_empty()
+            || !self.queued.is_empty()
+            || self.awaiting.is_some()
+            || self.queued_message_count() != 0
+            || !self.waiting_lines.is_empty()
     }
 
     /// What the provider chip shows: the choice, the rows it may switch
@@ -289,39 +452,148 @@ impl EngineCore {
 
     /// Swap the model (a provider change). The conversation restarts.
     pub fn set_model(&mut self, model: Box<dyn Model>) {
-        self.model.cancel();
+        self.stop_turn(false);
+        self.next_line_picture = None;
         self.model = model;
         self.state.provider_label = self.model.label();
         self.seen_generation = None;
-        self.end_turn();
-        self.state.push(Entry::System { text: format!("now answering with {}", self.state.provider_label) });
+        self.push_entry(Entry::System { text: format!("now answering with {}", self.state.provider_label) });
+    }
+
+    /// Room for the person's own pictures. The view only rides along if it fits beside them.
+    pub fn picture_room(&self) -> PictureRoom {
+        self.model.picture_room()
+    }
+
+    /// Offer context for the person's next ordinary line. A newer view supersedes the old one.
+    pub fn set_next_line_picture(&mut self, picture: Option<ModelImage>) -> Result<(), String> {
+        self.next_line_picture = None;
+        if let Some(picture) = picture {
+            self.model.admit_images(std::slice::from_ref(&picture))?;
+            self.next_line_picture = Some(picture);
+        }
+        Ok(())
     }
 
     /// The person's turn. A line starting with `/` is the local tool
     /// console: `/files.list_dir {"path":"~"}` runs the tool directly and
-    /// shows the result, no model involved.
-    pub fn send(&mut self, text: &str, now: f64) {
-        let text = text.trim();
+    /// shows the result, no model involved. The line's id ([`EngineState::line_log`]);
+    /// `None` for an empty line or a console line, which start no turn.
+    pub fn send(&mut self, draft: &str, now: f64) -> Option<u64> {
+        let text = draft.trim();
         if text.is_empty() {
-            return;
+            return None;
         }
         if let Some(rest) = text.strip_prefix('/') {
             self.console(rest.trim(), now);
-            return;
+            return None;
         }
-        self.state.push(Entry::User { text: text.to_string() });
+        let images = self.next_line_picture.take().into_iter().collect();
+        Some(self.say(text, Vec::new(), images, Some(ComposerDraft { text: draft.into(), pictures: Vec::new() })))
+    }
+
+    /// Exactly `text` as the person's line, for a line a product writes for them: no trimming,
+    /// no console, no pictures (the view's picture stays for their next ordinary line) and none
+    /// of the composer's attachments. It waits behind a running turn like a typed line. The
+    /// line's id ([`EngineState::line_log`]).
+    pub fn send_exact(&mut self, text: &str) -> u64 {
+        self.say(text, Vec::new(), Vec::new(), None)
+    }
+
+    /// The person's line with the pictures they sent along: the model looks at them with it
+    /// (each fitted to its size, labelled `reference: <name>`), and they stay with the
+    /// conversation, kept on disk when it is ([`Self::keep_chat`]). The same picture sent again
+    /// is the same picture (its file is named by its hash), under its first name; another
+    /// picture under a name the conversation has is numbered apart (`keys-2.webp`). The line
+    /// ends `[attached: <names>]`. The line's id ([`EngineState::line_log`]); `Err` when the
+    /// model cannot look at pictures: nothing is sent.
+    pub fn send_pictures(&mut self, text: &str, pictures: Vec<NewPicture>, _now: f64) -> Result<u64, String> {
+        // Each picture's name here: its own if this picture was sent before, else a free one.
+        let mut names: Vec<String> = Vec::with_capacity(pictures.len());
+        for (i, picture) in pictures.iter().enumerate() {
+            let earlier = self.pictures.iter().find(|p| p.file == picture.file).map(|p| p.name.clone());
+            let earlier = earlier.or_else(|| pictures[..i].iter().position(|p| p.file == picture.file).map(|at| names[at].clone()));
+            let name = earlier.unwrap_or_else(|| {
+                kept::free_name(&picture.name, |name| self.pictures.iter().any(|p| p.name == name) || names.iter().any(|n| n == name))
+            });
+            names.push(name);
+        }
+        let own: Vec<ModelImage> = pictures.iter().zip(&names).map(|(p, name)| ModelImage {
+            label: format!("reference: {name}"),
+            png: p.for_model.clone(),
+        }).collect();
+        // The person's own pictures decide the send. The plate picture rides along only when the
+        // model takes it with them; a refused send keeps it for the text-only line that follows.
+        self.model.admit_images(&own)?;
+        let mut images: Vec<ModelImage> = self.next_line_picture.take().into_iter().collect();
+        images.extend(own.iter().cloned());
+        if self.model.admit_images(&images).is_err() {
+            images = own;
+        }
+        let turn = self.lines + 1;
+        let mut draft = ComposerDraft { text: text.into(), pictures: Vec::with_capacity(pictures.len()) };
+        let mut refs = Vec::with_capacity(pictures.len());
+        for (picture, name) in pictures.into_iter().zip(&names) {
+            let at = match self.pictures.iter().position(|p| p.file == picture.file) {
+                Some(at) => at,
+                None => {
+                    // Its file is written on the host's task pool: the send does not wait for it.
+                    let (sent, write) = SentPicture::sent(name.clone(), picture.file, picture.width, picture.height, picture.original, self.pictures_dir.as_deref());
+                    self.keep_picture(&sent, write);
+                    self.pictures.push(sent);
+                    self.pictures.len() - 1
+                }
+            };
+            let sent = &mut self.pictures[at];
+            if sent.turns.last() != Some(&turn) {
+                sent.turns.push(turn);
+            }
+            draft.pictures.push((at, ModelImage { label: picture.name, png: picture.for_model }));
+            let reference = sent.reference();
+            if !refs.contains(&reference) {
+                refs.push(reference);
+            }
+        }
+        let text = text.trim();
+        let mut line = if text.is_empty() { PICTURES_ONLY.to_string() } else { text.to_string() };
+        line.push_str(&format!("\n[attached: {}]", refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")));
+        Ok(self.say(&line, refs, images, Some(draft)))
+    }
+
+    /// A line of the person's in the transcript, and to the model now or at the turn's end; its
+    /// id. Only a composer submission is returned on failure.
+    fn say(&mut self, text: &str, pictures: Vec<PictureRef>, images: Vec<ModelImage>, draft: Option<ComposerDraft>) -> u64 {
+        let id = self.next_line;
+        self.next_line += 1;
+        self.push_user(text, pictures, draft.is_some(), RowOrigin::UserLine(id), LineDelivery::Sent);
+        let line = PersonLine { id, stage: LineStage::Pending, text: text.into(), images, draft };
         // A line typed during a turn waits for its end: it never throws away
         // what the model is working on. Stop is what ends a turn.
         if self.turn_active {
-            self.waiting_lines.push_back(text.to_string());
+            self.waiting_lines.push_back(line);
             self.state.touch();
-            return;
+            return id;
         }
-        self.start_turn(text);
+        self.start_turn(line);
+        id
     }
 
-    /// The model gets the person's line, already in the transcript.
-    fn start_turn(&mut self, text: &str) {
+    fn push_user(&mut self, text: &str, pictures: Vec<PictureRef>, pointing: bool, origin: RowOrigin, delivery: LineDelivery) {
+        self.lines += 1;
+        // What the line points at stays with it in the transcript.
+        let attachments = if pointing { self.state.target.as_ref().map(|t| t.attachments.clone()).unwrap_or_default() } else { Vec::new() };
+        self.push_row(Entry::User { text: text.to_string(), pictures, attachments, delivery }, origin);
+    }
+
+    /// The pictures the person sent in this conversation, one per picture, oldest first.
+    pub fn pictures(&self) -> &[SentPicture] {
+        &self.pictures
+    }
+
+    /// The model gets the person's line, already in the transcript: the one place a line starts
+    /// its turn ([`LineFate::Started`]).
+    fn start_turn(&mut self, mut line: PersonLine) {
+        let id = line.id;
         self.reconfigure_if_needed();
         self.focus_target();
         self.state.status = Status::Thinking;
@@ -329,11 +601,23 @@ impl EngineCore {
         self.state.rate = None;
         self.turn_active = true;
         let dynamic = self.registry.dynamic_context();
-        let mut context = self.turn_context(dynamic);
-        if let Some(earlier) = self.resumed.take() {
+        let mut context = self.turn_context(dynamic, line.draft.is_some());
+        if let Some(earlier) = &self.resumed {
             context = format!("# The conversation before the app restarted (the model and tools now are as the current state says)\n{earlier}\n\n{context}");
         }
-        self.model.send_user(text, &context);
+        if !line.images.is_empty() {
+            if let Err(why) = self.model.attach_images(std::mem::take(&mut line.images)) {
+                let reason = format!("the line's pictures could not be delivered: {why}");
+                self.state.line_log.push(LineFate::Dropped(id));
+                self.active_line = Some(line);
+                self.fail_turn(reason);
+                return;
+            }
+        }
+        line.stage = LineStage::Sent;
+        self.state.line_log.push(LineFate::Started(id));
+        self.model.send_user(&line.text, &context);
+        self.active_line = Some(line);
         self.state.touch();
     }
 
@@ -346,48 +630,134 @@ impl EngineCore {
             .state
             .entries
             .iter()
-            .filter_map(|entry| match entry {
-                Entry::User { text } => Some(SavedRow { kind: "user".into(), title: String::new(), text: text.clone() }),
-                Entry::Assistant { text, streaming: false } if !text.trim().is_empty() => {
-                    Some(SavedRow { kind: "assistant".into(), title: String::new(), text: text.clone() })
-                }
-                Entry::Tool(t) => match &t.status {
-                    ToolStatus::Done { outcome, text, .. } => {
-                        let mut text = text.clone();
-                        truncate_to_char_boundary(&mut text, SAVED_RESULT_BYTES);
-                        let kind = if matches!(outcome, ToolOutcome::Ok) { "tool" } else { "tool_failed" };
-                        Some(SavedRow { kind: kind.into(), title: canonical_name(&t.service, &t.tool), text })
+            .zip(&self.row_origins)
+            .filter_map(|(entry, origin)| {
+                let saved_kind = |kind: &str| {
+                    match origin {
+                        RowOrigin::Stopped => format!("{STOPPED_KIND_PREFIX}{kind}"),
+                        RowOrigin::Failed => format!("{FAILED_KIND_PREFIX}{kind}"),
+                        RowOrigin::Unsent(_) => format!("{UNSENT_KIND_PREFIX}{kind}"),
+                        _ => kind.to_owned(),
                     }
+                };
+                match entry {
+                    Entry::User { text, pictures, delivery, .. } => Some(SavedRow {
+                        kind: saved_kind("user"),
+                        title: match delivery { LineDelivery::NotSent(detail) => detail.clone(), _ => String::new() },
+                        text: text.clone(),
+                        pictures: (!pictures.is_empty()).then(|| pictures.clone()),
+                    }),
+                    Entry::Assistant { text, streaming: false } if !text.trim().is_empty() => {
+                        Some(SavedRow { kind: saved_kind("assistant"), title: String::new(), text: text.clone(), pictures: None })
+                    }
+                    Entry::Tool(t) => match &t.status {
+                        ToolStatus::Done { outcome, text, .. } => {
+                            let mut text = text.clone();
+                            truncate_to_char_boundary(&mut text, SAVED_RESULT_BYTES);
+                            let kind = if matches!(outcome, ToolOutcome::Ok) { "tool" } else { "tool_failed" };
+                            Some(SavedRow { kind: saved_kind(kind), title: canonical_name(&t.service, &t.tool), text, pictures: None })
+                        }
+                        _ => None,
+                    },
+                    Entry::System { .. } => match origin {
+                        RowOrigin::RestoredTool(row) => Some(row.as_ref().clone()),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
+                }
             })
             .collect();
         SavedChat { version: 1, rows }.serialize_json()
     }
 
-    /// Bring back a conversation [`Self::saved_chat`] wrote: its lines show
-    /// again, and the model is told the earlier conversation with the next
-    /// line (every provider starts fresh after a restart).
-    pub fn restore_chat(&mut self, saved: &str) -> Result<(), String> {
+    /// Keep this conversation on disk: its pictures in `dir` (beside the transcript the host
+    /// writes from [`Self::saved_chat`]), and `saved`, that transcript from before a restart (a
+    /// crash, a live-patch relaunch), brought back: its lines and its pictures show again, and
+    /// the model is told the earlier conversation with the next line (every provider starts
+    /// fresh after a restart). Pictures in `dir` no line refers to (left by a crash between a
+    /// send and the transcript's write) are removed; a saved transcript that does not read
+    /// leaves them all. Call it before anything is said.
+    pub fn keep_chat(&mut self, dir: PathBuf, saved: Option<&str>) -> Result<(), String> {
+        self.pictures_dir = Some(dir.clone());
+        // Pictures sent before the conversation was kept go with it from now on.
+        for picture in self.pictures.clone() {
+            let write = picture.keep_in(&dir);
+            self.keep_picture(&picture, write);
+        }
+        if let Some(saved) = saved {
+            self.restore_chat(saved, &dir)?;
+        }
+        let keep: HashSet<&str> = self.pictures.iter().map(|p| p.file.as_str()).collect();
+        kept::sweep(&dir, &keep);
+        Ok(())
+    }
+
+    /// The host writes a picture's file ([`EngineEvent::KeepPicture`]); a write that fails is
+    /// said in the transcript.
+    fn keep_picture(&mut self, picture: &SentPicture, write: Option<PictureWrite>) {
+        if let Some(write) = write {
+            self.writing.push(picture.clone());
+            self.queued.push(EngineEvent::KeepPicture(write));
+        }
+    }
+
+    fn restore_chat(&mut self, saved: &str, dir: &Path) -> Result<(), String> {
         let chat = SavedChat::deserialize_json(saved).map_err(|e| format!("the saved chat does not read: {e:?}"))?;
-        if chat.version != 1 || chat.rows.is_empty() {
-            return Err("no saved chat".into());
+        if chat.version != 1 {
+            return Err(format!("the saved chat is version {}, not 1", chat.version));
+        }
+        // A conversation of console lines only keeps no rows: nothing comes back.
+        if chat.rows.is_empty() {
+            return Ok(());
         }
         let mut earlier = String::new();
         for row in &chat.rows {
-            match row.kind.as_str() {
-                "user" => self.state.push(Entry::User { text: row.text.clone() }),
-                "assistant" => self.state.push(Entry::Assistant { text: row.text.clone(), streaming: false }),
+            let (kind, origin, delivery) = if let Some(kind) = row.kind.strip_prefix(STOPPED_KIND_PREFIX) {
+                (kind, RowOrigin::Stopped, LineDelivery::Stopped)
+            } else if let Some(kind) = row.kind.strip_prefix(UNSENT_KIND_PREFIX) {
+                (kind, RowOrigin::Unsent(0), LineDelivery::NotSent(row.title.clone()))
+            } else if let Some(kind) = row.kind.strip_prefix(FAILED_KIND_PREFIX) {
+                (kind, RowOrigin::Failed, LineDelivery::Failed)
+            } else {
+                (row.kind.as_str(), RowOrigin::Other, LineDelivery::Sent)
+            };
+            let in_context = matches!(delivery, LineDelivery::Sent | LineDelivery::Failed);
+            match kind {
+                "user" => {
+                    let pictures = row.pictures.clone().unwrap_or_default();
+                    self.push_user(&row.text, pictures.clone(), true, origin, delivery);
+                    for picture in pictures {
+                        // A name no picture file has is never read: the saved chat names files in
+                        // `dir` only, never one outside it.
+                        if !kept::is_picture_file(&picture.file) {
+                            continue;
+                        }
+                        let path = dir.join(&picture.file);
+                        // A picture whose file is gone is no longer offered; its line still names it.
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let at = match self.pictures.iter().position(|p| p.file == picture.file) {
+                            Some(at) => at,
+                            None => {
+                                self.pictures.push(SentPicture::restored(picture, path));
+                                self.pictures.len() - 1
+                            }
+                        };
+                        self.pictures[at].turns.push(self.lines);
+                    }
+                }
+                "assistant" => self.push_row(Entry::Assistant { text: row.text.clone(), streaming: false }, origin),
                 "tool" | "tool_failed" => {
                     let mut line = row.text.lines().next().unwrap_or("").to_string();
                     truncate_to_char_boundary(&mut line, 160);
-                    let verdict = if row.kind == "tool" { "done" } else { "failed" };
-                    self.state.push(Entry::System { text: format!("{} {verdict}: {line}", row.title) });
+                    let verdict = if kind == "tool" { "done" } else { "failed" };
+                    self.push_row(Entry::System { text: format!("{} {verdict}: {line}", row.title) }, RowOrigin::RestoredTool(Box::new(row.clone())));
                 }
                 _ => continue,
             }
-            let label = match row.kind.as_str() {
+            if !in_context { continue; }
+            let label = match kind {
                 "user" => "[user]".to_string(),
                 "assistant" => "[assistant]".to_string(),
                 kind => format!("[{} {}]", if kind == "tool" { "tool result" } else { "tool failed" }, row.title),
@@ -402,8 +772,8 @@ impl EngineCore {
             }
             earlier = format!("[...earlier lines left out]\n{}", &earlier[cut..]);
         }
-        self.state.push(Entry::System { text: "Restored the conversation from before the restart".into() });
-        self.resumed = Some(earlier);
+        self.push_entry(Entry::System { text: "Restored the conversation from before the restart".into() });
+        self.resumed = (!earlier.is_empty()).then_some(earlier);
         Ok(())
     }
 
@@ -431,7 +801,7 @@ impl EngineCore {
     pub fn announce(&mut self, text: &str) {
         let mut text = text.to_string();
         truncate_to_char_boundary(&mut text, MAX_CONTEXT_BYTES);
-        self.state.push(Entry::System { text });
+        self.push_entry(Entry::System { text });
     }
 
     /// The chips over the composer.
@@ -451,17 +821,33 @@ impl EngineCore {
     }
 
     /// The per-turn context: the services' volatile state, then the target.
-    fn turn_context(&self, mut dynamic: String) -> String {
+    /// The context of a line: what the person is looking at, and (`pointing`) what the line points
+    /// at.
+    fn turn_context(&self, mut dynamic: String, pointing: bool) -> String {
         let Some(target) = &self.state.target else { return dynamic };
         let mut line = format!("The person is looking at {} ({}).", target.label, target.app);
-        if let Some(selection) = &target.selection {
-            line.push_str(&format!(" Selected: {selection}."));
-        }
         if !target.context.trim().is_empty() {
             line.push('\n');
             line.push_str(target.context.trim());
         }
         truncate_to_char_boundary(&mut line, MAX_CONTEXT_BYTES);
+        // What the person points at, each with what the host says of it. Bounded as a whole: a
+        // long list is cut with a note, never refused (the host's own tools read the rest).
+        if pointing && !target.attachments.is_empty() {
+            let mut picks = String::from("\nThe person points at (chips on their line):");
+            for a in &target.attachments {
+                picks.push_str(&format!("\n- {} ({})", a.label, a.kind));
+                if !a.detail.trim().is_empty() {
+                    picks.push_str(": ");
+                    picks.push_str(a.detail.trim());
+                }
+            }
+            if picks.len() > ATTACHMENTS_BYTES {
+                truncate_to_char_boundary(&mut picks, ATTACHMENTS_BYTES);
+                picks.push_str(&format!("\n[cut at {ATTACHMENTS_BYTES} bytes: ask {} for the rest]", target.app));
+            }
+            line.push_str(&picks);
+        }
         if !dynamic.is_empty() && !dynamic.ends_with('\n') {
             dynamic.push('\n');
         }
@@ -485,12 +871,13 @@ impl EngineCore {
         if line.is_empty() || line == "help" {
             let mut names: Vec<String> = self.registry.tool_definitions().into_iter().map(|t| t.name).collect();
             names.push("bus.unsubscribe".into());
+            names.extend(chat_tools().into_iter().map(|t| t.name));
             let text = if names.is_empty() {
                 "no tools: no app is connected".to_string()
             } else {
                 format!("tools: {}", names.join(", "))
             };
-            self.state.push(Entry::System { text });
+            self.push_entry(Entry::System { text });
             return;
         }
         let (name, args) = match line.split_once(char::is_whitespace) {
@@ -520,6 +907,7 @@ impl EngineCore {
         let open: Vec<String> = self.external.keys().cloned().collect();
         for call_id in open {
             self.parked.remove(&call_id);
+            self.fitting.remove(&call_id);
             if let Some(p) = self.pending.remove(&call_id) {
                 self.registry.send(&p.endpoint, ServiceDown::Cancel { call_id: call_id.clone() });
             }
@@ -527,23 +915,52 @@ impl EngineCore {
         }
     }
 
-    /// Stop the turn: the model, every running call, every parked one.
+    /// Stop the model and the calls it made for this turn.
     pub fn cancel(&mut self, _now: f64) {
-        self.waiting_lines.clear();
+        self.stop_turn(false);
+    }
+
+    fn stop_turn(&mut self, include_console: bool) {
+        if let Some(line) = self.active_line.take() {
+            if !include_console {
+                self.mark_line(line.id, LineDelivery::Stopped);
+            }
+            if line.stage != LineStage::Pending {
+                self.state.line_log.push(LineFate::Stopped(line.id));
+            }
+        }
+        for line in std::mem::take(&mut self.waiting_lines) {
+            if !include_console {
+                self.mark_line(line.id, LineDelivery::Stopped);
+            }
+            self.state.line_log.push(LineFate::Dropped(line.id));
+        }
         self.model.cancel();
-        let running: Vec<(String, EndpointId)> = self.pending.drain().map(|(id, p)| (id, p.endpoint)).collect();
+        // A refusal already queued for this line must never be handed back against a retype.
+        let _ = self.model.poll();
+        self.cancel_calls(include_console);
+        self.end_turn();
+    }
+
+    fn cancel_calls(&mut self, include_console: bool) {
+        // Console, proposed and external calls all have from_console set. A conversation clear owns those too.
+        let stop = |from_console: bool| include_console || !from_console;
+        let running: Vec<_> = self.pending.extract_if(|_, p| stop(p.from_console)).map(|(id, p)| (id, p.endpoint)).collect();
         for (call_id, endpoint) in running {
             self.registry.send(&endpoint, ServiceDown::Cancel { call_id: call_id.clone() });
             self.mark_done(&call_id, &ToolResult::cancelled(&call_id));
         }
-        let parked: Vec<String> = self.parked.drain().map(|(id, _)| id).collect();
+        let parked: Vec<_> = self.parked.extract_if(|_, p| stop(p.from_console)).map(|(id, _)| id).collect();
         for call_id in parked {
             self.mark_done(&call_id, &ToolResult::denied(&call_id, "cancelled"));
         }
-        if let Some(a) = self.awaiting.take() {
+        let fitting: Vec<_> = self.fitting.extract_if(|_, (from_console, _, _)| stop(*from_console)).map(|(id, _)| id).collect();
+        for call_id in fitting {
+            self.mark_done(&call_id, &ToolResult::cancelled(&call_id));
+        }
+        if let Some(a) = self.awaiting.take_if(|a| stop(a.from_console)) {
             self.mark_done(&a.call_id, &ToolResult::cancelled(&a.call_id));
         }
-        self.end_turn();
     }
 
     /// Stop one tool row, including a silent call. Other calls keep running.
@@ -551,17 +968,43 @@ impl EngineCore {
         if let Some(p) = self.pending.remove(call_id) {
             self.registry.send(&p.endpoint, ServiceDown::Cancel { call_id: call_id.to_string() });
             self.finish_call(call_id, ToolResult::cancelled(call_id), p.from_console);
+        } else if let Some((from_console, _, _)) = self.fitting.remove(call_id) {
+            self.finish_call(call_id, ToolResult::cancelled(call_id), from_console);
         }
     }
 
-    /// A new conversation: same services, same provider, empty transcript.
-    pub fn clear(&mut self, now: f64) {
-        self.cancel(now);
+    /// Run a finished call again as the person's own (a task card's Retry): the same tool
+    /// with the same arguments, as a new card, with no model turn. Returns the new call id;
+    /// `None` when the call is not in the transcript or still running.
+    pub fn retry(&mut self, call_id: &str, now: f64) -> Option<String> {
+        let t = self.state.tool(call_id).filter(|t| t.status.is_done())?;
+        let (name, args) = (canonical_name(&t.service, &t.tool), t.args.clone());
+        let id = self.mint_call_id();
+        self.dispatch(id.clone(), &name, &args, true, now);
+        Some(id)
+    }
+
+    /// A new conversation: same services, same provider, empty transcript. The pictures the
+    /// person sent go with the old one: their files are removed.
+    pub fn clear(&mut self, _now: f64) {
+        self.stop_turn(true);
+        self.next_line_picture = None;
         self.allowed.clear();
         self.resumed = None;
+        // A write under way leaves no file of a picture that went with the chat.
+        for picture in self.pictures.drain(..) {
+            picture.forget();
+        }
+        self.writing.clear();
+        self.lines = 0;
+        self.queued.clear();
+        if let Some(dir) = &self.pictures_dir {
+            kept::sweep(dir, &HashSet::new());
+        }
         self.drop_subscriptions();
         self.model.reset();
         self.state.entries.clear();
+        self.row_origins.clear();
         self.state.thinking.clear();
         self.state.rate = None;
         self.state.status = Status::Idle;
@@ -569,11 +1012,19 @@ impl EngineCore {
         self.state.touch();
     }
 
-    /// The person's "always in this chat" on a parked call: its tool runs
-    /// without a card for the rest of the conversation (see [`Self::allowed`]),
-    /// starting with this call (run with `args` as [`Self::confirm_with`]).
+    /// Whether this card can offer "Always in this chat".
+    pub fn can_allow_for_chat(&self, call_id: &str) -> bool {
+        self.parked.get(call_id).is_some_and(|parked| parked.can_allow_for_chat(&self.registry))
+    }
+
+    /// Run this call with `args` as in [`Self::confirm_with`] and allow its tool
+    /// for the conversation. Destructive calls require a separate Run each time.
     pub fn allow_for_chat(&mut self, call_id: &str, args: Option<String>, now: f64) -> Result<(), String> {
-        let Some(grant) = self.parked.get(call_id).map(|parked| parked.grant.clone()) else { return Ok(()) };
+        let Some(parked) = self.parked.get(call_id) else { return Ok(()) };
+        if !parked.can_allow_for_chat(&self.registry) {
+            return Err("This tool needs your approval each time. Press Run to approve this call.".into());
+        }
+        let grant = canonical_name(&parked.app, &parked.call.tool);
         self.confirm_with(call_id, true, args, now)?;
         self.allowed.insert(grant);
         self.state.touch();
@@ -628,7 +1079,7 @@ impl EngineCore {
                     Ok(Value::Obj(fields)) => {
                         let rest = Value::Obj(fields.into_iter().filter(|(k, _)| k != INSTANCE_KEY).collect());
                         match crate::card::validate_args(&parked.schema, &rest) {
-                            Ok(()) if rest.to_json().len() > MAX_ARGS_BYTES => Err("arguments over the size cap".to_string()),
+                            Ok(()) if rest.to_json().len() > MAX_ARGS_BYTES => Err(arguments_too_large(rest.to_json().len())),
                             Ok(()) => Ok(rest.to_json()),
                             Err(why) => Err(why.join("; ")),
                         }
@@ -680,13 +1131,17 @@ impl EngineCore {
         let mut events = Vec::new();
         for up in self.registry.pump() {
             match up {
+                RegistryUp::ConfirmAnswer { .. } => {}
                 RegistryUp::Result(endpoint, result) => self.on_result(&endpoint, result, now),
-                RegistryUp::Progress { endpoint, call_id, note, permille } => {
+                RegistryUp::Progress { endpoint, call_id, note, permille, task } => {
                     if let Some(p) = self.pending.get_mut(&call_id) {
                         if p.endpoint == endpoint {
                             p.activity.progress(now);
                             if let Some(t) = self.state.tool_mut(&call_id) {
                                 t.status = ToolStatus::Running { note, permille };
+                                if task.is_some() {
+                                    t.task = task;
+                                }
                                 self.state.touch();
                             }
                         }
@@ -724,7 +1179,7 @@ impl EngineCore {
         }
         if !self.turn_active {
             if let Some(line) = self.waiting_lines.pop_front() {
-                self.start_turn(&line);
+                self.start_turn(line);
             } else {
                 self.deliver_next_message(now);
             }
@@ -734,6 +1189,21 @@ impl EngineCore {
             self.state.services = services;
             self.state.touch();
         }
+        // A picture whose file did not write is said once; it stays in memory for this run.
+        let mut unkept = Vec::new();
+        self.writing.retain(|picture| match picture.kept_now() {
+            None => true,
+            Some(Ok(_)) => false,
+            Some(Err(why)) => {
+                unkept.push(why);
+                false
+            }
+        });
+        for text in unkept {
+            self.push_entry(Entry::System { text });
+        }
+        // What asks the host (a picture to fit or keep), this pump's or from outside one.
+        events.append(&mut self.queued);
         if self.state.generation != before {
             events.push(EngineEvent::Changed);
         }
@@ -777,10 +1247,11 @@ impl EngineCore {
             description: "Stop one live asynchronous subscription by its sub_id.".into(),
             parameters: r#"{"type":"object","properties":{"sub_id":{"type":"string"}},"required":["sub_id"]}"#.into(),
         });
+        tools.extend(chat_tools());
         if let Err(e) = self.model.configure(&system, &tools) {
             // Never let the table drift: restart the conversation instead.
             self.model.reset();
-            self.state.push(Entry::System { text: format!("the tools changed; the conversation restarted ({e})") });
+            self.push_entry(Entry::System { text: format!("the tools changed; the conversation restarted ({e})") });
             let _ = self.model.configure(&system, &tools);
         }
         self.seen_generation = Some(generation);
@@ -822,6 +1293,7 @@ impl EngineCore {
 
     fn on_model_event(&mut self, ev: ModelEvent, now: f64) -> Option<EngineEvent> {
         match ev {
+            ModelEvent::Note(text) => self.push_entry(Entry::System { text }),
             ModelEvent::Loading { phase, fraction } => {
                 // Election may already have picked a node while it is loading.
                 self.state.provider_label = self.model.label();
@@ -839,6 +1311,9 @@ impl EngineCore {
                 self.state.status = Status::Thinking;
             }
             ModelEvent::Delta(text) => {
+                if !text.trim().is_empty() || self.state.streaming_mut().is_some() {
+                    if let Some(line) = &mut self.active_line { line.stage = LineStage::Acted; }
+                }
                 self.state.model_note.clear();
                 self.state.status = Status::Streaming;
                 match self.state.streaming_mut() {
@@ -847,7 +1322,10 @@ impl EngineCore {
                     // a newline before its first tool call must not leave a
                     // blank block above the card.
                     None if text.trim().is_empty() => {}
-                    None => self.state.push(Entry::Assistant { text: text.trim_start().to_string(), streaming: true }),
+                    None => self.push_row(
+                        Entry::Assistant { text: text.trim_start().to_string(), streaming: true },
+                        self.active_line.as_ref().map_or(RowOrigin::Other, |line| RowOrigin::UserLine(line.id)),
+                    ),
                 }
             }
             ModelEvent::Thinking(text) => {
@@ -865,6 +1343,7 @@ impl EngineCore {
                 return Some(EngineEvent::ToolCallPartial { call_id, name, partial_json });
             }
             ModelEvent::ToolCall { call_id, name, args } => {
+                if let Some(line) = &mut self.active_line { line.stage = LineStage::Acted; }
                 // A row that never got text sits above the card as a gap.
                 self.drop_empty_assistant();
                 self.state.model_note.clear();
@@ -873,18 +1352,85 @@ impl EngineCore {
             }
             ModelEvent::Rate(r) => self.state.rate = Some(r),
             ModelEvent::TurnDone { tool_calls } => {
-                if tool_calls == 0 && self.pending.is_empty() && self.parked.is_empty() {
-                    self.end_turn();
+                if tool_calls == 0 {
+                    // An independent console call may keep the engine busy after
+                    // the model has already committed this line.
+                    self.finish_line();
+                    if self.pending.is_empty() && self.fitting.is_empty() && self.parked.is_empty() {
+                        self.end_turn();
+                    }
                 }
             }
-            ModelEvent::Error(e) => {
-                self.state.push(Entry::System { text: e.clone() });
-                self.end_turn();
-                self.state.status = Status::Error(e);
-            }
+            ModelEvent::Error(reason) => self.fail_turn(reason),
         }
         self.state.touch();
         None
+    }
+
+    fn mark_line(&mut self, id: u64, delivery: LineDelivery) {
+        for (entry, origin) in self.state.entries.iter_mut().zip(&mut self.row_origins) {
+            if matches!(origin, RowOrigin::UserLine(owner) if *owner == id) {
+                *origin = match (&delivery, &*entry) {
+                    (LineDelivery::Stopped, _) => RowOrigin::Stopped,
+                    (LineDelivery::Failed, Entry::User { .. }) => RowOrigin::Failed,
+                    (LineDelivery::Failed, _) | (LineDelivery::Sent, _) => RowOrigin::Other,
+                    (LineDelivery::NotSent(_), _) => RowOrigin::Unsent(id),
+                };
+                match entry {
+                    Entry::User { delivery: state, .. } => *state = delivery.clone(),
+                    Entry::Assistant { streaming, .. } => *streaming = false,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A returned picture could not be read. Keep its name with the line even after a restart.
+    pub fn return_picture_errors(&mut self, id: u64, errors: Vec<String>) {
+        if errors.is_empty() { return; }
+        for (entry, origin) in self.state.entries.iter_mut().zip(&self.row_origins) {
+            if matches!(origin, RowOrigin::Unsent(owner) if *owner == id) {
+                if let Entry::User { delivery: LineDelivery::NotSent(detail), .. } = entry {
+                    *detail = format!("could not return {}", errors.join(", "));
+                    self.state.touch();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn fail_turn(&mut self, reason: String) {
+        if let Some(line) = self.active_line.take() {
+            if line.stage == LineStage::Acted {
+                self.mark_line(line.id, LineDelivery::Failed);
+            } else {
+                self.mark_line(line.id, LineDelivery::NotSent(String::new()));
+                if let Some(draft) = line.draft {
+                    let pictures = draft.pictures.into_iter().map(|(at, image)| {
+                        let mut original = self.pictures[at].clone();
+                        original.name = image.label;
+                        ReturnedPicture { original, for_model: image.png }
+                    }).collect();
+                    self.queued.push(EngineEvent::ReturnLine { id: line.id, text: draft.text, pictures });
+                }
+            }
+            if line.stage != LineStage::Pending {
+                self.state.line_log.push(LineFate::Failed(line.id));
+            }
+        }
+        self.model.cancel();
+        self.cancel_calls(false);
+        self.end_turn();
+        self.push_entry(Entry::System { text: reason.clone() });
+        self.state.status = Status::Error(reason);
+    }
+
+    fn finish_line(&mut self) {
+        // Only a committed first turn consumes the restored context. Stop and failure
+        // take their active line before ending the turn, so a retry receives it again.
+        if self.active_line.take().is_some() {
+            self.resumed = None;
+        }
     }
 
     fn end_turn(&mut self) {
@@ -892,6 +1438,7 @@ impl EngineCore {
             *streaming = false;
         }
         self.drop_empty_assistant();
+        self.finish_line();
         self.turn_active = false;
         self.state.status = Status::Idle;
         self.state.thinking.clear();
@@ -903,6 +1450,8 @@ impl EngineCore {
         let (app, tool) = split_name(name);
         let label = if app == "bus" {
             "Bus".into()
+        } else if app == CHAT_SERVICE {
+            "Chat".into()
         } else {
             self.registry
                 .instances_of(app)
@@ -924,6 +1473,7 @@ impl EngineCore {
             preview: false,
             expanded: false,
             card: None,
+            task: None,
         }
     }
 
@@ -937,9 +1487,14 @@ impl EngineCore {
     fn dispatch_with(&mut self, call_id: String, name: &str, args: &str, from_console: bool, propose: bool, now: f64) -> Option<EngineEvent> {
         let (app, tool) = split_name(name);
         let (app, tool) = (app.to_string(), tool.to_string());
-        self.state.push(Entry::Tool(self.card(&call_id, &app, name, args)));
+        let owner = if from_console { None } else { self.active_line.as_ref().map(|line| line.id) };
+        self.push_row(Entry::Tool(self.card(&call_id, &app, name, args)), owner.map_or(RowOrigin::Other, RowOrigin::UserLine));
         if app == "bus" {
             self.dispatch_bus(call_id, &tool, args, from_console);
+            return None;
+        }
+        if app == CHAT_SERVICE {
+            self.dispatch_chat(call_id, &tool, args, from_console);
             return None;
         }
         if app.is_empty() || self.registry.instances_of(&app).is_empty() {
@@ -956,7 +1511,8 @@ impl EngineCore {
             return None;
         }
         // Arguments: an object, with the instance selector taken out.
-        let (args_json, wanted) = match makepad_strict_json::parse(args.as_bytes()) {
+        // A call nests as deep as its tool's schema allows: read at the tool depth.
+        let (args_json, wanted) = match crate::wire::parse_tool_json(&args) {
             Ok(Value::Obj(fields)) => {
                 let wanted = fields
                     .iter()
@@ -988,24 +1544,32 @@ impl EngineCore {
             t.service_label = self.registry.meta(&endpoint).map(|m| m.display_name).unwrap_or_default();
         }
         if args_json.len() > MAX_ARGS_BYTES {
-            let result = ToolResult::refused(&call_id, "arguments over the size cap");
+            let result = ToolResult::refused(&call_id, arguments_too_large(args_json.len()));
             self.finish_call(&call_id, result, from_console);
             return None;
         }
         let risk = def.risk.max(self.registry.risk_floor(&app));
-        let call = ServiceCall { call_id: call_id.clone(), tool: tool.clone(), args: args_json, caller: None };
-        let grant = canonical_name(&app, &tool);
-        let gated = risk >= Risk::Request && (!from_console || self.external.contains_key(&call_id)) && !self.allowed.contains(&grant);
+        let call = ServiceCall { call_id: call_id.clone(), tool: tool.clone(), args: args_json, caller: None, origin: CallOrigin::Conversation };
+        let gated = risk >= Risk::Request
+            && (!from_console || self.external.contains_key(&call_id))
+            && (risk == Risk::Destructive || !self.allowed.contains(&canonical_name(&app, &tool)));
         // A proposal that only looks or changes the app's own state (Read,
         // Act) runs at once as a console call, with no card; a request or a
         // destructive one parks.
         let propose = propose && risk >= Risk::Request;
         if gated || propose {
-            let mut schema = makepad_strict_json::parse(def.parameters.as_bytes()).unwrap_or(Value::Null);
+            let mut schema = match crate::wire::parse_tool_json(&def.parameters) {
+                Ok(schema) => schema,
+                Err(error) => {
+                    let why = format!("the schema of `{tool}` does not parse: {error}");
+                    self.finish_call(&call_id, ToolResult::refused(&call_id, why), from_console);
+                    return None;
+                }
+            };
             // A request (or a proposal) is a settings card; a destructive
             // call keeps the plain confirm row.
             let card = if risk == Risk::Request || propose {
-                let prefill = makepad_strict_json::parse(call.args.as_bytes()).unwrap_or(Value::Null);
+                let prefill = crate::wire::parse_tool_json(&call.args).unwrap_or(Value::Null);
                 match Card::for_schema(&tool, &def.description, &def.parameters, def.layout.as_ref(), &prefill) {
                     Ok(card) => {
                         // The edits are checked against the schema with the card's map keys typed.
@@ -1024,12 +1588,105 @@ impl EngineCore {
                 t.status = ToolStatus::Confirm;
                 t.card = card;
             }
-            self.parked.insert(call_id.clone(), Parked { endpoint, proposed: call.args.clone(), by_person: propose, call, from_console, schema, grant });
+            self.parked.insert(call_id.clone(), Parked { endpoint, proposed: call.args.clone(), by_person: propose, call, from_console, schema, app, risk });
             self.state.touch();
             return Some(EngineEvent::Confirm { call_id });
         }
         self.launch(endpoint, call, from_console, now);
         None
+    }
+
+    /// The conversation's own tools: the pictures the person sent ([`chat_tools`]).
+    fn dispatch_chat(&mut self, call_id: String, tool: &str, args: &str, from_console: bool) {
+        let fields = match makepad_strict_json::parse(args.as_bytes()) {
+            Ok(Value::Obj(fields)) => fields,
+            _ => {
+                self.finish_call(&call_id, ToolResult::refused(&call_id, "arguments must be a JSON object"), from_console);
+                return;
+            }
+        };
+        let names = || Value::Arr(self.pictures.iter().map(|p| Value::Str(p.name.clone())).collect()).to_json();
+        match tool {
+            "pictures" => {
+                let rows: Vec<Value> = self
+                    .pictures
+                    .iter()
+                    .map(|p| {
+                        Value::Obj(vec![
+                            ("name".into(), Value::Str(p.name.clone())),
+                            ("width".into(), Value::Int(p.width as i64)),
+                            ("height".into(), Value::Int(p.height as i64)),
+                            ("bytes".into(), Value::Int(p.bytes as i64)),
+                            ("turns".into(), Value::Arr(p.turns.iter().map(|&t| Value::Int(t as i64)).collect())),
+                        ])
+                    })
+                    .collect();
+                let count = rows.len();
+                let text = Value::Obj(vec![("pictures".into(), Value::Arr(rows))]).to_json();
+                let note = match count {
+                    0 => "no pictures".to_string(),
+                    1 => "1 picture".to_string(),
+                    n => format!("{n} pictures"),
+                };
+                self.finish_call(&call_id, ToolResult::ok(&call_id, text, note), from_console);
+            }
+            "picture" => {
+                let wanted = fields.iter().find(|(k, _)| k == "name").and_then(|(_, v)| v.as_str()).unwrap_or("").to_string();
+                let rect = match fields.iter().find(|(k, _)| k == "rect").map(|(_, v)| picture_rect(v)).transpose() {
+                    Ok(rect) => rect,
+                    Err(why) => {
+                        self.finish_call(&call_id, ToolResult::refused(&call_id, why), from_console);
+                        return;
+                    }
+                };
+                match self.pictures.iter().rev().find(|p| p.name == wanted).cloned() {
+                    Some(picture) => {
+                        self.fitting.insert(call_id.clone(), (from_console, picture.clone(), rect));
+                        self.queued.push(EngineEvent::PictureWanted { call_id, picture, rect });
+                    }
+                    None => {
+                        let why = format!("no picture named '{wanted}' in this conversation; its pictures are {}", names());
+                        self.finish_call(&call_id, ToolResult::refused(&call_id, why), from_console);
+                    }
+                }
+            }
+            other => {
+                let why = format!("chat has no tool '{other}'; its tools are chat.pictures and chat.picture");
+                self.finish_call(&call_id, ToolResult::refused(&call_id, why), from_console);
+            }
+        }
+    }
+
+    /// The host's answer to [`EngineEvent::PictureWanted`]: the picture as a PNG fitted to the
+    /// model (within a result's picture budget), or why it could not be. A call no longer
+    /// waiting (stopped) is ignored.
+    pub fn picture_fitted(&mut self, call_id: &str, fitted: Result<Vec<u8>, String>) {
+        let Some((from_console, picture, rect)) = self.fitting.remove(call_id) else { return };
+        let result = match fitted {
+            Ok(png) => {
+                // The size it is shown at: the PNG's header says.
+                let shown = (png.len() >= 24).then(|| [u32::from_be_bytes([png[16], png[17], png[18], png[19]]), u32::from_be_bytes([png[20], png[21], png[22], png[23]])]);
+                let mut fields = vec![
+                    ("name".to_string(), Value::Str(picture.name.clone())),
+                    ("width".to_string(), Value::Int(picture.width as i64)),
+                    ("height".to_string(), Value::Int(picture.height as i64)),
+                ];
+                if let Some(rect) = rect {
+                    let [x0, y0, x1, y1] = crate::pictures::rect_pixels(picture.width, picture.height, rect);
+                    fields.push(("rect".to_string(), Value::Arr(rect.iter().map(|&f| Value::F64(f)).collect())));
+                    fields.push(("region".to_string(), Value::Arr([x0, y0, x1, y1].iter().map(|&p| Value::Int(p as i64)).collect())));
+                }
+                if let Some([w, h]) = shown {
+                    fields.push(("shown".to_string(), Value::Arr(vec![Value::Int(w as i64), Value::Int(h as i64)])));
+                }
+                let note = format!("{} · {} × {}", picture.name, picture.width, picture.height);
+                let mut result = ToolResult::ok(call_id, Value::Obj(fields).to_json(), note);
+                result.images = vec![String::from_utf8(makepad_base64::base64_encode(&png, &makepad_base64::BASE64_STANDARD)).unwrap_or_default()];
+                result
+            }
+            Err(why) => ToolResult::failed(call_id, why),
+        };
+        self.finish_call(call_id, result, from_console);
     }
 
     fn dispatch_bus(&mut self, call_id: String, tool: &str, args: &str, from_console: bool) {
@@ -1297,7 +1954,7 @@ impl EngineCore {
             input.push_str(&format!("\ndropped: {dropped}"));
         }
         self.reconfigure_if_needed();
-        self.state.push(Entry::Event(entry));
+        self.push_entry(Entry::Event(entry));
         self.state.status = Status::Thinking;
         self.state.thinking.clear();
         self.state.rate = None;
@@ -1384,9 +2041,19 @@ impl EngineCore {
         if !self.parked.is_empty() {
             return;
         }
-        let before = self.state.entries.len();
-        self.state.entries.retain(|e| !matches!(e, Entry::Assistant { text, .. } if text.trim().is_empty()));
-        if self.state.entries.len() != before {
+        let mut keep = 0;
+        for index in 0..self.state.entries.len() {
+            if !matches!(&self.state.entries[index], Entry::Assistant { text, .. } if text.trim().is_empty()) {
+                if keep != index {
+                    self.state.entries.swap(keep, index);
+                    self.row_origins.swap(keep, index);
+                }
+                keep += 1;
+            }
+        }
+        if keep < self.state.entries.len() {
+            self.state.entries.truncate(keep);
+            self.row_origins.truncate(keep);
             self.state.touch();
         }
     }
@@ -1397,6 +2064,9 @@ impl EngineCore {
         }
         if let Some(t) = self.state.tool_mut(call_id) {
             t.status = ToolStatus::Done { outcome: result.outcome, note: result.note.clone(), text: result.text.clone() };
+            if result.task.is_some() {
+                t.task = result.task.clone();
+            }
             if !result.outcome.is_ok() {
                 t.preview = false;
             } else if result.preview {
@@ -1414,7 +2084,7 @@ impl EngineCore {
         }
         self.mark_done(call_id, &result);
         // The last call is over: from here on the turn waits for the model.
-        if self.state.status == Status::WaitingForTool && self.pending.is_empty() && self.parked.is_empty() && self.awaiting.is_none() {
+        if self.state.status == Status::WaitingForTool && self.pending.is_empty() && self.fitting.is_empty() && self.parked.is_empty() && self.awaiting.is_none() {
             self.state.status = Status::Thinking;
             self.model_since = None;
         }
@@ -1422,7 +2092,21 @@ impl EngineCore {
             return;
         }
         let body = if result.text.trim().is_empty() { result.note.clone() } else { result.text.clone() };
-        let text = if result.outcome.is_ok() { body } else { format!("[{}] {body}", result.outcome.slug()) };
+        let mut text = if result.outcome.is_ok() { body } else { format!("[{}] {body}", result.outcome.slug()) };
+        // The result's pictures go to the model that made the call, with the result: the one
+        // place that knows which conversation asked.
+        if !result.images.is_empty() {
+            let images: Vec<ModelImage> = result
+                .images
+                .iter()
+                .filter_map(|b64| makepad_base64::base64_decode(b64.trim().as_bytes()).ok())
+                .enumerate()
+                .map(|(i, png)| ModelImage { label: format!("picture {} of this result", i + 1), png: std::sync::Arc::from(png) })
+                .collect();
+            if let Err(why) = self.model.attach_images(images) {
+                text.push_str(&format!("\n[the pictures of this result did not reach you: {why}]"));
+            }
+        }
         self.model.send_tool_result(call_id, &text, !result.outcome.is_ok());
         match result.disposition {
             Disposition::Continue => {}
@@ -1435,7 +2119,7 @@ impl EngineCore {
                 self.model.reset();
                 self.seen_generation = None;
                 self.end_turn();
-                self.state.push(Entry::System { text: "the conversation was reset by the app".into() });
+                self.push_entry(Entry::System { text: "the conversation was reset by the app".into() });
             }
         }
     }
@@ -1464,6 +2148,11 @@ mod tests {
         cancels: usize,
         resets: usize,
         fail_configure_once: bool,
+        sees_images: bool,
+        /// The most pictures one input takes, as the hub's validator allows four.
+        max_images: usize,
+        attached: Vec<ModelImage>,
+        received: Vec<(String, Vec<ModelImage>)>,
     }
 
     impl Scripted {
@@ -1477,9 +2166,14 @@ mod tests {
                 cancels: 0,
                 resets: 0,
                 fail_configure_once: false,
+                sees_images: false,
+                max_images: usize::MAX,
+                attached: Vec::new(),
+                received: Vec::new(),
             }
         }
-        fn next(&mut self) {
+        fn received_input(&mut self, input: &str) {
+            self.received.push((input.to_string(), std::mem::take(&mut self.attached)));
             if let Some(batch) = self.script.pop_front() {
                 self.out.extend(batch);
             }
@@ -1505,12 +2199,29 @@ mod tests {
         fn send_user(&mut self, text: &str, dynamic_context: &str) {
             let mut m = self.0.lock().unwrap();
             m.sends.push((text.to_string(), dynamic_context.to_string()));
-            m.next();
+            m.received_input(text);
         }
         fn send_tool_result(&mut self, call_id: &str, text: &str, is_error: bool) {
             let mut m = self.0.lock().unwrap();
             m.tool_results.push((call_id.to_string(), text.to_string(), is_error));
-            m.next();
+            m.received_input(call_id);
+        }
+        fn picture_room(&self) -> PictureRoom {
+            let m = self.0.lock().unwrap();
+            if m.sees_images { PictureRoom::Fits(m.max_images) } else { PictureRoom::NoPictures }
+        }
+        fn admit_images(&self, images: &[ModelImage]) -> Result<(), String> {
+            let m = self.0.lock().unwrap();
+            if images.is_empty() || (m.sees_images && images.len() <= m.max_images) {
+                Ok(())
+            } else {
+                Err("no vision".into())
+            }
+        }
+        fn attach_images(&mut self, images: Vec<ModelImage>) -> Result<(), String> {
+            self.admit_images(&images)?;
+            self.0.lock().unwrap().attached.extend(images);
+            Ok(())
         }
         fn cancel(&mut self) {
             self.0.lock().unwrap().cancels += 1;
@@ -1570,35 +2281,464 @@ mod tests {
         setup_with_lease(script, 1)
     }
 
+    #[cfg(feature = "engine")]
+    #[test]
+    fn a_node_refusal_reaches_the_transcript_once_and_keeps_the_diagnostic_in_the_log() {
+        use crate::engine::local_model::LocalModel;
+        use makepad_ai_hub::hub_chat::ChatRoute;
+
+        let route = ChatRoute::Fleet { base: "http://192.0.2.76:8123".into(), model: "qwen".into() };
+        let mut adapter = LocalModel::new(None);
+        let public = "This line doesn't fit in the room the model has left in this chat. Try it with fewer pictures, or start a new chat.";
+        for diagnostic in [
+            "context overflow: the prompt is 33001 tokens and the answer needs 128 more, but this node's context is 32768 tokens (shorten the conversation, or POST /llm/context to raise it)",
+            "backend error: session context overflow: need 37934 tokens, max_context is 32768",
+        ] {
+            let mut log = Vec::new();
+            let failure = route.failure(diagnostic, |detail| log.push(detail.to_owned()));
+            let (mut core, model, _port, _) = setup(vec![adapter.model_events(vec![failure])]);
+            model.lock().unwrap().sees_images = true;
+            let picture = NewPicture { name: "map.png".into(), original: vec![1, 2].into(), file: "map.png".into(),
+                width: 1, height: 1, for_model: vec![3].into() };
+            let line = core.send_pictures(" describe these pictures ", vec![picture], 0.0).unwrap();
+            let events = core.pump(0.1);
+            let returned: Vec<_> = events.iter().filter_map(|e| match e {
+                EngineEvent::ReturnLine { id, text, pictures } => Some((*id, text.as_str(), pictures)),
+                _ => None,
+            }).collect();
+            assert!(matches!(returned.as_slice(), [(id, " describe these pictures ", pictures)] if *id == line
+                && pictures.len() == 1 && pictures[0].original.name == "map.png" && pictures[0].original.data().unwrap().as_ref() == [1, 2]
+                && pictures[0].for_model.as_ref() == [3]),
+                "the refusal must return the original composer text and picture exactly once");
+            assert!(matches!(&core.state().entries[0], Entry::User { delivery: LineDelivery::NotSent(_), .. }),
+                "the refused user row must be marked not sent immediately");
+            assert_eq!(log, [diagnostic], "the original node diagnostic with its counts must reach the log once");
+            assert!(matches!(core.state().entries.as_slice(), [Entry::User { .. }, Entry::System { text }] if text == public),
+                "the refusal must produce one plain transcript line with no endpoint or route label: {:?}", core.state().entries);
+            assert_eq!(core.state().status, Status::Error(public.into()), "the visible refusal must still leave a failed status");
+        }
+    }
+
+    #[test]
+    fn a_stopped_turn_is_visible_after_restore_and_absent_from_model_context() {
+        // The strict reader in builds that share this save but predate Stop marks.
+        #[derive(DeJson)]
+        struct OldChat {
+            version: u32,
+            rows: Vec<OldRow>,
+        }
+        #[derive(DeJson)]
+        struct OldRow {
+            kind: String,
+            title: String,
+            text: String,
+            pictures: Option<Vec<PictureRef>>,
+        }
+        let japan = "What is the capital of Japan?";
+        let count = "Count from 1 to 300";
+        let partial = "1 2 3";
+        let (mut core, original_model, _port, _) = setup(vec![
+            done("Tokyo"),
+            vec![
+                ModelEvent::Delta(partial.into()),
+                ModelEvent::ToolCall { call_id: "pictures".into(), name: "chat.pictures".into(), args: "{}".into() },
+                call("files.list_dir", "{}"),
+                ModelEvent::TurnDone { tool_calls: 2 },
+            ],
+        ]);
+        core.send(japan, 0.0);
+        core.pump(0.1);
+        core.send(count, 0.2);
+        core.pump(0.3);
+        core.cancel(0.4);
+        assert!(core.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::Stopped, .. } if text == count)),
+            "Stop must mark the running line immediately");
+        let saved = core.saved_chat();
+        let old = OldChat::deserialize_json(&saved).expect("an older build must strictly parse the entire save containing a stopped turn");
+        assert_eq!(old.version, 1, "the older reader must accept the save version");
+        let kinds: Vec<_> = old.rows.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["user", "assistant", "stopped_user", "stopped_assistant", "stopped_tool", "stopped_tool_failed"],
+            "only rows produced by the stopped turn must carry the prefix, including successful and failed tools");
+        let visible_to_old: Vec<_> = old.rows.iter()
+            .filter(|r| matches!(r.kind.as_str(), "user" | "assistant" | "tool" | "tool_failed"))
+            .map(|r| (r.text.as_str(), r.title.as_str(), r.pictures.as_deref()))
+            .collect();
+        assert_eq!(visible_to_old, [(japan, "", None), ("Tokyo", "", None)],
+            "the old build must restore both completed rows exactly and skip the entire stopped turn");
+
+        // This conversation has no picture files. keep_chat sweeps its empty directory.
+        let dir = std::env::temp_dir().join(format!("aichat-stop-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create an empty chat picture directory");
+        let (mut restored, model, _port, _) = setup(vec![]);
+        restored.keep_chat(dir.clone(), Some(&saved)).expect("restore the marked save");
+        let entries = &restored.state().entries;
+        assert!(entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::Stopped, .. } if text == count)),
+            "the restored transcript must identify the stopped line");
+        assert!(entries.iter().any(|e| matches!(e, Entry::Assistant { text, streaming: false } if text == partial)),
+            "the partial reply must still be readable after restart");
+        assert_eq!(restored.saved_chat(), saved, "saving the restored transcript must preserve its tool row and Stop marks");
+        for text in ["What is the capital of Italy?", "What is the capital of Italy?"] {
+            restored.send(text, 1.0);
+            let context = model.lock().unwrap().sends.last().unwrap().1.clone();
+            assert!(context.contains(japan) && context.contains("Tokyo"), "the next request must carry both sides of the completed turn");
+            assert!(!context.contains(count) && !context.contains(partial) && !context.contains("[tool failed") && !context.contains("[tool result"),
+                "no part of the stopped turn may reach the model after restore");
+            restored.cancel(1.1);
+        }
+
+        core.send_exact("host exact line");
+        original_model.lock().unwrap().out.push(ModelEvent::Error("host refusal".into()));
+        let host_events = core.pump(1.2);
+        assert!(!host_events.iter().any(|e| matches!(e, EngineEvent::ReturnLine { .. })),
+            "a host's exact line must never appear in the person's composer");
+        core.send("refused question", 1.3);
+        original_model.lock().unwrap().out.extend([
+            ModelEvent::Delta("partial refused answer".into()),
+            ModelEvent::ToolCall { call_id: "refused-tool".into(), name: "chat.pictures".into(), args: "{}".into() },
+            ModelEvent::Error("node disconnected".into()),
+        ]);
+        let failed_events = core.pump(1.4);
+        assert!(!failed_events.iter().any(|e| matches!(e, EngineEvent::ReturnLine { .. })),
+            "a line the model already answered must never go back to the composer");
+        assert!(core.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::Failed, .. } if text == "refused question")),
+            "a line that ran tools and then failed is marked failed, never not sent");
+        assert!(!core.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::NotSent(_), .. } if text == "refused question")),
+            "a sent line is never labelled not sent");
+        let failed = core.saved_chat();
+        let old = OldChat::deserialize_json(&failed).expect("the strict legacy row shape must still read a failed turn");
+        let kinds: Vec<_> = old.rows.iter().rev().take(4).map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["tool", "assistant", "failed_user", "unsent_user"],
+            "a line that acted keeps its rows as sent and failed, with zero unsent rows; a failed exact line before any reply stays unsent");
+        let (mut reopened, model, _p, _) = setup(vec![vec![ModelEvent::Error("another refusal".into())]]);
+        reopened.keep_chat(dir.clone(), Some(&failed)).expect("the failed conversation must restore");
+        assert!(reopened.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::Failed, .. }
+            if text == "refused question")), "the failed line must still be visible and marked failed after restart");
+        assert_eq!(reopened.saved_chat(), failed, "the failed partial reply and tool must survive another save");
+        reopened.send("first retry", 1.5);
+        reopened.pump(1.6);
+        reopened.send("second retry", 1.7);
+        for (_, context) in &model.lock().unwrap().sends {
+            assert!(context.contains(japan) && context.contains("Tokyo"), "failure of the first resumed turn must preserve the completed context");
+            assert!(context.contains("refused question") && context.contains("partial refused answer") && context.contains("[tool result chat.pictures]"),
+                "a sent line, its partial reply and its tool result are part of the restored context");
+            assert!(!context.contains("host exact line"), "an unsent line must not re-enter the restored context");
+        }
+
+        original_model.lock().unwrap().out.push(ModelEvent::Error("already queued".into()));
+        core.send("stop before the failure is pumped", 1.8);
+        core.cancel(1.9);
+        core.send("new active line", 2.0);
+        assert!(!core.pump(2.1).iter().any(|e| matches!(e, EngineEvent::ReturnLine { .. })),
+            "a stopped line's queued failure must never return the newer active draft");
+
+        let legacy = r#"{"version":1,"rows":[{"kind":"user","title":"","text":"Count from 1 to 300"},{"kind":"assistant","title":"","text":"1 2 3"},{"kind":"tool","title":"files.list_dir","text":"old result"}]}"#;
+        let (mut restored, model, _port, _) = setup(vec![]);
+        restored.keep_chat(dir.clone(), Some(legacy)).expect("version 1 saves containing only plain kinds must remain readable");
+        assert!(matches!(&restored.state().entries[0], Entry::User { delivery: LineDelivery::Sent, .. }), "an old user row must default to unstopped");
+        restored.send("continue", 0.0);
+        let context = &model.lock().unwrap().sends[0].1;
+        assert!(context.contains(count) && context.contains(partial) && context.contains("old result"),
+            "every unmarked legacy row must still reach the model");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Regression: a line typed mid-turn killed the turn, and the model
     /// started again on the same results.
     #[test]
     fn a_line_typed_during_a_turn_waits_for_its_end() {
-        let (mut core, model, _port, _e) = setup(vec![
-            vec![ModelEvent::Delta("Thinking it over".into())],
+        let (mut core, model, mut port, _e) = setup(vec![
+            vec![ModelEvent::Note("One earlier picture is out of view.".into()), ModelEvent::Delta("Thinking it over".into())],
             done("Second answer."),
         ]);
+        let image = |label: &str, byte: u8| ModelImage { label: label.into(), png: vec![byte].into() };
+        let picture = NewPicture {
+            name: "reference.png".into(), file: "reference.png".into(), width: 1, height: 1,
+            original: vec![1].into(), for_model: vec![1].into(),
+        };
+        let answer_with_picture = |port: &mut AiServicePort, b64: &str| {
+            let PortEvent::Call(call) = port.test_drain().remove(0) else { panic!("the tool received its call") };
+            let mut result = ToolResult::ok(&call.call_id, "a picture", "captured");
+            result.images.push(b64.into());
+            port.reply(result);
+            call.call_id
+        };
+        let last_input = || model.lock().unwrap().received.last().unwrap().clone();
+
+        model.lock().unwrap().sees_images = true;
         core.send("first", 0.0);
         core.pump(0.1);
+        assert!(core.state().entries.windows(2).any(|pair| matches!(pair,
+            [Entry::User { text: line, .. }, Entry::System { text }] if line == "first" && text == "One earlier picture is out of view."
+        )), "the model's note belongs in the transcript beside the person's line");
         core.send("second", 0.2);
+        core.send_pictures("third", vec![picture.clone()], 0.2).unwrap();
         core.pump(0.3);
         {
             let m = model.lock().unwrap();
-            assert_eq!(m.cancels, 0, "the turn goes on");
-            assert_eq!(m.sends.len(), 1);
+            assert_eq!(m.cancels, 0, "queueing leaves the running turn alone");
+            assert_eq!(m.sends.len(), 1, "neither queued line has reached the model");
         }
-        let users = core.state().entries.iter().filter(|e| matches!(e, Entry::User { .. })).count();
-        assert_eq!(users, 2, "the line shows at once");
+        let users: Vec<_> = core.state().entries.iter().filter_map(|e| match e {
+            Entry::User { text, .. } => Some(text.as_str()), _ => None,
+        }).collect();
+        assert_eq!(users, ["first", "second", "third\n[attached: reference.png]"], "the lines appear at send, with the attachment on its owner's entry");
         model.lock().unwrap().out.push(ModelEvent::TurnDone { tool_calls: 0 });
         core.pump(0.4);
-        assert_eq!(model.lock().unwrap().sends.len(), 2);
-        assert_eq!(model.lock().unwrap().sends[1].0, "second");
-        // Stop ends the turn and what waits for it.
-        core.send("third", 0.6);
+        assert_eq!(last_input(), ("second".into(), vec![]), "the plain queued line gets no later line's picture");
+        core.pump(0.5);
+        assert_eq!(last_input(), ("third\n[attached: reference.png]".into(), vec![image("reference: reference.png", 1)]), "the third line receives its own picture");
+
+        core.send_pictures("cancel me", vec![picture.clone()], 0.6).unwrap();
         core.cancel(0.7);
         core.pump(0.8);
-        assert_eq!(model.lock().unwrap().sends.len(), 2);
-        assert_eq!(core.state().status, Status::Idle);
+        assert_eq!(model.lock().unwrap().sends.len(), 3, "Stop drops the queued line");
+        assert_eq!(core.state().status, Status::Idle, "Stop ends the running turn");
+        core.send(r#"/files.list_dir {"path":"."}"#, 1.0);
+        answer_with_picture(&mut port, "Ag==");
+        core.pump(1.1);
+        assert!(model.lock().unwrap().tool_results.is_empty(), "a console screenshot stays with the console call");
+        core.send("plain after stop and console", 1.2);
+        assert_eq!(last_input(), ("plain after stop and console".into(), vec![]), "neither a cancelled line nor a console result leaves a picture for the next input");
+
+        core.set_next_line_picture(Some(image("previous view", 3))).unwrap();
+        core.set_next_line_picture(Some(image("current view", 4))).unwrap();
+        model.lock().unwrap().out.extend([call("files.list_dir", r#"{"path":"."}"#), ModelEvent::TurnDone { tool_calls: 1 }]);
+        core.pump(1.3);
+        let call_id = answer_with_picture(&mut port, "BQ==");
+        core.pump(1.4);
+        assert_eq!(last_input(), (call_id, vec![image("picture 1 of this result", 5)]), "the model's call receives its result picture and leaves the plate for the person");
+        core.send("with the plate", 1.5);
+        model.lock().unwrap().out.push(ModelEvent::TurnDone { tool_calls: 0 });
+        core.pump(1.6);
+        assert_eq!(last_input(), ("with the plate".into(), vec![image("current view", 4)]), "the next ordinary line owns the latest plate picture");
+
+        core.set_next_line_picture(Some(image("another view", 6))).unwrap();
+        core.send_pictures("both", vec![picture.clone()], 1.7).unwrap();
+        model.lock().unwrap().out.push(ModelEvent::TurnDone { tool_calls: 0 });
+        core.pump(1.8);
+        assert_eq!(last_input(), ("both\n[attached: reference.png]".into(), vec![image("another view", 6), image("reference: reference.png", 1)]),
+            "the plate and the person's dropped picture travel together without changing the transcript suffix");
+
+        model.lock().unwrap().max_images = 4;
+        core.set_next_line_picture(Some(image("a view too many", 7))).unwrap();
+        assert_eq!(core.picture_room(), PictureRoom::Fits(4), "the view leaves the person's full room available");
+        core.send_pictures("four", vec![picture.clone(), picture.clone(), picture.clone(), picture.clone()], 1.9).unwrap();
+        model.lock().unwrap().out.push(ModelEvent::TurnDone { tool_calls: 0 });
+        core.pump(1.95);
+        let (_, four) = last_input();
+        assert!(four.len() == 4 && four.iter().all(|i| i.label == "reference: reference.png"),
+            "the person's own pictures go when the plate picture does not fit beside them: {four:?}");
+
+        model.lock().unwrap().sees_images = false;
+        let before = core.state().entries.len();
+        assert_eq!(core.picture_room(), PictureRoom::NoPictures);
+        assert_eq!(core.send_pictures("fallback", vec![picture], 2.0).unwrap_err(), "no vision", "an unsupported picture is refused at send, even during a turn");
+        assert_eq!(core.state().entries.len(), before, "a refused picture enters no line in the transcript");
+        core.send("fallback", 2.1);
+        model.lock().unwrap().out.push(ModelEvent::TurnDone { tool_calls: 0 });
+        core.pump(2.2);
+        assert_eq!(last_input(), ("fallback".into(), vec![]), "the panel's plain-text fallback sends just the text");
+    }
+
+    /// Each of the person's lines logs its fate once, in order, at the point it happens, so a
+    /// reader that keeps its own index sees every line start or drop.
+    #[test]
+    fn each_line_logs_whether_it_started_or_was_dropped() {
+        let (mut core, model, mut port, _e) = setup(vec![vec![ModelEvent::Delta("Working".into())]]);
+        let picture = NewPicture {
+            name: "reference.png".into(), file: "reference.png".into(), width: 1, height: 1,
+            original: vec![1].into(), for_model: vec![1].into(),
+        };
+        let view = ModelImage { label: "the view".into(), png: vec![9].into() };
+        let end_turn = || model.lock().unwrap().out.push(ModelEvent::TurnDone { tool_calls: 0 });
+        let last_input = || model.lock().unwrap().received.last().unwrap().clone();
+        let mut read = 0;
+        let mut since = |core: &EngineCore| {
+            let new = core.state().line_log[read..].to_vec();
+            read = core.state().line_log.len();
+            new
+        };
+        model.lock().unwrap().sees_images = true;
+
+        let first = core.send("first", 0.0).unwrap();
+        assert_eq!(since(&core), [LineFate::Started(first)], "a line sent while idle starts at once");
+        let second = core.send("second", 0.2).unwrap();
+        let third = core.send_pictures("third", vec![picture.clone()], 0.2).unwrap();
+        assert_eq!(since(&core), [], "lines sent during a turn log nothing while they wait");
+        end_turn();
+        core.pump(0.3);
+        end_turn();
+        core.pump(0.4);
+        assert_eq!(since(&core), [LineFate::Started(second), LineFate::Started(third)], "two lines that start between two reads both appear, in order");
+
+        let fourth = core.send("fourth", 0.5).unwrap();
+        let fifth = core.send("fifth", 0.5).unwrap();
+        core.cancel(0.6);
+        assert_eq!(since(&core), [LineFate::Stopped(third), LineFate::Dropped(fourth), LineFate::Dropped(fifth)],
+            "a stop records the running line as stopped, and drops each waiting line");
+
+        let busy = core.send("busy", 0.7).unwrap();
+        let late = core.send_pictures("late", vec![picture], 0.7).unwrap();
+        model.lock().unwrap().sees_images = false;
+        let before = core.state().entries.len();
+        end_turn();
+        let events = core.pump(0.8);
+        assert!(events.iter().any(|e| matches!(e, EngineEvent::ReturnLine { id, text, pictures }
+            if *id == late && text == "late" && pictures.len() == 1)),
+            "the queued attachment failure must return that queued line with its picture");
+        assert!(core.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::NotSent(_), .. }
+            if text.starts_with("late"))), "the queued line must be visibly marked not sent");
+        assert_eq!(since(&core), [LineFate::Started(busy), LineFate::Dropped(late)], "a line whose pictures cannot be delivered is dropped, not started");
+        let reason = "the line's pictures could not be delivered: no vision";
+        assert!(matches!(&core.state().entries[before..], [Entry::System { text }] if text == reason),
+            "a synchronous attachment failure must keep its own reason in exactly one transcript row");
+        assert_eq!(core.state().status, Status::Error(reason.into()), "a synchronous attachment failure must leave the failed indicator set");
+
+        model.lock().unwrap().sees_images = true;
+        let pick = Attachment { id: "knob".into(), label: "knob".into(), kind: "edit".into(), detail: String::new() };
+        core.set_target(Some(Target { label: "Files".into(), app: "files".into(), context: String::new(), attachments: vec![pick] }));
+        core.set_next_line_picture(Some(view.clone())).unwrap();
+        let words = " /draft: keep these words\n[attached: none] ";
+        let exact = core.send_exact(words);
+        assert_eq!(since(&core), [LineFate::Started(exact)], "an exact line starts like a typed one");
+        assert!(matches!(core.state().entries.last(), Some(Entry::User { text, pictures, attachments, .. }) if text == words && pictures.is_empty() && attachments.is_empty()),
+            "the exact line's transcript entry is its text, byte for byte, with no picks: {:?}", core.state().entries.last());
+        assert_eq!(last_input(), (words.to_string(), vec![]), "the model gets the exact text, without the view's picture");
+        assert!(!model.lock().unwrap().sends.last().unwrap().1.contains("points at"), "an exact line does not claim the picks");
+        end_turn();
+        core.pump(0.9);
+        let next = core.send("next", 1.0).unwrap();
+        assert_eq!(last_input(), ("next".into(), vec![view]), "the view's picture waits for the next ordinary line");
+
+        let waiting = core.send("waiting", 1.1).unwrap();
+        core.clear(1.2);
+        let after = core.send("after the clear", 1.3).unwrap();
+        assert_eq!(since(&core), [LineFate::Started(next), LineFate::Stopped(next), LineFate::Dropped(waiting), LineFate::Started(after)],
+            "a new conversation stops the running line, drops the waiting line and keeps the log");
+        assert!(after > waiting, "line ids never repeat across conversations");
+        assert_eq!(core.send(r#"/files.list_dir {"path":"."}"#, 1.4), None, "a console line is no line of the conversation");
+        assert_eq!(since(&core), [], "a console line logs nothing");
+        end_turn();
+        core.pump(1.5);
+        core.cancel(1.6);
+        core.clear(1.7);
+        assert_eq!(since(&core), [], "a stop or clear while idle records no fate");
+
+        let _ = port.test_drain(); // the console line's call above is still out
+        let stopped = core.send("stopped by a swap", 1.8).unwrap();
+        model.lock().unwrap().out.push(ModelEvent::ToolCall { call_id: "swap-call".into(), name: "files.list_dir".into(), args: "{}".into() });
+        core.pump(1.81);
+        let dispatched = port.test_drain();
+        assert!(matches!(dispatched.as_slice(), [PortEvent::Call(c)] if c.call_id == "swap-call"), "the running line has a tool call in flight: {dispatched:?}");
+        let queued = core.send("queued behind the swap", 1.8).unwrap();
+        let _ = since(&core);
+        core.set_model(scripted(vec![]).0);
+        assert!(matches!(port.test_drain().as_slice(), [PortEvent::Cancel { call_id }] if call_id == "swap-call"),
+            "a model swap cancels the running tool call at the service");
+        assert!(matches!(&core.state().tool("swap-call").unwrap().status, ToolStatus::Done { outcome: ToolOutcome::Cancelled, .. }),
+            "a model swap leaves the in-flight tool row cancelled");
+        assert!(core.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::Stopped, .. } if text == "queued behind the swap")),
+            "a queued line dropped by the swap reads stopped");
+        let saved = core.saved_chat();
+        let rows = SavedChat::deserialize_json(&saved).unwrap().rows;
+        assert!(rows.iter().any(|r| r.kind == "stopped_user" && r.text == "queued behind the swap"),
+            "a dropped queued line saves as non-context");
+        let dir = std::env::temp_dir().join(format!("aichat-dropped-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create an empty chat picture directory");
+        let (mut reopened, reopened_model, _p, _) = setup(vec![]);
+        reopened.keep_chat(dir.clone(), Some(&saved)).expect("restore the save with a dropped queued line");
+        reopened.send("after the restore", 3.0);
+        let context = reopened_model.lock().unwrap().sends.last().unwrap().1.clone();
+        assert!(!context.contains("queued behind the swap"), "a line the model never received stays out of the restored context");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(since(&core), [LineFate::Stopped(stopped), LineFate::Dropped(queued)], "swapping the model mid-turn stops the line and drops the waiting one");
+        assert!(core.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::Stopped, .. } if text == "stopped by a swap")),
+            "a model swap marks the running line stopped");
+        let none = EngineCore::new(ServiceRegistry::new(), Box::new(crate::engine::NoModel::default()), None, 2);
+        assert!(core.state().has_model() && !none.state().has_model(), "a chat with no model says so, for the app's exact lines to refuse");
+    }
+
+    /// Saves from builds that wrote `unsent_*` rows for every kind still restore, and none of
+    /// those rows reaches the model.
+    #[test]
+    fn legacy_unsent_rows_restore_as_not_sent_and_stay_out_of_context() {
+        let fixture = r#"{"version":1,"rows":[
+            {"kind":"user","title":"","text":"kept q"},
+            {"kind":"assistant","title":"","text":"kept a"},
+            {"kind":"unsent_user","title":"could not return b.png","text":"old refused"},
+            {"kind":"unsent_assistant","title":"","text":"old partial"},
+            {"kind":"unsent_tool","title":"chat.pictures","text":"old tool ok"},
+            {"kind":"unsent_tool_failed","title":"files.list_dir","text":"old tool err"}]}"#;
+        let dir = std::env::temp_dir().join(format!("aichat-legacy-unsent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create an empty chat picture directory");
+        let (mut restored, model, _port, _) = setup(vec![]);
+        restored.keep_chat(dir.clone(), Some(fixture)).expect("a save with legacy unsent rows must restore");
+        assert!(restored.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::NotSent(d), .. }
+            if text == "old refused" && d == "could not return b.png")),
+            "a legacy unsent_user row restores as not sent with its detail");
+        let rows = SavedChat::deserialize_json(&restored.saved_chat()).unwrap().rows;
+        let kinds: Vec<_> = rows.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["user", "assistant", "unsent_user", "unsent_assistant", "unsent_tool", "unsent_tool_failed"],
+            "every legacy unsent kind survives another save");
+        assert_eq!(rows[2].title, "could not return b.png", "the unsent line keeps its title verbatim");
+        restored.send("next", 0.0);
+        let context = model.lock().unwrap().sends[0].1.clone();
+        assert!(context.contains("kept q") && context.contains("kept a"), "the sent rows reach the model");
+        for text in ["old refused", "old partial", "old tool ok", "old tool err", "[tool result", "[tool failed"] {
+            assert!(!context.contains(text), "legacy unsent row {text:?} must stay out of the model context");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failure in a later tool round fails the line (it acted), and the call still running is
+    /// cancelled as part of the failure, so it saves as a failed tool and not an unsent one.
+    #[test]
+    fn post_action_overflow_across_tool_rounds_marks_in_flight_tool_failed_not_unsent() {
+        let (mut core, _model, mut port, _e) = setup(vec![
+            vec![call("files.list_dir", "{}"), ModelEvent::TurnDone { tool_calls: 1 }],
+            vec![ModelEvent::ToolCall { call_id: "m2".into(), name: "files.list_dir".into(), args: "{}".into() }, ModelEvent::Error("context overflow".into())],
+        ]);
+        let id = core.send_exact("multi-round");
+        core.pump(0.1);
+        let PortEvent::Call(first) = port.test_drain().remove(0) else { panic!("the first round's call") };
+        port.reply(ToolResult::ok(&first.call_id, "Desktop/", "listed"));
+        let events = core.pump(0.2);
+        assert!(!events.iter().any(|e| matches!(e, EngineEvent::ReturnLine { .. })), "a line that acted in an earlier round never returns to the composer");
+        assert_eq!(core.state().line_log, [LineFate::Started(id), LineFate::Failed(id)], "the line started and failed once");
+        assert!(core.state().entries.iter().any(|e| matches!(e, Entry::User { delivery: LineDelivery::Failed, .. })), "the line reads failed");
+        assert!(matches!(&core.state().tool("m2").unwrap().status, ToolStatus::Done { outcome: ToolOutcome::Cancelled, .. }),
+            "the in-flight second-round call is cancelled by the failure");
+        let kinds = SavedChat::deserialize_json(&core.saved_chat()).unwrap().rows.into_iter().map(|r| r.kind).collect::<Vec<_>>();
+        assert_eq!(kinds, ["failed_user", "tool", "tool_failed"], "no row of the failed line saves as unsent");
+    }
+
+    /// A started line that fails records its fate; one that acted is failed, one that did not is
+    /// not sent, and a whitespace-only delta is no action.
+    #[test]
+    fn whitespace_only_delta_before_error_is_still_not_sent() {
+        let (mut core, model, _port, _e) = setup(vec![]);
+        let id = core.send("hi", 0.0).unwrap();
+        model.lock().unwrap().out.extend([ModelEvent::Delta(" \n\t".into()), ModelEvent::Error("empty completion".into())]);
+        let events = core.pump(0.1);
+        assert!(events.iter().any(|e| matches!(e, EngineEvent::ReturnLine { text, .. } if text == "hi")),
+            "a whitespace-only reply is no action: the line returns to the composer");
+        assert!(matches!(&core.state().entries[0], Entry::User { delivery: LineDelivery::NotSent(d), .. } if d.is_empty()),
+            "the line is marked not sent");
+        let kinds = SavedChat::deserialize_json(&core.saved_chat()).unwrap().rows.into_iter().map(|r| r.kind).collect::<Vec<_>>();
+        assert_eq!(kinds, ["unsent_user"], "the line is saved unsent");
+        assert_eq!(core.state().line_log, [LineFate::Started(id), LineFate::Failed(id)], "the log says it started and failed");
+
+        let acted = core.send("act", 0.2).unwrap();
+        model.lock().unwrap().out.extend([
+            ModelEvent::ToolCall { call_id: "p".into(), name: "chat.pictures".into(), args: "{}".into() },
+            ModelEvent::Error("overflow".into()),
+        ]);
+        let events = core.pump(0.3);
+        assert!(!events.iter().any(|e| matches!(e, EngineEvent::ReturnLine { .. })), "a line that ran a tool is not returned");
+        assert_eq!(core.state().line_log[2..], [LineFate::Started(acted), LineFate::Failed(acted)], "a failure after a tool call is logged failed");
     }
 
     /// Regression: with the last call over, the chat said "Waiting for the
@@ -1622,11 +2762,11 @@ mod tests {
         assert_eq!(core.state().model_note, "Writing a tool call · 12 KB");
         // A silent model is seen to be taking its time.
         core.pump(0.3);
-        core.pump(42.3);
-        assert_eq!(core.state().model_secs, 42);
+        core.pump(1200.3);
+        assert_eq!(core.state().model_secs, 1200);
         assert!(core.state().status.is_busy(), "Stop stays on offer");
         assert!(core.needs_pump());
-        core.cancel(43.0);
+        core.cancel(1201.0);
         assert_eq!(core.state().status, Status::Idle);
         assert_eq!(core.state().model_note, "");
     }
@@ -1645,7 +2785,7 @@ mod tests {
             assert!(system.contains("Files"), "brief in the system prompt");
             assert_eq!(
                 tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-                vec!["files.list_dir", "files.trash", "files.export", "files.open", "bus.unsubscribe"]
+                vec!["files.list_dir", "files.trash", "files.export", "files.open", "bus.unsubscribe", "chat.pictures", "chat.picture"]
             );
         }
         core.pump(0.1);
@@ -1674,6 +2814,7 @@ mod tests {
     fn destructive_calls_wait_for_the_person() {
         let (mut core, model, mut port, _e) = setup(vec![
             vec![call("files.trash", r#"{"path":"~/old.txt"}"#), ModelEvent::TurnDone { tool_calls: 1 }],
+            vec![ModelEvent::ToolCall { call_id: "m2".into(), name: "files.trash".into(), args: r#"{"path":"~/other.txt"}"#.into() }],
             done("Done."),
         ]);
         core.send("trash old.txt", 0.0);
@@ -1681,8 +2822,17 @@ mod tests {
         assert!(events.contains(&EngineEvent::Confirm { call_id: "m1".into() }));
         assert!(port.test_drain().is_empty(), "nothing reached the app yet");
         assert!(matches!(core.state().tool("m1").map(|t| t.status.clone()), Some(ToolStatus::Confirm)));
-        core.confirm("m1", false, 0.2);
-        assert_eq!(model.lock().unwrap().tool_results[0].2, true, "denied is an error to the model");
+        assert!(!core.can_allow_for_chat("m1"), "the card must hide Always");
+        assert!(core.allow_for_chat("m1", None, 0.2).is_err(), "Always must refuse this call");
+        assert!(core.allowed().next().is_none(), "the refusal must leave no grant");
+        assert!(port.test_drain().is_empty(), "refusing Always must leave the call parked");
+        core.confirm("m1", true, 0.3);
+        assert!(matches!(port.test_drain().as_slice(), [PortEvent::Call(c)] if c.call_id == "m1" && c.tool == "trash"), "Run sends exactly the approved call");
+        port.reply(ToolResult::ok("m1", "done", "done"));
+        assert!(core.pump(0.4).contains(&EngineEvent::Confirm { call_id: "m2".into() }), "the next call must ask again");
+        assert!(port.test_drain().is_empty(), "the second call must wait for its own press");
+        core.confirm("m2", false, 0.5);
+        assert_eq!(model.lock().unwrap().tool_results[1].2, true, "denied is an error to the model");
         assert!(port.test_drain().is_empty());
         // The floor makes a Read tool destructive too.
         let (mut core, _model, mut port, _e) = setup(vec![vec![call("files.list_dir", r#"{"path":"~"}"#), ModelEvent::TurnDone { tool_calls: 1 }]]);
@@ -1695,6 +2845,31 @@ mod tests {
 
     fn export_call(args: &str) -> Vec<Vec<ModelEvent>> {
         vec![vec![call("files.export", args), ModelEvent::TurnDone { tool_calls: 1 }], done("Exported.")]
+    }
+
+    #[test]
+    fn a_destructive_floor_overrides_an_existing_chat_grant() {
+        let (mut core, _model, mut port, _e) = setup(vec![]);
+        // Act tools normally run immediately. A Request floor gives the person a card to grant.
+        core.registry().set_risk_floor("files", Risk::Request);
+        let id = core.propose("files", "open", "{}", 0.0);
+        assert!(core.can_allow_for_chat(&id), "the settings card offers Always");
+        core.allow_for_chat(&id, None, 0.1).unwrap();
+        assert!(core.allowed().any(|tool| tool == "files.open"), "Always records the tool grant");
+        assert!(matches!(port.test_drain().as_slice(), [PortEvent::Call(c)] if c.call_id == id));
+        let (reply, _results) = std::sync::mpsc::channel();
+        assert!(core.call_external("files.open", "{}", reply.clone(), 0.2).is_none());
+        assert!(matches!(port.test_drain().as_slice(), [PortEvent::Call(c)] if c.tool == "open"), "the grant works at Request risk");
+
+        let proposal = core.propose("files", "open", "{}", 0.3);
+        core.registry().set_risk_floor("files", Risk::Destructive);
+        assert!(!core.can_allow_for_chat(&proposal), "an open card also respects the raised floor");
+        assert!(core.allow_for_chat(&proposal, Some("{}".into()), 0.4).is_err());
+        let Some(EngineEvent::Confirm { call_id }) = core.call_external("files.open", "{}", reply, 0.5) else {
+            panic!("a new call must park despite its earlier grant");
+        };
+        assert!(!core.can_allow_for_chat(&call_id), "the raised floor also hides Always on the new call");
+        assert!(port.test_drain().is_empty(), "neither call may run without approval");
     }
 
     #[test]
@@ -1813,12 +2988,17 @@ mod tests {
         p2.test_drain();
         reg.focus(&e2);
         let _ = e1;
-        let (model, shared) = scripted(vec![vec![call("files.list_dir", r#"{"path":"~"}"#), ModelEvent::TurnDone { tool_calls: 1 }], done("ok")]);
+        let (model, shared) = scripted(vec![
+            Vec::new(), // "hello" is stopped before it answers
+            Vec::new(), // "what is here" is stopped too
+            vec![call("files.list_dir", r#"{"path":"~"}"#), ModelEvent::TurnDone { tool_calls: 1 }],
+            done("ok"),
+        ]);
         let mut core = EngineCore::new(reg, model, None, 1);
         core.send("hello", 0.0);
         assert_eq!(shared.lock().unwrap().sends[0].1.contains("# Focus"), false, "no target, no focus block");
         core.cancel(0.0);
-        core.set_target(Some(Target { label: "Files".into(), app: "files".into(), context: "Folder: ~/pics".into(), selection: None }));
+        core.set_target(Some(Target { label: "Files".into(), app: "files".into(), context: "Folder: ~/pics".into(), attachments: Vec::new() }));
         assert_eq!(core.state().target.as_ref().unwrap().label, "Files");
         core.send("what is here", 1.0);
         {
@@ -1827,7 +3007,19 @@ mod tests {
             assert_eq!(text, "what is here", "the line is the person's own");
             assert!(context.contains("# Focus") && context.contains("Folder: ~/pics"), "{context}");
         }
-        assert!(matches!(&core.state().entries.last(), Some(Entry::User { text }) if text == "what is here"));
+        assert!(matches!(&core.state().entries.last(), Some(Entry::User { text, attachments, .. }) if text == "what is here" && attachments.is_empty()));
+        // What the person points at goes to the model with the line and stays with it in the
+        // transcript.
+        let pick = Attachment { id: "p1".into(), label: "cat.png".into(), kind: "file".into(), detail: "~/pics/cat.png, 2 MB".into() };
+        core.set_target(Some(Target { label: "Files".into(), app: "files".into(), context: "Folder: ~/pics".into(), attachments: vec![pick.clone()] }));
+        core.cancel(1.0);
+        core.send("open it", 1.0);
+        {
+            let m = shared.lock().unwrap();
+            let (_, context) = m.sends.last().unwrap();
+            assert!(context.contains("- cat.png (file): ~/pics/cat.png, 2 MB"), "{context}");
+        }
+        assert!(matches!(&core.state().entries.last(), Some(Entry::User { attachments, .. }) if *attachments == vec![pick.clone()]));
         // Setting the target focused the instance the registry picks by default
         // (no focus beats a stale one): the call goes to the same one every time.
         core.pump(1.1);
@@ -1858,13 +3050,14 @@ mod tests {
         core.pump(0.1);
         let all = names(&shared.lock().unwrap());
         assert!(all.contains(&"files.list_dir".to_string()) && all.contains(&"notes.add".to_string()), "{all:?}");
-        core.set_target(Some(Target { label: "Notes".into(), app: "notes".into(), context: "".into(), selection: None }));
+        core.set_target(Some(Target { label: "Notes".into(), app: "notes".into(), context: "".into(), attachments: Vec::new() }));
         core.send("two", 1.0);
         core.pump(1.1);
-        assert_eq!(names(&shared.lock().unwrap()), vec!["notes.add", "bus.unsubscribe"]);
+        // The conversation's own tools stay with a target.
+        assert_eq!(names(&shared.lock().unwrap()), vec!["notes.add", "bus.unsubscribe", "chat.pictures", "chat.picture"]);
         // A new context line for the same app does not rebind.
         let configs = shared.lock().unwrap().configured.len();
-        core.set_target(Some(Target { label: "Notes".into(), app: "notes".into(), context: "page 2".into(), selection: None }));
+        core.set_target(Some(Target { label: "Notes".into(), app: "notes".into(), context: "page 2".into(), attachments: Vec::new() }));
         core.send("three", 2.0);
         core.pump(2.1);
         assert_eq!(shared.lock().unwrap().configured.len(), configs);
@@ -2133,18 +3326,43 @@ mod tests {
     }
 
     #[test]
-    fn cancel_and_clear_leave_nothing_pending() {
+    fn turn_stop_preserves_independent_calls_and_clear_stops_them() {
         let (mut core, model, mut port, _e) = setup(vec![
             vec![call("files.list_dir", r#"{"path":"~"}"#), ModelEvent::TurnDone { tool_calls: 1 }],
         ]);
         core.send("list", 0.0);
+        core.send("list", 0.05); // The same text, queued before the first turn's tool row.
         core.pump(0.1);
         let _ = port.test_drain();
+        core.send(r#"/files.list_dir {"path":"console"}"#, 0.1);
+        let (reply, external_result) = std::sync::mpsc::channel();
+        core.call_external("files.list_dir", r#"{"path":"external"}"#, reply, 0.1);
+        let calls = port.test_drain();
+        let [PortEvent::Call(console), PortEvent::Call(external)] = calls.as_slice() else { panic!("both independent calls must be dispatched: {calls:?}") };
+        let card = core.propose("files", "export", r#"{"path":"~","format":"zip"}"#, 0.1);
         core.cancel(0.2);
-        assert!(matches!(&port.test_drain()[0], PortEvent::Cancel { .. }));
-        assert!(matches!(core.state().tool("m1").map(|t| t.status.clone()), Some(ToolStatus::Done { outcome: ToolOutcome::Cancelled, .. })));
+        assert!(matches!(port.test_drain().as_slice(), [PortEvent::Cancel { call_id }] if call_id == "m1"), "only the model's call is stopped at the service");
+        assert!(matches!(&core.state().tool("m1").unwrap().status, ToolStatus::Done { outcome: ToolOutcome::Cancelled, note, .. } if note == "cancelled"));
         assert_eq!(core.state().status, Status::Idle);
-        core.clear(0.3);
+        assert_eq!(core.state().tool(&card).unwrap().status, ToolStatus::Confirm, "the person's parked card survives Stop");
+        port.progress(&console.call_id, "still working", 100);
+        port.reply(ToolResult::ok(&external.call_id, "external answer", "done"));
+        core.pump(0.3);
+        assert!(matches!(&core.state().tool(&console.call_id).unwrap().status, ToolStatus::Running { note, .. } if note == "still working"));
+        let result = external_result.try_recv().expect("the outside caller receives its answer after Stop");
+        assert_eq!((result.call_id, result.outcome, result.text.as_str()), (external.call_id.clone(), ToolOutcome::Ok, "external answer"));
+        let saved = SavedChat::deserialize_json(&core.saved_chat()).expect("read the save after Stop");
+        let kinds: Vec<_> = saved.rows.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["stopped_user", "stopped_user", "stopped_tool_failed", "tool"],
+            "Stop must mark the started line, the queued line it dropped and the turn's tool, preserving the independent tool");
+        model.lock().unwrap().script.push_back(done("finished"));
+        core.send("finish this", 0.3);
+        core.pump(0.4);
+        core.cancel(0.4);
+        assert!(core.state().entries.iter().any(|e| matches!(e, Entry::User { text, delivery: LineDelivery::Sent, .. } if text == "finish this")),
+            "Stop during independent work must leave an already completed model turn unmarked");
+        core.clear(0.4);
+        assert!(matches!(port.test_drain().as_slice(), [PortEvent::Cancel { call_id }] if call_id == &console.call_id), "clearing the conversation still stops the remaining call");
         assert!(core.state().entries.is_empty());
         assert_eq!(model.lock().unwrap().resets, 1);
     }
@@ -2562,5 +3780,26 @@ mod tests {
         ));
         core.pump(3.0);
         assert_eq!(model.lock().unwrap().sends.len(), 1, "the synthetic final is emitted once");
+    }
+
+    /// A saved transcript names its pictures' files: only a picture file of its own folder comes
+    /// back, never an absolute path or a `../` name that reaches outside it.
+    #[test]
+    fn a_restored_picture_is_read_from_its_folder_only() {
+        let root = std::env::temp_dir().join(format!("ai-restore-names-{}", std::process::id()));
+        let dir = root.join("chat.pictures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let own = kept::picture_file(b"own", "png");
+        std::fs::write(dir.join(&own), b"own").unwrap();
+        let outside = root.join("outside.png");
+        std::fs::write(&outside, b"outside").unwrap();
+        let picture = |name: &str, file: &str| format!(r#"{{"name":"{name}","file":"{}","width":1,"height":1,"bytes":1}}"#, file.replace('\\', "\\\\"));
+        let pictures = [picture("own.png", &own), picture("absolute.png", &outside.to_string_lossy()), picture("up.png", "../outside.png")].join(",");
+        let saved = format!(r#"{{"version":1,"rows":[{{"kind":"user","title":"","text":"look","pictures":[{pictures}]}}]}}"#);
+        let (mut core, _model, _port, _e) = setup(vec![]);
+        core.keep_chat(dir.clone(), Some(saved.as_str())).unwrap();
+        let names: Vec<&str> = core.pictures().iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["own.png"], "only the folder's own picture file");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

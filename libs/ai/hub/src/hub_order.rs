@@ -28,6 +28,9 @@ pub fn host_of(base: &str) -> &str {
 
 /// This host's primary address (the one a packet off this machine would leave from).
 pub fn own_lan_ip() -> Option<IpAddr> {
+    if !makepad_network::lan::hub_service("ai-hub interface address") {
+        return None;
+    }
     static IP: std::sync::OnceLock<Option<IpAddr>> = std::sync::OnceLock::new();
     *IP.get_or_init(|| {
         let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -40,11 +43,24 @@ pub fn own_lan_ip() -> Option<IpAddr> {
 }
 
 pub fn is_this_machine(base: &str) -> bool {
+    is_this_machine_with(base, own_lan_ip())
+}
+
+fn is_this_machine_with(base: &str, own_ip: Option<IpAddr>) -> bool {
     let host = host_of(base);
     if host == "localhost" || host.starts_with("127.") || host == "::1" {
         return true;
     }
-    own_lan_ip().is_some_and(|ip| ip.to_string() == host)
+    own_ip.is_some_and(|ip| host.parse::<IpAddr>() == Ok(ip))
+}
+
+/// The port a fleet node's hub serves on, and what a pin without a port means.
+pub const FLEET_PORT: u16 = 8123;
+/// The port the AI Hub desktop app serves on (apps/aihub).
+pub const APP_PORT: u16 = 8124;
+
+pub fn pinned_path() -> std::path::PathBuf {
+    makepad_network::fleet::makepad_home().join("ai-hub").join("pinned")
 }
 
 fn pinned_entries() -> Vec<String> {
@@ -54,7 +70,7 @@ fn pinned_entries() -> Vec<String> {
     }
     // A browser has no ~/.makepad: on the web only MAKEPAD_AI_HUB pins.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Ok(text) = std::fs::read_to_string(makepad_network::fleet::makepad_home().join("ai-hub").join("pinned")) {
+    if let Ok(text) = std::fs::read_to_string(pinned_path()) {
         out.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string));
     }
     out
@@ -63,18 +79,45 @@ fn pinned_entries() -> Vec<String> {
 /// The pinned hubs as base URLs (`host` alone means the fleet port 8123), so a client
 /// reaches a paired hub even before (or without) its LAN beacon.
 pub fn pinned_bases() -> Vec<String> {
-    pinned_entries()
-        .into_iter()
+    pins_to_bases(&pinned_entries(), &[])
+}
+
+/// [`pinned_bases`] beside the hubs `heard` on the LAN: a pin without a port takes the port its
+/// host's beacon names, so a pinned AI Hub app (it serves on [`APP_PORT`]) is not looked for on the
+/// fleet port, where nothing answers (11-24).
+pub fn pinned_bases_beside(heard: &[String]) -> Vec<String> {
+    pins_to_bases(&pinned_entries(), heard)
+}
+
+fn has_port(pin: &str) -> bool {
+    pin.rsplit_once(':').is_some_and(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn pins_to_bases(pins: &[String], heard: &[String]) -> Vec<String> {
+    pins.iter()
         .map(|pin| {
             if pin.starts_with("http://") || pin.starts_with("https://") {
                 pin.trim_end_matches('/').to_string()
-            } else if pin.rsplit_once(':').is_some_and(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            } else if has_port(pin) {
                 format!("https://{pin}")
+            } else if let Some(beacon) = heard.iter().find(|b| host_of(b) == host_of(pin)) {
+                beacon.clone()
             } else {
-                format!("https://{pin}:8123")
+                format!("https://{pin}:{FLEET_PORT}")
             }
         })
         .collect()
+}
+
+/// The fleet port, when `base` is where a pin without a port sent a client ([`pinned_bases`]):
+/// for an error that names it, since such a hub may serve on another port.
+pub fn bare_pin_port(base: &str) -> Option<u16> {
+    bare_pin_port_with(base, &pinned_entries())
+}
+
+fn bare_pin_port_with(base: &str, pins: &[String]) -> Option<u16> {
+    let bare = pins.iter().any(|p| !p.starts_with("http://") && !p.starts_with("https://") && !has_port(p) && host_of(p) == host_of(base));
+    (bare && base.trim_end_matches('/').ends_with(&format!(":{FLEET_PORT}"))).then_some(FLEET_PORT)
 }
 
 /// Does `base` match a pin (same host, and the same port when the pin names one)?
@@ -94,7 +137,11 @@ pub fn tier(base: &str) -> u8 {
 }
 
 fn tier_with(base: &str, pins: &[String]) -> u8 {
-    if is_this_machine(base) {
+    tier_with_ip(base, pins, own_lan_ip())
+}
+
+fn tier_with_ip(base: &str, pins: &[String], own_ip: Option<IpAddr>) -> u8 {
+    if is_this_machine_with(base, own_ip) {
         0
     } else if matches_pin(base, pins) {
         1
@@ -109,7 +156,8 @@ pub fn order(bases: &mut Vec<String>) {
 }
 
 fn order_with(bases: &mut Vec<String>, pins: &[String]) {
-    bases.sort_by(|a, b| tier_with(a, pins).cmp(&tier_with(b, pins)).then_with(|| a.cmp(b)));
+    let own_ip = own_lan_ip();
+    bases.sort_by(|a, b| tier_with_ip(a, pins, own_ip).cmp(&tier_with_ip(b, pins, own_ip)).then_with(|| a.cmp(b)));
     bases.dedup();
 }
 
@@ -172,5 +220,13 @@ mod tests {
         let b = pinned_bases();
         std::env::remove_var("MAKEPAD_AI_HUB");
         assert_eq!(b, vec!["https://192.0.2.73:8123", "https://192.0.2.9:8123", "https://h:1"]);
+        // a pin without a port takes its host's beacon port (the AI Hub app's 8124); a pin that
+        // names its port keeps it, and an unheard host keeps the fleet port, said so if unreachable
+        let pins = ["192.0.2.9".to_string(), "192.0.2.73:8123".to_string(), "192.0.2.5".to_string()];
+        let heard = ["https://192.0.2.9:8124".to_string(), "https://192.0.2.73:8124".to_string()];
+        assert_eq!(pins_to_bases(&pins, &heard), ["https://192.0.2.9:8124", "https://192.0.2.73:8123", "https://192.0.2.5:8123"]);
+        assert_eq!(bare_pin_port_with("https://192.0.2.5:8123", &pins), Some(FLEET_PORT));
+        assert_eq!(bare_pin_port_with("https://192.0.2.73:8123", &pins), None, "a pin with its port named is no bare pin");
+        assert_eq!(bare_pin_port_with("https://192.0.2.9:8124", &pins), None);
     }
 }

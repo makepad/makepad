@@ -77,6 +77,10 @@ impl ContentBackend for TestPatternBackend {
         true
     }
 
+    fn live_requires_image(&self) -> bool {
+        false
+    }
+
     /// Blends the (optional, resized-if-needed) init image with an animated
     /// procedural pattern keyed by prompt+seed (palette/rings) and
     /// frame_index (rotation phase), honoring `strength` (0 = pass-through
@@ -112,6 +116,9 @@ impl ContentBackend for TestPatternBackend {
             aux_json: None,
             model_ms: start.elapsed().as_secs_f64() * 1000.0,
             text_encode_ms: 0.0,
+            encode_ms: 0.0,
+            denoise_ms: 0.0,
+            decode_ms: 0.0,
         })
     }
 }

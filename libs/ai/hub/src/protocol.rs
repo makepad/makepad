@@ -14,10 +14,18 @@ use makepad_micro_serde::*;
 pub struct HealthJson {
     pub service: String,
     pub version: String,
-    /// GPU name when cheaply obtainable (nvidia-smi), else null.
+    /// Additive fleet visibility; absent on older hubs.
+    pub serving_fleet: Option<bool>,
+    pub lan_listening: Option<bool>,
+    /// `server` or `user`, independent of the user networking toggle.
+    pub role: Option<String>,
+    /// GPU name when cheaply obtainable (Metal or nvidia-smi), else null.
     pub gpu: Option<String>,
     pub vram_free_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
+    /// `true`: the memory figures are a unified device's advisory working set (they guide eviction and sizing,
+    /// never refuse). Absent on older nodes, which reads as not unified.
+    pub vram_unified: Option<bool>,
     /// Maximum VRAM this service can make free after retiring all of its
     /// residents. Missing on older services; schedulers then fall back to
     /// `vram_total_mb` for the permanent card-size compatibility check.
@@ -46,8 +54,24 @@ pub struct HealthJson {
     /// admission is reported separately in `activity`.
     pub capabilities: Option<Vec<String>>,
     /// VRAM admission safety reserve in MB (see the server residency policy);
-    /// a heavy model loads only when fresh free VRAM >= estimate + reserve.
+    /// discrete-memory loads require fresh free VRAM >= estimate + reserve.
     pub vram_reserve_mb: Option<u64>,
+    /// Host memory free now and in all, in MB (`crate::ram::query_ram`; on Linux the kernel's
+    /// MemAvailable). Absent where unmeasured and on services predating them.
+    pub ram_free_mb: Option<u64>,
+    pub ram_total_mb: Option<u64>,
+    /// The host memory a load leaves free beside its estimate (`crate::ram::host_reserve_mb`).
+    /// Present only where a load waits for host memory (`crate::ram::HOST_GATE`): routing
+    /// weighs a box's host memory only when it does.
+    pub ram_reserve_mb: Option<u64>,
+    /// Host memory this hub's idle models hold, by their estimates (`crate::ram::host_estimate`),
+    /// in MB: what unloading them frees for a load, beside `ram_free_mb`. Routing counts it, never
+    /// memory other processes hold. Absent on services predating it.
+    pub ram_idle_mb: Option<u64>,
+    /// The box's OS, as Rust names it (`linux`, `macos`, `windows`): its models' measured host
+    /// peaks (`/models` `ram_mb`) are that OS's, and a router uses them only for boxes of the
+    /// same OS (`crate::ram::HostPeaks`). Absent on services predating it.
+    pub os: Option<String>,
     /// The chat model's context window set through `POST /llm/context`
     /// (absent until set), the window of the loaded session (absent when none),
     /// and the largest the node accepts. Absent on services predating the op.
@@ -59,8 +83,6 @@ pub struct HealthJson {
     /// predating the setting.
     pub llm_kv: Option<String>,
     pub llm_kv_loaded: Option<String>,
-    /// Max queued jobs before POST /generate refuses with 409 "queue full".
-    pub queue_limit: Option<u64>,
     /// Largest accepted JSON body for job submission. Missing on services
     /// predating per-endpoint upload limits.
     pub max_job_body_bytes: Option<u64>,
@@ -106,6 +128,14 @@ pub struct ActivityJson {
     /// The node's compute mode as its hosting WM set it (`auto`, `ui-first`,
     /// `ai-first`, `unavailable`). Missing on older services.
     pub mode: Option<String>,
+    /// Who holds the machine quiet now (a timed run, as its lease hub names
+    /// it; `crate::activity::ActivityGate::set_quiet`). Missing when nobody
+    /// does, and on older services.
+    pub quiet: Option<String>,
+    /// In the answer that ended a quiet: how many requests it refused, and
+    /// the first of them by route and caller.
+    pub refused: Option<u64>,
+    pub refused_said: Option<Vec<String>>,
 }
 
 /// What a box advertises about its concurrent decode capacity.
@@ -145,8 +175,6 @@ pub struct LanesJson {
     pub context_per_slot: u64,
     /// Requests waiting for a lane right now.
     pub queue_depth: u64,
-    /// Queue depth beyond which the box refuses rather than queues.
-    pub queue_max: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +226,14 @@ pub struct ModelInfoJson {
     /// `none` / `non-commercial` / `community` / `restricted`.
     pub license_restriction: Option<String>,
     pub license_sha256: Option<String>,
+    /// The host memory this model is expected to take on this box, in MB
+    /// (`crate::ram::host_estimate`): the newest peak measured for it on this box's OS, else its
+    /// weight files as its registry entry declares its loader takes them, else the files
+    /// themselves.
+    /// Absent when it counts none.
+    pub ram_mb: Option<u64>,
+    /// When `ram_mb` was measured (ms since the epoch); absent when it comes from the files.
+    pub ram_measured_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, SerJson, DeJson)]
@@ -240,6 +276,51 @@ pub struct ChatMessageJson {
     pub role: String,
     pub text: String,
     pub images: Option<Vec<String>>,
+}
+
+/// The chat subset of a generate body. Pictures carry the key of their base64
+/// and the original dimensions, so asking for room uploads no pixels.
+#[derive(Clone, Debug, Default, SerJson, DeJson)]
+pub struct ChatRoomRequest {
+    pub model: String,
+    pub prompt: Option<String>,
+    pub chat_system: Option<String>,
+    pub chat_messages: Option<Vec<ChatRoomRow>>,
+    pub thinking: Option<bool>,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, SerJson, DeJson)]
+pub struct ChatRoomRow {
+    pub role: String,
+    pub text: String,
+    pub images: Option<Vec<ChatPictureSize>>,
+}
+
+#[derive(Clone, Debug, SerJson, DeJson)]
+pub struct ChatPictureSize {
+    pub key: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SerJson, DeJson)]
+pub struct PictureTokens {
+    pub key: String,
+    pub tokens: Option<u64>,
+}
+
+/// Counts that need an unavailable vocabulary or tower geometry are absent.
+#[derive(Clone, Debug, PartialEq, Eq, SerJson, DeJson)]
+pub struct ChatMeasure {
+    pub model: String,
+    pub window: u64,
+    pub reserve: u64,
+    pub prompt_tokens: Option<u64>,
+    pub tail_tokens: Option<u64>,
+    pub pictures: Vec<PictureTokens>,
+    pub sees: String,
+    pub fits: Option<bool>,
 }
 
 /// Empty-think prefill so Qwen3 / Qwen3.6 skip the think block.
@@ -327,8 +408,7 @@ pub fn think_prefill_for_expand(model_id: &str) -> &'static str {
         CHAT_THINK_PREFILL
     }
 }
-/// Appended after the generated assistant text so the next chat prompt is
-/// a strict string-prefix extension (KV reuse).
+/// Closes a historical assistant reply at the start of the next warm prefill.
 pub const CHAT_COMMIT_SUFFIX: &str = "<|im_end|>\n";
 
 /// The think block a FINISHED assistant turn is rendered with.
@@ -384,6 +464,10 @@ pub fn assistant_history_text(text: &str) -> &str {
 /// resident KV stays a prefix of the next prompt.
 pub const CHAT_IMAGE_OPEN: &str = "<|vision_start|><|image_pad|>";
 pub const CHAT_IMAGE_CLOSE: &str = "<|vision_end|>";
+/// The start of a chat job's error when its model can't take the pictures it was given (no vision
+/// tower, or one not fetched yet): a caller may ask again without them.
+pub const NO_PICTURES: &str = "this node's chat model has no vision tower";
+
 /// Pictures one chat request may carry (all turns together).
 pub const MAX_CHAT_IMAGES: usize = 8;
 
@@ -443,7 +527,7 @@ pub fn split_chat_images(prompt: &str) -> Vec<PromptPiece<'_>> {
 
 /// Prefix-stable ChatML for multi-turn chat. Previous assistant turns are
 /// reconstructed with the same think-prefill the generation prompt used, so
-/// `prompt_n + reply + CHAT_COMMIT_SUFFIX` is a prefix of `prompt_{n+1}`.
+/// `prompt_{n+1}` extends the lane's `prompt_n + reply` with the closing marker.
 pub fn assemble_chat_prompt(system: &str, messages: &[ChatMessageJson]) -> String {
     assemble_chat_prompt_with_think(system, messages, CHAT_THINK_PREFILL)
 }
@@ -453,6 +537,27 @@ pub fn assemble_chat_prompt_with_think(
     messages: &[ChatMessageJson],
     think_prefill: &str,
 ) -> String {
+    render_chat(
+        system,
+        messages.iter().map(|m| (m.role.as_str(), m.text.as_str(), m.images.iter().flatten().map(|b64| chat_image_key(b64)))),
+        think_prefill, None, |_| {},
+    )
+}
+
+/// Both job admission and room measurement render these bytes. The measure
+/// also uses each row boundary for memoizing text between ChatML controls.
+pub(crate) fn render_chat<'a, I: IntoIterator<Item = String>>(
+    system: &str,
+    rows: impl Iterator<Item = (&'a str, &'a str, I)>,
+    think_prefill: &str,
+    fallback: Option<&str>,
+    mut row_end: impl FnMut(usize),
+) -> String {
+    let mut rows = rows.peekable();
+    if let Some(fallback) = fallback.filter(|_| rows.peek().is_none()) {
+        row_end(fallback.len());
+        return fallback.to_string();
+    }
     let history_prefill = history_think_prefill(think_prefill);
     let mut out = String::new();
     out.push_str("<|im_start|>system\n");
@@ -463,8 +568,9 @@ pub fn assemble_chat_prompt_with_think(
         out.push_str(sys);
     }
     out.push_str("<|im_end|>\n");
-    for m in messages {
-        let role = match m.role.as_str() {
+    row_end(out.len());
+    for (role, text, keys) in rows {
+        let role = match role {
             "assistant" => "assistant",
             "system" => "system",
             _ => "user",
@@ -473,7 +579,7 @@ pub fn assemble_chat_prompt_with_think(
         out.push_str(role);
         out.push('\n');
         if role == "assistant" {
-            let kept = assistant_history_text(&m.text);
+            let kept = assistant_history_text(text);
             if kept.contains("</think>") {
                 // The client echoed the reply VERBATIM — reasoning included.
                 // That text is the KV's own content: render it after the
@@ -488,15 +594,17 @@ pub fn assemble_chat_prompt_with_think(
                 out.push_str(kept);
             }
         } else {
-            for image in m.images.iter().flatten() {
-                out.push_str(&chat_image_marker(&chat_image_key(image)));
+            for key in keys {
+                out.push_str(&chat_image_marker(&key));
             }
-            out.push_str(&m.text);
+            out.push_str(text);
         }
         out.push_str("<|im_end|>\n");
+        row_end(out.len());
     }
     out.push_str("<|im_start|>assistant\n");
     out.push_str(think_prefill);
+    row_end(out.len());
     out
 }
 
@@ -518,6 +626,9 @@ pub struct PixalOptionsJson {
 #[derive(Clone, Debug, Default, SerJson, DeJson)]
 pub struct GenerateRequestJson {
     pub model: String,
+    /// With an empty model, allow fleet routing to choose a different model
+    /// for each node, including on admission retries.
+    pub any_model: Option<bool>,
     /// Lease origin (aicore §8): the submitter's durable node key. Absent on
     /// every legacy client — no origin, no lease, exactly today's behavior.
     pub origin_key: Option<String>,
@@ -535,9 +646,25 @@ pub struct GenerateRequestJson {
     /// H3-style counts run the trained 4 — see `fast_backend`).
     pub steps: Option<u32>,
     pub guidance: Option<f64>,
-    /// "queue" (default): wait behind earlier jobs. "reject": fail with
+    /// "queue" (default): wait for a worker. "reject": fail with
     /// "busy" when any job is queued or running.
     pub queue_policy: Option<String>,
+    /// "interactive" or "batch". The heavy worker takes waiting interactive jobs first.
+    /// Chat replies default to interactive and other requests default to batch.
+    pub queue_class: Option<String>,
+    /// `"fleet"`: this hub routes the job for its caller, an app on this machine, the way
+    /// `/talk` routes its stages (this hub first, then the pinned hubs and the LAN fleet, by
+    /// ETA; images and videos without a queue policy try an idle GPU first), and keeps a job of its own
+    /// that mirrors the routed one: progress, streamed text and pieces, the artifacts (copied
+    /// here) and the end. The client polls, fetches and cancels that job as any other. The
+    /// node gets a plain request, so a job is routed once at most. Such a request does no work
+    /// here, so this machine's local use and a timed run's quiet do not refuse it (the node
+    /// applies its own); `queue_policy: "reject"` fails the job with the node's busy answer
+    /// instead of a 409. Absent: the job runs on this hub, as always.
+    pub route: Option<String>,
+    /// The generation domain of a routed request (`"image"`, `"music"`, ...). Required when
+    /// `model` is empty or unknown to this hub; when this hub knows the model, they must agree.
+    pub route_domain: Option<String>,
 
     // -- binary input (cross-stage chaining: image->mesh, image->video i2v,
     //    image->world; also audio analysis such as stems) --
@@ -660,6 +787,10 @@ pub struct GenerateRequestJson {
     /// Conversational reasoning control. Absent preserves the model/node
     /// default; `false` asks Qwen to answer without a generated think phase.
     pub thinking: Option<bool>,
+    /// The Claude model a `claude-cli` chat turn runs (`claude_cli::CLAUDE_MODELS`, e.g.
+    /// `claude-fable-5-2`). The claude-cli backend refuses a turn without one, or with one it
+    /// does not list; other backends ignore it.
+    pub claude_model: Option<String>,
 
     // -- speech domain (kokoro + indextts backends) --
     /// Text to speak. (`prompt` is accepted as a fallback when empty.)
@@ -675,6 +806,10 @@ pub struct GenerateRequestJson {
     /// rendered, so playback can start at the first clause; the final artifacts
     /// (the whole take and its word timings) are unchanged.
     pub stream: Option<bool>,
+    /// The job's results stay in this hub's memory and never touch its disk
+    /// (people's voices and faces, say): the client fetches them and then
+    /// discards the job, which frees them. Default false: results are files.
+    pub memory_only: Option<bool>,
     /// Language for speech models: ISO 639-1 (`"en"`) or a BCP-47 tag.
     /// STT (`whisper`): the spoken language; TTS: the voice language when
     /// `voice` is unset. Absent = the model default (English).
@@ -728,8 +863,9 @@ pub struct GenerateRequestJson {
     pub pixal: Option<PixalOptionsJson>,
 
     // -- splat domain (triposplat backend) --
-    /// Target gaussian count for the splat PLY. Default 262144 (the model's
-    /// maximum); clamped to 32768..=262144 and rounded to a multiple of 32,
+    /// Target gaussian count for the splat PLY. TripoSplat clamps to
+    /// 32768..=262144, Idol to 32768..=1048576; default 262144.
+    /// Rounded to a multiple of 32,
     /// the decoder's gaussians-per-anchor stride. More gaussians = more
     /// detail at linear storage and render cost; the denoiser runs once
     /// regardless, only the decode scales.
@@ -923,6 +1059,29 @@ mod stems_artifact_tests {
 // GET /job/<id>
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn unified_memory_health_round_trips_and_older_nodes_read_not_unified() {
+        let old = r#"{"service":"makepad-asset-ai","version":"test","models_loaded":[]}"#;
+        let mut health = HealthJson::deserialize_json(old).unwrap();
+        assert_eq!(health.vram_unified, None);
+        for unified in [false, true] {
+            health.vram_unified = Some(unified);
+            health.vram_free_mb = Some(0);
+            health.vram_total_mb = Some(1);
+            let encoded = health.serialize_json();
+            let decoded = HealthJson::deserialize_json(&encoded).unwrap();
+            assert_eq!(decoded.vram_unified, Some(unified));
+            assert_eq!(decoded.vram_free_mb, Some(0));
+            assert_eq!(decoded.vram_total_mb, Some(1));
+            assert_eq!(decoded.serialize_json(), encoded);
+        }
+    }
+}
+
 pub const JOB_STATE_QUEUED: &str = "queued";
 pub const JOB_STATE_RUNNING: &str = "running";
 /// A live/realtime session (`POST /realtime`) that has started: the worker
@@ -937,6 +1096,15 @@ pub const JOB_STATE_ERROR: &str = "error";
 /// mid-run (the worker unwinds at the next step/tile boundary, usually
 /// within seconds). Partial artifacts are discarded.
 pub const JOB_STATE_CANCELLED: &str = "cancelled";
+
+/// `POST /job/<id>/cancel` body. `{}` stops the job and keeps its model
+/// warm (a reroute, a superseded request); `{"free": true}` is a person
+/// stopping it: once the job unwinds its model is unloaded and the device
+/// memory freed, unless a queued or running job wants the same model.
+#[derive(Clone, Debug, Default, SerJson, DeJson)]
+pub struct CancelRequestJson {
+    pub free: Option<bool>,
+}
 
 #[derive(Clone, Debug, SerJson, DeJson)]
 pub struct ArtifactRefJson {
@@ -1056,6 +1224,7 @@ pub struct ServingStatusJson {
     /// generated count of zero and its meter read an authoritative-looking
     /// `0 tok/s`. A counter is a counter; it does not belong in a label.
     pub gen_tokens: Option<u64>,
+    pub measure: Option<ChatMeasure>,
 }
 
 /// Live-session counters mirrored on `GET /job/<id>` (see
@@ -1154,7 +1323,8 @@ pub struct LiveStatusJson {
 //    (when a backend produces structured per-frame data; sent before that
 //    frame, and still sent when output_encoding is "none")
 //   {"type":"stats", "frame_index":N, "fps":.., "frame_ms":..,
-//    "stage_ms":{"prep":..,"model":..,"text_encode":..,"post":..},
+//    "stage_ms":{"prep":..,"model":..,"text_encode":..,"encode":..,
+//    "denoise":..,"decode":..,"post":..},
 //    "frames_in":.., "frames_out":.., "dropped":..,
 //    "codec":{"input":"h264","output":"h264","dropped_decode":N},
 //    "loop_mode":"feed"|"feedback", "frame_diff":<mean |out - previous
@@ -1164,13 +1334,8 @@ pub struct LiveStatusJson {
 //   {"type":"stopped", "reason":"stopped"|"cancelled"|"error"}  (once, as
 //    the session ends; sockets are then closed from the server side)
 //
-// IMPORTANT TRANSPORT NOTE: the in-repo `HttpServer`'s websocket write
-// thread (platform/network/src/http_server.rs, `handle_web_socket`) always
-// frames server -> client pushes with the WebSocket **Binary** opcode —
-// there is no server -> client Text-frame path in this transport. So,
-// although the messages above are JSON text, they physically arrive as
-// Binary websocket frames, indistinguishable BY OPCODE from a pushed output
-// frame. Every server -> client push is therefore self-describing instead:
+// Realtime sends control JSON and output frames with the WebSocket Binary opcode.
+// Every server -> client push is self-describing:
 // if the first 4 bytes equal `FRAME_MAGIC` it is a binary frame per the
 // layout above; otherwise the whole payload is UTF-8 JSON. Clients MUST
 // dispatch on this signature, not the WS opcode (`realtime_wire::
@@ -1225,6 +1390,17 @@ pub struct RealtimeRequestJson {
     pub noise_mode: Option<String>,
     pub camera: Option<crate::realtime_wire::CameraUpdateJson>,
     pub drift: Option<crate::realtime_wire::DriftUpdateJson>,
+    /// "stored" (default): the model computes as its weights are stored,
+    /// as its jobs do. "fast": the faster arithmetic the backend has for
+    /// live loops, speed over the last bits (flux2-klein: FP8 MLPs and f16
+    /// tensor-core VAE convs). Set at open only.
+    pub arithmetic: Option<String>,
+    /// How many rows of the prompt's text window the model reads: the
+    /// prompt's own tokens always, then pad rows up to this many (0: the
+    /// prompt's tokens alone). Absent: the whole window, as the reference
+    /// reads it (flux2-klein: 512). Fewer is less work every step. Set at
+    /// open only; a backend without a text window reads the prompt as ever.
+    pub text_rows: Option<u32>,
 }
 
 #[derive(Clone, Debug, SerJson, DeJson)]
@@ -1431,10 +1607,8 @@ mod warm_history_tests {
 
     /// Open-think warmth, achieved: a client that echoes the reply VERBATIM
     /// (reasoning included — the fleet provider's wire transcript does
-    /// exactly this) gets a rendered turn that is byte-identical to the
-    /// tokens the lane generated, so the next prompt extends the KV and the
-    /// node prefills only the delta. This is the property the wire mirror
-    /// in `providers/qwen.rs` exists to provide.
+    /// exactly this) reproduces the prompt and raw reply held in the lane.
+    /// The next prefill supplies the closing marker and the new turn.
     #[test]
     fn an_echoed_raw_reply_makes_open_think_warm() {
         let (system, first_turn, visible) = a_real_conversation();
@@ -1443,7 +1617,7 @@ mod warm_history_tests {
         let prompt_1 = assemble_chat_prompt_with_think(&system, &first_turn, think);
         let reasoning = "The door is at x=3. A lamp goes beside it.";
         let raw = format!("{reasoning}\n</think>\n\n{visible}");
-        let committed = format!("{prompt_1}{raw}{CHAT_COMMIT_SUFFIX}");
+        let closed_turn = format!("{prompt_1}{raw}{CHAT_COMMIT_SUFFIX}");
 
         let mut second_turn = first_turn.clone();
         second_turn.push(msg("assistant", &raw));
@@ -1451,15 +1625,15 @@ mod warm_history_tests {
         let prompt_2 = assemble_chat_prompt_with_think(&system, &second_turn, think);
 
         assert!(
-            prompt_2.starts_with(&committed),
-            "an echoed raw turn must extend what the lane holds.\n  held:  {:?}\n  sent:  {:?}",
-            &committed[committed.len().saturating_sub(120)..],
-            &prompt_2[..prompt_2.len().min(committed.len() + 40)],
+            prompt_2.starts_with(&closed_turn),
+            "the next prompt must close the lane's raw reply.\n  expected:  {:?}\n  sent:  {:?}",
+            &closed_turn[closed_turn.len().saturating_sub(120)..],
+            &prompt_2[..prompt_2.len().min(closed_turn.len() + 40)],
         );
         assert!(
-            prompt_2.len() - committed.len() < 120,
-            "the delta should be one user turn, got {} bytes",
-            prompt_2.len() - committed.len()
+            prompt_2.len() - closed_turn.len() < 120,
+            "only the new user turn should follow the closing marker, got {} bytes",
+            prompt_2.len() - closed_turn.len()
         );
     }
 
@@ -1488,7 +1662,7 @@ mod warm_history_tests {
     ///
     /// The brief seed is a CLOSED think block, so the generation prompt ends
     /// with a finished thought and nothing else. On a long taught context with
-    /// a substantive question the model answers (gated: four turns on .89);
+    /// a substantive question the model answers (gated: four turns on a node);
     /// on a two-word casual turn it can read the turn as already over. That is
     /// the same trap as the empty `</think>` prefill, in a milder form, and
     /// the guard below is necessary but demonstrably NOT sufficient.
