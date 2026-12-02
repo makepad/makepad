@@ -31,6 +31,25 @@
 //! follow the caret. The preview follows every time the text is whole again
 //! (brackets and strings closed). `--check` evaluates each version once,
 //! logs the result and exits (1 when one does not evaluate).
+//!
+//! Mockups: `--preview` hides the code pane and the caption bar and gives the
+//! preview the whole window, and the text is evaluated without `LAYOUT` ahead
+//! of it, so it lays out its own root and background (write
+//! `View{width: Fill height: Fill ..}`, or its properties and children
+//! directly). `--size WxH` sets the window's inner size (layout points) and
+//! `--bg RRGGBB` the ground under the preview (both with `--preview` only). With the remote endpoint open, the app's `splash`
+//! command replaces the preview while it runs; the evaluation is done when
+//! the answer arrives, so the next `grab` shows it:
+//!
+//! ```text
+//! splash eval b64=<base64 UTF-8 source> [w=<px>] [h=<px>] [bg=<rrggbb>]
+//! splash load path=<file on the app's machine> [w=<px>] [h=<px>] [bg=<rrggbb>]
+//! splash status
+//! ```
+//!
+//! A source that does not evaluate, or whose shader does not compile, answers
+//! an error with the lines (counted from the top of the `Splash` prefix, a few
+//! above the source's); the picture may then be the previous one.
 
 pub use makepad_widgets;
 
@@ -39,6 +58,11 @@ use makepad_code_editor::{
     selection::Affinity, text::Position,
 };
 use makepad_widgets::*;
+use makepad_widgets::makepad_platform::{
+    remote::{json_str, register_app_command},
+    shader_error,
+};
+use std::{cell::RefCell, sync::OnceLock};
 
 mod stream;
 
@@ -78,21 +102,201 @@ const WARM: &str = "View{width: Fill height: 10}\n";
 /// How long the text rests before it is evaluated.
 const SETTLE_SECONDS: f64 = 0.1;
 
+/// The last evaluation of the preview, as `splash status` answers it.
+#[derive(Clone, Default)]
+struct Shown {
+    /// What the preview was given: the source and the layout ahead of it.
+    text: String,
+    /// The source's length, without that layout.
+    bytes: usize,
+    eval_ms: f64,
+    errors: Vec<String>,
+}
+
+/// What the `splash` command works on. A command only gets the `Cx`; it runs
+/// on the UI thread, so the app's widgets are kept here for it at startup.
+#[derive(Default)]
+struct Remote {
+    ui: WidgetRef,
+    shown: Shown,
+}
+
+thread_local! {
+    static REMOTE: RefCell<Remote> = RefCell::default();
+}
+
+/// What `--preview`, `--size` and `--bg` ask of the window. The script reads
+/// it (not code after startup), so a restyle or live edit keeps it.
+struct Canvas {
+    preview: bool,
+    size: Vec2d,
+    ground: Vec4f,
+}
+
+fn canvas() -> &'static Canvas {
+    static CANVAS: OnceLock<Canvas> = OnceLock::new();
+    CANVAS.get_or_init(read_canvas)
+}
+
+fn read_canvas() -> Canvas {
+    let preview = std::env::args().any(|arg| arg == "--preview");
+    let value = |name: &str| if preview { arg_value(name) } else { None };
+    let size = value("--size").and_then(|text| {
+        let size = parse_size(&text);
+        if size.is_none() { log!("splash-live: --size {text}: expected WxH, like 1000x700"); }
+        size
+    });
+    let ground = value("--bg").and_then(|text| {
+        let color = parse_color(&text);
+        if color.is_none() { log!("splash-live: --bg {text}: expected RRGGBB"); }
+        color
+    });
+    Canvas {
+        preview,
+        size: size.unwrap_or(dvec2(1400.0, 800.0)),
+        ground: ground.unwrap_or(vec4(9.0 / 255.0, 10.0 / 255.0, 13.0 / 255.0, 1.0)),
+    }
+}
+
+/// What goes ahead of the source in the preview.
+fn layout_prefix() -> &'static str {
+    if canvas().preview { "" } else { LAYOUT }
+}
+
+/// Evaluate `source` in the preview and record what it reported. The source
+/// the preview holds and the record is of is not run again: the record stands.
+fn show(cx: &mut Cx, ui: &WidgetRef, source: &str) -> Shown {
+    let preview = ui.splash(cx, ids!(preview));
+    let text = if source.trim().is_empty() { String::new() } else { format!("{}{source}", layout_prefix()) };
+    let held = preview.borrow().is_some_and(|splash| splash.text() == text);
+    let last = REMOTE.with_borrow(|remote| remote.shown.clone());
+    if held && last.text == text {
+        return last;
+    }
+    // A shader that fails to compile is not among the script's errors.
+    let _ = shader_error::take();
+    let start = std::time::Instant::now();
+    preview.set_text(cx, &text);
+    let eval_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut errors = preview.last_errors();
+    errors.extend(shader_error::take().map(|error| format!("shader {error}")));
+    let shown = Shown { text, bytes: source.len(), eval_ms, errors };
+    REMOTE.with_borrow_mut(|remote| remote.shown = shown.clone());
+    shown
+}
+
+/// `WxH` in layout points, as `--size` takes it.
+fn parse_size(text: &str) -> Option<Vec2d> {
+    let (w, h) = text.split_once('x')?;
+    Some(dvec2(parse_length(w)?, parse_length(h)?))
+}
+
+fn parse_length(text: &str) -> Option<f64> {
+    text.parse::<u32>().ok().filter(|length| *length > 0).map(f64::from)
+}
+
+/// `RRGGBB`, with or without `#`.
+fn parse_color(text: &str) -> Option<Vec4f> {
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    let rgb = u32::from_str_radix(hex, 16).ok()?;
+    let channel = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
+    Some(vec4(channel(16), channel(8), channel(0), 1.0))
+}
+
+/// The source of `splash eval b64=`: standard, padded base64 of UTF-8.
+fn decode_source(b64: &str) -> Result<String, String> {
+    let bytes = makepad_base64::base64_decode(b64.as_bytes()).map_err(|error| format!("b64: {error:?} (standard base64, padded)"))?;
+    String::from_utf8(bytes).map_err(|error| format!("b64: not UTF-8: {error}"))
+}
+
+/// The window's ground: its clear colour and the body drawn over it.
+fn set_ground(cx: &mut Cx, ui: &WidgetRef, color: Vec4f) {
+    let mut window = ui.widget(cx, ids!(main_window));
+    script_apply_eval!(cx, window, { pass +: { clear_color: #(color) } });
+    let mut body = ui.widget(cx, ids!(body));
+    script_apply_eval!(cx, body, { draw_bg +: { color: #(color) } });
+}
+
+fn window_size(cx: &mut Cx, ui: &WidgetRef) -> Vec2d {
+    ui.window(cx, ids!(main_window)).get_inner_size(cx)
+}
+
+fn splash_params(words: &[String]) -> &'static str {
+    match words.get(1).map(String::as_str) {
+        Some("eval") => r#""b64":{"type":"string"},"w":{"type":"integer"},"h":{"type":"integer"},"bg":{"type":"string"}"#,
+        Some("load") => r#""path":{"type":"string"},"w":{"type":"integer"},"h":{"type":"integer"},"bg":{"type":"string"}"#,
+        _ => "",
+    }
+}
+
+/// The `splash` command's answer: one JSON line, with `err` when it failed.
+fn splash_command(cx: &mut Cx, words: &[String], kv: &[(String, String)]) -> Vec<String> {
+    vec![run_splash_command(cx, words, kv).unwrap_or_else(|why| format!("{{\"err\":{}}}", json_str(&why)))]
+}
+
+fn run_splash_command(cx: &mut Cx, words: &[String], kv: &[(String, String)]) -> Result<String, String> {
+    let get = |key: &str| kv.iter().rev().find(|pair| pair.0 == key).map(|pair| pair.1.as_str());
+    let ui = REMOTE.with_borrow(|remote| remote.ui.clone());
+    let source = match words.get(1).map(String::as_str) {
+        Some("eval") => decode_source(get("b64").ok_or("splash eval needs b64=<base64>")?)?,
+        Some("load") => {
+            let path = get("path").ok_or("splash load needs path=<file>")?;
+            std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?
+        }
+        Some("status") => {
+            // A backend may compile a shader only when it first draws it.
+            let late = shader_error::take().map(|error| format!("shader {error}"));
+            let shown = REMOTE.with_borrow_mut(|remote| {
+                remote.shown.errors.extend(late);
+                remote.shown.clone()
+            });
+            let size = window_size(cx, &ui);
+            let errors: Vec<String> = shown.errors.iter().map(|error| json_str(error)).collect();
+            return Ok(format!(
+                "{{\"ok\":{},\"errors\":[{}],\"eval_ms\":{:.2},\"bytes\":{},\"size\":[{},{}]}}",
+                u8::from(shown.errors.is_empty()), errors.join(","), shown.eval_ms, shown.bytes, size.x, size.y
+            ));
+        }
+        _ => return Err("splash eval b64=.. | load path=.. | status".into()),
+    };
+    // Every argument is read before anything changes.
+    let length = |key: &str| get(key).map(|text| parse_length(text).ok_or_else(|| format!("{key}={text}: a whole number of points"))).transpose();
+    let (w, h) = (length("w")?, length("h")?);
+    let bg = get("bg").map(|text| parse_color(text).ok_or_else(|| format!("bg={text}: six hex digits"))).transpose()?;
+    if let Some(color) = bg { set_ground(cx, &ui, color); }
+    if w.is_some() || h.is_some() {
+        let now = window_size(cx, &ui);
+        ui.window(cx, ids!(main_window)).resize(cx, dvec2(w.unwrap_or(now.x), h.unwrap_or(now.y)));
+    }
+    let shown = show(cx, &ui, &source);
+    cx.redraw_all();
+    if shown.errors.is_empty() {
+        Ok(format!("{{\"ok\":1,\"eval_ms\":{:.2},\"bytes\":{}}}", shown.eval_ms, shown.bytes))
+    } else {
+        Err(shown.errors.join("\n"))
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.CodeView
+    // `--preview`: the preview is the whole window.
+    let mockup = #(canvas().preview)
     startup() do #(App::script_component(vm)){
         ui: Root{
             main_window := Window{
-                window.inner_size: vec2(1400, 800)
+                window.inner_size: vec2(#(canvas().size.x), #(canvas().size.y))
                 window.title: "Splash, live"
-                pass.clear_color: #x090a0d
+                pass.clear_color: #(canvas().ground)
+                show_caption_bar: !mockup
                 body +: {
                     show_bg: true
-                    draw_bg.color: #x090a0d
+                    draw_bg.color: #(canvas().ground)
                     flow: Right
                     spacing: 0
                     code_column := View{
+                        visible: !mockup
                         width: 860 height: Fill flow: Down padding: 28 spacing: 10
                         show_bg: true
                         draw_bg.color: #x101218
@@ -139,8 +343,10 @@ script_mod! {
                         }
                     }
                     result_column := View{
-                        width: Fill height: Fill flow: Down padding: 40 align: Align{x: 0.5 y: 0.5}
-                        preview := Splash{width: Fill height: Fit}
+                        width: Fill height: Fill flow: Down
+                        padding: if mockup {Inset{}} else {Inset{left: 40 top: 40 right: 40 bottom: 40}}
+                        align: if mockup {Align{x: 0.0 y: 0.0}} else {Align{x: 0.5 y: 0.5}}
+                        preview := Splash{width: Fill height: if mockup {Fill} else {Fit}}
                     }
                 }
             }
@@ -252,21 +458,18 @@ impl App {
     /// does not evaluate (both happen in one event: no frame in between).
     fn evaluate(&mut self, cx: &mut Cx) -> bool {
         let text = self.ui.widget(cx, ids!(code)).text();
-        let preview = self.ui.splash(cx, ids!(preview));
+        let errors = show(cx, &self.ui, &text).errors;
         if text.trim().is_empty() {
             self.good.clear();
-            preview.set_text(cx, "");
             self.ui.label(cx, ids!(status)).set_text(cx, "");
             return true;
         }
-        preview.set_text(cx, &format!("{LAYOUT}{text}"));
-        let errors = preview.last_errors();
         if errors.is_empty() {
             self.good = text;
             self.ui.label(cx, ids!(status)).set_text(cx, "");
             true
         } else {
-            if !self.good.is_empty() { preview.set_text(cx, &format!("{LAYOUT}{}", self.good)); }
+            if !self.good.is_empty() { self.ui.splash(cx, ids!(preview)).set_text(cx, &format!("{}{}", layout_prefix(), self.good)); }
             let first = errors.iter().flat_map(|error| error.lines()).map(str::trim).find(|line| !line.is_empty()).unwrap_or("does not evaluate").to_string();
             log!("splash-live: not evaluated: {}", errors.join(" | "));
             // One short line, and none while a stream writes (it is mid-sentence
@@ -291,7 +494,7 @@ impl App {
         // An empty body would tear the isolate down and the first line of the
         // stream would pay for a new one (and its widget library): keep it,
         // showing nothing.
-        self.ui.splash(cx, ids!(preview)).set_text(cx, &format!("{LAYOUT}{WARM}"));
+        self.ui.splash(cx, ids!(preview)).set_text(cx, &format!("{}{WARM}", layout_prefix()));
         self.ui.label(cx, ids!(status)).set_text(cx, "");
         self.last_time = None;
         self.stats = StreamStats::default();
@@ -400,6 +603,18 @@ impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
         if self.started { return; }
         self.started = true;
+        REMOTE.with_borrow_mut(|remote| *remote = Remote { ui: self.ui.clone(), shown: Shown::default() });
+        register_app_command(
+            "splash",
+            "eval b64=<base64> [w=] [h=] [bg=rrggbb] | load path=<file> [w=] [h=] [bg=rrggbb] | status",
+            "replace the preview with this Splash source (evaluated before the answer); status: errors, eval ms, source bytes, window size",
+            splash_params,
+            splash_command,
+        );
+        // The script sizes the window it creates; a host that opens it at a
+        // frame of its own is asked again.
+        let canvas = canvas();
+        if canvas.preview { self.ui.window(cx, ids!(main_window)).resize(cx, canvas.size); }
         self.versions = stream_versions();
         if std::env::args().any(|arg| arg == "--check") {
             self.check(cx);
@@ -407,7 +622,7 @@ impl MatchEvent for App {
         }
         if !self.versions.is_empty() {
             self.ui.widget(cx, ids!(play)).set_visible(cx, true);
-            self.ui.splash(cx, ids!(preview)).set_text(cx, &format!("{LAYOUT}{WARM}"));
+            self.ui.splash(cx, ids!(preview)).set_text(cx, &format!("{}{WARM}", layout_prefix()));
             if std::env::args().any(|arg| arg == "--autoplay") { self.play(cx); }
             return;
         }
@@ -465,5 +680,37 @@ impl AppMain for App {
         }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        // Frameless `--preview` windows have no caption bar; keep a slim top drag strip
+        // so desktop prototypes can be moved without adding chrome pixels.
+        if let Event::WindowDragQuery(dq) = event {
+            if canvas().preview
+                && matches!(dq.response.get(), WindowDragQueryResponse::NoAnswer)
+                && dq.abs.y < 24.0
+            {
+                dq.response.set(WindowDragQueryResponse::Caption);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_arguments_parse_or_are_refused() {
+        assert_eq!(parse_size("390x844"), Some(dvec2(390.0, 844.0)));
+        for bad in ["390", "390x", "x844", "0x844", "-1x844", "390.5x844"] {
+            assert_eq!(parse_size(bad), None, "size {bad}");
+        }
+        assert_eq!(parse_color("#ff8000"), Some(vec4(1.0, 128.0 / 255.0, 0.0, 1.0)));
+        assert_eq!(parse_color("000000"), Some(vec4(0.0, 0.0, 0.0, 1.0)));
+        for bad in ["fff", "ff80000", "+f8000", "gg0000", "##ff8000"] {
+            assert_eq!(parse_color(bad), None, "color {bad}");
+        }
+        assert_eq!(decode_source("Vmlld3t9Cg==").as_deref(), Ok("View{}\n"));
+        assert!(decode_source("Vmlld3t9Cg").is_err(), "unpadded");
+        assert!(decode_source("Vm!s").is_err(), "not base64");
+        assert!(decode_source("//4=").is_err(), "not UTF-8");
     }
 }

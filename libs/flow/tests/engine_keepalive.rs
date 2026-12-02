@@ -13,15 +13,15 @@ use makepad_ai_hub::registry::{Domain, ModelSpec, Registry};
 use makepad_ai_hub::server::{start_service, ServiceConfig};
 use makepad_ai_hub::job::{GenPick, GenRouter};
 use makepad_flow::engine::providers::ExecutorRegistry;
-use makepad_flow::engine::{spawn_run, RunEvent, RunId, RunInput, Seams};
+use makepad_flow::engine::{RunEvent, RunId, RunInput, RunStep, Seams};
 use makepad_flow::graph::evaluate;
 use makepad_flow::RunState;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use support::{FakeChat, FakeHttp};
+use support::{FakeChat, FakeHttp, SteppedRun};
 
 const FLOW: &str = r#"use mod.flow.*
 let image = Image{prompt: "keep this alive" model: "fake" width: 8 height: 8}
@@ -236,21 +236,19 @@ fn cancelling_a_run_sends_bye_once() {
         outputs: None,
         origin: ("test-origin".to_string(), 7),
     };
-    let (sender, receiver) = mpsc::channel();
-    let handle = spawn_run(
+    let mut run = SteppedRun::start(
         input,
         seams(TimedGen {
             state: state.clone(),
             duration: Duration::from_secs(60),
             fail_keepalive: false,
         }),
-        sender,
     );
-    let _ = support::receive_until(&receiver, |event| {
+    run.step_until("the generation's start", |event| {
         matches!(event, RunEvent::NodeStarted { node } if node == "image")
     });
-    handle.cancel.store(true, Ordering::SeqCst);
-    handle.join.join().unwrap();
+    run.cancel.store(true, Ordering::SeqCst);
+    assert_eq!(run.step(), RunStep::Finished, "{:#?}", run.events);
     assert_eq!(state.bye_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -285,7 +283,7 @@ fn local_service_keepalive_is_accepted_by_the_real_testpattern_service() {
         port: 0,
         cache_dir: root.0.clone(),
         registry: Registry {
-            models: vec![ModelSpec {
+            models: vec![ModelSpec { on_demand: Vec::new(), host_load: None,
                 id: "testpattern".to_string(),
                 domain: Domain::Image,
                 backend: "testpattern".to_string(),
@@ -309,10 +307,6 @@ fn local_service_keepalive_is_accepted_by_the_real_testpattern_service() {
     });
     let handle = match service {
         Ok(handle) => handle,
-        Err(error) if error.to_string().contains("Operation not permitted") => {
-            eprintln!("skipping real hub service: loopback bind is forbidden by this sandbox");
-            return;
-        }
         Err(error) => panic!("start real hub service: {error}"),
     };
     let provider = LocalService::new(&format!("http://{}", handle.addr));

@@ -35,6 +35,12 @@ pub struct FlowServerConfig {
     pub event_max_waiters: usize,
     pub revision_ring: usize,
     pub watch_interval_ms: u64,
+    /// How long a request body may take to arrive before the server answers
+    /// 408, and how long it drains a body that is too large before its 413.
+    pub body_deadline_ms: u64,
+    /// The longest `GET /v1/events?wait=` the server holds; a longer wait is
+    /// clamped to it.
+    pub event_max_wait_ms: u64,
     pub discovery: Option<DiscoveryConfig>,
     /// Hub base URLs consulted before LAN and machine discovery. This is
     /// useful on beacon-less networks and makes the fleet seam deterministic
@@ -95,6 +101,8 @@ impl FlowServerConfig {
             event_max_waiters: 32,
             revision_ring: 32,
             watch_interval_ms: 250,
+            body_deadline_ms: 30_000,
+            event_max_wait_ms: 30_000,
             discovery: None,
             fleet_hint: Vec::new(),
             results: None,
@@ -153,6 +161,9 @@ impl FlowServerConfig {
         }
         if self.watch_interval_ms == 0 || self.watch_interval_ms > 60_000 {
             return Err(ServerError::InvalidConfig("watch_interval_ms must be in 1..=60000"));
+        }
+        if self.body_deadline_ms == 0 {
+            return Err(ServerError::InvalidConfig("body_deadline_ms must be at least 1"));
         }
         if self.value_ttl_secs == 0 {
             return Err(ServerError::InvalidConfig("value_ttl_secs must be at least 1"));

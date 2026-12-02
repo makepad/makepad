@@ -2,7 +2,7 @@
 use makepad_ai_hub::chat_wire::{ChatMessage, ChatRole, ProviderAvailability};
 use makepad_ai_hub::providers::provider::{ChatProvider, ProviderEvent, TurnInput};
 
-pub const PROVIDER_SLUGS: [&str; 7] = ["fleet-qwen", "fleet-claude", "openai", "grok", "claude-cli", "codex-cli", "grok-cli"];
+pub const PROVIDER_SLUGS: [&str; 8] = ["fleet-qwen", "fleet-claude", "openai", "grok", "claude-cli", "codex-cli", "grok-cli", "agy-cli"];
 
 pub(crate) trait ProviderSession {
     fn begin(&mut self, system: &str, prompt: &str) -> Result<(), String>;
@@ -18,6 +18,7 @@ pub enum ProviderAdapter {
     Claude(makepad_ai_hub::providers::claude::ClaudeCodeChatProvider),
     Codex(makepad_ai_hub::providers::codex_cli::CodexCliChatProvider),
     GrokCli(makepad_ai_hub::providers::grok_cli::GrokCliChatProvider),
+    Agy(makepad_ai_hub::providers::agy_cli::AgyCliChatProvider),
 }
 
 impl ProviderAdapter {
@@ -49,12 +50,13 @@ impl ProviderAdapter {
             "claude-cli" => Self::Claude(makepad_ai_hub::providers::claude::ClaudeCodeChatProvider::new(None)),
             "codex-cli" => Self::Codex(makepad_ai_hub::providers::codex_cli::CodexCliChatProvider::new(None)),
             "grok-cli" => Self::GrokCli(makepad_ai_hub::providers::grok_cli::GrokCliChatProvider::new(None)),
+            "agy-cli" => Self::Agy(makepad_ai_hub::providers::agy_cli::AgyCliChatProvider::new(None)),
             _ => return Err(format!("unknown chat provider: {slug}")),
         };
         Ok(p)
     }
     fn provider(&mut self) -> &mut dyn ChatProvider {
-        match self { Self::Fleet(p) => p, Self::OpenAi(p) => p, Self::Grok(p) => p, Self::Claude(p) => p, Self::Codex(p) => p, Self::GrokCli(p) => p }
+        match self { Self::Fleet(p) => p, Self::OpenAi(p) => p, Self::Grok(p) => p, Self::Claude(p) => p, Self::Codex(p) => p, Self::GrokCli(p) => p, Self::Agy(p) => p }
     }
     pub fn availability(&mut self) -> ProviderAvailability { ProviderSession::availability(self) }
     pub fn begin(&mut self, system: &str, prompt: &str) -> Result<(), String> {
@@ -78,8 +80,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reserved_provider_slugs_are_exactly_the_seven_sandbox_choices() {
-        assert_eq!(PROVIDER_SLUGS, ["fleet-qwen", "fleet-claude", "openai", "grok", "claude-cli", "codex-cli", "grok-cli"]);
+    fn reserved_provider_slugs_are_exactly_the_sandbox_choices() {
+        assert_eq!(PROVIDER_SLUGS, ["fleet-qwen", "fleet-claude", "openai", "grok", "claude-cli", "codex-cli", "grok-cli", "agy-cli"]);
     }
 
     #[test]

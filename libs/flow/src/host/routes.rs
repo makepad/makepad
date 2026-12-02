@@ -1,6 +1,7 @@
 use super::backend::{Backend, FileError};
 use super::config::SharedConfig;
 use super::events::{EventCursor, EventHub};
+use super::server::FlowConn as Conn;
 use super::util::log;
 use crate::document::closure::Closure;
 use crate::runtime::store::SourceResult;
@@ -14,16 +15,14 @@ use crate::{
 };
 use crate::engine::results::{ResultQuery, ResultRef, ResultStore};
 use makepad_bounded_http::{
-    etag_matches, if_range_matches, parse_range, BodyError, Conn, Head, Method, RangeSpec, Resp,
+    etag_matches, if_range_matches, parse_range, BodyError, Head, Method, RangeSpec, Resp,
 };
 use makepad_micro_serde::{DeJson, SerJson};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const BODY_DEADLINE_MS: u64 = 30_000;
 const MAX_CONTROL_BODY_BYTES: u64 = 1024 * 1024;
-const EVENT_MAX_WAIT_MS: u64 = 30_000;
 const EVENT_MAX_BATCH: usize = 256;
 /// `PUT /v1/values` body cap: media only, generously above any test asset,
 /// well under the control plane's 1 MiB (the store's own blob cap shape).
@@ -88,7 +87,7 @@ pub(crate) fn dispatch(
     match segments.as_slice() {
         [v1, assets] if v1 == "v1" && assets == "assets" => {
             let (q, namespace, limit, cursor) = if head.method == Method::Post {
-                let request: crate::AssetsRequest = match read_json(conn, head) {
+                let request: crate::AssetsRequest = match read_json(conn, head, ctx) {
                     Ok(request) => request,
                     Err(outcome) => return outcome,
                 };
@@ -478,7 +477,7 @@ fn get_flow(ctx: &RouteCtx, name: &str) -> Outcome {
 }
 
 fn put_source(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, name: &str) -> Outcome {
-    let request: PutSourceRequest = match read_json(conn, head) {
+    let request: PutSourceRequest = match read_json(conn, head, ctx) {
         Ok(request) => request,
         Err(outcome) => return outcome,
     };
@@ -504,7 +503,7 @@ fn create_from_template(
     ctx: &RouteCtx,
     name: &str,
 ) -> Outcome {
-    let request: CreateFromTemplateRequest = match read_json(conn, head) {
+    let request: CreateFromTemplateRequest = match read_json(conn, head, ctx) {
         Ok(request) => request,
         Err(outcome) => return outcome,
     };
@@ -519,7 +518,7 @@ fn create_from_template(
 }
 
 fn put_graph(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, name: &str) -> Outcome {
-    let request: PutGraphRequest = match read_json(conn, head) {
+    let request: PutGraphRequest = match read_json(conn, head, ctx) {
         Ok(request) => request,
         Err(outcome) => return outcome,
     };
@@ -539,7 +538,7 @@ fn put_graph(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, name: &str) -> Ou
 
 
 fn revert_flow(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, name: &str) -> Outcome {
-    let request: RevertRequest = match read_json(conn, head) {
+    let request: RevertRequest = match read_json(conn, head, ctx) {
         Ok(request) => request,
         Err(outcome) => return outcome,
     };
@@ -602,7 +601,7 @@ fn events_route(head: &Head, ctx: &RouteCtx) -> Outcome {
     if !ctx.backend.is_alive() {
         return unavailable();
     }
-    let wait_ms = match decimal_query(head.query_get("wait"), 0, EVENT_MAX_WAIT_MS) {
+    let wait_ms = match decimal_query(head.query_get("wait"), 0, ctx.config.event_max_wait_ms) {
         Some(value) => value,
         None => return Outcome::Resp(message(400, "malformed wait")),
     };
@@ -658,8 +657,9 @@ fn decimal_query(text: Option<&str>, default: u64, max: u64) -> Option<u64> {
     }
 }
 
-fn read_json<T: DeJson>(conn: &mut Conn, head: &mut Head) -> Result<T, Outcome> {
-    let bytes = match conn.read_body_full(head, MAX_CONTROL_BODY_BYTES, BODY_DEADLINE_MS) {
+fn read_json<T: DeJson>(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx) -> Result<T, Outcome> {
+    let deadline_ms = ctx.config.body_deadline_ms;
+    let bytes = match conn.read_body_full(head, MAX_CONTROL_BODY_BYTES, deadline_ms) {
         Ok(bytes) => bytes,
         Err(BodyError::Timeout) => {
             return Err(Outcome::Resp(message(408, "body timeout").closing()))
@@ -668,7 +668,7 @@ fn read_json<T: DeJson>(conn: &mut Conn, head: &mut Head) -> Result<T, Outcome> 
             return Err(Outcome::Resp(message(400, "malformed body").closing()))
         }
         Err(BodyError::TooLarge) => {
-            conn.drain_remaining(head, Instant::now() + Duration::from_millis(BODY_DEADLINE_MS));
+            conn.drain_remaining(head, Instant::now() + Duration::from_millis(deadline_ms));
             return Err(Outcome::Resp(message(413, "body too large").closing()));
         }
         Err(BodyError::Io) => return Err(Outcome::Hangup),
@@ -749,7 +749,7 @@ fn valid_id(id: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn create_instance(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, name: &str) -> Outcome {
-    let request: CreateInstanceRequest = match read_json(conn, head) {
+    let request: CreateInstanceRequest = match read_json(conn, head, ctx) {
         Ok(request) => request,
         Err(outcome) => return outcome,
     };
@@ -773,7 +773,7 @@ fn parallelism_route(ctx: &RouteCtx, name: &str) -> Outcome {
 }
 
 fn create_batch(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, name: &str) -> Outcome {
-    let request: CreateBatchRequest = match read_json(conn, head) {
+    let request: CreateBatchRequest = match read_json(conn, head, ctx) {
         Ok(request) => request,
         Err(outcome) => return outcome,
     };
@@ -853,7 +853,7 @@ fn put_instance_inputs(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, id: &st
         _ => "service",
     }
     .to_string();
-    let raw: HashMap<String, HashMap<String, crate::InputValueDto>> = match read_json(conn, head) {
+    let raw: HashMap<String, HashMap<String, crate::InputValueDto>> = match read_json(conn, head, ctx) {
         Ok(raw) => raw,
         Err(outcome) => return outcome,
     };
@@ -874,7 +874,7 @@ fn put_instance_inputs(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, id: &st
 // ---------------------------------------------------------------------------
 
 fn create_run(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx, id: &str) -> Outcome {
-    let request: CreateRunRequest = match read_json(conn, head) {
+    let request: CreateRunRequest = match read_json(conn, head, ctx) {
         Ok(request) => request,
         Err(outcome) => return outcome,
     };
@@ -1003,12 +1003,13 @@ fn put_value(conn: &mut Conn, head: &mut Head, ctx: &RouteCtx) -> Outcome {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| "application/octet-stream".to_string());
-    let bytes = match conn.read_body_full(head, MAX_VALUE_BYTES, BODY_DEADLINE_MS) {
+    let deadline_ms = ctx.config.body_deadline_ms;
+    let bytes = match conn.read_body_full(head, MAX_VALUE_BYTES, deadline_ms) {
         Ok(bytes) => bytes,
         Err(BodyError::Timeout) => return Outcome::Resp(message(408, "body timeout").closing()),
         Err(BodyError::Malformed) => return Outcome::Resp(message(400, "malformed body").closing()),
         Err(BodyError::TooLarge) => {
-            conn.drain_remaining(head, Instant::now() + Duration::from_millis(BODY_DEADLINE_MS));
+            conn.drain_remaining(head, Instant::now() + Duration::from_millis(deadline_ms));
             return Outcome::Resp(message(413, "body too large").closing());
         }
         Err(BodyError::Io) => return Outcome::Hangup,

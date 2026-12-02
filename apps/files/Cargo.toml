@@ -20,7 +20,7 @@ path = "src/lib.rs"
 [features]
 default = ["tweaker", "standalone"]
 # The design overlay (Shift+F10 with the dev overlays on). On for development
-# builds; the Builder's releases build without it (--no-default-features).
+# builds; the Runner's releases build without it (--no-default-features).
 tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
 demo = []
 # The standalone window and the local model. A host that links the MODULE
@@ -46,3 +46,6 @@ makepad-app-module = { path = "../../libs/app_module" }
 # only when the panel is first opened. Standalone only — a host that links the
 # MODULE leaves this off.
 makepad-ai-hub = { path = "../../libs/ai/hub", default-features = false, features = ["localai"], optional = true }
+
+[dev-dependencies]
+makepad-test = { path = "../../libs/makepad_test" }

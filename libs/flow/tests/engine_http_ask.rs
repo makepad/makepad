@@ -3,14 +3,14 @@ mod support;
 use makepad_flow::document::Registry;
 use makepad_flow::engine::providers::ExecutorRegistry;
 use makepad_flow::engine::{
-    spawn_run, spawn_run_with_policy, NetPolicy, RunEvent, RunId, RunInput, RunState,
+    spawn_run_with_policy, NetPolicy, RunEvent, RunId, RunInput, RunState,
 };
 use makepad_flow::graph::evaluate;
 use makepad_flow::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
-use support::{event_name, output, seams, FakeChat, FakeGen, FakeHttp};
+use support::{event_name, output, seams, FakeChat, FakeGen, FakeHttp, SteppedRun};
 
 fn http_source(accept: &str, url: &str) -> String {
     format!(
@@ -166,31 +166,25 @@ Flow{which, add, choice, prompt, expand, other}
         outputs: None,
         origin: ("ask-test".to_string(), 1),
     };
-    let (sender, receiver) = mpsc::channel();
-    let handle = spawn_run(
+    let mut run = SteppedRun::start(
         input,
         seams(
             FakeChat::done("parallel done"),
             FakeGen::done(),
             FakeHttp::json(200, "{}"),
         ),
-        sender,
     );
-    let seen = support::receive_until(&receiver, |event| {
+    run.step_until("expand finishing", |event| {
         matches!(event, RunEvent::NodeDone { node, .. } if node == "expand")
     });
-    assert!(seen.iter().any(|event| matches!(
+    assert!(run.events.iter().any(|event| matches!(
         event,
         RunEvent::NodeWaiting { node, question, .. }
             if node == "which" && question == "Which?"
     )));
-    handle
-        .answer
-        .send(("which".to_string(), Value::text("first")))
-        .unwrap();
-    handle.join.join().unwrap();
-    let mut events = seen;
-    events.extend(receiver.try_iter());
+    run.answer("which", Value::text("first"));
+    run.step_until("the run finishing", |event| matches!(event, RunEvent::RunFinished { .. }));
+    let events = run.events;
     let names: Vec<_> = events.iter().map(event_name).collect();
     assert!(names.contains(&"node.answered:which".to_string()), "{names:#?}");
     assert_eq!(output(&events, "choice").as_text().unwrap(), "first!");

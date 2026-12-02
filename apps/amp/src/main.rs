@@ -400,12 +400,15 @@ script_mod! {
                                             flow: Down
                                             spacing: 10
                                             align: Align{y: 0.5}
-                                            // The picture's name, whole, in a window of its own.
+                                            // The picture's name, whole, in a window of its own,
+                                            // under the lamp that flashes on the music's beats.
                                             milk_now_window := mod.widgets.HwLabelWindow{
                                                 height: Fit
                                                 flow: Down
+                                                spacing: 6
                                                 align: Align{x: 0.5 y: 0.5}
                                                 padding: Inset{left: 10 right: 10 top: 9 bottom: 9}
+                                                milk_beat_lamp := mod.widgets.HwLed{width: 14 height: 14 inset: 3}
                                                 milk_now := mod.widgets.HwDisplayText{width: Fill align: Align{x: 0.5} max_lines: 3 text_overflow: TextOverflow.Ellipsis text: "Visualizer" draw_text +: {text_style: theme.font_regular{font_size: 10.5}}}
                                             }
                                             ornament := mod.widgets.HwOrnament{}
@@ -772,9 +775,14 @@ script_mod! {
                                     deck_auto_icon_cap := mod.widgets.HwKey{visible: false width: 42 height: 34 inset: 3 draw_bg +: {role: 50.0} deck_auto_icon := mod.widgets.HwKeyButton{text: "\u{f017}"}}
                                     // A narrow deck: the rest of its keys in one menu.
                                     deck_more_cap := mod.widgets.HwKey{visible: false width: 42 height: 34 inset: 3 draw_bg +: {role: 51.0} deck_more := mod.widgets.HwKeyButton{text: "\u{f141}"}}
+                                    // The preset's name, after the lamp that flashes on
+                                    // the music's beats.
                                     deck_name_window := mod.widgets.HwLabelWindow{
                                         width: Fill
                                         height: 30
+                                        flow: Right
+                                        spacing: 7
+                                        deck_beat_lamp := mod.widgets.HwLed{width: 14 height: 14 inset: 3}
                                         deck_name := mod.widgets.HwMarquee{speed: 18.0}
                                     }
                                     deck_presets_cap := mod.widgets.HwKey{width: Fit height: 34 inset: 3 draw_bg +: {has_led: 1.0 critical: 1.0 role: 16.0} deck_presets := mod.widgets.HwKeyText{text: "PRESETS" width: Fit padding: Inset{left: 16 right: 11} draw_text +: {text_style: theme.font_bold{font_size: 9.5}}}}
@@ -945,6 +953,9 @@ pub struct Theme {
     pub foreground: Vec4f,
     /// Secondary text.
     pub muted: Vec4f,
+    /// The sound pictures' palette (the spectrum, the waveform, the EQ's
+    /// backdrop, the visualiser's made colour map), made once per style.
+    pub picture: hw::Picture,
     /// A key's legend while its switch is on, and while off.
     pub legend_on: Vec4f,
     pub legend_off: Vec4f,
@@ -972,11 +983,13 @@ impl Default for Theme {
     fn default() -> Self {
         let accent = color("#1ed760");
         let muted = color("#9b9ea6");
+        let (background, foreground) = (color("#18191b"), color("#e8e9eb"));
         Self {
             accent,
-            background: color("#18191b"),
-            foreground: color("#e8e9eb"),
+            background,
+            foreground,
             muted,
+            picture: hw::Picture::of(background, foreground, muted, accent, [None; 4], [None; 5]),
             legend_on: accent,
             legend_off: muted,
             caps: false,
@@ -1137,6 +1150,9 @@ pub struct App {
     /// The model picker shows `ai.models`.
     #[rust]
     ai_models_shown: bool,
+    /// The ai-music worker was told the AI page is shown.
+    #[rust]
+    ai_watching: bool,
     /// The AI page's frames while a song is made (its bar, the elapsed time).
     #[rust]
     ai_frame: NextFrame,
@@ -3487,6 +3503,3 @@ impl AppMain for App {
         self.after_event(cx);
     }
 }
-
-#[cfg(test)]
-makepad_script_test::shader_inventory_test!("amp", <App as AppMain>::script_mod);

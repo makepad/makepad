@@ -142,7 +142,7 @@ impl AssistantService {
     /// are in reach (this process, the machine node, a LAN box), else the
     /// OS voice — the hub decides.
     pub fn start(&mut self, cx: &mut Cx) {
-        let speech = SpeechOutput::new("af_heart", cx.thread_spawner());
+        let mut speech = SpeechOutput::new("af_heart", cx.thread_spawner());
         speech.install_audio_output(cx, 0);
         self.speech = Some(speech);
         self.init_agent(cx);
@@ -164,7 +164,8 @@ impl AssistantService {
         // AI on by default again (perf campaign over); MAKEPAD_NO_AI=1
         // keeps the GPU clear of the 9B/4B/whisper chain when profiling
         // the map renderer.
-        if std::env::var_os("MAKEPAD_NO_AI").is_some() {
+        // MAKEPAD_AI_PROVIDER=none: no model at all, local or cloud.
+        if std::env::var_os("MAKEPAD_NO_AI").is_some() || makepad_ai_hub::providers::no_model().is_some() {
             return;
         }
         let api_key = read_secret("ANTHROPIC_API_KEY");
@@ -666,7 +667,7 @@ impl AssistantService {
                     // decides what the words meant.)
                     if active {
                         if let Some(speech) = &mut self.speech {
-                            if speech.is_speaking() {
+                            if speech.reply_in_progress() {
                                 speech.stop();
                             }
                         }

@@ -259,7 +259,10 @@ fn is_alias(text: &str) -> bool {
 pub fn scan_uses(source: &str) -> Vec<UseRef> {
     let mut base = ScriptVmBase::new();
     let mut tokenizer = ScriptTokenizer::default();
-    let tokens: Vec<ScriptTokenPos> = tokenizer.tokenize(source, base.heap_mut()).to_vec();
+    // `finish` emits the last token: a final `*` could still have become `*=`.
+    tokenizer.tokenize(source, base.heap_mut());
+    tokenizer.finish(base.heap_mut());
+    let tokens: Vec<ScriptTokenPos> = tokenizer.tokens.clone();
     let name = |token: &ScriptToken| -> Option<String> {
         token.as_identifier().or_else(|| token.operator_or_separator())
             .and_then(|id| id.as_string(|text| text.map(str::to_string)))
@@ -274,7 +277,7 @@ pub fn scan_uses(source: &str) -> Vec<UseRef> {
             && i > 1
             && name(&tokens[i - 2].token()).as_deref() == Some(".");
         if !after_path_segment && token.token().is_identifier() && name(&token.token()).as_deref() == Some("use") {
-            let (line, col) = tokenizer.token_index_to_row_col(i as u32).unwrap_or((0, 0));
+            let (line, col) = tokenizer.token_start_row_col(i as u32).unwrap_or((0, 0));
             // The path: identifiers and `*` joined by `.`, until a token that
             // is neither. Line breaks inside the path are the parser's
             // continued expression and do not end it.

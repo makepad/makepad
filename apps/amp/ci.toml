@@ -1,0 +1,22 @@
+# CI (devhub ci): [ci] is hand-written settings; the other sections are proofs devhub writes.
+
+[app.linux]
+capture = ""
+date = "2026-11-29"
+digest = "c28234e30c330ade0a6bc6bf6881a6fe130af575accd307ac4dd36c53129c5bd"
+main = "2e04c58129d49fb883ee2571a19942a6c91a8678"
+work = "7fa1275e0132deccc947343965af6db48cac5a47"
+
+[app.macos]
+capture = ""
+date = "2026-12-01"
+digest = "04af8e6f5d1249f8f4ba7388a5fec54247789e96e69a7cd79e25bc0f04c72edb"
+main = "731a428d09757c3d20990dacdc70fedc211c43ac"
+work = "6d2c9f780637b02870c296be911c35a7c424be42"
+
+[app.windows]
+capture = ""
+date = "2026-11-30"
+digest = "5518a23cb9f2435246a037c6e6b0a3762fef3cf77a4d0a70da2ec341e8442886"
+main = "8743c465f1981eb09de9460f1bf575c0a7a07f83"
+work = "6f7a7f9ee7a34afbd792634971dcaf4def2aee49"

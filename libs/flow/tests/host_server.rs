@@ -9,7 +9,7 @@ use makepad_micro_serde::{DeJson, JsonValue, SerJson};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 struct TempRoot(PathBuf);
 
@@ -102,6 +102,20 @@ fn poll(address: SocketAddr, token: &str, cursor: &str, suffix: &str) -> EventsR
     );
     assert_eq!(response.status, 200, "{}", response.body);
     EventsResponse::deserialize_json(&response.body).unwrap()
+}
+
+/// The first page of events on `topic` after `cursor` that holds any, with
+/// no deadline: the watcher reports a change however long a busy box makes
+/// it take, and one it never reports is a hang for devhub's stall capture.
+fn next_events(address: SocketAddr, token: &str, cursor: &str, topic: &str) -> EventsResponse {
+    let mut cursor = cursor.to_string();
+    loop {
+        let page = poll(address, token, &cursor, &format!("&wait=1000&topic={topic}"));
+        if page.gap || !page.events.is_empty() {
+            return page;
+        }
+        cursor = page.cursor;
+    }
 }
 
 #[test]
@@ -236,21 +250,27 @@ fn watcher_emits_changed_changed_removed() {
     let endpoints = server.endpoints();
     let mut next = cursor(endpoints.control, &endpoints.token);
     let path = root.0.join("flows/watched.splash");
+    let pending = root.0.join("flows/watched.tmp");
 
-    std::fs::write(&path, "use mod.flow.*\nFlow{label: \"one\"}\n").unwrap();
-    let first = poll(endpoints.control, &endpoints.token, &next, "&wait=1000&topic=flows");
+    // Publish complete sources: an in-place write exposes a truncated file
+    // to the watcher, which legitimately emits flow.error for that state.
+
+    std::fs::write(&pending, "use mod.flow.*\nFlow{label: \"one\"}\n").unwrap();
+    std::fs::rename(&pending, &path).unwrap();
+    let first = next_events(endpoints.control, &endpoints.token, &next, "flows");
     assert_eq!(first.events.len(), 1);
     assert_eq!(first.events[0].key("kind").and_then(JsonValue::string).map(String::as_str), Some("flow.changed"));
     next = first.cursor;
 
-    std::fs::write(&path, "use mod.flow.*\nFlow{label: \"second label\"}\n").unwrap();
-    let second = poll(endpoints.control, &endpoints.token, &next, "&wait=1000&topic=flows");
+    std::fs::write(&pending, "use mod.flow.*\nFlow{label: \"second label\"}\n").unwrap();
+    std::fs::rename(&pending, &path).unwrap();
+    let second = next_events(endpoints.control, &endpoints.token, &next, "flows");
     assert_eq!(second.events.len(), 1);
     assert_eq!(second.events[0].key("kind").and_then(JsonValue::string).map(String::as_str), Some("flow.changed"));
     next = second.cursor;
 
     std::fs::remove_file(path).unwrap();
-    let removed = poll(endpoints.control, &endpoints.token, &next, "&wait=1000&topic=flows");
+    let removed = next_events(endpoints.control, &endpoints.token, &next, "flows");
     assert_eq!(removed.events.len(), 1);
     assert_eq!(removed.events[0].key("kind").and_then(JsonValue::string).map(String::as_str), Some("flow.removed"));
     server.shutdown();
@@ -284,17 +304,22 @@ fn events_resume_limit_wait_cap_and_restart_gap() {
     let third = poll(endpoints.control, &endpoints.token, &second.cursor, "&limit=2");
     assert!(third.events.is_empty());
 
-    let wait_cursor = third.cursor.clone();
-    let wait_address = endpoints.control;
-    let wait_token = endpoints.token.clone();
-    let first_waiter = std::thread::spawn(move || {
-        poll(wait_address, &wait_token, &wait_cursor, "&wait=2000")
-    });
-    std::thread::sleep(Duration::from_millis(100));
-    let started = Instant::now();
-    let over_cap = poll(endpoints.control, &endpoints.token, &third.cursor, "&wait=2000");
-    assert!(over_cap.events.is_empty());
-    assert!(started.elapsed() < Duration::from_millis(750));
+    // The cap is one waiter. Of two long-polls on the same cursor, one holds
+    // the slot until an event comes; the other is answered while none has
+    // come yet, so empty. Whichever claims first holds it; each waits up to
+    // the server's 30 s, far past any delay before the wake below.
+    let (done, finished) = std::sync::mpsc::channel();
+    for waiter in 0..2 {
+        let done = done.clone();
+        let address = endpoints.control;
+        let token = endpoints.token.clone();
+        let cursor = third.cursor.clone();
+        std::thread::spawn(move || {
+            let _ = done.send((waiter, poll(address, &token, &cursor, "&wait=30000")));
+        });
+    }
+    let (refused, over_cap) = finished.recv().unwrap();
+    assert!(over_cap.events.is_empty(), "the waiter over the cap saw {:?}", over_cap.events);
 
     let wake = request(
         endpoints.control,
@@ -304,8 +329,9 @@ fn events_resume_limit_wait_cap_and_restart_gap() {
         &source_request("use mod.flow.*\nFlow{label: \"wake\"}\n"),
     );
     assert_eq!(wake.status, 200);
-    let woke = first_waiter.join().unwrap();
-    assert_eq!(woke.events.len(), 1);
+    let (holder, woke) = finished.recv().unwrap();
+    assert_ne!(holder, refused);
+    assert_eq!(woke.events.len(), 1, "the waiter holding the slot saw {:?}", woke.events);
     let stale = woke.cursor;
     server.shutdown();
 

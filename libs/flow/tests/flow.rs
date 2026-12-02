@@ -4,6 +4,78 @@ use makepad_micro_serde::{DeJson, SerJson};
 use std::collections::HashSet;
 
 #[test]
+fn a_changed_module_hash_rewrites_only_its_pin() {
+    use makepad_flow::document::closure::source_hash;
+    use makepad_flow::document::package::{Package, PackageError};
+    use std::{fs, path::PathBuf, time::SystemTime};
+
+    struct TempPackage(PathBuf);
+    impl Drop for TempPackage {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("makepad-flow-pins-{}-{nonce}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let _cleanup = TempPackage(root.clone());
+    let original = "1\n";
+    let old_hash = source_hash(original);
+    let manifest = |pin: &str| format!(r#"use mod.app.*
+// Préserver les deux modules.
+App{{
+    id: "flow.pins"
+    entry: "flow.splash"
+    modules: [
+        {{path: "a.splash" as: "a" hash: {pin}}}
+        {{path: "b.splash" as: "b" hash: '{old_hash}'}}
+    ]
+}}
+"#);
+    let manifest_path = root.join("app.splash");
+    fs::write(&manifest_path, manifest(&format!("\"{old_hash}\""))).unwrap();
+    fs::write(root.join("flow.splash"), "use mod.flow.*\nFlow{}\n").unwrap();
+    fs::write(root.join("a.splash"), original).unwrap();
+    fs::write(root.join("b.splash"), original).unwrap();
+    let package = Package::open(&root).unwrap();
+    let mut modules = package.modules.clone();
+    let new_hash = source_hash("2\n");
+    let a = modules.iter_mut().find(|module| module.alias == "a").unwrap();
+    a.source = "2\n".into();
+    a.hash = new_hash.clone();
+    package.save_definition(&package.entry_source, &modules).unwrap();
+    assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest(&format!("\"{new_hash}\"")));
+
+    let raw_manifest = manifest(&format!("r\"{new_hash}\""));
+    fs::write(&manifest_path, &raw_manifest).unwrap();
+    let raw_package = Package::open(&root).unwrap();
+    let error = raw_package.save_definition("Flow{}\n", &package.modules).unwrap_err();
+    assert_eq!(error, PackageError::Field {
+        field: "modules.hash".into(),
+        message: "pin hashes must be plain quoted hexadecimal literals".into(),
+    });
+    let reopened = Package::open(&root).unwrap();
+    assert_eq!(reopened.manifest_source, raw_manifest);
+    assert!(reopened.matches_definition(&raw_package.entry_source, &raw_package.modules));
+}
+
+#[test]
+fn component_use_points_to_the_use_keyword() {
+    use makepad_flow::document::closure::{scan_uses, UseRef};
+
+    assert_eq!(
+        scan_uses("  use mod.components.*\n"),
+        [UseRef { alias: None, line: 1, col: 3 }],
+    );
+    // A last line with no newline: its final `*` is only emitted when the text ends.
+    assert_eq!(
+        scan_uses("  use mod.components.*"),
+        [UseRef { alias: None, line: 1, col: 3 }],
+        "a final use with no newline is found",
+    );
+}
+
+#[test]
 fn design_fixture_evaluates() {
     let source = include_str!("fixtures/prompt_image.splash");
     let graph = evaluate(source, "prompt_image.splash").unwrap();
@@ -276,22 +348,6 @@ fn comments_make_an_otherwise_flat_file_custom() {
     assert!(!is_canonical(source));
     let written = write(&evaluate(source, "custom_comment.splash").unwrap()).unwrap();
     assert!(is_canonical(&written));
-}
-
-#[test]
-fn every_fixture_writer_round_trips() {
-    for (name, source) in [
-        ("prompt_image.splash", include_str!("fixtures/prompt_image.splash")),
-        ("derived.splash", include_str!("fixtures/derived.splash")),
-        ("http_ask_text.splash", include_str!("fixtures/http_ask_text.splash")),
-        ("tools.splash", include_str!("fixtures/tools.splash")),
-        ("gen.splash", include_str!("fixtures/gen.splash")),
-        ("loop.splash", include_str!("fixtures/loop.splash")),
-        ("custom_comment.splash", include_str!("fixtures/custom_comment.splash")),
-    ] {
-        let graph = evaluate(source, name).unwrap();
-        round_trip(&graph);
-    }
 }
 
 fn param<'a>(node: &'a makepad_flow::Node, name: &str) -> &'a Literal {

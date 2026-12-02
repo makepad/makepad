@@ -1,10 +1,9 @@
-// Orbital Lab — a 2001 / Moon station console: matte white moulded panels
+// Orbital Lab — a 1960s-vision space-station console: matte white moulded panels
 // with soft seams and generous radii, flush keys whose edges glow through a
 // light pipe, a black glass screen set deep into the white, and a single
 // red-orange status light. Clinical, bright, calm.
 //
-// Assignments only, over the base templates in `src/hw.rs`
-// (see local/agent_state/skeuomorph/music/STYLE_GUIDE.md).
+// Assignments only, over the base templates in `src/hw.rs`.
 use mod.prelude.widgets_internal.*
 
 // ---- palette: black glass lists, the status red ----
@@ -12,6 +11,13 @@ mod.widgets.hw_palette.screen_bg = #x07080a
 mod.widgets.hw_palette.screen_text = #xe9ecef
 mod.widgets.hw_palette.screen_muted = #x8a929c
 mod.widgets.hw_palette.accent = #xff4a22
+// The sound pictures: quiet to loud (the bars from the floor up), the peak
+// marks, the grid and scale: the station's blue screen, white panel, warning red.
+mod.widgets.hw_palette.picture_low = #x2f6bff
+mod.widgets.hw_palette.picture_mid = #xdfe4ea
+mod.widgets.hw_palette.picture_high = #xff4a22
+mod.widgets.hw_palette.picture_peak = #xff4a22
+mod.widgets.hw_palette.picture_ink = #x8a929c
 
 // ---- the front: matte white moulding, soft panel seams ----
 mod.widgets.HwChassis.draw_bg.ground = #xe9eae7

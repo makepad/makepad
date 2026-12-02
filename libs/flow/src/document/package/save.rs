@@ -501,31 +501,27 @@ fn patch_pins(package: &Package, modules: &[ModuleSource]) -> Result<String, Pac
             .find(|(name, _, _)| name == "hash")
             .unwrap()
             .2;
-        let (row, col) = tokenizer
-            .token_index_to_row_col(token as u32)
-            .ok_or_else(|| field_error("modules.hash", "cannot locate its literal"))?;
-        let line_start = source
-            .split_inclusive('\n')
-            .take(row as usize)
-            .map(str::len)
-            .sum::<usize>();
-        let offset = line_start
-            + source[line_start..]
-                .char_indices()
-                .nth(col as usize)
-                .map_or(0, |(index, _)| index);
-        let end = offset + old.hash.len();
-        let quote = source.as_bytes().get(offset.wrapping_sub(1)).copied();
-        if source.get(offset..end) != Some(old.hash.as_str())
-            || !matches!(quote, Some(b'"' | b'\''))
-            || source.as_bytes().get(end).copied() != quote
-        {
-            return Err(field_error(
+        let span = tokens[token].span();
+        let invalid_pin = || {
+            field_error(
                 "modules.hash",
                 "pin hashes must be plain quoted hexadecimal literals",
-            ));
+            )
+        };
+        let hash_chars = old.hash.chars().count();
+        if span.len() != hash_chars + 2 {
+            return Err(invalid_pin());
         }
-        patches.push((offset, end, new.hash.clone()));
+        let mut chars = source.char_indices();
+        let (open, quote) = chars.nth(span.start).ok_or_else(invalid_pin)?;
+        let (close, last) = chars.nth(hash_chars).ok_or_else(invalid_pin)?;
+        if !matches!(quote, '"' | '\'')
+            || last != quote
+            || source.get(open + 1..close) != Some(old.hash.as_str())
+        {
+            return Err(invalid_pin());
+        }
+        patches.push((open + 1, close, new.hash.clone()));
     }
     patches.sort_by_key(|patch| patch.0);
     if patches.windows(2).any(|pair| pair[0].1 > pair[1].0) {

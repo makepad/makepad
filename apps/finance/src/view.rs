@@ -810,7 +810,7 @@ impl Range {
 /// home's `finance/` directory. The module keeps this; the standalone
 /// window overrides it to a checkout-relative path in `main.rs`.
 fn default_db_path() -> PathBuf {
-    makepad_widgets::makepad_platform::home::makepad_home().join("finance").join("finance.db")
+    makepad_widgets::makepad_platform::home::app_state_home().join("finance").join("finance.db")
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -850,6 +850,8 @@ pub struct Finance {
     /// index plus the running balance after it.
     #[rust]
     rows: Vec<(usize, i64)>,
+    #[rust]
+    row_ids: Vec<Id>,
     #[rust]
     budget_month: MonthKey,
     #[rust]
@@ -903,7 +905,9 @@ impl Finance {
         self.view(cx, ids!(import)).set_visible(cx, false);
 
         self.budget_month = date::month_key(self.today);
-        self.rebuild_rows();
+        if self.rebuild_rows() {
+            self.widget(cx, ids!(ledger_grid)).as_data_grid().rows_moved(cx);
+        }
         self.show_only_current_screen(cx);
         self.chrome_synced = false;
         self.redraw(cx);
@@ -914,7 +918,7 @@ impl Finance {
     /// Recomputed from scratch on every change rather than maintained
     /// incrementally: it is a single pass over a few hundred thousand rows,
     /// which is cheaper than the bugs a cache would buy.
-    fn rebuild_rows(&mut self) {
+    fn rebuild_rows(&mut self) -> bool {
         let needle = self.search.trim().to_lowercase();
         let mut running: std::collections::HashMap<Id, i64> = self
             .ledger
@@ -955,6 +959,10 @@ impl Finance {
         }
         // Newest first, the way every register opens.
         self.rows.reverse();
+        let new: Vec<Id> = self.rows.iter().map(|(index, _)| self.ledger.transactions[*index].id).collect();
+        let moved = rows_moved_between(&self.row_ids, &new);
+        self.row_ids = new;
+        moved
     }
 
     fn earliest(&self) -> Day {
@@ -1344,7 +1352,10 @@ impl Finance {
             Ok((ledger, status)) => {
                 self.status = status;
                 self.ledger = ledger;
-                self.rebuild_rows();
+                self.widget(cx, ids!(budget_grid)).as_data_grid().rows_moved(cx);
+                if self.rebuild_rows() {
+                    self.widget(cx, ids!(ledger_grid)).as_data_grid().rows_moved(cx);
+                }
                 self.set_screen(cx, Screen::Ledger);
             }
             Err(error) => {
@@ -1735,7 +1746,9 @@ impl WidgetMatchEvent for Finance {
         // in memory, so there is no reason to make anyone press Enter.
         if let Some(text) = self.text_input(cx, ids!(search_input)).changed(actions) {
             self.search = text;
-            self.rebuild_rows();
+            if self.rebuild_rows() {
+                self.widget(cx, ids!(ledger_grid)).as_data_grid().rows_moved(cx);
+            }
             self.set_screen(cx, Screen::Ledger);
         }
 
@@ -1752,7 +1765,9 @@ impl WidgetMatchEvent for Finance {
             if item.button(cx, ids!(acc_hit)).clicked(actions) {
                 let picked = accounts.get(index as usize).copied();
                 self.account_filter = if self.account_filter == picked { None } else { picked };
-                self.rebuild_rows();
+                if self.rebuild_rows() {
+                    self.widget(cx, ids!(ledger_grid)).as_data_grid().rows_moved(cx);
+                }
                 self.set_screen(cx, Screen::Ledger);
             }
         }
@@ -1763,6 +1778,7 @@ impl WidgetMatchEvent for Finance {
             match prepared {
                 Ok(state) => {
                     self.import = Some(state);
+                    self.widget(cx, ids!(import_grid)).as_data_grid().rows_moved(cx);
                     self.set_screen(cx, Screen::Import);
                 }
                 Err(error) => {

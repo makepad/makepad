@@ -38,6 +38,7 @@
 
 use crate::lyrics::{self, Timing};
 use crate::worker::{send, Message};
+use makepad_ai_hub::discovery;
 use makepad_ai_hub::job::{self, FixedRouter, FleetRouter, GenRouter, GenerateError, Want};
 use makepad_ai_hub::protocol::{ChatMessageJson, GenerateRequestJson, SongTimingJson, SONG_TIMING_FORMAT};
 use makepad_ai_hub::registry::Domain;
@@ -57,6 +58,10 @@ pub const DEFAULT_REQUEST: &str = "EDM christmas music";
 pub const DEFAULT_MODEL: &str = "yue2-3b";
 /// The writer: Claude Code on the hardened claude-cli hub.
 pub const WRITER_MODEL: &str = "claude-cli";
+/// The Claude model the writer runs. The hub runs exactly the model a
+/// request names (one of `claude_cli::CLAUDE_MODELS`) and refuses a turn
+/// that names none.
+pub const WRITER_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 /// When the next song is not ready as the current one ends, the current
 /// one's last this-many milliseconds play again.
 pub const LOOP_TAIL_MS: u32 = 30_000;
@@ -163,6 +168,9 @@ pub enum AiCommand {
     NewConversation,
     /// List the fleet's music models.
     Models,
+    /// The AI page is shown (`true`) or not: while shown the worker keeps the model list
+    /// current as hubs come and go.
+    Watch(bool),
 }
 
 /// What the worker says. `epoch` is the Next's: the UI drops what belongs
@@ -190,7 +198,7 @@ pub enum AiEvent {
 
 /// Where the conversation is kept: `~/.makepad/amp/ai-music`.
 pub fn session_dir() -> PathBuf {
-    makepad_ai_hub::home::makepad_home().join("amp").join("ai-music")
+    makepad_widgets::makepad_platform::home::app_state_home().join("amp").join("ai-music")
 }
 
 /// Where the songs go: `~/Music/AI music` (the "AI music" playlist).
@@ -494,6 +502,7 @@ pub fn run(rx: Receiver<AiCommand>, epoch: Arc<AtomicU64>, tx: SyncSender<Messag
     if let Some((request, model, minutes, language)) = load_settings(&dir) {
         send(&tx, Message::AiMusic(AiEvent::Restored { request, model, minutes, language }));
     }
+    let mut watch = ModelWatch::default();
     loop {
         let command = match rx.recv_timeout(POLL) {
             Ok(command) => Some(command),
@@ -516,9 +525,23 @@ pub fn run(rx: Receiver<AiCommand>, epoch: Arc<AtomicU64>, tx: SyncSender<Messag
             session.save(&dir);
             send(&tx, Message::AiMusic(AiEvent::Songs(session.songs.clone())));
         }
+        if watch.shown {
+            let heard = heard_nodes();
+            if should_reask(&watch, &heard) {
+                let models = fleet_models();
+                watch.asked(heard, models.is_empty());
+                send(&tx, Message::AiMusic(AiEvent::Models(models)));
+            }
+        }
         match command {
             None => {}
-            Some(AiCommand::Models) => send(&tx, Message::AiMusic(AiEvent::Models(fleet_models()))),
+            Some(AiCommand::Models) => {
+                let heard = heard_nodes();
+                let models = fleet_models();
+                watch.asked(heard, models.is_empty());
+                send(&tx, Message::AiMusic(AiEvent::Models(models)));
+            }
+            Some(AiCommand::Watch(on)) => watch.shown = on,
             Some(AiCommand::NewConversation) => {
                 Session::archive(&dir);
                 session = Session::default();
@@ -653,6 +676,7 @@ fn write_songs_text(
     }
     let ask = GenerateRequestJson {
         model: WRITER_MODEL.to_string(),
+        claude_model: Some(WRITER_CLAUDE_MODEL.to_string()),
         domain: Some("chat".to_string()),
         target_domain: Some("chat".to_string()),
         chat_system: Some(system),
@@ -827,11 +851,58 @@ impl GenRouter for NamingRouter {
     }
 }
 
+/// What the model-list watcher knows of its last ask.
+#[derive(Default)]
+struct ModelWatch {
+    /// The AI page is shown.
+    shown: bool,
+    /// The hubs heard and when the list was last asked for.
+    last: Option<(Vec<u64>, Instant, bool)>,
+}
+
+impl ModelWatch {
+    fn asked(&mut self, heard: Vec<u64>, empty: bool) {
+        self.last = Some((heard, Instant::now(), empty));
+    }
+}
+
+/// An empty list is asked for again after this, a list after the longer one.
+const MODELS_RETRY: Duration = Duration::from_secs(5);
+const MODELS_STALE: Duration = Duration::from_secs(30);
+
+/// Whether the model list is asked for now: while the page is shown, at first, when the
+/// set of heard hubs changed, when the list came back empty (the hubs may still be
+/// starting) and every so often since a hub can turn a model on without changing the set.
+fn should_reask(watch: &ModelWatch, heard: &[u64]) -> bool {
+    if !watch.shown {
+        return false;
+    }
+    let Some((then, at, empty)) = &watch.last else { return true };
+    then.as_slice() != heard || at.elapsed() >= if *empty { MODELS_RETRY } else { MODELS_STALE }
+}
+
+/// The ids of the hubs heard on the LAN now, sorted. A set lookup, no network.
+fn heard_nodes() -> Vec<u64> {
+    let mut ids: Vec<u64> = discovery::start_listener().nodes().into_iter().map(|n| n.node_id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Starts the discovery listener and, when it started less than one beacon expiry ago and
+/// has heard no hub, waits for the first beacon (or the expiry) so a job at startup does not
+/// fail before the hubs had a round to be heard.
+fn settle_discovery() {
+    while heard_nodes().is_empty() && discovery::listener_age().is_some_and(|age| age < discovery::BEACON_EXPIRY) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The claude-cli hub: the first pinned hub (`MAKEPAD_AI_HUB`, the client's `pinned`
 /// file) that serves it, else a hub heard on the LAN that does (an AI Hub app with Claude
 /// on beacons like any hub). The reason says which: no AI Hub running at the pin, or one
 /// running without Claude turned on.
 fn writer_hub() -> Result<String, String> {
+    settle_discovery();
     let pins = makepad_ai_hub::hub_order::pinned_bases();
     let mut down = Vec::new();
     let mut without = Vec::new();
@@ -1023,6 +1094,9 @@ pub struct AiMode {
     /// The uri last seen playing, and whether it was an AI song.
     pub last_uri: Option<String>,
     pub last_was_ai: bool,
+    /// The folders of AI songs this run asked the library to look in
+    /// ([`AiMode::folders_to_add`]).
+    pub folders_asked: Vec<String>,
 }
 
 impl Default for AiMode {
@@ -1043,6 +1117,7 @@ impl Default for AiMode {
             conversation: String::new(),
             last_uri: None,
             last_was_ai: false,
+            folders_asked: Vec::new(),
         }
     }
 }
@@ -1095,6 +1170,26 @@ impl AiMode {
     pub fn is_ai(&self, uri: &str) -> bool {
         self.made().any(|s| uri_of(&s.path) == uri)
     }
+
+    /// The folders the made songs lie in that the library does not look in
+    /// (`folders`, the added ones), each asked for once a run. The AI list
+    /// plays from the library, so its songs' folders belong in it, as a song
+    /// made here adds its own. The list is the machine's (`session_dir`) and
+    /// a library is a start's: an Amp with a library of its own (one started
+    /// from the Dock, beside a checkout's) would otherwise list songs that
+    /// never play.
+    pub fn folders_to_add(&mut self, folders: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for song in self.songs.iter().filter(|s| !s.path.is_empty()) {
+            let Some(folder) = Path::new(&song.path).parent().map(|p| p.to_string_lossy().into_owned()).filter(|f| !f.is_empty()) else { continue };
+            let listed = folders.iter().any(|added| crate::local::within(&folder, added));
+            if !listed && !out.contains(&folder) && !self.folders_asked.contains(&folder) {
+                out.push(folder);
+            }
+        }
+        self.folders_asked.extend(out.iter().cloned());
+        out
+    }
 }
 
 /// The library uri of a song file.
@@ -1104,6 +1199,22 @@ pub fn uri_of(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_list_is_asked_again_when_hubs_change_or_it_is_empty() {
+        use super::*;
+        let ago = |secs: u64, heard: Vec<u64>, empty| Some((heard, Instant::now() - Duration::from_secs(secs), empty));
+        let watch = |shown, last| ModelWatch { shown, last };
+        assert!(!should_reask(&watch(false, None), &[1]), "page hidden");
+        assert!(should_reask(&watch(true, None), &[]), "page just shown");
+        assert!(!should_reask(&watch(true, ago(1, vec![1], false)), &[1]), "fresh list, same hubs");
+        assert!(should_reask(&watch(true, ago(1, vec![1], false)), &[1, 2]), "a hub came");
+        assert!(should_reask(&watch(true, ago(1, vec![1, 2], false)), &[1]), "a hub went");
+        assert!(!should_reask(&watch(true, ago(1, vec![], true)), &[]), "empty, asked a moment ago");
+        assert!(should_reask(&watch(true, ago(6, vec![], true)), &[]), "empty, retried");
+        assert!(!should_reask(&watch(true, ago(6, vec![1], false)), &[1]), "full list is not retried that soon");
+        assert!(should_reask(&watch(true, ago(31, vec![1], false)), &[1]), "stale list");
+    }
+
     use super::*;
 
     #[test]
@@ -1114,6 +1225,19 @@ mod tests {
         let without = writer_missing(&pins, &[], &["192.0.2.91".into()]);
         assert!(without.contains("runs without Claude"), "{without}");
         assert!(writer_missing(&[], &[], &[]).contains("AI Hub not running"));
+    }
+
+    /// The AI list another start of Amp made, whose folder this library
+    /// does not look in, asks for that folder once; a folder the library
+    /// looks in (or lies in one it does) is not asked for.
+    #[test]
+    fn the_ai_lists_folder_joins_the_library() {
+        let song = |path: &str| SongPrompt { path: path.into(), ..SongPrompt::default() };
+        let mut ai = AiMode { songs: vec![song("/m/AI music/a.ogg"), song(""), song("/m/AI music/b.ogg"), song("/x/c.ogg")], ..AiMode::default() };
+        assert_eq!(ai.folders_to_add(&["/x".into()]), ["/m/AI music"], "an unlisted folder, once; the song being made has none");
+        assert_eq!(ai.folders_to_add(&[]), ["/x"], "each asked once a run");
+        let mut fresh = AiMode { songs: ai.songs.clone(), ..AiMode::default() };
+        assert!(fresh.folders_to_add(&["/m".into(), "/x/".into()]).is_empty(), "inside added folders");
     }
 
     #[test]
@@ -1198,63 +1322,6 @@ mod tests {
         session.songs.push(SongPrompt { title: "T".into(), seconds: Some(1.5), ..Default::default() });
         let back = Session::deserialize_json(&session.serialize_json()).unwrap();
         assert_eq!(back, session);
-    }
-
-    /// The whole path on the real fleet: the writer on the pinned claude-cli
-    /// hub, the song on a GPU node, the timed lyrics, the tagged file. Run on
-    /// a pool node: `AMP_AI_LIVE=1 MAKEPAD_AI_HUB=<claude-cli hub> HOME=<scratch>
-    /// cargo test --release -p makepad-app-amp live_song -- --ignored --nocapture`
-    /// (AMP_AI_LIVE_REQUEST / _MINUTES / _LANGUAGE / _MODEL change the ask;
-    /// AMP_AI_LIVE_NODE renders on that one hub instead of the fleet's pick,
-    /// for testing a hub build).
-    #[test]
-    #[ignore]
-    fn live_song_through_the_fleet() {
-        if std::env::var_os("AMP_AI_LIVE").is_none() {
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("amp-ai-live-{}", std::process::id()));
-        let mut session = Session::default();
-        let (tx, rx) = std::sync::mpsc::sync_channel(4096);
-        let model = std::env::var("AMP_AI_LIVE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-        let asked = std::env::var("AMP_AI_LIVE_REQUEST").unwrap_or_else(|_| DEFAULT_REQUEST.to_string());
-        let minutes: u32 = std::env::var("AMP_AI_LIVE_MINUTES").ok().and_then(|m| m.parse().ok()).unwrap_or(1);
-        let language = std::env::var("AMP_AI_LIVE_LANGUAGE").unwrap_or_else(|_| "Dutch".to_string());
-        let started = Instant::now();
-        for n in 0..2 {
-            let request = if n == 0 { asked.clone() } else { format!("{asked}, a wide variety: something very different from the last song") };
-            let job = Job { epoch: 0, id: n, tx: tx.clone() };
-            let (_, written) = write_songs_text(&mut session, &dir, &request, &model, minutes, &language, std::slice::from_ref(&job), &|| false).unwrap_or_else(|e| panic!("{e}")).remove(0);
-            let route: Arc<dyn GenRouter> = match std::env::var("AMP_AI_LIVE_NODE") {
-                Ok(node) => Arc::new(FixedRouter(node)),
-                Err(_) => Arc::new(FleetRouter { installed_only: true }),
-            };
-            let song = render_song(written, minutes, &job, &|| false, route).unwrap_or_else(|e| panic!("{e}"));
-            let bytes = std::fs::read(&song.path).unwrap();
-            assert!(bytes.starts_with(b"OggS"));
-            println!("LIVE record {n}: {}", song.song.serialize_json());
-            assert!(song.song.synced.is_some() && song.song.timing.is_some());
-            let decoded = makepad_audio_decode::decode_any(&bytes).unwrap();
-            println!(
-                "LIVE song {n}: \"{}\" {:.1} s audio, rendered on {}, file {}",
-                song.song.title,
-                decoded.frames() as f64 / decoded.rate as f64,
-                song.song.made_on,
-                song.path
-            );
-            println!("LIVE style {n}: {}", song.song.prompt);
-        }
-        let mut stages = 0;
-        while let Ok(message) = rx.try_recv() {
-            if let Message::AiMusic(AiEvent::Stage { .. }) = message {
-                stages += 1;
-            }
-        }
-        assert!(stages > 0);
-        assert_eq!(session.songs.len(), 2);
-        assert_eq!(session.turns.len(), 4);
-        assert_ne!(session.songs[0].title, session.songs[1].title);
-        println!("LIVE total {:.1} s; conversation:\n{}", started.elapsed().as_secs_f64(), session.render());
     }
 
     #[test]

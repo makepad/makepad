@@ -76,9 +76,6 @@ pub struct Shared {
     base_ms: AtomicU64,
     /// The `seq` of the play the base belongs to.
     base_seq: AtomicU64,
-    /// Sound is processed (the visualizer sees it) but not played: test
-    /// runs set `MUSIC_MUTE` so they never sound on the machine's speakers.
-    muted: bool,
 }
 
 impl Shared {
@@ -95,7 +92,6 @@ impl Shared {
             base_frame: AtomicU64::new(0),
             base_ms: AtomicU64::new(0),
             base_seq: AtomicU64::new(0),
-            muted: std::env::var_os("MUSIC_MUTE").is_some(),
         })
     }
 
@@ -181,12 +177,8 @@ impl Output {
             self.chain.process(block, &FrameInfo { sample_rate: device_rate, channels: 2, frames: count, host_time: 0 });
             for channel in 0..channels {
                 let out = &mut buffer.channel_mut(channel)[done..done + count];
-                if self.shared.muted {
-                    out.fill(0.0);
-                } else {
-                    for (frame, sample) in out.iter_mut().enumerate() {
-                        *sample = device_sample(block, frame, channel, channels);
-                    }
+                for (frame, sample) in out.iter_mut().enumerate() {
+                    *sample = device_sample(block, frame, channel, channels);
                 }
             }
             done += count;

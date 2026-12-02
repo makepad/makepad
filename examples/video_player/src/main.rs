@@ -13,6 +13,11 @@
 //!  - a file dropped on the window plays.
 //!
 //! `--mute` (or a hidden test run, `MAKEPAD_HIDE_WINDOWS=1`) starts muted.
+//! `--session <file>` plays a local MP4 or MOV through `makepad-mp4-session`
+//! (our own demuxer and a named decoder) instead of the platform's player; it
+//! takes a local path only, and with a URL it logs and opens nothing.
+//! `--paused` pauses in the same event as the open, while the player is still
+//! preparing, so the first picture holds and the controls show play.
 
 pub use makepad_widgets;
 
@@ -89,7 +94,35 @@ impl App {
         if hidden || args.iter().any(|arg| arg == "--mute") {
             player.set_muted(cx, true);
         }
-        player.open(cx, &source);
+        if args.iter().any(|arg| arg == "--session") {
+            self.play_through_session(cx, &source);
+        } else {
+            player.open(cx, &source);
+        }
+        if args.iter().any(|arg| arg == "--paused") {
+            player.pause(cx);
+        }
+    }
+
+    /// `--session`: the file goes through our own demuxer and decoder, as a
+    /// registered playback session, never through the platform's player.
+    fn play_through_session(&self, cx: &mut Cx, source: &str) {
+        if source.contains("://") {
+            log!("--session plays a local file only; {source} is a URL, so nothing is opened");
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use makepad_mp4_session::{Mp4Session, Mp4SessionOptions};
+            let session = Mp4Session::open(std::path::Path::new(source), Mp4SessionOptions::default(), &cx.thread_spawner());
+            let id = makepad_widgets::makepad_platform::register_media_playback_session(Box::new(session));
+            self.player(cx).play_playback_session(cx, id);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+            log!("--session is not available on the web; {source} is not opened");
+        }
     }
 }
 

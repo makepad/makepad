@@ -25,6 +25,8 @@ script_mod! {
                 body +: {
                     padding: 0 margin: 0 spacing: 0
                     ide := IdeShell{}
+                    // Hover tips (a formula the math subset cannot typeset).
+                    layers := OverlayLayers{}
                 }
             }
         }
@@ -37,21 +39,24 @@ pub struct App {
     ui: WidgetRef,
 }
 
-/// `makepad-app-code [FOLDER] [--approve ask|allowlist|auto] [--context N]`:
-/// the folder defaults to the current directory.
-fn config_from_args() -> AgentConfig {
+/// `makepad-app-code [FOLDER] [FILE ...] [--approve ask|allowlist|auto] [--context N]`:
+/// the folder defaults to the first file's folder, or the home folder without
+/// files. The files open as tabs; one outside the folder is left out.
+fn config_from_args() -> (AgentConfig, Vec<String>) {
     if makepad_code_agent::mock::presentation() {
-        return AgentConfig {
+        let config = AgentConfig {
             root: PathBuf::from("demo"),
-            context_tokens: 16384,
+            context_tokens: None,
             model: None,
             approval: ApprovalMode::Allowlist,
             session_dir: None,
         };
+        return (config, Vec::new());
     }
     let mut root: Option<PathBuf> = None;
+    let mut files: Vec<PathBuf> = Vec::new();
     let mut approval = ApprovalMode::Allowlist;
-    let mut context_tokens = 16384u32;
+    let mut context_tokens = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -62,24 +67,32 @@ fn config_from_args() -> AgentConfig {
                     _ => ApprovalMode::Allowlist,
                 }
             }
-            "--context" => context_tokens = args.next().and_then(|v| v.parse().ok()).unwrap_or(context_tokens),
-            other if !other.starts_with("--") => root = Some(other.into()),
+            "--context" => context_tokens = args.next().and_then(|v| v.parse().ok()).or(context_tokens),
+            other if !other.starts_with("--") => {
+                let path = PathBuf::from(other);
+                if path.is_file() {
+                    files.push(path.canonicalize().unwrap_or(path));
+                } else {
+                    root = Some(path);
+                }
+            }
             _ => {}
         }
     }
     // run from git stores (makepad run), a relative folder is one of the virtual workspace
-    let root = match (root, std::env::var_os("MAKEPAD_RUN_WORKSPACE").filter(|w| !w.is_empty())) {
+    let root = match (root, std::env::var_os("RELAX_WORKSPACE").filter(|w| !w.is_empty())) {
         (Some(r), Some(ws)) if r.is_relative() => PathBuf::from(ws).join(r),
-        (root, _) => root.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into())),
+        (Some(root), _) => root,
+        (None, _) => match files.first().and_then(|f| f.parent()) {
+            Some(folder) => folder.to_path_buf(),
+            None => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| ".".into()),
+        },
     };
-    let session_dir = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".makepad/code/sessions"));
-    AgentConfig {
-        root: root.canonicalize().unwrap_or(root),
-        context_tokens,
-        model: None,
-        approval,
-        session_dir,
-    }
+    let root = root.canonicalize().unwrap_or(root);
+    let files = files.iter().filter_map(|f| f.strip_prefix(&root).ok()).map(|f| f.to_string_lossy().replace('\\', "/")).collect();
+    let session_dir = state_home().map(|home| home.join(".makepad/code/sessions"));
+    let config = AgentConfig { root, context_tokens, model: None, approval, session_dir };
+    (config, files)
 }
 
 impl MatchEvent for App {
@@ -87,7 +100,8 @@ impl MatchEvent for App {
         pictures::install();
         // The chat tab starts the agent from the workspace when it is first
         // drawn; the panels read the root and the file index from it.
-        ide::Workspace::install(cx, config_from_args());
+        let (config, files) = config_from_args();
+        ide::Workspace::install(cx, config, files);
     }
 }
 
@@ -108,4 +122,11 @@ impl AppMain for App {
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
     }
+}
+
+/// The home folder Code keeps its own state below (`.makepad/code`): an absolute
+/// `MAKEPAD_TEST_HOME` for a test instance, as `makepad_platform::home::app_state_home`
+/// keeps an app's own state, else `HOME`, as before.
+pub(crate) fn state_home() -> Option<PathBuf> {
+    std::env::var_os("MAKEPAD_TEST_HOME").map(PathBuf::from).filter(|home| home.is_absolute()).or_else(|| std::env::var_os("HOME").map(PathBuf::from))
 }

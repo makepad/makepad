@@ -1,0 +1,30 @@
+# Looper plays a fireplace clip on repeat in a black, chromeless window.
+# Open a clip with `looper <path>`. Space pauses and resumes, Left/Right
+# seek five seconds (Shift for thirty), Up/Down adjust volume, M toggles
+# mute and Q quits. The glass controls fade away during playback.
+# Sound is on by default. Use --mute for a silent start.
+
+[package]
+name = "makepad-app-looper"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+default-run = "makepad-app-looper"
+
+[lib]
+name = "makepad_app_looper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "makepad-app-looper"
+path = "src/main.rs"
+
+[features]
+default = ["tweaker"]
+# The design overlay (Shift+F10 with the dev overlays on). On for development
+# builds; the Runner's releases build without it (--no-default-features).
+tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widgets/dock", "makepad-widgets/fab"]
+
+[dependencies]
+makepad-widgets = { path = "../../widgets", default-features = false, features = ["media"] }
+makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = true }

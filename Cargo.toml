@@ -34,6 +34,7 @@ workspace.members = [
     "libs/xatlas",
     # Editable polygon topology and worker-owned model documents.
     # === examples ===
+    "examples/layout_probe",
     # === digital-fabrication product ===
     # === xr app ===
     # === own SQLite-format database engine (P0 reader, sqlq CLI) ===

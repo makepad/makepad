@@ -740,8 +740,8 @@ impl MpSheets {
         script_apply_eval!(cx, name, {width: #(if phone { 64.0 } else { 76.0 }) height: #(if phone { 48.0 } else { 22.0 })});
         let mut fx = self.view.widget(cx, ids!(fx_label));
         script_apply_eval!(cx, fx, {width: #(if phone { 24.0 } else { 16.0 })});
-        // A placeholder draws with word wrap (the typed text does not), so
-        // the phone gets one that fits its field on one line.
+        // A placeholder that doesn't fit its field ends in "…", so the
+        // phone gets a shorter one that fits.
         if let Some(mut field) = self.view.text_input(cx, ids!(formula_input)).borrow_mut() {
             let hint = if portrait { "Value or =formula" } else { "Enter a value, or = to start a formula" };
             field.set_empty_text(cx, hint.to_string());
@@ -869,6 +869,7 @@ impl MpSheets {
             Some("Delete sheet") => {
                 let i = self.wb.active;
                 self.wb.remove_sheet(i);
+                self.grid(cx).rows_moved(cx);
                 self.widths_applied = false;
                 self.status = "Sheet removed".into();
                 self.after_model_change(cx);
@@ -1019,20 +1020,28 @@ impl MpSheets {
     }
 
     fn undo(&mut self, cx: &mut Cx) {
+        let active = self.wb.active;
         self.status = if self.wb.undo() {
             "Undo".into()
         } else {
             "Nothing to undo".into()
         };
+        if self.wb.active != active {
+            self.grid(cx).rows_moved(cx);
+        }
         self.after_model_change(cx);
     }
 
     fn redo(&mut self, cx: &mut Cx) {
+        let active = self.wb.active;
         self.status = if self.wb.redo() {
             "Redo".into()
         } else {
             "Nothing to redo".into()
         };
+        if self.wb.active != active {
+            self.grid(cx).rows_moved(cx);
+        }
         self.after_model_change(cx);
     }
 
@@ -1050,6 +1059,7 @@ impl MpSheets {
         let grid = self.grid(cx);
         grid.set_selection(cx, Some(GridSelection::single(0, 0)));
         grid.scroll_cell_into_view(cx, 0, 0);
+        grid.rows_moved(cx);
     }
 
     fn paste_clipboard(&mut self, cx: &mut Cx, text: &str) {
@@ -1305,6 +1315,7 @@ impl MpSheets {
 
     fn new_sheet_doc(&mut self, cx: &mut Cx) {
         self.wb = Workbook::default();
+        self.grid(cx).rows_moved(cx);
         self.widths_applied = false;
         self.status = "New workbook".into();
         self.grid(cx).set_selection(cx, Some(GridSelection::single(0, 0)));
@@ -1849,6 +1860,9 @@ impl Widget for MpSheets {
         // sheet tabs
         for i in 0..MAX_TABS {
             if i < self.wb.sheets.len() && self.tab_button(cx, i).clicked(actions) {
+                if i != self.wb.active {
+                    self.grid(cx).rows_moved(cx);
+                }
                 self.wb.active = i;
                 self.widths_applied = false;
                 self.status = format!("Sheet {}", self.wb.sheets[i].name);
@@ -1858,6 +1872,7 @@ impl Widget for MpSheets {
         if self.view.button(cx, ids!(add_tab)).clicked(actions) {
             if self.wb.sheets.len() < MAX_TABS {
                 self.wb.add_sheet();
+                self.grid(cx).rows_moved(cx);
                 self.widths_applied = false;
                 self.status = "New sheet".into();
                 self.after_model_change(cx);
@@ -1869,6 +1884,7 @@ impl Widget for MpSheets {
         if self.view.button(cx, ids!(del_tab)).clicked(actions) {
             let i = self.wb.active;
             self.wb.remove_sheet(i);
+            self.grid(cx).rows_moved(cx);
             self.widths_applied = false;
             self.status = "Sheet removed".into();
             self.after_model_change(cx);
@@ -1931,6 +1947,53 @@ mod tests {
         overlay.end(&mut cx2d);
         root.end(&mut cx2d);
         cx2d.end_pass(&pass);
+    }
+
+    #[test]
+    fn a_new_workbook_retires_the_grid_parts() {
+        use a11y_tree::{mirror::Tree, Node, NodeId, Role};
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut view = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::theme::install(vm);
+            script_mod(vm);
+            MpSheets::script_new_with_default(vm)
+        });
+        cx.a11y.set_consumers(a11y_tree::consumer::TEST);
+        let window = WindowHandle::new(&mut cx);
+        let window_uid = WidgetUid::new();
+        let mut tree = Tree::new();
+        let mut draw_a1 = |cx: &mut Cx, view: &mut MpSheets| {
+            cx.a11y.begin_frame();
+            let token = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(window.window_id());
+            draw_at(cx, view, dvec2(402.0, 794.0));
+            cx.a11y.end_window();
+            cx.a11y.end_node(token, Node { role: Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(Area::Empty, |_| None, |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |_| None, |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); });
+            cx.a11y = a11y;
+
+            let grid = NodeId::widget(view.grid(cx).widget_uid().0);
+            tree.children(grid)
+                .flat_map(|row| tree.children(row.id))
+                .find(|node| node.role == Role::Cell && node.table.is_some_and(|t| (t.row, t.col) == (0, 0)))
+                .expect("the grid publishes cell A1").id
+        };
+
+        let old = draw_a1(&mut cx, &mut view);
+        assert!(cx.a11y.action_part_key(old).is_some(), "the original A1 accepts part actions");
+        view.new_sheet_doc(&mut cx);
+        assert_eq!(cx.a11y.action_part_key(old), None, "a new workbook retires A1 before redraw");
+        let fresh = draw_a1(&mut cx, &mut view);
+        assert_ne!(fresh, old, "the new workbook publishes a different id for A1");
+        view.paste_clipboard(&mut cx, "edited");
+        assert_eq!(view.wb.sheet().display((0, 0)), "edited", "the paste edits A1");
+        assert_eq!(draw_a1(&mut cx, &mut view), fresh, "editing A1 preserves its published id");
     }
 
     /// Rotating the phone (or resizing the window) re-dimensions the chrome

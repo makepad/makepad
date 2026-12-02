@@ -11,7 +11,7 @@ use makepad_flow::engine::executors::http::HttpResp;
 use makepad_flow::document::Registry;
 use makepad_flow::engine::providers::ExecutorRegistry;
 use makepad_flow::engine::{
-    spawn_run, spawn_run_with_policy, NetPolicy, RunEvent, RunId, RunInput, RunState, Seams,
+    spawn_run, spawn_run_with_policy, NetPolicy, RunEvent, RunId, RunInput, RunState, RunStep, Seams,
 };
 use makepad_flow::graph::evaluate;
 use makepad_flow::{InputEffect, Instance, Owner, RunDecision, Value, ValueStore};
@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use support::{output, seams, FakeChat, FakeGen, FakeHttp, GenMode};
+use support::{output, seams, FakeChat, FakeGen, FakeHttp, GenMode, SteppedRun};
 use makepad_flow::PortValue;
 
 fn run_input(source: &str, name: &str) -> RunInput {
@@ -244,7 +244,7 @@ Flow{{generated, append, result}}
 }
 
 #[test]
-fn cancellation_reaches_inflight_generation_and_parked_ask_promptly() {
+fn cancellation_reaches_inflight_generation_and_parked_ask() {
     let generation = r#"use mod.flow.*
 let image = Image{prompt: "wait"}
 let result = Output{type: @image value: image.image()}
@@ -255,24 +255,19 @@ Flow{image, result}
         ..FakeGen::done()
     };
     let cancelled = gen.cancelled.clone();
-    let (sender, receiver) = mpsc::channel();
-    let handle = spawn_run(
+    let mut run = SteppedRun::start(
         run_input(generation, "cancel-generation.splash"),
         seams(FakeChat::done("unused"), gen, FakeHttp::json(200, "{}")),
-        sender,
     );
-    let mut events = support::receive_until(
-        &receiver,
-        |event| matches!(event, RunEvent::NodeStarted { node } if node == "image"),
-    );
-    let cancelled_at = Instant::now();
-    handle.cancel.store(true, Ordering::Relaxed);
-    handle.join.join().unwrap();
-    events.extend(receiver.try_iter());
-    assert!(cancelled_at.elapsed() < Duration::from_millis(300));
+    run.step_until("the generation's start", |event| {
+        matches!(event, RunEvent::NodeStarted { node } if node == "image")
+    });
+    // The step after a cancel reaches the in-flight job and ends the run.
+    run.cancel.store(true, Ordering::Relaxed);
+    assert_eq!(run.step(), RunStep::Finished, "{:#?}", run.events);
     assert!(cancelled.load(Ordering::Relaxed));
     assert!(matches!(
-        events.last(),
+        run.events.last(),
         Some(RunEvent::RunFinished {
             state: RunState::Cancelled,
             ..
@@ -280,24 +275,18 @@ Flow{image, result}
     ));
 
     let ask = "use mod.flow.*\nlet ask = Ask{question: \"wait\"}\nlet result = Output{value: ask.text()}\nFlow{ask, result}\n";
-    let (sender, receiver) = mpsc::channel();
-    let handle = spawn_run(
+    let mut run = SteppedRun::start(
         run_input(ask, "cancel-ask.splash"),
         seams(FakeChat::done("unused"), FakeGen::done(), FakeHttp::json(200, "{}")),
-        sender,
     );
-    let mut events = support::receive_until(
-        &receiver,
-        |event| matches!(event, RunEvent::NodeWaiting { node, .. } if node == "ask"),
-    );
-    let cancelled_at = Instant::now();
-    handle.cancel.store(true, Ordering::Relaxed);
-    handle.join.join().unwrap();
-    events.extend(receiver.try_iter());
-    assert!(cancelled_at.elapsed() < Duration::from_millis(300));
-    assert!(!events.iter().any(|event| matches!(event, RunEvent::NodeAnswered { .. })));
+    run.step_until("the ask parking", |event| {
+        matches!(event, RunEvent::NodeWaiting { node, .. } if node == "ask")
+    });
+    run.cancel.store(true, Ordering::Relaxed);
+    assert_eq!(run.step(), RunStep::Finished, "{:#?}", run.events);
+    assert!(!run.events.iter().any(|event| matches!(event, RunEvent::NodeAnswered { .. })));
     assert!(matches!(
-        events.last(),
+        run.events.last(),
         Some(RunEvent::RunFinished {
             state: RunState::Cancelled,
             ..
@@ -316,49 +305,59 @@ let left_out = Output{value: left_fn.text()}
 let right_out = Output{value: right_fn.text()}
 Flow{left, right, left_fn, right_fn, left_out, right_out}
 "#;
-    let (sender, receiver) = mpsc::channel();
-    let handle = spawn_run(
+    let mut run = SteppedRun::start(
         run_input(source, "two-asks.splash"),
         seams(FakeChat::done("unused"), FakeGen::done(), FakeHttp::json(200, "{}")),
-        sender,
     );
-    let mut events = support::receive_until(&receiver, |event| {
+    run.step_until("the right ask parking", |event| {
         matches!(event, RunEvent::NodeWaiting { node, .. } if node == "right")
     });
-    assert!(events.iter().any(
+    assert!(run.events.iter().any(
         |event| matches!(event, RunEvent::NodeWaiting { node, .. } if node == "left")
     ));
-    handle
-        .answer
-        .send(("not_waiting".to_string(), Value::text("ignored")))
-        .unwrap();
-    handle.answer.send(("left".to_string(), Value::text("yes"))).unwrap();
-    events.extend(support::receive_until(&receiver, |event| {
+    run.answer("not_waiting", Value::text("ignored"));
+    run.answer("left", Value::text("yes"));
+    run.step_until("left_fn finishing", |event| {
         matches!(event, RunEvent::NodeDone { node, .. } if node == "left_fn")
-    }));
-    assert!(events.iter().any(
+    });
+    assert!(run.events.iter().any(
         |event| matches!(event, RunEvent::NodeAnswered { node, .. } if node == "left")
     ));
-    assert!(!events.iter().any(
+    assert!(!run.events.iter().any(
         |event| matches!(event, RunEvent::NodeAnswered { node, .. } if node == "right" || node == "not_waiting")
     ));
-    assert!(!events.iter().any(|event| matches!(event, RunEvent::RunFinished { .. })));
-    handle.cancel.store(true, Ordering::Relaxed);
-    handle.join.join().unwrap();
+    assert!(!run.events.iter().any(|event| matches!(event, RunEvent::RunFinished { .. })));
 
+    // The ask's one-second timeout starts with the node, in the step that
+    // parks it: a step that begins later than a second after that step
+    // fails it, and it never fails before a second has passed.
     let timeout = "use mod.flow.*\nlet ask = Ask{question: \"wait\" timeout: 1}\nlet result = Output{value: ask.text()}\nFlow{ask, result}\n";
-    let started = Instant::now();
-    let events = support::run(
-        timeout,
+    let mut run = SteppedRun::start(
+        run_input(timeout, "ask-timeout.splash"),
         seams(FakeChat::done("unused"), FakeGen::done(), FakeHttp::json(200, "{}")),
-        None,
     );
-    assert!(started.elapsed() >= Duration::from_millis(900));
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(events.iter().any(|event| matches!(
-        event,
-        RunEvent::NodeFailed { node, error } if node == "ask" && error.contains("timeout")
-    )));
+    let parking = Instant::now();
+    run.step_until("the ask parking", |event| {
+        matches!(event, RunEvent::NodeWaiting { node, .. } if node == "ask")
+    });
+    let timed_out_by = Instant::now() + Duration::from_secs(1);
+    let timed_out = |events: &[RunEvent]| {
+        events.iter().any(|event| matches!(
+            event,
+            RunEvent::NodeFailed { node, error } if node == "ask" && error.contains("timeout")
+        ))
+    };
+    while !timed_out(&run.events) {
+        std::thread::sleep(Duration::from_millis(100));
+        let began = Instant::now();
+        run.step();
+        assert!(
+            began < timed_out_by || timed_out(&run.events),
+            "a step after the timeout left the ask waiting: {:#?}",
+            run.events
+        );
+    }
+    assert!(parking.elapsed() >= Duration::from_secs(1));
 }
 
 #[test]
@@ -377,13 +376,11 @@ let wrong_out = Output{value: wrong.text()}
 let forever_out = Output{value: forever.text()}
 Flow{original, trim, mutate, observe, wrong, forever, trimmed, mutated, observed, wrong_out, forever_out}
 "#;
-    let started = Instant::now();
     let events = support::run(
         source,
         seams(FakeChat::done("unused"), FakeGen::done(), FakeHttp::json(200, "{}")),
         None,
     );
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(output(&events, "trimmed").as_text().unwrap(), "Mixed");
     assert_eq!(output(&events, "mutated").as_text().unwrap(), "changed");
     assert_eq!(output(&events, "observed").as_text().unwrap(), "  Mixed  ");

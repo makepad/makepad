@@ -11,6 +11,12 @@ license = "MIT OR Apache-2.0"
 description = "Makepad Code: a local coding agent with a GPU-rendered workspace"
 default-run = "makepad-app-code"
 
+# The platforms Code is built for (devhub ci reads this; one place): the desktop.
+# Its agent (makepad-code-agent) drives apps and runs through makepad-remote, which is native only
+# (unix sockets, TLS, process control); not meant for a browser.
+[package.metadata.makepad]
+platforms = ["desktop"]
+
 [[bin]]
 name = "makepad-app-code"
 path = "src/main.rs"
@@ -19,6 +25,8 @@ path = "src/main.rs"
 makepad-code-agent = { path = "agent" }
 makepad-widgets = { path = "../../widgets", default-features = false, features = ["glass", "rich_text", "data", "dock"] }
 makepad-code-editor = { path = "../../code_editor" }
+# The final view of a Markdown file.
+makepad-markdown-editor = { path = "../../widgets/families/markdown_editor" }
 # The terminal tabs: the terminal app's widget and PTY, as a library.
 makepad-app-terminal = { path = "../terminal", default-features = false }
 makepad-regex = { path = "../../libs/regex" }

@@ -1,9 +1,8 @@
-// Brushed Aluminium — a Braun-era hi-fi: a satin brushed-aluminium front,
+// Brushed Aluminium — a 1960s hi-fi: a satin brushed-aluminium front,
 // light aluminium key caps with dark printed glyphs, black anodised screen
 // surround, dark display glass for the lists, orange indicator light.
 //
-// A style is assignments only, over the base templates in `src/hw.rs`
-// (see local/agent_state/skeuomorph/music/STYLE_GUIDE.md). Save the file and
+// A style is assignments only, over the base templates in `src/hw.rs`. Save the file and
 // a pinned instance (`--style brushed`) restyles within half a second.
 use mod.prelude.widgets_internal.*
 
@@ -12,6 +11,13 @@ mod.widgets.hw_palette.screen_bg = #x15171a
 mod.widgets.hw_palette.screen_text = #xe4e6e8
 mod.widgets.hw_palette.screen_muted = #x8b9098
 mod.widgets.hw_palette.accent = #xff8a2b
+// The sound pictures: quiet to loud (the bars from the floor up), the peak
+// marks, the grid and scale: steel grey, the orange signal, warm white.
+mod.widgets.hw_palette.picture_low = #x6c7480
+mod.widgets.hw_palette.picture_mid = #xff8a2b
+mod.widgets.hw_palette.picture_high = #xfff2e4
+mod.widgets.hw_palette.picture_peak = #xffffff
+mod.widgets.hw_palette.picture_ink = #x8b9098
 
 // ---- the front ----
 mod.widgets.HwChassis.draw_bg.ground = #xc9cbcd

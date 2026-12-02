@@ -22,6 +22,21 @@ script_mod! {
                             text: "TextInput IME Configuration Test"
                         }
 
+                        // A field whose hover and focus looks differ: once clicked, its focus
+                        // look holds while the pointer comes and goes.
+                        View{
+                            height: Fit flow: Down spacing: 5
+                            Label{ text: "Focus look (differs from hover; holds under the pointer)" }
+                            input_focus_look := TextInput{
+                                empty_text: "Hover, click, move away"
+                                width: Fill height: 50
+                                draw_bg +: {
+                                    color_hover: #x2a2a2a color_focus: #x1a2a44 color_down: #x1a2a44
+                                    border_color_hover: #x666666 border_color_focus: #x4a8af4 border_color_down: #x4a8af4
+                                }
+                            }
+                        }
+
                         // 1. Default multiline with autocorrect
                         View{
                             height: Fit flow: Down spacing: 5

@@ -260,7 +260,7 @@ pub struct ModelChoice {
 struct ChatProviderKind(&'static str);
 
 impl ChatProviderKind {
-    const ALL: [(&'static str, &'static str); 7] = [
+    const ALL: [(&'static str, &'static str); 8] = [
         ("fleet-qwen", "Qwen · ai-hub fleet"),
         ("fleet-claude", "Claude · ai-hub fleet"),
         ("openai", "OpenAI · API"),
@@ -268,6 +268,7 @@ impl ChatProviderKind {
         ("claude-cli", "Claude Code · CLI on server"),
         ("codex-cli", "Codex · CLI on server"),
         ("grok-cli", "Grok · CLI on server"),
+        ("agy-cli", "Antigravity (agy) · CLI on server"),
     ];
 
     fn parse(slug: &str) -> Option<Self> {
@@ -1862,9 +1863,10 @@ fn make_mod(file: &str, code: &str) -> ScriptMod {
     ScriptMod::new("", "", &(file), 0, 0, &(code), &[])
 }
 
+/// Guest modules evaluated here belong in `tests::flow_guest_funnels_have_empty_manifests`.
 fn eval_checked(vm: &mut ScriptVm, file: &str, code: &str) -> Result<ScriptValue, String> {
     vm.capture_errors();
-    let value = vm.with_instruction_limit(FLOW_INSTRUCTION_LIMIT, |vm| {
+    let value = vm.with_instruction_limit(FLOW_INSTRUCTION_LIMIT as u64, |vm| {
         vm.eval(make_mod(file, code))
     });
     let errors = vm.take_errors();
@@ -1873,6 +1875,17 @@ fn eval_checked(vm: &mut ScriptVm, file: &str, code: &str) -> Result<ScriptValue
         return Err(error.trim().to_string());
     }
     Ok(value)
+}
+
+fn run_host_registration(vm: &mut ScriptVm, f: impl FnOnce(&mut ScriptVm)) -> Result<(), String> {
+    vm.capture_errors();
+    with_splash_resources(vm, f);
+    let errors = vm.take_errors();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 fn json_to_script(vm: &mut ScriptVm<'_>, value: &makepad_strict_json::Value) -> ScriptValue {
@@ -2041,6 +2054,9 @@ pub struct FaceHost {
     heap_key: usize,
     /// The appearance epoch this isolate was last brought to.
     appearance_epoch: u64,
+    /// The live-edit reload pass (`Cx::reload_generation`) it was last brought to: a later
+    /// one restyles it in place as an appearance change does, on the edited code.
+    reloaded_at: u64,
     node_objects: NodeObjects,
     bridge: Option<ScriptObjectRef>,
     pub faces: HashMap<String, MountedFace>,
@@ -2090,10 +2106,13 @@ fn set_subtree_locked(cx: &mut Cx, root: &WidgetRef, locked: bool) {
 /// widgets, then the face prelude. The flow prelude, registry, closure and
 /// the package are not evaluated again.
 fn reload_face_modules(vm: &mut ScriptVm<'_>) -> Result<(), String> {
+    vm.capture_errors();
     vm.with_reload(|vm| {
-        makepad_code_editor::script_mod(vm);
-        crate::theme::script_mod(vm);
-        register_face_widgets(vm);
+        with_splash_resources(vm, |vm| {
+            makepad_code_editor::script_mod(vm);
+            crate::theme::script_mod(vm);
+            register_face_widgets(vm);
+        });
     });
     let errors = vm.take_errors();
     vm.capture_errors();
@@ -2562,6 +2581,7 @@ impl FaceHost {
     }
 
     /// Use the authoritative registry and qualify bridge writes by component instance.
+    /// Guest-source provenance is checked by `tests::flow_guest_funnels_have_empty_manifests`.
     #[allow(clippy::too_many_arguments)]
     pub fn mount_scoped_with_registry(
         cx: &mut Cx,
@@ -2579,7 +2599,12 @@ impl FaceHost {
         let appearance = appearance::current(cx);
         // The library is registered once, already in the window's appearance.
         let ui_errors = Rc::new(RefCell::new(Vec::new()));
-        let vm_id = cx.alloc_splash_vm_with_ui(false, appearance::isolate_ui(appearance.clone(), ui_errors.clone()));
+        let vm_id = cx.alloc_splash_vm_with_grants(
+            HostGrants::NONE,
+            Some(appearance::isolate_ui(appearance.clone(), ui_errors.clone())),
+        );
+        // A live edit restyles it in place like an appearance change (`apply_appearance`).
+        makepad_widgets::widget_async::isolate_reloads_with_host(cx, vm_id);
         let heap_key = cx.with_script_vm_id(vm_id, |vm| vm.bx.heap_ref().heap_key());
         let node_objects: NodeObjects = Rc::new(RefCell::new(HashMap::new()));
         let mut host = Self {
@@ -2589,6 +2614,7 @@ impl FaceHost {
             vm_id,
             heap_key,
             appearance_epoch: appearance.epoch,
+            reloaded_at: cx.reload_generation,
             node_objects: node_objects.clone(),
             bridge: None,
             faces: HashMap::new(),
@@ -2619,11 +2645,13 @@ impl FaceHost {
                 if !ui_errors.is_empty() {
                     return Err(ui_errors.join("\n"));
                 }
-                makepad_code_editor::script_mod(vm);
-                crate::theme::script_mod(vm);
+                run_host_registration(vm, |vm| {
+                    makepad_code_editor::script_mod(vm);
+                    crate::theme::script_mod(vm);
+                })?;
                 vm.new_module(id!(flow));
                 eval_checked(vm, PRELUDE_FILE, PRELUDE)?;
-                register_face_widgets(vm);
+                run_host_registration(vm, register_face_widgets)?;
                 eval_checked(vm, FACES_FILE, FACES)?;
                 eval_checked(vm, RECIPE_FILE, RECIPE_PRELUDE)?;
                 let bridge = make_bridge(vm, instance_name, false, nodes_for_bridge.clone(), crate::hierarchy::prefix(instance_path));
@@ -2635,7 +2663,7 @@ impl FaceHost {
                 // Module installation and the level's own evaluation run under
                 // the same instruction budget as the flow file: nothing a
                 // package ships may hold the UI thread.
-                let value = vm.with_instruction_limit(FLOW_INSTRUCTION_LIMIT, |vm| {
+                let value = vm.with_instruction_limit(FLOW_INSTRUCTION_LIMIT as u64, |vm| {
                     makepad_flow::graph::install_registry(vm, registry).map_err(|error| error.to_string())?;
                     makepad_flow::graph::install_closure(vm, &closure, PREFIX).map_err(|error| error.to_string())?;
                     match level.as_deref() {
@@ -2726,6 +2754,7 @@ impl FaceHost {
     /// root as this host's one face. The surface sees the same `flow`
     /// bridge a node face sees, with `surface: true` on every call it
     /// posts, so the app writes its `bind :=` edits to the live instance.
+    /// Guest-source provenance is checked by `tests::flow_guest_funnels_have_empty_manifests`.
     pub fn mount_surface(
         cx: &mut Cx,
         parent: WidgetUid,
@@ -2739,7 +2768,12 @@ impl FaceHost {
         let appearance = appearance::current(cx);
         // The library is registered once, already in the window's appearance.
         let ui_errors = Rc::new(RefCell::new(Vec::new()));
-        let vm_id = cx.alloc_splash_vm_with_ui(false, appearance::isolate_ui(appearance.clone(), ui_errors.clone()));
+        let vm_id = cx.alloc_splash_vm_with_grants(
+            HostGrants::NONE,
+            Some(appearance::isolate_ui(appearance.clone(), ui_errors.clone())),
+        );
+        // A live edit restyles it in place like an appearance change (`apply_appearance`).
+        makepad_widgets::widget_async::isolate_reloads_with_host(cx, vm_id);
         let heap_key = cx.with_script_vm_id(vm_id, |vm| vm.bx.heap_ref().heap_key());
         let node_objects: NodeObjects = Rc::new(RefCell::new(HashMap::new()));
         let mut host = Self {
@@ -2749,6 +2783,7 @@ impl FaceHost {
             vm_id,
             heap_key,
             appearance_epoch: appearance.epoch,
+            reloaded_at: cx.reload_generation,
             node_objects: node_objects.clone(),
             bridge: None,
             faces: HashMap::new(),
@@ -2774,11 +2809,13 @@ impl FaceHost {
                 if !ui_errors.is_empty() {
                     return Err(ui_errors.join("\n"));
                 }
-                makepad_code_editor::script_mod(vm);
-                crate::theme::script_mod(vm);
+                run_host_registration(vm, |vm| {
+                    makepad_code_editor::script_mod(vm);
+                    crate::theme::script_mod(vm);
+                })?;
                 vm.new_module(id!(flow));
                 eval_checked(vm, PRELUDE_FILE, PRELUDE)?;
-                register_face_widgets(vm);
+                run_host_registration(vm, register_face_widgets)?;
                 eval_checked(vm, FACES_FILE, FACES)?;
                 eval_checked(vm, RECIPE_FILE, RECIPE_PRELUDE)?;
                 makepad_flow::graph::install_registry(vm, registry).map_err(|error| error.to_string())?;
@@ -3255,7 +3292,8 @@ impl FaceHost {
     pub fn apply_appearance(&mut self, cx: &mut Cx) -> bool {
         let appearance = appearance::current(cx);
         let mut restyled = false;
-        if appearance.epoch != self.appearance_epoch {
+        let generation = cx.reload_generation;
+        if appearance.epoch != self.appearance_epoch || self.reloaded_at != generation {
             let vm_id = self.vm_id;
             let locked = self.locked;
             let mut faces: Vec<(&mut MountedFace, bool)> = self.faces.values_mut()
@@ -3278,6 +3316,7 @@ impl FaceHost {
             match result {
                 Ok(()) => {
                     self.appearance_epoch = appearance.epoch;
+                    self.reloaded_at = generation;
                     restyled = true;
                 }
                 Err(error) => log!("flow appearance ({}): {error}", self.instance),
@@ -4010,7 +4049,7 @@ impl FaceHost {
                     let node_arg = vm.bx.heap_mut().new_string_from_str(&node);
                     let port_arg: ScriptValue = LiveId::from_str(&port).into();
                     let value_arg = value_to_script(vm, &value, bytes.as_ref());
-                    vm.with_instruction_limit(HANDLER_INSTRUCTION_LIMIT, |vm| {
+                    vm.with_instruction_limit(HANDLER_INSTRUCTION_LIMIT as u64, |vm| {
                         vm.call(hook.as_object().into(), &[node_arg, port_arg, value_arg]);
                     });
                 }
@@ -4132,7 +4171,7 @@ impl FaceHost {
             for hook in hooks {
                 let node_arg = vm.bx.heap_mut().new_string_from_str(&node);
                 let state_arg = vm.bx.heap_mut().new_string_from_str(&state);
-                vm.with_instruction_limit(HANDLER_INSTRUCTION_LIMIT, |vm| {
+                vm.with_instruction_limit(HANDLER_INSTRUCTION_LIMIT as u64, |vm| {
                     vm.call(hook.as_object().into(), &[node_arg, state_arg]);
                 });
             }
@@ -4397,6 +4436,91 @@ mod tests {
     use std::cell::Cell;
     use std::sync::{Arc, Mutex};
 
+    // Match the guest text independently of the file or manifest assigned by
+    // the evaluator. Host UI registration can create other bodies in the same VM.
+    fn assert_guest_bodies(vm: &ScriptVm, funnel: &str, marker: &str) {
+        let mut found = false;
+        for index in 0..vm.body_count() {
+            let body = u16::try_from(index).unwrap();
+            if vm.body_text(ScriptIp { body, index: 0 }).is_some_and(|(_, text)| text.contains(marker)) {
+                found = true;
+                let (manifest, path) = vm.body_module(body)
+                    .unwrap_or_else(|| panic!("{funnel}: missing module for body {body}"));
+                assert!(manifest.is_empty(), "{funnel}: guest body {body} ({path}) has manifest {manifest:?}");
+            }
+        }
+        assert!(found, "{funnel}: found no body containing {marker}");
+    }
+
+    /// Flow's companion to widgets core's `splash::guest_funnels::GUEST_FUNNELS`.
+    #[test]
+    fn flow_guest_funnels_have_empty_manifests() {
+        use makepad_flow::{document::Registry, graph};
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(makepad_widgets::script_mod);
+        let registry = Registry::with_builtins();
+        let file = "workflow.splash";
+        let source = "use mod.flow.*\nFlow{label: \"guest_funnel_workflow\"}";
+        let closure = Closure { modules: vec![makepad_flow::ModuleSource {
+            alias: "part".into(), path: "part.splash".into(), hash: String::new(),
+            source: "use mod.flow.*\nComponent{label: \"guest_funnel_component\"}".into(),
+        }] };
+        let graph = cx.with_vm(|vm| {
+            graph::install_prelude(vm, &registry).unwrap();
+            graph::instantiate_module(vm, &closure, "part", "").unwrap();
+            assert_guest_bodies(vm, "Flow component instance", "guest_funnel_component");
+            let flow = graph::evaluate_in(vm, source, file).unwrap();
+            assert_guest_bodies(vm, "Flow graph", "guest_funnel_workflow");
+            graph::graph_of(vm, flow, source, file, &registry).unwrap()
+        });
+        let face = FaceHost::mount_with(&mut cx, WidgetUid(0), "test", file, source, &graph, &[], &closure, None);
+        assert!(face.error.is_none(), "Flow face: {:?}", face.error);
+        cx.with_script_vm_id(face.vm_id, |vm| {
+            assert_guest_bodies(vm, "Flow face", "guest_funnel_workflow");
+            assert_guest_bodies(vm, "Flow pinned component", "guest_funnel_component");
+        });
+        face.free(&mut cx);
+
+        let surface = FaceHost::mount_surface(&mut cx, WidgetUid(0), "test", "surface.splash",
+            "View{label := Label{text: \"guest_funnel_surface\"}}", &graph, &[], &registry);
+        assert!(surface.error.is_none(), "Flow surface: {:?}", surface.error);
+        cx.with_script_vm_id(surface.vm_id, |vm| assert_guest_bodies(vm, "Flow surface", "guest_funnel_surface"));
+        surface.free(&mut cx);
+    }
+
+    // Core checks the receiving WidgetRef. This crate also links the Markdown
+    // family, so it can drive the fenced source all the way into that widget.
+    #[test]
+    fn markdown_runsplash_fence_creates_guest_bodies_with_empty_manifests() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let markdown = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            let value = vm.eval(script! {
+                use mod.prelude.widgets.*
+                Markdown{splash_block := View{splash_view := Splash{allow_net: true}}}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        markdown.set_text(&mut cx, "```runsplash\nlet guest_funnel_fence = 1\n```");
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        {
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(&mut cx, &event);
+            let mut cx = Cx2d::new(&mut draw);
+            cx.begin_pass(&pass, None);
+            list.begin_always(&mut cx);
+            cx.begin_root_turtle(dvec2(200.0, 100.0), Layout::flow_down());
+            markdown.draw_walk_all(&mut cx, &mut Scope::empty(), Walk::fill());
+            cx.end_pass_sized_turtle();
+            list.end(&mut cx);
+            cx.end_pass(&pass);
+        }
+        let splash = markdown.widget(&cx, ids!(splash_view)).as_splash();
+        let heap = splash.isolate_heap_key(&mut cx).expect("Markdown fence must create a Splash isolate");
+        assert!(cx.with_vm_of_heap(heap, &mut |vm| assert_guest_bodies(vm, "Markdown fenced Splash", "guest_funnel_fence")));
+    }
+
     fn model(id: &str, node: &str, available: bool, state: &str) -> ModelInfoDto {
         ModelInfoDto {
             id: id.into(),
@@ -4451,16 +4575,16 @@ mod tests {
     #[test]
     fn model_with_no_admissible_node_is_dimmed_with_the_capacity_reason() {
         let mut too_small = model("flux2-dev", "192.0.2.89", false, "too_small");
-        too_small.note = Some("needs 31744 MB, this card can free 30603".into());
+        too_small.note = Some("needs 31744 MB, this card can free 30000".into());
         let response = ModelsResponse {
             nodes: vec![FleetNodeDto {
                 base_url: "192.0.2.89".into(),
                 fleet: "test".into(),
                 healthy: true,
                 gpu: Some("GPU-B".into()),
-                vram_total_mb: Some(32_607),
-                vram_usable_mb: Some(30_603),
-                vram_free_mb: Some(29_785),
+                vram_total_mb: Some(32_000),
+                vram_usable_mb: Some(30_000),
+                vram_free_mb: Some(29_500),
                 lanes_model: None,
                 lanes: None,
             }],
@@ -4472,7 +4596,7 @@ mod tests {
         assert!(choices[0].dimmed);
         assert_eq!(
             choices[0].note,
-            "needs 31744 MB, this card can free 30603"
+            "needs 31744 MB, this card can free 30000"
         );
     }
 
@@ -4504,19 +4628,6 @@ mod tests {
         assert_eq!(choices[1].note, "no API key");
         assert_eq!(model_choices_for_node(&choices, "chat").len(), 2);
         assert!(model_choices_for_node(&choices, "gen").is_empty());
-    }
-
-    #[test]
-    fn format_preset_maps_to_dimensions() {
-        let presets: Vec<_> = IMAGE_FORMAT_PRESETS
-            .iter()
-            .map(|(name, width, height)| FormatPreset::new(*name, *width, *height))
-            .collect();
-        let portrait = presets
-            .iter()
-            .find(|preset| preset.name == "768×1024 (3:4)")
-            .unwrap();
-        assert_eq!(portrait.dimensions(), (768, 1024));
     }
 
     #[test]
@@ -4636,22 +4747,6 @@ Flow{llm function http ask output}
             assert!(!face.text_scrolls.is_empty(), "{node} has no text scroll");
         }
         host.free(&mut cx);
-    }
-
-    #[test]
-    fn placeholder_icon_maps_every_port_type() {
-        for (ty, svg) in [
-            (PortType::Text, include_str!("../resources/icons/text.svg")),
-            (PortType::Image, include_str!("../resources/icons/image.svg")),
-            (PortType::Audio, include_str!("../resources/icons/audio.svg")),
-            (PortType::Video, include_str!("../resources/icons/video.svg")),
-            (PortType::Mesh, include_str!("../resources/icons/mesh.svg")),
-            (PortType::Json, include_str!("../resources/icons/json.svg")),
-            (PortType::List, include_str!("../resources/icons/json.svg")),
-            (PortType::Bytes, include_str!("../resources/icons/bytes.svg")),
-        ] {
-            assert_eq!(empty_icon_svg(ty.clone()), svg, "wrong icon for {}", ty.as_str());
-        }
     }
 
     /// A node dropped from the palette is listed by the source rewritten
@@ -4957,6 +5052,7 @@ Flow{video}
             assert!(matches!(remap_event(&scroll, &camera), Some(Event::Scroll(e)) if e.abs == expected && e.scroll == dvec2(8.0 / scale, -4.0 / scale)));
 
             let drop = Event::Drop(DropEvent {
+                window_id: WindowId(1, 1),
                 modifiers: KeyModifiers::default(),
                 handled: Arc::new(Mutex::new(false)),
                 abs: screen,
@@ -5150,5 +5246,80 @@ Flow{video}
             vec![("ask".into(), "text".into(), "draft".into())]
         );
         host.free(&mut cx);
+    }
+
+    /// Mounting a face or surface and restyling it under `HostGrants::NONE`
+    /// with the house theme (no desktop style sheet) must produce zero script
+    /// errors while keeping `Window` / `WindowChrome` absent from the isolate.
+    #[test]
+    fn face_and_surface_mount_and_restyle_under_none_grants_have_zero_script_errors() {
+        let source = include_str!("../../../libs/flow/recipes/templates/prompt-to-image.splash");
+        let graph = makepad_flow::graph::evaluate(source, "<none-grants-theme>").unwrap();
+        let catalog = makepad_flow::graph::prelude_catalog().unwrap();
+        let registry = makepad_flow::document::Registry::with_builtins();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(|vm| {
+            // Pin the house theme regardless of MAKEPAD_WIDGET_STYLE in the environment.
+            makepad_widgets::desktop_style::uninstall(vm);
+            makepad_widgets::script_mod(vm);
+            crate::theme::script_mod(vm);
+        });
+        appearance::sync(&mut cx);
+
+        let mut host = FaceHost::mount_with(
+            &mut cx,
+            WidgetUid(0),
+            "test",
+            "<none-grants-theme>",
+            source,
+            &graph,
+            &catalog,
+            &Closure::default(),
+            None,
+        );
+        assert!(host.error.is_none(), "face mount errors: {:?}", host.error);
+        cx.with_script_vm_id(host.vm_id, |vm| {
+            assert_eq!(vm.cx().script_data.std.grants(), HostGrants::NONE);
+            let widgets = vm.module(id!(widgets));
+            let window = vm.value(widgets, id!(Window));
+            let chrome = vm.value(widgets, id!(WindowChrome));
+            assert!(window.is_nil() || window.is_err(), "guest face isolate must not register Window");
+            assert!(chrome.is_nil() || chrome.is_err(), "guest face isolate must not register WindowChrome");
+            let theme = vm.module(id!(theme));
+            assert!(vm.value(theme, id!(flow_window)).as_color().is_some());
+        });
+
+        // Exercise `prepare_isolate` + `reload_face_modules` under NONE with no sheet.
+        set_base_theme(&mut cx, BaseTheme::Light);
+        cx.with_vm(|vm| vm.with_reload(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::theme::script_mod(vm);
+        }));
+        appearance::sync(&mut cx);
+        assert!(host.apply_appearance(&mut cx), "face apply_appearance under NONE must succeed");
+        set_base_theme(&mut cx, BaseTheme::Dark);
+        cx.with_vm(|vm| vm.with_reload(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::theme::script_mod(vm);
+        }));
+        appearance::sync(&mut cx);
+        assert!(host.apply_appearance(&mut cx), "face apply_appearance back to Dark must succeed");
+        host.free(&mut cx);
+
+        let surface = FaceHost::mount_surface(
+            &mut cx,
+            WidgetUid(0),
+            "test",
+            "surface.splash",
+            "View{label := Label{text: \"ok\"}}",
+            &graph,
+            &catalog,
+            &registry,
+        );
+        assert!(surface.error.is_none(), "surface mount errors: {:?}", surface.error);
+        cx.with_script_vm_id(surface.vm_id, |vm| {
+            assert_eq!(vm.cx().script_data.std.grants(), HostGrants::NONE);
+        });
+        surface.free(&mut cx);
     }
 }

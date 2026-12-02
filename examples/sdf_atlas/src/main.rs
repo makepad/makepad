@@ -36,7 +36,6 @@
 pub use makepad_widgets;
 
 use makepad_widgets::*;
-use makepad_widgets::makepad_platform::makepad_hal::gpu_prof;
 use std::sync::{Arc, Mutex};
 
 app_main!(App);
@@ -295,13 +294,17 @@ struct Target {
 
 impl Target {
     fn new(cx: &mut Cx, name: &'static str, w: usize, h: usize, format: TextureFormat) -> Self {
+        let pass = DrawPass::new_with_name(cx, name);
+        // A bake no window frame waits for: the window presents first and shows each target a
+        // step later.
+        pass.set_background(cx, true);
         Target {
             name,
             w,
             h,
             tex: Texture::new_with_format(cx, format),
             extra: None,
-            pass: DrawPass::new_with_name(cx, name),
+            pass,
             list: DrawList::new(cx),
         }
     }
@@ -318,7 +321,7 @@ fn slot_rect(slot: usize, slots_x: usize) -> Rect {
     }
 }
 
-type Readbacks = Arc<Mutex<Vec<(&'static str, Result<(usize, usize, Arc<[u8]>), String>)>>>;
+type Readbacks = Arc<Mutex<Vec<(&'static str, Result<(usize, usize, HostBuf), String>)>>>;
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct AtlasView {
@@ -461,7 +464,7 @@ impl AtlasView {
             for t in &self.targets {
                 cx.make_child_pass(&t.pass);
             }
-            let painted = self.recorded.iter().all(|i| self.targets[*i].pass.painted_whole_since(cx.cx, serial));
+            let painted = self.recorded.iter().all(|i| self.targets[*i].pass.painted_whole_once_since(cx.cx, serial)); // once is enough: the waiting passes are attached and paint every frame
             if self.frame % 300 == 0 {
                 let st: Vec<String> = self.recorded.iter().map(|i| {
                     let p = &cx.cx.passes[self.targets[*i].pass.draw_pass_id()];
@@ -572,10 +575,10 @@ impl AtlasView {
                 let t = Target::new(cx.cx.cx, name, N, N, TextureFormat::RenderRf32 { size: fixed(N, N), initial: true });
                 self.bench.push((t, Vec::new()));
             }
-            gpu_prof::start(gpu_prof::StartOptions { keep_s: 20, split_every: 0, ..Default::default() });
         }
-        // GPU ms per bench pass of the frames the profiler recorded since the last look
-        if let Some(rec) = gpu_prof::recording_of(None) {
+        // GPU ms per bench pass of the frames the profiler recorded since the last look: this
+        // app's own session through the HAL (the first query starts a 20 s recording)
+        if let Some(rec) = cx.cx.cx.gpu_prof_recording(20) {
             for f in rec.frames.iter().filter(|f| f.id > self.prof_from && !f.split) {
                 for p in &f.passes {
                     let name = rec.s(p.name);
@@ -831,7 +834,7 @@ fn f16s(b: &[u8]) -> Vec<f32> {
 }
 
 /// Compares every read-back target with its model; prints one line per target.
-fn check(got: &[(&'static str, Result<(usize, usize, Arc<[u8]>), String>)]) -> bool {
+fn check(got: &[(&'static str, Result<(usize, usize, HostBuf), String>)]) -> bool {
     let mut fails = Vec::new();
     for (name, res) in got {
         let (w, h, bytes) = match res {

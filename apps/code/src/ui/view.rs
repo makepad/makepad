@@ -8,6 +8,7 @@
 //! animates (an ease, a running turn).
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use super::charts::{HeatStrip, Sparkline};
 use super::model::*;
 use super::palette::{self, Cmd, Pane};
@@ -581,6 +582,10 @@ impl AgentView {
     /// The links in a row's label text: the paths in it; a hunk head links
     /// its file name and its `@@` to the hunk's first new line.
     fn spans_for(&mut self, line: Line, text: &str) -> Vec<PathSpan> {
+        self.map_spans(line, text, |_, span| span)
+    }
+
+    fn map_spans<T>(&mut self, line: Line, text: &str, mut map: impl FnMut(LinkRole, PathSpan) -> T) -> Vec<T> {
         if let Line::Hunk(e, h) = line {
             let Some(Entry::Tool(tool)) = self.t.entries.get(e) else { return Vec::new() };
             let Some(diff) = tool.shown_diff() else { return Vec::new() };
@@ -589,16 +594,37 @@ impl AgentView {
             let line = Some(hunk.new_start.max(1));
             let mut out = Vec::new();
             if h == 0 && text.starts_with(diff.path.as_str()) {
-                out.push(PathSpan { start: 0, end: diff.path.len(), path: rel.clone(), line, col: None });
+                out.push(map(LinkRole::FileName, PathSpan { start: 0, end: diff.path.len(), path: rel.clone(), line, col: None }));
             }
             if let Some(at) = text.find("@@") {
                 let plus = text[at..].find('+').map(|p| at + p + 1).unwrap_or(at + 2);
                 let end = plus + text[plus..].chars().take_while(|c| c.is_ascii_digit()).count();
-                out.push(PathSpan { start: at, end, path: rel, line, col: None });
+                out.push(map(LinkRole::HunkLocation, PathSpan { start: at, end, path: rel, line, col: None }));
             }
             return out;
         }
-        path_spans(&mut self.exists, &self.root, text)
+        path_spans(&mut self.exists, &self.root, text).into_iter().map(|span| map(LinkRole::Path, span)).collect()
+    }
+
+    /// Both publication and delivery identify the same occurrence in the same row.
+    /// Offsets and the hover state can change without changing the destination.
+    fn keyed_spans_for<T>(&mut self, line: Line, text: &str, mut value: impl FnMut(PathSpan) -> T) -> Vec<(T, u64)> {
+        let mut row_hash = DefaultHasher::new();
+        (&self.root, line).hash(&mut row_hash);
+        let mut spans = self.map_spans(line, text, |role, span| {
+            let mut hash = row_hash.clone();
+            (role, &span.path, span.line, span.col).hash(&mut hash);
+            (value(span), hash.finish())
+        });
+        // Work backwards so earlier entries still hold their base hashes.
+        for i in (0..spans.len()).rev() {
+            let base = spans[i].1;
+            let occurrence = spans[..i].iter().filter(|(_, hash)| *hash == base).count();
+            let mut hash = DefaultHasher::new();
+            (base, occurrence).hash(&mut hash);
+            spans[i].1 = hash.finish();
+        }
+        spans
     }
 
     /// Give a drawn row's labels their links (and the hovered one its line).
@@ -612,9 +638,9 @@ impl AgentView {
             }
             let label = row.label(cx, *id);
             let text = label.text();
-            let spans: Vec<(usize, usize)> = self.spans_for(line, &text).iter().map(|s| (s.start, s.end)).collect();
+            let spans = self.keyed_spans_for(line, &text, |s| s.start..s.end);
             let hover = self.hover.as_ref().filter(|h| h.row == index && h.widget == id[0]).map(|h| h.span);
-            label.set_links(cx, &spans, hover);
+            label.set_keyed_links(cx, &spans, hover);
         }
     }
 
@@ -1824,7 +1850,14 @@ impl AgentView {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Hash)]
+enum LinkRole {
+    FileName,
+    HunkLocation,
+    Path,
+}
+
+#[derive(Clone, Copy, Hash)]
 enum Line {
     Entry(usize),
     Approval(usize),
@@ -2011,8 +2044,21 @@ impl WidgetMatchEvent for AgentView {
         let items = list.items_with_actions(actions);
         if !items.is_empty() {
             let rows = self.rows();
-            for (index, item) in items {
+            'items: for (index, item) in items {
                 let Some(&line) = rows.get(index) else { continue };
+                for (id, md) in Self::link_widgets(line, self.entry_of(line)) {
+                    if *md { continue; }
+                    let label = item.label(cx, *id);
+                    if let Some(span) = label.link_pressed(actions) {
+                        let spans = self.keyed_spans_for(line, &label.text(), |s| s);
+                        if let Some((target, _)) = spans.get(span).filter(|(_, id)| Some(*id) == label.link_id(span)) {
+                            self.open_link(cx, target);
+                        } else {
+                            log!("code: a link press for a row that moved; nothing opened");
+                        }
+                        continue 'items;
+                    }
+                }
                 match line {
                     Line::Hunk(e, h) => {
                         if item.button(cx, ids!(undo_button)).clicked(actions) {
@@ -2122,7 +2168,167 @@ impl AgentView {
 
 #[cfg(test)]
 mod tests {
-    use super::at_token;
+    use super::*;
+
+    #[test]
+    fn code_transcript_a11y_link_press_opens_file() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use makepad_platform::a11y::{semantic_rect, snapshot_rect};
+
+        use a11y_tree::{ActionResult::{Handled, NoSuchNode}, mirror::Tree, NodeId};
+
+        let mut cx = Cx::new(Box::new(|cx, event| {
+            if let Event::A11yAction(_) = event {
+                let root = cx.get_global::<WidgetRef>().clone();
+                let actions = cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
+                *cx.global::<ActionsBuf>() = actions;
+            }
+        }));
+        cx.init_cx_os();
+        cx.with_vm(makepad_widgets::script_mod);
+        cx.with_vm(super::super::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = script_eval!(vm, {
+                use mod.widgets.*
+                AgentView{}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        cx.set_global(root.clone());
+        {
+            let mut view = root.borrow_mut::<AgentView>().expect("the transcript fixture is an AgentView");
+            view.root = PathBuf::from("/virtual");
+            view.exists.insert("src/main.rs".into(), true);
+            view.t.apply(AgentEvent::ToolStarted(ToolCall {
+                id: 1, lane: 0, name: "edit_file".into(), title: "edit".into(), args: vec![],
+            }));
+            view.t.apply(AgentEvent::ToolFinished {
+                id: 1, ok: true, summary: String::new(), output: String::new(),
+                diff: Some(Diff {
+                    path: "src/edit.rs".into(),
+                    hunks: vec![Hunk { old_start: 6, new_start: 9, lines: vec![] }],
+                }),
+            });
+            let Entry::Tool(tool) = &mut view.t.entries[0] else { unreachable!() };
+            tool.unfold = 1.0;
+            // Folding the hunk moves the second user entry onto the first one's
+            // label. Text, ranges and destinations are identical in both entries.
+            for _ in 0..2 {
+                view.t.entries.push(Entry::User { text: "see src/main.rs:12 and src/main.rs:12".into(), refs: vec![] });
+            }
+        }
+
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        let overlay = cx.with_vm(|vm| Overlay::script_new(vm));
+        let size = dvec2(800.0, 600.0);
+        pass.set_size(&mut cx, size);
+        let window_uid = WidgetUid::new();
+        let mut draw_tree = |cx: &mut Cx, tree: &mut Tree| {
+            cx.a11y.on = true;
+            cx.a11y.begin_frame();
+            let window = cx.a11y.begin_node(window_uid.0, None);
+            cx.a11y.begin_window(WindowId(1, 1));
+            {
+                let event = DrawEvent { redraw_all: true, ..Default::default() };
+                let mut draw = CxDraw::new(cx, &event);
+                let mut cx2d = Cx2d::new(&mut draw);
+                cx2d.begin_pass(&pass, None);
+                list.begin_always(&mut cx2d);
+                overlay.begin(&mut cx2d);
+                cx2d.begin_root_turtle(size, Layout::flow_down());
+                root.draw_all(&mut cx2d, &mut Scope::empty());
+                cx2d.end_pass_sized_turtle();
+                overlay.end(&mut cx2d);
+                list.end(&mut cx2d);
+                cx2d.end_pass(&pass);
+            }
+            cx.a11y.end_window();
+            cx.a11y.end_node(window, a11y_tree::Node { role: a11y_tree::Role::Window, ..Default::default() }, Area::Empty);
+            let mut a11y = std::mem::take(&mut cx.a11y);
+            a11y.finish_frame(
+                Area::Empty,
+                |_| None,
+                |area| snapshot_rect(&area, cx).map(semantic_rect),
+                |area| area.is_valid(cx).then(|| {
+                    let p = area.rect(cx).pos;
+                    [p.x as f32, p.y as f32]
+                }),
+                |_, bytes| { tree.apply(a11y_tree::wire::decode_update(&bytes).unwrap()); },
+            );
+            cx.a11y = a11y;
+        };
+        let press = |cx: &mut Cx, node| {
+            cx.dispatch_a11y_action(WindowId(1, 1), a11y_tree::ActionRequest {
+                req: 1, node, action: a11y_tree::Actions::PRESS, arg: a11y_tree::ActionArg::None,
+            });
+            let result = cx.take_platform_ops().into_iter().find_map(|op| match op {
+                CxOsOp::A11yActionDone { req: 1, result, refused: None } => Some(a11y_tree::ActionResult::from_u8(result)),
+                _ => None,
+            }).expect("the dispatched transcript press completed");
+            let actions = std::mem::take(cx.global::<ActionsBuf>());
+            let opened = actions.filter_widget_actions(root.widget_uid()).filter_map(|item| match item.cast::<IdeAction>() {
+                IdeAction::OpenFile { path, line, col } => Some((path, line, col)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (result, opened)
+        };
+
+        let mut tree = Tree::new();
+        draw_tree(&mut cx, &mut tree);
+        let hunk_links = ["src/edit.rs", "@@ -6 +9"].map(|name| {
+            tree.nodes.values().find(|n| n.role == a11y_tree::Role::Link && n.name == name)
+                .expect("the hunk publishes its file name and location").id
+        });
+        assert_ne!(hunk_links[0], hunk_links[1], "the file name and location have distinct wire ids");
+        for id in hunk_links {
+            assert_eq!(press(&mut cx, id), (Handled, vec![("src/edit.rs".into(), Some(9), None)]),
+                "either hunk link opens the hunk's file and line");
+        }
+        let original_root = std::mem::replace(&mut root.borrow_mut::<AgentView>().unwrap().root, PathBuf::from("/other"));
+        assert_eq!(press(&mut cx, hunk_links[0]), (Handled, vec![]),
+            "a saved hunk path cannot open in a different workspace");
+        {
+            let mut view = root.borrow_mut::<AgentView>().unwrap();
+            view.root = original_root;
+            let Entry::Tool(tool) = &mut view.t.entries[0] else { unreachable!() };
+            tool.diff.as_mut().unwrap().hunks[0].new_start = 10;
+        }
+        assert_eq!(press(&mut cx, hunk_links[1]), (Handled, vec![]),
+            "a changed hunk destination refuses the old span before the label redraws");
+
+        let list = root.borrow::<AgentView>().unwrap().view.portal_list(&cx, ids!(transcript));
+        let row_label = |cx: &Cx| list.get_item(2).expect("row 2 is visible").1.label(cx, ids!(user_text));
+        let owner = NodeId::widget(row_label(&cx).widget_uid().0);
+        let ids = |tree: &Tree| tree.children(owner).filter(|n| n.role == a11y_tree::Role::Link).map(|n| n.id).collect::<Vec<_>>();
+        let old = ids(&tree);
+        assert_eq!(old.len(), 2, "both occurrences of src/main.rs:12 are published");
+        assert_ne!(old[0], old[1], "repeated path occurrences get distinct ids");
+        for &id in &old {
+            assert_eq!(press(&mut cx, id), (Handled, vec![("src/main.rs".into(), Some(12), None)]),
+                "pressing the transcript link opens src/main.rs at line 12");
+        }
+        {
+            let mut view = root.borrow_mut::<AgentView>().unwrap();
+            let Entry::Tool(tool) = &mut view.t.entries[0] else { unreachable!() };
+            tool.expanded = false;
+            tool.unfold = 0.0;
+        }
+        for &id in &old {
+            assert_eq!(press(&mut cx, id), (Handled, vec![]),
+                "the label emits but Code rejects the stale index after its row moves, before draw");
+        }
+        draw_tree(&mut cx, &mut tree);
+        assert_eq!(NodeId::widget(row_label(&cx).widget_uid().0), owner, "the portal recycles the same label at row 2");
+        let fresh = ids(&tree);
+        assert_eq!(fresh.len(), 2, "the rebound label publishes both of the new row's links");
+        for id in old {
+            assert!(!fresh.contains(&id), "the new row gets fresh wire ids for the same ranges");
+            assert_eq!(press(&mut cx, id), (NoSuchNode, vec![]), "a recycled label's old ids are dead after draw");
+        }
+        assert_eq!(press(&mut cx, fresh[0]), (Handled, vec![("src/main.rs".into(), Some(12), None)]),
+            "the rebound label opens the freshly published link");
+    }
 
     #[test]
     fn at_queries_start_at_a_word_start_and_end_at_the_cursor() {

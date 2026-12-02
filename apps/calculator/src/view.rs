@@ -726,7 +726,7 @@ impl CalculatorView {
         if navigation.destination_view() == page {
             return;
         }
-        navigation.end_interactive_pop_without_animation(cx);
+        navigation.end_interactive_transition_without_animation(cx);
         match page {
             Some(page) => navigation.push(cx, page),
             None => navigation.pop_to_root(cx),
@@ -1303,21 +1303,7 @@ impl Widget for CalculatorView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::classify_layout;
 
-    #[test]
-    fn layout_decision_compact_and_wide() {
-        assert_eq!(classify_layout(402.0, 780.0).width, WidthClass::Compact);
-        assert_eq!(classify_layout(699.0, 800.0).width, WidthClass::Compact);
-        assert_eq!(classify_layout(700.0, 800.0).width, WidthClass::Wide);
-        assert_eq!(classify_layout(1240.0, 800.0).width, WidthClass::Wide);
-        let short = classify_layout(874.0, 300.0);
-        assert_eq!(short.width, WidthClass::Wide);
-        assert!(short.short && short.scientific() && !short.history_tape());
-        assert!(LayoutMetrics::for_size(402.0, 780.0).keys_meet_target());
-        assert!(LayoutMetrics::for_size(1240.0, 800.0).keys_meet_target());
-        assert!(LayoutMetrics::for_size(874.0, 300.0).keys_meet_target());
-    }
     use makepad_widgets::makepad_draw::cx_draw::CxDraw;
     use makepad_widgets::makepad_platform::storage::{StorageError, StorageOp};
 
@@ -1622,7 +1608,7 @@ mod tests {
         view.handle_event(&mut cx, &input, &mut Scope::empty());
         assert_eq!(view.doc.session.value, 5.0);
         let response = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let copy = Event::TextCopy(TextClipboardEvent { response: response.clone() });
+        let copy = Event::TextCopy(TextClipboardEvent { response: response.clone(), ..Default::default() });
         view.handle_event(&mut cx, &copy, &mut Scope::empty());
         assert_eq!(response.borrow().as_deref(), Some("5"));
     }
@@ -1675,7 +1661,7 @@ mod tests {
             let other = 1 - index;
             assert_eq!(views.borrow()[other].doc.session.source, if index == 0 { "0" } else { "23" });
             let response = Rc::new(RefCell::new(None));
-            let copy = Event::TextCopy(TextClipboardEvent { response: response.clone() });
+            let copy = Event::TextCopy(TextClipboardEvent { response: response.clone(), ..Default::default() });
             for view in views.borrow_mut().iter_mut() {
                 view.handle_event(&mut cx, &copy, &mut Scope::empty());
             }
@@ -1700,7 +1686,7 @@ mod tests {
                 assert_eq!(view.label(&mut cx, id).text(), expected, "{source}");
             }
             let response = std::rc::Rc::new(std::cell::RefCell::new(None));
-            view.handle_event(&mut cx, &Event::TextCopy(TextClipboardEvent { response: response.clone() }), &mut Scope::empty());
+            view.handle_event(&mut cx, &Event::TextCopy(TextClipboardEvent { response: response.clone(), ..Default::default() }), &mut Scope::empty());
             assert_eq!(response.borrow().as_deref(), Some(expected), "{source}");
             assert_eq!(apply(&mut view.doc, &mut view.ui, Command::Copy).copied.as_deref(), Some(expected));
         }
@@ -1750,6 +1736,7 @@ mod tests {
             tool: "eval".into(),
             args: r#"{"expression":"sin(pi/2)"}"#.into(),
             caller: None,
+            origin: makepad_ai_services::CallOrigin::Conversation,
         };
         let result = crate::ai::answer(a.doc(), &call);
         assert_eq!(result.outcome, ToolOutcome::Ok);

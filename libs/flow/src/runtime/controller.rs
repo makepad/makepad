@@ -159,6 +159,17 @@ impl FlowController {
             && self.live.instances().next().is_none()
     }
 
+    /// The individual conditions checked by [`Self::shutdown_complete`], in order.
+    pub fn shutdown_parts(&self) -> [(&'static str, bool); 5] {
+        [
+            ("engine_stopping", self.stopping),
+            ("engine_stopped", self.engine_stopped || !self.engine.is_alive()),
+            ("engine_requests", self.pending_requests.is_empty()),
+            ("engine_queries", self.queries.is_empty()),
+            ("engine_live_instances", self.live.instances().next().is_none()),
+        ]
+    }
+
     /// One bounded step: take up to `max_replies` engine replies, refresh
     /// the snapshot, bring the live host in step with its rows, and pump the
     /// live host. Pending execution queries count against `max_replies`.
@@ -468,5 +479,51 @@ impl FlowController {
 
     pub fn poll_journal(&mut self, out: &mut Vec<JournalEntry>, max: usize) -> JournalPoll {
         self.engine.poll_journal(out, max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::StdHostWork;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_stopping_controller_reports_its_shutdown_parts() {
+        let dir = std::env::temp_dir().join(format!("flow-controller-shutdown-{}", std::process::id()));
+        let config = EngineConfig::new(dir.clone());
+        let services = HostServices {
+            work: StdHostWork::new(1, 1, 2).expect("start the host for the engine and its run lane"),
+            results: None,
+            log: Arc::new(|_| {}),
+            wake: None,
+        };
+        let mut controller = FlowController::start(config, services, Vec::new(), LiveLimits::default())
+            .expect("a controller can start without live owners");
+        assert_eq!(controller.shutdown_parts()[0], ("engine_stopping", false), "the engine is running before stop");
+        assert!(!controller.shutdown_complete(), "shutdown cannot be complete before stop");
+        assert!(matches!(controller.stop(), Submit::Accepted(_)), "the running controller must accept stop");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let parts = loop {
+            // Consume Ready and Stopped on separate pumps.
+            controller.pump(1);
+            let parts = controller.shutdown_parts();
+            let complete = controller.shutdown_complete();
+            assert_eq!(parts.iter().all(|part| part.1), complete, "shutdown parts must agree with completion after each pump: {parts:?}");
+            if complete {
+                break parts;
+            }
+            assert!(Instant::now() < deadline, "an ownerless controller must finish shutdown within two seconds: {parts:?}");
+            std::thread::yield_now();
+        };
+        assert_eq!(parts, [
+            ("engine_stopping", true),
+            ("engine_stopped", true),
+            ("engine_requests", true),
+            ("engine_queries", true),
+            ("engine_live_instances", true),
+        ], "completion must report all five shutdown conditions as satisfied");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,14 +2,14 @@ mod support;
 
 use makepad_flow::document::Registry;
 use makepad_flow::engine::providers::ExecutorRegistry;
-use makepad_flow::engine::{spawn_run, RunEvent, RunId, RunInput, RunState};
+use makepad_flow::engine::{RunEvent, RunId, RunInput, RunState, RunStep};
 use makepad_flow::graph::evaluate;
 use makepad_flow::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::time::Duration;
-use support::{event_name, output, seams, FakeChat, FakeGen, FakeHttp, GenMode};
+use support::{event_name, output, seams, FakeChat, FakeGen, FakeHttp, GenMode, SteppedRun};
 
 const DESIGN_FLOW: &str = r#"use mod.flow.*
 let prompt = Input{type: @text default: "lighthouse"}
@@ -157,21 +157,15 @@ fn cancel_mid_run_calls_inflight_cancel_and_finishes_cancelled() {
         outputs: None,
         origin: ("cancel".to_string(), 1),
     };
-    let (sender, receiver) = mpsc::channel();
-    let handle = spawn_run(
-        input,
-        seams(FakeChat::done("expanded"), gen, FakeHttp::json(200, "{}")),
-        sender,
-    );
-    let mut seen = support::receive_until(&receiver, |event| {
+    let mut run = SteppedRun::start(input, seams(FakeChat::done("expanded"), gen, FakeHttp::json(200, "{}")));
+    run.step_until("the generation's start", |event| {
         matches!(event, RunEvent::NodeStarted { node } if node == "image")
     });
-    handle.cancel.store(true, Ordering::Relaxed);
-    handle.join.join().unwrap();
-    seen.extend(receiver.try_iter());
+    run.cancel.store(true, Ordering::Relaxed);
+    assert_eq!(run.step(), RunStep::Finished, "{:#?}", run.events);
     assert!(cancelled.load(Ordering::Relaxed));
     assert!(matches!(
-        seen.last(),
+        run.events.last(),
         Some(RunEvent::RunFinished {
             state: RunState::Cancelled,
             ..

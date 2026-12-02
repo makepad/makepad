@@ -56,6 +56,12 @@ pub trait FlowBindingHost {
     fn poll(&mut self, receipt: &Self::Receipt) -> Option<Result<Option<FlowBindingValue>, String>>;
     /// Release receipt tracking. This must not retarget or replay its write.
     fn forget(&mut self, receipt: Self::Receipt);
+
+    /// The value the host has committed `address` to start with, while its
+    /// target cannot be resolved yet. Return Some only when the host itself
+    /// applies exactly this value before the target first resolves. Never a
+    /// widget default, a queued intent or a guess.
+    fn starting(&self, _address: &FlowBindingAddress) -> Option<FlowBindingValue> { None }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -461,7 +467,15 @@ impl<T: Clone + PartialEq, R: Clone + Eq> FlowBindings<T, R> {
         }
         for binding in &mut self.widgets {
             let Some(endpoint) = &binding.endpoint else {
-                if !binding.writes && binding.control == ControlKind::Readout { unavailable(cx, &binding.widget); }
+                match binding.control {
+                    ControlKind::Readout if !binding.writes => unavailable(cx, &binding.widget),
+                    ControlKind::Number | ControlKind::Bool if binding.error.is_none() => {
+                        if let Some(value) = host.starting(&binding.address) {
+                            present(cx, &binding.widget, value);
+                        }
+                    }
+                    _ => {}
+                }
                 continue;
             };
             let state = self.targets.iter().find(|state| state.target == endpoint.target);
@@ -544,5 +558,99 @@ fn present(cx: &mut Cx, widget: &WidgetRef, value: FlowBindingValue) {
             _ => format!("{number:.3}"),
         };
         if widget.text() != text { widget.set_text(cx, &text); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct UnresolvedHost;
+
+    impl FlowBindingHost for UnresolvedHost {
+        type Target = ();
+        type Receipt = ();
+
+        fn resolve(&self, _: &FlowBindingAddress) -> Result<FlowBindingEndpoint<()>, String> {
+            Err("unavailable".into())
+        }
+        fn read(&self, _: &()) -> Option<FlowBindingValue> { None }
+        fn write(&mut self, _: &(), _: FlowBindingValue) -> FlowBindingWrite<()> { unreachable!() }
+        fn poll(&mut self, _: &()) -> Option<Result<Option<FlowBindingValue>, String>> { None }
+        fn forget(&mut self, _: ()) {}
+    }
+
+    #[derive(Default)]
+    struct TestHost {
+        resolved: bool,
+        accepted: Option<FlowBindingValue>,
+        starting: Option<FlowBindingValue>,
+    }
+
+    impl FlowBindingHost for TestHost {
+        type Target = ();
+        type Receipt = ();
+
+        fn resolve(&self, _: &FlowBindingAddress) -> Result<FlowBindingEndpoint<()>, String> {
+            if self.resolved {
+                Ok(FlowBindingEndpoint { target: (), class: EndpointBinding::Control })
+            } else {
+                Err("unavailable".into())
+            }
+        }
+        fn read(&self, _: &()) -> Option<FlowBindingValue> { self.accepted }
+        fn starting(&self, _: &FlowBindingAddress) -> Option<FlowBindingValue> { self.starting }
+        fn write(&mut self, _: &(), _: FlowBindingValue) -> FlowBindingWrite<()> { unreachable!() }
+        fn poll(&mut self, _: &()) -> Option<Result<Option<FlowBindingValue>, String>> { None }
+        fn forget(&mut self, _: ()) {}
+    }
+
+    #[test]
+    fn unbound_control_presents_committed_start() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut bindings = FlowBindings::default();
+        let mut host = TestHost::default();
+        let slider = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            let value = script_eval!(vm, {use mod.widgets.* Slider{
+                bind := "source.level"
+                min: 0.0 max: 128.0 default: 64.0
+            }});
+            let root = WidgetRef::script_from_value(vm, value);
+            bindings.rebuild_roots(vm, std::slice::from_ref(&root), "root", &mut host);
+            root
+        });
+
+        bindings.refresh(&mut cx, &mut UnresolvedHost);
+        assert_eq!(slider.as_slider().value(), Some(64.0), "the default starting method preserves the slider value");
+
+        host.starting = Some(FlowBindingValue::Number(120.0));
+        bindings.refresh(&mut cx, &mut host);
+        assert_eq!(slider.as_slider().value(), Some(120.0), "the unresolved slider displays the committed start");
+        assert!(slider.disabled(&cx), "the unresolved slider stays disabled");
+        let snapshots = bindings.snapshots(&host);
+        assert_eq!(snapshots.len(), 1, "the slider declares one binding");
+        assert!(matches!(snapshots[0].status, FlowBindingStatus::Unbound(_)), "the binding stays unbound");
+        assert_eq!(snapshots[0].accepted, None, "a committed start has no accepted readback");
+
+        host.resolved = true;
+        host.accepted = Some(FlowBindingValue::Number(121.0));
+        bindings.refresh(&mut cx, &mut host);
+        assert_eq!(slider.as_slider().value(), Some(121.0), "the resolved slider displays the live readback");
+        assert!(!slider.disabled(&cx), "the resolved writable slider is enabled");
+
+        let invalid = cx.with_vm(|vm| {
+            let value = script_eval!(vm, {use mod.widgets.* Slider{
+                bind := "missing_port"
+                min: 0.0 max: 128.0 default: 32.0
+            }});
+            let root = WidgetRef::script_from_value(vm, value);
+            bindings.rebuild_roots(vm, std::slice::from_ref(&root), "root", &mut host);
+            root
+        });
+        bindings.refresh(&mut cx, &mut host);
+        assert!(matches!(bindings.statuses().next(), Some((_, _, FlowBindingStatus::Unbound(_)))),
+            "a malformed binding remains unbound even when the host can resolve a target");
+        assert_eq!(invalid.as_slider().value(), Some(32.0), "a declaration error preserves the slider value");
     }
 }

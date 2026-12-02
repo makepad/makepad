@@ -10,7 +10,8 @@ use makepad_studio_protocol::{AppToStudio};
 use makepad_widgets::*;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc::Sender, OnceLock};
-use makepad_platform::thread::{Lane, TaskHandle};
+use makepad_platform::thread::{Class, TaskHandle};
+use makepad_platform::makepad_hal::a11y::remote::Backend;
 
 static REMOTE_UI: OnceLock<makepad_app_host::a11y::RemoteUi> = OnceLock::new();
 fn dispatch_hosted(req: &makepad_remote::Req, out: &mut makepad_remote::Out) {
@@ -47,7 +48,7 @@ struct Probe {
     hub: AppHub,
     hosted: HostedApp,
     child: Child,
-    sender: Option<Sender<Vec<u8>>>,
+    sender: Option<Sender<makepad_app_host::hub::WebSocketOut>>,
     timer: Timer,
     phase: Phase,
     started: f64,
@@ -67,6 +68,9 @@ pub struct App {
 
 fn finish(probe: &mut Probe, cx: &mut Cx, ok: bool, message: &str) -> ! {
     println!("{} {}", if ok { "PASS" } else { "FAIL" }, message);
+    if probe.phase != Phase::WaitFrame {
+        probe.hosted.remote_ui().deactivate();
+    }
     probe.hosted.send(vec![makepad_studio_protocol::StudioToApp::Kill]);
     probe.flush();
     let deadline = std::time::Instant::now() + launch::GROUP_KILL_GRACE;
@@ -91,7 +95,7 @@ impl Probe {
         let mut cmd = Command::new(binary);
         cmd.arg("--stdin-loop").arg("--remote")
             .env("MAKEPAD_HIDE_WINDOWS", "1")
-            .env("SANDBOX_MUTE", "1")
+            .env("MAKEPAD_MUTE", "1")
             .stdin(Stdio::null());
         launch::configure(&mut cmd, hub.port, CLIENT, "makepad-example-counter");
         let child = cmd.spawn().expect("spawn the counter");
@@ -114,8 +118,9 @@ impl Probe {
     fn pump(&mut self, cx: &mut Cx) {
         while let Ok(event) = self.hub.rx.try_recv() {
             match event {
-                HubEvent::Connected { sender, .. } => {
+                HubEvent::Connected { sender, input_peer, .. } => {
                     self.trace("child connected");
+                    self.hosted.set_input_peer(input_peer);
                     self.sender = Some(sender)
                 }
                 HubEvent::Disconnected { .. } => self.sender = None,
@@ -155,7 +160,8 @@ impl Probe {
         match self.phase {
             Phase::WaitFrame => {
                 if self.hosted.texture().is_some() {
-                    remote.enable(makepad_platform::a11y_tree::consumer::TEST);
+                    // The probe holds its snapshot across the before/action/after check.
+                    remote.activate(std::time::Duration::ZERO);
                     self.phase = Phase::SnapBefore;
                 }
             }
@@ -171,11 +177,11 @@ impl Probe {
                 let command = format!("ui act node={} press wait=1", button.id.short());
                 // Exercise the hosted command interpreter and its action/presentation replies.
                 // The UI continues pumping the child while the pool task waits.
-                match cx.task_pool().submit(Lane::Heavy, move || {
-                    let (bytes, truncated) = makepad_remote::cmd::answer(dispatch_hosted, &command);
+                match cx.task_pool().submit(Class::Background, move || {
+                    let bytes = makepad_remote::cmd::answer(dispatch_hosted, &command);
                     let reply = String::from_utf8_lossy(&bytes);
                     println!("hosted {command}: {reply}");
-                    if truncated || reply.contains("\"err\"") || !reply.starts_with("handled:") {
+                    if reply.contains("\"err\"") || !reply.starts_with("handled:") {
                         Err(reply.into_owned())
                     } else { Ok(()) }
                 }) {
@@ -211,7 +217,7 @@ impl Probe {
         let Some(sender) = &self.sender else { return };
         for (_, bin) in self.hosted.take_outgoing() {
             self.sent += 1;
-            let _ = sender.send(bin);
+            let _ = sender.send(makepad_app_host::hub::WebSocketOut::Binary(bin));
         }
         let now = Cx::monotonic_now();
         if self.trace && now - self.last_trace > 2.0 {

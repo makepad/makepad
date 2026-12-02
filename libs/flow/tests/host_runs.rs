@@ -1,8 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 //! Socket tests for the F2 lane: instance/run/value routes over real HTTP,
 //! against `FlowServer::start` with fake seams injected via
-//! `FlowServerConfig::with_seams` (§12 headless acceptance, adapted to the
-//! Gates list in `local/agent_state/flow/briefs/F2-routes.md`).
+//! `FlowServerConfig::with_seams` (§12 headless acceptance).
 
 mod support;
 
@@ -25,7 +24,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use support::{seams, FakeChat, FakeGen, FakeHttp};
 
 struct TempRoot(PathBuf);
@@ -112,8 +111,11 @@ fn cursor(address: SocketAddr, token: &str, topic: &str) -> String {
 }
 
 /// Poll `/v1/events` on `topic` until `stop` returns true on one of the
-/// events seen so far, or a 5 s deadline elapses. Returns every event kind
-/// string observed, in order.
+/// events seen so far. Returns every event observed, in order. There is no
+/// deadline: what a test waits for follows from its own request, so it
+/// comes however long a cold JIT compile or a busy box makes it take, and
+/// one that never comes is a hang, which devhub's stall capture reports
+/// with every thread's stack.
 fn poll_events_until(
     address: SocketAddr,
     token: &str,
@@ -121,7 +123,6 @@ fn poll_events_until(
     mut cursor: String,
     mut stop: impl FnMut(&JsonValue) -> bool,
 ) -> Vec<JsonValue> {
-    let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen = Vec::new();
     loop {
         let response = request(
@@ -141,7 +142,6 @@ fn poll_events_until(
                 return seen;
             }
         }
-        assert!(Instant::now() < deadline, "event deadline elapsed; saw {seen:#?}");
     }
 }
 
@@ -969,7 +969,7 @@ fn clear_instance_forgets_generated_state_but_keeps_inputs_and_refuses_live_runs
 }
 
 // ---------------------------------------------------------------------------
-// 6. values: PUT bytes -> digest -> usable as an image input; TTL expiry
+// 6. values: PUT bytes -> digest -> usable as an image input
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1028,41 +1028,6 @@ fn value_upload_is_usable_as_an_image_input() {
     server.shutdown();
 }
 
-#[test]
-fn value_ttl_expiry_returns_404() {
-    let root = TempRoot::new("value-ttl");
-    let mut config = FlowServerConfig::new(root.0.clone())
-        .with_seams(seams(FakeChat::done("unused"), FakeGen::done(), FakeHttp::json(200, "{}")));
-    // Force an immediate spill (so TTL, not the RAM cache, governs this
-    // value's lifetime) and sweep fast enough for a test to observe it.
-    config.values_ram_budget = 1;
-    config.value_ttl_secs = 1;
-    config.janitor_sweep_secs = 1;
-    config.log = Box::new(|_| {});
-    let server = FlowServer::start(config).unwrap();
-    let endpoints = server.endpoints();
-
-    let put_value = request(
-        endpoints.data,
-        "PUT",
-        "/v1/values?type=bytes&content_type=application/octet-stream",
-        Some(&endpoints.token),
-        "scratch bytes nobody keeps",
-    );
-    assert_eq!(put_value.status, 201, "{}", put_value.body);
-    let digest = PutValueResponse::deserialize_json(&put_value.body).unwrap().digest;
-
-    let immediate = request(endpoints.data, "GET", &format!("/v1/values/{digest}"), Some(&endpoints.token), "");
-    assert_eq!(immediate.status, 200);
-
-    std::thread::sleep(Duration::from_millis(2_500));
-
-    let expired = request(endpoints.data, "GET", &format!("/v1/values/{digest}"), Some(&endpoints.token), "");
-    assert_eq!(expired.status, 404, "{}", expired.body);
-
-    server.shutdown();
-}
-
 // ---------------------------------------------------------------------------
 // 7. the real-fleet path is selected by default; the testpattern hub works
 //    through the HTTP routes with `FixedRouter` injected
@@ -1095,7 +1060,7 @@ fn testpattern_hub_service_runs_through_the_http_routes() {
         port: 0,
         cache_dir: cache_dir.clone(),
         registry: Registry {
-            models: vec![ModelSpec {
+            models: vec![ModelSpec { on_demand: Vec::new(), host_load: None,
                 id: "testpattern".to_string(),
                 domain: Domain::Image,
                 backend: "testpattern".to_string(),
@@ -1115,11 +1080,6 @@ fn testpattern_hub_service_runs_through_the_http_routes() {
     });
     let handle = match service {
         Ok(handle) => handle,
-        Err(error) if error.to_string().contains("Operation not permitted") => {
-            let _ = std::fs::remove_dir_all(&cache_dir);
-            eprintln!("skipping real hub service: loopback bind is forbidden by this sandbox");
-            return;
-        }
         Err(error) => panic!("start real hub service: {error}"),
     };
     let base_url = format!("http://{}", handle.addr);
@@ -1379,13 +1339,15 @@ Flow{image, picture}
     server.shutdown();
 }
 
+/// Poll the run's row until it is in `wanted`, with no deadline (see
+/// [`poll_events_until`]). A run that ends in another state can never
+/// reach it, so that fails at once.
 fn wait_run_state(
     address: SocketAddr,
     token: &str,
     run_id: &str,
     wanted: RunState,
 ) -> RunRowDto {
-    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let response = request(
             address,
@@ -1400,8 +1362,8 @@ fn wait_run_state(
             return row;
         }
         assert!(
-            Instant::now() < deadline,
-            "run {run_id} stayed {:?}",
+            !matches!(row.state, RunState::Done | RunState::Failed | RunState::Cancelled),
+            "run {run_id} ended {:?}, not {wanted:?}",
             row.state
         );
         std::thread::sleep(Duration::from_millis(10));

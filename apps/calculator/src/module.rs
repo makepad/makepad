@@ -100,7 +100,7 @@ mod tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         cx.with_vm(makepad_widgets::script_mod);
-        let vm_id = cx.alloc_splash_vm_with_network(false);
+        let vm_id = cx.alloc_splash_vm_with_grants(HostGrants::LOCAL_RESOURCES, None);
         let storage = cx.storage("calculator.test");
         let (replies, _upstream) = ReplySink::pair();
         let handles = InstanceHandles {
@@ -159,6 +159,7 @@ mod tests {
             tool: "eval".into(),
             args: r#"{"expression":"2+3*4"}"#.into(),
             caller: None,
+            origin: makepad_ai_services::CallOrigin::Conversation,
         };
         let mut exec = executor;
         let ExecOutcome::Done(result) = exec.execute(&mut cx, &call) else {
