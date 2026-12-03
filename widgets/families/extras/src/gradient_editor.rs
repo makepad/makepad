@@ -34,6 +34,41 @@
 //! alpha (an alpha mark). The row is an ordinary `View` slot, so a host can
 //! restyle it or turn it off with `show_fields: false`.
 //!
+//! # Colour only
+//!
+//! `show_alpha: false` is for a ramp that has no transparency. The alpha
+//! marks go, and with them their row: the strip is the bar with the colour
+//! marks under it, one row of marks shorter. The bar is drawn solid over its
+//! whole height, with no checkered band, and a press anywhere on the strip
+//! adds or takes a colour mark. Neither the keyboard nor the field row ever
+//! reaches an alpha mark: there is no alpha field, and `select` passes over
+//! an alpha mark it is handed.
+//!
+//! The option changes what the editor shows and edits, not the ramp. Alpha
+//! stops already in it (declared, given with `set_gradient`, or brought in by
+//! a starting gradient) stay in the `Gradient` untouched: they are not drawn
+//! and cannot be edited while the option is off, and are there as they were
+//! when it is turned on again. So `sample` still reports their alpha and
+//! `describe` still lists them; a host that hides the alpha reads the colour
+//! (`color_at`, or the rgb of `sample`) and leaves the alpha unread.
+//!
+//! # Starting gradients
+//!
+//! A host can offer ramps of its own to start from: named `Gradient`s given
+//! with `set_starting_gradients`, or declared as `starting_gradients:
+//! [NamedGradient{name: "Warm" stops: [...]}]`. While there are any, the field
+//! row ends in the library's `DropDown`, with a row for each by name and a
+//! last row, "Custom". Its face names the one the ramp is, or says Custom for
+//! a ramp that is none of them, as an edited one is. Choosing one replaces the
+//! ramp with a copy of it, its `space` included, and selects its first colour
+//! mark. That is one edit, reported the way a key reports one:
+//! `Selected(Some(Color(0)))`, then `Changed`, then `Ended`, so a host that
+//! records `Ended` records one undo step. Choosing the ramp the editor already
+//! shows, or Custom, changes nothing and reports nothing. With no starting
+//! gradients nothing is shown. The picker sits in the field row, so
+//! `show_fields: false` takes it away too. The built-in `GradientPreset`s are
+//! another thing: `preset` is what an editor declared without stops starts as.
+//!
 //! # Intensity
 //!
 //! Every colour mark carries an HDR intensity of at least 1: the colour a
@@ -54,6 +89,7 @@
 //! host reads back.
 use crate::{
     color::{format_color_hex, inner_width, ColorAction, ColorPicker},
+    drop_down::{DropDownAction, DropDownWidgetRefExt},
     makepad_derive_widget::*,
     makepad_draw::*,
     value_input::{ValueInput, ValueInputAction},
@@ -188,6 +224,40 @@ impl AlphaStop {
 }
 
 impl ScriptHook for AlphaStop {
+    fn on_type_check(_heap: &ScriptHeap, value: ScriptValue) -> bool {
+        value.as_object().is_some()
+    }
+}
+
+/// A ramp with a name, as a host offers it to start from (see "Starting
+/// gradients" in the header).
+///
+/// In the DSL: `NamedGradient{name: "Warm" stops: [...]}`, with `alpha_stops`
+/// and `space` as on the editor. Left out, the ramp is opaque and blends in
+/// sRGB; no colour stops at all is one white stop, as `Gradient::new` makes.
+#[derive(Clone, Debug, PartialEq, Script)]
+pub struct NamedGradient {
+    /// What the picker lists it as.
+    #[live]
+    pub name: String,
+    #[live]
+    pub stops: Vec<ColorStop>,
+    #[live]
+    pub alpha_stops: Vec<AlphaStop>,
+    #[live]
+    pub space: GradientSpace,
+}
+
+impl NamedGradient {
+    /// The ramp, sorted and clamped.
+    pub fn gradient(&self) -> Gradient {
+        Gradient::new(self.stops.clone(), self.alpha_stops.clone(), self.space)
+    }
+}
+
+// Like a stop, written as a bare object in a `starting_gradients: [...]`
+// list it can only mean a named ramp.
+impl ScriptHook for NamedGradient {
     fn on_type_check(_heap: &ScriptHeap, value: ScriptValue) -> bool {
         value.as_object().is_some()
     }
@@ -709,9 +779,19 @@ impl Gradient {
     /// The stretches the bar is drawn in, one per gap between consecutive
     /// positions where any stop of either kind sits.
     pub fn pieces(&self) -> Vec<GradientPiece> {
+        self.pieces_with(&self.alpha_stops)
+    }
+
+    /// The stretches with the alpha stops left out, as a bar that shows no
+    /// alpha is drawn: one per gap between colour stops, every one opaque.
+    fn opaque_pieces(&self) -> Vec<GradientPiece> {
+        self.pieces_with(&[AlphaStop::new(0.0, 1.0)])
+    }
+
+    fn pieces_with(&self, alpha_stops: &[AlphaStop]) -> Vec<GradientPiece> {
         let mut ts: Vec<f64> = vec![0.0, 1.0];
         ts.extend(self.stops.iter().map(|s| s.t));
-        ts.extend(self.alpha_stops.iter().map(|s| s.t));
+        ts.extend(alpha_stops.iter().map(|s| s.t));
         ts.sort_by(|a, b| a.total_cmp(b));
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
         let mut out = Vec::with_capacity(ts.len());
@@ -737,8 +817,8 @@ impl Gradient {
                     sa.intensity + (sb.intensity - sa.intensity) * f,
                 )
             };
-            let (a, b) = locate(&self.alpha_stops, m);
-            let (qa, qb) = (&self.alpha_stops[a], &self.alpha_stops[b]);
+            let (a, b) = locate(alpha_stops, m);
+            let (qa, qb) = (&alpha_stops[a], &alpha_stops[b]);
             let alpha = |t: f64| -> f32 {
                 if a == b {
                     qa.alpha
@@ -826,6 +906,7 @@ script_mod! {
 
     mod.widgets.ColorStop = #(ColorStop::script_api(vm))
     mod.widgets.AlphaStop = #(AlphaStop::script_api(vm))
+    mod.widgets.NamedGradient = #(NamedGradient::script_api(vm))
 
     set_type_default() do #(DrawGradientStrip::script_shader(vm)){
         ..mod.draw.DrawQuad
@@ -868,6 +949,8 @@ script_mod! {
         with_intensity: true
         /** show the row of fields for the selected mark */
         show_fields: true
+        /** show the alpha marks, the row they stand in over the bar and the checkered band in it; off, every mark is a colour mark */
+        show_alpha: true
         /** drawn at all */
         visible: true
 
@@ -1030,6 +1113,8 @@ script_mod! {
                 amount_label := Label{text: "Intensity"}
                 amount := ValueInput{min: 1. max: 16. step: 0.05 precision: 2.}
             }
+            // The host's starting gradients, shown while there are any.
+            starting := DropDown{visible: false}
         }
     }
 }
@@ -1113,20 +1198,24 @@ struct StripGeo {
     mark_w: f64,
     mark_h: f64,
     bar_h: f64,
+    /// Whether the alpha marks have their row over the bar.
+    alpha_row: bool,
 }
 
 /// How far outside a mark's rect a press still takes it.
 const MARK_SLOP: f64 = 2.0;
 
+/// The room over a bar with no alpha row above it: the ring round the bar
+/// is drawn a point outside it, and needs that point and its soft edge.
+const BAR_RIM: f64 = 2.0;
+
 impl StripGeo {
     /// The bar: inset by half a mark on either side so marks at both ends
-    /// stay inside the strip.
+    /// stay inside the strip, and under the alpha row when there is one.
     fn bar(&self) -> Rect {
+        let top = if self.alpha_row { self.mark_h } else { BAR_RIM };
         Rect {
-            pos: dvec2(
-                self.rect.pos.x + self.mark_w * 0.5,
-                self.rect.pos.y + self.mark_h,
-            ),
+            pos: dvec2(self.rect.pos.x + self.mark_w * 0.5, self.rect.pos.y + top),
             size: dvec2((self.rect.size.x - self.mark_w).max(1.0), self.bar_h),
         }
     }
@@ -1144,7 +1233,8 @@ impl StripGeo {
     fn mark_rect(&self, kind: MarkKind, t: f64) -> Rect {
         let y = match kind {
             MarkKind::Alpha => self.rect.pos.y,
-            MarkKind::Color => self.rect.pos.y + self.mark_h + self.bar_h,
+            MarkKind::Color if self.alpha_row => self.rect.pos.y + self.mark_h + self.bar_h,
+            MarkKind::Color => self.rect.pos.y + BAR_RIM + self.bar_h,
         };
         Rect {
             pos: dvec2(self.x_of(t) - self.mark_w * 0.5, y),
@@ -1201,8 +1291,11 @@ impl StripGeo {
                 best = Some((d, mark));
             }
         };
-        for (i, s) in g.alpha_stops.iter().enumerate() {
-            consider(GradientMark::Alpha(i), s.t);
+        // Hidden alpha marks are not there to be taken.
+        if self.alpha_row {
+            for (i, s) in g.alpha_stops.iter().enumerate() {
+                consider(GradientMark::Alpha(i), s.t);
+            }
         }
         for (i, s) in g.stops.iter().enumerate() {
             consider(GradientMark::Color(i), s.t);
@@ -1212,9 +1305,13 @@ impl StripGeo {
 
     /// What kind of mark a press on bare strip adds: alpha over the bar and
     /// in the bar's checkered band, colour under it and in the solid rest.
+    /// With no alpha row, colour everywhere.
     fn kind_at(&self, p: DVec2, alpha_band: f64) -> Option<MarkKind> {
         if !self.rect.contains(p) {
             return None;
+        }
+        if !self.alpha_row {
+            return Some(MarkKind::Color);
         }
         let bar = self.bar();
         let split = bar.pos.y + bar.size.y * alpha_band.clamp(0.0, 1.0);
@@ -1257,6 +1354,10 @@ struct Drag {
     /// Whether this gesture has changed the ramp.
     dirty: bool,
 }
+
+/// The starting gradients' picker's last row: what its face says while the
+/// ramp is none of them. Chosen, it changes nothing.
+const CUSTOM_ROW: &str = "Custom";
 
 /// What the field row was last given, so it is only rewritten when it
 /// would show something new.
@@ -1322,13 +1423,31 @@ pub struct GradientEditor {
     pub with_intensity: bool,
     #[live(true)]
     pub show_fields: bool,
+    /// The alpha marks, their row over the bar and the bar's checkered
+    /// band. Off, the editor shows and edits colour only; see the header.
+    #[live(true)]
+    pub show_alpha: bool,
     #[live(true)]
     visible: bool,
+    /// The starting gradients as declared. Read the ones in force with
+    /// `starting_gradients()`: a host may have set others since.
+    #[live]
+    starting_gradients: Vec<NamedGradient>,
 
     #[rust]
     gradient: Gradient,
     #[rust]
     adopted: Option<Declared>,
+    /// The starting gradients in force, normalised, by name.
+    #[rust]
+    starting: Vec<(String, Gradient)>,
+    /// The declared starting gradients as last taken up, so a re-apply that
+    /// leaves them as they were keeps the ones a host set since.
+    #[rust]
+    adopted_starting: Option<Vec<NamedGradient>>,
+    /// Whether the picker in the field row has to be given them again.
+    #[rust]
+    starting_stale: bool,
     #[rust]
     selected: Option<GradientMark>,
     #[rust]
@@ -1351,6 +1470,8 @@ impl ScriptHook for GradientEditor {
         _scope: &mut Scope,
         _value: ScriptValue,
     ) {
+        // An apply puts the field row's picker back as the design has it.
+        self.starting_stale = true;
         self.adopt();
     }
 }
@@ -1394,10 +1515,123 @@ impl GradientEditor {
             }
         }
         self.adopted = Some(now);
+        if self.adopted_starting.as_ref() != Some(&self.starting_gradients) {
+            self.starting = self
+                .starting_gradients
+                .iter()
+                .map(|n| (n.name.clone(), n.gradient()))
+                .collect();
+            self.adopted_starting = Some(self.starting_gradients.clone());
+            self.starting_stale = true;
+        }
+        self.let_go_of_alpha();
+    }
+
+    /// While the alpha marks are hidden nothing may hold one: an alpha mark
+    /// selected gives the selection to the first colour mark, and one
+    /// hovered or dragged is let go, a stop held off the bar going back
+    /// where it was taken from.
+    fn let_go_of_alpha(&mut self) {
+        if self.show_alpha {
+            return;
+        }
+        if let Some(GradientMark::Alpha(_)) = self.selected {
+            self.selected = Some(GradientMark::Color(0));
+            self.synced = None;
+        }
+        if let Some(GradientMark::Alpha(_)) = self.hot {
+            self.hot = None;
+        }
+        if matches!(&self.drag, Some(drag) if drag.kind == MarkKind::Alpha) {
+            if let Some(HeldStop::Alpha(s)) = self.drag.take().and_then(|d| d.held) {
+                self.gradient.put(HeldStop::Alpha(s), s.t);
+            }
+        }
     }
 
     pub fn gradient(&self) -> &Gradient {
         &self.gradient
+    }
+
+    /// The ramps offered to start from, by name.
+    pub fn starting_gradients(&self) -> &[(String, Gradient)] {
+        &self.starting
+    }
+
+    /// Offer these ramps to start from, by name, in the field row; an empty
+    /// list takes the picker away. A later change of the declared
+    /// `starting_gradients` replaces them, as a changed `stops` replaces a
+    /// ramp set with `set_gradient`.
+    pub fn set_starting_gradients(&mut self, cx: &mut Cx, gradients: Vec<(String, Gradient)>) {
+        self.starting = gradients
+            .into_iter()
+            .map(|(name, mut gradient)| {
+                gradient.normalize();
+                (name, gradient)
+            })
+            .collect();
+        self.starting_stale = true;
+        self.redraw(cx);
+    }
+
+    /// Offer no ramps to start from: the picker goes.
+    pub fn clear_starting_gradients(&mut self, cx: &mut Cx) {
+        self.set_starting_gradients(cx, Vec::new());
+    }
+
+    /// Replace the ramp with a copy of starting gradient `index` and select
+    /// its first colour mark: one edit, reported as a key reports one. The
+    /// ramp the editor already shows is left as it is, and nothing is
+    /// reported.
+    fn start_from(&mut self, cx: &mut Cx, index: usize) {
+        let Some(start) = self.starting.get(index).map(|(_, g)| g.clone()) else {
+            return;
+        };
+        if start == self.gradient {
+            return;
+        }
+        self.gradient = start;
+        self.drag = None;
+        self.hot = None;
+        // From no selection, so `Selected` is reported even where the index
+        // stays: the mark it names is another stop now.
+        self.selected = None;
+        self.select(cx, Some(GradientMark::Color(0)));
+        self.committed(cx);
+    }
+
+    /// Keep the picker in the field row in step with the starting gradients:
+    /// shown while there are any, a row for each and a last `CUSTOM_ROW`,
+    /// and its face on the one the ramp is, or on `CUSTOM_ROW` for a ramp
+    /// that is none of them, an edited one say. A drop-down always marks
+    /// one row as the value in force, so that row has to be true.
+    fn sync_starting(&mut self, cx: &mut Cx) {
+        let stale = std::mem::take(&mut self.starting_stale);
+        if !stale && self.starting.is_empty() {
+            return;
+        }
+        let picker = self.field(live_id!(starting));
+        if picker.is_empty() {
+            return;
+        }
+        let drop_down = picker.as_drop_down();
+        if stale {
+            if !self.starting.is_empty() {
+                let mut rows: Vec<String> =
+                    self.starting.iter().map(|(name, _)| name.clone()).collect();
+                rows.push(CUSTOM_ROW.to_string());
+                drop_down.set_labels(cx, rows);
+            }
+            picker.set_visible(cx, !self.starting.is_empty());
+        }
+        if !self.starting.is_empty() {
+            let at = self
+                .starting
+                .iter()
+                .position(|(_, start)| *start == self.gradient)
+                .unwrap_or(self.starting.len());
+            drop_down.set_selected_item(cx, at);
+        }
     }
 
     /// Replace the ramp. The selection keeps its kind and is pulled back
@@ -1417,7 +1651,12 @@ impl GradientEditor {
         self.selected
     }
 
+    /// Select a mark, or none. An alpha mark is passed over while the alpha
+    /// marks are hidden.
     pub fn select(&mut self, cx: &mut Cx, mark: Option<GradientMark>) {
+        if !self.show_alpha && matches!(mark, Some(GradientMark::Alpha(_))) {
+            return;
+        }
         let mark = mark.map(|m| self.clamp_mark(m));
         if self.selected != mark {
             self.selected = mark;
@@ -1438,11 +1677,18 @@ impl GradientEditor {
             mark_w: self.mark_width.max(3.0),
             mark_h: self.mark_height.max(3.0),
             bar_h: self.bar_height.max(2.0),
+            alpha_row: self.show_alpha,
         }
     }
 
+    /// Two rows of marks round the bar, or with the alpha hidden one under
+    /// it and the rim over it.
     fn strip_height(&self) -> f64 {
-        self.mark_height.max(3.0) * 2.0 + self.bar_height.max(2.0)
+        if self.show_alpha {
+            self.mark_height.max(3.0) * 2.0 + self.bar_height.max(2.0)
+        } else {
+            BAR_RIM + self.bar_height.max(2.0) + self.mark_height.max(3.0)
+        }
     }
 
     fn changed(&mut self, cx: &mut Cx) {
@@ -1602,12 +1848,21 @@ impl GradientEditor {
         let picker_uid = self.field(live_id!(picker)).widget_uid();
         let position_uid = self.field(live_id!(position)).widget_uid();
         let amount_uid = self.amount_group().child(live_id!(amount)).widget_uid();
+        let starting_uid = self.field(live_id!(starting)).try_widget_uid();
         let mut changed = false;
         let mut ended = false;
+        let mut start = None;
         for action in actions {
             let Some(wa) = action.as_widget_action() else {
                 continue;
             };
+            // A starting gradient chosen; it needs no selected mark.
+            if Some(wa.widget_uid) == starting_uid {
+                if let DropDownAction::Select(index) = wa.cast::<DropDownAction>() {
+                    start = Some(index);
+                }
+                continue;
+            }
             let Some(mark) = self.selected else {
                 continue;
             };
@@ -1661,6 +1916,15 @@ impl GradientEditor {
         if ended {
             self.ended(cx);
         }
+        if let Some(index) = start {
+            if index < self.starting.len() {
+                self.start_from(cx, index);
+            } else {
+                // The last row is the ramp as it is: nothing to start from,
+                // and the next draw puts the face back on the true row.
+                self.redraw(cx);
+            }
+        }
     }
 
     fn draw_strip(&mut self, cx: &mut Cx2d, rect: Rect) {
@@ -1676,11 +1940,21 @@ impl GradientEditor {
         self.draw_bg.focus = if self.focused { 1.0 } else { 0.0 };
         self.draw_bg.draw_abs(cx, rect);
 
-        // The bar, one quad per stretch between stops.
-        let pieces = self.gradient.pieces();
+        // The bar, one quad per stretch between stops. With the alpha
+        // hidden it is solid: no checkered band, and no piece for an alpha
+        // stop.
+        let pieces = if self.show_alpha {
+            self.gradient.pieces()
+        } else {
+            self.gradient.opaque_pieces()
+        };
         let last = pieces.len().saturating_sub(1);
         self.draw_bar.space = self.gradient.space;
-        self.draw_bar.alpha_px = (bar.size.y * self.alpha_band.clamp(0.0, 1.0)) as f32;
+        self.draw_bar.alpha_px = if self.show_alpha {
+            (bar.size.y * self.alpha_band.clamp(0.0, 1.0)) as f32
+        } else {
+            0.0
+        };
         for (k, piece) in pieces.iter().enumerate() {
             let x0 = bar.pos.x + piece.t0 * bar.size.x;
             let x1 = bar.pos.x + piece.t1 * bar.size.x;
@@ -1702,12 +1976,14 @@ impl GradientEditor {
 
         // The marks, the selected one last so it sits on top.
         let mut marks: Vec<(GradientMark, f64, Vec4f)> = Vec::new();
-        for (i, s) in self.gradient.alpha_stops.iter().enumerate() {
-            marks.push((
-                GradientMark::Alpha(i),
-                s.t,
-                vec4(s.alpha, s.alpha, s.alpha, 1.0),
-            ));
+        if self.show_alpha {
+            for (i, s) in self.gradient.alpha_stops.iter().enumerate() {
+                marks.push((
+                    GradientMark::Alpha(i),
+                    s.t,
+                    vec4(s.alpha, s.alpha, s.alpha, 1.0),
+                ));
+            }
         }
         for (i, s) in self.gradient.stops.iter().enumerate() {
             marks.push((GradientMark::Color(i), s.t, s.color));
@@ -1994,6 +2270,7 @@ impl Widget for GradientEditor {
         // Pushed BEFORE the fields draw: a redraw asked for during a draw is
         // dropped.
         self.sync_fields(cx.cx.cx);
+        self.sync_starting(cx.cx.cx);
 
         let mut layout = self.layout;
         layout.flow = Flow::Down;
@@ -2069,6 +2346,29 @@ impl GradientEditorRef {
             let mut g = Gradient::preset(preset);
             g.space = inner.gradient.space;
             inner.set_gradient(cx, g);
+        }
+    }
+
+    /// The ramps offered to start from, by name.
+    pub fn starting_gradients(&self) -> Vec<(String, Gradient)> {
+        self.borrow()
+            .map(|inner| inner.starting.clone())
+            .unwrap_or_default()
+    }
+
+    /// Offer these ramps to start from, by name, in the field row; an empty
+    /// list takes the picker away. Choosing one reports `Selected`,
+    /// `Changed` and `Ended`, as one edit.
+    pub fn set_starting_gradients(&self, cx: &mut Cx, gradients: Vec<(String, Gradient)>) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_starting_gradients(cx, gradients);
+        }
+    }
+
+    /// Offer no ramps to start from: the picker goes.
+    pub fn clear_starting_gradients(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.clear_starting_gradients(cx);
         }
     }
 
