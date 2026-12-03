@@ -40,6 +40,8 @@ pub struct EdgeFilter {
     pub kind: Option<EdgeKind>,
     pub convex: bool,
     pub concave: bool,
+    /// Intersection seam edges between distinct merged operands of a boolean operation.
+    pub seam: bool,
     pub min_length: Option<f64>,
     /// The one chain nearest this point (after the other conditions).
     pub near: Option<P3>,
@@ -70,6 +72,9 @@ pub enum Role {
     /// The patch where several blends of one step meet: the input faces round it, in order
     /// (`r.corner(a, b, c)`).
     Corner(Vec<FaceName>),
+    /// Internal boolean provenance tag: face came from input operand `j` of a `BrepOp::Boolean`
+    /// step (`origin` is the boolean step's key). Used to identify exact intersection seam edges.
+    Operand(u32),
 }
 
 /// A generator's faces: `top bottom left right front back` (box), `wall top bottom` (cylinder,
@@ -150,6 +155,10 @@ impl FaceName {
                     n.hash(h);
                 }
             }
+            Role::Operand(j) => {
+                h.u(5);
+                h.u(*j as u64);
+            }
         }
     }
 }
@@ -226,6 +235,9 @@ impl EdgeSel {
             h.u(f.kind.map_or(0, |k| k as u64 + 1));
             h.u(f.convex as u64);
             h.u(f.concave as u64);
+            if f.seam {
+                h.u(1);
+            }
             h.opt(f.min_length);
             match f.near {
                 Some(p) => {
