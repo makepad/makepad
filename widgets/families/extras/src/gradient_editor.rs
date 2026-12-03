@@ -52,6 +52,11 @@
 //! `describe` still lists them; a host that hides the alpha reads the colour
 //! (`color_at`, or the rgb of `sample`) and leaves the alpha unread.
 //!
+//! Turning the option off while an alpha mark is being dragged ends that
+//! drag where it is, with no `Ended`: a stop held off the bar goes back where
+//! it was taken from and is not reported. A host that switches the option
+//! during a gesture treats the switch as the end of any edit it was recording.
+//!
 //! # Starting gradients
 //!
 //! A host can offer ramps of its own to start from: named `Gradient`s given
@@ -1615,6 +1620,11 @@ impl GradientEditor {
             return;
         }
         let drop_down = picker.as_drop_down();
+        // A host's own row may hold a child of that name that is no picker:
+        // leave it alone.
+        if drop_down.borrow().is_none() {
+            return;
+        }
         if stale {
             if !self.starting.is_empty() {
                 let mut rows: Vec<String> =
