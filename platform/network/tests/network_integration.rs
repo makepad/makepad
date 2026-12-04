@@ -707,6 +707,70 @@ fn plain_websocket_roundtrip_via_http_server() {
     websocket_roundtrip_via_http_server(WebSocketTransport::PlainTcp);
 }
 
+/// A server refusing the upgrade (401) gets an error, and the socket never
+/// reports open: an app counting an open socket as one that served would
+/// otherwise reset its backoff against a server that refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+fn websocket_refused_upgrade_never_opens(transport: WebSocketTransport) {
+    let runtime = NetworkRuntime::new(NetworkConfig::default());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let server_thread = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while find_header_end(&buf).is_none() {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let socket_id = LiveId::from_str("refused.ws.test");
+    let mut request = HttpRequest::new(format!("ws://127.0.0.1:{port}/refused"), HttpMethod::GET);
+    request.set_websocket_transport(transport);
+    runtime
+        .ws_open(socket_id, request)
+        .expect("ws_open should succeed");
+
+    let mut opened = false;
+    let errored = wait_for_event(&runtime, Duration::from_secs(8), |event| match event {
+        NetworkResponse::WsOpened { socket_id: id } if *id == socket_id => {
+            opened = true;
+            false
+        }
+        NetworkResponse::WsError { socket_id: id, .. } => *id == socket_id,
+        _ => false,
+    });
+    assert!(errored.is_some(), "a refused upgrade reported no WsError");
+    assert!(!opened, "a refused upgrade reported WsOpened");
+
+    let _ = runtime.ws_close(socket_id);
+    let _ = server_thread.join();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plain_websocket_refused_upgrade_never_opens() {
+    let _guard = test_guard();
+    websocket_refused_upgrade_never_opens(WebSocketTransport::PlainTcp);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn platform_websocket_refused_upgrade_never_opens() {
+    let _guard = test_guard();
+    websocket_refused_upgrade_never_opens(WebSocketTransport::Platform);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn platform_websocket_roundtrip_via_http_server() {

@@ -102,6 +102,10 @@ impl LinuxWebSocket {
             }
         };
 
+        // Open only now: the server has upgraded the socket, and its first
+        // frames, already read with the handshake, come after this.
+        let _ = rx_sender.send(WebSocketMessage::Opened);
+
         let (sender, receiver) = channel();
 
         let _io_thread = std::thread::spawn(move || {
