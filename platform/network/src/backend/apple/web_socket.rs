@@ -20,12 +20,25 @@ fn web_socket_delegate_class() -> *const Class {
 }
 
 pub fn define_web_socket_delegate() -> *const Class {
+    // The socket's sender, boxed in the delegate's `context_box` ivar from
+    // `open` until the task completes.
+    unsafe fn rx_sender(this: &Object) -> Option<&Sender<WebSocketMessage>> {
+        let context_box: u64 = *this.get_ivar("context_box");
+        (context_box as *const Sender<WebSocketMessage>).as_ref()
+    }
+
+    // Open only once the server has upgraded the socket: a refused upgrade
+    // never gets here, and fails the pending receive with an error instead.
     extern "C" fn did_open_with_protocol(
-        _this: &Object,
+        this: &Object,
         _: Sel,
+        _session: ObjcId,
         _web_socket_task: ObjcId,
-        _open_with_protocol: ObjcId,
+        _protocol: ObjcId,
     ) {
+        if let Some(rx_sender) = unsafe { rx_sender(this) } {
+            let _ = rx_sender.send(WebSocketMessage::Opened);
+        }
     }
 
     extern "C" fn did_close_with_code(
@@ -35,6 +48,21 @@ pub fn define_web_socket_delegate() -> *const Class {
         _code: usize,
         _reason: ObjcId,
     ) {
+    }
+
+    extern "C" fn did_complete_with_error(
+        this: &Object,
+        _: Sel,
+        _session: ObjcId,
+        _task: ObjcId,
+        _error: ObjcId,
+    ) {
+        unsafe {
+            let context_box: u64 = *this.get_ivar("context_box");
+            if context_box != 0 {
+                drop(Box::from_raw(context_box as *mut Sender<WebSocketMessage>));
+            }
+        }
     }
 
     if let Some(existing) = Class::get(WEB_SOCKET_DELEGATE_CLASS_NAME) {
@@ -50,14 +78,19 @@ pub fn define_web_socket_delegate() -> *const Class {
     };
     unsafe {
         decl.add_method(
-            sel!(webSocketTask: didOpenWithProtocol:),
-            did_open_with_protocol as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
+            sel!(URLSession: webSocketTask: didOpenWithProtocol:),
+            did_open_with_protocol as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId),
         );
         decl.add_method(
             sel!(webSocketTask: didCloseWithCode: reason:),
             did_close_with_code as extern "C" fn(&Object, Sel, ObjcId, usize, ObjcId),
         );
+        decl.add_method(
+            sel!(URLSession: task: didCompleteWithError:),
+            did_complete_with_error as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId),
+        );
     }
+    decl.add_ivar::<u64>("context_box");
     decl.register()
 }
 
@@ -135,6 +168,8 @@ impl AppleWebSocket {
 
             let data_task: ObjcId = msg_send![session, webSocketTaskWithRequest: ns_request];
             let web_socket_delegate_instance: ObjcId = msg_send![web_socket_delegate_class(), new];
+            let context_box = Box::into_raw(Box::new(rx_sender.clone())) as u64;
+            (*web_socket_delegate_instance).set_ivar("context_box", context_box);
             let () = msg_send![data_task, setMaximumMessageSize:5*1024*1024];
 
             fn set_message_receive_handler(

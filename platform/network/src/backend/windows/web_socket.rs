@@ -464,6 +464,9 @@ impl WindowsWebSocket {
             }
         };
 
+        // Open only now: WinHttpWebSocketCompleteUpgrade has the server's 101.
+        let _ = rx_sender.send(WebSocketMessage::Opened);
+
         let (sender, receiver) = channel::<WebSocketMessage>();
 
         {

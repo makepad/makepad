@@ -80,7 +80,6 @@ impl NetworkBackend for WindowsBackend {
             sockets.insert(socket_id, socket);
         }
 
-        let _ = sink.emit(NetworkResponse::WsOpened { socket_id });
         std::thread::spawn(move || {
             while let Ok(message) = receiver.recv() {
                 if sink.emit(map_ws_event(socket_id, message)).is_err() {
