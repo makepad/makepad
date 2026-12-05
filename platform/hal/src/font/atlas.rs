@@ -411,6 +411,31 @@ impl SlugStore {
         self.data.iter().flat_map(|f| f.to_le_bytes()).collect()
     }
 
+    /// Bytes of the first `rows` rows of the texture.
+    pub fn first_rows_bytes(&self, rows: usize) -> Vec<u8> {
+        let count = rows.min(self.rows) * self.width * 4;
+        let mut out = Vec::with_capacity(count * 4);
+        for f in &self.data[..count] {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out
+    }
+
+    /// Moves the store to a taller texture `tex` (`new_rows` > `self.rows`).
+    /// Existing glyphs stay at their exact curve offsets; the appended rows
+    /// become a new free run at the tail.
+    pub(super) fn grow(&mut self, tex: Id, new_rows: usize) {
+        debug_assert!(new_rows > self.rows);
+        let old_curves = self.capacity_curves();
+        self.tex = tex;
+        self.rows = new_rows;
+        self.data.resize(self.width * new_rows * 4, 0.0);
+        let new_curves = self.capacity_curves();
+        if new_curves > old_curves {
+            Self::give_run(&mut self.free, old_curves, new_curves - old_curves);
+        }
+    }
+
     /// The rows of the texture a run of curves touches: (first row, row count, their bytes).
     pub fn rows_bytes(&self, offset: u32, count: u32) -> (u32, u32, Vec<u8>) {
         let first = (offset as usize * CURVE_TEXELS) / self.width;

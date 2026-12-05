@@ -2230,6 +2230,13 @@ impl FontFamily {
         (self.id.0).into()
     }
 
+    /// Loads this family's font definitions into `Cx`'s shared `Fonts` if
+    /// needed and returns its `FontFamilyId`.
+    pub fn ensure_font_family_id(&self, cx: &mut Cx) -> FontFamilyId {
+        let _ = self.ensure_fonts_loaded(cx);
+        self.to_font_family_id()
+    }
+
     /// The first member's ascender adjustment (`asc`, in ems; negative
     /// raises the glyphs): where the layout puts the baseline against the
     /// font's own ascender, for drawing the same text another way (glyph

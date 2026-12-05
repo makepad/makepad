@@ -786,6 +786,10 @@ impl DrawShaderInputs {
         self.inputs.iter().any(|i| i.attr_format.is_compact())
     }
 
+    pub fn has_integer(&self) -> bool {
+        self.inputs.iter().any(|i| i.attr_format.is_integer_fetch())
+    }
+
     pub fn all_f32_lanes(&self) -> bool {
         !self.inputs.is_empty() && self.inputs.iter().all(|i| i.attr_format.is_f32_lane())
     }
