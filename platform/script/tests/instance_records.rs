@@ -142,6 +142,10 @@ fn the_pixel_stage_reads_its_instance_fields_flat_and_exact() {
     assert!(src.lines().any(|l| l.starts_with("flat out ") && l.contains("uvec4") && l.contains("flat_instance_0")), "{src}");
     assert!(src.lines().any(|l| l.starts_with("flat in ") && l.contains("uvec4") && l.contains("flat_instance_0")), "{src}");
     assert!(!src.contains("flat_instance_1") && !src.contains("packed_varying"), "{src}");
+    // Typed integer attributes keep NaN-bit-pattern u32 words exact on GL/GLES/WebGL2.
+    assert!(src.contains("in uint inst_kind;"), "{src}");
+    assert!(src.contains("dyninst_kind = inst_kind;"), "{src}");
+    assert!(!src.contains("packed_instance_"), "{src}");
     let src = compile_flat("hlsl");
     let varying = &src[src.find("struct VertexOut").unwrap()..];
     let varying = &varying[..varying.find("};").unwrap()];
@@ -199,4 +203,32 @@ fn location_inputs(words: &[u32]) -> Vec<(bool, bool)> {
             (pointee.is_some_and(|t| int_vectors.contains(&t)), flat.contains(id))
         })
         .collect()
+}
+
+#[test]
+fn glsl_uses_typed_integer_instance_attributes() {
+    let code = format!(
+        "{BASE}\
+         vertex: fn() {{\n\
+             let p = vec2(self.geom.x + self.x, self.geom.y + float(self.packed_a) + float(self.signed_off) + float(self.words.w));\n\
+             self.vertex_pos = vec4(p.x, p.y, 0.0, 1.0)\n\
+         }}\n}}\n\
+         let sh = base{{\n\
+         x: shader.instance(0.0)\n\
+         packed_a: shader.instance(u32)\n\
+         signed_off: shader.instance(i32)\n\
+         words: shader.instance(vec4u)\n\
+         fragment: fn() {{ self.pixel = vec4(1.0, 1.0, 1.0, 1.0) }}\n}}\n\
+         shader.test_compile_draw_source(sh, \"glsl\", false)"
+    );
+    let src = eval_source("glsl", &code);
+    assert!(src.contains("in vec2 geom_geom;"), "{src}");
+    assert!(src.contains("in float inst_x;"), "{src}");
+    assert!(src.contains("in uint inst_packed_a;"), "{src}");
+    assert!(src.contains("in int inst_signed_off;"), "{src}");
+    assert!(src.contains("in uvec4 inst_words;"), "{src}");
+    assert!(src.contains("dyninst_packed_a = inst_packed_a;"), "{src}");
+    assert!(src.contains("dyninst_signed_off = inst_signed_off;"), "{src}");
+    assert!(src.contains("dyninst_words = inst_words;"), "{src}");
+    assert!(!src.contains("packed_instance_"), "{src}");
 }

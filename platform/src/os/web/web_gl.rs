@@ -1098,9 +1098,18 @@ impl Cx {
                         continue;
                     }
                 };
-                let compact = cx_shader.mapping.geometry_is_compact()
-                    || cx_shader.mapping.instances.has_compact();
-                let (geom_attribs, inst_attribs) = if compact {
+                let typed = cx_shader.mapping.geometry_is_compact()
+                    || cx_shader.mapping.instances.has_compact()
+                    || ((cx_shader.mapping.geometries.has_integer()
+                        || cx_shader.mapping.instances.has_integer())
+                        && cx_shader.mapping.geometries.inputs.len()
+                            + cx_shader.mapping.instances.inputs.len()
+                            <= 16
+                        && cx_shader.mapping.geometries.inputs.iter().all(|i| i.slots <= 4)
+                        && cx_shader.mapping.instances.inputs.iter().all(|i| i.slots <= 4)
+                        && cx_shader.mapping.geometry_stride_bytes() <= 255
+                        && cx_shader.mapping.instances.total_slots * 4 <= 255);
+                let (geom_attribs, inst_attribs) = if typed {
                     (
                         Self::webgl_typed_attribs("geom", &cx_shader.mapping.geometries),
                         Self::webgl_typed_attribs("inst", &cx_shader.mapping.instances),
@@ -1185,7 +1194,11 @@ impl Cx {
             .map(|input| WVertexAttrib {
                 name: format!("{}_{}", prefix, input.id),
                 offset: input.byte_offset as u32,
-                size: input.attr_format.component_count() as u32,
+                size: if input.attr_format.is_integer_fetch() {
+                    input.slots.clamp(1, 4) as u32
+                } else {
+                    input.attr_format.component_count() as u32
+                },
                 stride: stride as u32,
                 gl_type: input.attr_format.gl_type_code(),
                 normalized: if input.attr_format.is_normalized() {
