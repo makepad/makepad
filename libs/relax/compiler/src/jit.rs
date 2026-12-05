@@ -3491,7 +3491,10 @@ thread_local! {
 /// CTFE on the owner: it evaluates them between requests (const_drain), nobody waits for it.
 /// The same holds for a `#[thread_local]` static nobody placed in this run (Unit::thread_local_place
 /// allocates its TLS: csg_boolean's CURRENT_CANCEL getter ran baseline).
-static CONSTS_WANTED: relax_session::sync::Mutex<Vec<(Wanted, u64)>> = relax_session::sync::Mutex::new(Vec::new());
+/// Each item names the unit that noted it (its address): its ids are that unit's program's, and
+/// the drain makes it there. The process holds more than one unit (the program's, the proc-macro
+/// world's), and the owner drains inside either one's code.
+static CONSTS_WANTED: relax_session::sync::Mutex<Vec<(usize, Wanted, u64)>> = relax_session::sync::Mutex::new(Vec::new());
 
 /// RELAX_STATIC_TRACE=1: one line per static initialized (cached value, CTFE or code; CPU time)
 fn static_trace() -> bool {
