@@ -680,7 +680,10 @@ impl GlyphSlotTable {
                     || self.glyph_bounds_data[b..b + 8] != new_bounds;
                 self.glyph_map_data[m..m + 4].copy_from_slice(&new_map);
                 self.glyph_bounds_data[b..b + 8].copy_from_slice(&new_bounds);
-                self.entries[idx].resolved = true;
+                // Under the HAL font service, an in-flight glyph returns Ready
+                // with curve_count == 0 until GlyphsReady arrives; keep retrying
+                // until curves are populated.
+                self.entries[idx].resolved = info.curve_count > 0;
                 if changed {
                     self.dirty = true;
                 }
@@ -762,6 +765,7 @@ script_mod! {
 
     mod.draw.DrawGlyphField = mod.std.set_type_default() do #(DrawGlyphField::script_shader(vm)){
         ..mod.glyph_coverage.SlugCoverage
+        depth_write: false
 
         vertex_pos: vertex_position(vec4f)
         fb0: fragment_output(0, vec4f)
@@ -782,7 +786,7 @@ script_mod! {
         // Camera, viewport, Greeking, AA, and 16-entry (em_scale, baseline_shift_em) palette.
         view_proj: uniform(mat4x4f)
         slug_viewport_px: uniform(vec2(1280.0, 720.0))
-        aa_pad_px: uniform(float(1.0))
+        aa_pad_px: uniform(float(1.5))
         greeking_onset_px: uniform(float(10.0))
         greeking_cutoff_px: uniform(float(4.5))
         dim_factor: uniform(float(0.55))
@@ -981,8 +985,8 @@ script_mod! {
             let dndc_dy = (ey_clip.xy - clip_base.xy * (ey_clip.w * inv_w)) * inv_w
             let px_per_em_x = length(dndc_dx * self.slug_viewport_px * 0.5)
             let px_per_em_y = length(dndc_dy * self.slug_viewport_px * 0.5)
-            let pad_em_x = self.aa_pad_px / max(px_per_em_x, 0.25)
-            let pad_em_y = self.aa_pad_px / max(px_per_em_y, 0.25)
+            let pad_em_x = max(self.aa_pad_px / max(px_per_em_x, 0.25), 0.02)
+            let pad_em_y = max(self.aa_pad_px / max(px_per_em_y, 0.25), 0.02)
 
             let em_dilated = em_base + vec2(corner.x * pad_em_x, corner.y * pad_em_y)
             var local_pos = vec3(
@@ -1476,6 +1480,7 @@ impl DrawGlyphField {
                         para_byte_start,
                         row,
                         spans,
+                        &self.scale_palette,
                         options,
                         &mut slots,
                         &mut records,
@@ -1552,18 +1557,26 @@ fn emit_shaped_line(
     para_byte_start: usize,
     row: u32,
     spans: &[GlyphColorSpan],
+    scale_palette: &[GlyphFieldScaleEntry; 16],
     options: &ProseRunOptions,
     slots: &mut Vec<GlyphFieldSlot>,
     records: &mut Vec<GlyphRecord>,
 ) {
     // 1. Compute visual x position for each glyph in the line using integer
-    //    scaled units (1/65536 em) for exact associativity.
+    //    scaled units (1/65536 em) for exact associativity, honoring each
+    //    cluster's scale_idx from the field's scale palette.
     const SUB_EM: f64 = 65536.0;
     let mut visual_x = Vec::with_capacity(line_glyphs.len());
+    let mut glyph_scale = Vec::with_capacity(line_glyphs.len());
     let mut pen_fixed: i64 = 0;
     for g in line_glyphs {
+        let (_, scale_idx, _, _) = lookup_span(spans, para_byte_start + g.cluster, options);
+        let s = scale_palette
+            .get(scale_idx as usize)
+            .map_or(1.0, |e| e.em_scale);
         visual_x.push(pen_fixed as f32 / SUB_EM as f32);
-        pen_fixed += (g.advance_in_ems as f64 * SUB_EM).round() as i64;
+        glyph_scale.push(s);
+        pen_fixed += (g.advance_in_ems as f64 * s as f64 * SUB_EM).round() as i64;
     }
 
     // 2. Build an index order that is strictly logical cluster order:
@@ -1598,9 +1611,10 @@ fn emit_shaped_line(
         while idx < logical_indices.len() && line_glyphs[logical_indices[idx]].cluster == cluster {
             let gi = logical_indices[idx];
             let g = &line_glyphs[gi];
-            let x_em = visual_x[gi] + g.offset_in_ems;
+            let s = glyph_scale[gi];
+            let x_em = visual_x[gi] + g.offset_in_ems * s;
             cluster_x = cluster_x.min(visual_x[gi]);
-            cluster_adv += g.advance_in_ems;
+            cluster_adv += g.advance_in_ems * s;
 
             let slot_id = slot_table.intern_glyph(fonts, &g.font, g.id, g.advance_in_ems);
             slots.push(GlyphFieldSlot::pack(
@@ -1816,5 +1830,66 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn nan_bit_patterns_survive_f32_word_transport() {
+        for exp in 0u32..=255 {
+            let pattern = (exp << 23) | 0x0040_0001;
+            let slot = GlyphFieldSlot {
+                x_bits: 1.5f32.to_bits(),
+                pos: pattern,
+                slot_y: pattern ^ 0x8000_0000,
+                color_flags: 0xFF80_0000 | exp,
+                item_group: 0x7FC0_0000 | exp,
+            };
+            let words = slot.to_f32_words();
+            assert_eq!(words[1].to_bits(), slot.pos);
+            assert_eq!(words[2].to_bits(), slot.slot_y);
+            assert_eq!(words[3].to_bits(), slot.color_flags);
+            assert_eq!(words[4].to_bits(), slot.item_group);
+        }
+    }
+
+    #[test]
+    fn item_and_group_texel_layouts_match_shader_expectations() {
+        let item = GlyphFieldItem {
+            line_height_em: 1.35,
+            origin_y: 4.5,
+            origin_z: -1.0,
+            z_step: 0.25,
+            world_per_em: 0.5,
+            row_bits: 18,
+            wrap_bits: 10,
+            x_page_stride: 1024.0,
+            group_index: 7,
+            flags: 3,
+            baseline_offset_em: -0.1,
+            cell_advance_em: 0.62,
+            origin_x: -12.0,
+        };
+        let it = item.to_texels();
+        assert_eq!(it[0], 1.35);
+        assert_eq!(it[5], 18.0);
+        assert_eq!(it[6], 10.0);
+        assert_eq!(it[8], 7.0);
+        assert_eq!(it[12], -12.0);
+
+        let group = GlyphFieldGroup {
+            offset: vec3(1.0, 2.0, 3.0),
+            color_blend: 0.5,
+            quat: vec4(0.0, 0.0, 0.0, 1.0),
+            color: vec4(0.9, 0.8, 0.7, 0.6),
+            scale: vec3(2.0, 2.0, 1.0),
+            flags: 1.0,
+            clip_min: vec2(-5.0, -5.0),
+            clip_max: vec2(5.0, 5.0),
+            bg_color: vec4(0.1, 0.2, 0.3, 0.8),
+        };
+        let gr = group.to_texels();
+        assert_eq!(&gr[0..4], &[1.0, 2.0, 3.0, 0.5]);
+        assert_eq!(&gr[4..8], &[0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(&gr[8..12], &[0.9, 0.8, 0.7, 0.6]);
+        assert_eq!(&gr[20..24], &[0.1, 0.2, 0.3, 0.8]);
     }
 }
