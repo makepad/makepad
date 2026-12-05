@@ -557,6 +557,32 @@ impl GlyphSlotTable {
         self.dirty
     }
 
+    /// Number of interned glyph slots still waiting on async HAL Slug curves.
+    pub fn unresolved_count(&self) -> usize {
+        self.entries
+            .iter()
+            .skip(1)
+            .filter(|entry| !entry.resolved)
+            .count()
+    }
+
+    /// Estimated number of 2048-texel rows occupied in the Slug curve/band store
+    /// across all currently resolved slots.
+    pub fn slug_row_count(&self) -> usize {
+        const ROW_TEXELS: usize = 2048;
+        let mut max_end: usize = 0;
+        for chunk in self.glyph_map_data.chunks_exact(4).skip(1) {
+            let curve_end = chunk[0].max(0.0) as usize + chunk[1].max(0.0) as usize;
+            let band_end = chunk[2].max(0.0) as usize + chunk[3].max(0.0) as usize;
+            max_end = max_end.max(curve_end).max(band_end);
+        }
+        if max_end == 0 {
+            0
+        } else {
+            max_end.div_ceil(ROW_TEXELS)
+        }
+    }
+
     /// Interns `(font, glyph_id)` and returns a stable 20-bit `slot_id`.
     pub fn intern_glyph(
         &mut self,
@@ -1441,6 +1467,25 @@ impl DrawGlyphField {
         spans: &[GlyphColorSpan],
         options: &ProseRunOptions,
     ) -> RetainedGlyphRun {
+        let mut slots = Vec::new();
+        let mut records = Vec::new();
+        self.append_shaped_prose_slots(cx, family_id, text, spans, options, &mut slots, &mut records);
+        RetainedGlyphRun::from_slots(options.item_id, &slots, records)
+    }
+
+    /// Appends proportionally shaped prose slots for `options.item_id` into
+    /// caller-owned `slots` and `records`, allowing many items to share a
+    /// combined `RetainedGlyphRun` with `set_instance_ranges`.
+    pub fn append_shaped_prose_slots(
+        &mut self,
+        cx: &mut Cx2d,
+        family_id: FontFamilyId,
+        text: &str,
+        spans: &[GlyphColorSpan],
+        options: &ProseRunOptions,
+        slots: &mut Vec<GlyphFieldSlot>,
+        records: &mut Vec<GlyphRecord>,
+    ) {
         let shaper = self
             .shaper
             .get_or_insert_with(|| Shaper::new(shaper::Settings { cache_size: 4096 }));
@@ -1450,8 +1495,6 @@ impl DrawGlyphField {
         let empty_features = Rc::new(Vec::new());
         let diagnostics = Rc::new(FontDiagnostics::default());
 
-        let mut slots = Vec::new();
-        let mut records = Vec::new();
         let mut row: u32 = 0;
 
         let mut para_byte_start = 0usize;
@@ -1482,8 +1525,8 @@ impl DrawGlyphField {
                         spans,
                         &self.scale_palette,
                         options,
-                        &mut slots,
-                        &mut records,
+                        slots,
+                        records,
                     );
                     row += 1;
                 }
@@ -1492,8 +1535,6 @@ impl DrawGlyphField {
             }
             para_byte_start += line_len + 1;
         }
-
-        RetainedGlyphRun::from_slots(options.item_id, &slots, records)
     }
 }
 
@@ -1759,6 +1800,8 @@ mod tests {
         // Simulate eviction relocating the glyph's curves to a new offset.
         table.patch_slot_map(slot_id, 8192, 12, 26, 4);
         assert_eq!(table.glyph_map_slice()[slot_id as usize * 4], 8192.0);
+        assert_eq!(table.unresolved_count(), 0);
+        assert_eq!(table.slug_row_count(), 5);
         // RetainedInstances identity is completely unchanged (zero rebuild).
         assert_eq!(run.instances.as_ref().unwrap().id(), before_id);
     }
