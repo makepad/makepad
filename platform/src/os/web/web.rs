@@ -1295,7 +1295,7 @@ impl Cx {
                     });
                 }
                 // a page reads its clipboard in a paste event (`dispatch_clipboard_reads`)
-                CxOsOp::ReadClipboard(_) => {}
+                CxOsOp::ReadClipboard(_) | CxOsOp::ReadPrimarySelection(_) => {}
                 CxOsOp::SetPrimarySelection(_) => {}
                 CxOsOp::ShowSelectionHandles { .. } => {}
                 CxOsOp::UpdateSelectionHandles { .. } => {}

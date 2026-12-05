@@ -397,6 +397,7 @@ pub enum CxOsOp {
     CopyToClipboard(ClipboardWrite),
     /// `Cx::read_clipboard`'s request, in line with the copies asked before it.
     ReadClipboard(u64),
+    ReadPrimarySelection(u64),
     ShareText(String),
     SetPrimarySelection(String),
     ShowSelectionHandles {
@@ -578,6 +579,7 @@ impl CxOsOp {
             Self::HideClipboardActions => "HideClipboardActions",
             Self::CopyToClipboard(..) => "CopyToClipboard",
             Self::ReadClipboard(..) => "ReadClipboard",
+            Self::ReadPrimarySelection(..) => "ReadPrimarySelection",
             Self::ShareText(..) => "ShareText",
             Self::SetPrimarySelection(..) => "SetPrimarySelection",
             Self::ShowSelectionHandles { .. } => "ShowSelectionHandles",
