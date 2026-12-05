@@ -520,6 +520,7 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
             match C::from_triple(t).ok_or_else(|| format!("could not find specification for target \"{t}\""))? {
                 C::MacosArm64 => crate::cfg::CfgSet::macos_arm64(sess, &[]),
                 C::LinuxX64 => crate::cfg::CfgSet::linux_x64(sess, &[]),
+                C::LinuxArm64 => crate::cfg::CfgSet::linux_arm64(sess, &[]),
                 C::WindowsX64 => crate::cfg::CfgSet::windows_x64(sess, &[]),
                 C::AndroidArm64 => crate::cfg::CfgSet::android_arm64(sess, &[]),
                 C::IosArm64 => crate::cfg::CfgSet::ios_arm64(sess, &[]),
@@ -542,7 +543,7 @@ pub fn print_as_rustc(sess: &std::sync::Arc<crate::Session>, args: &[String], in
     // split-debuginfo kinds, only_cdylib)
     let (dll_pre, dll_suf, exe_suf, st_pre, st_suf, split, only_cdylib): (&str, &str, &str, &str, &str, &[&str], bool) = match triple {
         "aarch64-apple-darwin" | "aarch64-apple-ios" => ("lib", ".dylib", "", "lib", ".a", &["off", "packed", "unpacked"], false),
-        "x86_64-unknown-linux-gnu" | "aarch64-linux-android" => ("lib", ".so", "", "lib", ".a", &["off", "packed", "unpacked"], false),
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "aarch64-linux-android" => ("lib", ".so", "", "lib", ".a", &["off", "packed", "unpacked"], false),
         "x86_64-pc-windows-gnu" => ("", ".dll", ".exe", "lib", ".a", &["off"], false),
         "wasm32-unknown-unknown" | "wasm64-unknown-unknown" => ("", ".wasm", ".wasm", "lib", ".a", &["off"], true),
         t => return Err(format!("no target model for {t}")),
@@ -708,7 +709,7 @@ pub fn session_from_env(args: &[String]) -> Result<std::sync::Arc<crate::Session
 #[test]
 fn session_from_env_and_rustc_answer_refuse_unknown_check_target() {
     isolated_test!(session_from_env_and_rustc_answer_refuse_unknown_check_target);
-    let unknown = "aarch64-unknown-linux-gnu";
+    let unknown = "riscv64gc-unknown-linux-gnu";
     std::env::set_var("RELAX_CHECK_TARGET", unknown);
     let error = session_from_env(&["makepad".into(), "check".into(), "p".into()]).err().expect("unknown target accepted");
     assert!(error.contains(&format!("unknown RELAX_CHECK_TARGET `{unknown}`")), "{error}");

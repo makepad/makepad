@@ -95,7 +95,7 @@ mod unix {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
     pub use super::unix::{get, key_create};
 
@@ -199,6 +199,106 @@ mod imp {
 /// thread starts (its TLS image is .tbss). Handed out once per process, never freed: a variable
 /// keeps its offset for the process. Not when this runtime itself runs under Relax: its
 /// thread-locals are the outer program's, which need not be at a fixed offset.
+/// Linux AArch64 (glibc): JIT code reads the block pointer from a static-TLS
+/// cell at a fixed word offset above tpidr_el0 (`arm64::tsd_reader`, as Android's slot). When
+/// Relax runs inside a dlopened `libmakepad.so` (whose own thread-locals are dynamic TLS, so that
+/// libhybris' Android EGL keeps its words at fixed tp offsets), the small launcher executable owns
+/// that cell and hands its getter over (`register_tls_cell`, android_host `makepad_linux_tls_cell`).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod imp {
+    pub use super::unix::{get, key_create};
+
+    #[cfg(not(relax))]
+    static EXTERNAL_CELL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The launcher's static-TLS cell getter (the cell then replaces this runtime's own).
+    #[cfg(not(relax))]
+    pub fn register_tls_cell(cell_fn: extern "C" fn() -> *mut u64) {
+        EXTERNAL_CELL.store(cell_fn as usize, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(not(relax))]
+    thread_local! {
+        static TLS_BLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(not(relax))]
+    fn cell_ptr() -> *mut u64 {
+        let ext = EXTERNAL_CELL.load(std::sync::atomic::Ordering::Acquire);
+        if ext != 0 {
+            let f: extern "C" fn() -> *mut u64 = unsafe { std::mem::transmute(ext) };
+            f()
+        } else {
+            TLS_BLOCK.with(|c| c.as_ptr())
+        }
+    }
+
+    #[cfg(not(relax))]
+    fn tp_base() -> u64 {
+        let tp: u64;
+        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
+        tp & !7
+    }
+
+    /// The cell's word slot above tpidr_el0 (Variant I static TLS: positive, 8-aligned).
+    #[cfg(not(relax))]
+    fn slot() -> u64 {
+        let tp = tp_base();
+        let cell = cell_ptr() as u64;
+        let off = cell.wrapping_sub(tp) as i64;
+        if off <= 0 || off & 7 != 0 || off > 1 << 20 {
+            eprintln!("relax: this runtime's thread-local block cell {cell:#x} is not in static TLS above tpidr_el0 {tp:#x} (off {off:#x}), out of the reach of JIT code");
+            std::process::exit(2);
+        }
+        off as u64 / 8
+    }
+
+    #[cfg(not(relax))]
+    pub fn set(key: u64, b: *mut u8) {
+        unsafe {
+            super::unix::pthread_setspecific(key as usize, b);
+            cell_ptr().write_volatile(b as u64);
+        }
+    }
+
+    /// The word slot JIT code reads (`Env::tls_key`), checked through the emitted reader.
+    #[cfg(not(relax))]
+    pub fn jit_offset(key: u64, emit: &dyn Fn(&[u8]) -> u64) -> u64 {
+        let slot = slot();
+        let reader = emit(&relax_backend::arm64::tsd_reader());
+        let read: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(reader as usize) };
+        let old = get(key);
+        set(key, 0x5a5a_0000 as *mut u8);
+        let seen = read(slot);
+        set(key, old);
+        if seen != 0x5a5a_0000 {
+            panic!("thread-local fast path: AArch64 Linux slot {} (tp+{:#x}) reads {:#x}", slot, slot * 8, seen);
+        }
+        slot
+    }
+
+    /// As Android's: the cell's byte offset from tpidr_el0 in the high half, `off` in the low half.
+    #[cfg(not(relax))]
+    pub fn cell_key(off: u32) -> u64 {
+        ((slot() * 8) << 32) | off as u64
+    }
+
+    /// Under Relax on Linux AArch64 there is no two-load reader (arm64::TLS_TWO_LOAD is Android's):
+    /// a runtime cannot run under Relax here.
+    #[cfg(relax)]
+    pub fn set(key: u64, b: *mut u8) {
+        unsafe {
+            super::unix::pthread_setspecific(key as usize, b);
+        }
+    }
+
+    #[cfg(relax)]
+    pub fn jit_offset(_key: u64, _emit: &dyn Fn(&[u8]) -> u64) -> u64 {
+        eprintln!("relax: a runtime cannot run under Relax on Linux AArch64 (no two-load thread-local reader)");
+        std::process::exit(2);
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod fixed {
     use std::cell::Cell;

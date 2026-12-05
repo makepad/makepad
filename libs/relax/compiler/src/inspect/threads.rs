@@ -171,7 +171,9 @@ pub fn capture(t: &Thread, raw: &mut Raw) -> Result<(), &'static str> {
     r
 }
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use imp::{stack_hi_of_self, walk_regs_with, Slot as HoldSlot};
+pub use imp::{stack_hi_of_self, walk_regs_with};
+#[cfg(target_os = "linux")]
+pub use imp::Slot as HoldSlot;
 
 /// The calling thread's own stack, every frame of it (host and JIT code, innermost first):
 /// return addresses, the first one into this fn's caller. std::backtrace's capture
@@ -256,18 +258,18 @@ pub fn capture_self_with(out: &mut Vec<u64>, _nowait: bool) -> Option<&'static s
 }
 
 /// Pause: holds thread `tid` in its handler until `release_hold` (Linux).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 pub fn hold_paused(tid: u64) -> Result<&'static HoldSlot, &'static str> {
     imp::hold(tid, imp::HOLD_PAUSE)
 }
 
 /// Whether thread `tid` stands still in its handler now. Linux.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 pub fn is_held(tid: u64) -> bool {
     imp::held(tid).is_some()
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 pub fn release_hold(s: &HoldSlot) {
     imp::release(s)
 }
@@ -1274,9 +1276,9 @@ mod x64_walk {
     }
 }
 
-/// Android arm64: JIT code and host code both keep frame records (x29 = fp: [fp] = the caller's
-/// fp, [fp+8] = the return address); a frame is kept while its return address is code.
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+/// Linux and Android arm64: JIT code and host code both keep frame records (x29 = fp: [fp] = the
+/// caller's fp, [fp+8] = the return address); a frame is kept while its return address is code.
+#[cfg(all(any(target_os = "android", target_os = "linux"), target_arch = "aarch64"))]
 mod arm64_walk {
     use super::{Raw, MAX_FRAMES};
 
