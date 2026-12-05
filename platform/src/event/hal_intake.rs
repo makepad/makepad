@@ -604,21 +604,28 @@ impl Cx {
                 let input = String::from_utf8_lossy(text).into_owned();
                 // a composition preview replaces the previous preview; a commit replaces it when
                 // it ends a composition or names a replaced range
-                let (input, replace_last) = match kind {
+                let (input, replace_last, composition) = match kind {
                     input::ime::START | input::ime::UPDATE => {
                         self.hal.composing = true;
-                        (input, true)
+                        let chars = input.chars().count();
+                        (input, true, Some(0..chars))
                     }
                     input::ime::CANCEL => {
                         self.hal.composing = false;
-                        (String::new(), true)
+                        (String::new(), true, None)
                     }
                     _ => {
                         self.hal.composing = false;
-                        (input, end != start)
+                        (input, end != start, None)
                     }
                 };
-                self.call_event_handler(&Event::TextInput(TextInputEvent { input, replace_last, was_paste: false, ..Default::default() }));
+                self.call_event_handler(&Event::TextInput(TextInputEvent {
+                    input,
+                    replace_last,
+                    was_paste: false,
+                    composition,
+                    ..Default::default()
+                }));
             }
 
             // ---- windows
