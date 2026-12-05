@@ -4195,7 +4195,14 @@ impl Widget for PortalList {
             }
             _ => {}
         }
+        // A press on our own scroll bar is the bar's, not the row under it: recorded as the row's,
+        // the row scrolling out of view (as the bar drag moves it) would cancel the finger's captures
+        // but ours, the bar's drag included, so the drag stopped after a few rows.
+        let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
         for (abs, digit) in presses {
+            if bar_digit == Some(digit) {
+                continue;
+            }
             let row = self
                 .items
                 .iter()
@@ -7904,6 +7911,145 @@ mod tail_scroll_action_tests {
             assert!(list.is_at_end());
             rows.wheel(&mut cx, -60.0);
             assert!(!list.scrolled(&rows.draw(&mut cx)) && !list.is_at_end());
+        });
+    }
+}
+
+#[cfg(test)]
+mod bar_drag_tests {
+    use super::*;
+    use crate::makepad_draw::cx_draw::CxDraw;
+
+    const PANE: DVec2 = dvec2(360.0, 590.0);
+
+    /// A chat-like list: rows of mixed real heights, drawn at Fixed height over a 40px template.
+    struct Chat {
+        root: WidgetRef,
+        pass: DrawPass,
+        draw_list: DrawList2d,
+        heights: Vec<f64>,
+    }
+
+    impl Chat {
+        fn new(cx: &mut Cx, heights: Vec<f64>) -> Self {
+            let root = cx.with_vm(|vm| {
+                let value = crate::script_eval!(vm, {
+                    use mod.prelude.widgets.*
+                    use mod.widgets.*
+                    View{
+                        width: Fill height: Fill flow: Down
+                        list := PortalList{
+                            width: Fill height: Fill flow: Down
+                            selectable: false
+                            auto_tail: true
+                            keep_end_on_resize: true
+                            keep_nearby_items: true
+                            reuse_items: true
+                            drag_scrolling: true
+                            bounce_at_start: true
+                            bounce_at_end: true
+                            Row := View{width: Fill height: 40. show_bg: true}
+                        }
+                    }
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            Self { root, pass: DrawPass::new(cx), draw_list: DrawList2d::new(cx), heights }
+        }
+
+        fn draw(&mut self, cx: &mut Cx) {
+            self.pass.set_size(cx, PANE);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&self.pass, None);
+            self.draw_list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(PANE, Layout::flow_down());
+            let mut scope = Scope::empty();
+            while let Some(step) = self.root.draw_walk(&mut cx2d, &mut scope, Walk::fill()).step() {
+                let Some(mut list) = step.borrow_mut::<PortalList>() else { continue };
+                list.set_item_range(&mut cx2d, 0, self.heights.len());
+                while let Some(id) = list.next_visible_item(&mut cx2d) {
+                    if let Some(&height) = self.heights.get(id) {
+                        let item = list.item(&mut cx2d, id, id!(Row));
+                        let walk = Walk::new(Size::fill(), Size::Fixed(height));
+                        while item.draw_walk(&mut cx2d, &mut scope, walk).is_step() {}
+                    }
+                }
+            }
+            cx2d.end_pass_sized_turtle();
+            self.draw_list.end(&mut cx2d);
+            cx2d.end_pass(&self.pass);
+        }
+
+        fn touch(&self, cx: &mut Cx, state: TouchState, abs: DVec2, time: f64) {
+            let event = super::tests::finger_of(7, state, abs, time);
+            self.root.handle_event(cx, &event, &mut Scope::empty());
+            if let Event::TouchUpdate(e) = event {
+                cx.fingers.process_touch_update_end(&e.touches);
+            }
+        }
+    }
+
+    fn chat_heights(n: usize) -> Vec<f64> {
+        // Mixed bubble heights, 60..460px, from a fixed LCG so runs repeat.
+        let mut s: u64 = 12345;
+        (0..n).map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            60.0 + ((s >> 33) % 400) as f64
+        }).collect()
+    }
+
+    /// The middle of the bar's handle, where a finger grabs it.
+    fn handle_center(cx: &Cx, list: &PortalListRef) -> DVec2 {
+        let list = list.borrow().unwrap();
+        let bar = list.scroll_bar.area().rect(cx);
+        let (norm_scroll, norm_handle) = list.scroll_bar.get_normalized_scroll_pos();
+        dvec2(bar.pos.x + bar.size.x * 0.5, bar.pos.y + (norm_scroll + norm_handle * 0.5) * bar.size.y)
+    }
+
+    /// Drags the handle by `dy` in 10px moves, a frame drawn after each, and returns where
+    /// the list's top was (first row, offset into it) after each move.
+    fn drag_handle(cx: &mut Cx, chat: &mut Chat, list: &PortalListRef, dy: f64, time: &mut f64) -> Vec<(usize, f64)> {
+        let start = handle_center(cx, list);
+        chat.touch(cx, TouchState::Start, start, *time);
+        let mut tops = Vec::new();
+        let steps = (dy.abs() / 10.0).ceil() as usize;
+        for step in 1..=steps {
+            *time += 1.0 / 60.0;
+            chat.touch(cx, TouchState::Move, start + dvec2(0.0, dy * step as f64 / steps as f64), *time);
+            chat.draw(cx);
+            let l = list.borrow().unwrap();
+            tops.push((l.first_id, -l.first_scroll));
+        }
+        *time += 0.05;
+        chat.touch(cx, TouchState::Stop, start + dvec2(0.0, dy), *time);
+        chat.draw(cx);
+        tops
+    }
+
+    /// A finger on the bar's handle drags the list all the way, either way, in rows of mixed
+    /// heights that get measured as they come into view. The press also lands on the row
+    /// under the bar; that row scrolling away used to cancel the bar's drag after a few rows.
+    #[test]
+    fn a_bar_drag_goes_all_the_way_both_ways() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let mut chat = Chat::new(&mut cx, chat_heights(81));
+            for _ in 0..4 {
+                chat.draw(&mut cx);
+            }
+            let list = chat.root.portal_list(&cx, ids!(list));
+            assert!(list.is_at_end());
+            let mut time = 1.0;
+
+            let up = drag_handle(&mut cx, &mut chat, &list, -PANE.y, &mut time);
+            assert!(up.windows(2).all(|w| w[1] <= w[0]), "the drag up went back down: {up:?}");
+            assert_eq!(list.borrow().unwrap().first_id, 0, "the drag up stopped short: {up:?}");
+
+            let down = drag_handle(&mut cx, &mut chat, &list, PANE.y, &mut time);
+            assert!(down.windows(2).all(|w| w[1] >= w[0]), "the drag down went back up: {down:?}");
+            assert!(list.is_at_end(), "the drag down stopped short: {down:?}");
         });
     }
 }

@@ -2842,6 +2842,15 @@ pub struct Slider {
     default: f64,
     #[rust]
     reset_value: Option<f64>,
+    /// The value to show, for a slider that mirrors outside state (Splash:
+    /// `value: state.x`). Applied on every apply while no finger is on the
+    /// slider; NaN (the default) leaves the slider owning its value, as
+    /// before. After a release the old value is not re-applied for a moment,
+    /// so state that has not caught up yet cannot snap the cap back.
+    #[live(f64::NAN)]
+    value: f64,
+    #[rust]
+    commit_hold: Option<(f64, std::time::Instant)>,
 
     /// Fraction of the value range one scroll-wheel notch moves while the
     /// pointer hovers this slider. 0.0 (the default) disables wheel input.
@@ -2976,7 +2985,8 @@ pub struct Slider {
 
 impl ScriptHook for Slider {
     fn on_after_new(&mut self, vm: &mut ScriptVm) {
-        self.set_internal(self.default);
+        // a slider that mirrors state starts at that state, not at its default
+        self.set_internal(if self.value.is_nan() { self.default } else { self.value });
         vm.with_cx_mut(|cx| {
             self.update_text_input(cx);
         });
@@ -2989,6 +2999,22 @@ impl ScriptHook for Slider {
         _scope: &mut Scope,
         _value: ScriptValue,
     ) {
+        if !apply.is_animate() && !self.value.is_nan() && self.dragging.is_none() {
+            let v = self.value;
+            let held = match self.commit_hold {
+                Some((stale, at)) => v == stale && at.elapsed().as_millis() < 1500,
+                None => false,
+            };
+            if !held {
+                self.commit_hold = None;
+                if self.set_internal(v) {
+                    vm.with_cx_mut(|cx| {
+                        self.update_text_input(cx);
+                        self.draw_bg.redraw(cx);
+                    });
+                }
+            }
+        }
         if !self.backdrop {
             return;
         }
@@ -3032,6 +3058,9 @@ impl Slider {
 
     fn emit_end_slide(&mut self, cx: &mut Cx, uid: WidgetUid) {
         let value = self.to_external();
+        if !self.value.is_nan() {
+            self.commit_hold = Some((self.value, std::time::Instant::now()));
+        }
         cx.widget_action(uid, SliderAction::EndSlide(value));
         cx.widget_to_script_call(uid, NIL, self.source.clone(), self.on_commit.clone(), &[ScriptValue::from_f64(value)]);
     }
@@ -3045,6 +3074,13 @@ impl Slider {
         self.relative_value =
             taper_to_travel(self.taper, external, self.min, self.max, self.default, self.step);
         old != self.relative_value
+    }
+
+    /// Where the cap sits on the track: the travel, kept on it. A value outside min..max (a
+    /// default of 0 on a -70..-15 range, a bound that moved under it) keeps its travel, but its
+    /// cap stays at the track's end instead of being drawn past it, off the slider.
+    fn travel_on_track(&self) -> f64 {
+        if self.relative_value.is_nan() { 0.0 } else { self.relative_value.clamp(0.0, 1.0) }
     }
 
     pub fn update_text_input(&mut self, cx: &mut Cx) {
@@ -3082,7 +3118,7 @@ impl Slider {
         // its head and the value bar follows it.
         let drawn = if self.cap_viscosity > 0.0 || self.cap_field_reach > 0.0 {
             let (stretch, dir, press, sqa, sqx, drawn) =
-                self.cap_motion.read(self.relative_value, self.cap_size * 0.5, self.dragging.is_some());
+                self.cap_motion.read(self.travel_on_track(), self.cap_size * 0.5, self.dragging.is_some());
             self.draw_bg.cap_stretch = stretch;
             self.draw_bg.cap_dir = dir;
             self.draw_bg.cap_press = press;
@@ -3117,7 +3153,7 @@ impl Slider {
             self.draw_bg.cap_pointer_along = 0.0;
             self.draw_bg.cap_pointer_across = 0.0;
             self.draw_bg.cap_time = 0.0;
-            self.relative_value
+            self.travel_on_track()
         };
         self.draw_bg.slide_pos = drawn as f32;
         let origin =
@@ -3253,7 +3289,7 @@ impl Slider {
         if self.cap_viscosity <= 0.0 && self.cap_field_reach <= 0.0 {
             return;
         }
-        self.cap_motion.kick(cx, jump, self.relative_value);
+        self.cap_motion.kick(cx, jump, self.travel_on_track());
     }
 
     /// The pointer, wherever it is on the window, read against the cap:
@@ -3282,7 +3318,7 @@ impl Slider {
                 abs.x - (rect.pos.x + rect.size.x * 0.5),
             ),
         };
-        let cap_at = fader_cap_center(self.relative_value, extent, self.cap_size, self.track_inset);
+        let cap_at = fader_cap_center(self.travel_on_track(), extent, self.cap_size, self.track_inset);
         let rel = (along - cap_at, across);
         let at = (along, across);
         // The distance to the cap's edge goes to the arbiter: only the
@@ -3307,7 +3343,7 @@ impl Slider {
     /// for while anything still moves.
     fn cap_motion_tick(&mut self, cx: &mut Cx, event: &Event) {
         let dragging = self.dragging.is_some();
-        if self.cap_motion.tick(cx, event, self.relative_value, dragging, self.cap_viscosity) {
+        if self.cap_motion.tick(cx, event, self.travel_on_track(), dragging, self.cap_viscosity) {
             self.draw_bg.redraw(cx);
         }
     }
