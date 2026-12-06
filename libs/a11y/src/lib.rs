@@ -144,7 +144,14 @@ bitset! {
         VERTICAL = 22, "vertical";
         HORIZONTAL = 23, "horizontal";
         ACTIVE = 24, "active";
+        SUBMIT_ON_ENTER = 25, "submit_on_enter";
     }
+}
+
+#[cfg(test)]
+#[test]
+fn submit_on_enter_wire_bit() {
+    assert!(wire_js::javascript().contains("states.submit_on_enter = 33554432n;"));
 }
 
 bitset! {

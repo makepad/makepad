@@ -24,8 +24,10 @@ pub enum Value {
     Str(String),
     Path(String),
     Sig(String),
-    /// Wire index only; the connection does not negotiate descriptor passing.
+    /// Raw wire index when decoding a standalone body without ancillary data.
     Fd(u32),
+    /// Index into the descriptor table attached to this received message.
+    UnixFd(u32),
     Array {
         element: String,
         values: Vec<Value>,
@@ -57,7 +59,7 @@ impl Value {
             Self::Str(_) => "s".into(),
             Self::Path(_) => "o".into(),
             Self::Sig(_) => "g".into(),
-            Self::Fd(_) => "h".into(),
+            Self::Fd(_) | Self::UnixFd(_) => "h".into(),
             Self::Variant(_) => "v".into(),
             Self::Array { element: sig, .. } => {
                 element(sig)?;
@@ -238,7 +240,7 @@ impl Writer {
             Value::I64(v) => self.i64(*v),
             Value::U64(v) => self.u64(*v),
             Value::F64(v) => self.f64(*v),
-            Value::Fd(v) => self.fd_index(*v),
+            Value::Fd(v) | Value::UnixFd(v) => self.fd_index(*v),
             Value::Str(v) => self.str(v)?,
             Value::Path(v) => self.object_path(v)?,
             Value::Sig(v) => self.signature(v)?,
@@ -277,6 +279,7 @@ pub struct Reader<'a> {
     pub(crate) pos: usize,
     endian: Endian,
     depth: usize,
+    pub(crate) fd_count: Option<u32>,
 }
 
 macro_rules! read_number {
@@ -299,6 +302,7 @@ impl<'a> Reader<'a> {
             pos: 0,
             endian,
             depth: 0,
+            fd_count: None,
         }
     }
     pub fn position(&self) -> usize {
@@ -349,7 +353,13 @@ impl<'a> Reader<'a> {
     read_number!(u64, u64, 8);
     read_number!(f64, f64, 8);
     pub fn fd_index(&mut self) -> Result<u32> {
-        self.u32()
+        let index = self.u32()?;
+        if self.fd_count.is_some_and(|count| index >= count) {
+            return Err(Error::invalid(
+                "Unix fd index outside message descriptor table",
+            ));
+        }
+        Ok(index)
     }
     fn text(&mut self, len: usize) -> Result<&'a str> {
         let bytes = self.take(len)?;
@@ -398,6 +408,7 @@ impl<'a> Reader<'a> {
             pos: start,
             endian: self.endian,
             depth: self.depth,
+            fd_count: self.fd_count,
         })
     }
     pub fn value(&mut self, sig: &str) -> Result<Value> {
@@ -450,6 +461,7 @@ impl<'a> Reader<'a> {
             b'x' => scalar!(i64, I64),
             b't' => scalar!(u64, U64),
             b'd' => scalar!(f64, F64),
+            b'h' if self.fd_count.is_some() => scalar!(fd_index, UnixFd),
             b'h' => scalar!(fd_index, Fd),
             b's' => text!(str, Str),
             b'o' => text!(object_path, Path),

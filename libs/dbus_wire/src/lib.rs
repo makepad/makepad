@@ -6,7 +6,7 @@
 //! with `pop_message()` or match replies with `take_reply(serial)`.
 //! [`ObjectServer::dispatch`] handles exported calls and returns a message
 //! to enqueue with `Connection::send`. Setup and `call` are blocking; none
-//! of the readiness methods wait. Unix fd passing is not negotiated.
+//! of the readiness methods wait. Linux callers may opt into receiving Unix fds during authentication.
 //!
 //! Generated methods build a [`Body`] with a declared signature and decode it
 //! through a borrowing reader. Body construction validates the typed writes:
