@@ -34,7 +34,9 @@ MAKEPAD_REMOTE=1 makepad run --ahead makepad-example-splash
   run prints `[makepad-remote] pid=<pid> app=<app> socket=<path>` on stderr: keep the pid,
   it addresses your instance (see [App remote control](app-remote.md)).
 - If `makepad` is not on your PATH, build the CLI once from this checkout:
-  `cargo build --release -p makepad-run --bin makepad`, then use `./target/release/makepad`.
+  `cargo build --profile host -p makepad-run --bin makepad`, then use `./target/host/makepad`.
+  Put `<repo>/target/host` ahead of `<repo>/target/release` on your PATH: `devhub sync` keeps
+  that binary current, so an interactive shell then starts the one that is already built.
 - Under devhub lanes, run apps with `makepad devhub live start <app> --visible` instead and
   read [Dev workflow](dev-workflow.md), section 5.
 

@@ -1,0 +1,475 @@
+//! The stack bytecode the compiler emits and the VM runs.
+
+use crate::atom::Atom;
+use crate::value::{FuncId, StrId};
+
+/// One instruction of the stack VM. A compact enum (`size_of::<Op>() <= 8`)
+/// rather than packed bytes: compiling, patching jumps and running it under
+/// the Relax JIT all stay simple.
+///
+/// Stack effects are written `[before] -> [after]`, top of stack last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    InitUpvalue(u16),
+    ImportMeta,
+    /// `import(spec)`; true: `import(spec, options)`, the options on top.
+    DynamicImport(bool),
+    // Stack and constants.
+    /// Pushes constant pool entry `n`.
+    PushConst(u32),
+    /// `[str] -> [bigint]`: a long decimal literal, converted under fuel.
+    BigIntFromStr,
+    NewRegExp(u32),
+    PushI32(i32),
+    PushUndefined,
+    PushNull,
+    PushTrue,
+    PushFalse,
+    PushHole,
+    PushThis,
+    PushThisRaw,
+    CheckThis,
+    PushNewTarget,
+    /// Pushes the running function object (a named function expression's own
+    /// name).
+    PushClosure,
+    Pop,
+    Dup,
+    /// `[a b] -> [a b a b]`
+    Dup2,
+    Swap,
+    Nop,
+
+    // Locals, upvalues and globals. Every `Set*` leaves the value on the stack.
+    GetLocal(u16),
+    SetLocal(u16),
+    /// As `GetLocal`, throwing a ReferenceError inside the temporal dead zone.
+    GetLocalCheckTdz(u16),
+    SetLocalCheckTdz(u16),
+    GetUpvalue(u16),
+    GetUpvalueRaw(u16),
+    SetUpvalue(u16),
+    /// Closes every open upvalue at local slot `n` or above.
+    CloseUpvalue(u16),
+    GetGlobal(Atom),
+    SetGlobal(Atom),
+    DeleteGlobal(Atom),
+    TypeofGlobal(Atom),
+    /// Declares a script-level `let`/`const`/`class` binding, uninitialised.
+    DeclareGlobal(Atom, bool),
+    /// Declares a script-level `var`: a property of the global object.
+    DeclareGlobalVar(Atom, bool),
+    /// Annex B.3.3.2: the script-level `var` of a block function. Declares
+    /// nothing when a global lexical binding already has the name.
+    DeclareGlobalAnnexB(Atom),
+    /// `[v] -> [v]`: the Annex B copy of a block function to that `var`.
+    StoreAnnexBGlobal(Atom),
+    /// Initialises a binding made by `DeclareGlobal`.
+    InitGlobal(Atom),
+    /// Pushes the `arguments` object of the running call.
+    BuildArguments(bool),
+
+    // Objects and arrays.
+    NewObject,
+    SetPrototype,
+    /// `[v0 .. vn-1] -> [array]`; a hole value makes a sparse slot.
+    NewArray(u32),
+    /// `[obj] -> [value]`
+    GetProp(Atom),
+    /// `[obj value] -> [value]`
+    SetProp(Atom),
+    DeleteProp(Atom),
+    /// `[obj key] -> [value]`
+    GetElem,
+    /// `[obj key value] -> [value]`
+    SetElem,
+    DeleteElem,
+    /// `[obj value] -> [obj]`: an own data property with the given flags.
+    DefineProp(Atom, u8),
+    /// `[obj fn] -> [obj]`
+    DefineGetter(Atom),
+    DefineSetter(Atom),
+    /// `[target fn] -> [target]`: a class member; kind 0 method, 1 getter,
+    /// 2 setter. Not enumerable, and `fn`'s home object becomes `target`.
+    DefineMethod(Atom, u8),
+    /// `[] -> [value]`: a property of the home object's prototype, read with
+    /// the running `this`.
+    GetSuperProp(Atom),
+    /// `[superclass? ctor] -> [ctor prototype]`
+    MakeClass(Atom, bool),
+
+    // Operators.
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Neg,
+    /// Unary plus: `ToNumber`.
+    Pos,
+    Inc,
+    Dec,
+    BitNot,
+    /// `ToNumeric` of the top of the stack: the old value of a postfix
+    /// `x++`, which may be a BigInt.
+    ToNumeric,
+    Not,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Eq,
+    StrictEq,
+    Neq,
+    StrictNeq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Typeof,
+    Instanceof,
+    In,
+
+    // Control flow and exceptions. Conditional jumps pop their operand.
+    Jump(u32),
+    JumpIfFalse(u32),
+    JumpIfNullish(u32),
+    JumpIfNotNullish(u32),
+    JumpIfTrue(u32),
+    /// Enters a protected region whose handler starts at the given pc; the
+    /// handler finds the thrown value on the stack.
+    PushCatch(u32),
+    PushFinally(u32),
+    PopTry,
+    Throw,
+    /// Throws the TypeError of an assignment to a constant.
+    ThrowConstAssign(Atom),
+
+    // Calls and closures.
+    MakeClosure(FuncId),
+    /// `[callee this a0 .. an-1] -> [result]`
+    Call(u16),
+    /// `[callee <unused> a0 .. an-1] -> [object]`
+    Construct(u16),
+    /// `[a0 .. an-1] -> [this]`: calls the parent constructor and binds `this`.
+    NewPrivateKey(Atom),
+    DefinePrivate,
+    DefinePrivateAccessor(u8),
+    GetPrivate,
+    SetPrivate,
+    HasPrivate,
+    DefineField,
+    SetHome,
+    AttachFieldInit,
+    GetSuperCtor,
+    BindThisLocal(u16),
+    BindThisUpvalue(u16),
+    InitInstanceFields,
+    SuperCall(u16),
+    /// `SuperCall` with the running call's own arguments (an implicit derived
+    /// constructor).
+    SuperCallForward,
+    Return,
+    /// `[object] -> [keys]`: the enumerable string keys `for-in` visits.
+    ForInInit,
+    DirectEval(u16, u16),
+    DirectEvalSpread(u16),
+    InitEvalEnv(u16),
+    DeclareEvalVar(Atom),
+    DeclareEvalGlobalVar(Atom, bool),
+    GetDynamic(u16),
+    SetDynamic(u16),
+    TypeofDynamic(u16),
+    DeleteDynamic(u16),
+    IteratorRest,
+    CheckDefined,
+    PushKey(Atom),
+    JumpIfNotUndefined(u32),
+    RestArgs(u16),
+    CallSpread,
+    SuperCallSpread,
+    ConstructSpread,
+    CopyDataProps(u16),
+    ArrayPush,
+    ArrayPushHole,
+    ArraySpread,
+    TaggedTemplate(u32),
+    ToString,
+    ToPropertyKey,
+    DefineComputedProp(u8),
+    DefineComputedMethod(u8),
+    GetSuperElem,
+    SetSuperProp(Atom),
+    SetSuperElem,
+    DeleteSuper,
+    SuspendStart,
+    Yield,
+    YieldDelegate,
+    Await,
+    GetAsyncIterator,
+    CheckIteratorObject,
+    MissingDelegateThrow,
+    GetIterator,
+    IteratorNext,
+    IteratorClose(bool),
+    /// `[keys index] -> [key]`, or jumps to the given pc when done.
+    ForInNext(u32),
+    /// `[obj key] -> [obj key']`: `ToPropertyKey(key)` once, after checking
+    /// that `obj` is not null or undefined (`o[k] += v`, `o[k]++`).
+    ToElemKey,
+    /// `[value] -> [object]`: `ToObject` (the object of a `with` statement).
+    ToObject,
+    /// `[] -> [callee this]`: a call of a name that may resolve on a `with`
+    /// object, which is then the call's `this`.
+    GetDynamicCall(u16),
+    /// `[] -> [env|undefined]`: resolves a name once against the `with`
+    /// objects and `eval` variable environments in scope; `undefined` when
+    /// none of them binds it, which leaves the static binding.
+    ResolveWith(u16),
+    /// `[env] -> [env value]`
+    GetResolved(u16),
+    /// `[env value] -> [value]`
+    SetResolved(u16),
+
+    // `using`: the operand is the local slot of the resource list.
+    /// Makes an empty resource list.
+    UsingInit(u16),
+    /// Records the value on top of the stack as a resource (`true`: of an
+    /// `await using`); the value stays.
+    UsingAdd(u16, bool),
+    /// Disposes the last resource and pushes its result and a tag: 0 when
+    /// none was left, 1 to go on, 2 to await the result first.
+    DisposeNext(u16),
+    /// Pops what a disposal threw into the pending completion held in the
+    /// two slots (kind, value).
+    DisposeMerge(u16, u16),
+
+    /// Fuel and garbage collection safepoint: on every loop back-edge and in
+    /// every function prologue.
+    CheckFuel,
+}
+
+impl Op {
+    /// Property or binding name that must survive with the bytecode.
+    pub const fn atom(self) -> Option<Atom> {
+        match self {
+            Self::NewPrivateKey(a) | Self::PushKey(a) | Self::SetSuperProp(a) | Self::DeclareEvalVar(a) | Self::DeclareEvalGlobalVar(a, _) | Self::GetGlobal(a) | Self::SetGlobal(a) | Self::DeleteGlobal(a) | Self::TypeofGlobal(a)
+            | Self::DeclareGlobal(a, _) | Self::DeclareGlobalVar(a, _) | Self::DeclareGlobalAnnexB(a) | Self::StoreAnnexBGlobal(a) | Self::InitGlobal(a) | Self::GetProp(a)
+            | Self::SetProp(a) | Self::DeleteProp(a) | Self::DefineProp(a, _) | Self::DefineGetter(a)
+            | Self::DefineSetter(a) | Self::DefineMethod(a, _) | Self::GetSuperProp(a) | Self::MakeClass(a, _)
+            | Self::ThrowConstAssign(a) => Some(a),
+            Self::InitUpvalue(_) | Self::ImportMeta | Self::DynamicImport(_) | Self::CheckDefined | Self::IteratorRest | Self::JumpIfNotUndefined(_) | Self::RestArgs(_) | Self::CallSpread | Self::ConstructSpread | Self::SuperCallSpread | Self::CopyDataProps(_)
+            | Self::ArrayPush | Self::ArrayPushHole | Self::ArraySpread | Self::TaggedTemplate(_) | Self::ToString | Self::ToPropertyKey | Self::DefineComputedProp(_) | Self::DefineComputedMethod(_) | Self::GetSuperElem
+            | Self::SetSuperElem | Self::DeleteSuper | Self::DirectEval(_, _) | Self::DirectEvalSpread(_) | Self::InitEvalEnv(_) | Self::GetDynamic(_)
+            | Self::SetDynamic(_) | Self::TypeofDynamic(_) | Self::DeleteDynamic(_) | Self::NewRegExp(_) | Self::PushConst(_) | Self::BigIntFromStr | Self::PushI32(_) | Self::PushUndefined | Self::PushNull | Self::PushTrue
+            | Self::PushFalse | Self::PushHole | Self::PushThis | Self::PushThisRaw | Self::CheckThis
+            | Self::PushNewTarget | Self::PushClosure | Self::Pop | Self::Dup | Self::Dup2 | Self::Swap
+            | Self::Nop | Self::GetLocal(_) | Self::SetLocal(_) | Self::GetLocalCheckTdz(_)
+            | Self::SetLocalCheckTdz(_) | Self::GetUpvalue(_) | Self::GetUpvalueRaw(_) | Self::SetUpvalue(_)
+            | Self::CloseUpvalue(_) | Self::BuildArguments(_) | Self::NewObject | Self::SetPrototype
+            | Self::NewArray(_) | Self::GetElem | Self::SetElem | Self::DeleteElem | Self::Add | Self::Sub
+            | Self::Mul | Self::Div | Self::Rem | Self::Pow | Self::Neg | Self::Pos | Self::ToNumeric | Self::Inc | Self::Dec
+            | Self::BitNot | Self::Not | Self::BitAnd | Self::BitOr | Self::BitXor | Self::Shl | Self::Shr
+            | Self::UShr | Self::Eq | Self::StrictEq | Self::Neq | Self::StrictNeq | Self::Lt | Self::Le
+            | Self::Gt | Self::Ge | Self::Typeof | Self::Instanceof | Self::In | Self::Jump(_)
+            | Self::JumpIfNullish(_) | Self::JumpIfNotNullish(_) | Self::JumpIfFalse(_) | Self::JumpIfTrue(_) | Self::PushCatch(_) | Self::PushFinally(_)
+            | Self::PopTry | Self::Throw | Self::MakeClosure(_) | Self::Call(_) | Self::Construct(_)
+            | Self::DefinePrivate | Self::DefinePrivateAccessor(_) | Self::GetPrivate | Self::SetPrivate | Self::HasPrivate | Self::DefineField | Self::SetHome | Self::AttachFieldInit | Self::GetSuperCtor | Self::BindThisLocal(_) | Self::BindThisUpvalue(_) | Self::InitInstanceFields | Self::SuperCall(_) | Self::SuperCallForward | Self::Return | Self::ForInInit | Self::ForInNext(_)
+            | Self::CheckFuel | Self::SuspendStart | Self::Yield | Self::YieldDelegate | Self::Await | Self::GetAsyncIterator | Self::CheckIteratorObject | Self::MissingDelegateThrow | Self::GetIterator | Self::IteratorNext | Self::IteratorClose(_)
+            | Self::ToElemKey | Self::ToObject | Self::GetDynamicCall(_) | Self::ResolveWith(_) | Self::GetResolved(_)
+            | Self::SetResolved(_) | Self::UsingInit(_) | Self::UsingAdd(..) | Self::DisposeNext(_)
+            | Self::DisposeMerge(..) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ConstEntry {
+    RegExp(std::rc::Rc<crate::regexp::CompiledRegExp>),
+    Num(f64),
+    Str(StrId),
+    BigInt(crate::value::BigIntId),
+}
+
+/// A function's source text: bytes `start..end` of a string shared by every
+/// function compiled from the same source.
+#[derive(Clone, Copy, Debug)]
+pub struct FnSourceRef {
+    pub text: StrId,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpvalueDesc {
+    /// Captures a local of the enclosing function (else one of its upvalues).
+    pub is_local: bool,
+    pub index: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuncKind {
+    /// The top-level code of a script.
+    Script,
+    Module,
+    Normal,
+    Arrow,
+    /// A method, getter or setter: callable, never a constructor.
+    Method,
+    ClassConstructor,
+    DerivedConstructor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingKind {
+    Param,
+    Var,
+    Let,
+    Const,
+    /// A function declaration: assignable, initialised at block entry.
+    Function,
+    /// A named function expression's own name: writes are ignored.
+    FuncName,
+    /// A compiler temporary; never found by name.
+    Temp,
+}
+
+impl BindingKind {
+    /// Has a temporal dead zone.
+    pub fn is_lexical(self) -> bool {
+        matches!(self, BindingKind::Let | BindingKind::Const)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvalBinding {
+    pub name: Atom,
+    pub kind: BindingKind,
+    pub is_local: bool,
+    pub index: u16,
+    pub env_depth: u16,
+}
+
+/// An object environment a dynamic name lookup visits: a sloppy function's
+/// eval variable environment, or the object of a `with` statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicEnv {
+    pub desc: UpvalueDesc,
+    pub is_with: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DirectEvalSite {
+    pub module_id: Option<crate::module::ModuleId>,
+    pub class_initializer: bool,
+    pub allow_super_call: bool,
+    pub bindings: Vec<EvalBinding>,
+    pub envs: Vec<DynamicEnv>,
+    pub has_own_eval_env: bool,
+    /// Index in `envs` of the eval variable environment of the calling
+    /// function, where the evaluated code's `var`s go.
+    pub own_eval_env_index: Option<u16>,
+    pub in_function: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VarFallback {
+    Global,
+    Local { slot: u16, kind: BindingKind },
+    Upvalue { index: u16, kind: BindingKind },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicVar {
+    pub name: Atom,
+    pub envs: Vec<DynamicEnv>,
+    pub fallback: VarFallback,
+}
+
+pub struct FunctionBytecode {
+    pub module_id: Option<crate::module::ModuleId>,
+    pub is_generator: bool,
+    pub is_async: bool,
+    pub this_slot: Option<u16>,
+    pub template_sites: Vec<(Vec<Option<StrId>>, Vec<StrId>)>,
+    pub eval_sites: Vec<DirectEvalSite>,
+    pub dynamic_vars: Vec<DynamicVar>,
+    pub name: Atom,
+    /// The name as a string value: a closure's `name` property.
+    pub name_str: StrId,
+    pub formal_length: u16,
+    pub param_count: u16,
+    pub local_count: u16,
+    pub strict: bool,
+    pub is_arrow: bool,
+    pub kind: FuncKind,
+    /// The call keeps its actual argument list (for `arguments` and the
+    /// implicit derived constructor).
+    pub uses_arguments: bool,
+    pub ops: Vec<Op>,
+    pub consts: Vec<ConstEntry>,
+    pub upvalue_descs: Vec<UpvalueDesc>,
+    /// Functions this one instantiates with `MakeClosure`.
+    pub children: Vec<FuncId>,
+    pub line_table: Vec<(u32, u32)>,
+    /// The source form of the callee of each named call instruction, by its
+    /// index in `ops` (ascending): what a "not a function" error names.
+    pub callee_names: Vec<(u32, std::rc::Rc<str>)>,
+    pub source_name: StrId,
+    /// What `Function.prototype.toString` returns.
+    pub source: Option<FnSourceRef>,
+    /// Parameter indices a sloppy mapped `arguments` object aliases.
+    pub mapped_params: Vec<u16>,
+    /// The upvalue holding the variable environment `DeclareEvalVar` fills.
+    pub eval_var_env_upvalue: u16,
+}
+
+impl FunctionBytecode {
+    /// The source line of the instruction at `pc`.
+    pub fn line_at(&self, pc: usize) -> u32 {
+        let mut line = 0;
+        for &(start, l) in &self.line_table {
+            if start as usize > pc {
+                break;
+            }
+            line = l;
+        }
+        line
+    }
+
+    /// The source form of the callee of the call instruction at `pc`.
+    pub fn callee_at(&self, pc: usize) -> Option<&str> {
+        let i = self.callee_names.binary_search_by_key(&(pc as u32), |e| e.0).ok()?;
+        Some(&self.callee_names[i].1)
+    }
+
+    pub fn is_constructor(&self) -> bool {
+        !self.is_async && !self.is_generator && matches!(self.kind, FuncKind::Normal | FuncKind::ClassConstructor | FuncKind::DerivedConstructor)
+    }
+}
+
+/// Fuel and recursion budget, so hostile page script can never hang the host.
+#[derive(Clone, Copy, Debug)]
+pub struct JsBudget {
+    /// Safepoints (loop back-edges and calls) one entry from the host may
+    /// pass before it is aborted with `JsException::BudgetExceeded`.
+    pub ops_remaining: u64,
+    pub max_call_depth: usize,
+    pub max_heap_bytes: usize,
+    /// Instruction and backtracking budget per RegExp execution.
+    pub max_regex_steps: u64,
+}
+
+impl Default for JsBudget {
+    fn default() -> Self {
+        JsBudget {
+            ops_remaining: 50_000_000,
+            max_call_depth: 512,
+            max_heap_bytes: 256 * 1024 * 1024,
+            max_regex_steps: 2_000_000,
+        }
+    }
+}

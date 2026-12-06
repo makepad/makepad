@@ -1,0 +1,87 @@
+//! The network device the kernel sends and receives raw Ethernet frames on: the VirtIO device
+//! when it came up, else the 2.5 GbE NIC. `dev::init` picks once; the safe-mode responder and
+//! the image's network calls go through here and never name a driver.
+//!
+//! Cost per call: one atomic load and a branch on top of the driver's own.
+
+use super::{r8125, virtio_net};
+use core::sync::atomic::{AtomicU8, Ordering};
+
+pub(super) const NONE: u8 = 0;
+pub(super) const VIRTIO: u8 = 1;
+pub(super) const R8125: u8 = 2;
+
+static ACTIVE: AtomicU8 = AtomicU8::new(NONE);
+
+/// Names the device every later call goes to. `dev::init` calls it once, before anything
+/// sends or receives.
+pub(super) fn select(backend: u8) {
+    ACTIVE.store(backend, Ordering::Release);
+}
+
+fn active() -> u8 {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn is_up() -> bool {
+    match active() {
+        VIRTIO => virtio_net::is_up(),
+        R8125 => r8125::is_up(),
+        _ => false,
+    }
+}
+
+pub fn mac() -> [u8; 6] {
+    match active() {
+        VIRTIO => virtio_net::mac(),
+        R8125 => r8125::mac(),
+        _ => [0; 6],
+    }
+}
+
+/// Sends one Ethernet frame. `false` when the device took none (its transmit buffers are all
+/// out, the frame is too long, or there is no device): a datagram protocol's sender repeats.
+pub fn send(frame: &[u8]) -> bool {
+    match active() {
+        VIRTIO => virtio_net::send(frame),
+        R8125 => r8125::send(frame),
+        _ => false,
+    }
+}
+
+/// The next received frame, copied into `out` (longer frames are cut). Never waits.
+pub fn recv(out: &mut [u8]) -> Option<usize> {
+    match active() {
+        VIRTIO => virtio_net::recv(out),
+        R8125 => r8125::recv(out),
+        _ => None,
+    }
+}
+
+/// Waits until the device has sent every frame it was given, or `timeout_ns`. For the last
+/// frame before a reset (a kexec, a reboot).
+pub fn drain_tx(timeout_ns: u64) -> bool {
+    match active() {
+        VIRTIO => virtio_net::drain_tx(timeout_ns),
+        R8125 => r8125::drain_tx(timeout_ns),
+        _ => false,
+    }
+}
+
+/// The receive counter: read it, look for frames with `recv`, then `wait_rx` on the value.
+pub fn rx_seq() -> u32 {
+    match active() {
+        VIRTIO => virtio_net::rx_seq(),
+        R8125 => r8125::rx_seq(),
+        _ => 0,
+    }
+}
+
+/// Sleeps until a frame may have arrived after `seq` was read, or the timeout.
+pub fn wait_rx(seq: u32, timeout_ns: u64) {
+    match active() {
+        VIRTIO => virtio_net::wait_rx(seq, timeout_ns),
+        R8125 => r8125::wait_rx(seq, timeout_ns),
+        _ => {}
+    }
+}

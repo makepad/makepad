@@ -1,0 +1,25 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "dho900_input"
+crate = "makepad-os-driver-dho900-input"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# The front-panel UART is volatile MMIO (src/uart.rs).
+allow_unsafe = true
+# The power key must be answered from early boot on (the MCU powers down without a reply).
+load_stage = "boot"
+
+[match]
+dtb_compatible = ["focaltech,ft5426", "focaltech,fts", "snps,dw-apb-uart", "rigol,dho900"]
+
+[capabilities]
+mmio = [
+    { name = "uart0", base = 0xff180000, len = 0x00000100 },
+]
+i2c = [{ bus = "i2c2", addr = 0x38, speed_hz = 100000 }]
+gpio = ["GPIO4_A7", "GPIO4_A6"]   # touch reset (active low), touch interrupt (falling edge)
+irq = true
+input = "virtio-input"

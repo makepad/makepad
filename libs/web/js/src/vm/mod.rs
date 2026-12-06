@@ -1,0 +1,698 @@
+//! The virtual machine: state, calls, safepoints and the interpreter loop.
+
+use crate::atom::{Atom, AtomTable};
+use crate::bytecode::{ConstEntry, FuncKind, FunctionBytecode, JsBudget, Op};
+use crate::error::{ErrorKind, JsException, JsResult};
+use crate::gc::{GcHeap, HostTraceHook, Upvalue};
+use crate::object::{HostClassDef, NativeFnId, ObjectKind, PropFlags, SlotValue};
+use crate::shape::ShapeTable;
+use crate::value::{f64_to_int32, FuncId, JsValue, ObjId, ShapeId, StrId, UpvalueId, TYPEOF_NAMES};
+use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
+
+/// A native function: `(context, this, arguments) -> result`.
+pub type NativeCallback = fn(&mut JsContext<'_>, JsValue, &[JsValue]) -> Result<JsValue, JsException>;
+
+/// Receives `console` output: the level (`log`, `warn`, ...) and the line.
+pub type ClockHook = Box<dyn FnMut() -> f64>;
+
+pub type ConsoleHook = Box<dyn FnMut(&str, &str)>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TryEntry {
+    pub handler_pc: u32,
+    pub is_finally: bool,
+    pub stack_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    Normal,
+    Generator(ObjId),
+    Async { promise: ObjId, caller_waiting: bool },
+    AsyncGenerator(ObjId),
+}
+pub struct CallFrame {
+    pub kind: FrameKind,
+    pub func: FuncId,
+    pub code: Rc<FunctionBytecode>,
+    pub closure: ObjId,
+    pub pc: usize,
+    /// Index in `vm.stack` of the first argument; the callee and `this`
+    /// slots sit just below it.
+    pub base: usize,
+    pub this_val: JsValue,
+    pub new_target: JsValue,
+    pub is_construct: bool,
+    pub try_stack: Vec<TryEntry>,
+    /// The arguments as passed, kept when the function reads `arguments`.
+    pub args: Option<Vec<JsValue>>,
+}
+
+/// The last successful built-in RegExp match, behind the legacy static
+/// properties (`RegExp.$1`, `RegExp.lastMatch`, ...).
+pub struct LegacyMatch {
+    /// What `RegExp.input` reads; script may replace it.
+    pub input: StrId,
+    /// The matched string, which `spans` index in UTF-16 units.
+    pub text: StrId,
+    /// 0 is the match and 1..=9 the groups; a pattern with more groups adds
+    /// its last one (`RegExp.lastParen`).
+    pub spans: Vec<Option<(u32, u32)>>,
+}
+
+/// The intrinsic objects every script shares.
+pub struct Realm {
+    pub regexp_last: Option<LegacyMatch>,
+    /// False after a match by a RegExp with another prototype (a subclass).
+    pub regexp_legacy_valid: bool,
+    /// `%TypedArray%`'s built-in `@@species` getter, and the constructors by kind.
+    pub typed_species: ObjId,
+    pub typed_ctors: [ObjId; 12],
+    /// `%WeakRef.prototype%` and `%FinalizationRegistry.prototype%`.
+    pub weak_protos: [ObjId; 2],
+    /// The job that calls a FinalizationRegistry's cleanup callback.
+    pub registry_cleanup_fn: ObjId,
+    /// `%IteratorHelperPrototype%`, `%WrapForValidIteratorPrototype%` and `%Iterator%`.
+    pub iterator_intrinsics: [ObjId; 3],
+    /// The private key an error keeps its stack trace under: internal
+    /// data, read by `get Error.prototype.stack`.
+    pub error_stack_key: Atom,
+    /// The `Intl` prototypes, indexed as `IntlData`.
+    pub intl_protos: [ObjId; 5],
+    /// The natives behind every bound `NumberFormat` `format` and `Collator` `compare`.
+    pub intl_bound: [ObjId; 2],
+    /// The fulfilled and rejected continuations of a native async task.
+    pub async_steps: [ObjId; 2],
+    /// `%DisposableStack.prototype%` and `%AsyncDisposableStack.prototype%`.
+    pub disposable_protos: [ObjId; 2],
+    pub iter_result_fn: ObjId,
+    /// Closes the sync iterator `this` and throws its argument on.
+    pub iter_close_fn: ObjId,
+    pub gen_proto: ObjId,
+    pub async_gen_proto: ObjId,
+    pub async_iterator_proto: ObjId,
+    pub async_from_sync_proto: ObjId,
+    pub regexp_proto: ObjId,
+    pub regexp_iter_proto: ObjId,
+    pub regexp_ctor: ObjId,
+    pub regexp_exec: ObjId,
+    pub promise_proto: ObjId,
+    pub promise_ctor: ObjId,
+    pub capability_executor: ObjId,
+    pub collection_protos: [ObjId; 4],
+    pub collection_iter_protos: [ObjId; 2],
+    pub iterator_proto: ObjId,
+    pub array_iter_proto: ObjId,
+    pub string_iter_proto: ObjId,
+    pub buffer_proto: ObjId,
+    /// `%ArrayBuffer%`, for the species check of `slice`.
+    pub buffer_ctor: ObjId,
+    pub data_view_proto: ObjId,
+    pub typed_protos: [ObjId; 12],
+    /// `%TypedArray%`
+    pub typed_array_ctor: ObjId,
+    /// The `Array.prototype` functions behind `%TypedArray%.prototype`'s
+    /// generic methods.
+    pub typed_generics: [ObjId; 19],
+    /// `%Array%` and its built-in `@@species` getter.
+    pub array_ctor: ObjId,
+    pub array_species: ObjId,
+    pub date_proto: ObjId,
+    pub array_values: ObjId,
+    pub eval_fn: ObjId,
+    /// `%ThrowTypeError%`: the frozen poison accessor of strict
+    /// `arguments.callee` and `Function.prototype.{caller,arguments}`.
+    pub throw_type_error: ObjId,
+    /// `%Object%`, for `new.target` checks in subclass construction.
+    pub object_ctor: ObjId,
+    /// The one `parseInt` / `parseFloat` shared by the global and `Number`.
+    pub parse_int_fn: ObjId,
+    pub parse_float_fn: ObjId,
+    pub object_proto: ObjId,
+    pub function_proto: ObjId,
+    /// `%Function%`, and the prototypes of generator, async and async
+    /// generator functions.
+    pub function_ctor: ObjId,
+    pub gen_fn_proto: ObjId,
+    pub async_fn_proto: ObjId,
+    pub async_gen_fn_proto: ObjId,
+    pub array_proto: ObjId,
+    pub string_proto: ObjId,
+    pub number_proto: ObjId,
+    pub boolean_proto: ObjId,
+    pub symbol_proto: ObjId,
+    pub bigint_proto: ObjId,
+    /// Indexed by `ErrorKind`.
+    pub error_protos: [ObjId; 9],
+    /// Shape of a function object: `length`, `name`.
+    pub fn_shape: ShapeId,
+    /// Shape of a constructor function: `length`, `name`, `prototype`.
+    pub ctor_shape: ShapeId,
+    /// The strings `typeof` answers with, indexed as `TYPEOF_NAMES`.
+    pub typeof_names: [JsValue; 8],
+}
+
+/// Native calls nested inside each other (a callback calling a built-in that
+/// calls a callback ...) before the engine reports a stack overflow.
+pub(crate) const MAX_NATIVE_DEPTH: usize = 48;
+
+/// Native stack a host entry may use before a call from native code (a
+/// getter, a conversion, a callback) reports a stack overflow instead. An
+/// optimised build stays far below it at the deepest script recursion; an
+/// unoptimised one, whose frames are several times larger, reaches it
+/// before a 2 MB thread stack runs out.
+pub(crate) const MAX_NATIVE_STACK_BYTES: usize = 1 << 20;
+
+pub struct Vm {
+    pub modules: Vec<crate::module::ModuleRecord>,
+    pub module_hooks: Option<crate::module::ModuleHooks>,
+    pub typed_import_hook: Option<crate::module::TypedImportHook>,
+    pub(crate) module_eval_cb: Option<ObjId>,
+    pub(crate) async_eval_seq: u64,
+    pub(crate) microtasks: std::collections::VecDeque<crate::builtins::promise::Microtask>,
+    /// Promises rejected with no handler, not yet taken by the host.
+    pub(crate) unhandled_rejections: Vec<(ObjId, JsValue)>,
+    /// Reported-unhandled promises that got a handler later.
+    pub(crate) handled_rejections: Vec<(ObjId, JsValue)>,
+    pub template_cache: HashMap<(FuncId, u32), ObjId>,
+    pub heap: GcHeap,
+    pub atoms: AtomTable,
+    charged_atom_bytes: usize,
+    pub stack: Vec<JsValue>,
+    pub frames: Vec<CallFrame>,
+    /// Open upvalues, ordered by the stack slot they alias.
+    pub open_upvalues: Vec<(usize, UpvalueId)>,
+    pub global: ObjId,
+    /// Script-level `let`/`const`/`class` bindings: value and constness.
+    pub global_lex: HashMap<Atom, (JsValue, bool)>,
+    /// Values native code holds across calls back into script. Truncated
+    /// when the native function that pushed them returns.
+    pub temp_roots: Vec<JsValue>,
+    /// `KeepDuringJob`: the targets a WeakRef was made for or gave out in
+    /// the running job. A root until the job ends.
+    pub(crate) kept_alive: HashSet<JsValue>,
+    pub realm: Realm,
+    pub natives: Vec<NativeCallback>,
+    pub host_classes: Vec<HostClassDef>,
+    pub budget: JsBudget,
+    /// Safepoints left in the current entry from the host.
+    pub fuel: u64,
+    pub stress_gc: bool,
+    pub has_proxies: bool,
+    /// Set once any object has an index-keyed property that is an accessor
+    /// or not writable. Until then no prototype can intercept an element
+    /// write, and the array fast paths skip their prototype-chain check.
+    pub(crate) index_guards: bool,
+    pub proxy_depth: usize,
+    pub native_depth: usize,
+    /// Where the native stack stood at the host's entry.
+    pub(crate) native_stack_base: usize,
+    /// `new.target` of the running native constructor call.
+    pub native_new_target: JsValue,
+    /// The typed array whose next `length_of` is its [[ArrayLength]]: set
+    /// by a `%TypedArray%.prototype` method that runs `Array.prototype`'s.
+    pub typed_length_once: Option<ObjId>,
+    pub last_exception: JsValue,
+    pub clock_hook: Option<ClockHook>,
+    pub timezone_offset_east_minutes: i32,
+    pub console_hook: Option<ConsoleHook>,
+    pub console_lines: Vec<String>,
+    pub rng_state: u64,
+    /// Arrays `Array.prototype.join` is in the middle of (cycle guard).
+    pub join_stack: Vec<ObjId>,
+}
+
+/// What a native function sees: the VM plus the host's GC hook for the
+/// duration of one entry from the host.
+pub struct JsContext<'a> {
+    pub vm: &'a mut Vm,
+    pub host: Option<&'a mut dyn HostTraceHook>,
+}
+
+impl<'a> JsContext<'a> {
+    /// A context over `vm` for one entry from the host.
+    pub fn new(vm: &'a mut Vm, host: Option<&'a mut (dyn HostTraceHook + '_)>) -> Self {
+        // Shortens the trait object's own lifetime to the borrow's.
+        let host: Option<&'a mut (dyn HostTraceHook + 'a)> = match host {
+            Some(h) => Some(h),
+            None => None,
+        };
+        JsContext { vm, host }
+    }
+}
+
+impl Deref for JsContext<'_> {
+    type Target = Vm;
+    fn deref(&self) -> &Vm {
+        self.vm
+    }
+}
+
+impl DerefMut for JsContext<'_> {
+    fn deref_mut(&mut self) -> &mut Vm {
+        self.vm
+    }
+}
+
+impl Vm {
+    pub fn new(budget: JsBudget) -> Vm {
+        let mut heap = GcHeap::new();
+        let mut alloc = |proto: Option<ObjId>, kind: ObjectKind| {
+            heap.alloc_object(crate::object::JsObject {
+                proto,
+                shape: ShapeTable::ROOT,
+                slots: Vec::new(),
+                extensible: true,
+                kind,
+            })
+        };
+        let object_proto = alloc(None, ObjectKind::Ordinary);
+        let function_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let array_proto =
+            alloc(Some(object_proto), ObjectKind::Array { elements: Vec::new(), len: 0, length_writable: true });
+        let string_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let number_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let boolean_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let symbol_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let bigint_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let error_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let mut error_protos = [error_proto; 9];
+        for p in error_protos.iter_mut().skip(1) {
+            *p = alloc(Some(error_proto), ObjectKind::Ordinary);
+        }
+        let global = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let iterator_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let regexp_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
+        let regexp_iter_proto = alloc(Some(iterator_proto), ObjectKind::Ordinary);
+        let array_iter_proto = alloc(Some(iterator_proto), ObjectKind::Ordinary);
+        let string_iter_proto = alloc(Some(iterator_proto), ObjectKind::Ordinary);
+        let collection_protos = std::array::from_fn(|_| alloc(Some(object_proto), ObjectKind::Ordinary));
+        let collection_iter_protos = std::array::from_fn(|_| alloc(Some(iterator_proto), ObjectKind::Ordinary));
+        let readonly = PropFlags(PropFlags::CONFIGURABLE);
+        let fn_shape = heap.shapes.add(ShapeTable::ROOT, Atom::LENGTH, readonly);
+        let fn_shape = heap.shapes.add(fn_shape, Atom::NAME, readonly);
+        let ctor_shape = heap.shapes.add(fn_shape, Atom::PROTOTYPE, PropFlags(PropFlags::WRITABLE));
+        let typeof_names = TYPEOF_NAMES.map(|s| JsValue::from_str_id(heap.alloc_string(Rc::from(s))));
+        let fuel = budget.ops_remaining;
+        let mut vm = Vm {
+            heap,
+            atoms: AtomTable::new(),
+            charged_atom_bytes: 0,
+            stack: Vec::with_capacity(1024),
+            frames: Vec::new(),
+            open_upvalues: Vec::new(),
+            global,
+            microtasks: Default::default(),
+            template_cache: HashMap::new(),
+            global_lex: HashMap::new(),
+            temp_roots: Vec::new(),
+            kept_alive: HashSet::new(),
+            realm: Realm {
+                regexp_last: None,
+                regexp_legacy_valid: true,
+                typed_species: function_proto,
+                typed_ctors: [function_proto; 12],
+                weak_protos: [object_proto; 2],
+                registry_cleanup_fn: function_proto,
+                iterator_intrinsics: [object_proto; 3],
+                error_stack_key: Atom::EMPTY,
+                intl_protos: [object_proto; 5],
+                intl_bound: [function_proto; 2],
+                async_steps: [function_proto; 2],
+                disposable_protos: [object_proto; 2],
+                iter_result_fn: function_proto,
+                iter_close_fn: function_proto,
+                gen_proto: object_proto,
+                async_gen_proto: object_proto,
+                async_iterator_proto: object_proto,
+                async_from_sync_proto: object_proto,
+                regexp_proto, regexp_iter_proto, regexp_ctor: function_proto, regexp_exec: function_proto,
+                promise_proto: object_proto,
+                promise_ctor: function_proto,
+                capability_executor: function_proto,
+                collection_protos,
+                collection_iter_protos,
+                iterator_proto,
+                array_iter_proto,
+                string_iter_proto,
+                buffer_proto: object_proto,
+                buffer_ctor: function_proto,
+                data_view_proto: object_proto,
+                typed_protos: [object_proto; 12],
+                typed_array_ctor: function_proto,
+                typed_generics: [function_proto; 19],
+                array_ctor: function_proto,
+                array_species: function_proto,
+                date_proto: object_proto,
+                array_values: function_proto,
+                eval_fn: function_proto,
+                throw_type_error: function_proto,
+                object_ctor: function_proto,
+                parse_int_fn: function_proto,
+                parse_float_fn: function_proto,
+                object_proto,
+                function_proto,
+                function_ctor: function_proto,
+                gen_fn_proto: function_proto,
+                async_fn_proto: function_proto,
+                async_gen_fn_proto: function_proto,
+                array_proto,
+                string_proto,
+                number_proto,
+                boolean_proto,
+                symbol_proto,
+                bigint_proto,
+                error_protos,
+                fn_shape,
+                ctor_shape,
+                typeof_names,
+            },
+            natives: Vec::new(),
+            host_classes: Vec::new(),
+            budget,
+            fuel,
+            stress_gc: false,
+            has_proxies: false,
+            index_guards: false,
+            modules: Vec::new(), module_hooks: None, typed_import_hook: None, module_eval_cb: None, async_eval_seq: 0,
+            unhandled_rejections: Vec::new(), handled_rejections: Vec::new(),
+            proxy_depth: 0,
+            native_depth: 0,
+            native_stack_base: 0,
+            native_new_target: JsValue::UNDEFINED,
+            typed_length_once: None,
+            last_exception: JsValue::UNDEFINED,
+            clock_hook: None,
+            timezone_offset_east_minutes: 0,
+            console_hook: None,
+            console_lines: Vec::new(),
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+            join_stack: Vec::new(),
+        };
+        crate::builtins::install(&mut vm);
+        vm.charge_atoms();
+        vm.heap.update_gc_threshold(budget.max_heap_bytes);
+        vm
+    }
+
+    /// Parser and host code can intern several names before returning to the VM.
+    pub(crate) fn charge_atoms(&mut self) {
+        let bytes = self.atoms.estimated_bytes();
+        self.heap.note_alloc(bytes.saturating_sub(self.charged_atom_bytes));
+        self.charged_atom_bytes = bytes;
+    }
+
+    /// A native function object named `name`.
+    pub fn new_native_fn(&mut self, name: &str, length: u16, f: NativeCallback, is_ctor: bool) -> ObjId {
+        let id = NativeFnId(self.natives.len() as u32);
+        self.natives.push(f);
+        let atom = self.atoms.intern(name);
+        let obj = self.alloc_object(
+            Some(self.realm.function_proto),
+            ObjectKind::NativeFn { func: id, name: atom, length, is_ctor },
+        );
+        let name_val = self.new_string(name);
+        let o = self.heap.obj_mut(obj);
+        o.shape = self.realm.fn_shape;
+        o.slots = vec![SlotValue::Data(JsValue::from_i32(length as i32)), SlotValue::Data(name_val)];
+        obj
+    }
+
+    /// The upvalue aliasing stack slot `index`, shared by every closure that
+    /// captures it.
+    fn capture_upvalue(&mut self, index: usize) -> UpvalueId {
+        let mut at = self.open_upvalues.len();
+        while at > 0 && self.open_upvalues[at - 1].0 >= index {
+            if self.open_upvalues[at - 1].0 == index {
+                return self.open_upvalues[at - 1].1;
+            }
+            at -= 1;
+        }
+        let id = self.heap.alloc_upvalue(Upvalue::Open(index));
+        self.open_upvalues.insert(at, (index, id));
+        id
+    }
+
+    /// Moves every captured variable at stack slot `from` or above off the
+    /// stack.
+    pub(crate) fn close_upvalues(&mut self, from: usize) {
+        while let Some(&(index, id)) = self.open_upvalues.last() {
+            if index < from {
+                break;
+            }
+            self.open_upvalues.pop();
+            let v = self.stack.get(index).copied().unwrap_or(JsValue::UNDEFINED);
+            self.heap.set_upvalue(id, Upvalue::Closed(v));
+        }
+    }
+
+    fn upvalue_id(&self, index: u16) -> UpvalueId {
+        let frame = self.frames.last().expect("frame");
+        match &self.heap.obj(frame.closure).kind {
+            ObjectKind::Closure { upvalues, .. } => upvalues[index as usize],
+            _ => unreachable!("frame closure is a closure"),
+        }
+    }
+
+    /// Emits one line of `console` output.
+    pub fn console_write(&mut self, level: &str, line: &str) {
+        match self.console_hook.as_mut() {
+            Some(hook) => hook(level, line),
+            None => self.console_lines.push(line.to_string()),
+        }
+    }
+
+    /// Drops every frame and operand above the given marks (after an error
+    /// crossed the host boundary).
+    pub(crate) fn reset_to(&mut self, frames: usize, stack: usize) {
+        self.frames.truncate(frames);
+        self.close_upvalues(stack);
+        self.stack.truncate(stack);
+        self.temp_roots.clear();
+        self.join_stack.clear();
+        self.native_depth = 0;
+        self.proxy_depth = 0;
+    }
+}
+
+impl<'a> JsContext<'a> {
+    /// Keeps `v` alive until the running native function returns.
+    pub fn root(&mut self, v: JsValue) -> JsValue {
+        self.vm.temp_roots.push(v);
+        v
+    }
+
+    pub fn root_atom(&mut self, a: Atom) -> Atom {
+        if a.as_index().is_none() {
+            self.root(JsValue::private_key(a));
+        }
+        a
+    }
+
+    pub fn root_atoms(&mut self, atoms: &[Atom]) {
+        for &a in atoms {
+            self.root_atom(a);
+        }
+    }
+
+    #[inline]
+    pub fn root_mark(&self) -> usize {
+        self.vm.temp_roots.len()
+    }
+
+    #[inline]
+    pub fn root_reset(&mut self, mark: usize) {
+        self.vm.temp_roots.truncate(mark);
+    }
+
+    /// A full garbage collection, here and now. Only at a safepoint: every
+    /// live value must be on the VM stack, in a frame, or rooted.
+    pub fn collect_garbage(&mut self) {
+        let Vm {
+            modules, module_eval_cb,
+            microtasks, unhandled_rejections, handled_rejections,
+            template_cache,
+            atoms,
+            heap,
+            stack,
+            frames,
+            open_upvalues,
+            global,
+            global_lex,
+            temp_roots,
+            kept_alive,
+            realm,
+            native_new_target,
+            last_exception,
+            ..
+        } = &mut *self.vm;
+        let mut roots = |t: &mut crate::gc::GcTracer<'_>| {
+            for module in modules.iter() { module.trace(t); }
+            if let Some(cb) = *module_eval_cb { t.mark_obj(cb); }
+            for job in microtasks.iter() {
+                job.trace(t);
+            }
+            for &(o, v) in unhandled_rejections.iter().chain(handled_rejections.iter()) {
+                t.mark_obj(o);
+                t.mark_value(v);
+            }
+            for v in stack.iter().chain(temp_roots.iter()).chain(kept_alive.iter()) {
+                t.mark_value(*v);
+            }
+            if let Some(last) = &realm.regexp_last {
+                t.mark_str(last.input);
+                t.mark_str(last.text);
+            }
+            for f in frames.iter() {
+                match f.kind {
+                    FrameKind::Normal => {}
+                    FrameKind::Generator(o) | FrameKind::AsyncGenerator(o) | FrameKind::Async { promise: o, .. } => {
+                        t.mark_obj(o)
+                    }
+                }
+                t.mark_func(f.func);
+                t.mark_obj(f.closure);
+                t.mark_value(f.this_val);
+                t.mark_value(f.new_target);
+                for v in f.args.iter().flatten() {
+                    t.mark_value(*v);
+                }
+            }
+            for (_, id) in open_upvalues.iter() {
+                t.mark_upvalue(*id);
+            }
+            t.mark_obj(*global);
+            t.mark_atom(realm.error_stack_key);
+            for (&key, (v, _)) in global_lex.iter() {
+                t.mark_atom(key);
+                t.mark_value(*v);
+            }
+            for p in [
+                realm.iter_result_fn,
+                realm.iter_close_fn,
+                realm.gen_proto,
+                realm.async_gen_proto,
+                realm.async_iterator_proto,
+                realm.async_from_sync_proto,
+                realm.regexp_proto, realm.regexp_iter_proto, realm.regexp_ctor, realm.regexp_exec,
+                realm.promise_proto,
+                realm.promise_ctor,
+                realm.capability_executor,
+                realm.buffer_proto,
+                realm.buffer_ctor,
+                realm.data_view_proto,
+                realm.date_proto,
+                realm.iterator_proto,
+                realm.array_iter_proto,
+                realm.string_iter_proto,
+                realm.array_values,
+                realm.typed_array_ctor,
+                realm.typed_species,
+                realm.registry_cleanup_fn,
+                realm.array_ctor,
+                realm.array_species,
+                realm.eval_fn,
+                realm.throw_type_error,
+                realm.object_ctor,
+                realm.parse_int_fn,
+                realm.parse_float_fn,
+                realm.object_proto,
+                realm.function_proto,
+                realm.function_ctor,
+                realm.gen_fn_proto,
+                realm.async_fn_proto,
+                realm.async_gen_fn_proto,
+                realm.array_proto,
+                realm.string_proto,
+                realm.number_proto,
+                realm.boolean_proto,
+                realm.symbol_proto,
+                realm.bigint_proto,
+            ]
+            .iter()
+            .chain(realm.typed_protos.iter())
+            .chain(&realm.typed_ctors)
+            .chain(&realm.weak_protos)
+            .chain(&realm.iterator_intrinsics)
+            .chain(&realm.intl_protos)
+            .chain(&realm.intl_bound)
+            .chain(&realm.async_steps)
+            .chain(&realm.disposable_protos)
+            .chain(realm.typed_generics.iter())
+            .chain(realm.error_protos.iter())
+            .chain(&realm.collection_protos)
+            .chain(&realm.collection_iter_protos)
+            {
+                t.mark_obj(*p);
+            }
+            for v in realm.typeof_names {
+                t.mark_value(v);
+            }
+            // Their ancestors stay alive through the built-in functions,
+            // which have these shapes.
+            t.mark_shape(realm.fn_shape);
+            t.mark_shape(realm.ctor_shape);
+            t.mark_value(*native_new_target);
+            t.mark_value(*last_exception);
+        };
+        let host: Option<&mut dyn HostTraceHook> = match &mut self.host {
+            Some(h) => Some(&mut **h),
+            None => None,
+        };
+        heap.collect(atoms, template_cache, &mut roots, host);
+        self.vm.heap.allocated_bytes += self.vm.microtasks.iter().map(|j| j.bytes()).sum::<usize>();
+        // One cleanup job per registry with dead cells; a queued job stands.
+        let pending = std::mem::take(&mut self.vm.heap.pending_registries);
+        if !pending.is_empty() {
+            let cleanup = self.vm.realm.registry_cleanup_fn;
+            let queued: HashSet<JsValue> = self.vm.microtasks.iter().filter_map(|job| job.receiver_of(cleanup)).collect();
+            for registry in pending.into_iter().map(JsValue::from_obj).filter(|r| !queued.contains(r)) {
+                self.vm.enqueue_call(cleanup, registry, Vec::new());
+            }
+        }
+        self.vm.charged_atom_bytes = self.vm.atoms.estimated_bytes();
+        self.vm.heap.update_gc_threshold(self.vm.budget.max_heap_bytes);
+    }
+
+    /// The fuel and collection check of `Op::CheckFuel`.
+    pub(crate) fn safepoint(&mut self) -> JsResult<()> {
+        self.vm.charge_atoms();
+        if self.vm.fuel == 0 {
+            return Err(JsException::BudgetExceeded);
+        }
+        self.vm.fuel -= 1;
+        if self.vm.stress_gc || self.vm.heap.gc_needed {
+            self.collect_garbage();
+            if self.vm.heap.allocated_bytes > self.vm.budget.max_heap_bytes {
+                return Err(JsException::BudgetExceeded);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Vm {
+    /// Sets one half of an accessor property, keeping the other half.
+    pub fn define_accessor(&mut self, obj: ObjId, key: Atom, f: ObjId, is_getter: bool, flags: PropFlags) {
+        let (mut get, mut set) = match self.get_own(obj, key) {
+            Some((SlotValue::Accessor { get, set }, _)) => (get, set),
+            _ => (None, None),
+        };
+        if is_getter {
+            get = Some(f);
+        } else {
+            set = Some(f);
+        }
+        self.define_own(obj, key, SlotValue::Accessor { get, set }, flags);
+    }
+}
+
+pub(crate) mod async_gen;
+mod call;
+mod dynamic;
+mod numeric;
+mod dispose;
+mod exec;
+mod ops;

@@ -1,0 +1,26 @@
+//! Apple ANS2 NVMe (`apple,nvme-ans2`): the internal SSD of M1..M5 Macs.
+//!
+//! ANS2 is an NVMe controller behind an RTKit coprocessor with Apple's own queueing: commands
+//! go into a *linear* submission queue (slot = tag, the doorbell takes the tag) and each one
+//! also gets a transfer control block (TCB) in the NVMMU, which does the DMA. Completions are
+//! standard NVMe completion queue entries.
+//!
+//! The disk is shared with macOS: [`AnsNvme`] examines the GPT at start-up and allows writes
+//! only inside the one verified MakepadOS store partition (`gpt::examine_namespace`, the same
+//! proof the x86_64 NVMe driver uses). Any other disk (APFS containers, other GPTs, no GPT) is
+//! read-only: `write_blocks` refuses, and no NVMe Write is ever built for it.
+//!
+//! Cost: one command in flight per queue; a transfer is split into bounce-buffer chunks
+//! (`XFER_BYTES`, or less under the controller's MDTS), one command and one copy per chunk.
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod ans;
+pub mod mmio;
+pub mod regs;
+#[cfg(test)]
+mod tests;
+
+pub use ans::{Access, AnsNvme, Coprocessor};
+pub use mmio::{MmioBus, PhysMmio};

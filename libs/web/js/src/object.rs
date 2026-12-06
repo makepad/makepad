@@ -1,0 +1,934 @@
+//! Objects, their kinds, and the property operations of ECMA-262 §10.1.
+
+use crate::atom::Atom;
+use crate::builtins::{object::{self, PropDesc}, proxy};
+use crate::error::{ErrorKind, JsResult};
+use crate::shape::ShapeTable;
+use crate::value::{FuncId, JsValue, ObjId, ShapeId, StrId, UpvalueId};
+use crate::vm::{JsContext, Vm};
+use std::rc::Rc;
+
+pub use crate::shape::PropFlags;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NativeFnId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostClassId(pub u32);
+
+/// A class of host objects (a DOM interface, later). JS-S1 records the name;
+/// binding ergonomics arrive with JS-S6.
+#[derive(Clone, Debug)]
+pub struct HostClassDef {
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotValue {
+    Data(JsValue),
+    Accessor { get: Option<ObjId>, set: Option<ObjId> },
+}
+
+pub struct JsObject {
+    pub proto: Option<ObjId>,
+    pub shape: ShapeId,
+    pub slots: Vec<SlotValue>,
+    pub extensible: bool,
+    pub kind: ObjectKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IterKind { Keys, Values, Entries }
+
+/// Ordered entries retain their positions after deletion so existing cursors stay valid.
+#[derive(Default)]
+pub struct MapData {
+    pub entries: Vec<Option<(JsValue, JsValue)>>,
+    pub buckets: std::collections::HashMap<u64, Vec<usize>>,
+    pub size: usize,
+    pub active_for_each: u32,
+}
+
+impl MapData {
+    pub fn compact(&mut self) {
+        if self.size == 0 {
+            self.entries = Vec::new();
+            self.buckets = Default::default();
+            return;
+        }
+        let mut remap = vec![0; self.entries.len()];
+        let mut write = 0;
+        for (read, index) in remap.iter_mut().enumerate() {
+            if let Some(entry) = self.entries[read].take() {
+                self.entries[write] = Some(entry);
+                *index = write;
+                write += 1;
+            }
+        }
+        self.entries.truncate(write);
+        if self.entries.capacity() > write.saturating_mul(4) { self.entries.shrink_to_fit(); }
+        for bucket in self.buckets.values_mut() {
+            for index in bucket { *index = remap[*index]; }
+        }
+    }
+}
+
+pub type SetData = MapData;
+
+pub use crate::builtins::typed_array::TypedArrayKind;
+
+pub use crate::builtins::promise::{PromiseData,PromiseElemMode};
+
+pub use crate::vm::async_gen::{GeneratorData,SuspendedFrame};
+pub use crate::builtins::iterator_helpers::HelperData;
+pub use crate::builtins::weak_ref::RegistryData;
+pub use crate::builtins::intl::IntlObject;
+pub use crate::builtins::{async_driver::AsyncState, disposable::DisposableData};
+pub enum ObjectKind {
+    ModuleNamespace { exports: Vec<(Atom, UpvalueId)> },
+    Proxy { target: Option<ObjId>, handler: Option<ObjId>, callable: bool, constructable: bool },
+    ProxyRevoker(ObjId),
+    Generator(GeneratorData),
+    AsyncContext { promise: ObjId, frame: Option<SuspendedFrame> },
+    AsyncResume {target:ObjId,is_reject:bool},
+    AsyncFromSync { iterator:JsValue,next:JsValue },
+    Promise(PromiseData),
+    PromiseResolver { promise: ObjId, is_reject: bool, resolved: std::rc::Rc<std::cell::Cell<bool>> },
+    PromiseAllElement { state: ObjId, index: usize, mode: PromiseElemMode, called: std::rc::Rc<std::cell::Cell<bool>> },
+    PromiseFinallyThunk { on_finally: ObjId, ctor: ObjId, is_reject: bool },
+    PromiseValueThunk { value: JsValue, is_throw: bool },
+    ArrayBuffer { data: Vec<u8>, detached: bool },
+    DataView { buffer: ObjId, byte_offset: usize, byte_len: usize },
+    TypedArray { kind: TypedArrayKind, buffer: ObjId, byte_offset: usize, len: usize },
+    Date(f64),
+    RegExp(Rc<crate::regexp::CompiledRegExp>),
+    RegExpStringIterator { regexp: ObjId, string: StrId, global: bool, full_unicode: bool, done: bool },
+    Map(MapData),
+    Set(SetData),
+    /// Keys are objects, held weakly, or unregistered symbols, which live
+    /// as long as the collection.
+    WeakMap(Vec<(JsValue, JsValue)>),
+    WeakSet(Vec<JsValue>),
+    /// `target` is `UNDEFINED` once the collector cleared it.
+    WeakRef { target: JsValue },
+    FinalizationRegistry(Box<RegistryData>),
+    IteratorHelper(Box<HelperData>),
+    Intl(Box<IntlObject>),
+    /// A native async task in flight (`Array.fromAsync`, `disposeAsync`).
+    NativeAsync(Box<AsyncState>),
+    DisposableStack(Box<DisposableData>),
+    /// What `JSON.rawJSON` makes: `stringify` writes its text as it is.
+    RawJson,
+    MapIterator { target: Option<ObjId>, index: usize, kind: IterKind },
+    SetIterator { target: Option<ObjId>, index: usize, kind: IterKind },
+    ArrayIterator { target: Option<ObjId>, index: usize, kind: IterKind },
+    StringIterator { string: StrId, byte_offset: usize },
+    Ordinary,
+    /// `elements` is the dense prefix (`JsValue::HOLE` marks a hole) and never
+    /// longer than `len`. An array whose shape is a dictionary keeps all its
+    /// elements as ordinary index properties and `elements` empty.
+    Array { elements: Vec<JsValue>, len: u32, length_writable: bool },
+    Closure { field_init: Option<ObjId>, func: FuncId, upvalues: Vec<UpvalueId>, home_object: Option<ObjId>, is_arrow: bool },
+    NativeFn { func: NativeFnId, name: Atom, length: u16, is_ctor: bool },
+    BoundFn { target: ObjId, bound_this: JsValue, bound_args: Vec<JsValue> },
+    /// `map[i]` links a mapped `arguments` index to its parameter's cell
+    /// until the index is deleted, redefined as an accessor or made
+    /// read-only; an unmapped object has an empty map.
+    Arguments { map: Vec<Option<UpvalueId>> },
+    /// `new Number/String/Boolean` and `Object(symbol)`.
+    BoxedPrimitive(JsValue),
+    /// Marks an error instance; `message` and `stack` are own properties.
+    Error,
+    /// A wrapper for an object the embedder owns (a DOM node, later).
+    Host { class_id: HostClassId, data_id: u64, internal: Vec<JsValue> },
+}
+
+/// How far past the dense prefix an indexed write may land and still grow it.
+const ARRAY_GROW_GAP: usize = 1024;
+
+/// UTF-16 length of a string value.
+pub fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
+impl Vm {
+    pub fn alloc_object(&mut self, proto: Option<ObjId>, kind: ObjectKind) -> ObjId {
+        self.heap.alloc_object(JsObject { proto, shape: ShapeTable::ROOT, slots: Vec::new(), extensible: true, kind })
+    }
+
+    /// `{}`
+    pub fn new_object(&mut self) -> ObjId {
+        self.alloc_object(Some(self.realm.object_proto), ObjectKind::Ordinary)
+    }
+
+    pub fn new_array(&mut self, elements: Vec<JsValue>) -> ObjId {
+        let len = elements.len() as u32;
+        self.heap.note_alloc(elements.len() * 8);
+        self.alloc_object(Some(self.realm.array_proto), ObjectKind::Array { elements, len, length_writable: true })
+    }
+
+    pub fn new_string(&mut self, s: &str) -> JsValue {
+        JsValue::from_str_id(self.heap.alloc_string(Rc::from(s)))
+    }
+
+    pub fn new_string_rc(&mut self, s: Rc<str>) -> JsValue {
+        JsValue::from_str_id(self.heap.alloc_string(s))
+    }
+
+    #[inline]
+    pub fn str_of(&self, id: StrId) -> &Rc<str> {
+        self.heap.str(id)
+    }
+
+    /// The property key as a script value: a string, or the symbol itself.
+    pub fn atom_to_value(&mut self, a: Atom) -> JsValue {
+        if self.atoms.is_symbol(a) {
+            JsValue::from_sym(crate::value::SymId(a.0))
+        } else {
+            let s = self.atoms.to_rc(a);
+            self.new_string_rc(s)
+        }
+    }
+
+    pub fn is_callable(&self, v: JsValue) -> bool {
+        v.as_obj().is_some_and(|o| {
+            matches!(
+                self.heap.obj(o).kind,
+                ObjectKind::Proxy { callable: true, .. } | ObjectKind::ProxyRevoker(_) |
+                ObjectKind::Closure { .. } | ObjectKind::NativeFn { .. } | ObjectKind::BoundFn { .. } | ObjectKind::PromiseResolver { .. } | ObjectKind::PromiseAllElement { .. } | ObjectKind::PromiseFinallyThunk { .. } | ObjectKind::AsyncResume {..} | ObjectKind::PromiseValueThunk { .. }
+            )
+        })
+    }
+
+    #[inline]
+    pub fn is_proxy(&self, id: ObjId) -> bool {
+        matches!(self.heap.obj(id).kind, ObjectKind::Proxy { .. })
+    }
+
+    pub fn is_module_ns(&self, id: ObjId) -> bool {
+        matches!(self.heap.obj(id).kind, ObjectKind::ModuleNamespace { .. })
+    }
+
+    pub fn has_proxy_in_chain(&self, id: ObjId) -> bool {
+        if !self.has_proxies { return false; }
+        let mut cur = Some(id);
+        for _ in 0..=512 {
+            let Some(o) = cur else { return false };
+            if self.is_proxy(o) { return true; }
+            cur = self.heap.obj(o).proto;
+        }
+        true // A long chain takes the general property-key path.
+    }
+
+    /// Whether a prototype of `id` holds one of the indices `start..end` as
+    /// an accessor or a read-only property, so that a write of that element
+    /// to `id` is not a plain new data property. O(chain x indices), and
+    /// only once such a property exists anywhere (`index_guards`).
+    pub(crate) fn proto_guards_index(&self, id: ObjId, start: usize, end: usize) -> bool {
+        if !self.index_guards { return false; }
+        let mut cur = self.heap.obj(id).proto;
+        for _ in 0..=512 {
+            let Some(p) = cur else { return false };
+            for i in start..end {
+                let Some(key) = u32::try_from(i).ok().and_then(Atom::from_index) else { return true };
+                if self.own_flags(p, key).is_some_and(|flags| !flags.writable()) { return true; }
+            }
+            cur = self.heap.obj(p).proto;
+        }
+        true // A long chain takes the general path.
+    }
+
+    pub fn is_array(&self, v: JsValue) -> bool {
+        v.as_obj().is_some_and(|o| matches!(self.heap.obj(o).kind, ObjectKind::Array { .. }))
+    }
+
+    /// The dense elements of an array without holes or slow index
+    /// properties: the fast path of the array built-ins.
+    pub fn dense_elements(&self, id: ObjId) -> Option<&Vec<JsValue>> {
+        match &self.heap.obj(id).kind {
+            ObjectKind::Array { elements, len, .. } if elements.len() == *len as usize => Some(elements),
+            _ => None,
+        }
+    }
+
+    pub fn dense_elements_mut(&mut self, id: ObjId) -> Option<&mut Vec<JsValue>> {
+        match &mut self.heap.obj_mut(id).kind {
+            ObjectKind::Array { elements, len, length_writable: true } if elements.len() == *len as usize => Some(elements),
+            _ => None,
+        }
+    }
+
+    /// Keeps an array's `len` equal to its dense prefix after a fast-path edit.
+    pub fn sync_array_len(&mut self, id: ObjId) {
+        if let ObjectKind::Array { elements, len, .. } = &mut self.heap.obj_mut(id).kind {
+            *len = elements.len() as u32;
+        }
+    }
+
+    fn boxed_string_index(&self, id: ObjId, key: Atom) -> Option<(StrId, usize)> {
+        let index = key.as_index()? as usize;
+        if let ObjectKind::BoxedPrimitive(value) = self.heap.obj(id).kind {
+            return Some((value.as_str_id()?, index));
+        }
+        None
+    }
+
+    /// Tests property attributes without allocating a string for a virtual index.
+    pub fn own_flags(&self, id: ObjId, key: Atom) -> Option<PropFlags> {
+        if let ObjectKind::ModuleNamespace { exports } = &self.heap.obj(id).kind {
+            return if key == Atom::SYM_TO_STRING_TAG { Some(PropFlags::NONE) }
+                else { exports.iter().any(|&(k, _)| k == key).then_some(PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE)) };
+        }
+        if let Some(i) = self.typed_index(id,key) { return i.map(|_| self.typed_element_flags(id)); }
+        if let Some((s, i)) = self.boxed_string_index(id, key) {
+            if i < utf16_len(self.str_of(s)) {
+                return Some(PropFlags(PropFlags::ENUMERABLE));
+            }
+        }
+        self.stored_own(id, key).map(|(_, flags)| flags)
+    }
+
+    /// `[[GetOwnProperty]]` without running script.
+    pub fn get_own(&mut self, id: ObjId, key: Atom) -> Option<(SlotValue, PropFlags)> {
+        if let Some(i) = self.typed_index(id,key) {
+            return i.and_then(|i| self.typed_get(id, i)).map(|v| (SlotValue::Data(v), self.typed_element_flags(id)));
+        }
+        if let Some((s, i)) = self.boxed_string_index(id, key) {
+            if let Some(value) = self.string_char_at(s, i) {
+                return Some((SlotValue::Data(value), PropFlags(PropFlags::ENUMERABLE)));
+            }
+        }
+        self.stored_own(id, key)
+    }
+
+    fn stored_own(&self, id: ObjId, key: Atom) -> Option<(SlotValue, PropFlags)> {
+        let o = self.heap.obj(id);
+        match &o.kind {
+            ObjectKind::Array { elements, len, length_writable } => {
+                if let Some(i) = key.as_index() {
+                    if let Some(v) = elements.get(i as usize) {
+                        if !v.is_hole() {
+                            return Some((SlotValue::Data(*v), PropFlags::DEFAULT));
+                        }
+                    }
+                } else if key == Atom::LENGTH {
+                    let flags = if *length_writable { PropFlags(PropFlags::WRITABLE) } else { PropFlags::NONE };
+                    return Some((SlotValue::Data(JsValue::number(*len as f64)), flags));
+                }
+            }
+            ObjectKind::BoxedPrimitive(v) if key == Atom::LENGTH => {
+                if let Some(s) = v.as_str_id() {
+                    let n = utf16_len(self.heap.str(s));
+                    return Some((SlotValue::Data(JsValue::number(n as f64)), PropFlags::NONE));
+                }
+            }
+            _ => {}
+        }
+        let shape = self.heap.shapes.get(o.shape);
+        let (slot, flags) = shape.find(key).map(|i| (o.slots[i], shape.props[i].flags))?;
+        if let ObjectKind::Arguments { map } = &o.kind {
+            if let Some(Some(up)) = key.as_index().and_then(|i| map.get(i as usize)) {
+                return Some((SlotValue::Data(self.mapped_value(*up)), flags));
+            }
+        }
+        Some((slot, flags))
+    }
+
+    /// The live value of a mapped `arguments` index: its parameter's cell.
+    fn mapped_value(&self, up: UpvalueId) -> JsValue {
+        match self.heap.upvalue(up) {
+            crate::gc::Upvalue::Open(at) => self.stack[at],
+            crate::gc::Upvalue::Closed(v) => v,
+        }
+    }
+
+    /// Keeps a mapped `arguments` index and its parameter in step: a data
+    /// write reaches the parameter; an accessor or a read-only value ends
+    /// the link.
+    fn write_mapped(&mut self, id: ObjId, key: Atom, value: SlotValue, flags: PropFlags) {
+        let Some(i) = key.as_index().map(|i| i as usize) else { return };
+        let ObjectKind::Arguments { map } = &mut self.heap.obj_mut(id).kind else { return };
+        let Some(up) = map.get(i).copied().flatten() else { return };
+        let unmap = match value {
+            SlotValue::Accessor { .. } => true,
+            SlotValue::Data(v) => {
+                match self.heap.upvalue(up) {
+                    crate::gc::Upvalue::Open(at) => self.stack[at] = v,
+                    crate::gc::Upvalue::Closed(_) => self.heap.set_upvalue(up, crate::gc::Upvalue::Closed(v)),
+                }
+                !flags.writable()
+            }
+        };
+        if unmap {
+            if let ObjectKind::Arguments { map } = &mut self.heap.obj_mut(id).kind {
+                map[i] = None;
+            }
+        }
+    }
+
+    /// Ends the link of a mapped `arguments` index.
+    pub fn unmap_argument(&mut self, id: ObjId, key: Atom) {
+        if let (ObjectKind::Arguments { map }, Some(i)) = (&mut self.heap.obj_mut(id).kind, key.as_index()) {
+            if let Some(entry) = map.get_mut(i as usize) {
+                *entry = None;
+            }
+        }
+    }
+
+    /// Moves the object to a private dictionary shape. An array's elements
+    /// become ordinary index properties.
+    pub fn to_dictionary(&mut self, id: ObjId) -> ShapeId {
+        let old = self.heap.obj(id).shape;
+        let dict = self.heap.shapes.to_dictionary(old);
+        if dict == old {
+            return dict;
+        }
+        let o = self.heap.obj_mut(id);
+        o.shape = dict;
+        let moved = match &mut o.kind {
+            ObjectKind::Array { elements, .. } => std::mem::take(elements),
+            _ => Vec::new(),
+        };
+        for (i, v) in moved.into_iter().enumerate() {
+            if v.is_hole() {
+                continue;
+            }
+            if let Some(atom) = Atom::from_index(i as u32) {
+                self.heap.shapes.add(dict, atom, PropFlags::DEFAULT);
+                self.heap.obj_mut(id).slots.push(SlotValue::Data(v));
+            }
+        }
+        dict
+    }
+
+    /// Creates or replaces an own property, whatever its current attributes.
+    pub fn define_own(&mut self, id: ObjId, key: Atom, value: SlotValue, flags: PropFlags) -> bool {
+        if let Some(index) = self.typed_index(id,key) {
+            if let (Some(i),SlotValue::Data(v)) = (index,value) {
+                if flags == PropFlags::DEFAULT && !self.immutable_view(id) {
+                    if let Some(bits) = self.typed_own_bits(id, v) { self.typed_store(id, i, bits); return true; }
+                }
+            }
+            return false;
+        }
+        let flags = match value {
+            SlotValue::Accessor { .. } => PropFlags((flags.0 | PropFlags::ACCESSOR) & !PropFlags::WRITABLE),
+            SlotValue::Data(_) => PropFlags(flags.0 & !PropFlags::ACCESSOR),
+        };
+        if !flags.writable() && key.as_index().is_some() {
+            self.index_guards = true;
+        }
+        if let ObjectKind::BoxedPrimitive(v) = self.heap.obj(id).kind {
+            if v.is_string() && (key == Atom::LENGTH || self.boxed_string_index(id, key)
+                .is_some_and(|(s, i)| i < utf16_len(self.str_of(s)))) {
+                // Script-facing descriptor validation already checked compatibility.
+                return true;
+            }
+        }
+        if matches!(self.heap.obj(id).kind, ObjectKind::Arguments { .. }) {
+            self.write_mapped(id, key, value, flags);
+        }
+        let is_dict = self.heap.shapes.get(self.heap.obj(id).shape).is_dictionary;
+        let mut index_key = None;
+        if let ObjectKind::Array { elements, len, length_writable } = &mut self.heap.obj_mut(id).kind {
+            if key == Atom::LENGTH {
+                let SlotValue::Data(v) = value else { return false };
+                let n = v.as_number().unwrap_or(0.0) as u32;
+                if !*length_writable {
+                    return n == *len && !flags.writable();
+                }
+                let success = self.set_array_length(id, n);
+                if let ObjectKind::Array { length_writable, .. } = &mut self.heap.obj_mut(id).kind {
+                    *length_writable = flags.writable();
+                }
+                return success;
+            }
+            if let Some(i) = self.atoms.array_index(key) {
+                if i >= *len && !*length_writable {
+                    return false;
+                }
+                let i = i as usize;
+                if let (false, SlotValue::Data(v), true) = (is_dict, value, flags == PropFlags::DEFAULT) {
+                    if i < elements.len() {
+                        elements[i] = v;
+                        return true;
+                    }
+                    if i <= elements.len() + ARRAY_GROW_GAP {
+                        let grown = i + 1 - elements.len();
+                        elements.resize(i, JsValue::HOLE);
+                        elements.push(v);
+                        *len = (*len).max(i as u32 + 1);
+                        self.heap.note_alloc(grown * 8);
+                        return true;
+                    }
+                }
+                index_key = Some(i as u32);
+            }
+        }
+        if index_key.is_some() && !is_dict {
+            self.to_dictionary(id);
+        }
+        let shape_id = self.heap.obj(id).shape;
+        let shape = self.heap.shapes.get(shape_id);
+        match shape.find(key) {
+            Some(i) => {
+                if shape.props[i].flags != flags {
+                    let dict = self.to_dictionary(id);
+                    self.heap.shapes.dict_set_flags(dict, i, flags);
+                }
+                self.heap.obj_mut(id).slots[i] = value;
+            }
+            None => {
+                let next = self.heap.shapes.add(shape_id, key, flags);
+                let o = self.heap.obj_mut(id);
+                o.shape = next;
+                o.slots.push(value);
+                self.heap.note_alloc(16);
+            }
+        }
+        if let Some(i) = index_key {
+            if let ObjectKind::Array { len, .. } = &mut self.heap.obj_mut(id).kind {
+                *len = (*len).max(i + 1);
+            }
+        }
+        true
+    }
+
+    pub fn define_value(&mut self, id: ObjId, key: Atom, v: JsValue, flags: PropFlags) {
+        self.define_own(id, key, SlotValue::Data(v), flags);
+    }
+
+    /// `array.length = n`: shrinking drops the elements past the new length.
+    pub fn set_array_length(&mut self, id: ObjId, requested: u32) -> bool {
+        let o = self.heap.obj(id);
+        let ObjectKind::Array { len, length_writable: true, .. } = o.kind else { return false };
+        let shape_id = o.shape;
+        let shape = self.heap.shapes.get(shape_id);
+        let shrink_dict = shape.is_dictionary && requested < len;
+        // ArraySetLength deletes in descending index order, stopping at the first
+        // non-configurable index. Compute that boundary before removing slots.
+        let new_len = if shrink_dict {
+            shape.props.iter().filter(|p| !p.flags.configurable()).filter_map(|p| self.atoms.array_index(p.atom))
+                .fold(requested, |limit, i| limit.max(i + 1))
+        } else {
+            requested
+        };
+        if let ObjectKind::Array { elements, len, .. } = &mut self.heap.obj_mut(id).kind {
+            *len = new_len;
+            elements.truncate(new_len as usize);
+        }
+        if shrink_dict {
+            for i in (0..self.heap.shapes.get(shape_id).props.len()).rev() {
+                let key = self.heap.shapes.get(shape_id).props[i].atom;
+                if self.atoms.array_index(key).is_some_and(|index| index >= new_len) {
+                    self.heap.shapes.dict_remove(shape_id, i);
+                    self.heap.obj_mut(id).slots.remove(i);
+                }
+            }
+        }
+        new_len == requested
+    }
+
+    /// `[[Delete]]`: false when the property is not configurable.
+    pub fn delete_own(&mut self, id: ObjId, key: Atom) -> bool {
+        if self.is_module_ns(id) { return crate::module::ns_delete(self, id, key); }
+        if let Some(i) = self.typed_index(id,key) { return i.is_none(); }
+        if matches!(self.heap.obj(id).kind, ObjectKind::BoxedPrimitive(_))
+            && self.own_flags(id, key).is_some_and(|flags| !flags.configurable()) {
+            return false;
+        }
+        if let ObjectKind::Array { elements, .. } = &mut self.heap.obj_mut(id).kind {
+            if key == Atom::LENGTH {
+                return false;
+            }
+            if let Some(slot) = key.as_index().and_then(|i| elements.get_mut(i as usize)) {
+                *slot = JsValue::HOLE;
+                return true;
+            }
+        }
+        let shape = self.heap.shapes.get(self.heap.obj(id).shape);
+        let Some(i) = shape.find(key) else { return true };
+        if !shape.props[i].flags.configurable() {
+            return false;
+        }
+        let dict = self.to_dictionary(id);
+        self.heap.shapes.dict_remove(dict, i);
+        self.heap.obj_mut(id).slots.remove(i);
+        self.unmap_argument(id, key);
+        true
+    }
+
+    /// `[[OwnPropertyKeys]]`: indices ascending, then strings and symbols in
+    /// insertion order.
+    pub fn own_keys(&self, id: ObjId) -> Vec<Atom> {
+        if self.is_module_ns(id) { return crate::module::ns_own_keys(self, id); }
+        let o = self.heap.obj(id);
+        let mut indices: Vec<u32> = Vec::new();
+        let mut large_indices = Vec::new();
+        let mut strings = Vec::new();
+        let mut symbols = Vec::new();
+        let mut has_length = false;
+        match &o.kind {
+            ObjectKind::TypedArray { buffer,len,.. } if self.buffer_len(*buffer).is_some() => indices.extend(0..*len as u32),
+            ObjectKind::Array { elements, .. } => {
+                has_length = true;
+                indices.extend(elements.iter().enumerate().filter(|(_, v)| !v.is_hole()).map(|(i, _)| i as u32));
+            }
+            ObjectKind::BoxedPrimitive(v) => {
+                if let Some(s) = v.as_str_id() {
+                    has_length = true;
+                    indices.extend(0..utf16_len(self.str_of(s)) as u32);
+                }
+            }
+            _ => {}
+        }
+        let dense = indices.len();
+        for p in &self.heap.shapes.get(o.shape).props {
+            if self.atoms.is_private(p.atom) { continue; }
+            if let Some(i) = p.atom.as_index() {
+                indices.push(i);
+            } else if self.atoms.is_symbol(p.atom) {
+                symbols.push(p.atom);
+            } else if let Some(i) = self.atoms.array_index(p.atom) {
+                large_indices.push((i, p.atom));
+            } else {
+                strings.push(p.atom);
+            }
+        }
+        if indices.len() > dense {
+            indices.sort_unstable();
+        }
+        let mut keys: Vec<Atom> = indices.into_iter().filter_map(Atom::from_index).collect();
+        large_indices.sort_unstable_by_key(|&(i, _)| i);
+        keys.extend(large_indices.into_iter().map(|(_, key)| key));
+        if has_length {
+            keys.push(Atom::LENGTH);
+        }
+        keys.extend(strings);
+        keys.extend(symbols);
+        keys
+    }
+
+    /// `[[HasProperty]]`
+    pub fn has_property(&self, id: ObjId, key: Atom) -> bool {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if let Some(i) = self.typed_index(c,key) { return i.is_some(); }
+            if self.own_flags(c, key).is_some() {
+                return true;
+            }
+            cur = self.heap.obj(c).proto;
+        }
+        false
+    }
+
+    /// The prototype a primitive's properties are looked up on.
+    pub fn proto_of_primitive(&self, v: JsValue) -> Option<ObjId> {
+        if v.is_string() {
+            Some(self.realm.string_proto)
+        } else if v.is_number() {
+            Some(self.realm.number_proto)
+        } else if v.is_bool() {
+            Some(self.realm.boolean_proto)
+        } else if v.is_symbol() {
+            Some(self.realm.symbol_proto)
+        } else if v.is_bigint() {
+            Some(self.realm.bigint_proto)
+        } else {
+            None
+        }
+    }
+
+    /// One UTF-16 code unit of a string as a new string value.
+    pub fn string_char_at(&mut self, s: StrId, index: usize) -> Option<JsValue> {
+        let text = self.heap.str(s);
+        let unit = if text.is_ascii() {
+            *text.as_bytes().get(index)? as u16
+        } else {
+            text.encode_utf16().nth(index)?
+        };
+        let ch = String::from_utf16_lossy(&[unit]);
+        Some(self.new_string(&ch))
+    }
+}
+
+impl JsContext<'_> {
+    /// `[[Get]]` on an object, running a getter with `receiver` as `this`.
+    pub fn get_prop(&mut self, obj: ObjId, key: Atom, receiver: JsValue) -> JsResult<JsValue> {
+        let mut cur = obj;
+        loop {
+            if self.vm.is_module_ns(cur) { return crate::module::ns_get(self, cur, key); }
+            if self.vm.has_proxies && self.vm.is_proxy(cur) { return proxy::proxy_get(self, cur, key, receiver); }
+            match self.vm.get_own(cur, key) {
+                Some((SlotValue::Data(v), _)) => return Ok(v),
+                Some((SlotValue::Accessor { get, .. }, _)) => {
+                    return match get {
+                        Some(g) => self.call(JsValue::from_obj(g), receiver, &[]),
+                        None => Ok(JsValue::UNDEFINED),
+                    };
+                }
+                None if self.vm.typed_index(cur,key).is_some() => return Ok(JsValue::UNDEFINED),
+                None => match self.vm.heap.obj(cur).proto {
+                    Some(p) => cur = p,
+                    None => return Ok(JsValue::UNDEFINED),
+                },
+            }
+        }
+    }
+
+    /// `base[key]` for any value (ECMA-262 §13.3.2: GetValue of a property
+    /// reference).
+    pub fn get_v(&mut self, base: JsValue, key: Atom) -> JsResult<JsValue> {
+        if let Some(o) = base.as_obj() {
+            return self.get_prop(o, key, base);
+        }
+        if let Some(s) = base.as_str_id() {
+            if key == Atom::LENGTH {
+                return Ok(JsValue::number(utf16_len(self.vm.heap.str(s)) as f64));
+            }
+            if let Some(i) = key.as_index() {
+                return Ok(self.vm.string_char_at(s, i as usize).unwrap_or(JsValue::UNDEFINED));
+            }
+        }
+        match self.vm.proto_of_primitive(base) {
+            Some(proto) => self.get_prop(proto, key, base),
+            None => {
+                let name = self.vm.atoms.to_rc(key);
+                Err(self.vm.nullish_prop_error(base, "read", "reading", Some(&name)))
+            }
+        }
+    }
+
+    /// `obj.name` with a Rust string key.
+    pub fn get_named(&mut self, base: JsValue, name: &str) -> JsResult<JsValue> {
+        let key = self.vm.atoms.intern(name);
+        self.get_v(base, key)
+    }
+
+    /// `[[Set]]` (ECMA-262 `OrdinarySet`). False when the write was refused.
+    pub fn set_prop(&mut self, obj: ObjId, key: Atom, val: JsValue, receiver: JsValue) -> JsResult<bool> {
+        let mut cur = Some(obj);
+        while let Some(c) = cur {
+            if self.vm.is_module_ns(c) { return Ok(false); }
+            if self.vm.has_proxies && self.vm.is_proxy(c) { return proxy::proxy_set(self, c, key, val, receiver); }
+            if let Some(i) = self.vm.typed_index(c,key) {
+                // No element of an immutable buffer is assigned, by any receiver.
+                if self.vm.immutable_view(c) { return Ok(false); }
+                if receiver.as_obj() == Some(c) {
+                    // The index is checked after the value's conversion,
+                    // which may resize the buffer: `typed_store` does it.
+                    let raw = self.vm.numeric_key(key).flatten();
+                    self.typed_set(c, raw, val)?;
+                    return Ok(true);
+                }
+                if i.is_none() { return Ok(true); }
+            }
+            if let Some((slot, flags)) = self.vm.get_own(c, key) {
+                match slot {
+                    SlotValue::Accessor { set, .. } => {
+                        return match set {
+                            Some(s) => {
+                                self.call(JsValue::from_obj(s), receiver, &[val])?;
+                                Ok(true)
+                            }
+                            None => Ok(false),
+                        };
+                    }
+                    SlotValue::Data(_) => {
+                        if !flags.writable() {
+                            return Ok(false);
+                        }
+                        if receiver.as_obj() == Some(c) {
+                            return self.store_own(c, key, val, flags);
+                        }
+                        break;
+                    }
+                }
+            }
+            cur = self.vm.heap.obj(c).proto;
+        }
+        let Some(r) = receiver.as_obj() else { return Ok(false) };
+        if (self.vm.has_proxies && self.vm.is_proxy(r)) || self.vm.is_module_ns(r) || self.vm.typed_index(r, key).is_some() {
+            return self.with_roots(|cx| {
+                cx.root(receiver);
+                cx.root(val);
+                cx.root_atom(key);
+                let desc = match cx.mop_get_own_prop(r, key)? {
+                    Some(d) if d.is_accessor() || d.writable != Some(true) => return Ok(false),
+                    Some(_) => PropDesc { value: Some(val), ..PropDesc::default() },
+                    None => PropDesc::data(val),
+                };
+                cx.mop_define_own_prop(r, key, desc)
+            });
+        }
+        if let Some((slot, flags)) = self.vm.get_own(r, key) {
+            if matches!(slot, SlotValue::Accessor { .. }) || !flags.writable() {
+                return Ok(false);
+            }
+            return self.store_own(r, key, val, flags);
+        }
+        if !self.vm.heap.obj(r).extensible {
+            return Ok(false);
+        }
+        Ok(self.vm.define_own(r, key, SlotValue::Data(val), PropFlags::DEFAULT))
+    }
+
+    /// `base[key] = val` for any value. False when the write was refused; a
+    /// nullish base throws.
+    pub fn set_v(&mut self, base: JsValue, key: Atom, val: JsValue) -> JsResult<bool> {
+        if let Some(o) = base.as_obj() {
+            return self.set_prop(o, key, val, base);
+        }
+        match self.vm.proto_of_primitive(base) {
+            Some(proto) => self.set_prop(proto, key, val, base),
+            None => {
+                let name = self.vm.atoms.to_rc(key);
+                Err(self.vm.nullish_prop_error(base, "set", "setting", Some(&name)))
+            }
+        }
+    }
+
+    /// As `set_v`, throwing a TypeError when the write is refused.
+    pub fn set_or_throw(&mut self, base: JsValue, key: Atom, val: JsValue) -> JsResult<()> {
+        if self.set_v(base, key, val)? {
+            Ok(())
+        } else {
+            let name = self.vm.atoms.to_rc(key);
+            Err(self.vm.throw_error(ErrorKind::TypeError, &format!("Cannot assign to read only property '{name}'")))
+        }
+    }
+
+    /// `ToObject(v).length` as an integer in `0..2^53`.
+    pub fn length_of(&mut self, v: JsValue) -> JsResult<usize> {
+        if let Some(o) = v.as_obj() {
+            let once = self.vm.typed_length_once == Some(o);
+            match &self.vm.heap.obj(o).kind {
+                ObjectKind::Array { len, .. } => return Ok(*len as usize),
+                &ObjectKind::TypedArray { len, .. } if once => {
+                    self.vm.typed_length_once = None;
+                    return Ok(len);
+                }
+                _ => {}
+            }
+        }
+        let len = self.get_v(v, Atom::LENGTH)?;
+        let n = self.to_number(len)?;
+        Ok(if n.is_nan() || n <= 0.0 { 0 } else { n.min(9007199254740991.0) as usize })
+    }
+
+    pub fn lookup_index_key(&self, index: usize) -> Option<Atom> {
+        self.vm.atoms.lookup_index(index)
+    }
+
+    pub fn get_index(&mut self, base: JsValue, index: usize) -> JsResult<JsValue> {
+        match self.lookup_index_key(index) {
+            Some(key) => self.get_v(base, key),
+            None if base.is_nullish() || base.as_obj().or_else(|| self.vm.proto_of_primitive(base))
+                .is_some_and(|o| self.vm.has_proxy_in_chain(o)) => {
+                let key = self.index_key(index);
+                self.get_v(base, key)
+            }
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
+    /// The property key of an array index of any size.
+    pub fn index_key(&mut self, index: usize) -> Atom {
+        match u32::try_from(index).ok().and_then(Atom::from_index) {
+            Some(a) => a,
+            None => self.vm.atoms.intern(&index.to_string()),
+        }
+    }
+}
+
+impl JsContext<'_> {
+    /// Release temporary roots on both normal and abrupt completion.
+    pub(crate) fn with_roots<T>(&mut self, f: impl FnOnce(&mut Self) -> JsResult<T>) -> JsResult<T> {
+        let mark = self.root_mark();
+        let result = f(self);
+        self.root_reset(mark);
+        result
+    }
+
+    pub fn property_key_for(&mut self, obj: ObjId, key: JsValue, own_only: bool) -> JsResult<Option<Atom>> {
+        let key = if key.is_object() { self.to_primitive(key, crate::value::Hint::String)? } else { key };
+        if self.vm.has_proxies && (if own_only { self.vm.is_proxy(obj) } else { self.vm.has_proxy_in_chain(obj) }) {
+            self.to_property_key(key).map(Some)
+        } else {
+            self.lookup_property_key(key)
+        }
+    }
+
+    pub fn mop_get_proto(&mut self, obj: ObjId) -> JsResult<Option<ObjId>> {
+        if self.vm.is_proxy(obj) { return proxy::proxy_get_proto(self, obj); }
+        Ok(self.vm.heap.obj(obj).proto)
+    }
+
+    pub fn mop_set_proto(&mut self, obj: ObjId, proto: Option<ObjId>) -> JsResult<bool> {
+        if self.vm.is_proxy(obj) { return proxy::proxy_set_proto(self, obj, proto); }
+        Ok(object::ordinary_set_proto(self.vm, obj, proto))
+    }
+
+    pub fn mop_is_extensible(&mut self, obj: ObjId) -> JsResult<bool> {
+        if self.vm.is_proxy(obj) { return proxy::proxy_is_extensible(self, obj); }
+        Ok(self.vm.heap.obj(obj).extensible)
+    }
+
+    pub fn mop_prevent_extensions(&mut self, obj: ObjId) -> JsResult<bool> {
+        if self.vm.is_proxy(obj) { return proxy::proxy_prevent_extensions(self, obj); }
+        // A typed array whose length may change stays extensible.
+        if let ObjectKind::TypedArray { buffer, .. } = self.vm.heap.obj(obj).kind {
+            if self.vm.heap.max_byte_length(buffer).is_some() { return Ok(false); }
+        }
+        self.vm.heap.obj_mut(obj).extensible = false;
+        Ok(true)
+    }
+
+    pub(crate) fn mop_get_own_prop(&mut self, obj: ObjId, key: Atom) -> JsResult<Option<PropDesc>> {
+        if self.vm.is_module_ns(obj) { return crate::module::ns_get_own_prop(self, obj, key); }
+        if self.vm.is_proxy(obj) { return proxy::proxy_get_own_prop(self, obj, key); }
+        Ok(self.vm.get_own(obj, key).map(|(slot, flags)| PropDesc::from_slot(slot, flags)))
+    }
+
+    pub(crate) fn mop_define_own_prop(&mut self, obj: ObjId, key: Atom, desc: PropDesc) -> JsResult<bool> {
+        if self.vm.is_module_ns(obj) { return crate::module::ns_define_own_prop(self, obj, key, desc); }
+        if self.vm.is_proxy(obj) { return proxy::proxy_define_own_prop(self, obj, key, desc); }
+        object::ordinary_define_own_prop(self, obj, key, desc)
+    }
+
+    pub fn mop_has(&mut self, obj: ObjId, key: Atom) -> JsResult<bool> {
+        if !self.vm.has_proxies { return Ok(self.vm.has_property(obj, key)); }
+        let mut cur = Some(obj);
+        while let Some(o) = cur {
+            if self.vm.is_proxy(o) { return proxy::proxy_has(self, o, key); }
+            if let Some(index) = self.vm.typed_index(o, key) { return Ok(index.is_some()); }
+            if self.vm.own_flags(o, key).is_some() { return Ok(true); }
+            cur = self.vm.heap.obj(o).proto;
+        }
+        Ok(false)
+    }
+
+    pub fn mop_delete(&mut self, obj: ObjId, key: Atom) -> JsResult<bool> {
+        if self.vm.is_module_ns(obj) { return Ok(crate::module::ns_delete(self.vm, obj, key)); }
+        if self.vm.is_proxy(obj) { return proxy::proxy_delete(self, obj, key); }
+        Ok(self.vm.delete_own(obj, key))
+    }
+
+    pub fn mop_own_keys(&mut self, obj: ObjId) -> JsResult<Vec<Atom>> {
+        if self.vm.is_module_ns(obj) { return Ok(crate::module::ns_own_keys(self.vm, obj)); }
+        if self.vm.is_proxy(obj) { return proxy::proxy_own_keys(self, obj); }
+        Ok(self.vm.own_keys(obj))
+    }
+
+    pub fn mop_is_array(&mut self, v: JsValue) -> JsResult<bool> {
+        let Some(mut o) = v.as_obj() else { return Ok(false) };
+        while let ObjectKind::Proxy { target, .. } = self.vm.heap.obj(o).kind {
+            self.vm.tick()?;
+            o = target.ok_or_else(|| self.vm.type_error("Cannot perform 'IsArray' on a proxy that has been revoked"))?;
+        }
+        Ok(self.vm.is_array(JsValue::from_obj(o)))
+    }
+}

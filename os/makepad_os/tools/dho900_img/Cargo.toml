@@ -1,0 +1,22 @@
+# Standalone workspace: a host tool, built and tested from this directory.
+[workspace]
+
+[package]
+name = "makepad-os-dho900-img"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Offline image tool for MakepadOS on the Rigol DHO900: arm64 Image, RSCE, Android boot image v0, makepad-store RAM disk"
+publish = false
+
+[lib]
+name = "dho900_img"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dho900-img"
+path = "src/main.rs"
+
+# Zero external crates, by rule.
+[dependencies]
+makepad-os-core = { path = "../../core" }

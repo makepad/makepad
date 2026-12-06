@@ -242,7 +242,8 @@ mod x86sse2 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+// MakepadOS: no AVX code in its image (see arch::x86_64::avx2).
+#[cfg(all(target_arch = "x86_64", not(makepad_os)))]
 mod x86avx2 {
     use core::arch::x86_64::*;
 

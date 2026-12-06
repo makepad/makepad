@@ -489,6 +489,47 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_dtls_traffic_refreshes_consent_without_ice_checks() {
+        let mut link = Link::open(false);
+        link.peer.pin_ip(link.client.ip());
+        link.phone.check_at = u64::MAX; // No more ICE checks after the initial nomination.
+        let last = 3 * CONSENT_MS;
+        for now in (15_000..=last).step_by(15_000) {
+            let message = now.to_be_bytes();
+            link.phone.send(&message).unwrap();
+            link.exchange(now);
+            assert!(!link.peer.is_closed(), "peer closed at {now} ms");
+            assert_eq!(link.peer.poll(), Some(DataEvent::Message(message.to_vec())), "delivery at {now} ms");
+            if now < last {
+                link.exchange(now + 200); // Deliver the delayed SCTP ACK before the next send.
+            }
+        }
+
+        link.peer.transmit(last + CONSENT_MS + 1);
+        assert_eq!(link.peer.poll(), Some(DataEvent::Closed("no ICE check for 30 s")));
+    }
+
+    #[test]
+    fn unauthenticated_or_replayed_dtls_does_not_refresh_consent() {
+        let mut link = Link::open(false);
+        link.peer.pin_ip(link.client.ip());
+        link.phone.send(b"once").unwrap();
+        let (_, mut record) = link.phone.transmit(0).unwrap();
+        link.peer.receive(link.client, &record, 0);
+        assert_eq!(link.peer.poll(), Some(DataEvent::Message(b"once".to_vec())));
+
+        let dropped = link.peer.dropped();
+        link.peer.receive(link.client, &record, 20_000);
+        // Change one bit of the authenticated sequence number so this copy reaches the tag check.
+        record[9] ^= 1;
+        link.peer.receive(link.client, &record, 20_000);
+        assert_eq!(link.peer.dropped(), dropped + 2);
+
+        link.peer.transmit(CONSENT_MS + 1);
+        assert_eq!(link.peer.poll(), Some(DataEvent::Closed("no ICE check for 30 s")));
+    }
+
+    #[test]
     fn data_peer_session() {
         let id = ServerIdentity::generate().unwrap();
         let home = SocketAddr::from(([192, 0, 2, 1], 7000));

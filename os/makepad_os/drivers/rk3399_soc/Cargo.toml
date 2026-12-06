@@ -1,0 +1,20 @@
+# Standalone workspace: a MakepadOS source driver for the Rockchip RK3399 SoC blocks, host-tested
+# with mock MMIO. Shipped as source with `driver.toml`; the kernel also links its boot-critical
+# parts (DW-MMC, GPIO) statically on aarch64.
+[workspace]
+
+[package]
+name = "makepad-os-rk3399-soc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS RK3399 SoC drivers: CRU/GRF, GPIO, I2C, SPI, UART, DW-MMC, TSADC, PWM, watchdog"
+publish = false
+
+[lib]
+name = "makepad_os_rk3399_soc"
+path = "src/lib.rs"
+
+# Zero external crates, by rule.
+[dependencies]
+makepad-os-core = { path = "../../core" }

@@ -58,10 +58,10 @@ pub fn parse(packet: &[u8]) -> Option<RtpHeader> {
     })
 }
 
-/// Write an audio packet into reusable storage. RFC 8285 uses the two-byte
-/// form for extension IDs or MID lengths outside the one-byte form's range.
-pub(crate) fn audio_packet(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32,
-                           marker: bool, mid: Option<(u8, &[u8])>, payload: &[u8]) -> bool {
+/// Write an RTP header into reusable storage, with the MID header extension when asked.
+/// RFC 8285 uses the two-byte form for extension IDs or MID lengths outside the one-byte
+/// form's range.
+fn write_header(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32, marker: bool, mid: Option<(u8, &[u8])>) -> bool {
     if pt > 127 || mid.is_some_and(|(id, value)| id == 0 || value.is_empty() || value.len() > 255) {
         return false;
     }
@@ -83,8 +83,56 @@ pub(crate) fn audio_packet(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, 
         out.extend_from_slice(value);
         out.resize(16 + words * 4, 0);
     }
+    true
+}
+
+/// Write an audio packet into reusable storage.
+pub(crate) fn audio_packet(out: &mut Vec<u8>, pt: u8, seq: u16, timestamp: u32, ssrc: u32,
+                           marker: bool, mid: Option<(u8, &[u8])>, payload: &[u8]) -> bool {
+    if !write_header(out, pt, seq, timestamp, ssrc, marker, mid) {
+        return false;
+    }
     out.extend_from_slice(payload);
     true
+}
+
+/// The value of the MID header extension (RFC 8285, RFC 9143) with the negotiated ID
+/// `mid_ext_id`, in the one-byte (`0xBEDE`) or the two-byte (`0x100x`) form. The header and
+/// its extensions are in the clear in an SRTP packet too, so this reads either.
+pub fn parse_mid(packet: &[u8], mid_ext_id: u8) -> Option<&[u8]> {
+    if mid_ext_id == 0 || packet.len() < 12 || packet[0] >> 6 != 2 || packet[0] & 0x10 == 0 {
+        return None;
+    }
+    let start = 12 + 4 * (packet[0] & 0x0f) as usize;
+    let head = packet.get(start..start + 4)?;
+    let profile = u16::from_be_bytes([head[0], head[1]]);
+    let words = u16::from_be_bytes([head[2], head[3]]) as usize;
+    let body = packet.get(start + 4..start + 4 + 4 * words)?;
+    let two_byte = profile & 0xfff0 == 0x1000;
+    if profile != 0xbede && !two_byte {
+        return None;
+    }
+    let mut at = 0;
+    while at < body.len() {
+        if body[at] == 0 {
+            at += 1; // padding
+            continue;
+        }
+        let (id, len, data) = if two_byte {
+            (body[at], *body.get(at + 1)? as usize, at + 2)
+        } else {
+            if body[at] >> 4 == 15 {
+                return None; // reserved: the rest is not read
+            }
+            (body[at] >> 4, (body[at] & 0x0f) as usize + 1, at + 1)
+        };
+        let value = body.get(data..data + len)?;
+        if id == mid_ext_id {
+            return (!value.is_empty()).then_some(value);
+        }
+        at = data + len;
+    }
+    None
 }
 
 /// RFC 5761: an RTCP packet on the shared port has a packet type of 192..=223.
@@ -281,6 +329,12 @@ pub struct H264Receiver {
     fragment: Option<Vec<u8>>,
     want_keyframe: bool,
     last_pli: Option<f64>,
+    /// The newest parameter sets seen, for an IDR picture that comes without them.
+    last_sps: Option<Vec<u8>>,
+    last_pps: Option<Vec<u8>>,
+    /// The picture under way carries its own sequence / picture parameter set.
+    au_sps: bool,
+    au_pps: bool,
     /// Packets taken, packets given up (for receiver reports).
     pub received: u64,
     pub lost: u64,
@@ -303,6 +357,10 @@ impl Default for H264Receiver {
             fragment: None,
             want_keyframe: true,
             last_pli: None,
+            last_sps: None,
+            last_pps: None,
+            au_sps: false,
+            au_pps: false,
             received: 0,
             lost: 0,
         }
@@ -319,6 +377,13 @@ pub const MAX_HOLES: u64 = 256;
 /// The most bytes of one access unit (and of a fragmented NAL unit in it):
 /// far over any phone camera's keyframe.
 pub const MAX_ACCESS_UNIT: usize = 4 << 20;
+
+/// The most bytes of a parameter set kept for later IDR pictures; a real one is tens of bytes.
+pub const MAX_PARAMETER_SET: usize = 4 << 10;
+
+/// The size of a whole plain RTP packet [`packetize_h264`] is given for a call: with the SRTP
+/// tag and the UDP, IP and TURN headers it stays under the 1280 bytes every IPv6 path carries.
+pub const H264_MTU: usize = 1180;
 
 impl H264Receiver {
     /// The highest extended sequence number seen (for receiver reports).
@@ -511,8 +576,17 @@ impl H264Receiver {
             self.oversize();
             return;
         }
-        if nal.first().is_some_and(|b| b & 0x1f == 5) {
-            self.au_keyframe = true;
+        match nal.first().map(|b| b & 0x1f) {
+            Some(5) => self.au_keyframe = true,
+            Some(7) if nal.len() <= MAX_PARAMETER_SET => {
+                self.last_sps = Some(nal.to_vec());
+                self.au_sps = true;
+            }
+            Some(8) if nal.len() <= MAX_PARAMETER_SET => {
+                self.last_pps = Some(nal.to_vec());
+                self.au_pps = true;
+            }
+            _ => {}
         }
         self.au.extend_from_slice(&START);
         self.au.extend_from_slice(nal);
@@ -520,46 +594,91 @@ impl H264Receiver {
 
     fn finish(&mut self, out: &mut Vec<AccessUnit>) {
         let broken = self.au_broken || self.fragment.is_some();
-        let au = AccessUnit { data: std::mem::take(&mut self.au), timestamp: self.au_timestamp.unwrap_or(0), keyframe: self.au_keyframe };
+        let mut au = AccessUnit { data: std::mem::take(&mut self.au), timestamp: self.au_timestamp.unwrap_or(0), keyframe: self.au_keyframe };
+        let own_sets = self.au_sps && self.au_pps;
         self.au_timestamp = None;
         self.au_keyframe = false;
         self.au_broken = false;
+        self.au_sps = false;
+        self.au_pps = false;
         self.fragment = None;
         if broken || au.data.is_empty() {
             self.want_keyframe = true;
-        } else if au.keyframe || !self.want_keyframe {
+            return;
+        }
+        if au.keyframe && !own_sets {
+            // An IDR picture without its parameter sets: a decoder starting here needs them, so
+            // the newest ones seen go first. Without them it cannot start: the picture is
+            // dropped and a keyframe stays asked for.
+            let (Some(sps), Some(pps)) = (&self.last_sps, &self.last_pps) else {
+                self.want_keyframe = true;
+                return;
+            };
+            let mut data = Vec::with_capacity(2 * START.len() + sps.len() + pps.len() + au.data.len());
+            for part in [&START[..], sps, &START[..], pps, &au.data] {
+                data.extend_from_slice(part);
+            }
+            au.data = data;
+        }
+        if au.keyframe || !self.want_keyframe {
             self.want_keyframe = false;
             out.push(au);
         }
     }
 }
 
-/// The sender's side, for tests: RTP packets of an Annex-B access unit,
-/// each NAL unit as one packet when it fits in `mtu`, as FU-A fragments
-/// when not, and runs of small ones together as STAP-A.
-#[cfg(any(test, feature = "browser"))]
-pub fn packetize(au: &[u8], timestamp: u32, seq: &mut u16, ssrc: u32, mtu: usize) -> Vec<Vec<u8>> {
-    let nals = split_annex_b(au);
+/// The sender's side: the plain RTP packets of an Annex-B access unit (start codes of three or
+/// four bytes), the last with the marker bit. A NAL unit goes as one packet when it fits, as
+/// FU-A fragments when not, and runs of small ones together as a STAP-A (RFC 6184,
+/// packetization-mode 1). `mtu` is the most bytes of a whole packet, header and MID extension
+/// included ([`H264_MTU`] for a call). `seq` moves on by the packets made. Nothing is made of
+/// an access unit without NAL units, a payload type over 127, a MID RFC 8285 cannot carry, or
+/// an `mtu` with no room for a fragment.
+pub fn packetize_h264(au: &[u8], pt: u8, timestamp: u32, seq: &mut u16, ssrc: u32, mid: Option<(u8, &[u8])>, mtu: usize) -> Vec<Vec<u8>> {
+    let mut header = Vec::new();
+    if !write_header(&mut header, pt, 0, timestamp, ssrc, false, mid) {
+        return Vec::new();
+    }
+    // A fragment needs its two header bytes and at least one byte of the NAL unit.
+    let Some(room) = mtu.checked_sub(header.len()).filter(|room| *room >= 3) else { return Vec::new() };
     let mut payloads: Vec<Vec<u8>> = Vec::new();
-    let mut stap: Vec<u8> = Vec::new();
-    for nal in nals {
-        if nal.len() + 3 <= mtu / 4 {
-            if stap.is_empty() {
-                stap.push((nal[0] & 0xe0) | 24);
+    // The NAL units of the aggregate under way, and its size as a STAP-A payload.
+    let mut small: Vec<&[u8]> = Vec::new();
+    let mut small_len = 1;
+    fn flush(small: &mut Vec<&[u8]>, small_len: &mut usize, payloads: &mut Vec<Vec<u8>>) {
+        match small.as_slice() {
+            [] => {}
+            [one] => payloads.push(one.to_vec()),
+            many => {
+                // The aggregate's header: the highest NRI of its NAL units, type 24.
+                let nri = many.iter().map(|nal| nal[0] & 0x60).max().unwrap_or(0);
+                let mut stap = Vec::with_capacity(*small_len);
+                stap.push(nri | 24);
+                for nal in many {
+                    stap.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                    stap.extend_from_slice(nal);
+                }
+                payloads.push(stap);
             }
-            stap.extend_from_slice(&(nal.len() as u16).to_be_bytes());
-            stap.extend_from_slice(nal);
+        }
+        small.clear();
+        *small_len = 1;
+    }
+    for nal in split_annex_b(au) {
+        if nal.len() + 3 <= room / 4 {
+            if small_len + 2 + nal.len() > room {
+                flush(&mut small, &mut small_len, &mut payloads);
+            }
+            small_len += 2 + nal.len();
+            small.push(nal);
             continue;
         }
-        if !stap.is_empty() {
-            payloads.push(std::mem::take(&mut stap));
-        }
-        if nal.len() <= mtu {
+        flush(&mut small, &mut small_len, &mut payloads);
+        if nal.len() <= room {
             payloads.push(nal.to_vec());
             continue;
         }
-        let body = &nal[1..];
-        let chunks: Vec<&[u8]> = body.chunks(mtu - 2).collect();
+        let chunks: Vec<&[u8]> = nal[1..].chunks(room - 2).collect();
         for (i, chunk) in chunks.iter().enumerate() {
             let mut fu = vec![(nal[0] & 0xe0) | 28, nal[0] & 0x1f];
             if i == 0 {
@@ -572,18 +691,14 @@ pub fn packetize(au: &[u8], timestamp: u32, seq: &mut u16, ssrc: u32, mtu: usize
             payloads.push(fu);
         }
     }
-    if !stap.is_empty() {
-        payloads.push(stap);
-    }
-    let last = payloads.len() - 1;
+    flush(&mut small, &mut small_len, &mut payloads);
+    let count = payloads.len();
     payloads
         .into_iter()
         .enumerate()
         .map(|(i, payload)| {
-            let mut packet = vec![0x80, 102 | if i == last { 0x80 } else { 0 }];
-            packet.extend_from_slice(&seq.to_be_bytes());
-            packet.extend_from_slice(&timestamp.to_be_bytes());
-            packet.extend_from_slice(&ssrc.to_be_bytes());
+            let mut packet = Vec::with_capacity(header.len() + payload.len());
+            write_header(&mut packet, pt, *seq, timestamp, ssrc, i + 1 == count, mid);
             packet.extend_from_slice(&payload);
             *seq = seq.wrapping_add(1);
             packet
@@ -591,18 +706,40 @@ pub fn packetize(au: &[u8], timestamp: u32, seq: &mut u16, ssrc: u32, mtu: usize
         .collect()
 }
 
-fn split_annex_b(au: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
+/// The test browser's packets: payload type 102, no MID, `mtu` bytes of payload.
+#[cfg(any(test, feature = "browser"))]
+pub fn packetize(au: &[u8], timestamp: u32, seq: &mut u16, ssrc: u32, mtu: usize) -> Vec<Vec<u8>> {
+    packetize_h264(au, 102, timestamp, seq, ssrc, None, mtu + 12)
+}
+
+/// The NAL units of an Annex-B stream, between start codes of three (`00 00 01`) or four
+/// (`00 00 00 01`) bytes. Zero bytes before a start code belong to it, not to the NAL unit
+/// before (a NAL unit never ends in one); empty ones are left out.
+pub(crate) fn split_annex_b(au: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let mut start = None;
     let mut i = 0;
-    while i + 4 <= au.len() {
-        if au[i..i + 4] == START {
-            starts.push(i + 4);
-            i += 4;
-        } else {
+    while i + 3 <= au.len() {
+        if au[i..i + 3] != [0, 0, 1] {
             i += 1;
+            continue;
         }
+        if let Some(from) = start {
+            let mut end = i;
+            while end > from && au[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > from {
+                nals.push(&au[from..end]);
+            }
+        }
+        start = Some(i + 3);
+        i += 3;
     }
-    starts.iter().enumerate().map(|(k, &s)| &au[s..starts.get(k + 1).map_or(au.len(), |&n| n - 4)]).collect()
+    if let Some(from) = start.filter(|from| *from < au.len()) {
+        nals.push(&au[from..]);
+    }
+    nals
 }
 
 #[cfg(test)]

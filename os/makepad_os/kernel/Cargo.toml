@@ -1,0 +1,44 @@
+# Standalone workspace: a bare-metal binary for x86_64-unknown-none / aarch64-unknown-none.
+# Always build from this directory, so .cargo/config.toml here applies.
+[workspace]
+
+[package]
+name = "makepad-os-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS micro-HAL kernel"
+publish = false
+
+[[bin]]
+name = "makepados"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+makepad-os-core = { path = "../core" }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+makepad-os-rk3399-soc = { path = "../drivers/rk3399_soc" }
+makepad-os-driver-rk3399-display = { path = "../drivers/rk3399_display" }
+makepad-os-driver-dho900-input = { path = "../drivers/dho900_input" }
+makepad-os-driver-rk3399-pcie-xdma = { path = "../drivers/rk3399_pcie_xdma" }
+makepad-os-driver-dho900-fpga = { path = "../drivers/dho900_fpga" }
+
+[features]
+default = []
+# Apple Silicon's 16 KiB translation granule (arm64 only).
+page-16k = []
+# Run the boot self-tests, then exit through the debug-exit port instead of staying up.
+selftest = []
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = false
+debug = false
+strip = "debuginfo"

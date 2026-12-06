@@ -1,0 +1,33 @@
+# MakepadOS source-driver manifest: the DHO800/DHO900 acquisition FPGA and its front end.
+
+[driver]
+name = "dho900_fpga"
+crate = "makepad-os-driver-dho900-fpga"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+allow_unsafe = true
+# Loaded at boot (to send the FPGA its BOOT command over SPI1) and bound again at runtime whenever
+# the FPGA's XDMA endpoint appears on PCIe (hotplug after an FPGA boot or reboot).
+load_stage = "both"
+
+[match]
+pci = ["10ee:7022"]
+dtb_compatible = ["rigol,dho900"]
+
+[capabilities]
+# BAR1 of the endpoint (FPGA registers); the DMA path goes through rk3399_pcie_xdma.
+pci_bars = [1]
+# Zynq boot monitor.
+spi = ["spi1"]
+gpio = [
+    "GPIO0_A2", "GPIO0_A3", "GPIO0_A6",                         # LMX2582 3-wire bus (SDIO, SCLK, LE)
+    "GPIO2_B1", "GPIO2_B2", "GPIO2_B3",                         # AFE bus (MISO, MOSI, SCLK)
+    "GPIO2_B4", "GPIO2_A2", "GPIO2_A5", "GPIO2_A4",             # AFE chip selects CH1..CH4
+    "GPIO4_D1", "GPIO4_D2", "GPIO4_D5", "GPIO4_D6",             # offset DAC gear per channel
+    "GPIO3_D2", "GPIO3_D3", "GPIO3_D4", "GPIO3_D5", "GPIO3_D6", # generator relays afg_in1..5
+    "GPIO4_C5",                                                 # generator supply (FG_M2C)
+    "GPIO3_D0",                                                 # logic analyzer probe detect
+]
+# Calibration files are read only, never written.
+files_read = ["/rigol/data/cal_*.hex", "/rigol/data/default/cal_*.hex"]

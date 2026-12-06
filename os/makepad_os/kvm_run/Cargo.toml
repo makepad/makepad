@@ -1,0 +1,24 @@
+# Standalone workspace: the pure-Rust /dev/kvm monitor that boots the MakepadOS kernel for tests.
+# The monitor itself is Linux x86_64 only; on any other host the binary still has the `disk`
+# and `ota` subcommands, which need no KVM.
+[workspace]
+
+[package]
+name = "makepad-os-kvm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS test monitor on Linux KVM"
+publish = false
+
+[[bin]]
+name = "makepad-kvm"
+path = "src/main.rs"
+
+[dependencies]
+makepad-os-core = { path = "../core" }
+
+# The Mock-Blackwell device `--mock-nv` puts on the PCIe bus. Only the monitor uses it; the
+# `disk` and `ota` subcommands, the mock NIC's model and their tests build on any host.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+makepad-os-nv = { path = "../nv", features = ["mock-hw"] }

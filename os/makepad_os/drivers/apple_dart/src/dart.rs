@@ -1,0 +1,672 @@
+//! The DART driver: stream modes, the 16 KiB page-table tree, TLB invalidation and faults.
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+use makepad_os_core::drv::{Clock, DmaAlloc, DmaMem};
+use makepad_os_core::hal::HalError;
+
+use crate::layout::{t8020, t8110, DartGen, PARAMS1, PARAMS1_PAGE_SHIFT_SHIFT, PARAMS2, PARAMS2_BYPASS_SUPPORT, PTE_VALID, DART_PAGE_SHIFT, DART_PAGE_SIZE, PTES_PER_TABLE};
+use crate::mmio::{poll, MmioBus};
+
+/// How long a TLB invalidation may keep the DART busy.
+pub const TLB_TIMEOUT_NS: u64 = 10_000_000;
+const TLB_POLL_NS: u64 = 1_000;
+const TABLE_BYTES: usize = PTES_PER_TABLE * 8;
+
+/// Access the device gets to a mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoProt {
+    pub read: bool,
+    pub write: bool,
+}
+
+impl IoProt {
+    pub const RW: IoProt = IoProt { read: true, write: true };
+    pub const RO: IoProt = IoProt { read: true, write: false };
+    pub const WO: IoProt = IoProt { read: false, write: true };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamMode {
+    Disabled,
+    /// The device's addresses are physical addresses.
+    Bypass,
+    /// Translated through the tree rooted at `root` (a bus address).
+    Translate { root: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultKind {
+    NoTtbr,
+    /// A missing table at an inner level (`NO_PGD` / `NO_PMD`).
+    NoTable,
+    NoPte,
+    ReadProtection,
+    WriteProtection,
+    /// A status the decoder does not name; the raw word is in `DartFault::raw`.
+    Other,
+}
+
+/// One decoded translation fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DartFault {
+    pub sid: u16,
+    pub kind: FaultKind,
+    pub iova: u64,
+    pub raw: u32,
+}
+
+/// Decodes an error status word of `gen`; None when its flag bit is clear.
+pub fn decode_fault(gen: DartGen, status: u32, iova: u64) -> Option<DartFault> {
+    let (flag, sid, kind) = match gen {
+        DartGen::T8020 | DartGen::T6000 => {
+            let kind = if status & t8020::ERROR_NO_TTBR != 0 {
+                FaultKind::NoTtbr
+            } else if status & t8020::ERROR_NO_PMD != 0 {
+                FaultKind::NoTable
+            } else if status & t8020::ERROR_NO_PTE != 0 {
+                FaultKind::NoPte
+            } else if status & t8020::ERROR_WRITE_FAULT != 0 {
+                FaultKind::WriteProtection
+            } else if status & t8020::ERROR_READ_FAULT != 0 {
+                FaultKind::ReadProtection
+            } else {
+                FaultKind::Other
+            };
+            (status & t8020::ERROR_FLAG, (status >> t8020::ERROR_STREAM_SHIFT) & t8020::ERROR_STREAM_MASK, kind)
+        }
+        DartGen::T8110 => {
+            let kind = if status & t8110::ERROR_NO_TTBR != 0 {
+                FaultKind::NoTtbr
+            } else if status & (t8110::ERROR_NO_PGD | t8110::ERROR_NO_PMD) != 0 {
+                FaultKind::NoTable
+            } else if status & t8110::ERROR_NO_PTE != 0 {
+                FaultKind::NoPte
+            } else if status & t8110::ERROR_WRITE_FAULT != 0 {
+                FaultKind::WriteProtection
+            } else if status & t8110::ERROR_READ_FAULT != 0 {
+                FaultKind::ReadProtection
+            } else {
+                FaultKind::Other
+            };
+            (status & t8110::ERROR_FLAG, (status >> t8110::ERROR_STREAM_SHIFT) & t8110::ERROR_STREAM_MASK, kind)
+        }
+    };
+    (flag != 0).then_some(DartFault { sid: sid as u16, kind, iova, raw: status })
+}
+
+/// One DART instance.
+pub struct Dart<M: MmioBus, A: DmaAlloc, C: Clock> {
+    mmio: M,
+    dma: A,
+    clock: C,
+    gen: DartGen,
+    num_sids: u16,
+    bypass_supported: bool,
+    locked: bool,
+    modes: Vec<StreamMode>,
+    /// Every table this driver allocated, by bus address.
+    tables: BTreeMap<u64, A::Buf>,
+}
+
+impl<M: MmioBus, A: DmaAlloc, C: Clock> Dart<M, A, C> {
+    /// Probes the block: refuses a DART not built for 16 KiB pages, reads the stream count
+    /// and bypass support, and clears a stale error.
+    pub fn new(mmio: M, dma: A, clock: C, gen: DartGen) -> Result<Self, HalError> {
+        let page_shift = (mmio.r32(PARAMS1) >> PARAMS1_PAGE_SHIFT_SHIFT) & 0xf;
+        if page_shift != DART_PAGE_SHIFT {
+            return Err(HalError::Unsupported);
+        }
+        let bypass_supported = mmio.r32(PARAMS2) & PARAMS2_BYPASS_SUPPORT != 0;
+        let (num_sids, locked) = match gen {
+            DartGen::T8020 | DartGen::T6000 => (t8020::NUM_SIDS, mmio.r32(t8020::CONFIG) & t8020::CONFIG_LOCK != 0),
+            DartGen::T8110 => ((mmio.r32(t8110::PARAMS4) & t8110::PARAMS4_NUM_SIDS_MASK) as u16, false),
+        };
+        if num_sids == 0 {
+            return Err(HalError::Unsupported);
+        }
+        let dart = Self { mmio, dma, clock, gen, num_sids, bypass_supported, locked, modes: vec![StreamMode::Disabled; num_sids as usize], tables: BTreeMap::new() };
+        dart.clear_fault();
+        Ok(dart)
+    }
+
+    pub fn gen(&self) -> DartGen {
+        self.gen
+    }
+    pub fn num_sids(&self) -> u16 {
+        self.num_sids
+    }
+    pub fn bypass_supported(&self) -> bool {
+        self.bypass_supported
+    }
+    /// iBoot locked this DART (a display or boot-critical master): its streams keep iBoot's set-up.
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+    pub fn mode(&self, sid: u16) -> Option<StreamMode> {
+        self.modes.get(sid as usize).copied()
+    }
+    pub fn table_count(&self) -> usize {
+        self.tables.len()
+    }
+    pub fn mmio(&self) -> &M {
+        &self.mmio
+    }
+
+    fn check_sid(&self, sid: u16) -> Result<(), HalError> {
+        if sid >= self.num_sids {
+            return Err(HalError::InvalidArg);
+        }
+        if self.locked {
+            return Err(HalError::Unsupported);
+        }
+        Ok(())
+    }
+
+    fn enable_stream(&self, sid: u16) {
+        let (reg, bit) = self.gen.sid_enable(sid);
+        match self.gen {
+            // A plain bitmap: read-modify-write.
+            DartGen::T8020 | DartGen::T6000 => self.mmio.w32(reg, self.mmio.r32(reg) | bit),
+            // Write-one-to-set.
+            DartGen::T8110 => self.mmio.w32(reg, bit),
+        }
+    }
+
+    fn disable_stream(&self, sid: u16) {
+        let (reg, bit) = self.gen.sid_enable(sid);
+        match self.gen {
+            DartGen::T8020 | DartGen::T6000 => self.mmio.w32(reg, self.mmio.r32(reg) & !bit),
+            DartGen::T8110 => self.mmio.w32(t8110::DISABLE_STREAMS + (reg - t8110::ENABLE_STREAMS), bit),
+        }
+    }
+
+    fn alloc_table(&mut self) -> Result<u64, HalError> {
+        let buf = self.dma.alloc(TABLE_BYTES, false)?;
+        let bus = buf.bus();
+        if bus % DART_PAGE_SIZE != 0 || bus + DART_PAGE_SIZE > self.gen.pte_format().pa_limit() || buf.len() < TABLE_BYTES {
+            self.dma.free(buf);
+            return Err(HalError::UnalignedAddress);
+        }
+        // Zeroed by the allocator's contract; cleared again so a reused pool page holds no stale entry.
+        for i in 0..PTES_PER_TABLE {
+            buf.w64(i * 8, 0);
+        }
+        self.tables.insert(bus, buf);
+        Ok(bus)
+    }
+
+    /// Translates `sid` through a fresh, empty tree (or the one it already has).
+    pub fn enable_translation(&mut self, sid: u16) -> Result<(), HalError> {
+        self.check_sid(sid)?;
+        let root = match self.modes[sid as usize] {
+            StreamMode::Translate { root } => root,
+            _ => self.alloc_table()?,
+        };
+        self.mmio.w32(self.gen.ttbr(sid), self.gen.ttbr_value(root));
+        self.mmio.w32(self.gen.tcr(sid), self.gen.tcr_translate());
+        self.enable_stream(sid);
+        self.modes[sid as usize] = StreamMode::Translate { root };
+        self.invalidate_tlb(sid)
+    }
+
+    /// Lets `sid` use physical addresses directly. Its tree, if any, is freed.
+    pub fn set_bypass(&mut self, sid: u16) -> Result<(), HalError> {
+        self.check_sid(sid)?;
+        if !self.bypass_supported {
+            return Err(HalError::Unsupported);
+        }
+        self.mmio.w32(self.gen.ttbr(sid), 0);
+        self.mmio.w32(self.gen.tcr(sid), self.gen.tcr_bypass());
+        self.enable_stream(sid);
+        self.drop_tree(sid);
+        self.modes[sid as usize] = StreamMode::Bypass;
+        self.invalidate_tlb(sid)
+    }
+
+    /// Stops `sid`: every access from it faults. Its tree, if any, is freed.
+    pub fn disable(&mut self, sid: u16) -> Result<(), HalError> {
+        self.check_sid(sid)?;
+        self.mmio.w32(self.gen.tcr(sid), 0);
+        self.mmio.w32(self.gen.ttbr(sid), 0);
+        self.disable_stream(sid);
+        self.invalidate_tlb(sid)?;
+        self.drop_tree(sid);
+        self.modes[sid as usize] = StreamMode::Disabled;
+        Ok(())
+    }
+
+    fn drop_tree(&mut self, sid: u16) {
+        let StreamMode::Translate { root } = self.modes[sid as usize] else { return };
+        let mut stack = vec![(root, 0u32)];
+        let fmt = self.gen.pte_format();
+        let leaf_level = self.gen.levels() - 1;
+        while let Some((bus, level)) = stack.pop() {
+            let Some(buf) = self.tables.remove(&bus) else { continue };
+            if level < leaf_level {
+                for i in 0..PTES_PER_TABLE {
+                    let pte = buf.r64(i * 8);
+                    if pte & PTE_VALID != 0 {
+                        stack.push((fmt.paddr(pte), level + 1));
+                    }
+                }
+            }
+            self.dma.free(buf);
+        }
+    }
+
+    fn root(&self, sid: u16) -> Result<u64, HalError> {
+        match self.modes.get(sid as usize) {
+            Some(StreamMode::Translate { root }) => Ok(*root),
+            Some(_) => Err(HalError::Unsupported),
+            None => Err(HalError::InvalidArg),
+        }
+    }
+
+    /// The leaf entry of `iova` (table bus address, index), creating tables when `create`.
+    fn leaf_slot(&mut self, root: u64, iova: u64, create: bool) -> Result<Option<(u64, usize)>, HalError> {
+        let fmt = self.gen.pte_format();
+        let mut table = root;
+        for level in 0..self.gen.levels() - 1 {
+            let idx = self.gen.index(iova, level);
+            let pte = self.tables[&table].r64(idx * 8);
+            table = if pte & PTE_VALID != 0 {
+                fmt.paddr(pte)
+            } else if create {
+                let next = self.alloc_table()?;
+                self.tables[&table].w64(idx * 8, fmt.table(next));
+                next
+            } else {
+                return Ok(None);
+            };
+        }
+        Ok(Some((table, self.gen.index(iova, self.gen.levels() - 1))))
+    }
+
+    fn check_range(&self, iova: u64, len: u64) -> Result<u64, HalError> {
+        if len == 0 || iova % DART_PAGE_SIZE != 0 || len % DART_PAGE_SIZE != 0 {
+            return Err(HalError::UnalignedAddress);
+        }
+        let end = iova.checked_add(len).ok_or(HalError::InvalidArg)?;
+        if end > 1u64 << self.gen.ias_bits() {
+            return Err(HalError::InvalidArg);
+        }
+        Ok(len / DART_PAGE_SIZE)
+    }
+
+    /// Maps `len` bytes of `iova` to `pa` for `sid`, 16 KiB-aligned. Nothing is changed when any
+    /// page of the range is already mapped (`AlreadyMapped`). One TLB invalidation at the end.
+    pub fn map_iova(&mut self, sid: u16, iova: u64, pa: u64, len: u64, prot: IoProt) -> Result<(), HalError> {
+        let root = self.root(sid)?;
+        let pages = self.check_range(iova, len)?;
+        let fmt = self.gen.pte_format();
+        if pa % DART_PAGE_SIZE != 0 {
+            return Err(HalError::UnalignedAddress);
+        }
+        if pa.checked_add(len).is_none_or(|end| end > fmt.pa_limit()) {
+            return Err(HalError::InvalidArg);
+        }
+        for n in 0..pages {
+            if self.translate(sid, iova + n * DART_PAGE_SIZE).is_some() {
+                return Err(HalError::AlreadyMapped);
+            }
+        }
+        for n in 0..pages {
+            let (table, idx) = self.leaf_slot(root, iova + n * DART_PAGE_SIZE, true)?.ok_or(HalError::OutOfMemory)?;
+            self.tables[&table].w64(idx * 8, fmt.leaf(pa + n * DART_PAGE_SIZE, prot.read, prot.write));
+        }
+        self.invalidate_tlb(sid)
+    }
+
+    /// Unmaps `len` bytes of `iova` for `sid`. Nothing is changed when any page of the range is
+    /// not mapped (`NotMapped`). Inner tables stay for later mappings.
+    pub fn unmap_iova(&mut self, sid: u16, iova: u64, len: u64) -> Result<(), HalError> {
+        let root = self.root(sid)?;
+        let pages = self.check_range(iova, len)?;
+        for n in 0..pages {
+            if self.translate(sid, iova + n * DART_PAGE_SIZE).is_none() {
+                return Err(HalError::NotMapped);
+            }
+        }
+        for n in 0..pages {
+            if let Some((table, idx)) = self.leaf_slot(root, iova + n * DART_PAGE_SIZE, false)? {
+                self.tables[&table].w64(idx * 8, 0);
+            }
+        }
+        self.invalidate_tlb(sid)
+    }
+
+    /// The physical address `iova` of `sid` reaches and its protection, by a software walk.
+    pub fn translate(&self, sid: u16, iova: u64) -> Option<(u64, IoProt)> {
+        let StreamMode::Translate { root } = *self.modes.get(sid as usize)? else { return None };
+        if iova >= 1u64 << self.gen.ias_bits() {
+            return None;
+        }
+        let fmt = self.gen.pte_format();
+        let mut table = root;
+        for level in 0..self.gen.levels() {
+            let pte = self.tables.get(&table)?.r64(self.gen.index(iova, level) * 8);
+            if pte & PTE_VALID == 0 {
+                return None;
+            }
+            if level == self.gen.levels() - 1 {
+                let (read, write) = fmt.prot(pte);
+                return Some((fmt.paddr(pte) | (iova & (DART_PAGE_SIZE - 1)), IoProt { read, write }));
+            }
+            table = fmt.paddr(pte);
+        }
+        None
+    }
+
+    /// Drops `sid`'s cached translations and waits until the DART finished.
+    pub fn invalidate_tlb(&mut self, sid: u16) -> Result<(), HalError> {
+        if sid >= self.num_sids {
+            return Err(HalError::InvalidArg);
+        }
+        let mmio = &self.mmio;
+        match self.gen {
+            DartGen::T8020 | DartGen::T6000 => {
+                mmio.w32(t8020::STREAM_SELECT, 1 << sid);
+                mmio.w32(t8020::STREAM_COMMAND, t8020::STREAM_COMMAND_INVALIDATE);
+                poll(&self.clock, TLB_TIMEOUT_NS, TLB_POLL_NS, || mmio.r32(t8020::STREAM_COMMAND) & t8020::STREAM_COMMAND_BUSY == 0)
+            }
+            DartGen::T8110 => {
+                mmio.w32(t8110::TLB_CMD, (t8110::TLB_CMD_OP_INVALIDATE_SID << t8110::TLB_CMD_OP_SHIFT) | (u32::from(sid) & t8110::TLB_CMD_STREAM_MASK));
+                poll(&self.clock, TLB_TIMEOUT_NS, TLB_POLL_NS, || mmio.r32(t8110::TLB_CMD) & t8110::TLB_CMD_BUSY == 0)
+            }
+        }
+    }
+
+    /// The pending fault, decoded and acknowledged (the status register is write-one-to-clear).
+    pub fn take_fault(&self) -> Option<DartFault> {
+        let (status_reg, lo, hi) = self.gen.error_regs();
+        let status = self.mmio.r32(status_reg);
+        let iova = u64::from(self.mmio.r32(lo)) | u64::from(self.mmio.r32(hi)) << 32;
+        let fault = decode_fault(self.gen, status, iova)?;
+        self.mmio.w32(status_reg, status);
+        Some(fault)
+    }
+
+    fn clear_fault(&self) {
+        let (status_reg, _, _) = self.gen.error_regs();
+        let status = self.mmio.r32(status_reg);
+        if status != 0 {
+            self.mmio.w32(status_reg, status);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{PteFormat, LEVEL_BITS};
+    use crate::mmio::mock::{FakeClock, MockDma, MockMmio};
+
+    const DMA_BASE: u64 = 0x8_0000_0000;
+
+    /// A DART block of `gen` whose PARAMS say 16 KiB pages and bypass support, and whose TLB
+    /// command stays busy for two reads after each invalidation.
+    fn hw(gen: DartGen) -> MockMmio {
+        let mmio = MockMmio::new();
+        mmio.set(PARAMS1, 14 << PARAMS1_PAGE_SHIFT_SHIFT);
+        mmio.set(PARAMS2, PARAMS2_BYPASS_SUPPORT);
+        if gen == DartGen::T8110 {
+            mmio.set(t8110::PARAMS4, 64);
+        }
+        let (cmd, busy) = match gen {
+            DartGen::T8110 => (t8110::TLB_CMD, t8110::TLB_CMD_BUSY),
+            _ => (t8020::STREAM_COMMAND, t8020::STREAM_COMMAND_BUSY),
+        };
+        let countdown = alloc::rc::Rc::new(core::cell::Cell::new(0u32));
+        let c = countdown.clone();
+        mmio.on_write(move |regs, off, v| {
+            if off == cmd {
+                regs.set(off, v | busy);
+                c.set(2);
+                return true;
+            }
+            false
+        });
+        mmio.on_read(move |regs, off| {
+            if off == cmd && countdown.get() > 0 {
+                countdown.set(countdown.get() - 1);
+                if countdown.get() == 0 {
+                    let v = regs.get(off) & !busy;
+                    regs.set(off, v);
+                }
+            }
+            None
+        });
+        mmio
+    }
+
+    fn dart(gen: DartGen) -> (Dart<MockMmio, MockDma, FakeClock>, MockMmio, MockDma) {
+        let mmio = hw(gen);
+        let dma = MockDma::new(DMA_BASE);
+        let dart = Dart::new(mmio.clone(), dma.clone(), FakeClock::default(), gen).expect("the DART probes");
+        (dart, mmio, dma)
+    }
+
+    /// Walks `iova` the way the hardware does: from the TTBR register through DMA memory.
+    fn hw_walk(gen: DartGen, mmio: &MockMmio, dma: &MockDma, sid: u16, iova: u64) -> Option<u64> {
+        let ttbr = mmio.get(gen.ttbr(sid));
+        let mut table = match gen {
+            DartGen::T8110 => {
+                if ttbr & t8110::TTBR_VALID == 0 {
+                    return None;
+                }
+                u64::from(ttbr >> t8110::TTBR_ADDR_FIELD_SHIFT) << t8110::TTBR_ADDR_SHIFT
+            }
+            _ => {
+                if ttbr & t8020::TTBR_VALID == 0 {
+                    return None;
+                }
+                u64::from(ttbr & !t8020::TTBR_VALID) << t8020::TTBR_SHIFT
+            }
+        };
+        let fmt = gen.pte_format();
+        for level in 0..gen.levels() {
+            let pte = dma.r64(table + 8 * gen.index(iova, level) as u64);
+            if pte & PTE_VALID == 0 {
+                return None;
+            }
+            table = fmt.paddr(pte);
+        }
+        Some(table | (iova & (DART_PAGE_SIZE - 1)))
+    }
+
+    #[test]
+    fn register_layouts_of_the_three_generations() {
+        assert_eq!(DartGen::from_compatible("apple,t8020-dart"), Some(DartGen::T8020));
+        assert_eq!(DartGen::from_compatible("apple,t6000-dart"), Some(DartGen::T6000));
+        assert_eq!(DartGen::from_compatible("apple,t8110-dart"), Some(DartGen::T8110));
+        assert_eq!(DartGen::from_compatible("apple,t8103-pcie"), None, "a non-DART node is not matched");
+        for gen in DartGen::ALL {
+            assert_eq!(DartGen::from_compatible(gen.compatible()), Some(gen), "{gen:?}: its own compatible round-trips");
+        }
+
+        assert_eq!((DartGen::T8020.tcr(0), DartGen::T8020.tcr(15)), (0x100, 0x13c), "T8020 TCRs: one word per stream from 0x100");
+        assert_eq!((DartGen::T8020.ttbr(0), DartGen::T8020.ttbr(3)), (0x200, 0x230), "T8020 TTBRs: four words per stream from 0x200");
+        assert_eq!(DartGen::T6000.tcr(5), DartGen::T8020.tcr(5), "T6000 shares T8020's register map");
+        assert_eq!((DartGen::T8110.tcr(0), DartGen::T8110.tcr(255)), (0x1000, 0x13fc), "T8110 TCRs from 0x1000");
+        assert_eq!((DartGen::T8110.ttbr(0), DartGen::T8110.ttbr(2)), (0x1400, 0x1408), "T8110 TTBRs: one word per stream from 0x1400");
+        assert_eq!(DartGen::T8110.sid_enable(37), (0xc04, 1 << 5), "T8110 stream 37: second enable word, bit 5");
+        assert_eq!(DartGen::T8020.sid_enable(9), (0xfc, 1 << 9));
+
+        assert_eq!(DartGen::T8020.ttbr_value(0x8_1234_4000), 0x0081_2344 | (1 << 31), "T8020 TTBR: PA >> 12 with VALID in bit 31");
+        assert_eq!(DartGen::T8110.ttbr_value(0x8_1234_4000), (0x8_1234_4000u64 >> 14) as u32 * 4 | 1, "T8110 TTBR: PA >> 14 in bits 29:2, VALID bit 0");
+        assert_eq!(DartGen::T8020.tcr_translate(), 1 << 7);
+        assert_eq!(DartGen::T8110.tcr_translate(), 1);
+
+        assert_eq!([DartGen::T8020.levels(), DartGen::T6000.levels(), DartGen::T8110.levels()], [2, 3, 4], "2-, 3- and 4-level trees");
+        assert_eq!([DartGen::T8020.ias_bits(), DartGen::T6000.ias_bits(), DartGen::T8110.ias_bits()], [36, 47, 48]);
+        assert_eq!(PTES_PER_TABLE, 2048, "16 KiB tables of 8-byte entries");
+        assert_eq!(LEVEL_BITS, 11);
+    }
+
+    #[test]
+    fn page_table_index_math_for_16k_granules() {
+        let iova: u64 = (3 << 47) | (0x5a5 << 36) | (0x123 << 25) | (0x7ff << 14) | 0x1234;
+        assert_eq!(DartGen::T8110.index(iova, 3), 0x7ff, "the leaf index is bits 24:14");
+        assert_eq!(DartGen::T8110.index(iova, 2), 0x123, "level 2 is bits 35:25");
+        assert_eq!(DartGen::T8110.index(iova, 1), 0x5a5, "level 1 is bits 46:36");
+        assert_eq!(DartGen::T8110.index(iova, 0), 3, "the 4-level root is bits 57:47");
+        assert_eq!(DartGen::T8020.index(iova, 0), 0x123, "a 2-level root indexes bits 35:25");
+        assert_eq!(DartGen::T6000.index(iova, 0), 0x5a5, "a 3-level root indexes bits 46:36");
+    }
+
+    #[test]
+    fn pte_formats_round_trip_address_and_protection() {
+        let pa = 0x8_2468_c000;
+        let v1 = PteFormat::V1.leaf(pa, true, false);
+        assert_eq!(PteFormat::V1.paddr(v1), pa, "V1 keeps the address in place");
+        assert_eq!(PteFormat::V1.prot(v1), (true, false), "V1 read-only leaf");
+        assert_eq!(PteFormat::V1.subpage(v1), Some((0, 0xfff)), "V1 leaves open the whole page");
+        assert_eq!(v1 & (1 << 7), 1 << 7, "V1 NO_WRITE is bit 7");
+        let v2 = PteFormat::V2.leaf(0x3ff_ffff_c000, false, true);
+        assert_eq!(PteFormat::V2.paddr(v2), 0x3ff_ffff_c000, "V2 reaches a 42-bit PA");
+        assert_eq!(v2 & 0b1111, 0b1001, "V2 write-only leaf: VALID and NO_READ (bit 3)");
+        assert_eq!(PteFormat::V2.table(0x8_0000_4000), (0x8_0000_4000 >> 4) | 1, "V2 table descriptor: PA >> 4 | VALID");
+        assert_eq!(PteFormat::V2.subpage(v2), None);
+    }
+
+    #[test]
+    fn probe_refuses_4k_darts_and_reads_stream_count() {
+        let mmio = MockMmio::new();
+        mmio.set(PARAMS1, 12 << PARAMS1_PAGE_SHIFT_SHIFT);
+        assert!(matches!(Dart::new(mmio, MockDma::new(DMA_BASE), FakeClock::default(), DartGen::T8020), Err(HalError::Unsupported)), "a 4 KiB DART is not driven");
+
+        let (d, _, _) = dart(DartGen::T8110);
+        assert_eq!(d.num_sids(), 64, "T8110 stream count comes from PARAMS4");
+        let (d, _, _) = dart(DartGen::T6000);
+        assert_eq!(d.num_sids(), 16);
+        assert!(d.bypass_supported());
+
+        let locked = hw(DartGen::T8020);
+        locked.set(t8020::CONFIG, t8020::CONFIG_LOCK);
+        let mut d = Dart::new(locked, MockDma::new(DMA_BASE), FakeClock::default(), DartGen::T8020).unwrap();
+        assert!(d.is_locked());
+        assert_eq!(d.enable_translation(0), Err(HalError::Unsupported), "a locked DART keeps iBoot's configuration");
+    }
+
+    #[test]
+    fn map_walk_unmap_on_every_generation() {
+        for gen in DartGen::ALL {
+            let (mut d, mmio, dma) = dart(gen);
+            let sid = 3;
+            d.enable_translation(sid).unwrap();
+            assert_eq!(mmio.get(gen.tcr(sid)), gen.tcr_translate(), "{gen:?}: TCR enables translation");
+            let (en_reg, en_bit) = gen.sid_enable(sid);
+            assert_eq!(mmio.get(en_reg) & en_bit, en_bit, "{gen:?}: the stream is enabled");
+
+            // Three pages straddling a leaf-table boundary (each leaf table covers 32 MiB).
+            let iova = (1 << 25) - DART_PAGE_SIZE;
+            let pa = 0x9_0000_0000;
+            d.map_iova(sid, iova, pa, 3 * DART_PAGE_SIZE, IoProt::RW).unwrap();
+            for n in 0..3 {
+                let at = iova + n * DART_PAGE_SIZE + 0x10;
+                assert_eq!(hw_walk(gen, &mmio, &dma, sid, at), Some(pa + n * DART_PAGE_SIZE + 0x10), "{gen:?}: hardware walk of page {n}");
+                assert_eq!(d.translate(sid, at), Some((pa + n * DART_PAGE_SIZE + 0x10, IoProt::RW)), "{gen:?}: software walk of page {n}");
+            }
+            // root + (levels - 2) inner tables + 2 leaf tables.
+            assert_eq!(d.table_count() as u32, 1 + (gen.levels() - 2) + 2, "{gen:?}: tables allocated for a range over two leaf tables");
+
+            assert_eq!(d.map_iova(sid, iova + DART_PAGE_SIZE, 0x1000_0000, DART_PAGE_SIZE, IoProt::RO), Err(HalError::AlreadyMapped), "{gen:?}: an overlapping map is refused");
+            assert_eq!(d.map_iova(sid, 0x2000, pa, DART_PAGE_SIZE, IoProt::RW), Err(HalError::UnalignedAddress), "{gen:?}: IOVAs are 16 KiB aligned");
+            assert_eq!(d.map_iova(sid, 1 << gen.ias_bits(), pa, DART_PAGE_SIZE, IoProt::RW), Err(HalError::InvalidArg), "{gen:?}: past the IOVA space");
+
+            d.unmap_iova(sid, iova + DART_PAGE_SIZE, DART_PAGE_SIZE).unwrap();
+            assert_eq!(hw_walk(gen, &mmio, &dma, sid, iova + DART_PAGE_SIZE), None, "{gen:?}: the middle page is gone");
+            assert!(hw_walk(gen, &mmio, &dma, sid, iova).is_some(), "{gen:?}: its neighbours stay");
+            assert_eq!(d.unmap_iova(sid, iova, 3 * DART_PAGE_SIZE), Err(HalError::NotMapped), "{gen:?}: unmapping a hole changes nothing");
+            assert!(d.translate(sid, iova).is_some(), "{gen:?}: a refused unmap left the mapping");
+
+            d.disable(sid).unwrap();
+            assert_eq!(dma.live_count(), 0, "{gen:?}: disabling a stream frees its whole tree");
+            assert_eq!(mmio.get(gen.tcr(sid)), 0);
+        }
+    }
+
+    #[test]
+    fn high_iova_uses_the_upper_levels_of_a_4_level_tree() {
+        let gen = DartGen::T8110;
+        let (mut d, mmio, dma) = dart(gen);
+        d.enable_translation(1).unwrap();
+        let iova = (1u64 << 47) | (7 << 36) | (5 << 25);
+        d.map_iova(1, iova, 0xa_0000_0000, DART_PAGE_SIZE, IoProt::WO).unwrap();
+        let root = match d.mode(1) {
+            Some(StreamMode::Translate { root }) => root,
+            other => panic!("stream 1 translates, got {other:?}"),
+        };
+        assert_ne!(dma.r64(root + 8), 0, "root entry 1 (IOVA bit 47) is a table");
+        assert_eq!(hw_walk(gen, &mmio, &dma, 1, iova), Some(0xa_0000_0000));
+        assert_eq!(d.translate(1, iova).map(|t| t.1), Some(IoProt::WO));
+    }
+
+    #[test]
+    fn tlb_invalidation_commands_and_busy_wait() {
+        let (mut d, mmio, _) = dart(DartGen::T8020);
+        d.enable_translation(5).unwrap();
+        mmio.clear_writes();
+        d.map_iova(5, 0, 0x8_8000_0000, DART_PAGE_SIZE, IoProt::RW).unwrap();
+        assert_eq!(mmio.writes(), [(t8020::STREAM_SELECT, 1 << 5), (t8020::STREAM_COMMAND, t8020::STREAM_COMMAND_INVALIDATE)], "T8020: select the stream, then invalidate");
+        assert_eq!(mmio.get(t8020::STREAM_COMMAND) & t8020::STREAM_COMMAND_BUSY, 0, "the driver waited until BUSY cleared");
+
+        let (mut d, mmio, _) = dart(DartGen::T8110);
+        d.enable_translation(42).unwrap();
+        mmio.clear_writes();
+        d.unmap_iova(42, 0, DART_PAGE_SIZE).unwrap_err();
+        assert!(mmio.writes().is_empty(), "a refused unmap sends no invalidation");
+        d.invalidate_tlb(42).unwrap();
+        assert_eq!(mmio.writes(), [(t8110::TLB_CMD, (1 << 8) | 42)], "T8110: one TLB_CMD with op INVALIDATE_SID and the stream");
+
+        let stuck = hw(DartGen::T8110);
+        stuck.on_read(|_, off| (off == t8110::TLB_CMD).then_some(t8110::TLB_CMD_BUSY));
+        let mut d = Dart::new(stuck, MockDma::new(DMA_BASE), FakeClock::default(), DartGen::T8110).unwrap();
+        assert_eq!(d.invalidate_tlb(0), Err(HalError::Io), "a DART that never finishes times out");
+    }
+
+    #[test]
+    fn bypass_mode_and_unsupported_bypass() {
+        let (mut d, mmio, dma) = dart(DartGen::T6000);
+        d.enable_translation(2).unwrap();
+        d.map_iova(2, 0, 0x8_4000_0000, DART_PAGE_SIZE, IoProt::RW).unwrap();
+        d.set_bypass(2).unwrap();
+        assert_eq!(mmio.get(DartGen::T6000.tcr(2)), t8020::TCR_BYPASS_DART | t8020::TCR_BYPASS_DAPF);
+        assert_eq!(mmio.get(DartGen::T6000.ttbr(2)), 0, "bypass clears the TTBR");
+        assert_eq!(d.mode(2), Some(StreamMode::Bypass));
+        assert_eq!(dma.live_count(), 0, "bypass frees the old tree");
+        assert_eq!(d.map_iova(2, 0, 0, DART_PAGE_SIZE, IoProt::RW), Err(HalError::Unsupported), "a bypassed stream has no tree to map into");
+
+        let mmio = hw(DartGen::T8110);
+        mmio.set(PARAMS2, 0);
+        let mut d = Dart::new(mmio, MockDma::new(DMA_BASE), FakeClock::default(), DartGen::T8110).unwrap();
+        assert_eq!(d.set_bypass(0), Err(HalError::Unsupported), "no bypass on a DART without BYPASS_SUPPORT");
+        assert_eq!(d.enable_translation(64), Err(HalError::InvalidArg), "stream ids stop at PARAMS4's count");
+    }
+
+    #[test]
+    fn fault_decoding_and_acknowledge() {
+        assert_eq!(decode_fault(DartGen::T8020, t8020::ERROR_WRITE_FAULT, 0), None, "no flag, no fault");
+        let f = decode_fault(DartGen::T8020, t8020::ERROR_FLAG | (7 << 24) | t8020::ERROR_NO_PTE, 0x1234_0000).unwrap();
+        assert_eq!((f.sid, f.kind, f.iova), (7, FaultKind::NoPte, 0x1234_0000));
+        let f = decode_fault(DartGen::T6000, t8020::ERROR_FLAG | t8020::ERROR_NO_TTBR, 0).unwrap();
+        assert_eq!(f.kind, FaultKind::NoTtbr);
+        let f = decode_fault(DartGen::T8110, t8110::ERROR_FLAG | (200 << 20) | t8110::ERROR_WRITE_FAULT, 0).unwrap();
+        assert_eq!((f.sid, f.kind), (200, FaultKind::WriteProtection), "T8110 carries an 8-bit stream id");
+        let f = decode_fault(DartGen::T8110, t8110::ERROR_FLAG | t8110::ERROR_NO_PGD, 0).unwrap();
+        assert_eq!(f.kind, FaultKind::NoTable);
+        assert_eq!(decode_fault(DartGen::T8110, t8110::ERROR_FLAG | (1 << 12), 0).unwrap().kind, FaultKind::Other);
+
+        let (d, mmio, _) = dart(DartGen::T8110);
+        let status = t8110::ERROR_FLAG | (9 << 20) | t8110::ERROR_READ_FAULT;
+        mmio.set(t8110::ERROR, status);
+        mmio.set(t8110::ERROR_ADDR_LO, 0x8000_4000);
+        mmio.set(t8110::ERROR_ADDR_HI, 0x3);
+        mmio.clear_writes();
+        let f = d.take_fault().expect("a pending fault");
+        assert_eq!((f.sid, f.kind, f.iova, f.raw), (9, FaultKind::ReadProtection, 0x3_8000_4000, status));
+        assert_eq!(mmio.writes(), [(t8110::ERROR, status)], "the status is acknowledged by writing it back");
+    }
+}

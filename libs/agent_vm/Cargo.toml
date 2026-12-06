@@ -1,0 +1,31 @@
+# agent_vm: the host side of the agent micro-VM.
+#
+#   proxy          the secretless egress proxy: domain allow-list, SSRF / LAN
+#                  guard, host-side credential injection, audit ring
+#   cow_workspace  the one scoped workspace: copy-on-write sandbox, diff
+#                  summary, apply and discard
+#   supervisor     the host end of the protocol: agents' PTYs, proxied
+#                  streams and surfaces over one transport
+#   terminal       a VT100 / ANSI screen for the widget to draw
+#   backend        VM state, image discovery and the no-kernel preview driver
+#   vz_macos       Apple Virtualization.framework through the Objective-C
+#                  runtime (macOS only)
+#   hv_virtio      VirtIO-MMIO device models and the vCPU exit dispatch the
+#                  MakepadOS hypervisor plugs into
+#
+# No external crates: std, the protocol crate and the guest init (which the
+# preview driver and the tests run in-process over loopback).
+
+[package]
+name = "makepad-agent-vm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "makepad_agent_vm"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-agent-vm-proto = { path = "../agent_vm_proto", version = "0.1.0" }
+makepad-agent-vm-init = { path = "../agent_vm_init", version = "0.1.0" }

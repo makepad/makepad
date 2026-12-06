@@ -1,0 +1,24 @@
+# Standalone workspace: clean-room pure-Rust Makepad ShaderIR -> ARM Midgard (Mali-T860)
+# 128-bit VLIW shader compiler and `MKPMAL1` binary container. Zero external crates.
+[workspace]
+
+[package]
+name = "makepad-os-mali-midgard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Clean-room pure-Rust ShaderIR -> ARM Midgard (Mali-T860) VLIW shader compiler"
+publish = false
+
+[lib]
+name = "makepad_os_mali_midgard"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-shader = { path = "../../../platform/shader" }
+makepad-os-core = { path = "../core" }
+makepad-os-mali = { path = "../mali" }
+
+[dev-dependencies]
+makepad-script = { path = "../../../platform/script" }
+makepad-os-mali = { path = "../mali", features = ["mock-hw"] }

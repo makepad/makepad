@@ -1,0 +1,505 @@
+//! HTTP/2 state owned by one socket worker. Each direction has its own HPACK
+//! context and its own connection and per-stream flow-control windows.
+mod headers;
+
+use super::Failure;
+use crate::hpack::{Decoder, Encoder};
+use crate::{NetError, NetLimits, RawHttpRequest, RawHttpResponse};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::sync::mpsc::Sender;
+
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+const PRIORITY: u8 = 2;
+const RST_STREAM: u8 = 3;
+const SETTINGS: u8 = 4;
+const PUSH_PROMISE: u8 = 5;
+const PING: u8 = 6;
+const GOAWAY: u8 = 7;
+const WINDOW_UPDATE: u8 = 8;
+const CONTINUATION: u8 = 9;
+const END_STREAM: u8 = 1;
+const ACK: u8 = 1;
+const END_HEADERS: u8 = 4;
+const PADDED: u8 = 8;
+const PRIORITY_FLAG: u8 = 32;
+
+const PROTOCOL_ERROR: u32 = 1;
+const FLOW_CONTROL_ERROR: u32 = 3;
+const FRAME_SIZE_ERROR: u32 = 6;
+const REFUSED_STREAM: u32 = 7;
+const CANCEL: u32 = 8;
+const COMPRESSION_ERROR: u32 = 9;
+const ENHANCE_YOUR_CALM: u32 = 11;
+const MAX_ID: u32 = 0x7fff_ffff;
+const INITIAL_WINDOW: u32 = 65535;
+const FRAME_SIZE: usize = 16384;
+const RECEIVE_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+const RECEIVE_CONNECTION_WINDOW: u32 = 10 * 1024 * 1024;
+// Batch credit for multiple frames while returning it well before the peer
+// could exhaust either receive window.
+const CREDIT_BATCH: u32 = 4 * FRAME_SIZE as u32;
+
+type Reply = Sender<Result<RawHttpResponse, Failure>>;
+
+struct Stream {
+    reply: Reply,
+    send_window: i64,
+    upload: Vec<u8>,
+    sent: usize,
+    received_credit: u32,
+    head_request: bool,
+    limits: NetLimits,
+    content_length: Option<u64>,
+    response: Option<RawHttpResponse>,
+    saw_response_frame: bool,
+}
+
+struct Block {
+    id: u32,
+    promised: Option<u32>,
+    end_stream: bool,
+    bytes: Vec<u8>,
+}
+
+enum Fault {
+    Wire(u32, &'static str),
+    Io(io::Error),
+}
+impl From<io::Error> for Fault {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+type WireResult = Result<(), Fault>;
+
+fn write_frame(w: &mut impl Write, kind: u8, flags: u8, id: u32, payload: &[u8]) -> io::Result<()> {
+    let len = (payload.len() as u32).to_be_bytes();
+    let mut head = [len[1], len[2], len[3], kind, flags, 0, 0, 0, 0];
+    head[5..].copy_from_slice(&id.to_be_bytes());
+    w.write_all(&head)?;
+    w.write_all(payload)
+}
+
+fn uint(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes[..4].try_into().unwrap())
+}
+fn without_padding(flags: u8, payload: &[u8]) -> Result<&[u8], Fault> {
+    if flags & PADDED == 0 {
+        return Ok(payload);
+    }
+    let (&pad, data) = payload
+        .split_first()
+        .ok_or(Fault::Wire(PROTOCOL_ERROR, "missing pad length"))?;
+    let size = data
+        .len()
+        .checked_sub(pad as usize)
+        .ok_or(Fault::Wire(PROTOCOL_ERROR, "invalid padding"))?;
+    Ok(&data[..size])
+}
+
+pub(super) struct Protocol {
+    encoder: Encoder,
+    decoder: Decoder,
+    streams: BTreeMap<u32, Stream>,
+    uploads: BTreeSet<u32>,
+    last_upload: u32,
+    next_id: u32,
+    last_promised: u32,
+    last_goaway: Option<u32>,
+    block: Option<Block>,
+    peer_settings: bool,
+    peer_ack: bool,
+    max_streams: usize,
+    max_frame: usize,
+    max_header_list: usize,
+    send_window: i64,
+    initial_send_window: i64,
+    received_credit: u32,
+}
+
+impl Protocol {
+    pub(super) fn new() -> Self {
+        Self {
+            encoder: Encoder::default(),
+            decoder: Decoder::default(),
+            streams: BTreeMap::new(),
+            uploads: BTreeSet::new(),
+            last_upload: 0,
+            next_id: 1,
+            last_promised: 0,
+            last_goaway: None,
+            block: None,
+            peer_settings: false,
+            peer_ack: false,
+            max_streams: usize::MAX,
+            max_frame: FRAME_SIZE,
+            max_header_list: usize::MAX,
+            send_window: INITIAL_WINDOW.into(),
+            initial_send_window: INITIAL_WINDOW.into(),
+            received_credit: 0,
+        }
+    }
+
+    pub(super) fn preface(&mut self, w: &mut impl Write) -> Result<(), NetError> {
+        w.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?;
+        let mut settings = Vec::new();
+        for (key, value) in [(2u16, 0u32), (3, 100), (4, RECEIVE_STREAM_WINDOW)] {
+            settings.extend_from_slice(&key.to_be_bytes());
+            settings.extend_from_slice(&value.to_be_bytes());
+        }
+        write_frame(w, SETTINGS, 0, 0, &settings)?;
+        write_frame(
+            w,
+            WINDOW_UPDATE,
+            0,
+            0,
+            &(RECEIVE_CONNECTION_WINDOW - INITIAL_WINDOW).to_be_bytes(),
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn into_replies(self) -> impl Iterator<Item = Reply> {
+        self.streams.into_values().map(|s| s.reply)
+    }
+
+    pub(super) fn can_open(&self) -> bool {
+        self.peer_settings && !self.draining() && self.streams.len() < self.max_streams
+    }
+    pub(super) fn draining(&self) -> bool {
+        self.last_goaway.is_some() || self.next_id > MAX_ID
+    }
+    pub(super) fn active(&self) -> bool {
+        !self.streams.is_empty()
+    }
+
+    pub(super) fn open(
+        &mut self,
+        w: &mut impl Write,
+        req: RawHttpRequest,
+        limits: NetLimits,
+        reply: Reply,
+    ) -> Result<(), NetError> {
+        if !self.can_open() {
+            let _ = reply.send(Err(Failure::Unprocessed));
+            return Ok(());
+        }
+        let fields = match headers::request(&req, &limits, self.max_header_list) {
+            Ok(fields) => fields,
+            Err(e) => {
+                let _ = reply.send(Err(Failure::Error(e)));
+                return Ok(());
+            }
+        };
+        let block = self.encoder.encode(&fields);
+        let id = self.next_id;
+        self.next_id += 2;
+        let mut chunks = block.chunks(self.max_frame).peekable();
+        let mut kind = HEADERS;
+        let mut flags = if req.body.is_empty() { END_STREAM } else { 0 };
+        while let Some(chunk) = chunks.next() {
+            if chunks.peek().is_none() {
+                flags |= END_HEADERS;
+            }
+            write_frame(w, kind, flags, id, chunk)?;
+            kind = CONTINUATION;
+            flags = 0;
+        }
+        if !req.body.is_empty() {
+            self.uploads.insert(id);
+        }
+        self.streams.insert(
+            id,
+            Stream {
+                reply,
+                send_window: self.initial_send_window,
+                upload: req.body,
+                sent: 0,
+                received_credit: 0,
+                head_request: req.method == "HEAD",
+                limits,
+                content_length: None,
+                response: None,
+                saw_response_frame: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Send at most one frame, rotating eligible uploads. Yield to incoming
+    /// frames and newly queued requests even when a peer grants a large window.
+    pub(super) fn write_data(&mut self, w: &mut impl Write) -> Result<bool, NetError> {
+        if self.send_window <= 0 {
+            return Ok(false);
+        }
+        let mut ids = self
+            .uploads
+            .range(self.last_upload + 1..)
+            .chain(self.uploads.range(..=self.last_upload));
+        let Some(&id) = ids.find(|id| self.streams[id].send_window > 0) else {
+            return Ok(false);
+        };
+        let stream = self.streams.get_mut(&id).unwrap();
+        let credit = self.send_window.min(stream.send_window) as usize;
+        let count = credit
+            .min(FRAME_SIZE)
+            .min(stream.upload.len() - stream.sent);
+        let end = stream.sent + count;
+        let done = end == stream.upload.len();
+        write_frame(
+            w,
+            DATA,
+            if done { END_STREAM } else { 0 },
+            id,
+            &stream.upload[stream.sent..end],
+        )?;
+        self.last_upload = id;
+        self.send_window -= count as i64;
+        stream.send_window -= count as i64;
+        stream.sent = end;
+        if done {
+            self.uploads.remove(&id);
+            stream.upload = Vec::new();
+        }
+        Ok(true)
+    }
+
+    pub(super) fn frame(
+        &mut self,
+        w: &mut impl Write,
+        kind: u8,
+        flags: u8,
+        id: u32,
+        payload: &[u8],
+    ) -> Result<(), NetError> {
+        match self.receive(w, kind, flags, id, payload) {
+            Ok(()) => Ok(()),
+            Err(Fault::Io(e)) => Err(e.into()),
+            Err(Fault::Wire(code, reason)) => {
+                let mut goaway = [0; 8];
+                goaway[..4].copy_from_slice(&self.last_promised.to_be_bytes());
+                goaway[4..].copy_from_slice(&code.to_be_bytes());
+                let _ = write_frame(w, GOAWAY, 0, 0, &goaway);
+                let _ = w.flush();
+                for (_, stream) in std::mem::take(&mut self.streams) {
+                    let _ = stream
+                        .reply
+                        .send(Err(Failure::Error(NetError::InvalidHttp(reason))));
+                }
+                Err(NetError::InvalidHttp(reason))
+            }
+        }
+    }
+
+    fn receive(
+        &mut self,
+        w: &mut impl Write,
+        kind: u8,
+        flags: u8,
+        id: u32,
+        payload: &[u8],
+    ) -> WireResult {
+        if !self.peer_settings && (kind != SETTINGS || flags & ACK != 0) {
+            return Err(Fault::Wire(
+                PROTOCOL_ERROR,
+                "missing server SETTINGS preface",
+            ));
+        }
+        if self.block.is_some() && (kind != CONTINUATION || self.block.as_ref().unwrap().id != id) {
+            return Err(Fault::Wire(PROTOCOL_ERROR, "interrupted header block"));
+        }
+        if payload.len() > FRAME_SIZE {
+            return Err(Fault::Wire(
+                FRAME_SIZE_ERROR,
+                "frame exceeds advertised limit",
+            ));
+        }
+        match kind {
+            SETTINGS | PING | GOAWAY if id != 0 => {
+                Err(Fault::Wire(PROTOCOL_ERROR, "connection frame on stream"))
+            }
+            DATA | HEADERS | PRIORITY | RST_STREAM | PUSH_PROMISE | CONTINUATION if id == 0 => {
+                Err(Fault::Wire(PROTOCOL_ERROR, "stream frame on connection"))
+            }
+            DATA | HEADERS | RST_STREAM | WINDOW_UPDATE | PUSH_PROMISE
+                if id != 0 && self.idle(id) =>
+            {
+                Err(Fault::Wire(PROTOCOL_ERROR, "frame on idle stream"))
+            }
+            SETTINGS => self.settings(w, flags, payload),
+            WINDOW_UPDATE => self.window_update(w, id, payload),
+            DATA => self.data(w, id, flags, payload),
+            HEADERS | PUSH_PROMISE | CONTINUATION => self.header_frame(w, kind, flags, id, payload),
+            GOAWAY => self.goaway(payload),
+            RST_STREAM => {
+                if payload.len() != 4 {
+                    return Err(Fault::Wire(FRAME_SIZE_ERROR, "invalid RST_STREAM length"));
+                }
+                if let Some(stream) = self.remove(id) {
+                    let failure = if uint(payload) == REFUSED_STREAM && !stream.saw_response_frame {
+                        Failure::Unprocessed
+                    } else {
+                        Failure::Error(NetError::InvalidHttp("peer reset stream"))
+                    };
+                    let _ = stream.reply.send(Err(failure));
+                }
+                Ok(())
+            }
+            PING => {
+                if payload.len() != 8 {
+                    return Err(Fault::Wire(FRAME_SIZE_ERROR, "invalid PING length"));
+                }
+                if flags & ACK == 0 {
+                    write_frame(w, PING, ACK, 0, payload)?;
+                }
+                Ok(())
+            }
+            PRIORITY if payload.len() != 5 => self.reset(
+                w,
+                id,
+                FRAME_SIZE_ERROR,
+                NetError::InvalidHttp("invalid PRIORITY length"),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    fn idle(&self, id: u32) -> bool {
+        if id & 1 == 0 {
+            id > self.last_promised
+        } else {
+            id >= self.next_id
+        }
+    }
+    fn remove(&mut self, id: u32) -> Option<Stream> {
+        self.uploads.remove(&id);
+        self.streams.remove(&id)
+    }
+    fn reset(&mut self, w: &mut impl Write, id: u32, code: u32, error: NetError) -> WireResult {
+        if let Some(stream) = self.remove(id) {
+            let _ = stream.reply.send(Err(Failure::Error(error)));
+        }
+        write_frame(w, RST_STREAM, 0, id, &code.to_be_bytes())?;
+        Ok(())
+    }
+
+    fn settings(&mut self, w: &mut impl Write, flags: u8, payload: &[u8]) -> WireResult {
+        if payload.len() % 6 != 0 || (flags & ACK != 0 && !payload.is_empty()) {
+            return Err(Fault::Wire(FRAME_SIZE_ERROR, "invalid SETTINGS length"));
+        }
+        if flags & ACK != 0 {
+            if self.peer_ack {
+                return Err(Fault::Wire(PROTOCOL_ERROR, "unexpected SETTINGS ACK"));
+            }
+            self.peer_ack = true;
+            return Ok(());
+        }
+        self.peer_settings = true;
+        for param in payload.chunks_exact(6) {
+            let key = u16::from_be_bytes([param[0], param[1]]);
+            let value = uint(&param[2..]);
+            match key {
+                // Use at most the default table capacity even if the peer permits more.
+                1 => self.encoder.set_max_size((value as usize).min(4096)),
+                2 if value != 0 => return Err(Fault::Wire(PROTOCOL_ERROR, "server enabled push")),
+                3 => self.max_streams = value as usize,
+                4 => {
+                    if value > MAX_ID {
+                        return Err(Fault::Wire(
+                            FLOW_CONTROL_ERROR,
+                            "invalid initial stream window",
+                        ));
+                    }
+                    let delta = i64::from(value) - self.initial_send_window;
+                    for stream in self.streams.values_mut() {
+                        stream.send_window += delta;
+                        if stream.send_window > i64::from(MAX_ID) {
+                            return Err(Fault::Wire(FLOW_CONTROL_ERROR, "initial window overflow"));
+                        }
+                    }
+                    self.initial_send_window = i64::from(value);
+                }
+                5 if !(FRAME_SIZE..=0xffffff).contains(&(value as usize)) => {
+                    return Err(Fault::Wire(PROTOCOL_ERROR, "invalid peer frame size"))
+                }
+                5 => self.max_frame = value as usize,
+                6 => self.max_header_list = value as usize,
+                _ => {}
+            }
+        }
+        write_frame(w, SETTINGS, ACK, 0, &[])?;
+        Ok(())
+    }
+
+    fn window_update(&mut self, w: &mut impl Write, id: u32, payload: &[u8]) -> WireResult {
+        if payload.len() != 4 {
+            return Err(Fault::Wire(
+                FRAME_SIZE_ERROR,
+                "invalid WINDOW_UPDATE length",
+            ));
+        }
+        let increment = i64::from(uint(payload) & MAX_ID);
+        if id == 0 {
+            if increment == 0 {
+                return Err(Fault::Wire(
+                    PROTOCOL_ERROR,
+                    "zero connection window increment",
+                ));
+            }
+            self.send_window += increment;
+            if self.send_window > i64::from(MAX_ID) {
+                return Err(Fault::Wire(
+                    FLOW_CONTROL_ERROR,
+                    "connection window overflow",
+                ));
+            }
+        } else if let Some(s) = self.streams.get_mut(&id) {
+            if increment == 0 {
+                return self.reset(
+                    w,
+                    id,
+                    PROTOCOL_ERROR,
+                    NetError::InvalidHttp("zero stream window increment"),
+                );
+            }
+            s.send_window += increment;
+            if s.send_window > i64::from(MAX_ID) {
+                return self.reset(
+                    w,
+                    id,
+                    FLOW_CONTROL_ERROR,
+                    NetError::InvalidHttp("stream window overflow"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn goaway(&mut self, payload: &[u8]) -> WireResult {
+        if payload.len() < 8 {
+            return Err(Fault::Wire(FRAME_SIZE_ERROR, "invalid GOAWAY length"));
+        }
+        let last = uint(payload) & MAX_ID;
+        if (last != 0 && last & 1 == 0) || self.last_goaway.is_some_and(|previous| last > previous)
+        {
+            return Err(Fault::Wire(PROTOCOL_ERROR, "invalid GOAWAY stream id"));
+        }
+        self.last_goaway = Some(last);
+        for (id, stream) in self.streams.split_off(&(last + 1)) {
+            self.uploads.remove(&id);
+            let failure = if stream.saw_response_frame {
+                Failure::Error(NetError::InvalidHttp("GOAWAY contradicted response"))
+            } else {
+                Failure::Unprocessed
+            };
+            let _ = stream.reply.send(Err(failure));
+        }
+        Ok(())
+    }
+}
+
+mod receive;
+
+#[cfg(test)]
+mod tests;

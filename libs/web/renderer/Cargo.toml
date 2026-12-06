@@ -1,0 +1,12 @@
+[package]
+name = "makepad-web-renderer"
+version = "0.1.0"
+edition = "2021"
+description = "Makepad GPU DisplayList painter, text measurer, WebSurface widget, and domain IPC codec for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-widgets = { path = "../../../widgets", default-features = false }
+makepad-image-decode = { path = "../../image_decode" }
+makepad-svg = { path = "../../svg" }

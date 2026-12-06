@@ -11,7 +11,7 @@
 //! Keys: each sender draws a secret per receiver and sends it over the encrypted stream (not
 //! here); [`Peer::install_send_secret`] and [`Peer::install_recv_secret`] take it in. Every
 //! stream's keys come from it by HKDF-SHA256 with the call id as salt and
-//! `"makepad work v1 media\0" | sender's device key | stream id` as info, so no two streams,
+//! `"makepad work v2 media\0" | sender's device key | stream id` as info, so no two streams,
 //! senders or calls share a keystream. A secret and its sealers' counters live and die
 //! together; a new secret goes in under a new key id.
 
@@ -19,13 +19,13 @@ use crate::driver::RateSeed;
 use crate::rate::{LossEvents, RateEstimator, SoundProbe};
 use crate::video::{self, KeyGate, SendCache};
 use crate::wire::{self, stream, stream_flags, Header, NackRange, Section, Voice, MAX_ARRIVALS, NOT_SEEN};
-use makepad_network::p2p::seal::{OpenError, Opener, SealKeys, Sealer};
+use makepad_network::p2p::seal::{OpenError, Opener256, SealKeys256, Sealer256};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::num::{NonZeroU32, NonZeroU8};
 
 /// The HKDF info label of every media key.
-pub const MEDIA_INFO: &[u8] = b"makepad work v1 media\0";
+pub const MEDIA_INFO: &[u8] = b"makepad work v2 media\0";
 const SRC_INFO: &[u8] = b"makepad work v1 call src\0";
 /// Feedback cadence while media arrives, and while none does (the heartbeat).
 pub const FEEDBACK_US: u64 = 50_000;
@@ -68,8 +68,8 @@ pub fn sender_tag(call_id: &[u8], device_pub: &[u8]) -> u16 {
 }
 
 /// The keys of one sender's stream under one secret.
-pub fn stream_keys(secret: &[u8], call_id: &[u8], sender_pub: &[u8], stream: u8) -> io::Result<SealKeys> {
-    SealKeys::derive(secret, call_id, &[MEDIA_INFO, sender_pub, &[stream]])
+pub fn stream_keys(secret: &[u8], call_id: &[u8], sender_pub: &[u8], stream: u8) -> io::Result<SealKeys256> {
+    SealKeys256::derive(secret, call_id, &[MEDIA_INFO, sender_pub, &[stream]])
 }
 
 /// What came in from the other side.
@@ -358,8 +358,8 @@ pub struct Peer {
     their_pub: Vec<u8>,
     my_src: u16,
     their_src: u16,
-    send_key: Option<(u8, BTreeMap<u8, Sealer>)>,
-    recv_keys: BTreeMap<u8, BTreeMap<u8, Opener>>,
+    send_key: Option<(u8, BTreeMap<u8, Sealer256>)>,
+    recv_keys: BTreeMap<u8, BTreeMap<u8, Opener256>>,
     /// Hops sent so far (the next hop's number, unwrapped).
     hops: u64,
     sent: VecDeque<SentHop>,
@@ -371,6 +371,7 @@ pub struct Peer {
     next_feedback: u64,
     quick_reports: u32,
     last_key_ask: Option<u64>,
+    explicit_keys: u8,
     share_head: Option<(u8, u32, u64)>,
     last_voice: Option<(u64, usize)>,
     next_head: u64,
@@ -423,6 +424,7 @@ impl Peer {
             next_feedback: 0,
             quick_reports: 0,
             last_key_ask: None,
+            explicit_keys: 0,
             share_head: None,
             last_voice: None,
             next_head: 0,
@@ -452,7 +454,7 @@ impl Peer {
     pub fn install_send_secret(&mut self, key_id: u8, secret: &[u8; 32]) -> io::Result<()> {
         let mut sealers = BTreeMap::new();
         for s in STREAMS {
-            sealers.insert(s, Sealer::new(stream_keys(secret, &self.call_id, &self.my_pub, s)?));
+            sealers.insert(s, Sealer256::new(stream_keys(secret, &self.call_id, &self.my_pub, s)?));
         }
         self.send_key = Some((key_id, sealers));
         Ok(())
@@ -464,7 +466,7 @@ impl Peer {
         let mut openers = BTreeMap::new();
         for s in STREAMS {
             let window = if stream::is_video(s) { wire::VIDEO_WINDOW } else { wire::VOICE_WINDOW };
-            openers.insert(s, Opener::new(stream_keys(secret, &self.call_id, &self.their_pub, s)?, window));
+            openers.insert(s, Opener256::new(stream_keys(secret, &self.call_id, &self.their_pub, s)?, window));
         }
         self.recv_keys.insert(key_id, openers);
         Ok(())
@@ -834,6 +836,11 @@ impl Peer {
         let seq = s.voice_seq;
         s.voice_seq = seq.wrapping_add(1);
         seq
+    }
+
+    /// Ask the remote sender for a key frame, even before receiving this stream's first picture.
+    pub fn request_key(&mut self, stream: u8) {
+        if stream < 8 { self.explicit_keys |= 1 << stream; }
     }
 
     /// A coalesced key request, due on this stream's recovery interval.
@@ -1279,7 +1286,7 @@ impl Peer {
         let active = self.arrivals.since_report > 0;
         let quick = self.arrivals.media_since_report && self.quick_reports < QUICK_REPORTS;
         let ask_now = wants.key && self.last_key_ask.is_none_or(|at| now.saturating_sub(at) >= rtt.saturating_add(FEEDBACK_US));
-        if (!due && !quick && wants.nacks.is_empty() && !ask_now && !request_share) || self.send_key.is_none() {
+        if (!due && !quick && wants.nacks.is_empty() && !ask_now && !request_share && self.explicit_keys == 0) || self.send_key.is_none() {
             return;
         }
         let mut sections = Vec::new();
@@ -1297,7 +1304,7 @@ impl Peer {
             }
             self.next_feedback = now + if active { FEEDBACK_US } else { IDLE_FEEDBACK_US };
         }
-        if request_share || ((due || ask_now) && wants.key) {
+        if self.explicit_keys != 0 || request_share || ((due || ask_now) && wants.key) {
             let mut keys: Vec<_> = self.in_video.iter().filter(|(s, r)|
                 (due || ask_now) && wants.key && (**s != stream::SHARE || self.watch.is_none()) && r.wants_key())
                 .map(|(&s, _)| (self.their_src, s)).collect();
@@ -1315,6 +1322,11 @@ impl Peer {
                 } += 1;
                 watch.asked = true;
                 keys.push((self.their_src, stream::SHARE));
+            }
+            let explicit = std::mem::take(&mut self.explicit_keys);
+            for s in 0..8 {
+                let key = (self.their_src, s);
+                if explicit & (1 << s) != 0 && !keys.contains(&key) { keys.push(key); }
             }
             sections.push(Section::Key(keys));
             self.last_key_ask = Some(now);
@@ -1477,7 +1489,7 @@ mod tests {
         /// While true, a's datagrams to b are lost.
         outage: bool,
         reverse_outage: bool,
-        camera_key_asks: Option<(Opener, Vec<u64>)>,
+        camera_key_asks: Option<(Opener256, Vec<u64>)>,
         trace_resends: bool,
         video_attempts: Option<BTreeMap<(u8, u8, u64), VideoAttempts>>,
         drop_once: std::collections::BTreeSet<(u8, u64)>,
@@ -1709,6 +1721,26 @@ mod tests {
             eprintln!("{case}: picture {shown:?} µs, delay {:?} µs, bound {bound} µs, {} NACK resends, {} sender repairs, {} NACKed, {} key-request polls, keys made (frame, µs) {:?}",
                 shown.map(|at| at - since), self.a.stats.resent - self.a.stats.repairs, self.a.stats.repairs, received.nacked, received.key_requests, self.keys_made);
         }
+    }
+
+    #[test]
+    fn peer_request_key_emits_key_section_before_first_frame() {
+        let mut r = Rig::new(PathConfig::default());
+        let mut packets = Vec::new();
+        r.b.poll(0, &mut packets);
+        packets.clear();
+        r.b.request_key(stream::CAMERA_HIGH);
+        r.b.request_key(stream::SHARE);
+        r.b.request_key(stream::SHARE);
+        r.b.poll(1, &mut packets);
+        assert_eq!(packets.len(), 1, "both requests fit in one early feedback packet");
+        r.a.receive(1, &packets[0], &mut Vec::new());
+        assert!(r.a.key_frame_due(stream::CAMERA_HIGH, 1));
+        assert!(r.a.key_frame_due(stream::SHARE, 1));
+        assert_eq!(r.a.stats.share_requests_received, 1);
+        packets.clear();
+        r.b.poll(2, &mut packets);
+        assert!(packets.is_empty(), "the explicit requests were consumed");
     }
 
     #[test]
@@ -2911,7 +2943,7 @@ mod tests {
         let returned = r.now;
         let shown = r.video_got.len();
         let keys = stream_keys(&[2; 32], CALL, &r.b.my_pub, stream::FEEDBACK).unwrap();
-        r.camera_key_asks = Some((Opener::new(keys, wire::VOICE_WINDOW), Vec::new()));
+        r.camera_key_asks = Some((Opener256::new(keys, wire::VOICE_WINDOW), Vec::new()));
         assert!(!r.b.in_video[&stream::CAMERA_HIGH].wants_key(), "the between-frames gap is still unseen");
         r.outage = false;
         let mut gap_at = None;
@@ -2943,7 +2975,7 @@ mod tests {
         r.run((video::KEY_INTERVAL_US + 2 * FRAME_INTERVAL_US) / 1_000);
         assert!(r.video_got.len() > 1 && !r.b.in_video[&camera].wants_key(), "camera deltas must already be flowing");
         let keys = stream_keys(&[2; 32], CALL, &r.b.my_pub, stream::FEEDBACK).unwrap();
-        r.camera_key_asks = Some((Opener::new(keys, wire::VOICE_WINDOW), Vec::new()));
+        r.camera_key_asks = Some((Opener256::new(keys, wire::VOICE_WINDOW), Vec::new()));
         let asks = |r: &Rig| r.camera_key_asks.as_ref().unwrap().1.len();
         let interval = FEEDBACK_US + r.b.rtt_us().unwrap_or(DEFAULT_RTT_US);
         let start = r.now;

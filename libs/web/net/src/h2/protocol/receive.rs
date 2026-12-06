@@ -1,0 +1,255 @@
+use super::*;
+
+impl Protocol {
+    pub(super) fn data(
+        &mut self,
+        w: &mut impl Write,
+        id: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> WireResult {
+        let bytes = without_padding(flags, payload)?;
+        // Flow control counts the padding and pad-length octet, including
+        // DATA already in flight when we reset a stream.
+        self.received_credit += payload.len() as u32;
+        if self.received_credit > RECEIVE_CONNECTION_WINDOW {
+            return Err(Fault::Wire(
+                FLOW_CONTROL_ERROR,
+                "connection receive window exceeded",
+            ));
+        }
+        if self.received_credit >= CREDIT_BATCH {
+            write_frame(w, WINDOW_UPDATE, 0, 0, &self.received_credit.to_be_bytes())?;
+            self.received_credit = 0;
+        }
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return Ok(());
+        };
+        let Some(response) = stream.response.as_mut() else {
+            return self.reset(
+                w,
+                id,
+                PROTOCOL_ERROR,
+                NetError::InvalidHttp("DATA before final response"),
+            );
+        };
+        stream.received_credit += payload.len() as u32;
+        if stream.received_credit > RECEIVE_STREAM_WINDOW {
+            return self.reset(
+                w,
+                id,
+                FLOW_CONTROL_ERROR,
+                NetError::InvalidHttp("stream receive window exceeded"),
+            );
+        }
+        let length = response.body.len().saturating_add(bytes.len());
+        if stream
+            .content_length
+            .is_some_and(|expected| length as u64 > expected)
+        {
+            return self.reset(
+                w,
+                id,
+                PROTOCOL_ERROR,
+                NetError::InvalidHttp("DATA exceeds content-length"),
+            );
+        }
+        if length > stream.limits.max_body_bytes {
+            return self.reset(w, id, CANCEL, NetError::ResponseTooLarge);
+        }
+        response.body.extend_from_slice(bytes);
+        if flags & END_STREAM != 0 {
+            self.finish(w, id)
+        } else {
+            if stream.received_credit >= CREDIT_BATCH {
+                write_frame(
+                    w,
+                    WINDOW_UPDATE,
+                    0,
+                    id,
+                    &stream.received_credit.to_be_bytes(),
+                )?;
+                stream.received_credit = 0;
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn header_frame(
+        &mut self,
+        w: &mut impl Write,
+        kind: u8,
+        flags: u8,
+        id: u32,
+        payload: &[u8],
+    ) -> WireResult {
+        let fragment = if kind == CONTINUATION {
+            if self.block.is_none() {
+                return Err(Fault::Wire(PROTOCOL_ERROR, "unexpected CONTINUATION"));
+            }
+            payload
+        } else {
+            let mut fragment = without_padding(flags, payload)?;
+            let mut promised = None;
+            if kind == PUSH_PROMISE {
+                // In-flight pushes before our ENABLE_PUSH=0 is acknowledged
+                // still participate in the connection's compression context.
+                if self.peer_ack || id & 1 == 0 {
+                    return Err(Fault::Wire(PROTOCOL_ERROR, "unexpected PUSH_PROMISE"));
+                }
+                if fragment.len() < 4 {
+                    return Err(Fault::Wire(FRAME_SIZE_ERROR, "short PUSH_PROMISE"));
+                }
+                let push_id = uint(fragment) & MAX_ID;
+                if push_id & 1 != 0 || push_id <= self.last_promised {
+                    return Err(Fault::Wire(PROTOCOL_ERROR, "invalid promised stream"));
+                }
+                self.last_promised = push_id;
+                promised = Some(push_id);
+                fragment = &fragment[4..];
+            } else {
+                if flags & PRIORITY_FLAG != 0 {
+                    fragment = fragment
+                        .get(5..)
+                        .ok_or(Fault::Wire(FRAME_SIZE_ERROR, "missing HEADERS priority"))?;
+                }
+                if let Some(stream) = self.streams.get_mut(&id) {
+                    stream.saw_response_frame = true;
+                }
+            }
+            self.block = Some(Block {
+                id,
+                promised,
+                end_stream: flags & END_STREAM != 0,
+                bytes: Vec::new(),
+            });
+            fragment
+        };
+        let stream = self.streams.get(&id);
+        let max_decoded = stream.map_or(0, |s| s.limits.max_head_bytes);
+        // A Huffman symbol uses at most 30 bits. Bound the compressed
+        // CONTINUATION buffer too, including for discarded/closed streams.
+        let compressed_limit = max_decoded
+            .max(NetLimits::default().max_head_bytes)
+            .saturating_mul(4);
+        let block = self.block.as_mut().unwrap();
+        if fragment.len() > compressed_limit.saturating_sub(block.bytes.len()) {
+            return Err(Fault::Wire(
+                ENHANCE_YOUR_CALM,
+                "compressed header block too large",
+            ));
+        }
+        block.bytes.extend_from_slice(fragment);
+        if flags & END_HEADERS == 0 {
+            return Ok(());
+        }
+        let block = self.block.take().unwrap();
+        let recipient = stream.filter(|_| block.promised.is_none());
+        let fields = match self.decoder.decode(
+            &block.bytes,
+            recipient.map_or(0, |s| s.limits.max_head_bytes),
+            recipient.map_or(0, |s| s.limits.max_headers),
+        ) {
+            Ok(fields) => fields,
+            // Decoder consumes the entire block and updates its table before
+            // reporting a list limit. The other streams remain usable.
+            Err(NetError::HeadersTooLarge) if recipient.is_none() => Vec::new(),
+            Err(NetError::HeadersTooLarge) => {
+                return self.reset(w, id, CANCEL, NetError::HeadersTooLarge)
+            }
+            Err(_) => return Err(Fault::Wire(COMPRESSION_ERROR, "invalid HPACK block")),
+        };
+        if let Some(push_id) = block.promised {
+            write_frame(w, RST_STREAM, 0, push_id, &CANCEL.to_be_bytes())?;
+            return Ok(());
+        }
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return Ok(());
+        };
+        let trailers = stream.response.is_some();
+        let size = fields
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 32)
+            .sum::<usize>();
+        stream.limits.max_head_bytes -= size;
+        stream.limits.max_headers -= fields.len();
+        let section = match headers::response(fields, trailers) {
+            Ok(section) => section,
+            Err(error) => return self.reset(w, id, PROTOCOL_ERROR, error),
+        };
+        if trailers {
+            if !block.end_stream {
+                return self.reset(
+                    w,
+                    id,
+                    PROTOCOL_ERROR,
+                    NetError::InvalidHttp("trailers without END_STREAM"),
+                );
+            }
+            return self.finish(w, id);
+        }
+        let status = section.status.unwrap();
+        if status < 200 {
+            if block.end_stream {
+                return self.reset(
+                    w,
+                    id,
+                    PROTOCOL_ERROR,
+                    NetError::InvalidHttp("informational response ended stream"),
+                );
+            }
+            return Ok(());
+        }
+        if status == 205 && section.length.is_some_and(|length| length != 0) {
+            return self.reset(
+                w,
+                id,
+                PROTOCOL_ERROR,
+                NetError::InvalidHttp("205 with nonempty content"),
+            );
+        }
+        stream.content_length = if stream.head_request || matches!(status, 204 | 205 | 304) {
+            Some(0)
+        } else {
+            section.length
+        };
+        if stream
+            .content_length
+            .is_some_and(|n| n > stream.limits.max_body_bytes as u64)
+        {
+            return self.reset(w, id, CANCEL, NetError::ResponseTooLarge);
+        }
+        stream.response = Some(RawHttpResponse {
+            status,
+            headers: section.headers,
+            body: vec![],
+        });
+        if block.end_stream {
+            self.finish(w, id)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, w: &mut impl Write, id: u32) -> WireResult {
+        let upload_pending = self.uploads.contains(&id);
+        let stream = self.remove(id).unwrap();
+        let response = stream.response.unwrap();
+        if stream
+            .content_length
+            .is_some_and(|length| length != response.body.len() as u64)
+        {
+            let _ = stream.reply.send(Err(Failure::Error(NetError::InvalidHttp(
+                "response content-length mismatch",
+            ))));
+            write_frame(w, RST_STREAM, 0, id, &PROTOCOL_ERROR.to_be_bytes())?;
+        } else {
+            let _ = stream.reply.send(Ok(response));
+            if upload_pending {
+                // An early final response can complete while the sender is
+                // stalled on its upload window. Release that half-stream.
+                write_frame(w, RST_STREAM, 0, id, &0u32.to_be_bytes())?;
+            }
+        }
+        Ok(())
+    }
+}

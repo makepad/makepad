@@ -8,22 +8,18 @@ use crate::extract;
 pub const CUDA_VERSION: &str = "13.2.2";
 const REDIST: &str = "https://developer.download.nvidia.com/compute/cuda/redist";
 
-const COMPONENTS: &[&str] = &[
-    "cuda_nvcc",
-    "libnvvm",
-    "cuda_cccl",
-    "cuda_crt",
-    "cuda_cudart",
-    "libcublas",
-];
+/// All of CUDA a build and its app use from here: cuBLAS and cuBLASLt, which the app loads when
+/// it runs. The kernels are compiled by the driver, so no compiler or runtime of NVIDIA's is
+/// fetched.
+const COMPONENTS: &[&str] = &["libcublas"];
 
-/// Availability of the private toolkit, independent of the app release defaults.
+/// Availability of the private install, independent of the app release defaults.
 pub fn supported() -> bool {
     cfg!(all(windows, target_arch = "x86_64"))
 }
 
 /// An NVIDIA display driver is installed: it places nvcuda.dll in System32.
-/// Only then is the optional toolkit offered.
+/// Only then is the optional install offered.
 pub fn gpu_present() -> bool {
     supported()
         && std::env::var_os("SystemRoot")
@@ -33,28 +29,33 @@ pub fn gpu_present() -> bool {
             .is_file()
 }
 
-/// Recorded in the installation when the CUDA kernels failed to compile
-/// here and the app was built without them: from then on every build in
-/// this folder is CPU-only, so the flags (and the shared target) stay the
-/// same. Deleting the file tries CUDA again.
-pub const KERNELS_FAILED_FILE: &str = "cuda-kernels-failed";
-
-/// Why the kernels were given up on, when they were.
-pub fn kernels_failed(root: &Path) -> Option<String> {
-    fs::read_to_string(root.join(KERNELS_FAILED_FILE)).ok().map(|text| text.lines().next().unwrap_or_default().to_owned())
-}
-
-/// Written once all of the toolkit is unpacked: a stopped install leaves the
-/// files it got to, nvcc perhaps among them.
+/// Written once all of it is unpacked: a stopped install leaves the files it got to, one of the
+/// two libraries perhaps among them.
 const READY: &str = ".ready";
 
 pub fn ready(dest: &Path) -> bool {
     dest.join(READY).is_file()
 }
 
-/// A failed check must not make the next attempt reuse a toolkit it found broken.
+/// A failed check must not make the next attempt reuse an install it found broken.
 pub(crate) fn invalidate(dest: &Path) -> Result<(), String> {
     crate::remove_marker(&dest.join(READY))
+}
+
+/// Whether `name` is one of the two libraries an app loads: `cublas64_<major>.dll` or
+/// `cublasLt64_<major>.dll`. Windows' file names ignore case.
+pub fn runtime_dll(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".dll") && (name.starts_with("cublas64_") || name.starts_with("cublaslt64_"))
+}
+
+/// The folder of an install that holds both cuBLAS and cuBLASLt: `bin\x64` (CUDA 13's layout),
+/// else `bin`. With one of the two missing there is none: neither works without the other.
+pub fn runtime_dir(dest: &Path) -> Option<PathBuf> {
+    [dest.join("bin").join("x64"), dest.join("bin")].into_iter().find(|dir| {
+        let names: Vec<String> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()).filter(|n| runtime_dll(n)).collect();
+        names.iter().any(|n| n.starts_with("cublas64_")) && names.iter().any(|n| n.starts_with("cublaslt64_"))
+    })
 }
 
 /// A component's archive in the manifest: its path, SHA-256 and size. One with no hash is refused:
@@ -91,7 +92,7 @@ pub fn install(cache: &Path, dest: &Path) -> Result<(), String> {
         parts.push((*name, rel, sha, size));
     }
     let _total = crate::progress::total("CUDA", parts.iter().map(|p| p.3).sum());
-    // Side by side, each straight into the toolkit without its archive's
+    // Side by side, each straight into the install without its archive's
     // top directory; a file in two archives ends as the later one's.
     let pending: Vec<_> = parts
         .into_iter()
@@ -109,8 +110,8 @@ pub fn install(cache: &Path, dest: &Path) -> Result<(), String> {
         })
         .collect();
     crate::jobs::wait_all(pending)?;
-    if !dest.join("bin").join("nvcc.exe").is_file() {
-        return Err("nvcc.exe missing after cuda extract".into());
+    if runtime_dir(dest).is_none() {
+        return Err("cuBLAS (cublas64 and cublasLt64) missing after cuda extract".into());
     }
     fs::write(dest.join(READY), "").map_err(|e| e.to_string())?;
     crate::progress::stage("Ready", "CUDA installed", 1.0);
@@ -123,10 +124,10 @@ mod hash_tests {
 
     #[test]
     fn a_component_without_a_hash_is_refused_by_name() {
-        let doc = json::parse(br#"{"nvcc":{"windows-x86_64":{"relative_path":"a.zip","size":"1"}}}"#).unwrap();
-        let error = component(&doc, "nvcc").unwrap_err();
-        assert!(error.contains("nvcc") && error.contains("sha256"), "{error}");
-        let doc = json::parse(br#"{"nvcc":{"windows-x86_64":{"relative_path":"a.zip","size":"1","sha256":"ab"}}}"#).unwrap();
-        assert_eq!(component(&doc, "nvcc").unwrap(), ("a.zip".to_string(), "ab".to_string(), 1));
+        let doc = json::parse(br#"{"libcublas":{"windows-x86_64":{"relative_path":"a.zip","size":"1"}}}"#).unwrap();
+        let error = component(&doc, "libcublas").unwrap_err();
+        assert!(error.contains("libcublas") && error.contains("sha256"), "{error}");
+        let doc = json::parse(br#"{"libcublas":{"windows-x86_64":{"relative_path":"a.zip","size":"1","sha256":"ab"}}}"#).unwrap();
+        assert_eq!(component(&doc, "libcublas").unwrap(), ("a.zip".to_string(), "ab".to_string(), 1));
     }
 }

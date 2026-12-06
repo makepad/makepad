@@ -261,8 +261,9 @@ impl Peer {
 
 fn peer_events(events: Vec<MediaEvent>) -> impl Iterator<Item = Event> {
     events.into_iter().filter_map(|event| match event {
-        MediaEvent::Picture(picture) => Some(Event::Picture(picture)),
-        MediaEvent::Audio(_) => None, // This peer negotiates video only.
+        MediaEvent::Picture { au, .. } => Some(Event::Picture(au)),
+        // This peer negotiates one video stream it only receives.
+        MediaEvent::Audio { .. } | MediaEvent::KeyframeRequested { .. } | MediaEvent::SendRateHint { .. } => None,
     })
 }
 

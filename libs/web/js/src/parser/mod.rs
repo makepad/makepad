@@ -1,0 +1,581 @@
+//! Recursive-descent statements and a precedence-climbing expression parser,
+//! with automatic semicolon insertion (ECMA-262 §12.10) and strict-mode
+//! directives.
+//!
+//! The parser also does the first half of scope analysis: it gathers each
+//! function's hoisted `var` names and whether it needs an `arguments` object,
+//! so the compiler can lay out a function's frame before emitting its body.
+
+use crate::ast::*;
+use crate::atom::{Atom, AtomTable};
+use crate::bytecode::FuncKind;
+use crate::lexer::Lexer;
+use crate::token::{Kw, ParseError, Tok, Token, P};
+use crate::value::number_to_string;
+use std::rc::Rc;
+
+type PResult<T> = Result<T, ParseError>;
+
+/// Nesting depth of statements and expressions the parser accepts; deeper
+/// source is a SyntaxError instead of a native stack overflow.
+const MAX_NESTING: u32 = 120;
+
+#[derive(Default)]
+struct FnCtx {
+    is_module_top: bool,
+    saw_tla: bool,
+    is_async: bool,
+    is_generator: bool,
+    in_params: bool,
+    has_direct_eval: bool,
+    reads_receiver: bool,
+    captures_receiver: bool,
+    var_names: Vec<Atom>,
+    uses_arguments: bool,
+    strict: bool,
+    strict_directive: bool,
+    in_initializer: bool,
+    /// A class static block: `await` is reserved, as in an async body.
+    await_reserved: bool,
+    /// `super.x` is allowed: a method, a field initializer, a static block,
+    /// an arrow function inside one, or eval code (checked where it runs).
+    super_prop: bool,
+    /// The labels of the statements being parsed, outermost first.
+    labels: Vec<Atom>,
+    /// How often `await` was read as an identifier.
+    await_idents: u32,
+}
+
+pub struct Parser<'a> {
+    in_module: bool,
+    lx: Lexer<'a>,
+    atoms: &'a mut AtomTable,
+    ast: Ast,
+    tok: Token,
+    peeked: Option<Token>,
+    /// End offset of the last consumed token (function source spans).
+    prev_end: usize,
+    funcs: Vec<FnCtx>,
+    depth: u32,
+    /// Inside a `for (` head, where `in` is not a binary operator.
+    no_in: bool,
+    parenthesized: std::collections::HashSet<u32>,
+    /// Array and object literals with a comma after a spread element: no
+    /// destructuring pattern.
+    rest_comma: std::collections::HashSet<u32>,
+    /// The identifier expression last read from a token with escapes.
+    escaped_ident: Option<ExprId>,
+    /// Index in `Ast::sources` of the text the lexer is reading.
+    source_index: u8,
+}
+
+/// Parses a whole script; the returned function node is its top-level code.
+pub fn parse_script(src: &str, atoms: &mut AtomTable) -> PResult<(Ast, FuncNodeId)> {
+    parse_program(src, atoms, false, false)
+}
+
+/// Parses eval code; `super_prop` says it may hold a `super` property.
+pub(crate) fn parse_eval(src: &str, atoms: &mut AtomTable, strict: bool, super_prop: bool) -> PResult<(Ast, FuncNodeId)> {
+    parse_program(src, atoms, strict, super_prop)
+}
+
+fn parse_program(src: &str, atoms: &mut AtomTable, strict: bool, super_prop: bool) -> PResult<(Ast, FuncNodeId)> {
+    let mut p = Parser::new(src, atoms)?;
+    p.funcs.push(FnCtx { strict, super_prop, ..FnCtx::default() });
+    let mut body = p.directives()?;
+    while p.tok.tok != Tok::Eof {
+        let item = p.statement_list_item()?;
+        p.no_using(item, "at the top level of a script")?;
+        body.push(item);
+    }
+    let ctx = p.funcs.pop().expect("script context");
+    let node = FuncNode {
+        class_initializer: false,
+        is_async: false,
+        is_generator: false,
+        name: None,
+        params: Vec::new(),
+        body,
+        kind: FuncKind::Script,
+        strict: ctx.strict,
+        var_names: ctx.var_names,
+        uses_arguments: false,
+        param_has_direct_eval: false,
+        body_has_direct_eval: ctx.has_direct_eval,
+        captures_receiver: ctx.captures_receiver,
+        implicit_super: false,
+        line: 1,
+    };
+    let id = p.ast.add_func(node);
+    Ok((p.ast, id))
+}
+
+/// Parses the dynamic-function constructors' two source fragments (`new
+/// Function`, `GeneratorFunction`, `AsyncFunction`, ...) to independent
+/// end-of-input tokens. No hashbang: the fragments are not a script start.
+pub(crate) fn parse_function_flags(
+    params: &str,
+    body_src: &str,
+    atoms: &mut AtomTable,
+    is_async: bool,
+    is_generator: bool,
+) -> PResult<(Ast, FuncNodeId)> {
+    let mut p = Parser::new_with_mode(params, atoms, false, true)?;
+    p.funcs.push(FnCtx::default());
+    p.funcs.push(FnCtx { is_async, is_generator, in_params: true, ..FnCtx::default() });
+    let names = p.params_to(true)?;
+    p.ctx().in_params = false;
+    let param_eval = std::mem::take(&mut p.ctx().has_direct_eval);
+    p.lx = Lexer::new_with_mode(body_src, false, true);
+    p.ast.sources.push(Rc::from(body_src));
+    p.source_index = 1;
+    p.tok = p.lx.next_token(p.atoms)?;
+    p.peeked = None;
+    let mut body = p.directives()?;
+    while p.tok.tok != Tok::Eof {
+        body.push(p.statement_list_item()?);
+    }
+    let ctx = p.funcs.pop().unwrap();
+    p.check_params(None, &names, &ctx, FuncKind::Normal)?;
+    let prefix = match (is_async, is_generator) {
+        (true, true) => "async function*",
+        (true, false) => "async function",
+        (false, true) => "function*",
+        (false, false) => "function",
+    };
+    let text = FnSource::Text(Rc::from(format!("{prefix} anonymous({params}\n) {{\n{body_src}\n}}")));
+    let root = p.ast.add_func(FuncNode {
+        class_initializer: false,
+        is_async,
+        is_generator,
+        name: Some(Atom::ANONYMOUS),
+        params: names,
+        body,
+        kind: FuncKind::Normal,
+        strict: ctx.strict,
+        param_has_direct_eval: param_eval,
+        body_has_direct_eval: ctx.has_direct_eval,
+        uses_arguments: ctx.uses_arguments,
+        captures_receiver: ctx.captures_receiver,
+        var_names: ctx.var_names,
+        implicit_super: false,
+        line: 1,
+    });
+    p.ast.func_spans.resize(root.0 as usize + 1, None);
+    p.ast.func_spans[root.0 as usize] = Some(text);
+    Ok((p.ast, root))
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str, atoms: &'a mut AtomTable) -> PResult<Self> {
+        Self::new_with_mode(src, atoms, true, true)
+    }
+
+    fn new_with_mode(
+        src: &'a str,
+        atoms: &'a mut AtomTable,
+        allow_hashbang: bool,
+        allow_html_comments: bool,
+    ) -> PResult<Self> {
+        let mut lx = Lexer::new_with_mode(src, allow_hashbang, allow_html_comments);
+        let tok = lx.next_token(atoms)?;
+        Ok(Self {
+            lx,
+            in_module: false,
+            atoms,
+            ast: Ast { sources: vec![Rc::from(src)], ..Ast::default() },
+            tok,
+            peeked: None,
+            prev_end: 0,
+            funcs: Vec::new(),
+            depth: 0,
+            no_in: false,
+            parenthesized: Default::default(),
+            rest_comma: Default::default(),
+            escaped_ident: None,
+            source_index: 0,
+        })
+    }
+
+    fn err<T>(&self, message: impl Into<String>) -> PResult<T> {
+        Err(ParseError { message: message.into(), line: self.tok.line })
+    }
+
+    fn unexpected<T>(&self) -> PResult<T> {
+        let what = match &self.tok.tok {
+            Tok::Template { .. } => "template literal".to_string(),
+            Tok::Eof => "end of input".to_string(),
+            Tok::PrivateIdent(a) | Tok::Ident(a) | Tok::Keyword(_, a) => format!("token '{}'", self.atoms.to_rc(*a)),
+            Tok::Num(n) => format!("number {}", number_to_string(*n)),
+            Tok::BigInt(s) => format!("number {s}n"),
+            Tok::Str(_) => "string".to_string(),
+            Tok::Punct(p) => format!("token {p:?}"),
+        };
+        self.err(format!("Unexpected {what}"))
+    }
+
+    fn advance(&mut self) -> PResult<Token> {
+        if let Some(msg) = self.tok.strict_error {
+            if self.funcs.last().is_some_and(|f| f.strict) {
+                return self.err(msg);
+            }
+        }
+        self.prev_end = self.tok.end;
+        let next = match self.peeked.take() {
+            Some(t) => t,
+            None => self.lx.next_token(self.atoms)?,
+        };
+        Ok(std::mem::replace(&mut self.tok, next))
+    }
+
+    fn peek(&mut self) -> PResult<&Token> {
+        if self.peeked.is_none() {
+            self.peeked = Some(self.lx.next_token(self.atoms)?);
+        }
+        Ok(self.peeked.as_ref().expect("peeked token"))
+    }
+
+    fn is_p(&self, p: P) -> bool {
+        self.tok.tok == Tok::Punct(p)
+    }
+
+    fn eat_p(&mut self, p: P) -> PResult<bool> {
+        if self.is_p(p) {
+            self.advance()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn expect_p(&mut self, p: P) -> PResult<()> {
+        if self.eat_p(p)? {
+            Ok(())
+        } else {
+            self.unexpected()
+        }
+    }
+
+    fn is_kw(&self, kw: Kw) -> bool {
+        matches!(self.tok.tok, Tok::Keyword(k, _) if k == kw)
+    }
+
+    fn eat_kw(&mut self, kw: Kw) -> PResult<bool> {
+        if self.is_kw(kw) {
+            self.advance()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn expect_kw(&mut self, kw: Kw) -> PResult<()> {
+        if self.eat_kw(kw)? {
+            Ok(())
+        } else {
+            self.unexpected()
+        }
+    }
+
+    /// The contextual keyword `atom` (`let`, `async`, `of`, `get`, ...),
+    /// written without escapes.
+    fn is_contextual(&self, atom: Atom) -> bool {
+        self.tok.tok == Tok::Ident(atom) && !self.tok.escaped
+    }
+
+    fn is_strict_reserved(&self, a: Atom) -> bool {
+        matches!(a, Atom::LET | Atom::STATIC | Atom::YIELD)
+            || matches!(
+                &*self.atoms.to_rc(a),
+                "implements" | "interface" | "package" | "private" | "protected" | "public"
+            )
+    }
+
+    /// Early errors of an identifier reference or binding name.
+    fn check_ident_ref(&self, a: Atom, escaped: bool, line: u32) -> PResult<()> {
+        let fail = |message: String| Err(ParseError { message, line });
+        if escaped && Kw::from_str(&self.atoms.to_rc(a)).is_some() {
+            return fail("Keyword must not contain escaped characters".into());
+        }
+        let ctx = self.funcs.last().expect("function context");
+        if ctx.strict && self.is_strict_reserved(a) {
+            return fail(format!("Unexpected strict mode reserved word '{}'", self.atoms.to_rc(a)));
+        }
+        if a == Atom::YIELD && ctx.is_generator {
+            return fail("Unexpected yield".into());
+        }
+        if a == Atom::AWAIT && (ctx.is_async || self.in_module || ctx.await_reserved) {
+            return fail("Unexpected await".into());
+        }
+        Ok(())
+    }
+
+    fn check_binding_name(&self, a: Atom, line: u32) -> PResult<()> {
+        if self.funcs.last().is_some_and(|f| f.strict) && matches!(a, Atom::EVAL | Atom::ARGUMENTS) {
+            return Err(ParseError { message: "Unexpected eval or arguments in strict mode".into(), line });
+        }
+        Ok(())
+    }
+
+    /// A binding name: an identifier that strict code may also bind.
+    fn binding_ident(&mut self) -> PResult<Atom> {
+        let line = self.tok.line;
+        let a = self.ident()?;
+        self.check_binding_name(a, line)?;
+        Ok(a)
+    }
+
+    /// A binding or reference name.
+    fn ident(&mut self) -> PResult<Atom> {
+        match self.tok.tok {
+            Tok::Ident(a) => {
+                self.check_ident_ref(a, self.tok.escaped, self.tok.line)?;
+                self.advance()?;
+                Ok(a)
+            }
+            _ => self.unexpected(),
+        }
+    }
+
+    /// The optional name of a function expression. It is checked against the
+    /// expression's own `[Yield, Await]` parameters, not the enclosing
+    /// function's: `(function yield() {})` is legal in a sloppy generator.
+    fn function_expr_name(&mut self, is_async: bool, is_generator: bool) -> PResult<Option<Atom>> {
+        let Tok::Ident(a) = self.tok.tok else { return Ok(None) };
+        let line = self.tok.line;
+        let fail = |message: String| Err(ParseError { message, line });
+        if self.tok.escaped && Kw::from_str(&self.atoms.to_rc(a)).is_some() {
+            return fail("Keyword must not contain escaped characters".into());
+        }
+        let strict = self.ctx().strict;
+        if strict && self.is_strict_reserved(a) {
+            return fail(format!("Unexpected strict mode reserved word '{}'", self.atoms.to_rc(a)));
+        }
+        if (a == Atom::YIELD && is_generator) || (a == Atom::AWAIT && (is_async || self.in_module)) {
+            return fail("Invalid function expression name".into());
+        }
+        self.advance()?;
+        Ok(Some(a))
+    }
+
+    /// A name after `.` or as a property key: keywords are allowed.
+    fn property_key(&mut self) -> PResult<(Atom, Option<ExprId>)> {
+        if self.eat_p(P::LBracket)? {
+            let old = std::mem::replace(&mut self.no_in, false);
+            let e = self.assign()?;
+            self.no_in = old;
+            self.expect_p(P::RBracket)?;
+            Ok((Atom::EMPTY, Some(e)))
+        } else if let Some(s) = self.long_bigint_key() {
+            // Its decimal form is quadratic work: the key is computed at run time.
+            let e = self.ast.add_expr(Expr::BigInt(s), self.tok.line);
+            self.advance()?;
+            Ok((Atom::EMPTY, Some(e)))
+        } else {
+            Ok((self.property_name()?, None))
+        }
+    }
+
+    fn long_bigint_key(&self) -> Option<Rc<str>> {
+        match &self.tok.tok {
+            Tok::BigInt(s) if s.len() > crate::bigint::JsBigInt::EAGER_DECIMAL_DIGITS => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn property_name(&mut self) -> PResult<Atom> {
+        let key = match &self.tok.tok {
+            Tok::Ident(a) | Tok::Keyword(_, a) => *a,
+            Tok::Str(s) => self.atoms.intern(s),
+            Tok::Num(n) => self.atoms.intern(&number_to_string(*n)),
+            Tok::BigInt(s) => {
+                let key = crate::bigint::JsBigInt::parse_literal(s).unwrap_or_default().to_string_radix(10);
+                self.atoms.intern(&key)
+            }
+            Tok::Punct(P::LBracket) => return self.err("Computed property names are not supported yet"),
+            _ => return self.unexpected(),
+        };
+        self.advance()?;
+        Ok(key)
+    }
+
+    /// Automatic semicolon insertion.
+    fn consume_semi(&mut self) -> PResult<()> {
+        if self.eat_p(P::Semi)? || self.is_p(P::RBrace) || self.tok.tok == Tok::Eof || self.tok.nl_before {
+            Ok(())
+        } else {
+            self.unexpected()
+        }
+    }
+
+    fn ctx(&mut self) -> &mut FnCtx {
+        self.funcs.last_mut().expect("function context")
+    }
+
+    fn declare_var(&mut self, name: Atom) {
+        let ctx = self.ctx();
+        if !ctx.var_names.contains(&name) {
+            ctx.var_names.push(name);
+        }
+    }
+
+    fn enter(&mut self) -> PResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return self.err("Source is nested too deeply");
+        }
+        Ok(())
+    }
+
+    // ---- functions and classes ----
+
+    fn params_to(&mut self, eof: bool) -> PResult<Vec<Pattern>> {
+        let mut params = Vec::new();
+        loop {
+            let end = if eof { self.tok.tok == Tok::Eof } else { self.eat_p(P::RParen)? };
+            if end {
+                break;
+            }
+            let e = self.element()?;
+            let p = self.expr_to_pattern(e, true)?;
+            let rest = matches!(p, Pattern::Rest(_));
+            params.push(p);
+            if self.eat_p(P::Comma)? {
+                if rest {
+                    return self.err("Rest parameter must be last");
+                }
+            } else if !(if eof { self.tok.tok == Tok::Eof } else { self.is_p(P::RParen) }) {
+                return self.unexpected();
+            }
+        }
+        Ok(params)
+    }
+
+    /// Early errors of a function's parameters and name, checked after its
+    /// body so that a `"use strict"` directive there applies to them too.
+    fn check_params(&self, name: Option<Atom>, params: &[Pattern], ctx: &FnCtx, kind: FuncKind) -> PResult<()> {
+        let simple = params.iter().all(|p| p.name().is_some());
+        if !simple && ctx.strict_directive {
+            return self.err("Illegal use strict directive in function with non-simple parameters");
+        }
+        let mut names = Vec::new();
+        for p in params {
+            p.names(&mut names);
+        }
+        let strict_bad = |n: Atom| matches!(n, Atom::EVAL | Atom::ARGUMENTS) || self.is_strict_reserved(n);
+        if ctx.strict && kind == FuncKind::Normal && name.is_some_and(strict_bad) {
+            return self.err("Invalid strict function name");
+        }
+        if ctx.strict && names.iter().any(|n| strict_bad(*n)) {
+            return self.err("Invalid strict function parameter");
+        }
+        if names
+            .iter()
+            .any(|a| (*a == Atom::YIELD && (ctx.is_generator || ctx.strict)) || (*a == Atom::AWAIT && ctx.is_async))
+        {
+            return self.err("Invalid function parameter");
+        }
+        if !simple || ctx.strict || ctx.is_generator || ctx.is_async || kind != FuncKind::Normal {
+            let mut seen = std::collections::HashSet::new();
+            if names.iter().any(|n| !seen.insert(*n)) {
+                return self.err("Duplicate parameter name");
+            }
+        }
+        Ok(())
+    }
+
+    /// Parameters and body of a function whose name, if any, is consumed;
+    /// its source text starts at byte `start`.
+    fn function(&mut self, name: Option<Atom>, kind: FuncKind, force_strict: bool, start: usize) -> PResult<FuncNodeId> {
+        let line = self.tok.line;
+        self.function_flags(name, kind, force_strict, false, false, line, start)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn function_flags(
+        &mut self,
+        name: Option<Atom>,
+        kind: FuncKind,
+        force_strict: bool,
+        is_async: bool,
+        is_generator: bool,
+        line: u32,
+        start: usize,
+    ) -> PResult<FuncNodeId> {
+        let strict = force_strict || self.ctx().strict;
+        let super_prop = kind != FuncKind::Normal;
+        self.funcs.push(FnCtx { strict, is_async, is_generator, in_params: true, super_prop, ..Default::default() });
+        self.expect_p(P::LParen)?;
+        let params = self.params_to(false)?;
+        let ctx = self.funcs.pop().unwrap();
+        self.function_body(name, params, kind, ctx, line, start)
+    }
+
+    fn function_body(
+        &mut self,
+        name: Option<Atom>,
+        params: Vec<Pattern>,
+        kind: FuncKind,
+        mut ctx: FnCtx,
+        line: u32,
+        start: usize,
+    ) -> PResult<FuncNodeId> {
+        ctx.in_params = false;
+        let param_eval = std::mem::take(&mut ctx.has_direct_eval);
+        self.funcs.push(ctx);
+        let saved_no_in = std::mem::replace(&mut self.no_in, false);
+        let body = if kind == FuncKind::Arrow && !self.is_p(P::LBrace) {
+            let line = self.tok.line;
+            let value = self.assign()?;
+            vec![self.ast.add_stmt(Stmt::Return(Some(value)), line)]
+        } else {
+            self.expect_p(P::LBrace)?;
+            let mut body = self.directives()?;
+            while !self.eat_p(P::RBrace)? {
+                if self.tok.tok == Tok::Eof {
+                    return self.unexpected();
+                }
+                body.push(self.statement_list_item()?);
+            }
+            body
+        };
+        self.no_in = saved_no_in;
+        let ctx = self.funcs.pop().expect("function context");
+        self.check_params(name, &params, &ctx, kind)?;
+        let mut uses_arguments = ctx.uses_arguments;
+        if kind == FuncKind::Arrow {
+            // `arguments` inside an arrow function is the enclosing function's.
+            self.ctx().uses_arguments |= uses_arguments;
+            self.ctx().captures_receiver |= ctx.reads_receiver || ctx.captures_receiver;
+            uses_arguments = false;
+        }
+        let id = self.ast.add_func(FuncNode {
+            class_initializer: ctx.in_initializer,
+            is_async: ctx.is_async,
+            is_generator: ctx.is_generator,
+            name,
+            params,
+            body,
+            kind,
+            strict: ctx.strict,
+            var_names: ctx.var_names,
+            uses_arguments,
+            param_has_direct_eval: param_eval,
+            body_has_direct_eval: ctx.has_direct_eval,
+            captures_receiver: ctx.captures_receiver,
+            implicit_super: false,
+            line,
+        });
+        // The text is a span of the shared source: no copy per function.
+        if self.lx.source().is_char_boundary(start) && start <= self.prev_end {
+            self.ast.set_func_span(id, self.source_index, start, self.prev_end);
+        }
+        Ok(id)
+    }
+}
+
+mod class;
+mod expr;
+mod module;
+mod stmt;
+pub use module::parse_module;

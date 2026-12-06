@@ -1,0 +1,31 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "rk3399_display"
+crate = "makepad-os-driver-rk3399-display"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Real register access is volatile MMIO (src/mmio.rs).
+allow_unsafe = true
+# The panel shows the boot log, so the display comes up in the boot stage.
+load_stage = "boot"
+
+[match]
+dtb_compatible = ["rockchip,rk3399-vop-lit", "rockchip,rk3399-vop-big", "rockchip,rk3399-mipi-dsi", "rockchip,rk3399-dw-hdmi", "rockchip,rk3399-mali", "arm,mali-t860"]
+
+[capabilities]
+mmio = [
+    { name = "vopl", base = 0xff900000, len = 0x00004000 },
+    { name = "vopb", base = 0xff8f0000, len = 0x00004000 },
+    { name = "dsi", base = 0xff960000, len = 0x00008000 },
+    { name = "hdmi", base = 0xff940000, len = 0x00020000 },
+    { name = "gpu", base = 0xff9a0000, len = 0x00010000 },
+]
+gpio = ["GPIO1_C4", "GPIO1_C2"]   # panel reset (active low), backlight enable
+pwm = ["pwm0"]                    # backlight, 25 us period
+clocks = ["dclk_vop0", "dclk_vop1", "pclk_mipi_dsi0", "hdmi_cec", "aclk_gpu"]
+irq = true
+# Scan-out buffers are read by the VOP; they must be non-cacheable or flushed before a flip.
+dma = "noncoherent"

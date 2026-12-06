@@ -1,0 +1,8 @@
+[package]
+name = "makepad-web-types"
+version = "0.1.0"
+edition = "2021"
+description = "Shared frozen geometry, text measurement, display list, and page command/event contracts for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

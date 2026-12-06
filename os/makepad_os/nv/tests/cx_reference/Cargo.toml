@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "makepad-os-cx-shader-reference"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+makepad-draw = { path = "../../../../../draw" }
+makepad-os-nv = { path = "../.." }
+makepad-widgets = { path = "../../../../../widgets", default-features = false }
+
+[dev-dependencies]
+makepad-os-nv = { path = "../..", features = ["mock-hw"] }

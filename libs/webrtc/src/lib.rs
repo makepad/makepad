@@ -1,6 +1,8 @@
 //! Browser media and negotiated data channels over ICE-lite on a shared UDP port.
 //! A camera peer receives H.264 video. A data peer can exchange Opus packets
-//! alongside binary SCTP messages on the same checked path.
+//! alongside binary SCTP messages on the same checked path, and, once an offer for them is
+//! answered, up to four media streams both ways: voice, a share's sound, a camera and a share
+//! (Opus and H.264), each in its own slot of the one bundle.
 //!
 //! Every piece but `calls` is sans-IO: it takes bytes and the time and answers bytes to
 //! send and events; the caller owns the socket and the thread.
@@ -10,13 +12,17 @@
 //! - `ice`: checked paths, replay detection and nomination shared by ICE-lite peers.
 //! - `srtp`: SRTP and SRTCP with AES-128 counter mode and HMAC-SHA1-80
 //!   (RFC 3711): key derivation, rollover counter, replay window.
-//! - `sdp`: the browser's offer read, and the answer written.
+//! - `sdp`: the browser's offer read, and the answer written: the camera's one section, the
+//!   phone's voice, or the data channel with the media slots a caller names by MID.
 //! - `data`: an ICE-lite, DTLS and SCTP peer for a negotiated binary data channel.
 //! - `sctp`: the SCTP responder for WebRTC data channels.
 //! - `rtp`: RTP packets in order, H.264 depacketized (RFC 6184: single NAL
-//!   units, STAP-A, FU-A) into Annex-B access units.
-//! - `rtcp`: sender and receiver reports, SDES, NACK and PLI (RFC 4585), REMB.
-//! - `media`: a call's SRTP sessions, Opus packets, pictures and protected RTCP feedback.
+//!   units, STAP-A, FU-A) into Annex-B access units, and packetized the same way; the MID
+//!   header extension (RFC 8285) written and read.
+//! - `rtcp`: sender and receiver reports, SDES, NACK and PLI (RFC 4585), FIR, REMB, written
+//!   and read.
+//! - `media`: a call's SRTP sessions and its slots: Opus packets and pictures in and out,
+//!   each arriving source held to its slot, and protected RTCP feedback.
 //! - `media_client`: the test browser's DTLS-independent media endpoint.
 //! - `browser` feature: the call test client in `browser.rs` and the data client in `data_browser.rs`.
 //! - `dtls12`: fingerprint-pinned DTLS 1.2 for WebRTC data channels, with optional SRTP key export.

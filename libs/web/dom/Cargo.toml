@@ -1,0 +1,8 @@
+[package]
+name = "makepad-web-dom"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust WHATWG HTML5 parser, arena DOM, and event propagation for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

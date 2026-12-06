@@ -1,0 +1,10 @@
+[package]
+name = "makepad-web-layout"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust CSS BFC, IFC, Flexbox, Table, Grid, and positioned layout engine for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-web-types = { path = "../types" }
+makepad-web-css = { path = "../css" }

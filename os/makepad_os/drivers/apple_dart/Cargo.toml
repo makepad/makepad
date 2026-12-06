@@ -1,0 +1,16 @@
+[package]
+name = "makepad-os-driver-apple-dart"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: Apple Silicon DART IOMMU (T8020, T6000, T8110) with 16 KiB page tables"
+publish = false
+
+[lib]
+name = "apple_dart"
+path = "src/lib.rs"
+
+# Zero external crates, by rule: the same sources are shipped to the device as a source driver
+# (see driver.toml) and compiled there against MakepadOS's core only.
+[dependencies]
+makepad-os-core = { path = "../../core" }

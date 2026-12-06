@@ -1,0 +1,13 @@
+[package]
+name = "makepad-os-desklink"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS remote desktop server and H.264 screen encoder"
+publish = false
+
+[dependencies]
+makepad-os-net = { path = "../net" }
+
+[dev-dependencies]
+makepad-desk-link = { path = "../../../libs/desk_link" }

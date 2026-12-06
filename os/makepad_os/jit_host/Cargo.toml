@@ -1,0 +1,43 @@
+# Standalone workspace: MakepadOS's resident JIT image, `makepad-jit`. A Linux x86-64 build of
+# the Relax compiler with the system's own prebuilt std, linked statically at 1 GiB against
+# std_shim instead of a C library. The kernel loads it and calls its entry with the
+# KernelPalTable. Always build from this directory with
+# `cargo build --release --target x86_64-unknown-linux-gnu`, so .cargo/config.toml here applies
+# and build scripts get no target flags.
+[workspace]
+
+[package]
+name = "makepad-os-jit-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS resident JIT image"
+publish = false
+
+[[bin]]
+name = "makepad-jit"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+makepad-os-core = { path = "../core", features = ["alloc"] }
+makepad-os-std-shim = { path = "../std_shim" }
+relax-compiler = { path = "../../../libs/relax/compiler", features = ["makepados"] }
+# Slice 3B: the NVIDIA driver, and the SASS compiler and shader IR the gate compiles with.
+makepad-os-nv = { path = "../nv" }
+makepad-os-nv-sass = { path = "../nv_sass" }
+makepad-shader = { path = "../../../platform/shader" }
+# Slice 6C: the HAL below Cx, its core alone (`--cfg makepad_os` in .cargo/config.toml).
+makepad-hal = { path = "../../../platform/hal" }
+makepad-platform = { path = "../../../platform" }
+makepad-draw = { path = "../../../draw" }
+makepad-widgets = { path = "../../../widgets", default-features = false }
+
+[profile.release]
+panic = "unwind"
+opt-level = 2
+lto = false
+debug = false
+strip = "debuginfo"
+incremental = false

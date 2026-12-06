@@ -36,6 +36,7 @@ const CAPTURE_GAP_SAMPLES: usize = 128 * AEC_SAMPLE_RATE / 1000;
 /// A participant's voice marks, written by whichever callback hears them, read by the UI.
 #[derive(Default)]
 pub struct VoiceMarks {
+    pub(super) standby_us: AtomicU64,
     level: AtomicU32,
     talking: AtomicBool,
 }
@@ -116,6 +117,7 @@ struct Slot {
 /// reader). Its slots are atomics, so it needs no `unsafe`: the head's release store publishes a
 /// slot's contents, the tail's release store gives the slot back.
 struct VoiceQueue {
+    soft_muted: Arc<AtomicBool>,
     loss: AtomicU8,
     tap_on: AtomicBool,
     tap: OnceLock<TapRing>,
@@ -134,9 +136,9 @@ pub struct VoiceFrame {
 }
 
 impl VoiceQueue {
-    fn new() -> Self {
+    fn new(soft_muted: Arc<AtomicBool>) -> Self {
         let slot = || Slot { meta: AtomicU64::new(0), capture_us: AtomicU64::new(0), words: std::array::from_fn(|_| AtomicU64::new(0)) };
-        VoiceQueue { loss: 0.into(), tap_on: AtomicBool::new(false), tap: OnceLock::new(), slots: (0..QUEUE).map(|_| slot()).collect(), head: AtomicUsize::new(0), tail: AtomicUsize::new(0), dropped: AtomicU64::new(0) }
+        VoiceQueue { soft_muted, loss: 0.into(), tap_on: AtomicBool::new(false), tap: OnceLock::new(), slots: (0..QUEUE).map(|_| slot()).collect(), head: AtomicUsize::new(0), tail: AtomicUsize::new(0), dropped: AtomicU64::new(0) }
     }
 
     fn push(&self, frame: VoiceFrame, payload: &[u8]) {
@@ -158,6 +160,11 @@ impl VoiceQueue {
     }
 
     fn pop(&self, payload: &mut Vec<u8>) -> Option<VoiceFrame> {
+        if self.soft_muted.load(Ordering::Acquire) {
+            // Discard any pre-mute backlog on the consumer side of the SPSC ring.
+            self.tail.store(self.head.load(Ordering::Acquire), Ordering::Release);
+            return None
+        }
         let tail = self.tail.load(Ordering::Relaxed);
         if tail == self.head.load(Ordering::Acquire) {
             return None;
@@ -211,18 +218,44 @@ impl TapRing {
     }
 
     fn push(&self, f: &makepad_teamtalk::Frame<'_>, flags: u8) {
+        self.push_samples(f.samples, flags, f.capture_us);
+    }
+
+    /// The single writer's side: one frame of up to VOICE_FRAME samples (none for silence).
+    fn push_samples(&self, samples: &[f32], flags: u8, capture_us: u64) {
         let head = self.head.load(Ordering::Relaxed);
         if head.wrapping_sub(self.tail.load(Ordering::Acquire)) >= TAP_FRAMES {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let slot = &self.slots[head % TAP_FRAMES];
-        for (word, sample) in slot.samples.iter().zip(f.samples) {
+        for (word, sample) in slot.samples.iter().zip(samples) {
             word.store(sample.to_bits(), Ordering::Relaxed);
         }
         slot.flags.store(flags, Ordering::Relaxed);
-        slot.capture_us.store(f.capture_us, Ordering::Relaxed);
+        slot.capture_us.store(capture_us, Ordering::Relaxed);
         self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    /// The single reader's side: the frame at `next`, if the writer has published it.
+    fn read(&self, next: &mut usize, samples: &mut Vec<f32>) -> Option<TapFrame> {
+        samples.clear();
+        if *next == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = &self.slots[*next % TAP_FRAMES];
+        let flags = slot.flags.load(Ordering::Relaxed);
+        let frame = TapFrame {
+            silent: flags & voice_flags::SILENT != 0,
+            talk_start: flags & voice_flags::TALK_START != 0,
+            capture_us: slot.capture_us.load(Ordering::Relaxed),
+        };
+        if !frame.silent {
+            samples.extend(slot.samples.iter().map(|word| f32::from_bits(word.load(Ordering::Relaxed))));
+        }
+        *next = next.wrapping_add(1);
+        self.tail.store(*next, Ordering::Release);
+        Some(frame)
     }
 }
 
@@ -244,23 +277,7 @@ impl TranscriptTap {
     pub fn pop(&self, samples: &mut Vec<f32>) -> Option<TapFrame> {
         samples.clear();
         let ring = self.queue.tap.get()?;
-        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        if *next == ring.head.load(Ordering::Acquire) {
-            return None;
-        }
-        let slot = &ring.slots[*next % TAP_FRAMES];
-        let flags = slot.flags.load(Ordering::Relaxed);
-        let frame = TapFrame {
-            silent: flags & voice_flags::SILENT != 0,
-            talk_start: flags & voice_flags::TALK_START != 0,
-            capture_us: slot.capture_us.load(Ordering::Relaxed),
-        };
-        if !frame.silent {
-            samples.extend(slot.samples.iter().map(|word| f32::from_bits(word.load(Ordering::Relaxed))));
-        }
-        *next = next.wrapping_add(1);
-        ring.tail.store(*next, Ordering::Release);
-        Some(frame)
+        ring.read(&mut self.next.lock().unwrap_or_else(|e| e.into_inner()), samples)
     }
 
     /// Frames the callback dropped because the tap was full.
@@ -272,6 +289,111 @@ impl TranscriptTap {
 impl Drop for TranscriptTap {
     fn drop(&mut self) {
         self.set_on(false);
+    }
+}
+
+/// One remote voice's 16 kHz transcript ring and switch. The sound worker is its only writer, the
+/// newest [`PeerTranscriptTap`] its only reader. It exists only once remote transcription was
+/// switched on for this voice: a call that never transcribes allocates none.
+pub(super) struct PeerTap {
+    on: AtomicBool,
+    /// The reader that owns the switch; an older reader dropped late leaves a newer one on.
+    reader: AtomicU64,
+    ring: TapRing,
+}
+
+impl PeerTap {
+    pub(super) fn new() -> Self {
+        Self { on: AtomicBool::new(false), reader: AtomicU64::new(0), ring: TapRing::new() }
+    }
+
+    pub(super) fn is_on(&self) -> bool { self.on.load(Ordering::Acquire) }
+
+    /// Stops writing at once, whichever reader holds the tap.
+    pub(super) fn switch_off(&self) { self.on.store(false, Ordering::Release); }
+}
+
+/// The transcriber's end of one remote participant's decoded voice: 20 ms frames of 320 samples
+/// at 16 kHz, filtered and decimated from the 48 kHz decoder output. Same ring as the local
+/// [`TranscriptTap`]; a slow reader loses frames (counted), never stalls the call.
+pub struct PeerTranscriptTap {
+    tap: Arc<PeerTap>,
+    reader: u64,
+    next: Mutex<usize>,
+}
+
+impl PeerTranscriptTap {
+    /// A new reader of `tap`, switched on, starting at the newest frame: frames from an earlier
+    /// stretch of transcription never reach it.
+    pub(super) fn open(tap: &Arc<PeerTap>) -> Self {
+        let reader = tap.reader.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let head = tap.ring.head.load(Ordering::Acquire);
+        tap.ring.tail.store(head, Ordering::Release);
+        tap.on.store(true, Ordering::Release);
+        Self { tap: tap.clone(), reader, next: Mutex::new(head) }
+    }
+
+    fn current(&self) -> bool { self.tap.reader.load(Ordering::Acquire) == self.reader }
+
+    /// Enables or disables writing this peer's frames. A reader replaced by a newer one has no say.
+    pub fn set_on(&self, on: bool) {
+        if self.current() { self.tap.on.store(on, Ordering::Release); }
+    }
+
+    /// Clears `samples`, then fills it with VOICE_FRAME samples for speech or none for silence.
+    pub fn pop(&self, samples: &mut Vec<f32>) -> Option<TapFrame> {
+        self.tap.ring.read(&mut self.next.lock().unwrap_or_else(|e| e.into_inner()), samples)
+    }
+
+    /// Frames the sound worker dropped because this tap was full.
+    pub fn dropped(&self) -> u64 {
+        self.tap.ring.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for PeerTranscriptTap {
+    fn drop(&mut self) {
+        self.set_on(false);
+    }
+}
+
+/// Half-width of the decimation filter; it spans 2 * DECIMATE_HALF + 1 = 7 taps.
+const DECIMATE_HALF: usize = 3;
+/// A symmetric 7-tap low-pass (Hann-windowed sinc, cut-off 7 kHz at 48 kHz, unity DC gain):
+/// the centre tap, then the pairs at distance 1, 2 and 3.
+const DECIMATE_TAPS: [f32; DECIMATE_HALF + 1] = [0.328_21, 0.242_68, 0.086_52, 0.006_70];
+
+/// 48 kHz to 16 kHz, 3:1, with the filter's last six inputs carried across frames.
+#[derive(Default)]
+struct Decimator {
+    history: [f32; 2 * DECIMATE_HALF],
+    /// The history holds real audio (not zeros from a reset).
+    warm: bool,
+}
+
+impl Decimator {
+    fn reset(&mut self) {
+        self.history = [0.0; 2 * DECIMATE_HALF];
+        self.warm = false;
+    }
+
+    /// One decoded frame (960 samples) into one tap frame (320 samples). O(1) per sample: seven
+    /// multiply-adds per output.
+    fn run(&mut self, input: &[f32; OPUS_FRAME], out: &mut [f32; VOICE_FRAME]) {
+        const H: usize = 2 * DECIMATE_HALF;
+        let mut buf = [0.0f32; OPUS_FRAME + H];
+        buf[..H].copy_from_slice(&self.history);
+        buf[H..].copy_from_slice(input);
+        for (m, y) in out.iter_mut().enumerate() {
+            let c = 3 * m + DECIMATE_HALF;
+            let mut acc = DECIMATE_TAPS[0] * buf[c];
+            for (k, h) in DECIMATE_TAPS.iter().enumerate().skip(1) {
+                acc += h * (buf[c - k] + buf[c + k]);
+            }
+            *y = acc;
+        }
+        self.history.copy_from_slice(&buf[OPUS_FRAME..]);
+        self.warm = true;
     }
 }
 
@@ -444,8 +566,13 @@ pub fn voice_in(clock: Instant, muted: Arc<AtomicBool>, marks: Arc<VoiceMarks>) 
 }
 
 pub fn voice_in_with_aec(clock: Instant, muted: Arc<AtomicBool>, marks: Arc<VoiceMarks>, render_ref: Option<Arc<RenderRefRing>>) -> (VoiceIn, VoiceFrames) {
+    voice_in_gated(clock, muted, marks, render_ref, Arc::default())
+}
+
+pub(super) fn voice_in_gated(clock: Instant, muted: Arc<AtomicBool>, marks: Arc<VoiceMarks>, render_ref: Option<Arc<RenderRefRing>>,
+    soft_muted: Arc<AtomicBool>) -> (VoiceIn, VoiceFrames) {
     let aec = render_ref.map(|ring| Box::new(AecCapture::new(ring)));
-    let queue = Arc::new(VoiceQueue::new());
+    let queue = Arc::new(VoiceQueue::new(soft_muted));
     let framer = Framer::new(FramerConfig { out_rate: VOICE_RATE, frame_samples: VOICE_FRAME, gate_threshold_rms: 0.01, gate_hangover_ms: 200 })
         .expect("the voice frame size is valid");
     let input = VoiceIn { aec, framer, encoder: VoiceEncoder::new(), payload: Vec::with_capacity(WORDS * 8), queue: queue.clone(), marks, muted, clock };
@@ -459,6 +586,16 @@ impl VoiceIn {
         now.saturating_sub((frames as f64 * 1e6 / rate.max(1.0)) as u64)
     }
 
+    // Standby samples never enter a resampler or partial encoder frame, even across unmute.
+    fn meter_only(&mut self, rate: f64, mono: impl ExactSizeIterator<Item = f32>) {
+        let n = mono.len();
+        if n == 0 { return }
+        let level = (mono.map(|x| x * x).sum::<f32>() / n as f32).sqrt().min(1.0);
+        self.marks.set(level, false);
+        self.marks.standby_us.fetch_add((n as f64 * 1e6 / rate.max(1.0)).round() as u64, Ordering::Relaxed);
+        self.encoder.restart = true;
+    }
+
     fn begin(&mut self) -> bool {
         let muted = self.muted.load(Ordering::Acquire);
         self.framer.set_muted(muted);
@@ -466,6 +603,10 @@ impl VoiceIn {
     }
 
     pub fn push_mono(&mut self, rate: f64, samples: &[f32]) {
+        if self.queue.soft_muted.load(Ordering::Acquire) {
+            self.meter_only(rate, samples.iter().copied());
+            return
+        }
         let muted = self.begin();
         let block_us = self.block_us(rate, samples.len());
         let (encoder, payload, queue, marks) = (&mut self.encoder, &mut self.payload, &*self.queue, &*self.marks);
@@ -479,6 +620,12 @@ impl VoiceIn {
 
     /// A channel-major block (`AudioBuffer`'s layout), folded to mono.
     pub fn push_planar(&mut self, rate: f64, frames: usize, channels: usize, data: &[f32]) {
+        if self.queue.soft_muted.load(Ordering::Acquire) {
+            let channels = channels.max(1);
+            if frames > data.len() / channels { return }
+            self.meter_only(rate, (0..frames).map(|i| (0..channels).map(|c| data[c * frames + i]).sum::<f32>() / channels as f32));
+            return
+        }
         let muted = self.begin();
         let block_us = self.block_us(rate, frames);
         let (encoder, payload, queue, marks) = (&mut self.encoder, &mut self.payload, &*self.queue, &*self.marks);
@@ -495,6 +642,11 @@ impl VoiceIn {
     }
 
     pub fn push_interleaved(&mut self, rate: f64, channels: usize, data: &[f32]) {
+        if self.queue.soft_muted.load(Ordering::Acquire) {
+            let channels = channels.max(1);
+            self.meter_only(rate, data.chunks_exact(channels).map(|s| s.iter().sum::<f32>() / channels as f32));
+            return
+        }
         let muted = self.begin();
         let block_us = self.block_us(rate, data.len() / channels.max(1));
         let (encoder, payload, queue, marks) = (&mut self.encoder, &mut self.payload, &*self.queue, &*self.marks);
@@ -557,6 +709,7 @@ impl VoiceEncoder {
 }
 
 fn emit(encoder: &mut VoiceEncoder, payload: &mut Vec<u8>, queue: &VoiceQueue, marks: &VoiceMarks, f: &makepad_teamtalk::Frame<'_>) {
+    if queue.soft_muted.load(Ordering::Acquire) { return }
     // A gate can reopen immediately after its voiced, faded closing frame.
     encoder.restart |= f.talk_start;
     let flags = encoder.encode(f.samples, queue.loss.load(Ordering::Relaxed), payload);
@@ -582,24 +735,53 @@ pub struct VoiceDecoder {
     voiced: bool,
     pcm: [f32; OPUS_FRAME],
     slot: [i16; OPUS_FRAME],
+    /// Runs only while a transcript tap is on for this voice.
+    decimator: Decimator,
+    tapped: [f32; VOICE_FRAME],
 }
 
 impl Default for VoiceDecoder {
     fn default() -> Self {
         Self { opus: Box::new(Decoder::new(Channels::Mono)), next: None, voiced: false,
-            pcm: [0.0; OPUS_FRAME], slot: [0; OPUS_FRAME] }
+            pcm: [0.0; OPUS_FRAME], slot: [0; OPUS_FRAME], decimator: Decimator::default(), tapped: [0.0; VOICE_FRAME] }
     }
 }
 
+/// Where the sound worker copies one voice for transcription, and the time it stamps on it.
+pub(super) struct TapWrite<'a> {
+    pub tap: &'a PeerTap,
+    pub now_us: u64,
+}
+
 impl VoiceDecoder {
-    fn write_pcm(&mut self, ring: &JitterRing, seq: u32) {
+    fn write_pcm(&mut self, ring: &JitterRing, bridge_ring: Option<&JitterRing>, tap: Option<&TapWrite>, seq: u32, flags: u8) {
         for (slot, &sample) in self.slot.iter_mut().zip(&self.pcm) {
             *slot = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
         }
         ring.insert(seq, &self.slot, false);
+        if let Some(bridge) = bridge_ring { bridge.insert(seq, &self.slot, false); }
+        if let Some(t) = tap {
+            if flags & voice_flags::TALK_START != 0 { self.decimator.reset(); }
+            self.decimator.run(&self.pcm, &mut self.tapped);
+            t.tap.ring.push_samples(&self.tapped, flags & voice_flags::TALK_START, t.now_us);
+        }
     }
 
     pub fn insert(&mut self, ring: &JitterRing, seq: u32, flags: u8, payload: &[u8]) -> VoiceDecode {
+        self.insert_with_bridge(ring, None, seq, flags, payload)
+    }
+
+    pub(super) fn insert_with_bridge(&mut self, ring: &JitterRing, bridge_ring: Option<&JitterRing>,
+        seq: u32, flags: u8, payload: &[u8]) -> VoiceDecode {
+        self.insert_with_tap(ring, bridge_ring, None, seq, flags, payload)
+    }
+
+    /// As [`VoiceDecoder::insert_with_bridge`], also copying the decoded voice at 16 kHz into a
+    /// transcript tap when one is on. With no tap the filter does no work and keeps no history.
+    pub(super) fn insert_with_tap(&mut self, ring: &JitterRing, bridge_ring: Option<&JitterRing>, tap: Option<TapWrite>,
+        seq: u32, flags: u8, payload: &[u8]) -> VoiceDecode {
+        let tap = tap.as_ref();
+        if tap.is_none() && self.decimator.warm { self.decimator.reset(); }
         let next = self.next.unwrap_or(seq);
         let gap = seq.wrapping_sub(next) as i32;
         let mut result = VoiceDecode::default();
@@ -622,15 +804,20 @@ impl VoiceDecoder {
         if self.voiced && (1..=3).contains(&gap) {
             for i in 0..gap as u32 {
                 self.opus.conceal(OPUS_FRAME, &mut self.pcm);
-                self.write_pcm(ring, next.wrapping_add(i));
+                self.write_pcm(ring, bridge_ring, tap, next.wrapping_add(i), 0);
             }
             result.concealed = gap as u32;
         }
         self.voiced = !silent;
         if silent {
             ring.insert(seq, &self.slot, true);
+            if let Some(bridge) = bridge_ring { bridge.insert(seq, &self.slot, true); }
+            if let Some(t) = tap {
+                self.decimator.reset();
+                t.tap.ring.push_samples(&[], voice_flags::SILENT, t.now_us);
+            }
         } else if self.opus.decode(payload, &mut self.pcm) == Ok(OPUS_FRAME) {
-            self.write_pcm(ring, seq);
+            self.write_pcm(ring, bridge_ring, tap, seq, flags);
         } else {
             self.opus.reset();
             self.voiced = false;
@@ -916,6 +1103,33 @@ mod tests {
             assert_eq!(self.decoder.insert(&self.ring, seq, flags, &self.packet), VoiceDecode::default());
             level
         }
+    }
+
+    #[test]
+    fn native_opt_in_soft_mute_meters_local_level_with_zero_packets_sent() {
+        let soft = Arc::new(AtomicBool::new(true));
+        let marks = Arc::new(VoiceMarks::default());
+        let (mut input, mut frames) = voice_in_gated(Instant::now(), Arc::new(true.into()), marks.clone(), None, soft.clone());
+        let tap = frames.transcript_tap().unwrap();
+        tap.set_on(true);
+        let samples = [0.25; VOICE_FRAME * 2];
+        input.push_mono(VOICE_RATE, &samples);
+        input.push_planar(VOICE_RATE, VOICE_FRAME, 2, &samples);
+        input.push_interleaved(VOICE_RATE, 2, &samples);
+        assert_eq!(marks.level(), 0.25);
+        assert_eq!(marks.standby_us.load(Ordering::Relaxed), 80_000);
+        assert_eq!(input.framer.frames_out(), 0);
+        assert!(frames.pop(&mut Vec::new()).is_none());
+        assert!(tap.pop(&mut Vec::new()).is_none());
+        soft.store(false, Ordering::Release);
+        input.muted.store(false, Ordering::Release);
+        input.push_mono(VOICE_RATE, &samples);
+        assert!(frames.pop(&mut Vec::new()).is_some());
+        input.push_mono(VOICE_RATE, &samples);
+        soft.store(true, Ordering::Release);
+        assert!(frames.pop(&mut Vec::new()).is_none(), "mute also fences queued microphone frames");
+        soft.store(false, Ordering::Release);
+        assert!(frames.pop(&mut Vec::new()).is_none(), "unmute cannot replay discarded audio");
     }
 
     #[test]

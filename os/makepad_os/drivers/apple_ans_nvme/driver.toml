@@ -1,0 +1,27 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "apple_ans_nvme"
+crate = "makepad-os-driver-apple-ans-nvme"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Real register access is volatile MMIO (src/mmio.rs).
+allow_unsafe = true
+# The internal SSD holds the MakepadOS store: needed before the root file system.
+load_stage = "boot"
+
+[match]
+dtb_compatible = ["apple,nvme-ans2"]
+
+[capabilities]
+# The NVMe block and the ANS coprocessor's ASC block come from the node's `reg`; the ANS
+# firmware is booted through the RTKit driver and its queues are mapped through the SART/DART.
+mmio = "dtb"
+irq = true
+dma = "coherent"
+storage = true
+# Writes go only to the one verified MakepadOS store partition; a disk without one (macOS,
+# APFS, any other GPT) is read-only.
+write_policy = "makepados-store-partition-only"

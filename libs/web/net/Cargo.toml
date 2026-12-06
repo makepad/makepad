@@ -1,0 +1,14 @@
+[package]
+name = "makepad-web-net"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust WHATWG URL, HTTP/1.1, Fetch, cookies, CORS, and storage for the MakepadOS Web Browser"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+makepad-network = { path = "../../../platform/network" }
+makepad-fast-inflate = { path = "../../fast_inflate" }
+brotli-decompressor = { path = "../../brotli/brotli-decompressor" }
+makepad-zstd-decode = { path = "../../zstd_decode" }
+makepad-base64 = { path = "../../base64" }
+makepad-civil-time = { path = "../../civil_time" }

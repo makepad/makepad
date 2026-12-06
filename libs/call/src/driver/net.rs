@@ -1,18 +1,19 @@
 //! The network worker: the call's mesh, every participant's link, the voice ring from the input
 //! callback, encoded video from the encoder, and whole frames to the decoder.
 
+use super::bridge::VoiceBridge;
 use super::decode::Decoders;
 use super::encode::Encoded;
 use super::share_audio::{rung_wire_bps, ShareSound, StreamPacket, GROUP_SLOTS, RUNGS};
 use super::sound::{Pending, SoundJob, SoundWorker, VoiceDecodeCounts, VoiceDest, SOUND_PENDING_MAX, VOICE_PENDING_MAX};
-use super::voice::{AudioLevels, MixControl, SourceLevel, VoiceFrames, VoiceMarks};
-use super::{CallConfig, CallEvent, NetCommand, PeerId, PeerStats, Received, Shared, UiMsg};
+use super::voice::{AudioLevels, MixControl, PeerTap, PeerTranscriptTap, SourceLevel, VoiceFrames, VoiceMarks};
+use super::{CallConfig, CallEvent, GuestMediaMode, NetCommand, PeerId, PeerStats, Received, Shared, UiMsg};
 use super::{EncodedSource, VideoCaps, View};
 use crate::guard::{estimate_for, share_frame_bits, video_ask, VOICE_BPS};
 use crate::mesh::{MediaState, Mesh};
 use crate::session::{sender_tag, Event, Peer, ReceiveOutcome};
 use crate::wire::{share_sound_flags, stream, voice_flags, Header, Voice};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,17 @@ struct ReceivedAudio {
     level: Arc<SourceLevel>,
 }
 
+impl ReceivedAudio {
+    fn stop_bridging(&mut self) {
+        if self.dest.bridge_ring.get().is_none() { return }
+        // Jobs already queued finish against the old destination. The speaker keeps the same
+        // ring and decoder history, while future packets no longer feed the bridge.
+        let next = Arc::new(self.dest.unbridged());
+        let old = std::mem::replace(&mut self.dest, next.clone());
+        let _ = self.jobs.send(SoundJob::MoveVoice(old, next));
+    }
+}
+
 #[derive(Default)]
 struct VoiceCounts {
     decoded: Arc<VoiceDecodeCounts>,
@@ -67,7 +79,20 @@ impl Drop for ReceivedAudio {
     }
 }
 
+/// With a sender: switch this voice's tap on and hand a fresh reader over (allocating the tap
+/// once). Without: switch it off. A reader the receiver no longer takes switches itself off.
+fn offer_transcript_tap(taps: &Option<Sender<(PeerId, PeerTranscriptTap)>>, id: PeerId, dest: &VoiceDest) {
+    match taps {
+        Some(tx) => {
+            let tap = dest.tap.get_or_init(|| Arc::new(PeerTap::new()));
+            let _ = tx.send((id, PeerTranscriptTap::open(tap)));
+        }
+        None => if let Some(tap) = dest.tap.get() { tap.switch_off(); },
+    }
+}
+
 struct SendAudio {
+    rebase: bool,
     next_loss_at: u64,
     frames: VoiceFrames,
     seq_base: u32,
@@ -390,6 +415,8 @@ impl Drop for Share {
 
 struct NetPeer {
     id: PeerId,
+    media_mode: Option<GuestMediaMode>,
+    sharing: bool,
     tag: u16,
     voice: bool,
     view: View,
@@ -479,6 +506,7 @@ impl NetPeer {
 
 #[derive(Default)]
 struct NetState {
+    relay_packets: Vec<Vec<u8>>,
     events: Vec<(PeerId, Event)>,
     out: Vec<(PeerId, Vec<u8>)>,
     payload: Vec<u8>,
@@ -494,6 +522,8 @@ pub(super) struct Net {
     decoders: Decoders,
     audio: Option<SendAudio>,
     next_audio_seq: u32,
+    voice_bridge: VoiceBridge,
+    share_relays: BTreeMap<PeerId, Vec<(PeerId, bool)>>,
     spawn: super::Spawn,
     mix: Option<MixControl>,
     share: Option<Share>,
@@ -501,6 +531,8 @@ pub(super) struct Net {
     share_sound_rung: Option<usize>,
     next_sound_seq: Option<u32>,
     sound_worker: SoundWorker,
+    /// Where each remote voice's transcript tap goes while remote transcription is on.
+    transcript_taps: Option<Sender<(PeerId, PeerTranscriptTap)>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     ui: Sender<UiMsg>,
     signal: Arc<dyn Fn() + Send + Sync>,
@@ -536,6 +568,8 @@ impl Net {
             decoders,
             audio: None,
             next_audio_seq: 0,
+            voice_bridge: Default::default(),
+            share_relays: BTreeMap::new(),
             spawn: config.spawn.clone(),
             mix: None,
             share: None,
@@ -543,6 +577,7 @@ impl Net {
             share_sound_rung: config.share_sound_rung.map(|rung| rung.min(RUNGS - 1)),
             next_sound_seq: None,
             sound_worker,
+            transcript_taps: None,
             wake: Arc::new(move || super::ring(&doorbell)),
             ui,
             signal,
@@ -617,7 +652,7 @@ impl Net {
 
     fn command(&mut self, command: NetCommand, events: &mut Vec<(PeerId, Event)>) {
         match command {
-            NetCommand::Join { join, shaped, call_id, voice, watching, marks, levels } => {
+            NetCommand::Join { join, shaped, call_id, voice, watching, media_mode, marks, levels } => {
                 let rejoin = self.mesh.peer(&join.peer).and_then(|p| p.rate_seed());
                 self.leave(join.peer, events);
                 let cid = call_id.unwrap_or(self.call_id);
@@ -635,6 +670,7 @@ impl Net {
                 }
                 self.peers.push(NetPeer {
                     id: join.peer,
+                    media_mode, sharing: watching,
                     view: View::default(), keys_at_open: 0,
                     sound: false, sound_rung: SoundRung { index: self.share_sound_rung.unwrap_or(0), ..SoundRung::default() },
                     sound_pinned: self.share_sound_rung.is_some(),
@@ -666,12 +702,27 @@ impl Net {
                     p.voice = on;
                     self.mesh.set_voice(&peer, on);
                     if !on {
+                        self.voice_bridge.forget(peer);
                         p.audio = None;
                         p.backlog.retain(|(_, d)| Header::parse(d).is_none_or(|(h, _)| h.stream != stream::VOICE));
                         self.update_mix();
                     }
                 }
             }
+            NetCommand::PeerMediaMode { peer, mode } => {
+                if let Some(p) = self.peers.iter_mut().find(|p| p.id == peer && p.media_mode != mode) {
+                    p.media_mode = mode;
+                    self.voice_bridge.forget(peer);
+                    if mode == Some(GuestMediaMode::DirectMesh) {
+                        if let Some(audio) = &mut p.audio { audio.stop_bridging(); }
+                        // Already mixed packets can contain this peer as a source or a recipient.
+                        for p in &mut self.peers {
+                            p.backlog.retain(|(_, d)| Header::parse(d).is_none_or(|(h, _)| h.stream != stream::VOICE));
+                        }
+                    }
+                }
+            }
+            NetCommand::ShareRelay { source, viewers } => self.set_share_relay(source, viewers),
             NetCommand::Rekey { peer, key_id, send, recv } => {
                 if let Some(p) = self.mesh.peer(&peer) {
                     if let Err(e) = p.install_send_secret(key_id, &send).and_then(|()| p.install_recv_secret(key_id, &recv)) {
@@ -683,7 +734,10 @@ impl Net {
                 if let Some(old) = &mut self.mix { old.set(std::iter::empty()); }
                 self.mix = mix;
                 self.audio = None;
-                for p in &mut self.peers { p.audio = None; }
+                if !self.bridged_voice_active() {
+                    for p in &mut self.peers { p.audio = None; }
+                }
+                self.voice_bridge.reset_local();
                 self.update_mix();
             }
             NetCommand::Share(source) => {
@@ -715,16 +769,18 @@ impl Net {
                     p.listening = generation;
                     p.listen = None;
                     p.sound_pending = Pending::new(id, "share sound", SOUND_PENDING_MAX);
-                    self.mesh.peer(&id).unwrap().receive_sound(generation.is_some());
+                    self.sync_peer_share_receive(id);
                 }
             }
             NetCommand::BeginWatch(id) => {
-                if let Some(peer) = self.mesh.peer(&id) { peer.receive_share(true); }
+                if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) { p.sharing = true; }
+                self.sync_peer_share_receive(id);
             }
             NetCommand::Watch(id, view) => {
                 if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
                     p.watch.set(self.shared.now_us(), view);
-                    self.mesh.peer(&id).unwrap().receive_share(view.open());
+                    p.sharing = view.open();
+                    self.sync_peer_share_receive(id);
                     if !view.open() { self.decoders.close(id, stream::SHARE); }
                 }
             }
@@ -747,8 +803,14 @@ impl Net {
                     p.view = view;
                 }
             }
+            NetCommand::RemoteTranscriptTaps(taps) => {
+                self.transcript_taps = taps;
+                for p in &self.peers {
+                    if let Some(audio) = &p.audio { offer_transcript_tap(&self.transcript_taps, p.id, &audio.dest); }
+                }
+            }
             NetCommand::VoiceSource(frames) => {
-                self.audio = Some(SendAudio { frames, seq_base: self.next_audio_seq, last_sent: None, next_loss_at: 0 });
+                self.audio = Some(SendAudio { frames, seq_base: self.next_audio_seq, rebase: false, last_sent: None, next_loss_at: 0 });
             }
             NetCommand::Leave(peer) => {
                 self.leave(peer, events);
@@ -760,6 +822,16 @@ impl Net {
     /// Ends this peer's session. What that session queued in this wake goes with it.
     fn leave(&mut self, peer: PeerId, events: &mut Vec<(PeerId, Event)>) {
         events.retain(|(id, _)| *id != peer);
+        self.voice_bridge.forget(peer);
+        if self.share_relays.contains_key(&peer) { self.set_share_relay(peer, Vec::new()); }
+        let mut changed = Vec::new();
+        for (&source, viewers) in &mut self.share_relays {
+            let before = viewers.len();
+            viewers.retain(|&(id, _)| id != peer);
+            if viewers.len() != before { changed.push(source); }
+        }
+        self.share_relays.retain(|_, viewers| !viewers.is_empty());
+        for source in changed { self.sync_peer_share_receive(source); }
         self.mesh.leave(&peer);
         self.decoders.leave(peer);
         if let Some(i) = self.peers.iter().position(|p| p.id == peer) {
@@ -768,6 +840,38 @@ impl Net {
                 cap.store(0, Ordering::Relaxed);
             }
         }
+    }
+
+    fn sync_peer_share_receive(&mut self, id: PeerId) {
+        let Some(p) = self.peers.iter().find(|p| p.id == id) else { return };
+        let Some(peer) = self.mesh.peer(&id) else { return };
+        let viewers = self.share_relays.get(&id);
+        peer.receive_share(p.sharing || viewers.is_some_and(|v| !v.is_empty()));
+        peer.receive_sound(p.listening.is_some() || viewers.is_some_and(|v| v.iter().any(|&(_, sound)| sound)));
+    }
+
+    fn set_share_relay(&mut self, source: PeerId, mut viewers: Vec<(PeerId, bool)>) {
+        viewers.retain(|&(id, _)| id != source);
+        for &(id, had_sound) in self.share_relays.get(&source).into_iter().flatten() {
+            let wanted = viewers.iter().find(|&&(v, _)| v == id);
+            if wanted.is_none() {
+                if let Some(peer) = self.mesh.peer(&id) { peer.stop_share(); }
+            }
+            if wanted.is_none() || had_sound && wanted.is_some_and(|v| !v.1) {
+                if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+                    p.backlog.retain(|(_, d)| Header::parse(d).is_none_or(|(h, _)|
+                        h.stream != stream::SHARE_AUDIO && (wanted.is_some() || h.stream != stream::SHARE)));
+                }
+            }
+        }
+        if viewers.is_empty() { self.share_relays.remove(&source); }
+        else { self.share_relays.insert(source, viewers); }
+        self.sync_peer_share_receive(source);
+    }
+
+    fn bridged_voice_active(&self) -> bool {
+        let mut active = self.peers.iter().filter(|p| p.voice && !p.gone && p.media_mode != Some(GuestMediaMode::DirectMesh));
+        active.clone().take(2).count() == 2 && active.any(|p| p.media_mode == Some(GuestMediaMode::HostBridged))
     }
 
     fn update_mix(&mut self) {
@@ -931,7 +1035,7 @@ impl Net {
     }
 
     fn next_wake_us(&self) -> Option<u64> {
-        self.mesh.peers().filter_map(|(_, p)| p.next_send_us()).min()
+        self.mesh.peers().filter_map(|(_, p)| p.next_send_us()).chain(self.voice_bridge.next_tick_us).min()
     }
 
     fn step(
@@ -959,6 +1063,21 @@ impl Net {
         let now = self.shared.now_us();
         self.expire_early(now);
         let mut mix_changed = false;
+        let bridging = self.bridged_voice_active();
+        if bridging {
+            if self.voice_bridge.next_tick_us.is_none() {
+                self.voice_bridge.start(now);
+                for p in self.peers.iter().filter(|p| p.voice && !p.gone && p.media_mode != Some(GuestMediaMode::DirectMesh)) {
+                    if let Some(a) = &p.audio { a.dest.bridge_ring.get_or_init(Arc::default); }
+                }
+            }
+        } else if self.voice_bridge.next_tick_us.is_some() {
+            self.voice_bridge = VoiceBridge::default();
+            if let Some(source) = &mut self.audio { source.rebase = true; }
+            for p in &mut self.peers {
+                if let Some(a) = &mut p.audio { a.stop_bridging(); }
+            }
+        }
         for (id, e) in state.events.drain(..) {
             let Some(p) = self.peers.iter_mut().find(|p| p.id == id) else { continue };
             if !std::mem::replace(&mut p.heard, true) {
@@ -967,6 +1086,15 @@ impl Net {
             }
             match e {
                 Event::ShareSound { seq, flags, payload, capture_us } => {
+                    if let Some(viewers) = self.share_relays.get(&id) {
+                        let voice = Voice { seq, flags, capture_us, payload: &payload };
+                        for &(viewer, sound) in viewers {
+                            if !sound { continue; }
+                            if let Some(peer) = self.mesh.peer(&viewer) {
+                                if let Ok(d) = peer.send_share_sound(now, &voice, false) { state.out.push((viewer, d)); }
+                            }
+                        }
+                    }
                     let Some(generation) = p.listening else { continue };
                     let first = p.listen.is_none();
                     let sound = p.listen.get_or_insert_with(Arc::default);
@@ -985,17 +1113,22 @@ impl Net {
                     }
                 }
                 Event::Voice { seq, flags, payload, .. } => {
-                    if self.mix.is_none() || !p.voice { continue; }
+                    let bridge_input = bridging && p.media_mode != Some(GuestMediaMode::DirectMesh);
+                    if self.mix.is_none() && !bridge_input || !p.voice || p.gone { continue; }
+                    let fresh = p.audio.is_none();
                     let audio = p.audio.get_or_insert_with(|| {
                         self.sound_worker.start(&self.spawn, &self.shared, &self.ui, &self.signal, self.wake.clone());
                         mix_changed = true;
                         ReceivedAudio {
-                            dest: Arc::new(VoiceDest { ring: Arc::default(), counts: p.voice_counts.decoded.clone() }),
+                            dest: Arc::new(VoiceDest::new(Arc::default(), p.voice_counts.decoded.clone())),
                             pending: Pending::new(id, "voice", VOICE_PENDING_MAX),
                             jobs: self.sound_worker.tx.clone(),
                             level: p.levels.slot(stream::VOICE).unwrap().get_or_init(Arc::default).clone(),
                         }
                     });
+                    if bridge_input { audio.dest.bridge_ring.get_or_init(Arc::default); }
+                    // A voice heard for the first time while transcription is on gets its tap now.
+                    if fresh && self.transcript_taps.is_some() { offer_transcript_tap(&self.transcript_taps, id, &audio.dest); }
                     p.voice_counts.frames += 1;
                     p.voice_counts.voiced += u64::from(flags & voice_flags::SILENT == 0);
                     p.voice_counts.bytes += (crate::wire::HEADER + crate::wire::TAG + crate::wire::VOICE_HEADER + payload.len()) as u64;
@@ -1003,10 +1136,28 @@ impl Net {
                         pending, dest: audio.dest.clone(), seq, flags, payload,
                     }) { p.voice_counts.dropped += 1; }
                 }
+                Event::Video { stream: stream::SHARE, frame } => {
+                    if let Some(viewers) = self.share_relays.get(&id) {
+                        for &(viewer, _) in viewers {
+                            if let Some(peer) = self.mesh.peer(&viewer) {
+                                let packets = &mut state.relay_packets;
+                                let _ = peer.send_video(now, stream::SHARE, &frame.data, frame.key, frame.capture_us, packets);
+                                state.out.extend(packets.drain(..).map(|d| (viewer, d)));
+                            }
+                        }
+                    }
+                    if p.sharing { self.decoders.frame(id, stream::SHARE, frame); }
+                    else if let Some(peer) = self.mesh.peer(&id) {
+                        // Delivery completes this receive operation. There is no decoder
+                        // whose progress could disarm the source's opening/recovery timer.
+                        peer.decoded_share(now, u64::from(frame.frame) + 1, frame.frame, 0);
+                        peer.recycle_video(stream::SHARE, frame.data);
+                    }
+                }
                 Event::Video { stream, frame } => self.decoders.frame(id, stream, frame),
             }
         }
-        if mix_changed {
+        if mix_changed && self.mix.is_some() {
             self.update_mix();
         }
         let mut mic_active = false;
@@ -1019,9 +1170,14 @@ impl Net {
             while let Some(f) = source.frames.pop(&mut state.payload) {
                 // A new microphone starts its framer at zero. The media session's stream
                 // continues across attachments, including any holes the callback reported.
+                if std::mem::take(&mut source.rebase) { source.seq_base = self.next_audio_seq.wrapping_sub(f.seq); }
                 let seq = source.seq_base.wrapping_add(f.seq);
-                self.next_audio_seq = seq.wrapping_add(1);
                 let voice = Voice { flags: f.flags, seq, capture_us: f.capture_us, payload: &state.payload };
+                if bridging {
+                    self.voice_bridge.push(&voice);
+                    continue;
+                }
+                self.next_audio_seq = seq.wrapping_add(1);
                 let before = state.out.len();
                 let _ = self.mesh.send_voice(now, stream::VOICE, &voice, f.flags & voice_flags::SILENT == 0, &mut state.out);
                 if state.out.len() > before {
@@ -1029,6 +1185,21 @@ impl Net {
                 }
             }
             mic_active = source.last_sent.is_some_and(|at| now - at < 1_000_000);
+        }
+        if bridging {
+            let peers = self.peers.iter().filter(|p| p.voice && !p.gone).map(|p| (p.id, p.media_mode,
+                p.audio.as_ref().and_then(|a| a.dest.bridge_ring.get().map(Arc::as_ref))));
+            self.voice_bridge.tick(now, &mut self.next_audio_seq, &mut self.mesh, peers, &mut state.out);
+            mic_active = true;
+        }
+        for (&source, viewers) in &self.share_relays {
+            let mut due = false;
+            for &(id, _) in viewers {
+                if let Some(peer) = self.mesh.peer(&id) { due |= peer.key_frame_due(stream::SHARE, now); }
+            }
+            if due {
+                if let Some(peer) = self.mesh.peer(&source) { peer.request_key(stream::SHARE); }
+            }
         }
         let mut panel = View::default();
         for p in &mut self.peers {
@@ -1429,7 +1600,7 @@ mod tests {
             let mut remote = Peer::new(&cfg.call_id, &join.their_pub, &cfg.my_pub);
             remote.install_send_secret(join.key_id, &join.recv_secret).unwrap();
             remote.install_recv_secret(join.key_id, &join.send_secret).unwrap();
-            commands.send(NetCommand::Join { join, shaped: None, call_id: None, voice: true, watching: false,
+            commands.send(NetCommand::Join { join, shaped: None, call_id: None, voice: true, watching: false, media_mode: None,
                 marks: Arc::default(), levels: Arc::default() }).unwrap();
             commands.send(NetCommand::PeerView(id.into(), View { width: caps.width, height: caps.height, fps: caps.fps })).unwrap();
             let clean = PathConfig { latency_us: 3_000, ..Default::default() };

@@ -1,0 +1,811 @@
+//! ARMv8-A encodings the arm64 kernel and its offline tools share: translation-table
+//! descriptors (4 KiB granule, 48-bit VA), `MAIR_EL1`/`TCR_EL1`, GICv3 affinity routing and SGI
+//! encoding, generic-timer conversions, PSCI function ids, and the arm64 Linux `Image` header.
+//!
+//! Pure values and arithmetic only, so all of it is host-tested here; the kernel does the
+//! system-register writes.
+
+use crate::hal::{CoreRole, HalError};
+use crate::ota::{OtaHeader, OtaStatus, PushKind, Sha256, OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_FLAG_SIGNED};
+use core::fmt;
+
+// --- memory attributes --------------------------------------------------------------------------
+
+/// `MAIR_EL1` attribute indices.
+pub const ATTR_DEVICE_NGNRNE: u64 = 0;
+pub const ATTR_NORMAL_NC: u64 = 1;
+pub const ATTR_NORMAL_WB: u64 = 2;
+pub const ATTR_DEVICE_NGNRE: u64 = 3;
+/// attr0 Device-nGnRnE (0x00), attr1 Normal non-cacheable (0x44), attr2 Normal write-back
+/// write-allocate (0xFF), attr3 Device-nGnRE (0x04).
+pub const MAIR_EL1_VALUE: u64 = 0x00 | (0x44 << 8) | (0xFF << 16) | (0x04 << 24);
+
+/// `TCR_EL1` for 48-bit TTBR0 and TTBR1 spaces, 4 KiB granules, inner-shareable write-back
+/// walks, and the physical address size `ips` (the `ID_AA64MMFR0_EL1.PARange` field).
+pub const fn tcr_el1(ips: u64) -> u64 {
+    let t0sz = 16;
+    let t1sz = 16 << 16;
+    let irgn0 = 1 << 8;
+    let orgn0 = 1 << 10;
+    let sh0 = 3 << 12;
+    let tg0_4k = 0 << 14;
+    let irgn1 = 1 << 24;
+    let orgn1 = 1 << 26;
+    let sh1 = 3 << 28;
+    let tg1_4k = 2 << 30;
+    t0sz | irgn0 | orgn0 | sh0 | tg0_4k | t1sz | irgn1 | orgn1 | sh1 | tg1_4k | ((ips & 7) << 32)
+}
+
+/// `SCTLR_EL1` with the MMU, both caches and SP alignment checks on (plus its RES1 bits).
+pub const SCTLR_EL1_MMU_ON: u64 = 0x30D0_0800 | (1 << 0) | (1 << 2) | (1 << 3) | (1 << 12);
+/// `SCTLR_EL1` with the MMU and caches off: the state the boot code leaves EL1 in.
+pub const SCTLR_EL1_MMU_OFF: u64 = 0x30D0_0800;
+
+// --- descriptors ----------------------------------------------------------------------------------
+
+pub const PAGE_SHIFT: u32 = 12;
+pub const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
+pub const BLOCK_2M: u64 = 2 << 20;
+pub const BLOCK_1G: u64 = 1 << 30;
+pub const DESC_VALID: u64 = 1 << 0;
+/// Table (levels 0..2) or page (level 3).
+pub const DESC_TABLE_OR_PAGE: u64 = 1 << 1;
+pub const DESC_ATTR_SHIFT: u32 = 2;
+/// AP[2]: read-only.
+pub const DESC_AP_RO: u64 = 1 << 7;
+/// AP[1]: EL0 may access. Never set: the JIT image runs at EL1 with the kernel.
+pub const DESC_AP_EL0: u64 = 1 << 6;
+pub const DESC_SH_INNER: u64 = 3 << 8;
+pub const DESC_SH_OUTER: u64 = 2 << 8;
+pub const DESC_AF: u64 = 1 << 10;
+pub const DESC_NG: u64 = 1 << 11;
+pub const DESC_PXN: u64 = 1 << 53;
+pub const DESC_UXN: u64 = 1 << 54;
+pub const DESC_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+/// Software bit: the frame behind this entry belongs to the mapping and is freed with it.
+pub const DESC_SW_OWNED: u64 = 1 << 55;
+
+/// What a mapping is for. Each kind fixes cacheability, access and execute permission, so W^X
+/// holds by construction: no kind is both writable and executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PteFlags {
+    /// Kernel code.
+    KernelRx,
+    /// Kernel constants.
+    KernelRo,
+    /// Kernel data, heap, stacks, the direct map.
+    KernelRw,
+    /// Device registers: Device-nGnRnE, never executable.
+    DeviceMmio,
+    /// Memory a non-coherent DMA master shares with the CPU (RK3399 PCIe, SDMMC, GMAC):
+    /// Normal non-cacheable, so neither side needs cache maintenance.
+    NormalNcDma,
+    /// JIT code, read+execute view.
+    JitRx,
+    /// JIT code, read+write alias (never executable).
+    JitRw,
+}
+
+impl PteFlags {
+    /// The lower and upper attribute bits of a block or page descriptor.
+    pub const fn attrs(self) -> u64 {
+        let wb = (ATTR_NORMAL_WB << DESC_ATTR_SHIFT) | DESC_SH_INNER | DESC_AF;
+        match self {
+            Self::KernelRx | Self::JitRx => wb | DESC_AP_RO | DESC_UXN,
+            Self::KernelRo => wb | DESC_AP_RO | DESC_UXN | DESC_PXN,
+            Self::KernelRw | Self::JitRw => wb | DESC_UXN | DESC_PXN,
+            Self::DeviceMmio => (ATTR_DEVICE_NGNRNE << DESC_ATTR_SHIFT) | DESC_AF | DESC_UXN | DESC_PXN,
+            Self::NormalNcDma => (ATTR_NORMAL_NC << DESC_ATTR_SHIFT) | DESC_SH_OUTER | DESC_AF | DESC_UXN | DESC_PXN,
+        }
+    }
+    pub const fn writable(self) -> bool {
+        matches!(self, Self::KernelRw | Self::JitRw | Self::DeviceMmio | Self::NormalNcDma)
+    }
+    pub const fn executable(self) -> bool {
+        matches!(self, Self::KernelRx | Self::JitRx)
+    }
+}
+
+pub const fn table_desc(next_table_pa: u64) -> u64 {
+    (next_table_pa & DESC_ADDR_MASK) | DESC_TABLE_OR_PAGE | DESC_VALID
+}
+pub const fn page_desc(pa: u64, flags: PteFlags) -> u64 {
+    (pa & DESC_ADDR_MASK) | flags.attrs() | DESC_TABLE_OR_PAGE | DESC_VALID
+}
+/// A level-1 (1 GiB) or level-2 (2 MiB) block.
+pub const fn block_desc(pa: u64, flags: PteFlags) -> u64 {
+    (pa & DESC_ADDR_MASK) | flags.attrs() | DESC_VALID
+}
+pub const fn desc_pa(desc: u64) -> u64 {
+    desc & DESC_ADDR_MASK
+}
+pub const fn desc_is_valid(desc: u64) -> bool {
+    desc & DESC_VALID != 0
+}
+/// Writable at EL1 and executable at EL1: what W^X forbids.
+pub const fn desc_is_wx(desc: u64) -> bool {
+    desc_is_valid(desc) && desc & DESC_AP_RO == 0 && desc & DESC_PXN == 0
+}
+/// The MAIR index a descriptor uses.
+pub const fn desc_attr_index(desc: u64) -> u64 {
+    (desc >> DESC_ATTR_SHIFT) & 7
+}
+/// The table index of `va` at `level` (0..=3).
+pub const fn va_index(va: u64, level: u32) -> usize {
+    ((va >> (39 - 9 * level)) & 511) as usize
+}
+/// TTBR1 holds `va` (bits 63:48 all ones); TTBR0 holds it when they are all zeros.
+pub const fn va_is_high(va: u64) -> bool {
+    va >> 48 == 0xFFFF
+}
+pub const fn va_is_canonical(va: u64) -> bool {
+    va >> 48 == 0xFFFF || va >> 48 == 0
+}
+
+// --- GICv3 ----------------------------------------------------------------------------------------
+
+/// `Aff3.Aff2.Aff1.Aff0` of an MPIDR packed as `GICR_TYPER[63:32]` holds it.
+pub const fn mpidr_affinity(mpidr: u64) -> u32 {
+    (((mpidr >> 32) & 0xFF) << 24 | (mpidr & 0xFF_FFFF)) as u32
+}
+/// The redistributor whose `GICR_TYPER` is `typer` serves the core `mpidr`.
+pub const fn gicr_typer_matches(typer: u64, mpidr: u64) -> bool {
+    (typer >> 32) as u32 == mpidr_affinity(mpidr)
+}
+pub const GICR_TYPER_LAST: u64 = 1 << 4;
+pub const GICR_TYPER_VLPIS: u64 = 1 << 1;
+/// Redistributor stride: two 64 KiB frames, four with virtual LPIs (GICv4).
+pub const fn gicr_stride(typer: u64) -> u64 {
+    if typer & GICR_TYPER_VLPIS != 0 {
+        0x4_0000
+    } else {
+        0x2_0000
+    }
+}
+/// `GICD_IROUTER<n>` routing an SPI to the core `mpidr` (Aff3 at 39:32, Aff2.Aff1.Aff0 at 23:0).
+pub const fn gicd_irouter(mpidr: u64) -> u64 {
+    (mpidr & 0xFF_0000_0000) | (mpidr & 0xFF_FFFF)
+}
+/// `ICC_SGI1R_EL1` sending SGI `intid` (0..=15) to the one core `mpidr`: Aff3 at 55:48, Aff2
+/// at 39:32, Aff1 at 23:16, a one-bit target list for Aff0 (0..=15) at 15:0. On the RK3399 the
+/// A72 cores are Aff1 = 1, so a flat target list without Aff1 would hit the wrong cluster.
+pub const fn icc_sgi1r(mpidr: u64, intid: u8) -> Option<u64> {
+    let aff0 = mpidr & 0xFF;
+    if aff0 > 15 || intid > 15 {
+        return None;
+    }
+    let aff1 = (mpidr >> 8) & 0xFF;
+    let aff2 = (mpidr >> 16) & 0xFF;
+    let aff3 = (mpidr >> 32) & 0xFF;
+    Some((aff3 << 48) | (aff2 << 32) | ((intid as u64) << 24) | (aff1 << 16) | (1 << aff0))
+}
+/// The interrupt id of private peripheral interrupt `n`.
+pub const fn ppi_intid(n: u32) -> u32 {
+    16 + n
+}
+/// The non-secure EL1 physical timer (`CNTP`): PPI 14, interrupt id 30.
+pub const TIMER_PPI_INTID: u32 = 30;
+
+// --- generic timer --------------------------------------------------------------------------------
+
+pub const fn ticks_to_ns(ticks: u64, hz: u64) -> u64 {
+    if hz == 0 {
+        return 0;
+    }
+    ((ticks as u128 * 1_000_000_000) / hz as u128) as u64
+}
+pub const fn ns_to_ticks(ns: u64, hz: u64) -> u64 {
+    ((ns as u128 * hz as u128).div_ceil(1_000_000_000)) as u64
+}
+/// The `CNTP_TVAL_EL0` count for a tick of `ms` (a 32-bit down-counter, so clamped).
+pub const fn tick_tval(ms: u64, hz: u64) -> u32 {
+    let t = ns_to_ticks(ms * 1_000_000, hz);
+    if t > u32::MAX as u64 {
+        u32::MAX
+    } else if t == 0 {
+        1
+    } else {
+        t as u32
+    }
+}
+
+// --- PSCI -----------------------------------------------------------------------------------------
+
+pub const PSCI_VERSION: u32 = 0x8400_0000;
+pub const PSCI_CPU_OFF: u32 = 0x8400_0002;
+pub const PSCI_CPU_ON_64: u32 = 0xC400_0003;
+pub const PSCI_AFFINITY_INFO_64: u32 = 0xC400_0004;
+pub const PSCI_SYSTEM_OFF: u32 = 0x8400_0008;
+pub const PSCI_SYSTEM_RESET: u32 = 0x8400_0009;
+pub const PSCI_FEATURES: u32 = 0x8400_000A;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsciError {
+    NotSupported,
+    InvalidParams,
+    Denied,
+    AlreadyOn,
+    OnPending,
+    InternalFailure,
+    NotPresent,
+    Disabled,
+    InvalidAddress,
+    Unknown(i64),
+}
+
+pub const fn psci_result(ret: i64) -> Result<u64, PsciError> {
+    match ret {
+        r if r >= 0 => Ok(r as u64),
+        -1 => Err(PsciError::NotSupported),
+        -2 => Err(PsciError::InvalidParams),
+        -3 => Err(PsciError::Denied),
+        -4 => Err(PsciError::AlreadyOn),
+        -5 => Err(PsciError::OnPending),
+        -6 => Err(PsciError::InternalFailure),
+        -7 => Err(PsciError::NotPresent),
+        -8 => Err(PsciError::Disabled),
+        -9 => Err(PsciError::InvalidAddress),
+        r => Err(PsciError::Unknown(r)),
+    }
+}
+
+/// `(major, minor)` of a `PSCI_VERSION` result.
+pub const fn psci_version(v: u64) -> (u16, u16) {
+    ((v >> 16) as u16, v as u16)
+}
+
+/// The RK3399's six cores: four Cortex-A53 (cluster 0) for the OS and the JIT, two Cortex-A72
+/// (cluster 1) for hard real-time acquisition and the waveform UI.
+pub const RK3399_CORES: [(u64, CoreRole); 6] =
+    [(0x000, CoreRole::OsJit), (0x001, CoreRole::OsJit), (0x002, CoreRole::OsJit), (0x003, CoreRole::OsJit), (0x100, CoreRole::HardRt), (0x101, CoreRole::HardRt)];
+
+/// The role of a core by its MPIDR on a big.LITTLE RK3399: cluster 1 is the big one.
+pub const fn rk3399_role(mpidr: u64) -> CoreRole {
+    if (mpidr >> 8) & 0xFF == 1 {
+        CoreRole::HardRt
+    } else {
+        CoreRole::OsJit
+    }
+}
+
+// --- arm64 Linux `Image` header ------------------------------------------------------------------
+
+pub const IMAGE_HEADER_LEN: usize = 64;
+pub const IMAGE_MAGIC: u32 = 0x644D_5241; // "ARM\x64"
+pub const IMAGE_MAGIC_OFFSET: usize = 0x38;
+/// Little-endian, 4 KiB pages, may be placed anywhere in RAM.
+pub const IMAGE_FLAGS_4K_ANYWHERE: u64 = 0xA;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageHeader {
+    pub code0: u32,
+    pub text_offset: u64,
+    /// Bytes from the start of the image to the end of its BSS.
+    pub image_size: u64,
+    pub flags: u64,
+}
+
+impl ImageHeader {
+    pub fn parse(bytes: &[u8]) -> Result<Self, HalError> {
+        if bytes.len() < IMAGE_HEADER_LEN {
+            return Err(HalError::InvalidArg);
+        }
+        let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap_or([0; 8]));
+        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap_or([0; 4]));
+        if u32_at(IMAGE_MAGIC_OFFSET) != IMAGE_MAGIC {
+            return Err(HalError::Corrupt);
+        }
+        Ok(Self { code0: u32_at(0), text_offset: u64_at(8), image_size: u64_at(16), flags: u64_at(24) })
+    }
+
+    pub fn encode(&self) -> [u8; IMAGE_HEADER_LEN] {
+        let mut h = [0u8; IMAGE_HEADER_LEN];
+        h[0..4].copy_from_slice(&self.code0.to_le_bytes());
+        h[8..16].copy_from_slice(&self.text_offset.to_le_bytes());
+        h[16..24].copy_from_slice(&self.image_size.to_le_bytes());
+        h[24..32].copy_from_slice(&self.flags.to_le_bytes());
+        h[IMAGE_MAGIC_OFFSET..IMAGE_MAGIC_OFFSET + 4].copy_from_slice(&IMAGE_MAGIC.to_le_bytes());
+        h
+    }
+
+    /// `code0` is an unconditional branch (`b`), as the boot protocol jumps to offset 0.
+    pub const fn code0_is_branch(&self) -> bool {
+        self.code0 >> 26 == 0b000101
+    }
+
+    /// The byte offset `code0` branches to.
+    pub const fn branch_target(&self) -> i64 {
+        let imm26 = (self.code0 & 0x03FF_FFFF) as i64;
+        let signed = if imm26 & (1 << 25) != 0 { imm26 - (1 << 26) } else { imm26 };
+        signed * 4
+    }
+}
+
+/// The `b` instruction from offset 0 to `target` bytes on.
+pub const fn branch_to(target: i64) -> u32 {
+    0x1400_0000 | ((target / 4) as u32 & 0x03FF_FFFF)
+}
+
+/// Network identity and optional maintenance key supplied by the loader. Only Makepad options participate
+/// in validation, so an arbitrarily long Linux command line needs no allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BootNetwork {
+    pub ipv4: crate::abi::NetBootCfg,
+    pub mac: [u8; 6],
+    pub ota_key: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for BootNetwork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootNetwork")
+            .field("ipv4", &self.ipv4)
+            .field("mac", &self.mac)
+            .field("ota_key", &self.ota_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl BootNetwork {
+    pub const DEFAULT: Self = Self {
+        ipv4: crate::abi::NetBootCfg { ip: crate::abi::NET_GUEST_IP, prefix: 24, ..crate::abi::NetBootCfg::ABSENT },
+        mac: crate::abi::NET_GUEST_MAC,
+        ota_key: None,
+    };
+
+    pub fn parse(args: &str) -> Option<Self> {
+        Self::from_bootargs(args)
+    }
+
+    pub fn from_bootargs(args: &str) -> Option<Self> {
+        let mut network = Self::DEFAULT;
+        let mut words = [0; crate::abi::NetBootCfg::MAX_FILE_LEN];
+        let mut len = 0;
+        let mut have_mac = false;
+        for token in args.split_ascii_whitespace().filter_map(|s| s.strip_prefix("mkp_")) {
+            if token == "ota_key" { return None; }
+            if let Some(value) = token.strip_prefix("ota_key=") {
+                if network.ota_key.is_some() {
+                    return None;
+                }
+                network.ota_key = Some(parse_ota_key(value)?);
+            } else if let Some(value) = token.strip_prefix("mac=") {
+                if have_mac || value.len() != 17 {
+                    return None;
+                }
+                have_mac = true;
+                let mut octets = value.split(':');
+                for octet in &mut network.mac {
+                    let part = octets.next()?;
+                    if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    *octet = u8::from_str_radix(part, 16).ok()?;
+                }
+                if network.mac == [0; 6] || network.mac[0] & 1 != 0 {
+                    return None;
+                }
+            } else if token.starts_with("ip=") || token.starts_with("gw=") {
+                let end = len + token.len();
+                words.get_mut(len..end)?.copy_from_slice(token.as_bytes());
+                *words.get_mut(end)? = b' ';
+                len = end + 1;
+            }
+        }
+        if len != 0 {
+            network.ipv4 = crate::abi::NetBootCfg::parse(&words[..len])?;
+        }
+        Some(network)
+    }
+}
+
+/// Exactly 32 bytes encoded as hexadecimal, shared by the DTB and host CLI.
+pub fn parse_ota_key(text: &str) -> Option<[u8; 32]> {
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes: &[u8; 64] = text.as_bytes().try_into().ok()?;
+    let mut key = [0; 32];
+    for (out, pair) in key.iter_mut().zip(bytes.chunks_exact(2)) {
+        *out = nibble(pair[0])? << 4 | nibble(pair[1])?;
+    }
+    Some(key)
+}
+
+/// Formats the command line directly into the console, preserving whitespace and masking
+/// every occurrence, even if an option is duplicated or its value is malformed.
+pub fn redact_bootargs(args: &str) -> impl fmt::Display + '_ {
+    struct Redacted<'a>(&'a str);
+    impl fmt::Display for Redacted<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut rest = self.0;
+            while let Some((before, value)) = rest.split_once("mkp_ota_key=") {
+                f.write_str(before)?;
+                f.write_str("mkp_ota_key=<redacted>")?;
+                let end = value.bytes().position(|b| b.is_ascii_whitespace()).unwrap_or(value.len());
+                rest = &value[end..];
+            }
+            f.write_str(rest)
+        }
+    }
+    Redacted(args)
+}
+
+pub fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let mut inner_pad = [0x36; 64];
+    let mut outer_pad = [0x5c; 64];
+    for i in 0..key.len() {
+        inner_pad[i] ^= key[i];
+        outer_pad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&inner_pad);
+    inner.update(msg);
+    let mut outer = Sha256::new();
+    outer.update(&outer_pad);
+    outer.update(&inner.finalize());
+    outer.finalize()
+}
+
+/// The RK3399 maintenance profile authenticates the fixed wire prefix and the payload
+/// digest. The CRC covers the finished tag and is excluded from the HMAC input.
+fn ota_header_tag(key: &[u8; 32], header: &OtaHeader) -> [u8; 32] {
+    const DOMAIN: &[u8] = b"MKP-OTA-HMAC-V1";
+    let wire = header.to_bytes();
+    let mut msg = [0; DOMAIN.len() + 20 + 32];
+    msg[..DOMAIN.len()].copy_from_slice(DOMAIN);
+    msg[DOMAIN.len()..DOMAIN.len() + 20].copy_from_slice(&wire[..20]);
+    msg[DOMAIN.len() + 20..].copy_from_slice(&wire[24..56]);
+    hmac_sha256(key, &msg)
+}
+
+pub fn sign_ota_header(key: &[u8; 32], header: &mut OtaHeader) {
+    header.flags |= OTA_FLAG_SIGNED;
+    let tag = ota_header_tag(key, header);
+    header.signature[..32].copy_from_slice(&tag);
+    header.signature[32..].fill(0);
+    header.header_crc32 = header.compute_crc32();
+}
+
+pub fn verify_ota_header_hmac(key: &[u8; 32], header: &OtaHeader) -> bool {
+    let tag = ota_header_tag(key, header);
+    let mut difference = 0u8;
+    for i in 0..32 {
+        difference |= (tag[i] ^ header.signature[i]) | header.signature[i + 32];
+    }
+    // Keep the full reduction observable so it cannot become a first-mismatch comparison.
+    (core::hint::black_box(difference) == 0) & (header.flags & OTA_FLAG_SIGNED != 0)
+}
+
+/// Authorization at both chunk admission and final dispatch. A caller must separately
+/// verify the framing CRC and the SHA-256 of the bytes it will actually use.
+pub fn authorize_ota_header(key: Option<&[u8; 32]>, header: &OtaHeader) -> Result<(), OtaStatus> {
+    if header.flags & !(OTA_FLAG_EXPECT_ACK | OTA_FLAG_DRY_RUN | OTA_FLAG_SIGNED) != 0 {
+        return Err(OtaStatus::BadSignature);
+    }
+    if header.flags & OTA_FLAG_SIGNED != 0 {
+        return if key.is_some_and(|k| verify_ota_header_hmac(k, header)) { Ok(()) } else { Err(OtaStatus::BadSignature) };
+    }
+    match header.push_kind() {
+        Some(PushKind::Ping) => Ok(()),
+        Some(PushKind::KernelKexec) if header.flags & OTA_FLAG_DRY_RUN != 0 => Ok(()),
+        Some(PushKind::KernelKexec | PushKind::Reboot | PushKind::ReadPstore) => Err(OtaStatus::BadSignature),
+        _ => Err(OtaStatus::UnsupportedKind),
+    }
+}
+
+/// A byte ring under the caller's lock. A short snapshot returns the newest bytes in order.
+pub struct ConsoleRing<const N: usize> {
+    bytes: [u8; N],
+    next: usize,
+    used: usize,
+}
+
+impl<const N: usize> ConsoleRing<N> {
+    pub const fn new() -> Self {
+        assert!(N != 0);
+        Self { bytes: [0; N], next: 0, used: 0 }
+    }
+
+    pub fn append(&mut self, data: &[u8]) {
+        let data = &data[data.len().saturating_sub(N)..];
+        let first = data.len().min(N - self.next);
+        self.bytes[self.next..self.next + first].copy_from_slice(&data[..first]);
+        self.bytes[..data.len() - first].copy_from_slice(&data[first..]);
+        self.next = (self.next + data.len()) % N;
+        self.used = (self.used + data.len()).min(N);
+    }
+
+    pub fn snapshot(&self, out: &mut [u8]) -> usize {
+        let n = self.used.min(out.len());
+        let start = (self.next + N - n) % N;
+        let first = n.min(N - start);
+        out[..first].copy_from_slice(&self.bytes[start..start + first]);
+        out[first..n].copy_from_slice(&self.bytes[..n - first]);
+        n
+    }
+}
+
+pub const KEXEC_SLOTS: [u64; 3] = [0x4020_0000, 0x4420_0000, 0x4820_0000];
+pub const KEXEC_MAX_BYTES: usize = 32 << 20;
+
+/// The Image may contain a BSS larger than the file. Reserve its entire footprint.
+pub fn kexec_image_size(image: &[u8]) -> Option<u64> {
+    let h = ImageHeader::parse(image).ok()?;
+    (h.text_offset == 0
+        && h.code0_is_branch()
+        && (64..image.len() as i64).contains(&h.branch_target())
+        && (image.len() as u64..=KEXEC_MAX_BYTES as u64).contains(&h.image_size)
+        && h.flags & 1 == 0)
+        .then_some(h.image_size)
+}
+
+/// Candidate slots must be covered by reserved usable RAM and disjoint from all live spans.
+/// Arithmetic overflow or three conflicting occupants leaves no destination.
+pub fn kexec_slot(size: u64, available: &[crate::dtb::DtbMemRegion], occupied: &[crate::dtb::DtbMemRegion]) -> Option<u64> {
+    if size == 0 || size > KEXEC_MAX_BYTES as u64 {
+        return None;
+    }
+    KEXEC_SLOTS.into_iter().find(|&pa| {
+        let end = pa + size;
+        available.iter().any(|r| r.base <= pa && r.base.checked_add(r.size).is_some_and(|e| end <= e))
+            && occupied.iter().all(|r| r.base.checked_add(r.size).is_some_and(|e| r.size == 0 || r.base >= end || e <= pa))
+    })
+}
+
+/// DWMAC1000 alternate descriptor size (ATDS). Ring termination belongs in RDES1/TDES0.
+#[repr(C, align(32))]
+pub struct GmacDesc(pub [u32; 8]);
+
+impl GmacDesc {
+    pub const OWN: u32 = 1 << 31;
+    pub const BUFFER: usize = 2048;
+
+    pub fn rx(buffer: u32, last: bool) -> Self {
+        Self([Self::OWN, (u32::from(last) << 15) | Self::BUFFER as u32, buffer, 0, 0, 0, 0, 0])
+    }
+    pub fn tx(buffer: u32, len: usize, last: bool) -> Option<Self> {
+        if !(1..=Self::BUFFER).contains(&len) {
+            return None;
+        }
+        Some(Self([Self::OWN | (3 << 28) | (u32::from(last) << 21), len as u32, buffer, 0, 0, 0, 0, 0]))
+    }
+    pub fn rx_length(status: u32) -> Option<usize> {
+        // With automatic CRC stripping off, the length includes the Ethernet FCS.
+        let len = ((status >> 16) & 0x3fff) as usize;
+        (status & (Self::OWN | (1 << 15) | (3 << 8)) == 3 << 8 && (18..=Self::BUFFER).contains(&len)).then(|| len - 4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loader_network_identity() {
+        let cfg = BootNetwork::parse("earlycon=uart mkp_gw=192.0.2.1 quiet mkp_mac=02:00:00:00:00:ab mkp_ip=192.0.2.12/24").unwrap();
+        assert_eq!((cfg.ipv4.ip, cfg.ipv4.gateway, cfg.ipv4.prefix), ([192, 0, 2, 12], [192, 0, 2, 1], 24));
+        assert_eq!(cfg.mac, [2, 0, 0, 0, 0, 0xab]);
+        assert_eq!(BootNetwork::parse("console=ttyS0"), Some(BootNetwork::DEFAULT));
+        for bad in [
+            "mkp_ota_key",
+            "mkp_ip=192.0.2.255/24",
+            "mkp_ip=198.51.100.2/24 mkp_gw=203.0.113.1",
+            "mkp_mac=03:00:00:00:00:aa",
+            "mkp_mac=02:00:00:00:0:00",
+            "mkp_ip=192.0.2.3/24 mkp_ip=192.0.2.4/24",
+        ] {
+            assert!(BootNetwork::parse(bad).is_none(), "{bad}");
+        }
+
+        let hex = "aB".repeat(32);
+        let args = std::format!("quiet\tmkp_ota_key={hex} console=ttyS0");
+        let cfg = BootNetwork::from_bootargs(&args).unwrap();
+        assert_eq!(cfg.ota_key, Some([0xab; 32]));
+        assert_eq!(std::format!("{}", redact_bootargs(&args)), "quiet\tmkp_ota_key=<redacted> console=ttyS0");
+        assert!(std::format!("{cfg:?}").contains("<redacted>"));
+        assert_eq!(BootNetwork::DEFAULT.ota_key, None);
+        for value in ["".into(), "0".repeat(63), "0".repeat(65), "fg".repeat(32), "é".repeat(32)] {
+            let bad = std::format!("mkp_ota_key={value}");
+            assert!(BootNetwork::from_bootargs(&bad).is_none());
+            assert_eq!(std::format!("{}", redact_bootargs(&bad)), "mkp_ota_key=<redacted>");
+        }
+        let duplicate = std::format!("mkp_ota_key={hex}\nmkp_ota_key={hex}");
+        assert!(BootNetwork::from_bootargs(&duplicate).is_none());
+        assert_eq!(std::format!("{}", redact_bootargs(&duplicate)), "mkp_ota_key=<redacted>\nmkp_ota_key=<redacted>");
+    }
+
+    #[test]
+    fn hmac_rfc4231_and_ota_wire_authentication() {
+        // RFC 4231 cases 1 and 2. HMAC zero-pads these shorter keys to a SHA-256 block.
+        let mut key = [0; 32];
+        key[..20].fill(0x0b);
+        assert_eq!(hmac_sha256(&key, b"Hi There"), parse_ota_key("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7").unwrap());
+        key.fill(0);
+        key[..4].copy_from_slice(b"Jefe");
+        assert_eq!(hmac_sha256(&key, b"what do ya want for nothing?"), parse_ota_key("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843").unwrap());
+
+        let mut header = OtaHeader::for_payload(PushKind::ReadPstore, OTA_FLAG_EXPECT_ACK, 0x10203040, b"console");
+        assert!(!verify_ota_header_hmac(&key, &header));
+        header.signature.fill(0xff);
+        sign_ota_header(&key, &mut header);
+        // Independent HMAC over the specified little-endian wire bytes.
+        assert_eq!(header.signature[..32], parse_ota_key("d451124515658cae366f2b812422e3c077d0d06c9d3f2d9b795c2948cd6fc509").unwrap());
+        assert_eq!(header.signature[32..], [0; 32]);
+        assert_eq!(header.header_crc32, header.compute_crc32());
+        assert!(verify_ota_header_hmac(&key, &header));
+        assert!(!verify_ota_header_hmac(&[0; 32], &header));
+        assert_eq!(authorize_ota_header(None, &header), Err(OtaStatus::BadSignature));
+        let wire = header.to_bytes();
+        for i in (0..20).chain(24..wire.len()) {
+            let mut changed = wire;
+            changed[i] ^= 1;
+            let mut changed = OtaHeader::from_bytes(&changed);
+            changed.header_crc32 = changed.compute_crc32();
+            assert!(!verify_ota_header_hmac(&key, &changed), "mutated wire byte {i}");
+        }
+
+        for (kind, flags) in [(PushKind::Ping, 0), (PushKind::KernelKexec, OTA_FLAG_DRY_RUN)] {
+            let mut public = OtaHeader::for_payload(kind, flags, 1, &[]);
+            assert!(authorize_ota_header(None, &public).is_ok());
+            assert!(authorize_ota_header(Some(&key), &public).is_ok());
+            sign_ota_header(&key, &mut public);
+            assert!(authorize_ota_header(Some(&key), &public).is_ok());
+            assert_eq!(authorize_ota_header(Some(&[0; 32]), &public), Err(OtaStatus::BadSignature));
+        }
+        let reboot = OtaHeader::for_payload(PushKind::Reboot, OTA_FLAG_DRY_RUN, 2, &[]);
+        assert_eq!(authorize_ota_header(Some(&key), &reboot), Err(OtaStatus::BadSignature));
+    }
+
+    #[test]
+    fn console_ring_wrap_and_short_snapshot() {
+        let mut ring = ConsoleRing::<5>::new();
+        let mut buf = [0; 8];
+        ring.append(b"ab");
+        assert_eq!(ring.snapshot(&mut buf), 2);
+        ring.append(b"cdef");
+        assert_eq!(ring.snapshot(&mut []), 0);
+        assert_eq!(ring.snapshot(&mut buf), 5);
+        assert_eq!(&buf[..5], b"bcdef");
+        ring.append(b"012345678");
+        ring.snapshot(&mut buf[..3]);
+        assert_eq!(&buf[..3], b"678");
+    }
+
+    #[test]
+    fn kexec_slot_excludes_all_overlaps_and_holes() {
+        use crate::dtb::DtbMemRegion;
+        let slots = KEXEC_SLOTS.map(|base| DtbMemRegion { base, size: KEXEC_MAX_BYTES as u64 });
+        for i in 0..3 {
+            assert_eq!(kexec_slot(8192, &slots, &slots[..i]), Some(KEXEC_SLOTS[i]));
+        }
+        assert_eq!(kexec_slot(8192, &slots, &slots), None);
+        let edge = DtbMemRegion { base: slots[0].base + 4096, size: 1 };
+        assert_eq!(kexec_slot(4096, &slots, &[edge]), Some(slots[0].base));
+        assert_eq!(kexec_slot(4097, &slots[..1], &[edge]), None);
+        assert_eq!(kexec_slot(64, &[], &[]), None);
+        let header = ImageHeader { code0: branch_to(64), text_offset: 0, image_size: 4096, flags: IMAGE_FLAGS_4K_ANYWHERE };
+        let mut image = [0; 68];
+        image[..64].copy_from_slice(&header.encode());
+        assert_eq!(kexec_image_size(&image), Some(4096));
+        for bad in [
+            ImageHeader { image_size: 0, ..header },
+            ImageHeader { image_size: 64, ..header },
+            ImageHeader { text_offset: 4096, ..header },
+            ImageHeader { code0: branch_to(68), ..header },
+        ] {
+            image[..64].copy_from_slice(&bad.encode());
+            assert_eq!(kexec_image_size(&image), None);
+        }
+    }
+
+    #[test]
+    fn enhanced_dma_ring_format() {
+        assert_eq!((core::mem::size_of::<GmacDesc>(), core::mem::align_of::<GmacDesc>()), (32, 32));
+        assert_eq!(GmacDesc::rx(4096, true).0[..4], [1 << 31, 0x8800, 4096, 0]);
+        assert_eq!(GmacDesc::tx(8192, 60, true).unwrap().0[..4], [0xb0200000, 60, 8192, 0]);
+        assert_eq!(GmacDesc::rx_length((64 << 16) | 0x300), Some(60));
+        for status in [(64 << 16) | 0x100, (64 << 16) | 0x8300, 0x80000300, 0x300] {
+            assert_eq!(GmacDesc::rx_length(status), None);
+        }
+    }
+
+    #[test]
+    fn arm64_descriptors_mair_tcr_and_wx() {
+        assert_eq!(MAIR_EL1_VALUE, 0x04FF_4400, "attr0 nGnRnE, attr1 NC, attr2 WB, attr3 nGnRE");
+        let tcr = tcr_el1(2); // 40-bit PA, as the A53/A72 report
+        assert_eq!(tcr & 0x3F, 16, "T0SZ: 48-bit");
+        assert_eq!((tcr >> 16) & 0x3F, 16, "T1SZ: 48-bit");
+        assert_eq!((tcr >> 14) & 3, 0, "TG0 4 KiB");
+        assert_eq!((tcr >> 30) & 3, 2, "TG1 4 KiB");
+        assert_eq!((tcr >> 32) & 7, 2, "IPS");
+        assert_eq!(SCTLR_EL1_MMU_ON & 0x1005, 0x1005, "M, C, I");
+
+        let mut wx_free = true;
+        for f in [PteFlags::KernelRx, PteFlags::KernelRo, PteFlags::KernelRw, PteFlags::DeviceMmio, PteFlags::NormalNcDma, PteFlags::JitRx, PteFlags::JitRw] {
+            let d = page_desc(0x1234_5000, f);
+            assert_eq!(desc_pa(d), 0x1234_5000, "{f:?} address");
+            assert_eq!(d & 3, 3, "{f:?} is a page");
+            assert_eq!(d & DESC_AP_EL0, 0, "{f:?} is EL1-only");
+            assert!(d & DESC_AF != 0, "{f:?} needs no access-flag fault");
+            assert_eq!(d & DESC_UXN, DESC_UXN, "{f:?} never executes at EL0");
+            wx_free &= !desc_is_wx(d);
+            assert_eq!(f.writable() && f.executable(), false, "{f:?} W^X by kind");
+            assert_eq!(d & DESC_PXN == 0, f.executable(), "{f:?} executes at EL1 exactly when its kind is executable");
+        }
+        assert!(wx_free, "no kind maps writable + executable");
+        assert_eq!(desc_attr_index(page_desc(0, PteFlags::NormalNcDma)), ATTR_NORMAL_NC, "DMA memory is Normal-NC");
+        assert_eq!(desc_attr_index(page_desc(0, PteFlags::DeviceMmio)), ATTR_DEVICE_NGNRNE);
+        assert_eq!(desc_attr_index(page_desc(0, PteFlags::KernelRw)), ATTR_NORMAL_WB);
+        assert_eq!(page_desc(0, PteFlags::KernelRx) & DESC_PXN, 0, "kernel code executes");
+        assert_eq!(page_desc(0, PteFlags::KernelRx) & DESC_AP_RO, DESC_AP_RO, "kernel code is read-only");
+        assert!(desc_is_wx(DESC_VALID | DESC_AF), "a bare RW executable entry is flagged");
+        assert_eq!(block_desc(0x4000_0000, PteFlags::KernelRw) & 3, 1, "block descriptor");
+        assert_eq!(table_desc(0x8_1000), 0x8_1003);
+
+        assert_eq!([va_index(0xFFFF_FFFF_8000_0000, 0), va_index(0xFFFF_FFFF_8000_0000, 1), va_index(0xFFFF_FFFF_8000_0000, 2)], [511, 510, 0], "kernel base");
+        assert_eq!(va_index(0xFFFF_8000_0000_0000, 0), 256, "HHDM");
+        assert_eq!(va_index(0x0000_0000_0028_0000, 2), 1, "the kernel's physical load address");
+        assert_eq!(va_index(0x1234_5678_9000, 3), 0x189, "level 3");
+        assert!(va_is_high(0xFFFF_A000_0000_0000) && !va_is_high(0x4000_0000));
+        assert!(!va_is_canonical(0x0001_0000_0000_0000));
+    }
+
+    #[test]
+    fn gicv3_affinity_routing_and_cross_cluster_sgi() {
+        // RK3399: A53 cores are 0.0.0.0..3, A72 cores 0.0.1.0..1.
+        assert_eq!(mpidr_affinity(0x8000_0101), 0x101, "MP bit ignored, Aff1.Aff0 kept");
+        assert_eq!(mpidr_affinity(0x0000_00AB_0012_3456), 0xAB12_3456, "Aff3 to bits 31:24");
+        assert!(gicr_typer_matches(0x0000_0100_0000_0000, 0x100), "first A72 matches frame with affinity 0x100");
+        assert!(!gicr_typer_matches(0x0000_0004_0000_0000, 0x100), "not the flat index 4");
+        assert_eq!(gicr_stride(0), 0x2_0000);
+        assert_eq!(gicr_stride(GICR_TYPER_VLPIS), 0x4_0000);
+
+        assert_eq!(icc_sgi1r(0x000, 1), Some((1 << 24) | 1), "core 0 of cluster 0");
+        assert_eq!(icc_sgi1r(0x003, 0), Some(1 << 3), "core 3 of cluster 0");
+        assert_eq!(icc_sgi1r(0x101, 2), Some((2 << 24) | (1 << 16) | (1 << 1)), "A72 core 1: Aff1 = 1 in bits 23:16");
+        assert_eq!(icc_sgi1r(0x10, 0), None, "Aff0 past 15 needs range selectors");
+        assert_eq!(icc_sgi1r(0, 16), None, "SGIs are 0..15");
+        assert_eq!(gicd_irouter(0x0000_0002_8000_0101), 0x0000_0002_0000_0101, "IROUTER keeps affinity, drops MP and U bits");
+        assert_eq!(ppi_intid(14), TIMER_PPI_INTID);
+
+        for (mpidr, role) in RK3399_CORES {
+            assert_eq!(rk3399_role(mpidr), role, "{mpidr:#x}");
+        }
+        assert_eq!(RK3399_CORES.iter().filter(|c| c.1 == CoreRole::HardRt).count(), 2, "two A72 Hard-RT cores");
+    }
+
+    #[test]
+    fn timer_psci_and_image_header() {
+        let hz = 24_000_000;
+        assert_eq!(ticks_to_ns(24, hz), 1_000);
+        assert_eq!(ticks_to_ns(24_000_000 * 3600 * 24 * 365, hz), 31_536_000_000_000_000, "a year without overflow");
+        assert_eq!(ns_to_ticks(1_000, hz), 24);
+        assert_eq!(ns_to_ticks(1, hz), 1, "rounded up");
+        assert_eq!(tick_tval(10, hz), 240_000, "a 10 ms tick");
+        assert_eq!(tick_tval(1_000_000, hz), u32::MAX, "clamped to the 32-bit counter");
+        assert_eq!(ticks_to_ns(5, 0), 0);
+
+        assert_eq!(psci_result(0), Ok(0));
+        assert_eq!(psci_result(-4), Err(PsciError::AlreadyOn));
+        assert_eq!(psci_result(-9), Err(PsciError::InvalidAddress));
+        assert_eq!(psci_result(-42), Err(PsciError::Unknown(-42)));
+        assert_eq!(psci_version(0x0001_0000), (1, 0));
+
+        let h = ImageHeader { code0: branch_to(64), text_offset: 0, image_size: 0x30_0000, flags: IMAGE_FLAGS_4K_ANYWHERE };
+        let bytes = h.encode();
+        assert_eq!(&bytes[0x38..0x3C], b"ARM\x64", "magic");
+        assert_eq!(ImageHeader::parse(&bytes), Ok(h), "round trip");
+        assert!(h.code0_is_branch(), "code0 is b");
+        assert_eq!(h.branch_target(), 64);
+        assert_eq!(ImageHeader { code0: branch_to(-8), ..h }.branch_target(), -8, "backward branch");
+        let mut bad = bytes;
+        bad[0x38] = b'X';
+        assert_eq!(ImageHeader::parse(&bad), Err(HalError::Corrupt));
+        assert_eq!(ImageHeader::parse(&bytes[..40]), Err(HalError::InvalidArg));
+    }
+}

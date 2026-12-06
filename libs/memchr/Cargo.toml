@@ -47,6 +47,10 @@ keywords = [
 license = "Unlicense OR MIT"
 repository = "https://github.com/BurntSushi/memchr"
 
+[lints.rust]
+# `cfg(makepad_os)`: MakepadOS's kernel saves the FXSAVE state only, so its image holds no AVX code.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
 [package.metadata.docs.rs]
 rustdoc-args = ["--generate-link-to-definition"]
 

@@ -1,0 +1,334 @@
+//! BAR0 registers, GSP-RM function and event numbers, RM classes and controls.
+//!
+//! Register offsets and class ids are NVIDIA's public ones (`open-gpu-kernel-modules`,
+//! `open-gpu-doc`). Where this driver needs a number the public headers did not settle for it
+//! here, the constant says so ("Layer B confirms"): the Mock-Blackwell device and this driver
+//! agree on it, and the VFIO/bare-metal gate (`tools/nv_vfio_bringup.sh`) is where it is
+//! checked against real GB202 silicon.
+
+// --- PMC: identity ---
+pub const NV_PMC_BOOT_0: u32 = 0x0000_0000;
+pub const NV_PMC_ENABLE: u32 = 0x0000_0200;
+pub const NV_PMC_BOOT_42: u32 = 0x0000_0A00;
+/// `NV_PMC_BOOT_42`: architecture in bits 29:24, implementation in 23:20.
+pub const fn boot42_arch(boot42: u32) -> u32 {
+    (boot42 >> 24) & 0x3F
+}
+pub const fn boot42_impl(boot42: u32) -> u32 {
+    (boot42 >> 20) & 0xF
+}
+pub const NV_ARCH_AMPERE: u32 = 0x17;
+pub const NV_ARCH_HOPPER: u32 = 0x18;
+pub const NV_ARCH_ADA: u32 = 0x19;
+pub const NV_ARCH_BLACKWELL_GB10X: u32 = 0x1A;
+pub const NV_ARCH_BLACKWELL_GB20X: u32 = 0x1B;
+/// What the Mock-Blackwell answers in `NV_PMC_BOOT_0` / `NV_PMC_BOOT_42`: GB202.
+pub const MOCK_GB202_BOOT42: u32 = 0x1B20_00A1;
+
+// --- PFB: GPU MMU TLB invalidation ---
+pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0CB8;
+pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0CBC;
+/// `INVALIDATE`: all VAs, all PDBs, trigger.
+pub const NV_PFB_PRI_MMU_INVALIDATE_ALL: u32 = (1 << 0) | (1 << 1) | (1 << 31);
+
+// --- GSP (falcon + RISC-V core at 0x110000) ---
+pub const NV_PGSP_BASE: u32 = 0x0011_0000;
+pub const NV_PGSP_FALCON_MAILBOX0: u32 = NV_PGSP_BASE + 0x040;
+pub const NV_PGSP_FALCON_MAILBOX1: u32 = NV_PGSP_BASE + 0x044;
+/// The command queue's doorbell: the CPU writes queue 0's head after adding commands.
+pub const NV_PGSP_QUEUE_HEAD0: u32 = NV_PGSP_BASE + 0xC00;
+/// RISC-V boot configuration (BCR): where the BootROM finds the FMC. The FMC is GSP-owned;
+/// the CPU hands it the `GspFwWprMeta` through MAILBOX0/1.
+pub const NV_PGSP_RISCV_BCR_CTRL: u32 = NV_PGSP_BASE + 0x1668;
+pub const NV_PGSP_RISCV_CPUCTL: u32 = NV_PGSP_BASE + 0x1388;
+pub const NV_PGSP_RISCV_CPUCTL_STARTCPU: u32 = 1 << 0;
+pub const NV_PGSP_RISCV_CPUCTL_HALTED: u32 = 1 << 4;
+/// This driver's request to stop the core and forget its queues (shutdown; Layer B confirms
+/// the reset sequence of real silicon).
+pub const NV_PGSP_RISCV_CPUCTL_HALT: u32 = 1 << 8;
+/// `BCR_CTRL` value: boot from the FMC the BootROM verifies (core = RISC-V, valid).
+pub const NV_PGSP_RISCV_BCR_CTRL_FMC: u32 = (1 << 0) | (1 << 4);
+
+// --- SEC2 (the Ampere/Ada booter's falcon) ---
+pub const NV_PSEC_BASE: u32 = 0x0084_0000;
+pub const NV_PSEC_FALCON_MAILBOX0: u32 = NV_PSEC_BASE + 0x040;
+
+// --- Scratch the GSP CPU sequencer of the Mock-Blackwell writes (a secure-scratch register of
+// the always-on domain: the sequencer's own target on real silicon varies by script) ---
+pub const NV_PGC6_BSI_SECURE_SCRATCH_14: u32 = 0x0011_80F8;
+/// A status register the sequencer polls on the mock (bit 0 ready).
+pub const NV_PGC6_AON_SECURE_SCRATCH_GROUP_05: u32 = 0x0011_8234;
+
+// --- Usermode (Volta+): the work-submit doorbell ---
+pub const NV_USERMODE_BASE: u32 = 0x0081_0000;
+pub const NV_USERMODE_NOTIFY_CHANNEL_PENDING: u32 = 0x90;
+
+// --- Top-level CPU interrupt tree (Turing+). The driver acknowledges through MSI-X; these are
+// for the bring-up dump. ---
+pub const NV_CTRL_CPU_INTR_TOP: u32 = 0x00B7_3400;
+pub const NV_CTRL_CPU_INTR_LEAF: u32 = 0x00B7_3000;
+
+/// MSI-X table and PBA inside BAR0 (the Mock-Blackwell's capability points here).
+pub const MOCK_MSIX_TABLE_OFFSET: u32 = 0x00F0_0000;
+pub const MOCK_MSIX_PBA_OFFSET: u32 = 0x00F0_1000;
+pub const MOCK_MSIX_VECTORS: u16 = 4;
+/// The driver's two interrupt entries: GSP messages, and channel work (non-stall).
+pub const IRQ_ENTRY_GSP: u16 = 0;
+pub const IRQ_ENTRY_FENCE: u16 = 1;
+
+// --- RM classes ---
+pub const NV01_ROOT: u32 = 0x0000;
+pub const NV01_MEMORY_LOCAL_USER: u32 = 0x0040;
+pub const NV01_DEVICE_0: u32 = 0x0080;
+pub const NV20_SUBDEVICE_0: u32 = 0x2080;
+pub const FERMI_VASPACE_A: u32 = 0x90F1;
+
+pub const AMPERE_COMPUTE_B: u32 = 0xC7C0;
+pub const ADA_COMPUTE_A: u32 = 0xC9C0;
+pub const HOPPER_COMPUTE_A: u32 = 0xCBC0;
+pub const BLACKWELL_COMPUTE_A: u32 = 0xCDC0;
+pub const BLACKWELL_COMPUTE_B: u32 = 0xCEC0;
+pub const AMPERE_DMA_COPY_B: u32 = 0xC7B5;
+pub const HOPPER_DMA_COPY_A: u32 = 0xC8B5;
+pub const BLACKWELL_DMA_COPY_A: u32 = 0xC9B5;
+pub const BLACKWELL_DMA_COPY_B: u32 = 0xCAB5;
+pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0xC56F;
+pub const HOPPER_CHANNEL_GPFIFO_A: u32 = 0xC86F;
+pub const BLACKWELL_CHANNEL_GPFIFO_A: u32 = 0xC96F;
+pub const VOLTA_USERMODE_A: u32 = 0xC361;
+pub const HOPPER_USERMODE_A: u32 = 0xC661;
+pub const BLACKWELL_USERMODE_A: u32 = 0xC761;
+/// The 3D (graphics) engine classes: rasterizer, ROPs, texture units (`eng3d`).
+pub const ADA_A: u32 = 0xC997;
+pub const BLACKWELL_A: u32 = 0xCD97;
+pub const BLACKWELL_B: u32 = 0xCE97;
+
+/// The display engine (Slice 6D). `NV04_DISPLAY_COMMON` and `NV01_EVENT` are the same on every
+/// GPU; the root, capabilities, core and window channel classes come as one generation's set
+/// (`disp::DISP_CLASS_SETS`). The driver allocates a root and a window channel and never a
+/// core channel.
+pub const NV01_EVENT: u32 = 0x0005;
+pub const NV04_DISPLAY_COMMON: u32 = 0x0073;
+pub const NVC970_DISPLAY: u32 = 0xC970;
+pub const NVC973_DISP_CAPABILITIES: u32 = 0xC973;
+pub const NVC97D_CORE_CHANNEL_DMA: u32 = 0xC97D;
+pub const NVC97E_WINDOW_CHANNEL_DMA: u32 = 0xC97E;
+pub const NVCA70_DISPLAY: u32 = 0xCA70;
+pub const NVCA73_DISP_CAPABILITIES: u32 = 0xCA73;
+pub const NVCA7D_CORE_CHANNEL_DMA: u32 = 0xCA7D;
+pub const NVCA7E_WINDOW_CHANNEL_DMA: u32 = 0xCA7E;
+pub const NVCB70_DISPLAY: u32 = 0xCB70;
+pub const NVCB73_DISP_CAPABILITIES: u32 = 0xCB73;
+pub const NVCB7D_CORE_CHANNEL_DMA: u32 = 0xCB7D;
+pub const NVCB7E_WINDOW_CHANNEL_DMA: u32 = 0xCB7E;
+pub const NVCC70_DISPLAY: u32 = 0xCC70;
+pub const NVCC73_DISP_CAPABILITIES: u32 = 0xCC73;
+pub const NVCC7B_WINDOW_IMM_CHANNEL_DMA: u32 = 0xCC7B;
+pub const NVCC7D_CORE_CHANNEL_DMA: u32 = 0xCC7D;
+pub const NVCC7E_WINDOW_CHANNEL_DMA: u32 = 0xCC7E;
+/// The newest display root whose window channel binds its surface through a context DMA
+/// object, not by address: this driver does not scan out on it.
+pub const NVC770_DISPLAY: u32 = 0xC770;
+/// The display root's notifier a window's semaphore release raises (`NV01_EVENT.notifyIndex`).
+pub const NVC370_NOTIFIERS_WIN_SEM_NOTIFICATION: u32 = 2;
+
+/// Preference lists, best first: the driver takes the first class the GPU lists.
+pub const COMPUTE_CLASSES: [u32; 4] = [BLACKWELL_COMPUTE_B, BLACKWELL_COMPUTE_A, HOPPER_COMPUTE_A, ADA_COMPUTE_A];
+pub const COPY_CLASSES: [u32; 4] = [BLACKWELL_DMA_COPY_B, BLACKWELL_DMA_COPY_A, HOPPER_DMA_COPY_A, AMPERE_DMA_COPY_B];
+pub const GPFIFO_CLASSES: [u32; 3] = [BLACKWELL_CHANNEL_GPFIFO_A, HOPPER_CHANNEL_GPFIFO_A, AMPERE_CHANNEL_GPFIFO_A];
+pub const USERMODE_CLASSES: [u32; 3] = [BLACKWELL_USERMODE_A, HOPPER_USERMODE_A, VOLTA_USERMODE_A];
+/// The 3D classes, best first. A GPU that lists none still computes (`GpuInfo::threed_class`).
+pub const THREED_CLASSES: [u32; 3] = [BLACKWELL_B, BLACKWELL_A, ADA_A];
+/// The QMD generation a compute class takes.
+pub const fn qmd_major_version(compute_class: u32) -> u32 {
+    if compute_class >= BLACKWELL_COMPUTE_A {
+        5
+    } else if compute_class >= HOPPER_COMPUTE_A {
+        4
+    } else {
+        3
+    }
+}
+
+// --- RM controls ---
+pub const NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
+pub const NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE: usize = 160;
+pub const NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
+pub const NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
+
+// --- GSP-RM RPC functions (the vGPU RPC table GSP-RM speaks; Layer B confirms each number
+// against the firmware's own headers) ---
+pub const NV_VGPU_MSG_FUNCTION_NOP: u32 = 1;
+pub const NV_VGPU_MSG_FUNCTION_ALLOC_ROOT: u32 = 2;
+pub const NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY: u32 = 4;
+pub const NV_VGPU_MSG_FUNCTION_FREE: u32 = 10;
+pub const NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER: u32 = 47;
+pub const NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO: u32 = 65;
+pub const NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL: u32 = 76;
+pub const NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD: u32 = 77;
+pub const NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC: u32 = 103;
+/// GSP-to-CPU events (Slice 3B plan §0.2 numbering).
+pub const NV_VGPU_MSG_EVENT_GSP_INIT_DONE: u32 = 0x1004;
+pub const NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER: u32 = 0x1005;
+/// A channel stopped on an MMU fault: `{ chid u32, pad u32, fault_va u64 }`.
+pub const NV_VGPU_MSG_EVENT_RC_TRIGGERED: u32 = 0x1006;
+/// A window channel's semaphore release, for a driver that asked for the wake
+/// (`{ notify index u32, window u32, released value u64 }`). This driver's working number:
+/// Layer B confirms it, and no signed profile has it until then.
+pub const NV_VGPU_MSG_EVENT_DISP_WIN_SEM: u32 = 0x1007;
+pub const fn is_event(function: u32) -> bool {
+    function >= 0x1000
+}
+
+/// RM status codes this driver names.
+pub const NV_OK: u32 = 0;
+pub const NV_ERR_INVALID_ARGUMENT: u32 = 0x1F;
+pub const NV_ERR_INVALID_CLASS: u32 = 0x22;
+pub const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
+pub const NV_ERR_INVALID_STATE: u32 = 0x40;
+pub const NV_ERR_NO_MEMORY: u32 = 0x51;
+pub const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
+pub const NV_ERR_INVALID_DATA: u32 = 0x25;
+
+// --- Display, this driver's working layout (the public headers hold the classes and their
+// methods, not these): the display mock and the driver agree on them through
+// `GspAbiProfile`, and Layer B locks each against the firmware's own headers. ---
+/// The `NV04_DISPLAY_COMMON` control that reports what the firmware scans out on a head.
+pub const MOCK_DISP_CTRL_FW_SCANOUT: u32 = 0x0073_0101;
+/// The revision of the window channel's allocation parameters (`disp::window_alloc_params`).
+pub const MOCK_DISP_WINDOW_ALLOC_REV: u32 = 1;
+/// BAR0 offset of the display channels' user areas (`PUT` at 0, `GET` at 4 of each) and the
+/// size of one: area 0 is the core channel's, area `1 + i` window `i`'s.
+pub const MOCK_DISP_USER_BASE: u32 = 0x0068_0000;
+pub const MOCK_DISP_USER_STRIDE: u32 = 0x1000;
+/// What the simulated display counted and scanned, read-only at this BAR0 offset. Real
+/// silicon has no such registers: only the mock gate reads them.
+pub const MOCK_DISP_DIAG_OFFSET: u32 = 0x00F0_2000;
+pub const MOCK_DISP_DIAG_MAGIC: u32 = 0x4D4B_4444; // "MKDD"
+pub const MOCK_DISP_DIAG_FLIPS_SUBMITTED: u32 = 0x04;
+pub const MOCK_DISP_DIAG_FLIPS_LATCHED: u32 = 0x08;
+pub const MOCK_DISP_DIAG_VBLANKS: u32 = 0x0C;
+pub const MOCK_DISP_DIAG_MAX_LATCHES_PER_VBLANK: u32 = 0x10;
+pub const MOCK_DISP_DIAG_SCANOUT_FROM_VRAM: u32 = 0x14;
+pub const MOCK_DISP_DIAG_WIN_EXCEPTIONS: u32 = 0x18;
+/// The pictures the display scanned, one entry each time the picture changed: the count, the
+/// entry to read (writable), then that entry's FNV-1a hash (two words), whether it came from
+/// VRAM, and the vblank it was first scanned at.
+pub const MOCK_DISP_DIAG_SCAN_COUNT: u32 = 0x1C;
+pub const MOCK_DISP_DIAG_SCAN_INDEX: u32 = 0x20;
+pub const MOCK_DISP_DIAG_SCAN_HASH_LO: u32 = 0x24;
+pub const MOCK_DISP_DIAG_SCAN_HASH_HI: u32 = 0x28;
+pub const MOCK_DISP_DIAG_SCAN_FROM_VRAM: u32 = 0x2C;
+pub const MOCK_DISP_DIAG_SCAN_VBLANK: u32 = 0x30;
+/// Display objects RM holds now, and how often a core channel was asked for (refused: the
+/// mock has none).
+pub const MOCK_DISP_DIAG_OBJECTS: u32 = 0x34;
+pub const MOCK_DISP_DIAG_CORE_ALLOCS: u32 = 0x38;
+pub const MOCK_DISP_DIAG_CE_LAUNCHES: u32 = 0x3C;
+pub const MOCK_DISP_DIAG_RPCS: u32 = 0x40;
+pub const MOCK_DISP_DIAG_LEN: u32 = 0x44;
+
+// --- Compute memory windows: where the SM's shared and local memory appear in the GPU VA.
+// Outside the driver's VAS (`GPU_VA_BASE..GPU_VA_END`, 4 GiB..1 TiB), inside 49 bits; nothing
+// is mapped there (an LD/ST in the window goes to on-chip memory, not through the GMMU). ---
+pub const GPU_VA_SHARED_WINDOW: u64 = 0x0000_0200_0000_0000; // 2 TiB
+pub const GPU_VA_LOCAL_WINDOW: u64 = 0x0000_0300_0000_0000; // 3 TiB
+
+// --- The firmware ABI: which RPC numbers and layouts a GSP firmware release speaks ---
+
+/// What a firmware image says it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareAbiKind {
+    /// The synthetic image only the Mock-Blackwell boots (no `.fwversion`, CRC-32 signature).
+    MockBlackwell,
+    /// A signed `gsp_*.bin` whose `.fwversion` reads `major.minor[.patch]`.
+    SignedRelease { major: u16, minor: u16, patch: u16 },
+    /// A signed image without a version this driver can read.
+    SignedUnknown,
+}
+
+/// Byte layout of a firmware revision's window-channel allocation request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowAllocLayout {
+    pub bytes: usize,
+    pub window: usize,
+    pub version: usize,
+    pub push_address: usize,
+    pub push_bytes: usize,
+}
+
+/// The numbers one firmware release takes, checked against that release's own headers
+/// (`GspFwWprMeta`, `GSP_ARGUMENTS_CACHED`, `rpc_headers.h`, `GspStaticConfigInfo`,
+/// `clcec0qmd.h`) before `silicon_headers_locked` may be set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspAbiProfile {
+    pub kind: FirmwareAbiKind,
+    pub wpr_meta_revision: u64,
+    pub rpc_fn_alloc_root: u32,
+    pub rpc_fn_free: u32,
+    pub rpc_fn_unloading_guest: u32,
+    pub rpc_fn_get_static_info: u32,
+    pub rpc_fn_rm_control: u32,
+    pub rpc_fn_continuation: u32,
+    pub rpc_fn_rm_alloc: u32,
+    pub rpc_ev_gsp_init_done: u32,
+    pub rpc_ev_run_cpu_sequencer: u32,
+    pub rpc_ev_rc_triggered: u32,
+    /// Display (Slice 6D), this driver's working layout until Layer B locks it: the control
+    /// that reports the firmware's scanout, the revision of the window channel's allocation
+    /// parameters, where the display channels' user areas are in BAR0, and the event a window's
+    /// semaphore release raises (0: the firmware raises none, and no event object is made).
+    pub disp_layout_locked: bool,
+    /// Window user-area register that reads nonzero when the channel has stopped. None
+    /// leaves an overdue channel degraded on profiles without a confirmed fault indication.
+    pub disp_window_stopped: Option<u32>,
+    pub disp_ctrl_fw_scanout: u32,
+    pub disp_window_alloc_rev: u32,
+    pub disp_window_layout: WindowAllocLayout,
+    pub disp_pitch_unit: u32,
+    /// Bytes per unit of the channel's PUT register.
+    pub disp_put_unit: u32,
+    pub disp_opaque_composition: [u32; 3],
+    pub disp_user_base: u32,
+    pub disp_user_stride: u32,
+    pub disp_ev_win_sem: u32,
+    pub silicon_headers_locked: bool,
+}
+
+impl GspAbiProfile {
+    pub fn display_confirmed(&self) -> bool {
+        self.kind == FirmwareAbiKind::MockBlackwell || self.disp_layout_locked
+    }
+}
+
+/// What the Mock-Blackwell and this driver agree on. Never real silicon's.
+pub const ABI_PROFILE_MOCK: GspAbiProfile = GspAbiProfile {
+    kind: FirmwareAbiKind::MockBlackwell,
+    wpr_meta_revision: 1,
+    rpc_fn_alloc_root: NV_VGPU_MSG_FUNCTION_ALLOC_ROOT,
+    rpc_fn_free: NV_VGPU_MSG_FUNCTION_FREE,
+    rpc_fn_unloading_guest: NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER,
+    rpc_fn_get_static_info: NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO,
+    rpc_fn_rm_control: NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL,
+    rpc_fn_continuation: NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD,
+    rpc_fn_rm_alloc: NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC,
+    rpc_ev_gsp_init_done: NV_VGPU_MSG_EVENT_GSP_INIT_DONE,
+    rpc_ev_run_cpu_sequencer: NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER,
+    rpc_ev_rc_triggered: NV_VGPU_MSG_EVENT_RC_TRIGGERED,
+    disp_layout_locked: false,
+    disp_window_stopped: Some(8),
+    disp_ctrl_fw_scanout: MOCK_DISP_CTRL_FW_SCANOUT,
+    disp_window_alloc_rev: MOCK_DISP_WINDOW_ALLOC_REV,
+    disp_window_layout: WindowAllocLayout { bytes: 24, window: 0, version: 4, push_address: 8, push_bytes: 16 },
+    disp_pitch_unit: 64,
+    disp_put_unit: 4,
+    disp_opaque_composition: [0xFF << 4, 0x00FF, 0x0022_0011],
+    disp_user_base: MOCK_DISP_USER_BASE,
+    disp_user_stride: MOCK_DISP_USER_STRIDE,
+    disp_ev_win_sem: NV_VGPU_MSG_EVENT_DISP_WIN_SEM,
+    silicon_headers_locked: false,
+};
+
+/// The signed releases whose ABI has been locked against their headers. Empty until Layer B
+/// locks one: a signed image is refused before the GSP is touched.
+pub const SUPPORTED_SILICON_PROFILES: &[GspAbiProfile] = &[];

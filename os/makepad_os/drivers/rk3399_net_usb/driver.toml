@@ -1,0 +1,29 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "rk3399_net_usb"
+crate = "makepad-os-driver-rk3399-net-usb"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Real register access is volatile MMIO (src/mmio.rs).
+allow_unsafe = true
+# Network and USB come up after the root file system; keyboards on USB also work in boot.
+load_stage = "both"
+
+[match]
+dtb_compatible = ["rockchip,rk3399-gmac", "rockchip,rk3399-dwc3", "snps,dwc3"]
+
+[capabilities]
+mmio = [
+    { name = "gmac", base = 0xfe300000, len = 0x00010000 },
+    { name = "usb3_otg", base = 0xfe800000, len = 0x00100000 },
+    { name = "usb3_host", base = 0xfe900000, len = 0x00100000 },
+    { name = "grf", base = 0xff770000, len = 0x00010000 },
+]
+gpio = ["GPIO3_B7"]                 # Ethernet PHY reset, active low
+clocks = ["clkin_gmac", "aclk_gmac", "pclk_gmac", "aclk_usb3", "ref_clk_usb3otg0", "ref_clk_usb3otg1", "suspend_clk_usb3otg0", "suspend_clk_usb3otg1"]
+irq = true
+# Descriptor rings and packet buffers; RK3399 DMA is not cache coherent.
+dma = "noncoherent"

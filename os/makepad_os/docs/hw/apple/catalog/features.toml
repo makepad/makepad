@@ -1,0 +1,683 @@
+[[feature]]
+id = "boot"
+name = "Boot to desktop (default cmdline)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "kernel"
+spec_doc = "boot-and-memory.md"
+
+[[feature]]
+id = "stub-272"
+name = "On the 27.2 stub (stub + system firmware upgraded)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "kernel"
+spec_doc = "boot-and-memory.md"
+
+[[feature]]
+id = "display"
+name = "Internal display + brightness"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j456", "j457", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j623", "j624", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "refresh"
+name = "Panel refresh rates (ProMotion 120/60/... switching, no DCP crash)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j414s", "j414c", "j416s", "j416c", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j604", "j614s", "j614c", "j616c", "k114s", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "vrr"
+name = "Variable refresh rate on the internal ProMotion panel (adaptive sync)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j414s", "j414c", "j416s", "j416c", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j604", "j614s", "j614c", "j616c", "k114s", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "hdr"
+name = "HDR (internal XDR panel: mini-LED local dimming / tandem OLED)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j414s", "j414c", "j416s", "j416c", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j604", "j614s", "j614c", "j616c", "k114s", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "notch"
+name = "Notch / Dynamic Island: desktop kept below the camera housing, full panel usable"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j413", "j415", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "ext-display"
+name = "External display (USB-C/TB/HDMI)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "ext-display-max"
+name = "Multiple external displays at Apple's maximum count (2 / 3 / 4 / 5 / 8 at once)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j274", "j375c", "j375d", "j456", "j457", "j473", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j604", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "hdmi-out"
+name = "HDMI port: native output (mode set, hot-plug)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j274", "j375c", "j375d", "j473", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j604", "j773g", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "hdmi-hfr"
+name = "HDMI 8K 60 Hz / 4K 240 Hz / VRR (48 Gbps HDMI 2.1)"
+applies_to_all = false
+boards = ["j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j604", "j773g", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "display-audio"
+name = "Audio over HDMI / DisplayPort (incl. multichannel)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "gpu"
+name = "GPU full clocks + GL/Vulkan"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "gpu-rt-mesh"
+name = "GPU hardware ray tracing + mesh shading (Vulkan ray query / mesh shader)"
+applies_to_all = false
+boards = ["j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "gpu-neural"
+name = "GPU Neural Accelerators (per-core matrix units, compute)"
+applies_to_all = false
+boards = ["k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "blocked-re"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "speakers"
+name = "Speakers (speakerguardd v2)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "headphones"
+name = "Headphone jack"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "headphones-hiz"
+name = "High-impedance headphones (auto 1.25 / 3 V RMS output)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j375c", "j375d", "j413", "j473", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "mics"
+name = "Microphones (HQ default, LP hidden)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j456", "j457", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j623", "j624", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "mic-lid-disconnect"
+name = "Mic hardware disconnect on lid close (capture recovers on open)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j700"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "camera"
+name = "Camera"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j456", "j457", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j623", "j624", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "center-stage"
+name = "12MP Center Stage camera: full-resolution modes, auto-framing crop, Desk View"
+applies_to_all = false
+boards = ["j616s", "j713", "j604", "j715", "j623", "j624", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j833ct"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "wifi"
+name = "Wi-Fi"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "wifi-6ghz"
+name = "Wi-Fi 6 GHz band (Wi-Fi 6E / 7)"
+applies_to_all = false
+boards = ["j473", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "wifi7"
+name = "Wi-Fi 7 (320 MHz, MLO) on Apple N1"
+applies_to_all = false
+boards = ["k114s", "j813", "j815", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "blocked-re"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "bluetooth"
+name = "Bluetooth"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "thread"
+name = "Thread radio (802.15.4) on Apple N1"
+applies_to_all = false
+boards = ["k114s", "j813", "j815", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "blocked-re"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "input"
+name = "Keyboard, trackpad, Force Touch"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "touchbar"
+name = "Touch Bar (display + touch)"
+applies_to_all = false
+boards = ["j293", "j493"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "touchid-internal"
+name = "Touch ID, built-in sensor (enrol + unlock + sudo)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j700"]
+makepados_status = "blocked-re"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "touchid-external"
+name = "Touch ID on an external Magic Keyboard with Touch ID"
+applies_to_all = true
+boards = []
+makepados_status = "blocked-re"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "touchid-lid-disable"
+name = "Touch ID disabled while the lid is closed (clamshell; re-enabled on open)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j700"]
+makepados_status = "blocked-re"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "sep"
+name = "Secure Enclave: mailbox, secure storage, TRNG"
+applies_to_all = true
+boards = []
+makepados_status = "blocked-re"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "smc"
+name = "SMC: sensors/thermals, fans, AC adapter, lid + power button, RTC wake"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "apple_smc"
+spec_doc = "smc.md"
+
+[[feature]]
+id = "battery"
+name = "SMC battery + charging (incl. charge limit)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j700"]
+makepados_status = "planned"
+driver_crate = "apple_smc"
+spec_doc = "smc.md"
+
+[[feature]]
+id = "magsafe"
+name = "MagSafe 3 charging + charge LED (amber/green)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j413", "j415", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804"]
+makepados_status = "planned"
+driver_crate = "apple_smc"
+spec_doc = "smc.md"
+
+[[feature]]
+id = "usb-pd"
+name = "USB-C power delivery: charge from any USB-C port, fast charge, power to devices"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "power-profiles"
+name = "Power profiles (low power / balanced / performance, macOS-like budgets)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "pmgr-wdt-clpc.md"
+
+[[feature]]
+id = "cpufreq"
+name = "CPU frequency scaling (all clusters reach max, idle down)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "pmgr-wdt-clpc.md"
+
+[[feature]]
+id = "cpuidle"
+name = "CPU idle states (deep idle, residency)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "pmgr-wdt-clpc.md"
+
+[[feature]]
+id = "perf-pmu"
+name = "CPU performance counters (perf on every core type)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "pmgr-wdt-clpc.md"
+
+[[feature]]
+id = "sme"
+name = "Arm SME matrix unit (M4 and later)"
+applies_to_all = false
+boards = ["j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "planned"
+driver_crate = "kernel"
+spec_doc = "boot-and-memory.md"
+
+[[feature]]
+id = "mte"
+name = "Memory tagging (EMTE / Memory Integrity Enforcement, M5 and later)"
+applies_to_all = false
+boards = ["k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "planned"
+driver_crate = "kernel"
+spec_doc = "boot-and-memory.md"
+
+[[feature]]
+id = "s2idle"
+name = "Sleep (s2idle) + wake"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "pmgr-wdt-clpc.md"
+
+[[feature]]
+id = "deep-sleep"
+name = "Deep sleep (SoC off) + wake"
+applies_to_all = true
+boards = []
+makepados_status = "blocked-re"
+driver_crate = "unassigned"
+spec_doc = "pmgr-wdt-clpc.md"
+
+[[feature]]
+id = "reboot"
+name = "Reboot, power off, watchdog"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "pmgr-wdt-clpc.md"
+
+[[feature]]
+id = "nvram"
+name = "Boot NVRAM: set startup disk, reboot to macOS / recovery"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "kernel"
+spec_doc = "boot-and-memory.md"
+
+[[feature]]
+id = "nvme"
+name = "Internal NVMe storage (ANS): throughput, TRIM, flush across sleep"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "apple_ans_nvme"
+spec_doc = "ans2-nvme.md"
+
+[[feature]]
+id = "ane"
+name = "Neural Engine"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "video"
+name = "Video decode (AVD: H.264/HEVC/VP9; AV1 on its own row)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "av1"
+name = "AV1 hardware decode (M3 / A18 Pro and later)"
+applies_to_all = false
+boards = ["j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "video-enc"
+name = "Video encode (AVE: H.264/HEVC) + MCTF pre-filter"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "jpeg"
+name = "JPEG encode + decode (hardware)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "prores"
+name = "ProRes encode + decode (hardware)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j375c", "j375d", "j413", "j473", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "scaler"
+name = "Hardware scaler / colour converter (M2M)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "usb"
+name = "USB-C data, USB4/Thunderbolt"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "usb4-pcie"
+name = "Thunderbolt / USB4 PCIe tunnelling (docks, NVMe enclosures)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j274", "j375c", "j375d", "j456", "j457", "j413", "j473", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "egpu"
+name = "External GPU acceleration over Thunderbolt / USB4 (every Mac with Thunderbolt)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j274", "j375c", "j375d", "j456", "j457", "j413", "j473", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "tb-display-tunnel"
+name = "Thunderbolt/USB4 tunnelled displays (DP over TB docks / eGPU passthrough)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j274", "j375c", "j375d", "j456", "j457", "j413", "j473", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j713", "j604", "j715", "j773g", "j623", "j624", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g", "j833ct"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "tb5"
+name = "Thunderbolt 5 (80 Gb/s, 120 Gb/s Bandwidth Boost)"
+applies_to_all = false
+boards = ["j575d", "j616s", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "usb-a"
+name = "USB-A ports"
+applies_to_all = false
+boards = ["j274", "j375c", "j375d", "j473", "j474s", "j475c", "j475d", "j180d", "j575d", "j575c", "j775c", "j775d"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "hdmi-cec"
+name = "HDMI-CEC (/dev/cec0)"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j274", "j375c", "j375d", "j473", "j414s", "j414c", "j416s", "j416c", "j474s", "j475c", "j475d", "j180d", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j604", "j773g", "j614s", "j773s", "j614c", "j616c", "j575c", "k114s", "j704", "j714s", "j714c", "j716s", "j716c", "j873s", "j775c", "j775d", "k114c", "k116s", "k116c", "j804", "j873g"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"
+
+[[feature]]
+id = "sdcard"
+name = "SDXC card reader"
+applies_to_all = false
+boards = ["j316s", "j314s", "j314c", "j316c", "j375c", "j375d", "j414s", "j414c", "j416s", "j416c", "j475c", "j475d", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j575d", "j616s", "j604", "j614s", "j614c", "j616c", "j575c", "k114s", "j704", "j714s", "j714c", "j716s", "j716c", "j775c", "j775d", "k114c", "k116s", "k116c", "j804"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "ethernet"
+name = "Wired Ethernet (1 / 2.5 / 10 GbE)"
+applies_to_all = false
+boards = ["j274", "j375c", "j375d", "j456", "j457", "j473", "j474s", "j475c", "j475d", "j180d", "j433", "j434", "j575d", "j773g", "j623", "j624", "j773s", "j575c", "j873s", "j775c", "j775d", "j873g", "j833ct"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "wake-on-lan"
+name = "Wake on LAN / WLAN (magic packet over Ethernet, or Wi-Fi on Macs without Ethernet)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "pcie-slots"
+name = "Mac Pro PCIe Gen 4 slots (third-party cards)"
+applies_to_all = false
+boards = ["j180d"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "sata"
+name = "Mac Pro internal SATA ports"
+applies_to_all = false
+boards = ["j180d"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "sensors-aop"
+name = "AOP sensors (ambient light / TrueTone, lid angle, accel/gyro)"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j456", "j457", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j623", "j624", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "kbd-backlight"
+name = "Keyboard backlight"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804"]
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "cam-privacy-led"
+name = "Camera privacy indicator LED"
+applies_to_all = false
+boards = ["j316s", "j313", "j293", "j314s", "j314c", "j316c", "j456", "j457", "j413", "j415", "j493", "j414s", "j414c", "j416s", "j416c", "j613", "j615", "j504", "j433", "j434", "j514s", "j516s", "j514c", "j516c", "j514m", "j516m", "j616s", "j713", "j604", "j715", "j623", "j624", "j614s", "j614c", "j616c", "k114s", "j813", "j815", "j704", "j714s", "j714c", "j716s", "j716c", "k114c", "k116s", "k116c", "j804", "j833ct", "j700"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "crypto-aes"
+name = "Hardware AES crypto engine (apple-aes)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "nfc"
+name = "NFC (Stockholm, Apple Pay controller on SPMI)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "touchscreen"
+name = "OLED touchscreen (Kiwi)"
+applies_to_all = false
+boards = ["k114s", "k114c", "k116s", "k116c"]
+makepados_status = "planned"
+driver_crate = "unassigned"
+spec_doc = "io-buses-and-peripherals.md"
+
+[[feature]]
+id = "cpu-info"
+name = "CPU identification (CPU-X, the Linux CPU-Z): cores, clusters, max clocks"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "kernel"
+spec_doc = "boot-and-memory.md"
+
+[[feature]]
+id = "bench-cpu"
+name = "Geekbench 6 CPU (single / multi)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "kernel"
+spec_doc = "boot-and-memory.md"
+
+[[feature]]
+id = "bench-gpu"
+name = "Geekbench 6 GPU (Vulkan + OpenCL)"
+applies_to_all = true
+boards = []
+makepados_status = "planned"
+driver_crate = "apple_hid_display"
+spec_doc = "display-dcp-and-agx.md"

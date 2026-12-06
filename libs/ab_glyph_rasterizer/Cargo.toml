@@ -9,6 +9,9 @@ keywords = ["text", "ttf", "otf", "font"]
 license = "Apache-2.0"
 readme = "README.md"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
 [dependencies]
 # no_std float stuff
 libm = { version = "0.2.1", optional = true }

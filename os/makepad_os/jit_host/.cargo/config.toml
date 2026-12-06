@@ -1,0 +1,22 @@
+# The image runs on any x86-64 CPU the kernel boots on, and the kernel saves only the FXSAVE
+# area: SSE2 code only, never the build box's own CPU (the repository root's flags are joined
+# before these, so the later target-cpu here wins).
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+    "-C", "target-cpu=x86-64",
+    "-C", "relocation-model=static",
+    "-Z", "allow-features=",
+    # MakepadOS has no desktop under it: makepad-hal drops its Linux window systems, Vulkan,
+    # D-Bus and accessibility bus (platform/hal/Cargo.toml) and keeps its core.
+    "--cfg", "makepad_os",
+]
+
+# ARM64 image: ARMv8.0 baseline (overrides the repository root's target-cpu=native so the
+# binary runs on Cortex-A53/A72 boards such as RK3399 without LSE/ARMv8.5 instructions).
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+    "-C", "target-cpu=generic",
+    "-C", "relocation-model=static",
+    "-Z", "allow-features=",
+    "--cfg", "makepad_os",
+]

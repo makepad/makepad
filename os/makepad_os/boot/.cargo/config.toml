@@ -1,0 +1,5 @@
+[target.x86_64-unknown-uefi]
+rustflags = ["-Z", "allow-features="]
+
+[target.aarch64-unknown-uefi]
+rustflags = ["-Z", "allow-features="]
