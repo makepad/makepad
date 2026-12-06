@@ -3723,9 +3723,10 @@ Score{clock fx}"#;
 fn only_request_owners_create_prepare_controls() {
     use std::path::Path;
 
-    const OWNERS: [(&str, &str); 13] = [
+    const OWNERS: [(&str, &str); 14] = [
         ("score_live/src/palette/sounds.rs", "load"), // The trusted shipped palette is read once on first use from bundled sources.
         ("score_live/src/bin/score_palette.rs", "main"), // The palette CLI owns the audition.
+        ("score_live/src/bin/score_render.rs", "run"), // The offline render CLI owns its score render request.
         ("score_live/src/bin/neural_latency/native.rs", "run"), // The neural latency CLI owns its music request.
         ("midi_library/src/bin/midi_library.rs", "run"), // The MIDI CLI (also midi-text) owns the text or cover request.
         ("midi_library/src/tools.rs", "receive"), // The MCP reader owns the word until that call replies or the input closes.

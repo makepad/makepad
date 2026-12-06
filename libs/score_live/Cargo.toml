@@ -16,6 +16,10 @@ test-compile-hook = []
 neural = ["makepad-score-player/neural", "makepad-audio-engine/neural"]
 
 [[bin]]
+name = "makepad-score-render"
+path = "src/bin/score_render.rs"
+
+[[bin]]
 name = "neural_latency"
 path = "src/bin/neural_latency/main.rs"
 required-features = ["neural"]
