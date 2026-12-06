@@ -74,10 +74,8 @@ EOF
 cat > /etc/profile.d/makepad-cuda.sh <<'EOF'
 export CUDA_HOME=/opt/cuda
 export CUDA_PATH=/opt/cuda
-# Builds link CUDA only from a root named here (never a scanned system install).
+# The root the hub looks under for cuBLAS when it runs; no build reads it.
 export MAKEPAD_CUDA_ROOT=/opt/cuda
-export NVCC_CCBIN=/usr/bin/g++-15
-export CUDAHOSTCXX=/usr/bin/g++-15
 case :$PATH: in *:/opt/cuda/bin:*) ;; *) export PATH=/opt/cuda/bin:$PATH ;; esac
 EOF
 # PAM also supplies these to non-login SSH commands used by build automation.
@@ -85,8 +83,6 @@ cat >> /etc/environment <<'EOF'
 CUDA_HOME=/opt/cuda
 CUDA_PATH=/opt/cuda
 MAKEPAD_CUDA_ROOT=/opt/cuda
-NVCC_CCBIN=/usr/bin/g++-15
-CUDAHOSTCXX=/usr/bin/g++-15
 EOF
 printf '/opt/cuda/lib64\n/opt/cuda/targets/x86_64-linux/lib\n' > /etc/ld.so.conf.d/makepad-cuda.conf
 ldconfig
@@ -175,7 +171,6 @@ source /etc/profile.d/makepad-cuda.sh
 {
     rustc --version
     cargo --version
-    nvcc --version
     pacman -Q linux nvidia-open nvidia-utils cuda cudnn
     lspci -nnk
     lsusb
@@ -188,10 +183,10 @@ if test -f "$seed/clone.json"; then
     install -o arch -g arch -m 0644 "$seed/clone.json" /home/arch/makepad/CLONE-REVISION.json
 else
     stage 'Building the release WM offline'
-    runuser -u arch -- env HOME=/home/arch CARGO_NET_OFFLINE=true MAKEPAD_CUDA_ROOT=/opt/cuda NVCC_CCBIN=/usr/bin/g++-15 CUDAHOSTCXX=/usr/bin/g++-15 PATH="$PATH" bash -c 'cd /home/arch/makepad && cargo build --offline --release -p makepad-app-wm'
+    runuser -u arch -- env HOME=/home/arch CARGO_NET_OFFLINE=true PATH="$PATH" bash -c 'cd /home/arch/makepad && cargo build --offline --release -p makepad-app-wm'
 fi
 # The WM starts the AI Hub app with `cargo run --release -p makepad-app-aihub --features <features>`
-# (apps/wm/src/hub_app.rs: features and the CUDA toolkit from ~/.makepad/wm/ai-hub.conf and its
+# (apps/wm/src/hub_app.rs: features and the CUDA root from ~/.makepad/wm/ai-hub.conf and its
 # defaults). `makepad-wm-build -- hub` is that very command with `build`, made by the same code, in the
 # WM session's environment (/etc/environment, written above): the WM's start compiles nothing.
 stage 'Building the AI Hub app (CUDA kernels) the way the WM runs it'

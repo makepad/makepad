@@ -22,6 +22,7 @@ class Element {
     }
     remove() {
         if (this.parentElement) {
+            if (this.contains(document.activeElement)) document.activeElement = document.body;
             const parent = this.parentElement; parent.children.splice(parent.children.indexOf(this), 1);
             this.parentElement = null;
         }
@@ -50,7 +51,9 @@ class Element {
             width: parseFloat(this.style.width) || 0, height: parseFloat(this.style.height) || 0};
     }
 }
-globalThis.document = {body: new Element("body"), createElement: tag => new Element(tag), hasFocus: () => true};
+const documentEvents = new Map();
+globalThis.document = {body: new Element("body"), createElement: tag => new Element(tag), hasFocus: () => true,
+    addEventListener(name, callback) { documentEvents.set(name, callback); }};
 globalThis.window = {scrollX: 0, scrollY: 0, addEventListener() {}};
 globalThis.location = {search: ""};
 globalThis.ResizeObserver = class {observe() {}};
@@ -58,7 +61,7 @@ globalThis.requestAnimationFrame = callback => callback();
 const states = {focusable: 1n, focused: 2n, disabled: 4n, hidden: 8n, selected: 16n, selectable: 32n,
     expanded: 64n, collapsed: 128n, pressed: 256n, read_only: 512n, required: 1024n, busy: 2048n,
     modal: 4096n, multiselectable: 8192n, editable: 32768n, invalid: 262144n, has_popup: 524288n,
-    multiline: 1048576n, protected: 2097152n, vertical: 4194304n, horizontal: 8388608n};
+    multiline: 1048576n, protected: 2097152n, vertical: 4194304n, horizontal: 8388608n, submit_on_enter: 33554432n};
 const actions = {focus: 1, press: 2, toggle: 4, increment: 32, decrement: 64, set_value: 128,
     select: 256, set_text_selection: 32768, replace_text: 65536};
 const codec = {states, actions, roles: {0: "", 1: "application", 6: "button", 7: "button", 34: "slider", 40: "textbox", 41: "textbox", 44: ""},
@@ -167,4 +170,158 @@ assert.equal(document.activeElement, mirror.elements.get(3n), "replacing the foc
 apply([node(3, {...edit, role: 41})], {focus: 3n});
 assert.equal(mirror.elements.get(3n).getAttribute("aria-multiline"), "true");
 const enter = key("Enter"); mirror.key(3n, enter, true); assert.equal(enter.prevented, undefined);
-console.log("web mirror logic: PASS (diffs, hierarchy, focus, actions, Unicode edits, IME, enable/disable)");
+const ime = app.ime_input = document.body.appendChild(new Element("textarea"));
+app.key_focus_takes_text = false;
+const pointInsideEdit = {x: 40, y: 70};
+
+// oopif_focus_gesture_breaks_deadlock
+apply([root, button, edit, slider, label], {full: true});
+const field = mirror.elements.get(3n);
+const beforeGesture = sent.length;
+document.hasFocus = () => false;
+app.key_focus_takes_text = true;
+mirror.focusKeyboard(true, pointInsideEdit);
+assert.equal(document.activeElement, field);
+canvas.focus();
+apply([], {focus: 3n});
+assert.equal(document.activeElement, field, "gesture restores DOM focus before OOPIF focus acknowledgement");
+assert.equal(sent.length, beforeGesture, "tree and gesture focus send no redundant action");
+document.hasFocus = () => true;
+
+// passive_apply_does_not_steal_external_focus
+const external = document.body.appendChild(new Element("input"));
+external.focus();
+app.key_focus_takes_text = false;
+apply([], {focus: 2n});
+assert.equal(document.activeElement, external);
+mirror.focusKeyboard(true);
+assert.equal(document.activeElement, mirror.elements.get(2n));
+
+// blur_to_canvas_not_body and non_semantic_text_editor_focuses_ime_input
+apply([], {focus: 0n});
+assert.equal(document.activeElement, canvas);
+app.key_focus_takes_text = true;
+mirror.onKeyFocusTakesText(true);
+assert.equal(document.activeElement, ime);
+canvas.focus();
+mirror.syncFocus();
+assert.equal(document.activeElement, ime);
+app.key_focus_takes_text = false;
+mirror.onKeyFocusTakesText(false);
+assert.equal(document.activeElement, canvas);
+
+// code_editor_non_editable_semantics_stays_raw
+const code = node(7, {role: 41, states: states.focusable | states.editable, actions: actions.focus});
+apply([node(1, {...root, children: [...root.children, 7n]}), code], {focus: 7n});
+const codeElement = mirror.elements.get(7n);
+assert.equal(codeElement.style.pointerEvents, "none");
+assert.equal(mirror.isSemanticTextElement(codeElement), false);
+app.key_focus_takes_text = true;
+mirror.onKeyFocusTakesText(true);
+assert.equal(document.activeElement, ime);
+app.key_focus_takes_text = false;
+apply([node(7, {...code, states: states.focusable | states.read_only})], {focus: 7n});
+assert.equal(document.activeElement, codeElement);
+const arrow = key("ArrowDown", {keyCode: 40});
+mirror.key(7n, arrow, true);
+assert.ok(arrow.prevented && sent.pop().key.key_code === 40);
+mirror.key(7n, arrow, false);
+sent.length = 0;
+
+// multiline_enter_and_submit_on_enter
+function textNode(multiline, submit, content = "") {
+    return node(3, {...edit, states: edit.states | (multiline ? states.multiline : 0n)
+        | (submit ? states.submit_on_enter : 0n), text: {content, selection: [0, 0]}});
+}
+app.key_focus_takes_text = true;
+for (const [multiline, submit] of [[true, false], [true, true], [false, false]]) {
+    apply([textNode(multiline, submit)], {focus: 3n});
+    assert.equal(mirror.elements.get(3n).getAttribute("enterkeyhint"), submit ? "send" : null);
+    for (const mods of [{}, {shiftKey: true}, {metaKey: true}, {ctrlKey: true}]) {
+        const submits = !multiline || !!(mods.metaKey || mods.ctrlKey) || (submit && !mods.shiftKey);
+        const down = key("Enter", {keyCode: 13, ...mods});
+        mirror.key(3n, down, true);
+        assert.equal(!!down.prevented, submits);
+        assert.equal(sent.length, submits ? 1 : 0);
+        if (submits) assert.equal(sent.pop().key.key_code, 13);
+        mirror.key(3n, key("Enter", {keyCode: 13, ...mods, metaKey: false, ctrlKey: false}), false);
+        assert.equal(sent.length, submits ? 1 : 0);
+        if (submits) assert.equal(sent.pop().key.key_code, 13);
+    }
+}
+
+// semantic_text_undo_and_clipboard_chords
+for (const mods of [{metaKey: true}, {ctrlKey: true, shiftKey: true}]) {
+    const undo = key("z", {keyCode: 90, ...mods});
+    mirror.key(3n, undo, true);
+    assert.ok(undo.prevented && sent.pop().key.key_code === 90);
+    mirror.key(3n, undo, false);
+    assert.equal(sent.pop().key.key_code, 90);
+}
+for (const letter of ["c", "x", "v"]) {
+    const chord = key(letter, {keyCode: letter.toUpperCase().charCodeAt(0), metaKey: true});
+    canvas.events.get("keydown")(chord);
+    assert.equal(chord.prevented, undefined);
+    canvas.events.get("keyup")(chord);
+}
+sent.length = 0;
+
+// subframe_submit_and_rejected_edit_reconciliation
+apply([textNode(true, true)], {focus: 3n});
+const composer = mirror.elements.get(3n);
+function typeInComposer(value) {
+    composer.value = value;
+    composer.setSelectionRange(value.length, value.length);
+    mirror.edit(3n);
+    const [replace, selection] = sent.splice(0);
+    assert.equal(selection.action, actions.set_text_selection);
+    return replace;
+}
+const first = typeInComposer("h");
+mirror.actionDone(first.req, 0);
+mirror.key(3n, key("Enter", {keyCode: 13}), true);
+sent.length = 0;
+apply([], {focus: 3n});
+mirror.afterFrame();
+assert.equal(composer.value, "");
+assert.deepEqual(typeInComposer("w").arg, {tag: 4, start: 0, end: 0, text: "w"});
+mirror.afterFrame();
+const rejected = typeInComposer("a");
+mirror.actionDone(rejected.req, 4);
+assert.equal(composer.value, "");
+
+// selectionchange_syncs_collapsed_caret
+apply([textNode(true, true, "abcd")], {focus: 3n});
+composer.setSelectionRange(2, 2);
+documentEvents.get("selectionchange")();
+assert.deepEqual(sent.pop().arg, {tag: 3, start: 2, end: 2});
+documentEvents.get("selectionchange")();
+assert.equal(sent.length, 0);
+
+// touch_drag_suppresses_text_focus_until_tap
+canvas.focus();
+app.touch_active = true;
+apply([], {focus: 0n});
+mirror.onKeyFocusTakesText(true);
+assert.equal(document.activeElement, canvas);
+app.touch_active = false;
+mirror.onTouchDragOrCancel();
+for (const focus of [0n, 3n, 7n]) {
+    if (focus === 7n) app.key_focus_takes_text = false;
+    apply([], {focus});
+    assert.equal(document.activeElement, canvas, "post-drag frame keeps focus off text targets");
+}
+app.key_focus_takes_text = true;
+mirror.focusKeyboard(true);
+assert.equal(document.activeElement, ime);
+canvas.focus();
+mirror.onTouchDragOrCancel();
+mirror.rawKey(key("k", {keyCode: 75, metaKey: true}), true);
+assert.equal(mirror.suppressTextFocus, false);
+apply([], {focus: 3n});
+mirror.onTouchDragOrCancel();
+assert.equal(document.activeElement, composer, "a drag can preserve an already focused editor");
+app.key_focus_takes_text = false;
+mirror.onTouchDragOrCancel();
+assert.equal(document.activeElement, canvas);
+console.log("web mirror logic: PASS (tree, focus, touch, submission, clipboard keys, caret and edit reconciliation)");

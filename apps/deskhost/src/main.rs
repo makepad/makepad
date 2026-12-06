@@ -146,7 +146,7 @@ fn capture_test(desktop: &mut dyn Desktop, secs: u64, busy: bool) {
         let Some(frame) = last.as_ref() else { continue };
         let size = [frame.width / 4 * 4, frame.height / 2 * 2];
         if enc.is_none() {
-            let options = VideoStreamEncoderOptions { codec: StreamVideoCodec::H264, width: size[0], height: size[1], fps: 120, bitrate_kbps: default_kbps(size, 120), keyint: 0, low_latency: true, full_chroma: false };
+            let options = VideoStreamEncoderOptions { codec: StreamVideoCodec::H264, width: size[0], height: size[1], fps: 120, bitrate_kbps: default_kbps(size, 120), keyint: 0, low_latency: true, full_chroma: false, constrained_baseline: false };
             match VideoStreamEncoder::new(options) {
                 Ok(e) => {
                     say(format!("capture-test: {}", e.description()));
@@ -208,7 +208,7 @@ fn encode_test(spec: &str) {
         return;
     };
     let size = [w / 4 * 4, h / 2 * 2];
-    let options = VideoStreamEncoderOptions { codec: StreamVideoCodec::H264, width: size[0], height: size[1], fps, bitrate_kbps: default_kbps(size, fps), keyint: 0, low_latency: true, full_chroma: false };
+    let options = VideoStreamEncoderOptions { codec: StreamVideoCodec::H264, width: size[0], height: size[1], fps, bitrate_kbps: default_kbps(size, fps), keyint: 0, low_latency: true, full_chroma: false, constrained_baseline: false };
     let mut enc = match VideoStreamEncoder::new(options) {
         Ok(e) => e,
         Err(e) => return say!("encode-test: {e:?}"),
