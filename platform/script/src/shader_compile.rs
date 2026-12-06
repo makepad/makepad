@@ -39,6 +39,9 @@ pub type DrawDialectCompiler = fn(
 #[relax_api(loader = "native host registers draw dialect compilers; JIT code calls CompiledShader::build_dialect by slot id")]
 static DRAW_DIALECT_COMPILERS: std::sync::Mutex<Vec<DrawDialectCompiler>> = std::sync::Mutex::new(Vec::new());
 
+#[relax_api(loader = "native host registers process-wide dialect -> compiler slot mappings; JIT code queries them by dialect id")]
+static GLOBAL_DRAW_DIALECTS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
 /// Registers `compiler` on the owning side and returns its opaque non-zero slot token so
 /// [`CompiledShader::build_dialect`] can invoke it across the Relax boundary with plain data.
 #[relax_api(loader = "native host registers draw dialect compilers; JIT code calls CompiledShader::build_dialect by slot id")]
@@ -46,6 +49,26 @@ pub fn register_draw_dialect_slot(compiler: DrawDialectCompiler) -> u64 {
     let mut table = DRAW_DIALECT_COMPILERS.lock().unwrap_or_else(|e| e.into_inner());
     table.push(compiler);
     table.len() as u64
+}
+
+/// Registers `compiler` for `dialect` process-wide so every `Cx` opened against that HAL dialect
+/// compiles draw shaders with `compiler` (unless overridden per `Cx`).
+#[relax_api(loader = "native host registers process-wide draw dialect compilers; JIT code resolves them via global_draw_dialect_slot")]
+pub fn register_global_draw_dialect(dialect: u32, compiler: DrawDialectCompiler) -> u64 {
+    let slot = register_draw_dialect_slot(compiler);
+    let mut map = GLOBAL_DRAW_DIALECTS.lock().unwrap_or_else(|e| e.into_inner());
+    match map.iter_mut().find(|(d, _)| *d == dialect) {
+        Some(entry) => entry.1 = slot,
+        None => map.push((dialect, slot)),
+    }
+    slot
+}
+
+/// Returns the process-wide compiler slot registered for `dialect`, or `0` if none.
+#[relax_api(run)]
+pub fn global_draw_dialect_slot(dialect: u32) -> u64 {
+    let map = GLOBAL_DRAW_DIALECTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.iter().find(|(d, _)| *d == dialect).map_or(0, |(_, slot)| *slot)
 }
 
 /// Platform policy; all compiler work executes on the owning side.
