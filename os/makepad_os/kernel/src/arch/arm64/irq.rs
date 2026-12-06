@@ -307,12 +307,16 @@ pub fn sgi_count(slot: usize) -> u64 {
 }
 
 /// The IRQ vector: everything pending, acknowledged and ended one by one.
-pub fn handle_irq() {
+pub const SGI_RESCHED: u8 = 0;
+pub const SGI_KICK: u8 = 1;
+
+pub fn handle_irq(frame: &mut super::vectors::TrapFrame) {
     let Some(gic) = gic() else { return };
     let mut handled = 0;
     while let Some(id) = gic.ack() {
         match id {
             0..=15 => {
+                if id == u32::from(SGI_RESCHED) { super::sched_arm64::request_resched(); }
                 if let Some(c) = SGI_COUNT.get(super::core_index()) {
                     c.fetch_add(1, Ordering::Relaxed);
                 }
@@ -326,6 +330,7 @@ pub fn handle_irq() {
     if handled == 0 {
         SPURIOUS.fetch_add(1, Ordering::Relaxed);
     }
+    super::sched_arm64::after_irq(frame);
 }
 
 // --- Apple AIC --------------------------------------------------------------------------------

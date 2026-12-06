@@ -5,6 +5,7 @@
 //! events MakepadOS hands to applications. Hardware is reached through small seams
 //! ([`I2cBus`], [`GpioBus`], [`UartBus`]) so the decoders run unchanged on the host tests.
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

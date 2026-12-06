@@ -7,7 +7,11 @@ use std::path::Path;
 const USAGE: &str = "dho900-img image <kernel ELF or Image> <out Image>      flatten and check the kernel
 dho900-img ota ping|console|pstore|reboot <ip[:port]> [--key <64-hex>]
 dho900-img ota kexec <ip[:port]> <Image> [--dry-run] [--key <64-hex>]
-  --key overrides MAKEPAD_OTA_KEY. Console, pstore, reboot and live kexec require a key.
+dho900-img ota put <ip[:port]> <store-key> <local-file> [--key <64-hex>]
+dho900-img ota start-jit <ip[:port]> [store-key] [--key <64-hex>]
+dho900-img ota stage <ip[:port]> <A|B> <Image> [--tries 1..5] [--key <64-hex>]
+dho900-img ota commit <ip[:port]> [--key <64-hex>]
+  --key overrides MAKEPAD_OTA_KEY. Only ping and dry-run kexec accept unsigned requests.
 dho900-img patch-dtb <in> <out> --append|--set-bootargs <args>
 dho900-img check-image <Image>                            check an arm64 Image header
 dho900-img rsce <device tree> <out>                       an RSCE with rk-kernel.dtb

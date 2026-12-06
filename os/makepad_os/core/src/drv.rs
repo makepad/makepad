@@ -1,12 +1,19 @@
 //! The three seams a device driver's logic reaches hardware through: registers (`Mmio`),
-//! device-visible memory (`DmaMem`, `DmaAlloc`) and time (`Clock`).
+//! device-visible memory (`DmaMem`, `DmaAlloc`) and time (`Clock`), plus the capability-scoped
+//! safe wrappers ([`MmioBar`], [`DmaBuffer`], [`DmaSlice`], [`UsbDeviceCap`]).
 //!
-//! A driver's logic lives in this crate, written against these traits and host-tested with a
-//! mock device in its own file. The kernel binds them to a mapped BAR, the coherent DMA pool
-//! and the monotonic clock (`kernel/src/dev/mmio.rs`).
-#![deny(unsafe_code)]
+//! A driver's logic lives in `#![forbid(unsafe_code)]` crates written against these traits and
+//! host-tested with mock devices. The kernel binds them to a mapped BAR (`PhysMmio`, gated behind
+//! the `phys-mmio` feature), the coherent DMA pool and the monotonic clock.
+#![forbid(unsafe_code)]
 
 use crate::hal::HalError;
+
+#[cfg(feature = "phys-mmio")]
+pub use crate::phys_mmio::PhysMmio;
+pub use crate::safe_hw::{
+    BoundedMmio, DmaBuffer, DmaFault, DmaSlice, MmioBar, MmioFault, UsbDeviceCap, UsbError,
+};
 
 /// One register block of a device. Offsets are bytes from its start.
 pub trait Mmio {
@@ -27,6 +34,17 @@ pub trait Mmio {
     }
 }
 
+impl<M: Mmio + ?Sized> Mmio for &M {
+    fn r8(&self, off: u32) -> u8 { (**self).r8(off) }
+    fn r16(&self, off: u32) -> u16 { (**self).r16(off) }
+    fn r32(&self, off: u32) -> u32 { (**self).r32(off) }
+    fn w8(&self, off: u32, v: u8) { (**self).w8(off, v) }
+    fn w16(&self, off: u32, v: u16) { (**self).w16(off, v) }
+    fn w32(&self, off: u32, v: u32) { (**self).w32(off, v) }
+    fn r64(&self, off: u32) -> u64 { (**self).r64(off) }
+    fn w64(&self, off: u32, v: u64) { (**self).w64(off, v) }
+}
+
 /// Device-visible memory: zeroed, physically contiguous, alive until `free`.
 ///
 /// `bus` is the address the device is given for byte 0. The word accessors are little-endian,
@@ -40,6 +58,17 @@ pub trait DmaMem {
     fn w32(&self, off: usize, v: u32);
     fn r64(&self, off: usize) -> u64;
     fn w64(&self, off: usize, v: u64);
+}
+
+impl<D: DmaMem + ?Sized> DmaMem for &D {
+    fn bus(&self) -> u64 { (**self).bus() }
+    fn len(&self) -> usize { (**self).len() }
+    fn read(&self, off: usize, dst: &mut [u8]) { (**self).read(off, dst) }
+    fn write(&self, off: usize, src: &[u8]) { (**self).write(off, src) }
+    fn r32(&self, off: usize) -> u32 { (**self).r32(off) }
+    fn w32(&self, off: usize, v: u32) { (**self).w32(off, v) }
+    fn r64(&self, off: usize) -> u64 { (**self).r64(off) }
+    fn w64(&self, off: usize, v: u64) { (**self).w64(off, v) }
 }
 
 pub trait DmaAlloc {

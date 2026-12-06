@@ -9,7 +9,7 @@
 //! * [`spihid`]: the SPI-HID transport of the built-in keyboard and trackpad: 256-byte packets
 //!   with CRC-16, message reassembly, and report decoding into `VirtioInputEvent`s.
 #![cfg_attr(not(test), no_std)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

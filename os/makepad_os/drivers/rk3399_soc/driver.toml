@@ -7,8 +7,8 @@ license = "MIT OR Apache-2.0"
 crate = "makepad_os_rk3399_soc"
 entry = "src/lib.rs"
 dtb_compatible = "rockchip,rk3399"
-allow_unsafe = true
-capabilities = ["unsafe", "mmio", "irq", "storage"]
+allow_unsafe = false
+capabilities = ["mmio", "irq", "storage"]
 load_stage = "boot"
 
 # The register blocks this driver touches, by physical base (the device tree confirms them).

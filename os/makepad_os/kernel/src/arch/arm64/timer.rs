@@ -65,7 +65,8 @@ pub fn stop() {
 
 /// The tick interrupt: count it and schedule the next.
 pub fn on_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    if super::core_index() == 0 { TICKS.fetch_add(1, Ordering::Relaxed); }
+    super::sched_arm64::on_tick();
     rearm();
 }
 

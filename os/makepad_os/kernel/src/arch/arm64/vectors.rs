@@ -185,8 +185,11 @@ fn fault_status(iss: u64) -> &'static str {
 /// AArch64, 3 lower EL AArch32) times 4, plus 0 synchronous, 1 IRQ, 2 FIQ, 3 SError.
 extern "C" fn arm64_trap(frame: &mut TrapFrame, kind: u64) {
     match kind & 3 {
-        1 => irq::handle_irq(),
+        1 => irq::handle_irq(frame),
         0 => {
+            if frame.elr >> 48 == 0 && super::sched_arm64::thread_is_rt() != 0 {
+                super::sched_arm64::stop_faulted_rt();
+            }
             if pal_arm64::try_fault_hook(frame) {
                 return;
             }

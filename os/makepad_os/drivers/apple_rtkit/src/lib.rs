@@ -10,6 +10,7 @@
 //! Cost: one message is two 64-bit register accesses each way; `poll` handles at most one
 //! message, so it never blocks the caller for longer than that.
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -18,5 +19,5 @@ pub mod mmio;
 pub mod rtkit;
 
 pub use mailbox::{Mailbox, MailboxKind, MboxMsg};
-pub use mmio::{MmioBus, PhysMmio};
+pub use mmio::MmioBus;
 pub use rtkit::{BootState, BufferProvider, Rtkit, RtkitError, RtkitEvent};

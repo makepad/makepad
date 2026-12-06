@@ -7,8 +7,8 @@ crate = "makepad-os-driver-apple-rtkit"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 entry = "src/lib.rs"
-# Real register access is volatile MMIO (src/mmio.rs).
-allow_unsafe = true
+# Pure safe Rust: hardware MMIO/DMA is supplied by the kernel through safe capabilities.
+allow_unsafe = false
 # SMC, ANS2 NVMe and DCP are RTKit coprocessors: the root file system needs it.
 load_stage = "boot"
 

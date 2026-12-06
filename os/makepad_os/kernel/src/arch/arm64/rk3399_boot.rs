@@ -8,6 +8,7 @@ use super::psci::{self, BringUp};
 use super::{mm_heap, mmu, ota_safe, pal_arm64, timer, uart8250, MAX_CPUS};
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::arch::asm;
 use makepad_os_core::abi::{VA_HHDM_BASE, VA_MMIO_BASE};
 use makepad_os_core::arm64::{redact_bootargs, BootNetwork, KEXEC_MAX_BYTES, KEXEC_SLOTS, PteFlags, TIMER_PPI_INTID};
@@ -16,7 +17,7 @@ use makepad_os_core::hal::{CoreRole, HalError, IrqController};
 use makepad_os_core::store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE, STORE_MIN_BLOCKS};
 use makepad_os_core::sync::TicketSpinLock;
 use makepad_os_rk3399_soc::dwmmc::{dho900_card, DwMmc, ParmTable, SdBlockDevice, SDMMC_BASE, SECTOR};
-use makepad_os_rk3399_soc::mmio::PhysMmio;
+use makepad_os_rk3399_soc::mmio::MmioSpace;
 use makepad_os_rk3399_soc::tsadc_pwm_wdt::{ShutdownMode, Tsadc, Watchdog, CHAN_CPU, CHAN_GPU, SHUTDOWN_MC};
 
 pub const RK3399_COMPATIBLE: &str = "rockchip,rk3399";
@@ -32,7 +33,7 @@ pub const RAMOOPS: DtbMemRegion = DtbMemRegion { base: 0x0011_0000, size: 0x000E
 /// The early identity map holds the device tree in two 2 MiB blocks from its 2 MiB boundary.
 const DTB_WINDOW: u64 = 4 << 20;
 const DTB_MAGIC: u32 = 0xD00D_FEED;
-const TICK_MS: u64 = 10;
+const TICK_MS: u64 = 4;
 /// An upper bound of the SD controller's input clock: the card clock is never faster than
 /// asked (a slower real clock only slows transfers).
 const SDMMC_CIU_HZ_BOUND: u64 = 200_000_000;
@@ -73,6 +74,58 @@ fn console_uart_pa(dtb: &DtbView) -> u64 {
         .and_then(|(_, unit)| u64::from_str_radix(unit, 16).ok())
         .filter(|pa| (DEVICE_WINDOW_PA..DEVICE_WINDOW_PA + DEVICE_WINDOW_LEN).contains(pa))
         .unwrap_or(uart8250::UART2_PA)
+}
+
+/// Kernel-owned volatile binding of `makepad_os_rk3399_soc::mmio::MmioSpace`: physical address
+/// `pa` is reached at `pa + va_offset` inside the mapped Device-nGnRnE window. Kept in the
+/// kernel so `makepad_os_rk3399_soc` compiles with `#![forbid(unsafe_code)]`.
+#[derive(Clone, Copy, Debug)]
+pub struct PhysMmio {
+    pub va_offset: u64,
+    /// Generic-timer frequency in Hz (`CNTFRQ_EL0`; 24 MHz on the RK3399).
+    pub timer_hz: u64,
+}
+
+impl PhysMmio {
+    /// # Safety
+    /// Every physical register address later passed to it must be mapped as device memory at
+    /// `pa + va_offset`.
+    pub const unsafe fn new(va_offset: u64, timer_hz: u64) -> Self {
+        Self { va_offset, timer_hz }
+    }
+
+    #[inline]
+    fn ticks(&self) -> u64 {
+        let t: u64;
+        // SAFETY: reading the virtual counter has no side effects.
+        unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack, preserves_flags)) };
+        t
+    }
+}
+
+impl MmioSpace for PhysMmio {
+    #[inline]
+    fn read32(&self, addr: u64) -> u32 {
+        // SAFETY: `new`'s contract: the register is mapped as device memory.
+        unsafe { ((addr + self.va_offset) as *const u32).read_volatile() }
+    }
+    #[inline]
+    fn write32(&self, addr: u64, value: u32) {
+        // SAFETY: as for `read32`.
+        unsafe { ((addr + self.va_offset) as *mut u32).write_volatile(value) }
+    }
+    fn delay_us(&self, us: u64) {
+        let hz = self.timer_hz.max(1);
+        let start = self.ticks();
+        let wait = us.saturating_mul(hz) / 1_000_000;
+        while self.ticks().wrapping_sub(start) < wait.max(1) {
+            core::hint::spin_loop();
+        }
+    }
+    fn now_us(&self) -> u64 {
+        let hz = self.timer_hz.max(1);
+        ((self.ticks() as u128 * 1_000_000) / hz as u128) as u64
+    }
 }
 
 pub fn soc_mmio() -> PhysMmio {
@@ -163,6 +216,7 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
         GIC_ITS_LPI_1,
         DtbMemRegion::default(), // initrd
         DtbMemRegion::default(), DtbMemRegion::default(), DtbMemRegion::default(), // kexec slots
+        DtbMemRegion::default(), // stable fallback RAM store
     ];
     if let Some((s, e)) = initrd {
         cuts[6] = page(DtbMemRegion { base: s, size: e - s });
@@ -179,6 +233,23 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
                     break;
                 }
             }
+        }
+    }
+    // Keep the entire RAM store outside every possible kexec destination, even
+    // when the current kernel occupies part of one. The next boot derives the same
+    // address from the DTB before its frame allocator can write anything there.
+    if initrd.is_none() {
+        let size = if banks.total_bytes() >= 512 << 20 { 64 << 20 } else { STORE_MIN_BLOCKS * STORE_BLOCK_SIZE as u64 };
+        let mut excluded = cuts;
+        for (r, base) in excluded[7..10].iter_mut().zip(KEXEC_SLOTS) {
+            *r = DtbMemRegion { base, size: KEXEC_MAX_BYTES as u64 };
+        }
+        let available = dtb.usable_memory(&excluded);
+        if let Some(base) = available.as_slice().iter().filter_map(|r| {
+            let end = r.base.checked_add(r.size)? & !4095;
+            end.checked_sub(size).filter(|&p| p >= r.base)
+        }).max() {
+            cuts[10] = DtbMemRegion { base, size };
         }
     }
     let usable = dtb.usable_memory(&cuts);
@@ -267,6 +338,7 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
     // The other cores.
     let (major, minor) = psci::version();
     let mut started: [Option<BringUp>; MAX_CPUS] = [None; MAX_CPUS];
+    super::sched_arm64::init_bsp();
     psci::start_secondaries(&dtb, &mut started);
     for b in started.iter().flatten() {
         let role = if psci::role(b.slot) == CoreRole::HardRt { "Hard-RT" } else { "OS/JIT" };
@@ -278,29 +350,6 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
     }
     kprintln!("[smp] PSCI {}.{}: {} core(s) online", major, minor, psci::online_count());
 
-    // The boot store.
-    match mount_store(&dtb, initrd) {
-        Ok(what) => kprintln!("[store] {}", what),
-        Err(why) => kprintln!("[store] none: {}", why),
-    }
-
-    let boot_ms = timer::monotonic_ns() / 1_000_000;
-    kprintln!(
-        "[boot] up {} ms after entry ({} ticks, heap {} KiB, {} console bytes dropped)",
-        boot_ms,
-        timer::ticks(),
-        mm_heap::heap_bytes() >> 10,
-        uart8250::dropped()
-    );
-    super::dho900_display::init(epoch, boot_ms, cpu_mc);
-    super::dho900_hw::init();
-    super::dho900_display::refresh_chrome();
-    let pal = pal_arm64::build(banks.total_bytes());
-    kprintln!(
-        "[pal] KernelPalTable v{} at {:#x}: {} cores, {} MiB RAM, fb={}x{}@{:#x}, pci={} dev(s), {} frames free",
-        pal.version, pal as *const _ as u64, pal.cpu_count, pal.total_ram_bytes >> 20,
-        pal.fb.width, pal.fb.height, pal.fb_va, (pal.pci_device_count)(), mm_heap::free_frame_count()
-    );
     let args = dtb.chosen_bootargs().unwrap_or("");
     let network = match BootNetwork::from_bootargs(args) {
         Some(network) => {
@@ -314,9 +363,51 @@ pub fn boot(dtb_pa: u64, kernel_pa: u64) -> ! {
             BootNetwork::DEFAULT
         }
     };
-    ota_safe::serve(network, epoch, &cuts[7..], DtbMemRegion { base: dtb_pa, size: dtb_size as u64 }, watchdog)
+    // The boot store.
+    match mount_store(&dtb, initrd) {
+        Ok(what) => kprintln!("[store] {}", what),
+        Err(why) => {
+            let size = if banks.total_bytes() >= 512 << 20 { 64 << 20 } else { STORE_MIN_BLOCKS as usize * STORE_BLOCK_SIZE };
+            match mount_fallback(cuts[10], size, epoch, kernel_pa, network.ota_key.as_ref()) {
+                Ok(()) => kprintln!("[store] {}. Using a {} KiB RAM store", why, size >> 10),
+                Err(e) => kprintln!("[store] {}. Could not create RAM store: {:?}", why, e),
+            }
+        }
+    }
+
+    let boot_ms = timer::monotonic_ns() / 1_000_000;
+    kprintln!(
+        "[boot] up {} ms after entry ({} ticks, heap {} KiB, {} console bytes dropped)",
+        boot_ms,
+        timer::ticks(),
+        mm_heap::heap_bytes() >> 10,
+        uart8250::dropped()
+    );
+    super::dho900_display::init(epoch, boot_ms, cpu_mc);
+    super::dho900_hw::init();
+    super::dho900_display::refresh_chrome();
+    pal_arm64::init(banks.total_bytes(), epoch);
+    BOOT_ALIASES_READY.store(started.iter().flatten().all(|b| b.result.is_err() || b.online), core::sync::atomic::Ordering::Release);
+    let args = Box::new(OtaBoot { network, epoch, slots: [cuts[7], cuts[8], cuts[9]],
+        dtb: DtbMemRegion { base: dtb_pa, size: dtb_size as u64 }, watchdog });
+    let args = Box::into_raw(args).cast::<u8>();
+    if super::sched_arm64::spawn_kernel_thread(serve_ota, args, Some(0)).is_none() {
+        // Keep the original maintenance path alive under memory pressure.
+        serve_ota(args);
+    }
+    super::sched_arm64::idle_loop()
 }
 
+
+struct OtaBoot {
+    network: BootNetwork, epoch: u64, slots: [DtbMemRegion; 3], dtb: DtbMemRegion, watchdog: Watchdog<PhysMmio>,
+}
+extern "C" fn serve_ota(arg: *mut u8) {
+    let _kernel = super::sched_arm64::critical_section();
+    let args = unsafe { Box::from_raw(arg.cast::<OtaBoot>()) };
+    let OtaBoot { network, epoch, slots, dtb, watchdog } = *args;
+    ota_safe::serve(network, epoch, &slots, dtb, watchdog);
+}
 
 /// `r` without `cut`: up to two pieces.
 fn split_out(r: DtbMemRegion, cut: DtbMemRegion) -> [DtbMemRegion; 2] {
@@ -331,10 +422,12 @@ fn split_out(r: DtbMemRegion, cut: DtbMemRegion) -> [DtbMemRegion; 2] {
 
 // --- the boot store -------------------------------------------------------------------------------
 
-/// The initrd as a block device (volatile: lost at reset).
+/// A volatile block device backed by an initrd or by the kernel's own memory.
 pub struct RamDisk {
     va: u64,
     blocks: u64,
+    // The fallback owns its storage. The boot memory map reserves an initrd separately.
+    _backing: Option<Vec<u8>>,
 }
 
 impl BlockDevice for RamDisk {
@@ -343,20 +436,22 @@ impl BlockDevice for RamDisk {
     }
     fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), HalError> {
         let n = (buf.len() / STORE_BLOCK_SIZE) as u64;
-        if buf.len() % STORE_BLOCK_SIZE != 0 || start + n > self.blocks {
+        if buf.len() % STORE_BLOCK_SIZE != 0 || start.checked_add(n).is_none_or(|end| end > self.blocks) {
             return Err(HalError::InvalidArg);
         }
-        // SAFETY: inside the initrd, mapped by the direct map and kept out of the allocator.
+        // SAFETY: inside the reserved initrd or the allocation owned by this disk.
         unsafe { core::ptr::copy_nonoverlapping((self.va + start * STORE_BLOCK_SIZE as u64) as *const u8, buf.as_mut_ptr(), buf.len()) };
         Ok(())
     }
     fn write_blocks(&mut self, start: u64, buf: &[u8]) -> Result<(), HalError> {
         let n = (buf.len() / STORE_BLOCK_SIZE) as u64;
-        if buf.len() % STORE_BLOCK_SIZE != 0 || start + n > self.blocks {
+        if buf.len() % STORE_BLOCK_SIZE != 0 || start.checked_add(n).is_none_or(|end| end > self.blocks) {
             return Err(HalError::InvalidArg);
         }
         // SAFETY: as above.
-        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), (self.va + start * STORE_BLOCK_SIZE as u64) as *mut u8, buf.len()) };
+        let va = self.va + start * STORE_BLOCK_SIZE as u64;
+        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), va as *mut u8, buf.len()) };
+        mmu::dcache_clean_range(va, buf.len());
         Ok(())
     }
     fn flush(&mut self) -> Result<(), HalError> {
@@ -410,6 +505,32 @@ fn mount_on(dev: StoreDev) -> Result<Store<'static, StoreDev>, HalError> {
     Store::mount(dev, ws)
 }
 
+fn mount_fallback(reserved: DtbMemRegion, size: usize, epoch: u64, kernel_pa: u64, key: Option<&[u8; 32]>) -> Result<(), HalError> {
+    let (va, blocks, backing) = if reserved.size != 0 {
+        (mmu::phys_to_virt(reserved.base), reserved.size / STORE_BLOCK_SIZE as u64, None)
+    } else {
+        let mut backing = Vec::new();
+        backing.try_reserve_exact(size).map_err(|_| HalError::OutOfMemory)?;
+        backing.resize(size, 0u8);
+        (backing.as_mut_ptr() as u64, (size / STORE_BLOCK_SIZE) as u64, Some(backing))
+    };
+    let dev = StoreDev::Ram(RamDisk { va, blocks, _backing: backing });
+    let ws = Box::leak(vec![0; workspace_len(blocks)].into_boxed_slice());
+    if let Some(key) = key.filter(|_| reserved.size != 0) {
+        let probe = StoreDev::Ram(RamDisk { va, blocks, _backing: None });
+        let mut scratch = vec![0; workspace_len(blocks)];
+        if Store::mount(probe, &mut scratch).ok().is_some_and(|mut s| {
+            (KEXEC_SLOTS.contains(&kernel_pa) && ota_safe::boot_ticket(&mut s, epoch, kernel_pa, Some(key)).is_some())
+                || makepad_os_core::self_update::SelfUpdateRecord::read_authenticated(&mut s, key).is_ok()
+        }) {
+            *STORE.lock() = Some(Store::mount(dev, ws)?);
+            return Ok(());
+        }
+    }
+    *STORE.lock() = Some(Store::format(dev, ws)?);
+    Ok(())
+}
+
 /// A store in the initrd first (a `makepad-store` image the loader put in RAM), else the SD
 /// card's `makepad` partition. The card is only read here: its stock partitions are checked
 /// against the DHO900 layout and are never writable.
@@ -418,7 +539,7 @@ fn mount_store(dtb: &DtbView, initrd: Option<(u64, u64)>) -> Result<alloc::strin
     if let Some((s, e)) = initrd {
         let blocks = (e - s) / STORE_BLOCK_SIZE as u64;
         if blocks >= STORE_MIN_BLOCKS && s % STORE_BLOCK_SIZE as u64 == 0 {
-            match mount_on(StoreDev::Ram(RamDisk { va: mmu::phys_to_virt(s), blocks })) {
+            match mount_on(StoreDev::Ram(RamDisk { va: mmu::phys_to_virt(s), blocks, _backing: None })) {
                 Ok(store) => {
                     let msg = format!("RAM disk at {:#x}: generation {}, {} keys, {} extents", s, store.superblock().generation, store.kv_count(), store.extent_count());
                     *STORE.lock() = Some(store);
@@ -442,9 +563,48 @@ fn mount_store(dtb: &DtbView, initrd: Option<(u64, u64)>) -> Result<alloc::strin
     if table.find(dho900_card::MAKEPAD_PARTITION).is_none() {
         return Err("the card has no `makepad` partition (stock layout verified; nothing written)");
     }
-    let dev = SdBlockDevice::open(host, &table, dho900_card::MAKEPAD_PARTITION, true).map_err(|_| "the makepad partition is out of range")?;
+    let dev = SdBlockDevice::open(host, &table, dho900_card::MAKEPAD_PARTITION, false).map_err(|_| "the makepad partition is out of range")?;
     let store = mount_on(StoreDev::Sd(dev)).map_err(|_| "the makepad partition holds no store")?;
     let msg = format!("SD card ({} MiB): makepad partition, generation {}, {} keys", card.sectors >> 11, store.superblock().generation, store.kv_count());
     *STORE.lock() = Some(store);
     Ok(msg)
+}
+
+
+// The early RX identity alias of a RAM-loaded kernel commonly sits inside the
+// 1..2 GiB JIT host window. Keep its original descriptors for the MMU-off
+// handoff (including the low DTB alias). Only the BSP edits these descriptors,
+// once before admitting JIT work, then after every secondary is offline.
+use core::sync::atomic::{AtomicBool, Ordering};
+static BOOT_ALIASES_READY: AtomicBool = AtomicBool::new(false);
+static SAVED_BLOCKS: super::RacyCell<[u64; 512]> = super::RacyCell::new([0; 512]);
+
+fn invalidate_early_aliases() {
+    unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nostack)) };
+}
+
+pub fn release_boot_aliases() {
+    if !BOOT_ALIASES_READY.load(Ordering::Acquire) { return; }
+    unsafe {
+        // l2_lo[1] covers exactly VA_JIT_HOST_BASE..VA_JIT_HOST_END.
+        for (i, saved) in (*SAVED_BLOCKS.get()).iter_mut().enumerate() {
+            let p = core::ptr::addr_of_mut!((*mmu::BOOT_TABLES.get()).l2_lo[1][i]);
+            let entry = p.read_volatile();
+            if entry & 3 == 1 { *saved = entry; p.write_volatile(0); }
+        }
+        invalidate_early_aliases();
+    }
+}
+
+pub fn restore_boot_aliases() {
+    unsafe {
+        for (i, &saved) in (*SAVED_BLOCKS.get()).iter().enumerate() {
+            if saved != 0 { core::ptr::addr_of_mut!((*mmu::BOOT_TABLES.get()).l2_lo[1][i]).write_volatile(0); }
+        }
+        invalidate_early_aliases();
+        for (i, &saved) in (*SAVED_BLOCKS.get()).iter().enumerate() {
+            if saved != 0 { core::ptr::addr_of_mut!((*mmu::BOOT_TABLES.get()).l2_lo[1][i]).write_volatile(saved); }
+        }
+        invalidate_early_aliases();
+    }
 }

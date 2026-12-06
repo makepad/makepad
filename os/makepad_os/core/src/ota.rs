@@ -147,6 +147,10 @@ pub enum PushKind {
     /// Asks for the crash-log ring: the answer is an ack whose `detail` is the text length,
     /// followed by the text in `MKPU` chunks.
     ReadPstore = 8,
+    /// A little-endian u32 key length, a UTF-8 store key and the value bytes.
+    StorePut = 9,
+    /// An empty payload selects the default JIT image. Otherwise the payload is a UTF-8 key.
+    StartJit = 10,
 }
 
 impl PushKind {
@@ -160,6 +164,8 @@ impl PushKind {
             6 => Self::Reboot,
             7 => Self::CommitSlot,
             8 => Self::ReadPstore,
+            9 => Self::StorePut,
+            10 => Self::StartJit,
             _ => return None,
         })
     }
@@ -361,6 +367,22 @@ pub fn split_patch_payload(payload: &[u8]) -> Option<(&[u8], &[u8])> {
     (path_len != 0 && path_len <= rest.len()).then(|| rest.split_at(path_len))
 }
 
+pub const DEFAULT_JIT_KEY: &str = "/sys/makepad-jit.elf";
+pub const STORE_PUT_MAX_BYTES: usize = 32 << 20;
+
+pub fn store_key(bytes: &[u8]) -> Option<&str> {
+    if bytes.is_empty() || bytes.len() > crate::store::STORE_MAX_KEY_LEN {
+        return None;
+    }
+    core::str::from_utf8(bytes).ok()
+}
+
+pub fn split_store_put(payload: &[u8]) -> Option<(&str, &[u8])> {
+    let (length, rest) = payload.split_first_chunk::<4>()?;
+    let (key, data) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
+    Some((store_key(key)?, data))
+}
+
 /// What the safe-mode responder hands the patch service with each source patch, ahead of the
 /// payload bytes: who to answer, and with which sequence number.
 #[repr(C)]
@@ -557,7 +579,20 @@ mod tests {
         assert_eq!(header.push_kind(), Some(PushKind::KernelKexec));
         assert_eq!(PushKind::from_u16(7), Some(PushKind::CommitSlot));
         assert_eq!(PushKind::from_u16(8), Some(PushKind::ReadPstore));
-        assert_eq!(PushKind::from_u16(9), None);
+        assert_eq!(PushKind::from_u16(9), Some(PushKind::StorePut));
+        assert_eq!(PushKind::from_u16(10), Some(PushKind::StartJit));
+        assert_eq!(PushKind::from_u16(11), None);
+        assert_eq!(split_store_put(b"\x02\0\0\0/k\xff"), Some(("/k", &b"\xff"[..])));
+        assert_eq!(split_store_put(b"\x02\0\0\0/k"), Some(("/k", &[][..])));
+        for invalid in [&b"\x01\0"[..], b"\0\0\0\0x", b"\x03\0\0\0/x", b"\x01\0\0\0\xff"] {
+            assert!(split_store_put(invalid).is_none());
+        }
+        for kind in [PushKind::StorePut, PushKind::StartJit, PushKind::CommitSlot, PushKind::KernelSlotStage] {
+            for flags in [OTA_FLAG_EXPECT_ACK, OTA_FLAG_DRY_RUN] {
+                let unsigned = OtaHeader::for_payload(kind, flags, 1, &[]);
+                assert!(crate::arm64::authorize_ota_header(None, &unsigned).is_err(), "unsigned {kind:?}");
+            }
+        }
         assert_eq!(OtaStatus::from_u16(OtaStatus::ChunkAck as u16), OtaStatus::ChunkAck);
         let mut stream = b"\x00garbage MKP MMKPboot noise\n".to_vec();
         stream.extend_from_slice(&header.to_bytes());

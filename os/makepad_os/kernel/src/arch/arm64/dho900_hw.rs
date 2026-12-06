@@ -5,7 +5,7 @@
 //! - RK3399 PCIe Gen2x2 RC (`0xf800_0000`/`0xfd00_0000`) + Xilinx XDMA (`10ee:7022`) + FPGA probe
 //! - Shared `VirtioInputEvent` queue and live interactive oscilloscope state for `dho900_display` and `pal_arm64`.
 
-use super::{dho900_display, mm_heap, mmu, rk3399_boot::soc_mmio, timer};
+use super::{dho900_display, mm_heap, mmu, rk3399_boot::{soc_mmio, PhysMmio}, timer};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use dho900_fpga::{
@@ -30,7 +30,7 @@ use makepad_os_rk3399_soc::{
     cru_grf::{hiword, Grf, PinFunc, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE},
     gpio::{Gpio, Pin as SocPin},
     i2c::{I2c, I2cBus as SocI2cBus, CLKDIV as I2C_CLKDIV, I2C2_BASE},
-    mmio::{poll_until, MmioSpace, PhysMmio},
+    mmio::{poll_until, MmioSpace},
     SocError,
 };
 use rk3399_display::mali_t860::{Mali, GPU_BASE};

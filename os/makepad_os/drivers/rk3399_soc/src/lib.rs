@@ -1,13 +1,13 @@
 //! Rockchip RK3399 SoC drivers for MakepadOS, as on the Rigol DHO900 oscilloscope.
 //!
 //! Every block is reached through `mmio::MmioSpace`, so the register sequences, state machines
-//! and calculations here run unchanged against the hardware (`PhysMmio`) and against the
-//! deterministic `MockMmio` of the host tests.
+//! and calculations here run unchanged against the hardware (kernel's `PhysMmio`) and against
+//! the deterministic `MockMmio` of the host tests.
 //!
 //! Written from the RK3399 TRM register maps, the Synopsys DesignWare block documentation, the
 //! SD Physical Layer Simplified Specification and the board's device tree.
 #![cfg_attr(not(test), no_std)]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

@@ -478,7 +478,18 @@ fn draw_grid_and_traces(fb: &mut [u32], phase: u32, st: &super::dho900_hw::Scope
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
+static KERNEL_DRAW: makepad_os_core::sync::TicketSpinLock<bool> = makepad_os_core::sync::TicketSpinLock::new(true);
+
+static USER_OWNS_FB: AtomicBool = AtomicBool::new(false);
+
+pub fn release_to_userspace() {
+    *KERNEL_DRAW.lock() = false;
+    USER_OWNS_FB.store(true, Ordering::Release);
+}
+
 pub fn refresh_chrome() {
+    let owner = KERNEL_DRAW.lock();
+    if !*owner { return; }
     if !DISP_READY.load(Ordering::Acquire) {
         return;
     }
@@ -565,7 +576,7 @@ pub fn init(epoch: u64, boot_ms: u64, cpu_mc: Option<i32>) {
 
 /// Animates the live oscilloscope traces at ~30 FPS without blocking Ethernet OTA polling.
 pub fn tick_frame() {
-    if !DISP_READY.load(Ordering::Acquire) {
+    if USER_OWNS_FB.load(Ordering::Acquire) || !DISP_READY.load(Ordering::Acquire) {
         return;
     }
     let now = timer::monotonic_ns();
@@ -573,6 +584,8 @@ pub fn tick_frame() {
     if now.saturating_sub(last) < 33_000_000 {
         return;
     }
+    let owner = KERNEL_DRAW.lock();
+    if !*owner { return; }
     LAST_FRAME_NS.store(now, Ordering::Relaxed);
     let st = super::dho900_hw::snapshot_ui_state();
     let phase = if st.running {

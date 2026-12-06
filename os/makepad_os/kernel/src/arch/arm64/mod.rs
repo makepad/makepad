@@ -4,6 +4,8 @@
 //! the store and builds the `KernelPalTable` (`pal_arm64`). The `Arch` primitives below serve
 //! every arm64 board.
 
+pub mod context;
+pub mod sched_arm64;
 pub mod apple_aic;
 pub mod apple_boot;
 pub mod apple_uart;

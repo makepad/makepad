@@ -13,6 +13,7 @@
 //! Cost: one command in flight per queue; a transfer is split into bounce-buffer chunks
 //! (`XFER_BYTES`, or less under the controller's MDTS), one command and one copy per chunk.
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -23,4 +24,4 @@ pub mod regs;
 mod tests;
 
 pub use ans::{Access, AnsNvme, Coprocessor};
-pub use mmio::{MmioBus, PhysMmio};
+pub use mmio::MmioBus;

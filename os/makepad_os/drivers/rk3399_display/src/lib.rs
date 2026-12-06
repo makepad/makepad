@@ -6,6 +6,7 @@
 //! panel's GPIO and PWM lines, the [`board::DisplayBoard`] seam; the host tests run each block
 //! against a register simulator.
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -17,4 +18,4 @@ pub mod mmio;
 pub mod vop;
 
 pub use board::{DisplayBoard, Pin, Timing};
-pub use mmio::{hiword, PhysMmio};
+pub use mmio::hiword;

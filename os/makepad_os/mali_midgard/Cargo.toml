@@ -21,4 +21,9 @@ makepad-os-mali = { path = "../mali" }
 
 [dev-dependencies]
 makepad-script = { path = "../../../platform/script" }
+makepad-hal = { path = "../../../platform/hal" }
 makepad-os-mali = { path = "../mali", features = ["mock-hw"] }
+makepad-os-driver-dho900-input = { path = "../drivers/dho900_input" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

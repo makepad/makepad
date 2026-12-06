@@ -5,11 +5,11 @@ use makepad_os_core::{
     abi::NET_SAFE_UDP_PORT,
     arm64::{authorize_ota_header, kexec_image_size, parse_ota_key, sign_ota_header, KEXEC_MAX_BYTES},
     net_proto::{build_chunk, parse_chunk, ChunkHeader, CHUNK_HDR_LEN, CHUNK_MAX_DATA, UDP_MAX_PAYLOAD},
-    ota::{OtaAck, OtaHeader, OtaStatus, PushKind, OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_HEADER_LEN},
+    ota::{store_key, OtaAck, OtaHeader, OtaStatus, PushKind, OTA_FLAG_DRY_RUN, OTA_FLAG_EXPECT_ACK, OTA_HEADER_LEN, STORE_PUT_MAX_BYTES},
 };
 use std::{
     ffi::OsStr,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -103,6 +103,16 @@ pub fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     run_with_env(args, std::env::var_os("MAKEPAD_OTA_KEY").as_deref(), out)
 }
 
+fn read_kernel_image(path: &str) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut image = Vec::new();
+    file.take(KEXEC_MAX_BYTES as u64 + 1).read_to_end(&mut image).map_err(|e| e.to_string())?;
+    if kexec_image_size(&image).is_none() {
+        return Err("invalid or oversized little-endian arm64 Image".into());
+    }
+    Ok(image)
+}
+
 fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) -> Result<()> {
     let mut positional = Vec::new();
     let mut key_arg = None;
@@ -126,26 +136,53 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
         [cmd, peer, tail @ ..] => (*cmd, target(peer)?, tail),
         _ => return Err("ota requires a command and IPv4 address".into()),
     };
+    let mut slot_trial = None;
     let (kind, payload, dry) = match (command, tail) {
         ("ping", []) => (PushKind::Ping, Vec::new(), false),
         ("reboot", []) => (PushKind::Reboot, Vec::new(), false),
         ("console", []) => (PushKind::ReadPstore, b"console".to_vec(), false),
         ("pstore", []) => (PushKind::ReadPstore, Vec::new(), false),
-        ("kexec", [path, ..]) if tail.len() == 1 || tail.len() == 2 && tail[1] == "--dry-run" => {
-            use io::Read;
-            let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-            let mut image = Vec::new();
-            file.take(KEXEC_MAX_BYTES as u64 + 1).read_to_end(&mut image).map_err(|e| e.to_string())?;
-            if kexec_image_size(&image).is_none() {
-                return Err("invalid or oversized little-endian arm64 Image".into());
-            }
-            (PushKind::KernelKexec, image, tail.len() == 2)
+        ("commit", []) => (PushKind::CommitSlot, Vec::new(), false),
+        ("start-jit", []) => (PushKind::StartJit, Vec::new(), false),
+        ("start-jit", [key]) => {
+            let key = store_key(key.as_bytes()).ok_or("invalid JIT store key")?;
+            (PushKind::StartJit, key.as_bytes().to_vec(), false)
         }
-        _ => return Err("expected ping, console, pstore, reboot, or kexec <Image> [--dry-run]".into()),
+        ("put", [key, path]) => {
+            let key = store_key(key.as_bytes()).ok_or("invalid store key")?.as_bytes();
+            let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            let mut payload = (key.len() as u32).to_le_bytes().to_vec();
+            payload.extend_from_slice(key);
+            let limit = STORE_PUT_MAX_BYTES - payload.len();
+            file.take(limit as u64 + 1).read_to_end(&mut payload).map_err(|e| e.to_string())?;
+            if payload.len() > STORE_PUT_MAX_BYTES {
+                return Err("store upload exceeds 32 MiB including the key".into());
+            }
+            (PushKind::StorePut, payload, false)
+        }
+        ("kexec", [path, ..]) if tail.len() == 1 || tail.len() == 2 && tail[1] == "--dry-run" => {
+            (PushKind::KernelKexec, read_kernel_image(path)?, tail.len() == 2)
+        }
+        ("stage", [slot, path, rest @ ..]) => {
+            let slot = match *slot { "A" | "a" => 0, "B" | "b" => 1, _ => return Err("expected slot A or B".into()) };
+            let tries = match rest {
+                [] => 3,
+                ["--tries", n] => n.parse::<u8>().ok().filter(|n| (1..=5).contains(n)).ok_or("expected 1 to 5 trial boots")?,
+                _ => return Err("expected stage <A|B> <Image> [--tries N]".into()),
+            };
+            slot_trial = Some((slot, tries));
+            (PushKind::KernelSlotStage, read_kernel_image(path)?, false)
+        }
+        _ => return Err("expected ping, console, pstore, reboot, kexec <Image> [--dry-run], put <key> <file>, start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
     };
     let start = Instant::now();
     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos();
     let mut header = OtaHeader::for_payload(kind, OTA_FLAG_EXPECT_ACK | if dry { OTA_FLAG_DRY_RUN } else { 0 }, seq, &payload);
+    if let Some((slot, tries)) = slot_trial {
+        header.target_slot = slot;
+        header.pending_tries = tries;
+        header.header_crc32 = header.compute_crc32();
+    }
     if let Some(key) = &key {
         sign_ota_header(key, &mut header);
     } else {
@@ -160,7 +197,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
         // A new port for a new snapshot keeps delayed chunks of a previous read out.
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
         socket.connect(peer).map_err(|e| e.to_string())?;
-        let ack = if frame.len() <= UDP_MAX_PAYLOAD {
+        let ack = if !matches!(kind, PushKind::StorePut | PushKind::KernelSlotStage) && frame.len() <= UDP_MAX_PAYLOAD {
             exchange(&socket, &frame, seq, None, true)?
         } else {
             let mut datagram = [0; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
@@ -235,6 +272,11 @@ mod tests {
             ("kexec", true, true),
             ("kexec", false, true),
             ("reboot", false, true),
+            ("put", false, true),
+            ("stage", false, true),
+            ("start-jit", false, true),
+            ("start-jit-key", false, true),
+            ("commit", false, true),
         ];
         let task = thread::spawn(move || {
             let mut buf = [0; UDP_MAX_PAYLOAD + 1];
@@ -283,6 +325,30 @@ mod tests {
                         assert_eq!(h.flags & OTA_FLAG_DRY_RUN != 0, dry_run);
                         None
                     }
+                    "stage" => {
+                        assert_eq!(h.push_kind(), Some(PushKind::KernelSlotStage));
+                        assert_eq!((h.target_slot, h.pending_tries), (1, 2));
+                        assert!(dropped_first && data == test_image());
+                        None
+                    }
+                    "put" => {
+                        assert_eq!(h.push_kind(), Some(PushKind::StorePut));
+                        assert!(dropped_first);
+                        let (key, bytes) = makepad_os_core::ota::split_store_put(data).unwrap();
+                        assert_eq!(key, "/apps/example");
+                        assert_eq!(bytes, test_image());
+                        None
+                    }
+                    "start-jit" | "start-jit-key" => {
+                        assert_eq!(h.push_kind(), Some(PushKind::StartJit));
+                        assert_eq!(data, if operation == "start-jit" { &b""[..] } else { &b"/sys/test.elf"[..] });
+                        None
+                    }
+                    "commit" => {
+                        assert_eq!(h.push_kind(), Some(PushKind::CommitSlot));
+                        assert!(data.is_empty());
+                        None
+                    }
                     _ => {
                         assert_eq!(h.push_kind(), Some(PushKind::Reboot));
                         None
@@ -305,7 +371,18 @@ mod tests {
         ));
         fs::write(&path, test_image()).unwrap();
         for (cmd, dry_run, signed) in cases {
+            let custom_key = cmd == "start-jit-key";
+            let cmd = if custom_key { "start-jit" } else { cmd };
             let mut args = vec![cmd.to_string(), addr.clone()];
+            if custom_key {
+                args.push("/sys/test.elf".into());
+            }
+            if cmd == "stage" {
+                args.extend(["B".into(), path.to_str().unwrap().into(), "--tries".into(), "2".into()]);
+            }
+            if cmd == "put" {
+                args.extend(["/apps/example".into(), path.to_str().unwrap().into()]);
+            }
             if cmd == "kexec" {
                 args.push(path.to_str().unwrap().into());
                 if dry_run {

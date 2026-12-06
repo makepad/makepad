@@ -1,5 +1,6 @@
 //! Register access for every block of this crate: `MmioSpace` over physical addresses, with a
-//! volatile implementation for the hardware and a scripted mock for the host tests.
+//! scripted mock for the host tests. The bare-metal kernel supplies the volatile `PhysMmio`
+//! implementation so this driver stays 100% safe Rust.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -58,62 +59,6 @@ pub fn poll_until<M: MmioSpace + ?Sized>(mmio: &M, timeout_us: u64, mut done: im
             return if done() { Ok(()) } else { Err(SocError::Timeout) };
         }
         mmio.delay_us(1);
-    }
-}
-
-/// The hardware: physical address `pa` is reached at `pa + va_offset` (the kernel's direct
-/// map of device memory, or 0 with an identity map).
-#[derive(Clone, Copy, Debug)]
-pub struct PhysMmio {
-    pub va_offset: u64,
-    /// Generic-timer frequency in Hz (`CNTFRQ_EL0`; 24 MHz on the RK3399).
-    pub timer_hz: u64,
-}
-
-impl PhysMmio {
-    /// # Safety
-    /// Every physical register address later passed to it must be mapped as device memory at
-    /// `pa + va_offset`.
-    pub const unsafe fn new(va_offset: u64, timer_hz: u64) -> Self {
-        Self { va_offset, timer_hz }
-    }
-
-    fn ticks(&self) -> u64 {
-        #[cfg(target_arch = "aarch64")]
-        {
-            let t: u64;
-            // SAFETY: reading the virtual counter has no side effects.
-            unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack, preserves_flags)) };
-            t
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            static FALLBACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-            FALLBACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-        }
-    }
-}
-
-impl MmioSpace for PhysMmio {
-    fn read32(&self, addr: u64) -> u32 {
-        // SAFETY: `new`'s contract: the register is mapped as device memory.
-        unsafe { ((addr + self.va_offset) as *const u32).read_volatile() }
-    }
-    fn write32(&self, addr: u64, value: u32) {
-        // SAFETY: as for `read32`.
-        unsafe { ((addr + self.va_offset) as *mut u32).write_volatile(value) }
-    }
-    fn delay_us(&self, us: u64) {
-        let hz = self.timer_hz.max(1);
-        let start = self.ticks();
-        let wait = us.saturating_mul(hz) / 1_000_000;
-        while self.ticks().wrapping_sub(start) < wait.max(1) {
-            core::hint::spin_loop();
-        }
-    }
-    fn now_us(&self) -> u64 {
-        let hz = self.timer_hz.max(1);
-        ((self.ticks() as u128 * 1_000_000) / hz as u128) as u64
     }
 }
 

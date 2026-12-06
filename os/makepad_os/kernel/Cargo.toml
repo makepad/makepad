@@ -17,7 +17,7 @@ test = false
 bench = false
 
 [dependencies]
-makepad-os-core = { path = "../core" }
+makepad-os-core = { path = "../core", features = ["phys-mmio"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 makepad-os-rk3399-soc = { path = "../drivers/rk3399_soc" }

@@ -1,12 +1,12 @@
 //! Polled DWMAC1000. Descriptor words and packet buffers use a single Normal-NC mapping.
 //! Only DMA owns a descriptor with OWN set. The CPU publishes OWN after every other store.
-use super::{mm_heap, mmu, rk3399_boot::soc_mmio};
+use super::{mm_heap, mmu, rk3399_boot::{soc_mmio, PhysMmio}};
 use core::arch::asm;
 use makepad_os_core::arm64::GmacDesc;
 use makepad_os_rk3399_soc::{
     cru_grf::{hiword, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE},
     gpio::{dho900::GMAC_PHY_RESET, Gpio},
-    mmio::{poll_until, MmioSpace, PhysMmio},
+    mmio::{poll_until, MmioSpace},
 };
 
 const MAC: u64 = 0xfe30_0000;

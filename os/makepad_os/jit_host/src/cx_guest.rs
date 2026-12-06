@@ -7,6 +7,13 @@ use makepad_platform::DrawShaderId;
 use makepad_widgets::*;
 use std::{cell::{Cell, RefCell}, rc::Rc, time::{Duration, Instant}};
 
+pub(crate) const FONT_IBM_PLEX_SANS_TEXT: &[u8] =
+    include_bytes!("../../../../widgets/resources/IBMPlexSans-Text.ttf");
+pub(crate) const FONT_NOTO_SANS_REGULAR: &[u8] =
+    include_bytes!("../../../../widgets/resources/NotoSans-Regular.ttf");
+pub(crate) const FONT_JETBRAINS_MONO: &[u8] =
+    include_bytes!("../../../../widgets/resources/jetbrains_mono_variable.ttf");
+
 thread_local! {
     static SASS_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
@@ -129,17 +136,19 @@ impl CxGuest {
         let events = app.clone();
         let mut cx = Cx::new(Box::new(move |cx, event| events.borrow_mut().event(cx, event)));
         cx.init_cx_os();
-        macro_rules! font {
-            ($file:literal) => {
-                cx.provide_dependency(concat!("makepad_widgets/resources/", $file),
-                    Rc::new(include_bytes!(concat!("../../../../widgets/resources/", $file)).to_vec()));
-            };
-        }
-        font!("IBMPlexSans-Text.ttf");
-        font!("LXGWWenKaiRegular.ttf");
-        font!("NotoColorEmoji.ttf");
-        font!("NotoSans-Regular.ttf");
-        font!("jetbrains_mono_variable.ttf");
+        cx.provide_dependency("makepad_widgets/resources/IBMPlexSans-Text.ttf", Rc::new(FONT_IBM_PLEX_SANS_TEXT.to_vec()));
+        #[cfg(not(target_arch = "aarch64"))]
+        cx.provide_dependency(
+            "makepad_widgets/resources/LXGWWenKaiRegular.ttf",
+            Rc::new(include_bytes!("../../../../widgets/resources/LXGWWenKaiRegular.ttf").to_vec()),
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        cx.provide_dependency(
+            "makepad_widgets/resources/NotoColorEmoji.ttf",
+            Rc::new(include_bytes!("../../../../widgets/resources/NotoColorEmoji.ttf").to_vec()),
+        );
+        cx.provide_dependency("makepad_widgets/resources/NotoSans-Regular.ttf", Rc::new(FONT_NOTO_SANS_REGULAR.to_vec()));
+        cx.provide_dependency("makepad_widgets/resources/jetbrains_mono_variable.ttf", Rc::new(FONT_JETBRAINS_MONO.to_vec()));
         cx.set_shader_const_table_mode(false);
         cx.register_draw_dialect(dialect::SASS, |out, ir, types| {
             let start = Instant::now();

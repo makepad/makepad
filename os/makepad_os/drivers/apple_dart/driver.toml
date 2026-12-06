@@ -7,8 +7,8 @@ crate = "makepad-os-driver-apple-dart"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 entry = "src/lib.rs"
-# Real register access is volatile MMIO (src/mmio.rs).
-allow_unsafe = true
+# Pure safe Rust: hardware MMIO/DMA is supplied by the kernel through safe capabilities.
+allow_unsafe = false
 # Every DMA master behind a DART (ANS2 NVMe, DCP, USB, the RTKit coprocessors) needs it first.
 load_stage = "boot"
 

@@ -7,8 +7,8 @@ crate = "makepad-os-driver-dho900-input"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 entry = "src/lib.rs"
-# The front-panel UART is volatile MMIO (src/uart.rs).
-allow_unsafe = true
+# Pure safe Rust: hardware access goes through the I2cBus/GpioBus/UartBus/Mmio capabilities.
+allow_unsafe = false
 # The power key must be answered from early boot on (the MCU powers down without a reply).
 load_stage = "boot"
 

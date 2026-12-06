@@ -7,6 +7,7 @@
 //!   USB-A socket is on the host one) brought up in host mode, with xHCI reset, port power and a
 //!   hot-plug detector; the USB stack proper is `makepad_os_core::xhci::Controller`.
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

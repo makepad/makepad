@@ -33,9 +33,12 @@
 #![no_main]
 
 mod cx_guest;
+mod dho900_bridge;
 mod domains;
 mod driver_mgr;
 mod driver_pal;
+mod dso_host;
+mod hal_mali;
 mod hal_nv;
 mod ipc;
 mod net_bridge;
@@ -123,6 +126,12 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
     );
     let std_ok = step("jit_host_std_tls_and_unwind_ok", std_tls_and_unwind);
     let digest_ok = step("jit_verify_std_from_store_ok", verify_std_from_store);
+    if Path::new(dso_host::MALI_VERIFY).exists() {
+        return std_ok && digest_ok && dso_host::mali_verify_main(pal);
+    }
+    if Path::new(dso_host::DSO_APP_DIR).exists() {
+        return std_ok && digest_ok && dso_host::dso_app_main(pal);
+    }
     if Path::new(UEFI_VERIFY).exists() {
         return std_ok && digest_ok && uefi_verify_main(pal);
     }
@@ -167,6 +176,10 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
     }
     if Path::new(domains::COUNTER_ROOT).exists() {
         return std_ok && digest_ok && services_main(pal);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !Path::new(APP_SOURCE).exists() {
+        return std_ok && digest_ok && dso_host::mali_verify_main(pal);
     }
     let app_ok = step("jit_compile_and_run_first_app_ok", || compile_and_run_first_app(pal));
     let rt_ipis = (pal.rt_core_ipi_count)();

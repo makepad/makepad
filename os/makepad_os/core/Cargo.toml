@@ -15,3 +15,6 @@ name = "makepad_os_core"
 [features]
 # `driver`: source-driver manifests and their trust gate, which allocate (the resident JIT image).
 alloc = []
+# `phys-mmio`: single audited volatile MMIO implementation (`drv::PhysMmio`) for kernels only.
+# Hardware driver crates must never enable this feature.
+phys-mmio = []

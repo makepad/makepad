@@ -16,14 +16,21 @@ static KEXEC_PARK_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// AFFINITY_INFO reports OFF after firmware has finished CPU_OFF, including late arrivals
 /// whose CPU_ON succeeded but whose online report timed out.
 pub fn park_secondaries() -> bool {
+    super::sched_arm64::quiesce_for_kexec()
+}
+
+pub(super) fn request_park() {
     KEXEC_PARK_REQUESTED.store(true, Ordering::Release);
-    unsafe { asm!("dsb ish", "sev", options(nostack)) };
+}
+
+pub(super) fn wait_for_offline() -> bool {
     let start = timer::monotonic_ns();
     loop {
         if CPUS[1..].iter().all(|c| {
             let mpidr = c.mpidr.load(Ordering::Acquire);
             mpidr == u64::MAX || call(PSCI_AFFINITY_INFO_64, mpidr, 0, 0) == 1
         }) {
+            super::rk3399_boot::restore_boot_aliases();
             return true;
         }
         if timer::monotonic_ns().wrapping_sub(start) >= 100_000_000 {
@@ -175,24 +182,33 @@ pub fn start_secondaries(dtb: &DtbView, out: &mut [Option<BringUp>; MAX_CPUS]) -
 /// interface, then it reports in and idles with interrupts on (it takes SGIs).
 pub extern "C" fn arm64_secondary_main(slot: u64) -> ! {
     let slot = slot as usize;
-    if let Some(gic) = irq::gic() {
-        // SAFETY: this core's own interface, interrupts masked.
-        let _ = unsafe { gic.init_cpu() };
+    use makepad_os_core::{arm64::TIMER_PPI_INTID, hal::IrqController};
+    let Some(gic) = irq::gic() else { park_offline(); };
+    if unsafe { gic.init_cpu() }.is_err() { park_offline(); }
+    let rt = role(slot) == CoreRole::HardRt;
+    if !rt {
+        gic.enable(TIMER_PPI_INTID);
+        timer::arm_tick_ms(4);
     }
-    if let Some(c) = CPUS.get(slot) {
-        c.online.store(true, Ordering::Release);
-    }
-    // SAFETY: unmasking IRQs on this core.
-    unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
-    loop {
-        if KEXEC_PARK_REQUESTED.load(Ordering::Acquire) {
-            unsafe { asm!("msr daifset, #0xf", "isb", options(nostack)) };
-            timer::stop();
-            call(PSCI_CPU_OFF, 0, 0, 0);
-            // Firmware refused. The boot core times out and takes the reset path.
-            loop { unsafe { asm!("wfe", options(nomem, nostack)) }; }
-        }
-        // SEV wakes a core even when its private timer is disabled.
-        unsafe { asm!("wfe", options(nomem, nostack)) }
+    CPUS[slot].online.store(true, Ordering::Release);
+    unsafe { asm!("msr daifclr, #2", options(nostack)) };
+    if rt { super::sched_arm64::rt_worker_loop(slot) }
+    super::sched_arm64::idle_loop()
+}
+
+fn park_offline() -> ! {
+    unsafe { asm!("msr daifset, #0xf", "isb", options(nostack)) };
+    timer::stop();
+    call(PSCI_CPU_OFF, 0, 0, 0);
+    loop { unsafe { asm!("wfe", options(nostack)) }; }
+}
+
+pub fn kexec_park_requested() -> bool { KEXEC_PARK_REQUESTED.load(Ordering::Acquire) }
+
+pub fn park_if_requested() {
+    let c = super::core_index();
+    if c != 0 && kexec_park_requested() {
+        CPUS[c].online.store(false, Ordering::Release);
+        park_offline();
     }
 }

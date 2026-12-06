@@ -5,9 +5,10 @@
 //! `driver.toml` beside it. At boot, and whenever a device appears, the driver manager reads
 //! the manifests, keeps only the drivers whose match rules name hardware that is present
 //! (`DriverManifest::matches_inventory`), checks each against the trust policy
-//! (`verify_driver_trust`) and only then hands the source to the compiler. A driver is trusted
-//! code: unlike a sandboxed module it may use `unsafe` and the device primitives, so the
-//! policy check comes before a single token of it is parsed.
+//! (`verify_driver_trust`) and the safe-Rust sandbox gate (`verify_driver_safety`), and only
+//! then hands the source to the compiler. By default every boot, hotplug, and USB driver runs
+//! in safe Rust sandbox mode (`#![forbid(unsafe_code)]`, zero `unsafe` blocks/fns/impls, bounded
+//! capability handles only).
 //!
 //! The manifest is a small TOML subset, one `key = value` per line, `#` comments, an optional
 //! `[driver]` header; a value is a quoted string, `true`/`false`, or a one-line array of
@@ -22,10 +23,12 @@
 //! deps = ["makepados_driver_api"]
 //! pci = ["8086:29c0", "10ee:*"]  # vendor:device, `*` any device of the vendor
 //! pci_class = "06:00"          # class:subclass
+//! usb = ["046d:c52b", "046d:*"]  # vendor:product, `*` any product of the vendor
+//! usb_class = "03:01:01"       # class:subclass:protocol (`*` wildcard per field)
 //! dtb = "rockchip,rk3399-pcie" # Device Tree compatible
 //! role = "boot_diag"           # platform role (framebuffer, net, pci_bus, boot_diag, always)
-//! allow_unsafe = true
-//! caps = ["unsafe", "pci", "mmio"]
+//! allow_unsafe = false
+//! caps = ["pci", "mmio"]
 //! stage = "boot"               # boot | hotplug | both
 //! signer = "makepad-dev-1"     # optional, with signature
 //! signature = "<hex>"          # over the canonical tree digest
@@ -34,6 +37,7 @@
 //! The canonical tree digest (`compute_driver_tree_digest`) is SHA-256 over the manifest
 //! without its `signature` line and every file of the driver in path order, each framed by
 //! its length, so moving a byte between files or names changes it.
+#![forbid(unsafe_code)]
 
 use crate::ota::Sha256;
 use crate::pci::PciDeviceDesc;
@@ -46,6 +50,10 @@ pub enum HardwareMatch {
     /// Exact PCI vendor:device, or any device of the vendor (`device == PCI_ANY_DEVICE`).
     PciId { vendor: u16, device: u16 },
     PciClass { class: u8, subclass: u8 },
+    /// Exact USB vendor:product, or any product of the vendor (`product == USB_ANY_PRODUCT`).
+    UsbId { vendor: u16, product: u16 },
+    /// USB interface/device class:subclass:protocol (`USB_ANY_CLASS` matches any value).
+    UsbClass { class: u8, subclass: u8, protocol: u8 },
     /// Device Tree compatible string (e.g. "rockchip,rk3399-pcie").
     DtbCompatible(String),
     /// Virtual or system hardware presence (e.g. "framebuffer", "net", "always").
@@ -54,6 +62,20 @@ pub enum HardwareMatch {
 
 /// `HardwareMatch::PciId::device` for any device of a vendor (`pci = "10ee:*"`).
 pub const PCI_ANY_DEVICE: u16 = 0xFFFF;
+/// `HardwareMatch::UsbId::product` for any product of a vendor (`usb = "046d:*"`).
+pub const USB_ANY_PRODUCT: u16 = 0xFFFF;
+/// Wildcard for any field of `HardwareMatch::UsbClass` (`usb_class = "03:01:*"`).
+pub const USB_ANY_CLASS: u8 = 0xFF;
+
+/// Identity of an enumerated USB device for driver matching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbDeviceIdent {
+    pub vendor: u16,
+    pub product: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+}
 
 /// What a driver asks of the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +90,7 @@ pub enum DriverCap {
     Display,
     Input,
     Fpga,
+    Usb,
 }
 
 /// When a driver is loaded: matched at boot, on a device that appears later, or both.
@@ -112,8 +135,15 @@ pub struct DriverManifest {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HardwareInventory {
     pub pci: Vec<PciDeviceDesc>,
+    pub usb: Vec<UsbDeviceIdent>,
     pub dtb_compatibles: Vec<String>,
     pub roles: Vec<String>,
+}
+
+fn usb_class_matches(rule: (u8, u8, u8), dev: (u8, u8, u8)) -> bool {
+    (rule.0 == USB_ANY_CLASS || rule.0 == dev.0)
+        && (rule.1 == USB_ANY_CLASS || rule.1 == dev.1)
+        && (rule.2 == USB_ANY_CLASS || rule.2 == dev.2)
 }
 
 impl HardwareInventory {
@@ -122,6 +152,8 @@ impl HardwareInventory {
         match m {
             HardwareMatch::PciId { vendor, device } => self.pci.iter().any(|d| d.vendor_id == *vendor && (*device == PCI_ANY_DEVICE || d.device_id == *device)),
             HardwareMatch::PciClass { class, subclass } => self.pci.iter().any(|d| d.class == *class && d.subclass == *subclass),
+            HardwareMatch::UsbId { vendor, product } => self.usb.iter().any(|d| d.vendor == *vendor && (*product == USB_ANY_PRODUCT || d.product == *product)),
+            HardwareMatch::UsbClass { class, subclass, protocol } => self.usb.iter().any(|d| usb_class_matches((*class, *subclass, *protocol), (d.class, d.subclass, d.protocol))),
             HardwareMatch::DtbCompatible(c) => self.dtb_compatibles.iter().any(|have| have == c),
             HardwareMatch::PlatformRole(r) => r == "always" || self.roles.iter().any(|have| have == r),
         }
@@ -135,16 +167,26 @@ impl DriverManifest {
     }
 
     /// Whether the driver is for the device `device` that just appeared: one of its rules is
-    /// that device (a vendor-wide rule covers every device of the vendor).
+    /// that device (a vendor-wide or class-wildcard rule covers matching devices).
     pub fn matches_device(&self, device: &HardwareMatch) -> bool {
         self.matches.iter().any(|rule| match (rule, device) {
             (HardwareMatch::PciId { vendor: rv, device: rd }, HardwareMatch::PciId { vendor, device }) => rv == vendor && (*rd == PCI_ANY_DEVICE || rd == device),
+            (HardwareMatch::UsbId { vendor: rv, product: rp }, HardwareMatch::UsbId { vendor, product }) => rv == vendor && (*rp == USB_ANY_PRODUCT || rp == product),
+            (HardwareMatch::UsbClass { class: rc, subclass: rs, protocol: rpr }, HardwareMatch::UsbClass { class, subclass, protocol }) => {
+                usb_class_matches((*rc, *rs, *rpr), (*class, *subclass, *protocol))
+            }
             (rule, device) => rule == device,
         })
     }
 
     pub fn has_cap(&self, cap: DriverCap) -> bool {
         self.capabilities.contains(&cap)
+    }
+
+    /// Whether this manifest declares a USB driver (either matching USB hardware or requesting
+    /// the `usb` capability). USB drivers are ALWAYS strictly sandboxed in safe Rust.
+    pub fn is_usb_driver(&self) -> bool {
+        self.has_cap(DriverCap::Usb) || self.matches.iter().any(|m| matches!(m, HardwareMatch::UsbId { .. } | HardwareMatch::UsbClass { .. }))
     }
 }
 
@@ -273,6 +315,26 @@ fn parse_pci_class(s: &str, line: usize) -> Result<HardwareMatch, ManifestError>
     Ok(HardwareMatch::PciClass { class: hex_u8(c, line, "PCI class")?, subclass: hex_u8(sc, line, "PCI subclass")? })
 }
 
+fn parse_usb_id(s: &str, line: usize) -> Result<HardwareMatch, ManifestError> {
+    let (v, p) = s.split_once(':').ok_or_else(|| err(line, alloc::format!("usb `{s}` is not vendor:product")))?;
+    let vendor = hex_u16(v, line, "USB vendor")?;
+    let product = if p == "*" { USB_ANY_PRODUCT } else { hex_u16(p, line, "USB product")? };
+    Ok(HardwareMatch::UsbId { vendor, product })
+}
+
+fn parse_usb_class(s: &str, line: usize) -> Result<HardwareMatch, ManifestError> {
+    let mut parts = s.split(':');
+    let (Some(c), Some(sc), Some(pr), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err(err(line, alloc::format!("usb_class `{s}` is not class:subclass:protocol")));
+    };
+    let field = |raw: &str, what: &str| if raw == "*" { Ok(USB_ANY_CLASS) } else { hex_u8(raw, line, what) };
+    Ok(HardwareMatch::UsbClass {
+        class: field(c, "USB class")?,
+        subclass: field(sc, "USB subclass")?,
+        protocol: field(pr, "USB protocol")?,
+    })
+}
+
 fn parse_cap(s: &str, line: usize) -> Result<DriverCap, ManifestError> {
     Ok(match s {
         "unsafe" => DriverCap::UnsafeCode,
@@ -285,6 +347,7 @@ fn parse_cap(s: &str, line: usize) -> Result<DriverCap, ManifestError> {
         "display" => DriverCap::Display,
         "input" => DriverCap::Input,
         "fpga" => DriverCap::Fpga,
+        "usb" => DriverCap::Usb,
         _ => return Err(err(line, alloc::format!("unknown capability `{s}`"))),
     })
 }
@@ -355,6 +418,16 @@ pub fn parse_driver_manifest(text: &str, dir: &str) -> Result<DriverManifest, Ma
             "pci_class" => {
                 for s in strings(value)? {
                     matches.push(parse_pci_class(&s, line)?);
+                }
+            }
+            "usb" => {
+                for s in strings(value)? {
+                    matches.push(parse_usb_id(&s, line)?);
+                }
+            }
+            "usb_class" => {
+                for s in strings(value)? {
+                    matches.push(parse_usb_class(&s, line)?);
                 }
             }
             "dtb" => {
@@ -548,6 +621,467 @@ pub fn verify_driver_trust(policy: TrustPolicy, manifest: &DriverManifest, tree_
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// Safe-Rust sandbox gate for source-compiled kernel and hotplugged USB drivers
+// -------------------------------------------------------------------------------------------------
+
+/// Explicit privileged-test marker that allows non-USB test fixtures to opt out of safe-Rust
+/// sandboxing when the host explicitly enables `SandboxPolicy::AllowPrivilegedTestOptOut`.
+/// USB drivers are NEVER permitted to opt out.
+pub const PRIVILEGED_UNSAFE_TEST_MARKER: &str = "makepados:privileged-unsafe-test";
+
+/// Safety policy governing whether source drivers compile in safe-Rust sandbox mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SandboxPolicy {
+    /// Default for all MakepadOS boots, hotplug events, and USB devices: every driver must be
+    /// 100% safe Rust (`forbid(unsafe_code)`). Any `unsafe` construct or `allow_unsafe = true`
+    /// opt-out is refused before a token reaches the compiler.
+    #[default]
+    EnforceSafe,
+    /// Privileged test harness only: allows non-USB drivers whose manifest explicitly requests
+    /// `allow_unsafe = true` and `caps = ["unsafe", ...]` (and, when `require_source_marker` is
+    /// true, whose source contains [`PRIVILEGED_UNSAFE_TEST_MARKER`]). USB drivers STILL remain
+    /// unconditionally sandboxed.
+    AllowPrivilegedTestOptOut { require_source_marker: bool },
+}
+
+/// Execution mode chosen by [`verify_driver_safety`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverExecutionMode {
+    /// Safe Rust sandbox mode (`forbid(unsafe_code)` + Relax compile-time sandbox at O3 AOT).
+    SandboxedSafe,
+    /// Privileged non-USB test harness opt-out.
+    PrivilegedUnsafeOptOut,
+}
+
+/// Why a source driver was refused by the safe-Rust sandbox gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceSafetyError {
+    /// A USB driver tried to claim `allow_unsafe = true` or capability `unsafe`.
+    UsbUnsafeForbidden,
+    /// A driver manifest requested `allow_unsafe = true` without privileged test opt-out.
+    UnsafeManifestNotPermitted,
+    /// A `.rs` source file was not valid UTF-8.
+    InvalidUtf8 { file: String },
+    /// Forbidden unsafe or sandbox-escaping Rust syntax was found in driver source.
+    ForbiddenSyntax { file: String, line: usize, construct: String },
+}
+
+impl core::fmt::Display for SourceSafetyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SourceSafetyError::UsbUnsafeForbidden => {
+                write!(f, "USB drivers must be 100% safe Rust: `allow_unsafe` / `unsafe` capability is forbidden")
+            }
+            SourceSafetyError::UnsafeManifestNotPermitted => {
+                write!(f, "driver manifest asks for `allow_unsafe = true`, refused under safe-sandbox policy")
+            }
+            SourceSafetyError::InvalidUtf8 { file } => write!(f, "{file}: source file is not valid UTF-8"),
+            SourceSafetyError::ForbiddenSyntax { file, line, construct } => {
+                write!(f, "{file}:{line}: `{construct}` is forbidden in safe-sandboxed drivers")
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Tok<'a> {
+    Ident(&'a str),
+    ColonColon,
+    Dot,
+    Star,
+    Bang,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Hash,
+    Other,
+}
+
+/// Tokenizes Rust source `src` while properly skipping comments, string literals, raw strings,
+/// and character/byte literals. Yields `(line, token)`.
+fn lex_rust_tokens(src: &str) -> Vec<(usize, Tok<'_>)> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut out = Vec::new();
+
+    while i < n {
+        let c = b[i];
+        // Whitespace
+        if c == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment
+        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        let raw_prefix = if c == b'r' {
+            Some(1usize)
+        } else if (c == b'b' || c == b'c') && i + 1 < n && b[i + 1] == b'r' {
+            Some(2usize)
+        } else {
+            None
+        };
+        if let Some(plen) = raw_prefix {
+            let mut j = i + plen;
+            let mut hashes = 0usize;
+            while j < n && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && b[j] == b'"' {
+                j += 1;
+                while j < n {
+                    if b[j] == b'\n' {
+                        line += 1;
+                        j += 1;
+                    } else if b[j] == b'"' {
+                        j += 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && j + matched < n && b[j + matched] == b'#' {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            j += hashes;
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                out.push((line, Tok::Other));
+                i = j;
+                continue;
+            }
+        }
+        // Regular string literal: "...", b"...", c"..."
+        let str_start = if c == b'"' {
+            Some(i + 1)
+        } else if (c == b'b' || c == b'c') && i + 1 < n && b[i + 1] == b'"' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = str_start {
+            let start_line = line;
+            while j < n {
+                if b[j] == b'\\' {
+                    if j + 1 < n && b[j + 1] == b'\n' {
+                        line += 1;
+                    }
+                    j = (j + 2).min(n);
+                } else if b[j] == b'"' {
+                    j += 1;
+                    break;
+                } else {
+                    if b[j] == b'\n' {
+                        line += 1;
+                    }
+                    j += 1;
+                }
+            }
+            out.push((start_line, Tok::Other));
+            i = j;
+            continue;
+        }
+        // Char or byte literal vs lifetime (`'a` / `'static`)
+        let char_start = if c == b'\'' {
+            Some(i + 1)
+        } else if c == b'b' && i + 1 < n && b[i + 1] == b'\'' {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(j) = char_start {
+            if j < n && b[j] == b'\\' {
+                let mut k = j + 1;
+                if k < n {
+                    k += 1;
+                }
+                while k < n && b[k] != b'\'' && b[k] != b'\n' {
+                    k += 1;
+                }
+                if k < n && b[k] == b'\'' {
+                    k += 1;
+                }
+                out.push((line, Tok::Other));
+                i = k;
+                continue;
+            } else if let Some(ch) = src[j..].chars().next() {
+                let after = j + ch.len_utf8();
+                if ch != '\n' && after < n && b[after] == b'\'' {
+                    out.push((line, Tok::Other));
+                    i = after + 1;
+                    continue;
+                }
+            }
+            // Lifetime tick: skip the `'` and let the identifier lex normally.
+            if c == b'\'' {
+                i += 1;
+                continue;
+            }
+        }
+        // Identifier or keyword (including raw identifier `r#ident`)
+        if c == b'r' && i + 1 < n && b[i + 1] == b'#' {
+            let start = i + 2;
+            if start < n && (b[start] == b'_' || b[start].is_ascii_alphabetic()) {
+                let mut j = start + 1;
+                while j < n && (b[j] == b'_' || b[j].is_ascii_alphanumeric()) {
+                    j += 1;
+                }
+                out.push((line, Tok::Ident(&src[start..j])));
+                i = j;
+                continue;
+            }
+        }
+        if c == b'_' || c.is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < n && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            out.push((line, Tok::Ident(&src[start..i])));
+            continue;
+        }
+        // Punctuation
+        if c == b':' && i + 1 < n && b[i + 1] == b':' {
+            out.push((line, Tok::ColonColon));
+            i += 2;
+        } else {
+            let tok = match c {
+                b'.' => Tok::Dot,
+                b'*' => Tok::Star,
+                b'!' => Tok::Bang,
+                b'(' => Tok::LParen,
+                b')' => Tok::RParen,
+                b'[' => Tok::LBracket,
+                b']' => Tok::RBracket,
+                b'#' => Tok::Hash,
+                _ => Tok::Other,
+            };
+            out.push((line, tok));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Pre-parse safe-Rust source scanner enforcing `#![forbid(unsafe_code)]` and sandbox boundaries
+/// on every `.rs` file of a source driver before the compiler sees a token.
+pub fn scan_safe_rust_source(file: &str, src: &str) -> Result<(), SourceSafetyError> {
+    let toks = lex_rust_tokens(src);
+    let len = toks.len();
+    let fail = |line: usize, construct: &str| {
+        Err(SourceSafetyError::ForbiddenSyntax { file: file.to_string(), line, construct: construct.to_string() })
+    };
+
+    let mut i = 0usize;
+    while i < len {
+        let (line, ref tok) = toks[i];
+        match tok {
+            // Attributes: `#[...]` and `#![...]`
+            Tok::Hash => {
+                let mut j = i + 1;
+                if j < len && toks[j].1 == Tok::Bang {
+                    j += 1;
+                }
+                if j < len && toks[j].1 == Tok::LBracket {
+                    let start = j + 1;
+                    let mut depth = 1usize;
+                    let mut k = start;
+                    while k < len && depth > 0 {
+                        match toks[k].1 {
+                            Tok::LBracket => depth += 1,
+                            Tok::RBracket => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    let inner = &toks[start..k.saturating_sub(1)];
+                    if let Some((attr_line, Tok::Ident(attr))) = inner.first() {
+                        if matches!(*attr, "no_mangle" | "export_name" | "link" | "link_section" | "link_name" | "naked" | "used") {
+                            return fail(*attr_line, &alloc::format!("#[{attr}]"));
+                        }
+                        // Forbid weakening the unsafe_code lint via allow/warn/expect.
+                        if matches!(*attr, "allow" | "warn" | "expect")
+                            && inner.iter().any(|(_, t)| matches!(t, Tok::Ident("unsafe_code")))
+                        {
+                            return fail(*attr_line, &alloc::format!("#[{attr}(unsafe_code)]"));
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+            Tok::Ident("unsafe") => {
+                return fail(line, "unsafe");
+            }
+            Tok::Ident("extern") => {
+                // Allow only `extern crate alloc;` and `extern crate core;`.
+                let allowed_extern_crate = i + 2 < len
+                    && toks[i + 1].1 == Tok::Ident("crate")
+                    && matches!(toks[i + 2].1, Tok::Ident("alloc" | "core"));
+                if !allowed_extern_crate {
+                    return fail(line, "extern");
+                }
+            }
+            Tok::Ident("static") => {
+                if i + 1 < len && toks[i + 1].1 == Tok::Ident("mut") {
+                    return fail(line, "static mut");
+                }
+            }
+            Tok::Ident("union") => {
+                // Weak keyword: only reject item declarations `union Name` (not `.union(` or `fn union(`).
+                let preceded_by_member_or_fn = i > 0 && matches!(toks[i - 1].1, Tok::Dot | Tok::ColonColon | Tok::Ident("fn"));
+                let followed_by_ident = i + 1 < len && matches!(toks[i + 1].1, Tok::Ident(_));
+                if !preceded_by_member_or_fn && followed_by_ident {
+                    return fail(line, "union");
+                }
+            }
+            Tok::Star => {
+                if i + 1 < len {
+                    match toks[i + 1].1 {
+                        Tok::Ident("const") => return fail(line, "*const"),
+                        Tok::Ident("mut") => return fail(line, "*mut"),
+                        _ => {}
+                    }
+                }
+            }
+            Tok::Ident(name) => {
+                // Forbidden macros that reach assembly or host environment/files.
+                if i + 1 < len
+                    && toks[i + 1].1 == Tok::Bang
+                    && matches!(*name, "asm" | "global_asm" | "naked_asm" | "include" | "include_str" | "include_bytes" | "env" | "option_env")
+                {
+                    return fail(line, &alloc::format!("{name}!"));
+                }
+                // Forbidden interior-mutability raw escape.
+                if *name == "UnsafeCell" {
+                    return fail(line, "UnsafeCell");
+                }
+                // Forbidden qualified std/core raw-access paths.
+                if i >= 2 && toks[i - 1].1 == Tok::ColonColon {
+                    if let Tok::Ident(parent) = toks[i - 2].1 {
+                        let bad_pair = matches!(
+                            (parent, *name),
+                            ("std", "fs" | "net" | "process" | "os" | "ffi" | "ptr" | "arch" | "alloc" | "relax")
+                                | ("core", "ptr" | "arch" | "intrinsics")
+                                | ("alloc", "alloc")
+                                | ("mem", "transmute" | "transmute_copy")
+                        );
+                        if bad_pair {
+                            return fail(line, &alloc::format!("{parent}::{name}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Verifies a source driver against `policy` before the compiler parses a token.
+///
+/// Rules:
+/// - USB drivers (`manifest.is_usb_driver()`) are ALWAYS sandboxed in 100% safe Rust, regardless
+///   of `policy`, `allow_unsafe`, or privileged test markers.
+/// - Under [`SandboxPolicy::EnforceSafe`] (the default), every driver must be 100% safe Rust and
+///   must not claim `allow_unsafe = true`.
+/// - Under [`SandboxPolicy::AllowPrivilegedTestOptOut`], a non-USB driver with
+///   `allow_unsafe = true` and `caps = ["unsafe", ...]` (and, when required, the source marker
+///   [`PRIVILEGED_UNSAFE_TEST_MARKER`]) returns [`DriverExecutionMode::PrivilegedUnsafeOptOut`].
+pub fn verify_driver_safety(
+    policy: SandboxPolicy,
+    manifest: &DriverManifest,
+    files: &[(&str, &[u8])],
+) -> Result<DriverExecutionMode, SourceSafetyError> {
+    let mut rs_sources: Vec<(&str, &str)> = Vec::new();
+    for &(path, bytes) in files {
+        if path.ends_with(".rs") {
+            let text = core::str::from_utf8(bytes).map_err(|_| SourceSafetyError::InvalidUtf8 { file: path.to_string() })?;
+            rs_sources.push((path, text));
+        }
+    }
+
+    // USB drivers can NEVER opt out of safe Rust sandboxing.
+    if manifest.is_usb_driver() {
+        if manifest.allow_unsafe || manifest.has_cap(DriverCap::UnsafeCode) {
+            return Err(SourceSafetyError::UsbUnsafeForbidden);
+        }
+        for (path, text) in &rs_sources {
+            scan_safe_rust_source(path, text)?;
+        }
+        return Ok(DriverExecutionMode::SandboxedSafe);
+    }
+
+    // Non-USB drivers: check whether privileged test opt-out applies.
+    match policy {
+        SandboxPolicy::EnforceSafe => {
+            // Scan source first so concrete `unsafe` violations report the exact line.
+            for (path, text) in &rs_sources {
+                scan_safe_rust_source(path, text)?;
+            }
+            if manifest.allow_unsafe || manifest.has_cap(DriverCap::UnsafeCode) {
+                return Err(SourceSafetyError::UnsafeManifestNotPermitted);
+            }
+            Ok(DriverExecutionMode::SandboxedSafe)
+        }
+        SandboxPolicy::AllowPrivilegedTestOptOut { require_source_marker } => {
+            if manifest.allow_unsafe && manifest.has_cap(DriverCap::UnsafeCode) {
+                let has_marker = !require_source_marker
+                    || rs_sources.iter().any(|(_, text)| text.contains(PRIVILEGED_UNSAFE_TEST_MARKER));
+                if has_marker {
+                    return Ok(DriverExecutionMode::PrivilegedUnsafeOptOut);
+                }
+                return Err(SourceSafetyError::UnsafeManifestNotPermitted);
+            }
+            for (path, text) in &rs_sources {
+                scan_safe_rust_source(path, text)?;
+            }
+            if manifest.allow_unsafe {
+                return Err(SourceSafetyError::UnsafeManifestNotPermitted);
+            }
+            Ok(DriverExecutionMode::SandboxedSafe)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,12 +1171,12 @@ signature = "00ff"
             manifest("boot_diag", "role = \"boot_diag\""),
         ];
         // a KVM x86 machine: a host bridge, a VirtIO block device, no DTB, the boot_diag role
-        let kvm = HardwareInventory { pci: alloc::vec![pci(0x8086, 0x29c0, 0x06, 0x00), pci(0x1af4, 0x1042, 0x01, 0x00)], dtb_compatibles: Vec::new(), roles: alloc::vec!["boot_diag".into()] };
+        let kvm = HardwareInventory { pci: alloc::vec![pci(0x8086, 0x29c0, 0x06, 0x00), pci(0x1af4, 0x1042, 0x01, 0x00)], usb: Vec::new(), dtb_compatibles: Vec::new(), roles: alloc::vec!["boot_diag".into()] };
         let picked: Vec<&str> = catalog.iter().filter(|m| m.matches_inventory(&kvm)).map(|m| m.name.as_str()).collect();
         assert_eq!(picked, ["virtio_host_bridge", "boot_diag"], "only drivers for present hardware on the KVM machine");
 
         // an RK3399 board with the Xilinx endpoint up: the DTB driver and the XDMA driver
-        let rk = HardwareInventory { pci: alloc::vec![pci(0x10ee, 0x7022, 0x05, 0x80)], dtb_compatibles: alloc::vec!["rockchip,rk3399-pcie".into()], roles: Vec::new() };
+        let rk = HardwareInventory { pci: alloc::vec![pci(0x10ee, 0x7022, 0x05, 0x80)], usb: Vec::new(), dtb_compatibles: alloc::vec!["rockchip,rk3399-pcie".into()], roles: Vec::new() };
         let picked: Vec<&str> = catalog.iter().filter(|m| m.matches_inventory(&rk)).map(|m| m.name.as_str()).collect();
         assert_eq!(picked, ["xilinx_xdma", "rk3399_pcie"], "only drivers for present hardware on the RK3399 board");
 
@@ -721,5 +1255,134 @@ signature = "00ff"
         let mut malformed = signed.clone();
         malformed.signature_hex = Some("zz".into());
         assert_eq!(verify_driver_trust(TrustPolicy::DevAllowUnsigned, &malformed, &tree, &verify), Err(TrustError::MalformedSignature));
+    }
+
+    #[test]
+    fn usb_manifest_matching_and_sandbox_safety_gate() {
+        let usb_manifest = parse_driver_manifest(
+            r#"
+name = "usb_hid_kbd"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "driver_probe"
+remove = "driver_remove"
+deps = ["makepados_driver_api"]
+usb = ["046d:c52b", "1234:*"]
+usb_class = "03:01:*"
+caps = ["usb", "input"]
+stage = "hotplug"
+"#,
+            "/drivers/usb_hid_kbd",
+        )
+        .unwrap();
+        assert!(usb_manifest.is_usb_driver());
+        assert!(!usb_manifest.allow_unsafe);
+        assert!(usb_manifest.has_cap(DriverCap::Usb));
+        assert!(usb_manifest.matches_device(&HardwareMatch::UsbId { vendor: 0x046d, product: 0xc52b }));
+        assert!(usb_manifest.matches_device(&HardwareMatch::UsbId { vendor: 0x1234, product: 0x9999 }));
+        assert!(usb_manifest.matches_device(&HardwareMatch::UsbClass { class: 3, subclass: 1, protocol: 2 }));
+        assert!(!usb_manifest.matches_device(&HardwareMatch::UsbClass { class: 8, subclass: 6, protocol: 0x50 }));
+
+        let mut inv = HardwareInventory::default();
+        inv.usb.push(UsbDeviceIdent { vendor: 0x046d, product: 0xc52b, class: 3, subclass: 1, protocol: 1 });
+        assert!(usb_manifest.matches_inventory(&inv));
+
+        // Clean safe-Rust driver (including `#![forbid(unsafe_code)]`, comments and raw strings
+        // mentioning `unsafe`, `.union()` method call, `extern crate alloc;`) is ACCEPTED.
+        let clean_safe_src = br##"
+#![forbid(unsafe_code)]
+extern crate alloc;
+// Note: unsafe { *ptr } inside a comment is ignored.
+/* nested /* unsafe fn fake() {} */ comment */
+pub fn driver_probe() -> u64 {
+    let note = "unsafe { core::ptr::null() }";
+    let raw = r#"unsafe impl Foo for Bar {}"#;
+    let ch = 'u';
+    let flags = 0u32;
+    let _ = (note.len(), raw.len(), ch, flags);
+    fn union_demo(x: u32) -> u32 { x }
+    let _ = union_demo(1);
+    0x1
+}
+"##;
+        assert_eq!(
+            verify_driver_safety(SandboxPolicy::EnforceSafe, &usb_manifest, &[("src/lib.rs", clean_safe_src)]),
+            Ok(DriverExecutionMode::SandboxedSafe),
+            "clean safe USB driver passes sandbox gate"
+        );
+
+        // Untrusted / USB driver with any forbidden unsafe construct is REJECTED.
+        let hostile_cases: [(&[u8], &str); 16] = [
+            (b"pub fn driver_probe() -> u64 { unsafe { 1 } }", "unsafe"),
+            (b"pub unsafe fn driver_probe() -> u64 { 1 }", "unsafe"),
+            (b"unsafe impl Send for Foo {}", "unsafe"),
+            (b"extern \"C\" { fn evil(); }", "extern"),
+            (b"static mut GLOBAL: u32 = 0;", "static mut"),
+            (b"pub union Pun { a: u64, b: *const u8 }", "union"),
+            (b"fn f(p: *const u8) -> usize { p as usize }", "*const"),
+            (b"fn f(p: *mut u32) -> usize { p as usize }", "*mut"),
+            (b"fn f() { core::arch::asm!(\"nop\"); }", "core::arch"),
+            (b"fn f() { asm!(\"nop\"); }", "asm!"),
+            (b"#[no_mangle] pub fn driver_probe() -> u64 { 0 }", "#[no_mangle]"),
+            (b"#[allow(unsafe_code)] pub fn driver_probe() -> u64 { 0 }", "#[allow(unsafe_code)]"),
+            (b"#[warn(unsafe_code)] pub fn driver_probe() -> u64 { 0 }", "#[warn(unsafe_code)]"),
+            (b"fn f() { let _ = core::mem::transmute::<u32, f32>; }", "mem::transmute"),
+            (b"fn f() { let _ = std::fs::read(\"/etc/passwd\"); }", "std::fs"),
+            (b"fn f() { let _ = include_bytes!(\"/secret\"); }", "include_bytes!"),
+        ];
+        for (src, want) in hostile_cases {
+            let err = verify_driver_safety(SandboxPolicy::EnforceSafe, &usb_manifest, &[("src/lib.rs", src)])
+                .expect_err("hostile driver must be refused");
+            assert!(
+                format!("{err}").contains(want),
+                "source {:?} gave `{err}`, expected `{want}`",
+                core::str::from_utf8(src).unwrap()
+            );
+        }
+
+        // USB driver declaring `allow_unsafe = true` is ALWAYS rejected, even under privileged test policy.
+        let usb_unsafe_manifest = parse_driver_manifest(
+            "name = \"usb_bad\"\nroot = \"src/lib.rs\"\nprobe = \"p\"\nusb = \"046d:c52b\"\nallow_unsafe = true\ncaps = [\"unsafe\", \"usb\"]\n",
+            "/drivers/usb_bad",
+        )
+        .unwrap();
+        let marked_unsafe = format!("// {PRIVILEGED_UNSAFE_TEST_MARKER}\npub fn p() -> u64 {{ unsafe {{ 1 }} }}\n");
+        assert_eq!(
+            verify_driver_safety(
+                SandboxPolicy::AllowPrivilegedTestOptOut { require_source_marker: true },
+                &usb_unsafe_manifest,
+                &[("src/lib.rs", marked_unsafe.as_bytes())],
+            ),
+            Err(SourceSafetyError::UsbUnsafeForbidden),
+            "USB drivers can never opt out of safe Rust sandboxing"
+        );
+
+        // Non-USB driver with `unsafe` + `allow_unsafe = true` + `caps = ["unsafe"]`:
+        // - refused under default EnforceSafe,
+        // - refused under AllowPrivilegedTestOptOut(require_source_marker: true) without marker,
+        // - allowed ONLY with the explicit privileged test marker when host opts in.
+        let pci_unsafe_manifest = parse_driver_manifest(
+            "name = \"pci_test\"\nroot = \"src/lib.rs\"\nprobe = \"p\"\npci = \"10ee:7022\"\nallow_unsafe = true\ncaps = [\"unsafe\", \"pci\"]\n",
+            "/drivers/pci_test",
+        )
+        .unwrap();
+        let unmarked_unsafe = b"pub fn p() -> u64 { unsafe { 1 } }\n";
+        assert!(verify_driver_safety(SandboxPolicy::EnforceSafe, &pci_unsafe_manifest, &[("src/lib.rs", unmarked_unsafe)]).is_err());
+        assert_eq!(
+            verify_driver_safety(
+                SandboxPolicy::AllowPrivilegedTestOptOut { require_source_marker: true },
+                &pci_unsafe_manifest,
+                &[("src/lib.rs", unmarked_unsafe)],
+            ),
+            Err(SourceSafetyError::UnsafeManifestNotPermitted)
+        );
+        assert_eq!(
+            verify_driver_safety(
+                SandboxPolicy::AllowPrivilegedTestOptOut { require_source_marker: true },
+                &pci_unsafe_manifest,
+                &[("src/lib.rs", marked_unsafe.as_bytes())],
+            ),
+            Ok(DriverExecutionMode::PrivilegedUnsafeOptOut)
+        );
     }
 }

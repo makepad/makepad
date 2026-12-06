@@ -29,8 +29,12 @@ pub mod nvme;
 pub mod ota;
 pub mod paging;
 pub mod pci;
+#[cfg(feature = "phys-mmio")]
+pub mod phys_mmio;
 pub mod r8125;
 pub mod rt;
+pub mod safe_hw;
+pub mod self_update;
 pub mod slab;
 pub mod store;
 pub mod sync;
@@ -38,3 +42,80 @@ pub mod uefi_map;
 pub mod usb;
 pub mod virtio;
 pub mod xhci;
+
+/// Allocation and initialization shared by AArch64 regular and hard-RT threads.
+/// TP addresses the two-word ELF Variant I header, with our control block below it.
+pub mod arm64_tls {
+    use crate::{abi::*, elf::ElfTlsInfo};
+
+    pub struct Layout {
+        align: usize,
+        data_offset: usize,
+        memsz: usize,
+        filesz: usize,
+        pub bytes: usize,
+    }
+
+    impl Layout {
+        pub fn new(info: &ElfTlsInfo) -> Option<Self> {
+            let align = usize::try_from(info.align.max(1)).ok()?;
+            if !align.is_power_of_two() || info.filesz > info.memsz { return None; }
+            let memsz = usize::try_from(info.memsz).ok()?;
+            let filesz = usize::try_from(info.filesz).ok()?;
+            let data_offset = 16usize.checked_next_multiple_of(align)?;
+            let align = align.max(16);
+            let bytes = JIT_TCB_SIZE.checked_add(align - 1)?.checked_add(data_offset)?.checked_add(memsz)?;
+            Some(Self { align, data_offset, memsz, filesz, bytes })
+        }
+
+        pub fn initialize(&self, storage: &mut [u8], template: &[u8], tid: u64,
+            stack: core::ops::Range<u64>, canary: u64, rt_stop: u64) -> Option<u64> {
+            if template.len() != self.filesz { return None; }
+            let base = storage.as_ptr() as usize;
+            let tp = base.checked_add(JIT_TCB_SIZE)?.checked_next_multiple_of(self.align)?;
+            let tcb = tp - base - JIT_TCB_SIZE;
+            let data = (tp - base).checked_add(self.data_offset)?;
+            storage.get_mut(tcb..data.checked_add(self.memsz)?)?.fill(0);
+            const _: () = assert!(JIT_TCB_RT_STOP + 8 <= JIT_TCB_SIZE);
+            for (off, value) in [(JIT_TCB_SELF, tp as u64), (JIT_TCB_TID, tid),
+                (JIT_TCB_STACK_LO, stack.start), (JIT_TCB_STACK_HI, stack.end),
+                (JIT_TCB_CANARY, canary), (JIT_TCB_RT_STOP, rt_stop)] {
+                storage[tcb + off..tcb + off + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            storage[data..data + self.filesz].copy_from_slice(template);
+            Some(tp as u64)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn variant_i_tcb_header_and_static_tls_are_disjoint() {
+            for align in [1, 16, 128, 4096] {
+                let info = ElfTlsInfo { vaddr: 0, align, filesz: 3, memsz: 31 };
+                let layout = Layout::new(&info).unwrap();
+                // Deliberately misalign and poison both ends of the supplied storage.
+                let mut block = std::vec![0xa5; layout.bytes + 2];
+                let storage = &mut block[1..=layout.bytes];
+                let tp = layout.initialize(storage, b"tls", 37, 0x1000..0x4000, 0x1234, 0x8000).unwrap();
+                let off = (tp as usize) - storage.as_ptr() as usize;
+                assert_eq!(tp % align.max(16), 0);
+                assert_eq!(&storage[off..off+16], &[0; 16]);
+                for (field, expected) in [(JIT_TCB_SELF,tp),(JIT_TCB_TID,37),(JIT_TCB_STACK_LO,0x1000),
+                    (JIT_TCB_STACK_HI,0x4000),(JIT_TCB_CANARY,0x1234),(JIT_TCB_RT_STOP,0x8000),
+                    (JIT_TCB_USER,0),(JIT_TCB_ERRNO,0)] {
+                    let i = off - JIT_TCB_SIZE + field;
+                    assert_eq!(u64::from_le_bytes(storage[i..i+8].try_into().unwrap()), expected);
+                }
+                let data = off + 16usize.next_multiple_of(align as usize);
+                assert_eq!(&storage[data..data+3], b"tls");
+                assert_eq!(&storage[data+3..data+31], &[0; 28]);
+                assert_eq!((block[0], block[layout.bytes + 1]), (0xa5,0xa5));
+            }
+            assert!(Layout::new(&ElfTlsInfo { align: 17, ..ElfTlsInfo::NONE }).is_none());
+            assert!(Layout::new(&ElfTlsInfo { memsz: u64::MAX, ..ElfTlsInfo::NONE }).is_none());
+        }
+    }
+}

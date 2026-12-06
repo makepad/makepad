@@ -7,8 +7,8 @@ crate = "makepad-os-driver-rk3399-display"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 entry = "src/lib.rs"
-# Real register access is volatile MMIO (src/mmio.rs).
-allow_unsafe = true
+# Pure safe Rust: hardware MMIO is supplied by the kernel through safe capabilities.
+allow_unsafe = false
 # The panel shows the boot log, so the display comes up in the boot stage.
 load_stage = "boot"
 

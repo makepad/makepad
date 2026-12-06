@@ -13,7 +13,7 @@
 //! Cost: every key access is one request and one reply (the reply is waited for by polling the
 //! link); values over 4 bytes go through the shared buffer. Enumeration is one request per key.
 #![cfg_attr(not(test), no_std)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

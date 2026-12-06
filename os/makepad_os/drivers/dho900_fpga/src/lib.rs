@@ -21,6 +21,7 @@
 //! `BOOT` (never a flash erase or program), the PCIe link is torn down before every repeated BOOT,
 //! and calibration files are only parsed, never written.
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

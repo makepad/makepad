@@ -1,64 +1,6 @@
-//! Volatile MMIO for the board, and the Rockchip "hiword mask" write helper.
-
-use makepad_os_core::drv::Mmio;
-
-/// A mapped device register block: `base` is the virtual address the kernel mapped it at
-/// (`mmio_map_phys`, device memory attributes), `len` its size in bytes.
-pub struct PhysMmio {
-    base: usize,
-    len: usize,
-}
-
-impl PhysMmio {
-    /// # Safety
-    /// `base..base + len` must be a live device mapping for as long as this value exists, and
-    /// nothing else may own that register block.
-    pub const unsafe fn new(base: usize, len: usize) -> Self {
-        Self { base, len }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    fn addr(&self, off: u32, size: usize) -> usize {
-        let off = off as usize;
-        assert!(off + size <= self.len && off % size == 0, "MMIO access out of range or unaligned");
-        self.base + off
-    }
-}
-
-impl Mmio for PhysMmio {
-    fn r8(&self, off: u32) -> u8 {
-        // SAFETY: in range of the mapping (checked), the constructor's contract covers the rest.
-        unsafe { core::ptr::read_volatile(self.addr(off, 1) as *const u8) }
-    }
-    fn r16(&self, off: u32) -> u16 {
-        // SAFETY: as above.
-        unsafe { core::ptr::read_volatile(self.addr(off, 2) as *const u16) }
-    }
-    fn r32(&self, off: u32) -> u32 {
-        // SAFETY: as above.
-        unsafe { core::ptr::read_volatile(self.addr(off, 4) as *const u32) }
-    }
-    fn w8(&self, off: u32, v: u8) {
-        // SAFETY: as above.
-        unsafe { core::ptr::write_volatile(self.addr(off, 1) as *mut u8, v) }
-    }
-    fn w16(&self, off: u32, v: u16) {
-        // SAFETY: as above.
-        unsafe { core::ptr::write_volatile(self.addr(off, 2) as *mut u16, v) }
-    }
-    fn w32(&self, off: u32, v: u32) {
-        // SAFETY: as above.
-        unsafe { core::ptr::write_volatile(self.addr(off, 4) as *mut u32, v) }
-    }
-}
+//! Rockchip "hiword mask" write helper and polling helper. Hardware MMIO is supplied by the
+//! kernel via `makepad_os_core::drv::{Mmio, MmioBar, PhysMmio}` so this driver stays 100% safe
+//! Rust.
 
 /// Rockchip GRF/CRU/client registers update only the bits whose mask bit (upper half) is set.
 #[inline]

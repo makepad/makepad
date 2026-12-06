@@ -6,7 +6,7 @@ crate = "makepad-os-driver-dho900-fpga"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 entry = "src/lib.rs"
-allow_unsafe = true
+allow_unsafe = false
 # Loaded at boot (to send the FPGA its BOOT command over SPI1) and bound again at runtime whenever
 # the FPGA's XDMA endpoint appears on PCIe (hotplug after an FPGA boot or reboot).
 load_stage = "both"
