@@ -505,7 +505,7 @@ impl PrintJob {
                 let job = move || {
                     let decoded = match picture_bytes(&source) {
                         None => Decoded::Failed("not readable".to_string()),
-                        Some(bytes) if svg_file || matches!(source, ImageSource::Data(_)) && looks_like_svg(&bytes) => {
+                        Some(bytes) if svg_file || matches!(source, ImageSource::Data(_) | ImageSource::Bytes { .. }) && looks_like_svg(&bytes) => {
                             if bytes.len() <= MAX_SVG_BYTES {
                                 Decoded::Svg(Arc::new(bytes))
                             } else {
@@ -846,7 +846,7 @@ fn picture_sources(lines: &[String], dirs: Option<&PictureDirs>, resolver: Optio
         let MdEvent::Start(Tag::Image { dest_url, .. }) = event else { continue };
         if !seen.insert(dest_url.clone()) { continue; }
         let Some(source) = image_source(&dest_url, dirs, resolver) else { continue };
-        if matches!(source, ImageSource::Data(_)) || local_files && source.file_path().is_some() {
+        if matches!(source, ImageSource::Data(_) | ImageSource::Bytes { .. }) || local_files && source.file_path().is_some() {
             sources.push((dest_url.to_string(), source));
         }
     }

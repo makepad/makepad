@@ -14,6 +14,8 @@ pub mod rasterizer;
 pub mod scan;
 pub mod selection;
 pub mod shaper;
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod web_fallback;
 pub mod slice;
 pub mod slug_atlas;
 pub mod system_fallback;

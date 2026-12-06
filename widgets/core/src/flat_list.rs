@@ -33,7 +33,7 @@ pub struct WidgetItem {
     pub template: LiveId,
 }
 
-#[derive(Script, Widget, WidgetSet)]
+#[derive(Script, WidgetRegister, WidgetRef, WidgetSet)]
 pub struct FlatList {
     #[uid]
     uid: WidgetUid,
@@ -43,6 +43,8 @@ pub struct FlatList {
     walk: Walk,
     #[layout]
     layout: Layout,
+    #[live(true)]
+    visible: bool,
 
     #[live(0.2)]
     flick_scroll_minimum: f64,
@@ -65,7 +67,6 @@ pub struct FlatList {
 
     #[rust(Vec2Index::X)]
     vec_index: Vec2Index,
-    #[redraw]
     #[live]
     scroll_bars: ScrollBars,
     #[live]
@@ -189,6 +190,41 @@ impl FlatList {
     }
 }
 
+impl WidgetNode for FlatList {
+    fn widget_uid(&self) -> WidgetUid {
+        self.uid
+    }
+
+    fn walk(&mut self, _cx: &mut Cx) -> Walk {
+        self.walk
+    }
+
+    fn area(&self) -> Area {
+        self.scroll_bars.area()
+    }
+
+    fn redraw(&mut self, cx: &mut Cx) {
+        self.scroll_bars.redraw(cx);
+    }
+
+    fn visible(&self) -> bool {
+        self.visible
+    }
+
+    fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if self.visible != visible {
+            self.visible = visible;
+            self.redraw(cx);
+        }
+    }
+
+    fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
+        for (&id, item) in self.items.iter() {
+            visit(id, item.widget.clone());
+        }
+    }
+}
+
 impl Widget for FlatList {
     fn handle_action(
         &mut self,
@@ -260,16 +296,6 @@ impl Widget for FlatList {
     }
 
     fn clips_content(&self) -> bool {
-        true
-    }
-
-    fn visit_cancel(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
-        if !self.visible() {
-            return false;
-        }
-        for (id, item) in self.items.iter() {
-            visit(*id, item.widget.clone());
-        }
         true
     }
 

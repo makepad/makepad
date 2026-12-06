@@ -146,7 +146,7 @@
   },
   {
     "id": "town", "label": "Town", "package": "makepad-town",
-    "dir": "apps/apps/create/app", "bin": "makepad-town", "manifest": null, "args": [],
+    "dir": "apps/commercial/town/app", "bin": "makepad-town", "manifest": null, "args": [],
     "policy": "or_focus", "menu_visible": true, "wm_launchable": true, "features": [], "mobile": false
   },
   {

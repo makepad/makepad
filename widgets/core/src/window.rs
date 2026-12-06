@@ -15,6 +15,7 @@ use crate::{
     makepad_draw::shader::draw_sploded_hairline::DrawSplodedHairline,
     makepad_draw::*,
     live_annotate::LiveAnnotate,
+    virtual_keyboard::{InterceptResult, VirtualKeyboard},
     nav_control::NavControl,
     screen_cap::ScreenCap,
     view::*,
@@ -142,6 +143,7 @@ script_mod! {
     use mod.widgets.NavControl
     use mod.widgets.ScreenCap
     use mod.widgets.LiveAnnotate
+    use mod.widgets.VirtualKeyboard
     use mod.widgets.Tweaker
     use mod.widgets.AiChatSlot
     use mod.widgets.VoiceWave
@@ -339,6 +341,9 @@ script_mod! {
         // SHIFT+F10 in-window annotation overlay & live progress pill
         // (widgets/core/src/live_annotate.rs). Zero cost while closed.
         live_annotate: LiveAnnotate {}
+        // The in-app soft keyboard of a touch browser (widgets/core/src/virtual_keyboard/):
+        // drawn over everything in the window's overlay, zero cost while closed.
+        virtual_keyboard: VirtualKeyboard {}
         caption_bar := SolidView {
             visible: false
 
@@ -633,6 +638,10 @@ pub struct Window {
     /// Zero draw/event overhead when closed.
     #[live]
     live_annotate: LiveAnnotate,
+    /// The in-app (renderstack) soft keyboard: up while a text field has the focus on a touch
+    /// browser. Zero draw/event overhead while closed.
+    #[live]
+    virtual_keyboard: VirtualKeyboard,
     #[rust]
     managed_close_pending: bool,
     #[rust]
@@ -2152,6 +2161,9 @@ impl Window {
                 size: overlay_size,
             },
         );
+        // The soft keyboard: over the body and every overlay, under the cursor and the REC dot.
+        let safe_bottom = self.safe_bottom(cx);
+        self.virtual_keyboard.draw_overlay(cx, overlay_size, safe_bottom);
 
         // Only the direct display owner draws a cursor, above every child.
         if let OsType::LinuxDirect = cx.os_type() {
@@ -2973,6 +2985,11 @@ mod tests {
 }
 
 impl Window {
+    /// The home indicator's height under the window's content, which the soft keyboard pads.
+    fn safe_bottom(&self, cx: &Cx) -> f64 {
+        cx.windows[self.window.handle.window_id()].window_geom.safe_area_insets.bottom
+    }
+
     /// Freeze what the window shows now, then fade from it to what is drawn
     /// next over `secs`. Make the change on [`WindowAction::CrossfadeReady`]
     /// ([`WindowRef::crossfade_ready`]). With `hold` the frozen frame stays
@@ -3532,6 +3549,13 @@ impl Widget for Window {
             }
             cx.repaint_pass_and_child_passes(self.pass.handle.draw_pass_id());
         }
+        // The soft keyboard follows the window's size, which the arm below returns early on.
+        if let Event::WindowGeomChange(ev) = event {
+            if ev.window_id == self.window.window_id() {
+                let (viewport, safe_bottom) = (ev.new_geom.inner_size, ev.new_geom.safe_area_insets.bottom);
+                self.virtual_keyboard.sync_ime_visibility(cx, viewport, safe_bottom);
+            }
+        }
         let is_for_other_window = match event {
             Event::WindowCloseRequested(ev) => ev.window_id != self.window.window_id(),
             Event::WindowClosed(ev) => {
@@ -3815,6 +3839,21 @@ impl Widget for Window {
             // family installs; without it the event goes straight on.
             let window_id = self.window.window_id();
             let annotated = annotate_toggled || self.live_annotate.intercept_event(cx, event, scope);
+            // The soft keyboard sits over everything: its touches and clicks are its own, and a
+            // touch update that also holds fingers elsewhere goes on without the keyboard's.
+            let keyboard = if annotated {
+                InterceptResult::NotHandled
+            } else {
+                let viewport = cx.windows[self.window.handle.window_id()].window_geom.inner_size;
+                let safe_bottom = self.safe_bottom(cx);
+                self.virtual_keyboard.handle_window_event(cx, event, viewport, safe_bottom)
+            };
+            let keyboard_took = matches!(keyboard, InterceptResult::Consumed);
+            let filtered = match &keyboard {
+                InterceptResult::Filtered(event) => Some(event),
+                _ => None,
+            };
+            let event = filtered.unwrap_or(event);
             if annotated {
                 if let Some((png, note)) = self.live_annotate.take_ready_issue() {
                     self.screen_cap.submit_annotated_issue(cx, png, note);
@@ -3824,21 +3863,23 @@ impl Widget for Window {
                 }
             }
             let tweaked = !annotated
+                && !keyboard_took
                 && WidgetHooks::tweaker(cx).is_some_and(|tweaker| {
                     (tweaker.window_intercept)(cx, event, &mut self.view, window_id)
                 });
             let ai_took = !annotated
+                && !keyboard_took
                 && !tweaked
                 && WidgetHooks::ai(cx)
                     .is_some_and(|ai| (ai.window_intercept)(cx, event, &mut self.view, window_id));
             // The traffic lights sit over the caption's content: they take a press first.
-            if !annotated && self.hosted_mac_controls {
+            if !annotated && !keyboard_took && self.hosted_mac_controls {
                 let mut scope = Scope::empty();
                 for button in [self.hosted_close.clone(), self.hosted_min.clone(), self.hosted_max.clone()] {
                     button.handle_event(cx, event, &mut scope);
                 }
             }
-            if !annotated && !tweaked && !ai_took {
+            if !annotated && !keyboard_took && !tweaked && !ai_took {
                 self.view.handle_event(cx, event, scope);
             }
         }

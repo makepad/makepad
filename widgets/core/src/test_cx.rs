@@ -14,12 +14,12 @@
 use crate::{makepad_draw::*, makepad_platform, overlay_place, widget_tree};
 
 thread_local! {
-    static TEST_CX_POOL: std::cell::RefCell<Option<Cx>> = const { std::cell::RefCell::new(None) };
+    static TEST_CX_POOL: std::cell::RefCell<Option<Box<Cx>>> = std::cell::RefCell::new(None);
     static ON_TEST_CX_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub struct PooledCx {
-    cx: Option<Cx>,
+    cx: Option<Box<Cx>>,
 }
 
 impl Drop for PooledCx {
@@ -33,13 +33,13 @@ impl Drop for PooledCx {
 impl std::ops::Deref for PooledCx {
     type Target = Cx;
     fn deref(&self) -> &Cx {
-        self.cx.as_ref().unwrap()
+        self.cx.as_deref().unwrap()
     }
 }
 
 impl std::ops::DerefMut for PooledCx {
     fn deref_mut(&mut self) -> &mut Cx {
-        self.cx.as_mut().unwrap()
+        self.cx.as_deref_mut().unwrap()
     }
 }
 
@@ -48,7 +48,7 @@ pub fn checkout_test_cx(register: fn(&mut ScriptVm)) -> PooledCx {
     TEST_CX_POOL.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {
-            let mut cx = Cx::new(Box::new(|_, _| {}));
+            let mut cx = Box::new(Cx::new(Box::new(|_, _| {})));
             cx.init_cx_os();
             cx.with_vm(register);
             let _ = makepad_platform::shader_error::take();
@@ -66,6 +66,20 @@ pub fn checkout_test_cx(register: fn(&mut ScriptVm)) -> PooledCx {
         let _ = makepad_platform::shader_error::take();
         PooledCx { cx: Some(cx) }
     })
+}
+
+#[test]
+fn checkout_reuses_the_context_and_clears_the_previous_redraw() {
+    on_test_cx(|| {
+        let mut cx = crate::checkout_test_cx();
+        let address: *const Cx = &*cx;
+        cx.new_draw_event.redraw_all = true;
+        drop(cx);
+
+        let cx = checkout_test_cx(|_| panic!("a returned context is already registered"));
+        assert!(std::ptr::eq(address, &*cx), "checkout moved the pooled context");
+        assert!(!cx.new_draw_event.redraw_all, "the previous redraw survived checkout");
+    });
 }
 
 /// Run `f` on one of the threads that keep a pooled `Cx`.

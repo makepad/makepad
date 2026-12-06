@@ -64,6 +64,9 @@ fn check_default(src: &str, dirs: Option<&PictureDirs>, got: &Option<ImageSource
         Some(ImageSource::Http(url)) | Some(ImageSource::Data(url)) => {
             assert_eq!(url, src, "{what}: {src:?} changed to {url:?}");
         }
+        Some(ImageSource::Bytes { .. }) => {
+            panic!("{what}: {src:?} (dirs {dirs:?}) became held bytes under the default policy");
+        }
         None => {}
     }
     if let (Some(scheme), Some(_)) = (has_scheme(src), got) {

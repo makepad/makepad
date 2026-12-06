@@ -465,6 +465,10 @@ struct IsolateUi {
     units: Option<(Vec<UiUnit>, usize)>,
     /// a `mod` key of the lazy group the registration is declared as, to step or finish it by
     lazy_key: Option<LiveId>,
+    /// An uncached registration shape, retained until its last unit has run.
+    discover_shape: Option<Vec<usize>>,
+    /// The isolate's module keys just before the first unit of that registration.
+    before_keys: Option<Vec<LiveId>>,
 }
 
 /// A Splash restyling an isolate whose UI modules are still lazy: the sheet is what the coming
@@ -491,11 +495,7 @@ thread_local! {
     static ISOLATE_UI_KEYS: RefCell<Vec<(Vec<usize>, Vec<LiveId>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Registers an isolate's UI modules: the parent's sheet, `theme_mod`, the Splash theme, the
-/// widget library (families as the host chose) and the host's isolate mods, with the isolate's
-/// resource loader on `mod.res` while each unit runs (fonts load through it). Eagerly, all at
-/// once, for the first isolate of the process; otherwise a lazy group, run on the first read of
-/// one of its modules, or a unit at a time by a host that steps it ([`CxSplashVmExt::step_isolate_ui`]).
+/// Run a host's custom UI registration at allocation.
 fn expand_isolate_ui(vm: &mut ScriptVm) {
     while step_isolate_ui_unit(vm) {}
 }
@@ -541,8 +541,12 @@ fn step_isolate_ui_unit(vm: &mut ScriptVm) -> bool {
     let start = Cx::monotonic_now();
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_isolate_ui_unit(vm, &unit, loader.as_ref())));
     if let Err(payload) = out {
-        if let Some(ui) = vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key) {
+        let state = vm.cx_mut().global::<CxWidgetAsync>();
+        if let Some(ui) = state.isolate_ui.get_mut(&heap_key) {
             ui.units = None;
+            if ui.discover_shape.is_some() {
+                state.ui_in_progress.insert(id);
+            }
         }
         std::panic::resume_unwind(payload);
     }
@@ -565,6 +569,43 @@ fn run_isolate_ui_unit(vm: &mut ScriptVm, unit: &UiUnit, loader: Option<&ScriptO
     with_loader(vm, loader, |vm| (unit.run)(vm));
 }
 
+fn isolate_module_keys(vm: &ScriptVm) -> impl Iterator<Item = LiveId> {
+    vm.heap().map_entries(vm.modules()).into_iter().filter_map(|entry| entry.key.as_id())
+}
+
+/// Run one unit. For an unknown shape, the first and last steps also learn which
+/// module keys should trigger lazy registration in future isolates of that shape.
+fn step_isolate_ui_registration(vm: &mut ScriptVm) -> bool {
+    let heap_key = vm.heap_key();
+    let Some(ui) = vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get(&heap_key) else { return false };
+    if let Some(key) = ui.lazy_key {
+        return vm.step_lazy_key(key);
+    }
+    if ui.discover_shape.is_none() {
+        return false;
+    }
+    if ui.before_keys.is_none() {
+        let before = isolate_module_keys(vm).collect();
+        vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key).unwrap().before_keys = Some(before);
+    }
+    if step_isolate_ui_unit(vm) {
+        return true;
+    }
+
+    let ui = vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key).unwrap();
+    let shape = ui.discover_shape.take().unwrap();
+    let before = ui.before_keys.take().unwrap();
+    ISOLATE_UI_KEYS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        // Two isolates can start learning the same shape before either finishes.
+        if !cache.iter().any(|(known, _)| *known == shape) {
+            let keys = isolate_module_keys(vm).filter(|key| *key != id!(res) && !before.contains(key)).collect();
+            cache.push((shape, keys));
+        }
+    });
+    false
+}
+
 /// An isolate entry's first step when the host left its UI registration part way
 /// ([`CxSplashVmExt::step_isolate_ui`]): the rest of it, so nothing but the host's own steps sees
 /// it half done. Before a live edit's reload pass, which then finds it registered.
@@ -573,6 +614,8 @@ pub(crate) fn finish_isolate_ui(vm: &mut ScriptVm) {
     let key = vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get(&heap_key).and_then(|ui| ui.lazy_key);
     if let Some(key) = key {
         vm.expand_lazy_key(key);
+    } else {
+        while step_isolate_ui_registration(vm) {}
     }
 }
 
@@ -710,10 +753,10 @@ struct CxWidgetAsync {
     current_vm_id: SplashVmId,
     /// Round-robin cursor for the per-pump isolate GC pass (last vm id serviced).
     gc_rr_last: u64,
-    /// What each isolate's lazy UI expansion needs, by heap key (see `expand_isolate_ui`).
+    /// What each isolate's UI registration needs, by heap key.
     isolate_ui: HashMap<usize, IsolateUi>,
-    /// Isolates whose host stepped their UI registration part way
-    /// ([`CxSplashVmExt::step_isolate_ui`]): any other entry finishes it first.
+    /// Isolates learning their module keys or part way through a lazy registration.
+    /// Any entry other than a registration step finishes it first.
     ui_in_progress: std::collections::HashSet<SplashVmId>,
     /// Isolates whose first stop has been published to their widget.
     stop_notices: std::collections::HashSet<SplashVmId>,
@@ -959,16 +1002,13 @@ fn alloc_splash_vm_impl(cx: &mut Cx, config: SplashVmConfig) -> SplashVmId {
         let loader = crate::makepad_platform::script::res::new_loader(&mut vm);
         let loader = vm.new_object_ref(loader);
         vm.cx_mut().global::<CxWidgetAsync>().loaders.insert(id, loader);
-        // The isolate's UI modules (theme, widgets, the prelude, the host's isolate mods) are
-        // lazy: declared now, registered on the first read of any of them, once, in this heap.
-        // The first isolate of the process registers them eagerly to learn their `mod` keys.
         let heap_key = vm.heap_key();
         let script = if pin.is_none() { splash_theme_script() } else { None };
-        vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.insert(heap_key, IsolateUi { set, sheet: inherited, grants, theme: pin.unwrap_or_else(splash_theme), script: script.clone(), id, host_mods: HOST_ISOLATE_MODS.with(|g| g.borrow().clone()), custom: None, apply_sheet_widgets: false, units: None, lazy_key: None });
+        let host_mods = HOST_ISOLATE_MODS.with(|mods| mods.borrow().clone());
         let shape: Vec<usize> = {
             let families = vm.cx_mut().global::<crate::widget_hooks::IsolateFamilies>().0.clone();
             let mut shape: Vec<usize> = families.iter().map(|f| *f as usize).collect();
-            HOST_ISOLATE_MODS.with(|g| shape.extend(g.borrow().iter().map(|f| *f as usize)));
+            shape.extend(host_mods.iter().map(|f| *f as usize));
             shape.push(set as usize);
             shape.push(grants.bits() as usize);
             shape.push(script.as_ref().map_or(0, |script| {
@@ -977,28 +1017,33 @@ fn alloc_splash_vm_impl(cx: &mut Cx, config: SplashVmConfig) -> SplashVmId {
                 script.hash(&mut hasher);
                 hasher.finish() as usize | 1
             }));
-            shape.push(vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get(&heap_key).map_or(0, |ui| ui.sheet.is_some() as usize));
+            shape.push(inherited.is_some() as usize);
             shape
         };
-        let known = ISOLATE_UI_KEYS.with(|k| k.borrow().iter().find(|(s, _)| *s == shape).map(|(_, keys)| keys.clone()));
-        if let Some(ui) = config.ui {
+        let custom = config.ui.is_some();
+        let known = if custom {
+            None
+        } else {
+            ISOLATE_UI_KEYS.with(|cache| cache.borrow().iter().find(|(s, _)| *s == shape).map(|(_, keys)| keys.clone()))
+        };
+        let discover_shape = (!custom && known.is_none()).then_some(shape);
+        let state = vm.cx_mut().global::<CxWidgetAsync>();
+        if discover_shape.is_some() {
+            state.ui_in_progress.insert(id);
+        }
+        state.isolate_ui.insert(heap_key, IsolateUi {
+            set, sheet: inherited, grants, theme: pin.unwrap_or_else(splash_theme), script, id,
+            host_mods, custom: config.ui, apply_sheet_widgets: false, units: None,
+            lazy_key: known.as_ref().and_then(|keys| keys.first().copied()),
+            discover_shape, before_keys: None,
+        });
+        if custom {
             // the host's own registration, now: it restyles what it registers, so nothing is
             // registered before it (and its keys are its own: nothing to learn)
-            vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key).expect("just inserted").custom = Some(ui);
             expand_isolate_ui(&mut vm);
-        } else { match known {
-            Some(keys) => {
-                vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get_mut(&heap_key).expect("just inserted").lazy_key = keys.first().copied();
-                vm.declare_lazy_modules_stepped("isolate ui (theme, widgets, prelude)", &keys, step_isolate_ui_lazily);
-            }
-            None => {
-                let modules = vm.modules();
-                let before: Vec<LiveId> = vm.heap().map_entries(modules).iter().filter_map(|e| e.key.as_id()).collect();
-                expand_isolate_ui(&mut vm);
-                let keys: Vec<LiveId> = vm.heap().map_entries(modules).iter().filter_map(|e| e.key.as_id()).filter(|k| *k != id!(res) && !before.contains(k)).collect();
-                ISOLATE_UI_KEYS.with(|k| k.borrow_mut().push((shape, keys)));
-            }
-        } }
+        } else if let Some(keys) = known {
+            vm.declare_lazy_modules_stepped("isolate ui (theme, widgets, prelude)", &keys, step_isolate_ui_lazily);
+        }
         // The isolate's fs is its private storage directory, assigned by the host.
         crate::splash_storage::script_mod(&mut vm);
         // `host` is the brokered doorway to host services (location,
@@ -1115,11 +1160,7 @@ impl CxSplashVmExt for Cx {
         if !reload_due {
             state.ui_in_progress.remove(&vm_id);
         }
-        let more = self.with_script_vm_id(vm_id, |vm| {
-            let heap_key = vm.heap_key();
-            let key = vm.cx_mut().global::<CxWidgetAsync>().isolate_ui.get(&heap_key).and_then(|ui| ui.lazy_key);
-            key.is_some_and(|key| vm.step_lazy_key(key))
-        });
+        let more = self.with_script_vm_id(vm_id, step_isolate_ui_registration);
         let state = self.global::<CxWidgetAsync>();
         if more {
             state.ui_in_progress.insert(vm_id);
@@ -1193,6 +1234,14 @@ pub(crate) fn splash_vm_base(cx: &Cx, id: SplashVmId) -> Option<&ScriptVmBase> {
     let state = cx.get_global_ref::<CxWidgetAsync>()?;
     if id == state.current_vm_id { return cx.script_vm.as_deref(); }
     state.isolated_vms.vms.get(&id)?.vm.as_deref()
+}
+
+/// Read effective grants from the newly allocated, parked isolate so its UI can still be stepped.
+pub(crate) fn splash_vm_grants(cx: &Cx, vm_id: SplashVmId) -> HostGrants {
+    let isolate = cx.get_global_ref::<CxWidgetAsync>()
+        .and_then(|state| state.isolated_vms.vms.get(&vm_id))
+        .expect("newly allocated Splash VM");
+    isolate.std.grants()
 }
 
 // A parked isolate publishes its stop on the UI thread. Healthy boxes can
@@ -3217,20 +3266,27 @@ mod isolate_capability_tests {
             "Base.Named Baseline.At Constant EventOrder.List Expr FitBound.Abs FitBound.Expr Fixed FromA
                 FromB Range.step RepeatMode.Count Track.Expr Track.Fr Track.Pct Track.Px TrackLen.Expr
                 TrackLen.Fr TrackLen.Pct TrackLen.Px Weighted abs acos acosh asfloat asin asinh asint assert
-                asuint atan atan2 atanh atomic_add atomic_max atomic_min barrier buffer buffer_rw ceil clamp
-                coopmat coopmat_convert coopmat_fill coopmat_load coopmat_mul_add coopmat_scale coopmat_store
-                cos cosh cross dFdx dFdy degrees depth_clip discard distance dot dot4_u8 exp exp2 extract_bits
-                floor fma fract fragment_depth fragment_output fragment_position global_id group_count group_id
-                instance instance_index inverse inverseSqrt length lerp ln local_id local_index log2 max min mix
-                modf normalize pack_half2 pow promise radians random random_seed random_u32 regex round
-                set_type_default sign sin sinh smoothstep snap sqrt start_interval start_timeout step stop_timer
-                subgroup_add subgroup_first subgroup_id subgroup_lane subgroup_max subgroup_min subgroup_shuffle
-                subgroup_shuffle_xor subgroup_size tan tanh task test_compile_draw test_compile_draw_const_table
-                test_compile_draw_contains test_compile_draw_errors test_compile_draw_rust_contains
-                test_compile_draw_source texture_1d texture_1d_array texture_2d texture_2d_array texture_2d_rw
-                texture_3d texture_3d_array texture_cube texture_cube_array texture_depth texture_depth_array
-                texture_video timeline trunc uniform uniform_buffer unpack2f16 unpack4u8 unpack_half2 varying
-                vertex_buffer vertex_position workgroup"),
+                asuint async_commit async_copy_16 async_copy_8 async_wait async_wait_all atan atan2 atanh
+                atomic_add atomic_cas atomic_exch atomic_max atomic_min barrier bitreverse buffer buffer_rw
+                byte_perm ceil clamp clz coopmat coopmat_col_of coopmat_convert coopmat_fill coopmat_get
+                coopmat_len coopmat_load coopmat_mul_add coopmat_mul_add_scaled coopmat_repack_c_to_a
+                coopmat_row_max coopmat_row_of coopmat_row_scale coopmat_row_sum coopmat_scale coopmat_set
+                coopmat_store cos cosh cross dFdx dFdy degrees depth_clip discard distance dot
+                dot4_i8 dot4_u8 dot4_u8_i8 erf exp exp2 extract_bits f32_to_bf16_rn f32_to_bf16_trunc floor
+                fma fract fragment_depth fragment_output fragment_position global_id group_count group_id
+                instance instance_index inverse inverseSqrt isinf isnan length lerp ln local_id local_index
+                log2 max min mix modf mul_hi normalize pack_bf16x2 pack_f4e2m1x2 pack_f8e4m3x2 pack_half2
+                popcount pow promise radians random random_seed random_u32 regex round set_type_default sign
+                sin sinh smoothstep snap sqrt start_interval start_timeout step stop_timer subgroup_add
+                subgroup_all subgroup_any subgroup_ballot subgroup_barrier subgroup_first subgroup_id
+                subgroup_lane subgroup_max subgroup_min subgroup_shuffle subgroup_shuffle_down
+                subgroup_shuffle_up subgroup_shuffle_xor subgroup_size tan tanh task test_compile_draw
+                test_compile_draw_const_table test_compile_draw_contains test_compile_draw_errors
+                test_compile_draw_rust_contains test_compile_draw_source texture_1d texture_1d_array
+                texture_2d texture_2d_array texture_2d_rw texture_3d texture_3d_array texture_cube
+                texture_cube_array texture_depth texture_depth_array texture_video timeline trunc uniform
+                uniform_buffer unpack2f16 unpack4u8 unpack_bf16x2 unpack_f4e2m1x2 unpack_f8e4m3x2
+                unpack_half2 varying vertex_buffer vertex_position workgroup workgroup_barrier"),
     ];
 
     fn native_classes(vm: &ScriptVm) -> HashMap<u32, &'static str> {
@@ -3445,6 +3501,7 @@ mod host_io_tests {
         // Learn this shape first, so the measured base expands under the error sink.
         let config = SplashVmConfig { widgets: IsolateWidgets::Base, ..SplashVmConfig::default() };
         let warm = cx.alloc_splash_vm_with_config(config.clone());
+        while cx.step_isolate_ui(warm) {}
         cx.free_splash_vm(warm);
         let base = cx.alloc_splash_vm_with_config(config);
         let library = cx.alloc_splash_vm();
@@ -3894,6 +3951,7 @@ mod lazy_isolate_type_tests {
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(crate::script_mod);
         let first = cx.alloc_splash_vm();
+        while cx.step_isolate_ui(first) {}
         let second = cx.alloc_splash_vm();
         for id in [first, second] {
             let value = cx.with_script_vm_id(id, |vm| crate::makepad_draw::shader::draw_text::TextOverflow::Ellipsis.script_to_value(vm));
@@ -4003,9 +4061,10 @@ mod isolate_ui_step_tests {
         set_log_tap(Some(count_errors));
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.with_vm(crate::script_mod);
-        // The first isolate of a shape registers eagerly and teaches the keys; the rest are lazy.
+        // Complete the first registration so the other isolates start with lazy keys.
         let config = SplashVmConfig { widgets: set, ..SplashVmConfig::default() };
         let first = cx.alloc_splash_vm_with_config(config.clone());
+        while cx.step_isolate_ui(first) {}
         let [whole, stepped, entered, type_miss, restyled] = std::array::from_fn(|_| cx.alloc_splash_vm_with_config(config.clone()));
         let names = unit_names(&mut cx, stepped);
         let errors_before = ERRORS.with(|errors| errors.get());
@@ -4058,6 +4117,62 @@ mod isolate_ui_step_tests {
         }
         assert!(cx.global::<CxWidgetAsync>().ui_in_progress.is_empty());
         names
+    }
+
+    #[test]
+    fn first_isolate_steps_ui_incrementally_and_learns_keys() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let card = cx.with_vm(|vm| {
+            crate::script_mod(vm);
+            let value = vm.eval(crate::makepad_script::script! { mod.widgets.Splash{} });
+            WidgetRef::script_from_value(vm, value)
+        });
+        ISOLATE_UI_KEYS.with(|cache| cache.borrow_mut().clear());
+        let mut splash = card.borrow_mut::<crate::splash::Splash>().unwrap();
+        splash.set_isolate_widgets(IsolateWidgets::Base);
+        splash.prepare_isolate(&mut cx);
+        assert!(splash.step_isolate_ui(&mut cx), "the first unit yields after preparation");
+        assert!(splash.step_isolate_ui(&mut cx), "the second unit also yields");
+        ISOLATE_UI_KEYS.with(|cache| assert!(cache.borrow().is_empty(), "a partial registration cannot teach keys"));
+        while splash.step_isolate_ui(&mut cx) {}
+        assert!(!splash.step_isolate_ui(&mut cx), "completed discovery stays finished");
+        ISOLATE_UI_KEYS.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.len(), 1);
+            let keys = &cache[0].1;
+            assert!(keys.contains(&id!(widgets)), "mod.widgets belongs to the UI group");
+            for key in [id!(res), id!(fs), id!(host)] {
+                assert!(!keys.contains(&key), "{key} is outside UI registration");
+            }
+        });
+
+        let second = cx.alloc_splash_vm_with_config(SplashVmConfig { widgets: IsolateWidgets::Base, ..Default::default() });
+        cx.with_script_vm_id(second, |vm| {
+            assert!(vm.has_lazy_modules(), "the second isolate starts lazy");
+            assert!(vm.expand_lazy_key(id!(widgets)), "the learned widgets key expands the group");
+        });
+        cx.free_splash_vm(second);
+        splash.retire(&mut cx);
+    }
+
+    #[test]
+    fn premature_entry_into_unstepped_first_isolate_completes_registration() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.with_vm(crate::script_mod);
+        ISOLATE_UI_KEYS.with(|cache| cache.borrow_mut().clear());
+        let config = SplashVmConfig { widgets: IsolateWidgets::Base, ..Default::default() };
+        let first = cx.alloc_splash_vm_with_config(config.clone());
+        let partial = cx.alloc_splash_vm_with_config(config);
+        assert!(cx.step_isolate_ui(partial));
+        for id in [first, partial] {
+            cx.with_script_vm_id(id, |vm| {
+                let widgets = vm.value(vm.modules(), id!(widgets)).as_object().expect("entry registered mod.widgets");
+                assert!(vm.value(widgets, id!(Button)).as_object().is_some(), "entry registered Button");
+            });
+            assert!(!cx.step_isolate_ui(id), "entry finished every remaining unit");
+            cx.free_splash_vm(id);
+        }
+        ISOLATE_UI_KEYS.with(|cache| assert_eq!(cache.borrow().len(), 1, "overlapping registrations teach the shape once"));
     }
 
     /// The small set a host builds on. Its unit list is a unit per base theme and per base widget

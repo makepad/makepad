@@ -229,162 +229,171 @@ fn target(vm: &mut ScriptVm, path_value: ScriptValue) -> Result<(PathBuf, PathBu
 pub fn script_mod(vm: &mut ScriptVm) {
     let fs = vm.new_module(id!(fs));
 
-    vm.add_method(fs, id_lut!(read), script_args_def!(path = NIL), |vm, args| {
-        let path = script_value!(vm, args.path);
-        match target(vm, path) {
-            Ok((_root, real)) => match std::fs::read_to_string(&real) {
-                Ok(text) => vm.new_string_with(|_vm, s| s.push_str(&text)).into(),
-                Err(_) => script_err_io!(vm.trap(), "file not found"),
-            },
-            Err(e) => script_err_io!(vm.trap(), "{}", e),
-        }
-    });
+    vm.add_method_fn(fs, id_lut!(read), script_args_def!(path = NIL), method_read);
+    vm.add_method_fn(fs, id_lut!(write), script_args_def!(path = NIL, data = NIL), method_write);
+    vm.add_method_fn(fs, id_lut!(append), script_args_def!(path = NIL, data = NIL), method_append);
+    vm.add_method_fn(fs, id_lut!(exists), script_args_def!(path = NIL), method_exists);
+    vm.add_method_fn(fs, id_lut!(remove), script_args_def!(path = NIL), method_remove);
+    vm.add_method_fn(fs, id_lut!(mkdir), script_args_def!(path = NIL), method_mkdir);
+    vm.add_method_fn(fs, id_lut!(list), script_args_def!(path = NIL), method_list);
+}
 
-    for (sym, append) in [(id_lut!(write), false), (id_lut!(append), true)] {
-        vm.add_method(
-            fs,
-            sym,
-            script_args_def!(path = NIL, data = NIL),
-            move |vm, args| {
-                let path = script_value!(vm, args.path);
-                let data = script_value!(vm, args.data);
-                let (root, real) = match target(vm, path) {
-                    Ok(t) => t,
-                    Err(e) => return script_err_io!(vm.trap(), "{}", e),
-                };
-                // The root is a directory; writing "/" (or "" / "/x/..") must
-                // not reach create_dir_all(root.parent()) below, which lands
-                // OUTSIDE the jail. Reject it like `remove` does.
-                if real == root {
-                    return script_err_io!(vm.trap(), "cannot write the storage root");
-                }
-                let mut text = None;
-                vm.string_with(data, |_vm, s| text = Some(s.to_string()));
-                let Some(text) = text else {
-                    return script_err_io!(vm.trap(), "data must be a string");
-                };
-                // Quotas, before any bytes land.
-                let existing = std::fs::metadata(&real).map(|m| m.len()).unwrap_or(0);
-                let new_len = if append {
-                    existing + text.len() as u64
-                } else {
-                    text.len() as u64
-                };
-                if new_len > MAX_FILE_BYTES {
-                    return script_err_io!(vm.trap(), "file too large");
-                }
-                let cap = quota_for_vm(vm);
-                let (total, entries) = jail_usage(&root);
-                if total - existing.min(total) + new_len > cap {
-                    return script_err_io!(vm.trap(), "app storage is full");
-                }
-                // Charge the file AND any parent dirs create_dir_all would make,
-                // so a deep write can't overshoot the entry cap.
-                if entries + missing_entries(&root, &real) > MAX_ENTRIES {
+fn method_read(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let path = script_value!(vm, args.path);
+    match target(vm, path) {
+        Ok((_root, real)) => match std::fs::read_to_string(&real) {
+            Ok(text) => vm.new_string_with(|_vm, s| s.push_str(&text)).into(),
+            Err(_) => script_err_io!(vm.trap(), "file not found"),
+        },
+        Err(e) => script_err_io!(vm.trap(), "{}", e),
+    }
+}
+
+fn method_write(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    write_file(vm, args, false)
+}
+
+fn method_append(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    write_file(vm, args, true)
+}
+
+fn write_file(vm: &mut ScriptVm, args: ScriptObject, append: bool) -> ScriptValue {
+    let path = script_value!(vm, args.path);
+    let data = script_value!(vm, args.data);
+    let (root, real) = match target(vm, path) {
+        Ok(t) => t,
+        Err(e) => return script_err_io!(vm.trap(), "{}", e),
+    };
+    // The root is a directory; writing "/" (or "" / "/x/..") must
+    // not reach create_dir_all(root.parent()) below, which lands
+    // OUTSIDE the jail. Reject it like `remove` does.
+    if real == root {
+        return script_err_io!(vm.trap(), "cannot write the storage root");
+    }
+    let mut text = None;
+    vm.string_with(data, |_vm, s| text = Some(s.to_string()));
+    let Some(text) = text else {
+        return script_err_io!(vm.trap(), "data must be a string");
+    };
+    // Quotas, before any bytes land.
+    let existing = std::fs::metadata(&real).map(|m| m.len()).unwrap_or(0);
+    let new_len = if append {
+        existing + text.len() as u64
+    } else {
+        text.len() as u64
+    };
+    if new_len > MAX_FILE_BYTES {
+        return script_err_io!(vm.trap(), "file too large");
+    }
+    let cap = quota_for_vm(vm);
+    let (total, entries) = jail_usage(&root);
+    if total - existing.min(total) + new_len > cap {
+        return script_err_io!(vm.trap(), "app storage is full");
+    }
+    // Charge the file AND any parent dirs create_dir_all would make,
+    // so a deep write can't overshoot the entry cap.
+    if entries + missing_entries(&root, &real) > MAX_ENTRIES {
+        return script_err_io!(vm.trap(), "too many files");
+    }
+    if let Some(parent) = real.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let result = if append {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&real)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+    } else {
+        std::fs::write(&real, text.as_bytes())
+    };
+    match result {
+        Ok(()) => NIL,
+        Err(_) => script_err_io!(vm.trap(), "write failed"),
+    }
+}
+
+fn method_exists(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let path = script_value!(vm, args.path);
+    match target(vm, path) {
+        Ok((_root, real)) => real.exists().into(),
+        Err(e) => script_err_io!(vm.trap(), "{}", e),
+    }
+}
+
+fn method_remove(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let path = script_value!(vm, args.path);
+    match target(vm, path) {
+        Ok((root, real)) => {
+            if real == root {
+                return script_err_io!(vm.trap(), "cannot remove the storage root");
+            }
+            let result = match std::fs::metadata(&real) {
+                Ok(m) if m.is_dir() => std::fs::remove_dir(&real),
+                Ok(_) => std::fs::remove_file(&real),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(()) => NIL,
+                Err(_) => script_err_io!(vm.trap(), "remove failed"),
+            }
+        }
+        Err(e) => script_err_io!(vm.trap(), "{}", e),
+    }
+}
+
+fn method_mkdir(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let path = script_value!(vm, args.path);
+    match target(vm, path) {
+        Ok((root, real)) => {
+            // Charge new dirs against the entry cap — otherwise mkdir is an
+            // unbounded inode-exhaustion hole (it never touched jail_usage).
+            let missing = missing_entries(&root, &real);
+            if missing > 0 {
+                let (_bytes, entries) = jail_usage(&root);
+                if entries + missing > MAX_ENTRIES {
                     return script_err_io!(vm.trap(), "too many files");
                 }
-                if let Some(parent) = real.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let result = if append {
-                    use std::io::Write;
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&real)
-                        .and_then(|mut f| f.write_all(text.as_bytes()))
-                } else {
-                    std::fs::write(&real, text.as_bytes())
-                };
-                match result {
-                    Ok(()) => NIL,
-                    Err(_) => script_err_io!(vm.trap(), "write failed"),
-                }
-            },
-        );
+            }
+            match std::fs::create_dir_all(&real) {
+                Ok(()) => NIL,
+                Err(_) => script_err_io!(vm.trap(), "mkdir failed"),
+            }
+        }
+        Err(e) => script_err_io!(vm.trap(), "{}", e),
     }
+}
 
-    vm.add_method(fs, id_lut!(exists), script_args_def!(path = NIL), |vm, args| {
-        let path = script_value!(vm, args.path);
-        match target(vm, path) {
-            Ok((_root, real)) => real.exists().into(),
-            Err(e) => script_err_io!(vm.trap(), "{}", e),
-        }
-    });
-
-    vm.add_method(fs, id_lut!(remove), script_args_def!(path = NIL), |vm, args| {
-        let path = script_value!(vm, args.path);
-        match target(vm, path) {
-            Ok((root, real)) => {
-                if real == root {
-                    return script_err_io!(vm.trap(), "cannot remove the storage root");
-                }
-                let result = match std::fs::metadata(&real) {
-                    Ok(m) if m.is_dir() => std::fs::remove_dir(&real),
-                    Ok(_) => std::fs::remove_file(&real),
-                    Err(e) => Err(e),
-                };
-                match result {
-                    Ok(()) => NIL,
-                    Err(_) => script_err_io!(vm.trap(), "remove failed"),
-                }
-            }
-            Err(e) => script_err_io!(vm.trap(), "{}", e),
-        }
-    });
-
-    vm.add_method(fs, id_lut!(mkdir), script_args_def!(path = NIL), |vm, args| {
-        let path = script_value!(vm, args.path);
-        match target(vm, path) {
-            Ok((root, real)) => {
-                // Charge new dirs against the entry cap — otherwise mkdir is an
-                // unbounded inode-exhaustion hole (it never touched jail_usage).
-                let missing = missing_entries(&root, &real);
-                if missing > 0 {
-                    let (_bytes, entries) = jail_usage(&root);
-                    if entries + missing > MAX_ENTRIES {
-                        return script_err_io!(vm.trap(), "too many files");
-                    }
-                }
-                match std::fs::create_dir_all(&real) {
-                    Ok(()) => NIL,
-                    Err(_) => script_err_io!(vm.trap(), "mkdir failed"),
-                }
-            }
-            Err(e) => script_err_io!(vm.trap(), "{}", e),
-        }
-    });
-
-    // Directory listing: an array of names, directories marked with a
-    // trailing "/". Sorted for determinism.
-    vm.add_method(fs, id_lut!(list), script_args_def!(path = NIL), |vm, args| {
-        let path = script_value!(vm, args.path);
-        match target(vm, path) {
-            Ok((_root, real)) => {
-                let mut names: Vec<String> = Vec::new();
-                match std::fs::read_dir(&real) {
-                    Ok(read) => {
-                        for entry in read.flatten() {
-                            let mut name = entry.file_name().to_string_lossy().into_owned();
-                            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                                name.push('/');
-                            }
-                            names.push(name);
+/// Directory listing: an array of names, directories marked with a
+/// trailing "/". Sorted for determinism.
+fn method_list(vm: &mut ScriptVm, args: ScriptObject) -> ScriptValue {
+    let path = script_value!(vm, args.path);
+    match target(vm, path) {
+        Ok((_root, real)) => {
+            let mut names: Vec<String> = Vec::new();
+            match std::fs::read_dir(&real) {
+                Ok(read) => {
+                    for entry in read.flatten() {
+                        let mut name = entry.file_name().to_string_lossy().into_owned();
+                        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            name.push('/');
                         }
+                        names.push(name);
                     }
-                    Err(_) => return script_err_io!(vm.trap(), "not a directory"),
                 }
-                names.sort();
-                let array = vm.heap_mut().new_array();
-                for name in &names {
-                    let name = vm.new_string(name);
-                    vm.heap_mut().array_push_unchecked(array, name);
-                }
-                array.into()
+                Err(_) => return script_err_io!(vm.trap(), "not a directory"),
             }
-            Err(e) => script_err_io!(vm.trap(), "{}", e),
+            names.sort();
+            let array = vm.heap_mut().new_array();
+            for name in &names {
+                let name = vm.new_string(name);
+                vm.heap_mut().array_push_unchecked(array, name);
+            }
+            array.into()
         }
-    });
+        Err(e) => script_err_io!(vm.trap(), "{}", e),
+    }
 }
 
 #[cfg(test)]

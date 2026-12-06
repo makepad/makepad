@@ -599,6 +599,7 @@ impl InitialState {
                 if !cursor.skip_digits(2) {
                     return (State::Initial(InitialState), TokenKind::Unknown);
                 }
+                cursor.skip_suffix();
                 return (State::Initial(InitialState), TokenKind::Number);
             }
             ('0', 'o') => {
@@ -606,6 +607,7 @@ impl InitialState {
                 if !cursor.skip_digits(8) {
                     return (State::Initial(InitialState), TokenKind::Unknown);
                 }
+                cursor.skip_suffix();
                 return (State::Initial(InitialState), TokenKind::Number);
             }
             ('0', 'x') => {
@@ -613,12 +615,13 @@ impl InitialState {
                 if !cursor.skip_digits(16) {
                     return (State::Initial(InitialState), TokenKind::Unknown);
                 }
+                cursor.skip_suffix();
                 return (State::Initial(InitialState), TokenKind::Number);
             }
             _ => {
                 cursor.skip_digits(10);
                 match cursor.peek(0) {
-                    '.' if cursor.peek(1) != '.' && !cursor.peek(0).is_identifier_start() => {
+                    '.' if cursor.peek(1) != '.' && !cursor.peek(1).is_identifier_start() => {
                         cursor.skip(1);
                         if cursor.skip_digits(10) {
                             if cursor.peek(0) == 'E' || cursor.peek(0) == 'e' {
@@ -925,5 +928,29 @@ mod tests {
         assert_eq!(kinds(3), [TokenKind::String], "the closing fence is Markdown code");
         assert_eq!(kinds(5), [TokenKind::String], "a block naming no language is Markdown code");
         assert!(kinds(8).contains(&TokenKind::String) && kinds(8).len() > 1, "toml in a tilde block: {:?}", kinds(8));
+    }
+
+    /// Rust (and the `script_mod!` blocks in it) colours a suffixed radix
+    /// literal as one number, and a method call on an integer apart.
+    #[test]
+    fn editor_highlight_radix_and_suffixes() {
+        let numbers = |source: &str| {
+            let tokens = tokenize_cancellable_for_language(LanguageId::Rust, &Text::from(source), &|| false).expect("not cancelled");
+            let mut at = 0;
+            let mut out = Vec::new();
+            for token in &tokens[0] {
+                if token.kind == TokenKind::Number {
+                    out.push(source[at..at + token.len].to_string());
+                }
+                at += token.len;
+            }
+            out
+        };
+        for whole in ["0x0f0f_0f0fu32", "0b1010u8", "0o755i16", "1_000.5_f32"] {
+            assert_eq!(numbers(whole), [whole], "{whole} is one number");
+        }
+        assert_eq!(numbers("0.abs()"), ["0"], "0.abs(): the dot is a method call");
+        assert_eq!(numbers("0x10.to_f32()"), ["0x10"], "0x10.to_f32(): a hex integer then a method call");
+        assert_eq!(numbers("0x0..0x10"), ["0x0", "0x10"], "a hex range");
     }
 }

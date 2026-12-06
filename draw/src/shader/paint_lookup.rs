@@ -9,16 +9,10 @@
 //! every whole number) is still the texel it names. A stored number is above zero; a negative
 //! one says none.
 //!
-//! `paint_at(hdr, p, px)`: at point `p` of volume `hdr` (its header texel), with the pixel's
-//! footprint `px` (mm, from screen derivatives), returns (slot a, slot b, coverage of a, 1).
-//! Slot 0 is unpainted. The eight lattice corners round `p` are read; each corner's distance is
-//! signed by whether it shows the nearest corner's slot, so the interpolated value crosses zero
-//! on the boundary between the two slots, a pixel wide at any zoom. Where two slots meet in the
-//! cell, the value is the Catmull-Rom cubic through the 4x4x4 points round it instead of the
-//! eight's trilinear one: smooth across the cell's faces, so the edge is a smooth curve however
-//! near the view comes, not a polygon of cell-long pieces. A sample is `slot * 65536 + q`, `q`
-//! the distance over the ramp in 0..65535. A point past the volume reads its nearest face: a
-//! part that has grown shows the paint there is until its host writes the volume again.
+//! A positive cell pitch identifies a volume (a negative one identifies an overlay). A negative
+//! ramp selects Crisp4: one index fetch for a uniform brick, otherwise one more fetch for its
+//! four material slots and eight for their trilinear signed distances. Its upper apron includes
+//! the far corners of the last cell. Positive ramps retain the original packed cubic volumes.
 //!
 //! `paint_shade(hdr, p, n, px, albedo)`: `paint_albedo`'s colour and, in `.w`, its light floor
 //! over the pixel: the volume's header texel 2 `.w` (0 for none) times the share of the pixel
@@ -233,6 +227,57 @@ script_mod! {
             return metal
         }
 
+        // A slot's linear colour and painted share. Negative palette entries are unused.
+        paint_tint: fn(palette: u32, slot: f32, albedo: vec3, light: f32) -> vec4 {
+            if slot < 0.5 { return vec4(albedo, 0.0) }
+            return vec4(self.paint_color(palette, slot), light)
+        }
+
+        // Relative coverage against the winning distance. A winner weighs one. With two
+        // colours, normalizing (1, (1-c)/c) gives exactly the smoothstep coverages (c, 1-c).
+        // At a junction all tied channels have the same weight, independent of palette order.
+        paint_weight: fn(d: f32, best: f32, ramp: f32, w: f32, slot: f32) -> f32 {
+            if slot < 0.0 { return 0.0 }
+            let sep = (best - d) * (0.5 * ramp)
+            let c = smoothstep(0.0 - w, w, sep)
+            return (1.0 - c) / c
+        }
+
+        paint_crisp4: fn(p: vec3, px: f32, h0: vec4, bmin: vec3, dim: vec3, bases: vec4, albedo: vec3) -> vec4 {
+            let one = vec3(1.0, 1.0, 1.0)
+            let f = clamp(p / h0.x, bmin * 8.0, (bmin + dim) * 8.0)
+            let g = min(floor(f), (bmin + dim) * 8.0 - one)
+            let t = f - g
+            let e = self.paint_brick(g, bmin, dim, self.paint_number(bases.x))
+            let palette = self.paint_number(bases.z)
+            if e < 0.0 {
+                return self.paint_tint(palette, (0.0 - e) - 1.0, albedo, bases.w)
+            }
+            let page = self.paint_number(bases.y) + u32(e) * 730u
+            let slots = self.paint_texel(page)
+            let l = g - floor(g / 8.0) * 8.0
+            let at = page + 1u + u32((l.z * 9.0 + l.y) * 9.0 + l.x)
+            let x00 = mix(self.paint_texel(at), self.paint_texel(at + 1u), t.x)
+            let x10 = mix(self.paint_texel(at + 9u), self.paint_texel(at + 10u), t.x)
+            let x01 = mix(self.paint_texel(at + 81u), self.paint_texel(at + 82u), t.x)
+            let x11 = mix(self.paint_texel(at + 90u), self.paint_texel(at + 91u), t.x)
+            let d = mix(mix(x00, x10, t.y), mix(x01, x11, t.y), t.z)
+            let best = max(max(d.x, d.y), max(d.z, d.w))
+            let ramp = 0.0 - h0.y
+            let w = 0.5 * max(px, h0.x * 0.02)
+            var shaded = vec4(0.0, 0.0, 0.0, 0.0)
+            var total = 0.0
+            for k in 0..4 {
+                let slot = self.paint_pick(slots, float(k))
+                let weight = self.paint_weight(self.paint_pick(d, float(k)), best, ramp, w, slot)
+                if weight > 0.0 {
+                    shaded = shaded + weight * self.paint_tint(palette, slot, albedo, bases.w)
+                    total = total + weight
+                }
+            }
+            return shaded / total
+        }
+
         // `albedo` with the paint of the volume whose header is texel `hdr` at frame point p
         // (footprint px mm), and in w the share of the pixel its paint covers times the volume's
         // light floor
@@ -246,6 +291,7 @@ script_mod! {
             let cell = h0.x
             let bmin = vec3(h0.z, h0.w, h1.x)
             let dim = vec3(h1.y, h1.z, h1.w)
+            if h0.y < 0.0 { return self.paint_crisp4(p, px, h0, bmin, dim, bases, albedo) }
             let f = clamp(p / cell, bmin * 8.0, (bmin + dim) * 8.0 - vec3(1.001, 1.001, 1.001))
             let g = floor(f)
             let t = f - g

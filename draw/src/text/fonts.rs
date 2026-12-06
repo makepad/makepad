@@ -13,6 +13,7 @@ use makepad_font_core::raster::render_sdf;
 use {
     super::{
         font::{Font, FontId, GlyphId},
+        font_face::FontFace,
         font_family::{FontFamily, FontFamilyId},
         layouter::{self, LaidoutText, LayoutParams, Layouter},
         loader::{FontDefinition, FontFamilyDefinition},
@@ -560,6 +561,26 @@ impl Fonts {
 
     pub fn define_font(&mut self, id: FontId, definition: FontDefinition) {
         self.layouter.define_font(id, definition);
+    }
+
+    pub fn try_define_font(&mut self, id: FontId, definition: FontDefinition) -> bool {
+        if self.is_font_known(id) {
+            return false;
+        }
+        let Some(face) = FontFace::from_data_and_index(definition.data.clone(), definition.index) else {
+            return false;
+        };
+        if !face.with_ttf_parser_face(|f| (16..=16384).contains(&f.units_per_em()) && f.number_of_glyphs() > 0) {
+            return false;
+        }
+        self.layouter.define_font(id, definition);
+        self.layouter.font_family_generation += 1;
+        true
+    }
+
+    pub fn undefine_font(&mut self, id: FontId) -> bool {
+        self.unavailable_fonts.remove(&id);
+        self.layouter.undefine_font(id)
     }
 
     pub fn get_or_load_font_family(&mut self, id: FontFamilyId) -> Rc<FontFamily> {

@@ -1280,6 +1280,8 @@ impl PdfView {
         };
 
         while let Some(item_id) = list.next_visible_item(cx) {
+            // The list asks past its range to fill the viewport: no paper there.
+            if item_id >= self.page_count { continue; }
             // A page not parsed yet still gets a paper-sized slot, so pages
             // below it do not jump around as the loader catches up.
             let size = self

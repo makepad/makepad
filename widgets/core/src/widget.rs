@@ -111,14 +111,40 @@ impl WidgetUid {
 
 pub trait WidgetNode: ScriptApply {
     fn widget_uid(&self) -> WidgetUid;
+
+    #[doc(hidden)]
+    fn delegate_node(&self) -> Option<&dyn Widget> {
+        None
+    }
+    #[doc(hidden)]
+    fn delegate_node_mut(&mut self) -> Option<&mut dyn Widget> {
+        None
+    }
+    #[doc(hidden)]
+    fn delegate_wrap(&self) -> Option<&WidgetRef> {
+        None
+    }
+
     /// Enumerate direct children for widget-tree indexing.
-    fn children(&self, _visit: &mut dyn FnMut(LiveId, WidgetRef)) {}
+    fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.children(visit);
+        } else if let Some(node) = self.delegate_node() {
+            node.children(visit);
+        }
+    }
     /// Forwarding hook generated for widget fields. Runtime overrides belong in
     /// [`Widget::visit_cancel`]. Structural `children` still includes cached branches.
     #[doc(hidden)]
     fn cancel_children_impl(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) -> bool {
         if !self.visible() {
             return false;
+        }
+        if let Some(wrap) = self.delegate_wrap() {
+            return wrap.visit_cancel(visit);
+        }
+        if let Some(node) = self.delegate_node() {
+            return node.visit_cancel(visit);
         }
         self.children(visit);
         true
@@ -150,10 +176,21 @@ pub trait WidgetNode: ScriptApply {
     /// If true, global widget-tree search/flood will not traverse this node's descendants.
     /// The node is still indexed and can still be matched directly by name/path.
     fn search_scope(&self) -> bool {
-        false
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.search_scope()
+        } else if let Some(node) = self.delegate_node() {
+            node.search_scope()
+        } else {
+            false
+        }
     }
     /// Find all widgets whose area contains the given point. Calls the closure for each found widget.
-    fn find_widgets_from_point(&self, _cx: &Cx, _point: DVec2, _found: &mut dyn FnMut(&WidgetRef)) {
+    fn find_widgets_from_point(&self, cx: &Cx, point: DVec2, found: &mut dyn FnMut(&WidgetRef)) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.find_widgets_from_point(cx, point, found);
+        } else if let Some(node) = self.delegate_node() {
+            node.find_widgets_from_point(cx, point, found);
+        }
     }
     /// Find the first interactive widget at the given point, or None.
     fn find_interactive_widget_from_point(&self, cx: &Cx, point: DVec2) -> Option<WidgetRef> {
@@ -172,10 +209,38 @@ pub trait WidgetNode: ScriptApply {
         let area = self.area();
         area.is_valid(cx) && area.clipped_rect(cx).contains(point)
     }
-    fn walk(&mut self, _cx: &mut Cx) -> Walk;
-    fn area(&self) -> Area; //{return Area::Empty;}
-    fn redraw(&mut self, _cx: &mut Cx);
-    fn set_scroll_pos(&mut self, _cx: &mut Cx, _v: Vec2d) {}
+    fn walk(&mut self, cx: &mut Cx) -> Walk {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.walk(cx)
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.walk(cx)
+        } else {
+            Walk::default()
+        }
+    }
+    fn area(&self) -> Area {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.area()
+        } else if let Some(node) = self.delegate_node() {
+            node.area()
+        } else {
+            Area::Empty
+        }
+    }
+    fn redraw(&mut self, cx: &mut Cx) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.redraw(cx);
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.redraw(cx);
+        }
+    }
+    fn set_scroll_pos(&mut self, cx: &mut Cx, v: Vec2d) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.set_scroll_pos(cx, v);
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.set_scroll_pos(cx, v);
+        }
+    }
     fn set_action_data(&mut self, _data: Arc<dyn ActionTrait>) {}
     fn action_data(&self) -> Option<Arc<dyn ActionTrait>> {
         None
@@ -187,9 +252,21 @@ pub trait WidgetNode: ScriptApply {
         None
     }
 
-    fn set_visible(&mut self, _cx: &mut Cx, _visible: bool) {}
+    fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.set_visible(cx, visible);
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.set_visible(cx, visible);
+        }
+    }
     fn visible(&self) -> bool {
-        true
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.visible()
+        } else if let Some(node) = self.delegate_node() {
+            node.visible()
+        } else {
+            true
+        }
     }
 
 
@@ -197,19 +274,61 @@ pub trait WidgetNode: ScriptApply {
     // Containers should delegate to children (the derive macro does this
     // automatically for #[deref], #[wrap], and #[find] fields).
     fn selection_text_len(&self) -> usize {
-        0
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_text_len()
+        } else if let Some(node) = self.delegate_node() {
+            node.selection_text_len()
+        } else {
+            0
+        }
     }
-    fn selection_point_to_char_index(&self, _cx: &Cx, _abs: DVec2) -> Option<usize> {
-        None
+    fn selection_point_to_char_index(&self, cx: &Cx, abs: DVec2) -> Option<usize> {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_point_to_char_index(cx, abs)
+        } else if let Some(node) = self.delegate_node() {
+            node.selection_point_to_char_index(cx, abs)
+        } else {
+            None
+        }
     }
-    fn selection_set(&mut self, _anchor: usize, _cursor: usize) {}
-    fn selection_clear(&mut self) {}
-    fn selection_select_all(&mut self) {}
-    fn selection_get_text_for_range(&self, _start: usize, _end: usize) -> String {
-        String::new()
+    fn selection_set(&mut self, anchor: usize, cursor: usize) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_set(anchor, cursor);
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.selection_set(anchor, cursor);
+        }
+    }
+    fn selection_clear(&mut self) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_clear();
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.selection_clear();
+        }
+    }
+    fn selection_select_all(&mut self) {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_select_all();
+        } else if let Some(node) = self.delegate_node_mut() {
+            node.selection_select_all();
+        }
+    }
+    fn selection_get_text_for_range(&self, start: usize, end: usize) -> String {
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_get_text_for_range(start, end)
+        } else if let Some(node) = self.delegate_node() {
+            node.selection_get_text_for_range(start, end)
+        } else {
+            String::new()
+        }
     }
     fn selection_get_full_text(&self) -> String {
-        String::new()
+        if let Some(wrap) = self.delegate_wrap() {
+            wrap.selection_get_full_text()
+        } else if let Some(node) = self.delegate_node() {
+            node.selection_get_full_text()
+        } else {
+            String::new()
+        }
     }
 
     fn script_call_live(
@@ -2526,10 +2645,30 @@ fn register_widget_factory(cx: &mut Cx, type_id: ScriptTypeId, type_name: &str, 
         .insert(type_id, (ComponentInfo { name }, factory));
 }
 
+#[doc(hidden)]
+#[inline(never)]
+pub fn finish_widget_register(
+    vm: &mut ScriptVm,
+    proto: fn(&mut ScriptVm) -> ScriptValue,
+) -> ScriptValue {
+    let value = proto(vm);
+    ScriptValue::script_proto(vm);
+    vm.heap_mut().define_type_property(
+        value.into(),
+        live_id!(a11y),
+        ScriptValue::script_type_id_static(),
+    );
+    vm.heap_mut().freeze_component(value.into());
+    value
+}
+
 #[macro_export]
 macro_rules! register_widget {
-    ( $ cx: expr, $ ty: ty) => {
+    ($cx:expr, $ty:ty) => {
         $crate::widget::register_widget_type::<$ty>($cx, stringify!($ty))
+    };
+    (@finish $vm:expr, $proto:expr) => {
+        $crate::widget::finish_widget_register($vm, $proto)
     };
 }
 
@@ -2570,6 +2709,51 @@ pub(crate) fn apply_draw_twin<T: ScriptApply + ScriptNew>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fold_header::FoldHeader;
+
+    #[derive(Script, ScriptHook, crate::Widget)]
+    struct OuterFold {
+        #[deref]
+        fold: FoldHeader,
+        #[redraw]
+        #[rust]
+        redraw_area: Area,
+        #[visible]
+        #[live(true)]
+        shown: bool,
+    }
+
+    impl Widget for OuterFold {
+        fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+            self.fold.draw_walk(cx, scope, walk)
+        }
+    }
+
+    #[test]
+    fn deref_keeps_its_area_and_cancel_uses_outer_visibility() {
+        crate::test_cx::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let root = cx.with_vm(|vm| WidgetRef::new_with_inner(Box::new(OuterFold::script_new(vm))));
+            let pass = DrawPass::new(&mut cx);
+            let mut list = DrawList2d::new(&mut cx);
+            draw_nested_views(&mut cx, &root, &pass, &mut list);
+
+            let mut outer = root.borrow_mut::<OuterFold>().unwrap();
+            let fold_area = outer.fold.area();
+            assert_ne!(fold_area, Area::Empty, "drawing the fold gives it an area");
+            assert_ne!(fold_area, outer.redraw_area, "the redraw field has a distinct area");
+            assert_eq!(outer.area(), fold_area, "the deref field supplies the widget area");
+
+            outer.set_visible(&mut cx, false);
+            assert!(!outer.visible() && outer.fold.visible(), "only the outer widget is hidden");
+            assert!(!outer.cancel_children_impl(&mut |_, _| panic!("hidden fold visited a child")));
+
+            outer.set_visible(&mut cx, true);
+            let mut children = Vec::new();
+            assert!(outer.cancel_children_impl(&mut |id, _| children.push(id)));
+            assert_eq!(children.first(), Some(&id!(header)), "cancel uses FoldHeader's active children");
+        });
+    }
 
     fn nested_views(cx: &mut Cx, depth: usize) -> WidgetRef {
         let source = format!("use mod.widgets.*\nView{{branch := {}{} sibling := View{{width: 8 height: 8}}}}",

@@ -82,6 +82,7 @@ pub mod gauss_chain;
 mod gauss_stack;
 pub mod backdrop;
 pub mod keyboard_view;
+pub mod virtual_keyboard;
 pub mod nav_control;
 pub mod nav_list;
 pub mod relief;
@@ -317,6 +318,7 @@ pub use crate::svg::*;
 pub use crate::perf_graph::*;
 pub use crate::screen_cap::*;
 pub use crate::live_annotate::*;
+pub use crate::virtual_keyboard::*;
 /// Which of the three themes the library is written in `theme_mod` leaves in
 /// `mod.theme`. A `desktop_style` sheet is laid OVER one of these rather than
 /// replacing it, so the two are separate choices.
@@ -1033,6 +1035,8 @@ fn register_library_widgets_units(
     }));
     units.push(UiUnit::new("widgets: app_icon", crate::app_icon::script_mod));
     units.push(UiUnit::new("widgets: cursor", crate::cursor::script_mod));
+    // The in-app soft keyboard before the window: the window owns one.
+    if grants.contains(HostGrants::DESKTOP_SHELL) { units.push(UiUnit::new("widgets: virtual_keyboard", crate::virtual_keyboard::script_mod)); }
     if grants.contains(HostGrants::DESKTOP_SHELL) { units.push(UiUnit::new("widgets: window", crate::window::script_mod)); }
 
     units.push(UiUnit::new("widgets: popup_menu", crate::popup_menu::script_mod));
